@@ -43,11 +43,10 @@ use crate::finding_replay_capture_store::{
     FindingReplayCaptureStore, FindingReplayCaptureStoreError, LoadedFindingReplayCapture,
 };
 use crate::{
-    CampaignDebugCheckpointRole, CampaignDebugQemuCapability, CrucibleArtifactError,
-    ExactCheckpointStore, ExactCheckpointStoreError, LinuxQemuAttemptHostConfig,
-    LinuxQemuAttemptHostResourceFactory, LoadedProductionExactCheckpoint,
-    PreparedCampaignDebugLifecycle, SharedQemuAttemptHostResourceFactory,
-    decode_crucible_scenario_artifact,
+    AttemptHostResourceFactory, CampaignDebugCheckpointRole, CampaignDebugQemuCapability,
+    CrucibleArtifactError, ExactCheckpointStore, ExactCheckpointStoreError,
+    LoadedProductionExactCheckpoint, PreparedCampaignDebugLifecycle, QemuAttemptHostConfig,
+    SharedQemuAttemptHostResourceFactory, decode_crucible_scenario_artifact,
 };
 
 /// Authenticated, read-only exact midpoint from one executable finding archive.
@@ -298,7 +297,7 @@ impl ArchivedFindingDebugMidpoint {
         self,
         checkpoints: Arc<ExactCheckpointStore>,
         lifecycle: ProductionVmLifecycleConfig,
-        host: LinuxQemuAttemptHostConfig,
+        host: impl Into<QemuAttemptHostConfig>,
         resources: AttemptResourceLimits,
     ) -> Result<PreparedCampaignDebugLifecycle, CampaignFindingHandoffError> {
         let reloaded = checkpoints.load_attempt_checkpoint(self.checkpoint)?;
@@ -308,7 +307,7 @@ impl ArchivedFindingDebugMidpoint {
             return Err(CampaignFindingHandoffError::CheckpointStoreMismatch);
         }
 
-        let host = LinuxQemuAttemptHostResourceFactory::open(host)?;
+        let host = AttemptHostResourceFactory::open(host)?;
         let qemu = CampaignDebugQemuCapability::new(
             checkpoints,
             lifecycle,
@@ -334,7 +333,7 @@ impl ArchivedFindingDebugMidpoint {
         self,
         checkpoints: Arc<ExactCheckpointStore>,
         lifecycle: ProductionVmLifecycleConfig,
-        host: LinuxQemuAttemptHostConfig,
+        host: impl Into<QemuAttemptHostConfig>,
         resources: AttemptResourceLimits,
     ) -> Result<ArchivedFindingDebugSession, CampaignFindingHandoffError> {
         let prepared =
@@ -375,7 +374,7 @@ impl ArchivedFindingDebugMidpoint {
         self,
         checkpoints: Arc<ExactCheckpointStore>,
         lifecycle: ProductionVmLifecycleConfig,
-        host: LinuxQemuAttemptHostConfig,
+        host: impl Into<QemuAttemptHostConfig>,
         resources: AttemptResourceLimits,
     ) -> Result<ArchivedFindingDebugSessionPair, CampaignFindingHandoffError> {
         let reloaded = checkpoints.load_attempt_checkpoint(self.checkpoint)?;
@@ -385,7 +384,7 @@ impl ArchivedFindingDebugMidpoint {
             return Err(CampaignFindingHandoffError::CheckpointStoreMismatch);
         }
 
-        let host = LinuxQemuAttemptHostResourceFactory::open(host)?;
+        let host = AttemptHostResourceFactory::open(host)?;
         let shared_host = SharedQemuAttemptHostResourceFactory::new(host);
         let run_root = lifecycle.run_state_root().to_path_buf();
         let canonical_qemu = CampaignDebugQemuCapability::new(

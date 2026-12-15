@@ -110,21 +110,27 @@ pub(super) fn run_guarded_qemu_setup_probe_inner(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    install_guarded_helper_authority_with_probe_pin(
+    let landlock_ruleset = install_guarded_helper_authority_with_probe_pin(
         &mut command,
+        Path::new(launch.executable()),
+        setup.args,
         run_directory,
         process_contract,
         setup.root_overlay.map(AsRawFd::as_raw_fd),
-    );
+    )
+    .map_err(|source| QemuGuardedImagePreparationError {
+        source,
+        child: None,
+    })?;
 
-    let mut child = process_parent::spawn_from_process_parent(command).map_err(|source| {
-        QemuGuardedImagePreparationError {
-            source: QemuSpawnError::Io {
-                operation: "spawn guarded QEMU setup probe",
-                source,
-            },
-            child: None,
-        }
+    let spawn_result = process_parent::spawn_from_process_parent(command);
+    drop(landlock_ruleset);
+    let mut child = spawn_result.map_err(|source| QemuGuardedImagePreparationError {
+        source: QemuSpawnError::Io {
+            operation: "spawn guarded QEMU setup probe",
+            source,
+        },
+        child: None,
     })?;
     let child_stdin = match child.stdin.take() {
         Some(stdin) => stdin,
@@ -275,29 +281,57 @@ pub(super) fn run_guarded_qemu_setup_probe_inner(
     }
 }
 
-pub(super) fn install_guarded_helper_authority(
+pub(super) fn install_guarded_helper_authority<A, S>(
     command: &mut Command,
+    executable: &Path,
+    args: A,
     run_directory: &QemuPreparedRunDirectory,
     process_contract: &QemuChildProcessContract,
-) {
-    install_guarded_helper_authority_with_probe_pin(command, run_directory, process_contract, None);
+) -> Result<Option<OwnedFd>, QemuSpawnError>
+where
+    A: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    install_guarded_helper_authority_with_probe_pin(
+        command,
+        executable,
+        args,
+        run_directory,
+        process_contract,
+        None,
+    )
 }
 
-pub(super) fn install_guarded_helper_authority_with_probe_pin(
+pub(super) fn install_guarded_helper_authority_with_probe_pin<A, S>(
     command: &mut Command,
+    executable: &Path,
+    args: A,
     run_directory: &QemuPreparedRunDirectory,
     process_contract: &QemuChildProcessContract,
     probe_overlay: Option<RawFd>,
-) {
+) -> Result<Option<OwnedFd>, QemuSpawnError>
+where
+    A: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
     let expected_parent_pid = unsafe {
         // SAFETY: `getpid` has no preconditions.
         libc::getpid()
     };
+    let writable_scope = process_contract
+        .landlock_rw_root
+        .as_ref()
+        .unwrap_or(&run_directory.directory);
+    let landlock_ruleset = landlock::build_child_ruleset(executable, args, writable_scope.as_fd())?;
+    let landlock_ruleset_fd = landlock_ruleset.as_ref().map(AsRawFd::as_raw_fd);
     let contract = ChildProcessContractRaw {
-        cgroup_procs: process_contract.cgroup_procs.as_raw_fd(),
+        cgroup_procs: process_contract
+            .cgroup_procs
+            .as_ref()
+            .map(AsRawFd::as_raw_fd),
         cancellation_event: process_contract.cancellation_event.as_raw_fd(),
         maximum_file_bytes: process_contract.maximum_writable_bytes,
-        credentials: process_contract.credentials,
+        credentials: process_contract.switch_credentials,
     };
     let directory = PreparedRunDirectoryRaw {
         directory: run_directory.directory.as_raw_fd(),
@@ -313,6 +347,9 @@ pub(super) fn install_guarded_helper_authority_with_probe_pin(
             if let Some(credentials) = contract.credentials {
                 install_child_credentials(credentials)?;
             }
+            if let Some(ruleset_fd) = landlock_ruleset_fd {
+                landlock::restrict_self_in_pre_exec(ruleset_fd)?;
+            }
             if let Some(overlay) = probe_overlay {
                 dup_to_fixed_child_fd(overlay, QEMU_ROOT_OVERLAY_READ_LAUNCH_FD)?;
                 close_child_source_fd(overlay)?;
@@ -320,6 +357,7 @@ pub(super) fn install_guarded_helper_authority_with_probe_pin(
             set_parent_death_signal(expected_parent_pid)
         });
     }
+    Ok(landlock_ruleset)
 }
 
 pub(super) fn cleanup_missing_guarded_probe_pipe(
@@ -445,12 +483,22 @@ pub(super) fn run_guarded_image_tool_for_purpose(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    install_guarded_helper_authority(&mut command, run_directory, process_contract);
-    let child = process_parent::spawn_from_process_parent(command).map_err(|source| {
-        QemuGuardedImagePreparationError {
-            source: QemuSpawnError::Io { operation, source },
-            child: None,
-        }
+    let landlock_ruleset = install_guarded_helper_authority(
+        &mut command,
+        executable,
+        args,
+        run_directory,
+        process_contract,
+    )
+    .map_err(|source| QemuGuardedImagePreparationError {
+        source,
+        child: None,
+    })?;
+    let spawn_result = process_parent::spawn_from_process_parent(command);
+    drop(landlock_ruleset);
+    let child = spawn_result.map_err(|source| QemuGuardedImagePreparationError {
+        source: QemuSpawnError::Io { operation, source },
+        child: None,
     })?;
     let mut child = QemuNodeChild::new(child);
     let deadline = HostSupervisionDeadline::start(GUARDED_IMAGE_TOOL_TIMEOUT);

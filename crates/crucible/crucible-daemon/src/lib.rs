@@ -328,7 +328,10 @@ pub use crucible_measurement::{
     evaluate_crucible_observation_measurement_publication, project_crucible_objective_values,
     verify_crucible_measurement_publication,
 };
-pub use crucible_qemu_host::LinuxQemuAttemptHostConfig;
+pub use crucible_qemu_host::{
+    AttemptIsolationMode, DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT, LinuxQemuAttemptHostConfig,
+    QemuAttemptHostConfig, UnprivilegedAttemptHostConfig,
+};
 pub use crucible_qemu_runner::{
     QemuAttemptExecutionRouter, QemuAttemptExecutionRouterError, QemuAttemptStartVerifier,
     QemuOrdinaryResumeRunner, QemuSelectedOriginResumeRunner, QemuSelectedOriginVerifier,
@@ -625,11 +628,13 @@ pub(crate) use qemu_hot_fork_world_resource::{
 };
 pub(crate) use qemu_lifecycle_launcher::QemuAttemptProductionVmNodeLauncher;
 pub use qemu_resource_guard::{
+    AttemptCancellationSignal, AttemptHostResourceFactory, AttemptHostResourceOwner,
     ComposedQemuAttemptResourceGuard, ComposedQemuAttemptResourceGuardFactory,
     LinuxQemuAttemptHostResourceFactory, LinuxQemuAttemptHostResourceOwner,
     MAX_QEMU_ATTEMPT_GENERATION_NODES, QemuAttemptCancellationSignal, QemuAttemptGenerationLease,
     QemuAttemptGenerationResourceOwner, QemuAttemptHostResourceFactory,
     QemuAttemptHostResourceOwner, SharedQemuAttemptHostResourceFactory,
+    UnprivilegedAttemptHostResourceFactory, UnprivilegedAttemptHostResourceOwner,
 };
 pub use repository_admission::RepositoryAttemptAdmission;
 

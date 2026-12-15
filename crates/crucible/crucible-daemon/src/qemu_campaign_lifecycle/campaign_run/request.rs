@@ -31,7 +31,7 @@ pub struct GuardedDefaultCampaignRunRequest {
     pub(super) engine_build_id: String,
     pub(super) qemu_build_id: String,
     pub(super) lifecycle: ProductionVmLifecycleConfig,
-    pub(super) host: LinuxQemuAttemptHostConfig,
+    pub(super) host: QemuAttemptHostConfig,
     pub(super) resources: AttemptResourceLimits,
     pub(super) cancellation: ExecutionCancellation,
     pub(super) initial_schedule: Schedule,
@@ -55,7 +55,7 @@ impl GuardedDefaultCampaignRunRequest {
         engine_build_id: impl Into<String>,
         qemu_build_id: impl Into<String>,
         lifecycle: ProductionVmLifecycleConfig,
-        host: LinuxQemuAttemptHostConfig,
+        host: impl Into<QemuAttemptHostConfig>,
         resources: AttemptResourceLimits,
     ) -> Self {
         Self {
@@ -64,7 +64,7 @@ impl GuardedDefaultCampaignRunRequest {
             engine_build_id: engine_build_id.into(),
             qemu_build_id: qemu_build_id.into(),
             lifecycle,
-            host,
+            host: host.into(),
             resources,
             cancellation: ExecutionCancellation::default(),
             initial_schedule: Schedule::empty(),

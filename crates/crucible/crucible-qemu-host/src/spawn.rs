@@ -37,6 +37,7 @@ mod run_directory;
 
 mod contract;
 mod guarded_probe;
+mod landlock;
 mod unix_primitives;
 
 pub(crate) use control_delivery_trace::valid_control_delivery_row;
@@ -212,11 +213,20 @@ fn spawn_process_with_resources(
         // SAFETY: `getpid` has no preconditions.
         libc::getpid()
     };
+    let writable_scope = process_contract
+        .and_then(|contract| contract.landlock_rw_root.as_ref())
+        .unwrap_or(&run_directory.directory);
+    let landlock_ruleset = if process_contract.is_some() {
+        landlock::build_child_ruleset(Path::new(executable), args, writable_scope.as_fd())?
+    } else {
+        None
+    };
+    let landlock_ruleset_fd = landlock_ruleset.as_ref().map(AsRawFd::as_raw_fd);
     let process_contract = process_contract.map(|contract| ChildProcessContractRaw {
-        cgroup_procs: contract.cgroup_procs.as_raw_fd(),
+        cgroup_procs: contract.cgroup_procs.as_ref().map(AsRawFd::as_raw_fd),
         cancellation_event: contract.cancellation_event.as_raw_fd(),
         maximum_file_bytes: contract.maximum_writable_bytes,
-        credentials: contract.credentials,
+        credentials: contract.switch_credentials,
     });
     let pinned_run_directory = PreparedRunDirectoryRaw {
         directory: run_directory.directory.as_raw_fd(),
@@ -233,8 +243,9 @@ fn spawn_process_with_resources(
 
     // SAFETY: the closure only calls async-signal-safe syscalls between fork
     // and exec: `write`, `poll`, `setrlimit`, `openat`, `fstat`, `fchdir`, raw
-    // credential syscalls, `prctl`, `getppid`, `dup2`, and `close`. It captures
-    // only integers and raw descriptor numbers, not heap-owning Rust values.
+    // credential syscalls, `landlock_restrict_self`, `prctl`, `getppid`,
+    // `dup2`, and `close`. It captures only integers and raw descriptor
+    // numbers, not heap-owning Rust values.
     unsafe {
         command.pre_exec(move || {
             if let Some(contract) = process_contract {
@@ -244,15 +255,21 @@ fn spawn_process_with_resources(
             if let Some(credentials) = process_contract.and_then(|contract| contract.credentials) {
                 install_child_credentials(credentials)?;
             }
+            if let Some(ruleset_fd) = landlock_ruleset_fd {
+                landlock::restrict_self_in_pre_exec(ruleset_fd)?;
+            }
             install_child_process_contract(control_fd, shmem_fd, wake_fd, expected_parent_pid)?;
             install_guarded_launch_image_pins(vmstate_fd, overlay_fds)
         });
     }
 
-    process_parent::spawn_from_process_parent(command).map_err(|source| QemuSpawnError::Io {
-        operation: "spawn guarded QEMU child",
-        source,
-    })
+    let result =
+        process_parent::spawn_from_process_parent(command).map_err(|source| QemuSpawnError::Io {
+            operation: "spawn guarded QEMU child",
+            source,
+        });
+    drop(landlock_ruleset);
+    result
 }
 
 /// Constructs the actual child command with an empty inherited environment.

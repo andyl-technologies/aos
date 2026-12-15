@@ -703,11 +703,11 @@ impl QemuPreparedRunDirectory {
             operation: "inspect prepared root overlay",
             source: source.into(),
         })?;
-        if let Some(credentials) = self.child_credentials {
+        if let Some((user_id, group_id)) = self.child_credentials {
             fchown(
                 &destination,
-                Some(Uid::from_raw(credentials.user_id)),
-                Some(Gid::from_raw(credentials.group_id)),
+                Some(Uid::from_raw(user_id)),
+                Some(Gid::from_raw(group_id)),
             )
             .map_err(|source| QemuSpawnError::Io {
                 operation: "assign prepared root-overlay ownership",

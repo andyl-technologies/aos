@@ -15,9 +15,8 @@ use super::materialization::{
     PreparedRootOverlayMaterialization,
 };
 use super::{
-    AttemptResourceBinding, QemuChildCredentials, QemuChildProcessContract,
-    QemuGuardedExactRamInput, QemuSpawnError, invalid_input, validate_guarded_launch_requirements,
-    validate_guarded_launch_resources,
+    AttemptResourceBinding, QemuChildProcessContract, QemuGuardedExactRamInput, QemuSpawnError,
+    invalid_input, validate_guarded_launch_requirements, validate_guarded_launch_resources,
 };
 use crate::QemuLaunchCommand;
 use crate::launch::{
@@ -61,7 +60,7 @@ pub struct QemuPreparedRunDirectory {
     runtime_determinism_trace_identity: OnceLock<PinnedFileIdentity>,
     pub(super) launch_resources: crate::QemuLaunchResourceRequirements,
     pub(super) admitted_ceiling: (u32, u64, u64),
-    pub(super) child_credentials: Option<QemuChildCredentials>,
+    pub(super) child_credentials: Option<(libc::uid_t, libc::gid_t)>,
     pub(super) attempt_binding: Arc<AttemptResourceBinding>,
     pub(super) exact_device_state_materialization: PreparedDeviceStateMaterialization,
     pub(super) root_overlay_materialization: PreparedRootOverlayMaterialization,
@@ -81,7 +80,7 @@ struct AuthenticatedDiagnosticTrace {
     descriptor: OwnedFd,
     metadata: rustix::fs::Stat,
     identity: PinnedFileIdentity,
-    credentials: QemuChildCredentials,
+    credentials: (libc::uid_t, libc::gid_t),
     bytes: u64,
 }
 
@@ -213,7 +212,7 @@ impl QemuPreparedRunDirectory {
             runtime_determinism_trace_identity: OnceLock::new(),
             launch_resources: requirements,
             admitted_ceiling: contract.admitted_resource_ceiling(),
-            child_credentials: contract.credentials,
+            child_credentials: contract.peer_credentials,
             attempt_binding: Arc::clone(&contract.attempt_binding),
             exact_device_state_materialization: PreparedDeviceStateMaterialization::Provisioned,
             exact_checkpoint_materialization: PreparedExactCheckpointMaterialization::Absent,
@@ -236,7 +235,7 @@ impl QemuPreparedRunDirectory {
                 path: self.path.clone(),
             });
         }
-        let credentials = self.child_credentials.ok_or_else(|| {
+        let (user_id, group_id) = self.child_credentials.ok_or_else(|| {
             invalid_input(
                 "bind child-owned QEMU socket",
                 "prepared run directory has no admitted child credentials",
@@ -245,22 +244,18 @@ impl QemuPreparedRunDirectory {
         let listener = crate::unix_socket_path::bind_child_owned_at(
             self.directory.as_fd(),
             file_name,
-            credentials.user_id,
-            credentials.group_id,
+            user_id,
+            group_id,
         )
         .map_err(|source| QemuSpawnError::Io {
             operation: "bind child-owned QEMU socket",
             source,
         })?;
-        crate::unix_socket_path::ExpectedPeerUnixListener::for_child(
-            listener,
-            credentials.user_id,
-            credentials.group_id,
-        )
-        .map_err(|source| QemuSpawnError::Io {
-            operation: "configure child-owned QEMU socket listener",
-            source,
-        })
+        crate::unix_socket_path::ExpectedPeerUnixListener::for_child(listener, user_id, group_id)
+            .map_err(|source| QemuSpawnError::Io {
+                operation: "configure child-owned QEMU socket listener",
+                source,
+            })
     }
 
     /// Returns the original run-directory path for diagnostics only.
@@ -295,7 +290,7 @@ impl QemuPreparedRunDirectory {
         identity: &OnceLock<PinnedFileIdentity>,
     ) -> Result<(), QemuSpawnError> {
         self.revalidate_identity()?;
-        let credentials = self.child_credentials.ok_or_else(|| {
+        let (user_id, group_id) = self.child_credentials.ok_or_else(|| {
             invalid_input(
                 "prepare fixed diagnostic trace",
                 "prepared run directory has no admitted child credentials",
@@ -317,8 +312,8 @@ impl QemuPreparedRunDirectory {
         })?;
         fchown(
             &trace,
-            Some(rustix::process::Uid::from_raw(credentials.user_id)),
-            Some(rustix::process::Gid::from_raw(credentials.group_id)),
+            Some(rustix::process::Uid::from_raw(user_id)),
+            Some(rustix::process::Gid::from_raw(group_id)),
         )
         .map_err(|source| QemuSpawnError::Io {
             operation: "assign fixed diagnostic trace ownership",
@@ -756,7 +751,7 @@ impl QemuPreparedRunDirectory {
         file_name: &'static str,
         expected_identity: PinnedFileIdentity,
         expected_size: i64,
-        credentials: QemuChildCredentials,
+        credentials: (libc::uid_t, libc::gid_t),
     ) -> Result<(), QemuSpawnError> {
         let named = openat(
             &self.directory,
@@ -1358,7 +1353,7 @@ pub(crate) fn valid_rr_control_boundary_row(row: &str) -> bool {
 fn validate_diagnostic_trace_metadata(
     file_name: &'static str,
     metadata: &rustix::fs::Stat,
-    credentials: QemuChildCredentials,
+    (user_id, group_id): (libc::uid_t, libc::gid_t),
 ) -> Result<(), QemuSpawnError> {
     let mode = metadata.st_mode & 0o7777;
 
@@ -1366,8 +1361,8 @@ fn validate_diagnostic_trace_metadata(
 
     if FileType::from_raw_mode(metadata.st_mode) != FileType::RegularFile
         || links != 1
-        || metadata.st_uid != credentials.user_id
-        || metadata.st_gid != credentials.group_id
+        || metadata.st_uid != user_id
+        || metadata.st_gid != group_id
         || mode != 0o600
     {
         return Err(QemuSpawnError::DiagnosticTraceMetadata {

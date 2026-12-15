@@ -19,8 +19,9 @@ use super::*;
 /// to another attempt with equal numeric limits.
 #[derive(Debug)]
 pub struct QemuChildProcessContract {
+    pub(super) isolation_mode: crate::AttemptIsolationMode,
     pub(super) cgroup_directory: Option<OwnedFd>,
-    pub(super) cgroup_procs: OwnedFd,
+    pub(super) cgroup_procs: Option<OwnedFd>,
     pub(super) cancellation_event: OwnedFd,
     /// Attempt-wide sticky cancellation that mints per-node eventfds; absent
     /// only for unvalidated test contracts.
@@ -28,7 +29,12 @@ pub struct QemuChildProcessContract {
     pub(super) maximum_vcpus: u32,
     pub(super) maximum_resident_bytes: u64,
     pub(super) maximum_writable_bytes: u64,
-    pub(super) credentials: Option<QemuChildCredentials>,
+    pub(super) switch_credentials: Option<QemuChildCredentials>,
+    pub(super) peer_credentials: Option<(libc::uid_t, libc::gid_t)>,
+    /// Optional private `0o700` attempt-root directory pinned for Landlock
+    /// writable scope so hot-fork children can adopt sibling generation dirs
+    /// while remaining confined to the attempt root.
+    pub(super) landlock_rw_root: Option<OwnedFd>,
     pub(super) attempt_binding: Arc<AttemptResourceBinding>,
     pub(super) exact_checkpoint_root: Option<crucible_engine::ContentHash>,
 }
@@ -162,6 +168,12 @@ pub(super) fn current_supplementary_groups() -> Result<Vec<libc::gid_t>, QemuSpa
 }
 
 impl QemuChildProcessContract {
+    /// Returns the host isolation mode bound to this contract.
+    #[must_use]
+    pub const fn isolation_mode(&self) -> crate::AttemptIsolationMode {
+        self.isolation_mode
+    }
+
     /// Duplicates the sticky cancellation event for one bounded QMP operation.
     ///
     /// The returned descriptor observes the same eventfd counter as the child
@@ -205,7 +217,9 @@ impl QemuChildProcessContract {
             })?;
         let cgroup_procs = self
             .cgroup_procs
-            .try_clone()
+            .as_ref()
+            .map(OwnedFd::try_clone)
+            .transpose()
             .map_err(|source| QemuSpawnError::Io {
                 operation: "duplicate generation cgroup.procs descriptor",
                 source,
@@ -217,8 +231,18 @@ impl QemuChildProcessContract {
                     operation: "duplicate generation cancellation eventfd",
                     source,
                 })?;
+        let landlock_rw_root = self
+            .landlock_rw_root
+            .as_ref()
+            .map(OwnedFd::try_clone)
+            .transpose()
+            .map_err(|source| QemuSpawnError::Io {
+                operation: "duplicate generation Landlock writable root",
+                source,
+            })?;
 
         Ok(Self {
+            isolation_mode: self.isolation_mode,
             cgroup_directory,
             cgroup_procs,
             cancellation_event,
@@ -226,7 +250,9 @@ impl QemuChildProcessContract {
             maximum_vcpus: self.maximum_vcpus,
             maximum_resident_bytes: self.maximum_resident_bytes,
             maximum_writable_bytes: self.maximum_writable_bytes,
-            credentials: self.credentials,
+            switch_credentials: self.switch_credentials,
+            peer_credentials: self.peer_credentials,
+            landlock_rw_root,
             attempt_binding: Arc::clone(&self.attempt_binding),
             exact_checkpoint_root: self.exact_checkpoint_root,
         })
@@ -285,7 +311,7 @@ impl QemuChildProcessContract {
         )
     }
 
-    /// Builds one child-side containment and credential contract.
+    /// Builds one guarded child-side containment and credential contract.
     ///
     /// # Errors
     ///
@@ -303,17 +329,86 @@ impl QemuChildProcessContract {
         validate_cgroup_procs_fd(&cgroup_procs)?;
         validate_cancellation_eventfd(cancellation_event.as_raw_fd())?;
         Ok(Self {
+            isolation_mode: crate::AttemptIsolationMode::Guarded,
             cgroup_directory: Some(cgroup_directory),
-            cgroup_procs,
+            cgroup_procs: Some(cgroup_procs),
             cancellation_event,
             cancellation_fanout: None,
             maximum_vcpus: cgroup_limits.maximum_vcpus(),
             maximum_resident_bytes: cgroup_limits.maximum_resident_bytes(),
             maximum_writable_bytes,
-            credentials: Some(credentials),
+            switch_credentials: Some(credentials),
+            peer_credentials: Some((credentials.user_id, credentials.group_id)),
+            landlock_rw_root: None,
             attempt_binding: Arc::new(AttemptResourceBinding),
             exact_checkpoint_root,
         })
+    }
+
+    /// Builds one strictly non-root child process contract.
+    ///
+    /// Enforces `cgroup_directory.is_some() == cgroup_procs.is_some()`, never
+    /// installs UID/GID transition credentials, and authenticates Unix socket
+    /// peers against the supervisor's effective `(euid, egid)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuSpawnError`] when resource ceilings are zero, optional
+    /// cgroup descriptors are half-present or invalid, or the cancellation
+    /// eventfd is invalid.
+    pub(crate) fn new_unprivileged(
+        cgroup_directory: Option<OwnedFd>,
+        cgroup_procs: Option<OwnedFd>,
+        cancellation_event: OwnedFd,
+        maximum_vcpus: u32,
+        maximum_resident_bytes: u64,
+        maximum_writable_bytes: u64,
+        exact_checkpoint_root: Option<crucible_engine::ContentHash>,
+    ) -> Result<Self, QemuSpawnError> {
+        if maximum_vcpus == 0 || maximum_resident_bytes == 0 || maximum_writable_bytes == 0 {
+            return Err(invalid_input(
+                "validate unprivileged child process contract",
+                "unprivileged resource ceilings must be nonzero",
+            ));
+        }
+        if cgroup_directory.is_some() != cgroup_procs.is_some() {
+            return Err(invalid_input(
+                "validate unprivileged child process contract",
+                "cgroup directory and cgroup.procs descriptors must either both be present or both be absent",
+            ));
+        }
+        if let Some(dir) = cgroup_directory.as_ref() {
+            validate_cgroup_directory_fd(dir)?;
+        }
+        if let Some(procs) = cgroup_procs.as_ref() {
+            validate_cgroup_procs_fd(procs)?;
+        }
+        validate_cancellation_eventfd(cancellation_event.as_raw_fd())?;
+
+        let peer_uid = rustix::process::geteuid().as_raw();
+        let peer_gid = rustix::process::getegid().as_raw();
+        Ok(Self {
+            isolation_mode: crate::AttemptIsolationMode::Unprivileged,
+            cgroup_directory,
+            cgroup_procs,
+            cancellation_event,
+            cancellation_fanout: None,
+            maximum_vcpus,
+            maximum_resident_bytes,
+            maximum_writable_bytes,
+            switch_credentials: None,
+            peer_credentials: Some((peer_uid, peer_gid)),
+            landlock_rw_root: None,
+            attempt_binding: Arc::new(AttemptResourceBinding),
+            exact_checkpoint_root,
+        })
+    }
+
+    /// Pins a private `0o700` attempt root as the Landlock writable scope.
+    #[must_use]
+    pub(crate) fn with_landlock_rw_root(mut self, root: OwnedFd) -> Self {
+        self.landlock_rw_root = Some(root);
+        self
     }
 
     /// Binds the attempt cancellation that mints per-node eventfds.
@@ -409,14 +504,17 @@ impl QemuChildProcessContract {
         exact_checkpoint_root: Option<crucible_engine::ContentHash>,
     ) -> Self {
         Self {
+            isolation_mode: crate::AttemptIsolationMode::Guarded,
             cgroup_directory: None,
-            cgroup_procs,
+            cgroup_procs: Some(cgroup_procs),
             cancellation_event,
             cancellation_fanout: None,
             maximum_vcpus,
             maximum_resident_bytes,
             maximum_writable_bytes,
-            credentials: None,
+            switch_credentials: None,
+            peer_credentials: None,
+            landlock_rw_root: None,
             attempt_binding: Arc::new(AttemptResourceBinding),
             exact_checkpoint_root,
         }
@@ -439,14 +537,17 @@ impl QemuChildProcessContract {
         maximum_writable_bytes: u64,
     ) -> Self {
         Self {
+            isolation_mode: crate::AttemptIsolationMode::Guarded,
             cgroup_directory: Some(cgroup_directory),
-            cgroup_procs,
+            cgroup_procs: Some(cgroup_procs),
             cancellation_event,
             cancellation_fanout: None,
             maximum_vcpus,
             maximum_resident_bytes,
             maximum_writable_bytes,
-            credentials: None,
+            switch_credentials: None,
+            peer_credentials: None,
+            landlock_rw_root: None,
             attempt_binding: Arc::new(AttemptResourceBinding),
             exact_checkpoint_root: None,
         }
@@ -464,7 +565,7 @@ impl QemuChildProcessContract {
                 operation: "duplicate hot-fork cgroup directory",
                 source: io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "test-only process contract has no cgroup directory",
+                    "process contract has no cgroup directory",
                 ),
             })?
             .try_clone()
@@ -474,6 +575,14 @@ impl QemuChildProcessContract {
             })?;
         let cgroup_procs = self
             .cgroup_procs
+            .as_ref()
+            .ok_or_else(|| QemuSpawnError::Io {
+                operation: "duplicate hot-fork cgroup.procs descriptor",
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "process contract has no cgroup.procs descriptor",
+                ),
+            })?
             .try_clone()
             .map_err(|source| QemuSpawnError::Io {
                 operation: "duplicate hot-fork cgroup.procs descriptor",

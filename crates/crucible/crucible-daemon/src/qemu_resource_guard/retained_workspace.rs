@@ -10,21 +10,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crucible_campaign::AttemptResourceLimits;
 use crucible_qemu_host::{
-    LinuxQemuAttemptHostConfig, QemuChildProcessContract, QemuLaunchResourceRequirements,
-    QemuNodeChild, QemuPreparedRunDirectory, QemuVmRealizationError,
+    QemuAttemptHostConfig, QemuChildProcessContract, QemuLaunchResourceRequirements, QemuNodeChild,
+    QemuPreparedRunDirectory, QemuVmRealizationError,
 };
 
 use super::SelectedExactCheckpointRoot;
 use super::{
-    LinuxQemuAttemptHostResourceFactory, LinuxQemuAttemptHostResourceOwner,
-    QemuAttemptSelectedHostResourceFactory,
+    AttemptHostResourceFactory, AttemptHostResourceOwner, QemuAttemptSelectedHostResourceFactory,
 };
 use crate::crucible_qemu_session::QemuAttemptResourceGuardBeginFailure;
 use crate::{QemuAttemptHostResourceFactory, QemuAttemptHostResourceOwner};
 
-/// Linux workspace retained by a prepared portable observation resume.
-pub(crate) type RetainedLinuxQemuAttemptWorkspace =
-    RetainedQemuAttemptWorkspace<LinuxQemuAttemptHostResourceOwner>;
+/// Unified attempt workspace retained by a prepared portable observation resume.
+pub(crate) type RetainedAttemptWorkspace = RetainedQemuAttemptWorkspace<AttemptHostResourceOwner>;
 
 /// One host owner retained across sequential observation execution phases.
 pub(crate) struct RetainedQemuAttemptWorkspace<H>
@@ -44,15 +42,15 @@ where
     lease_active: bool,
 }
 
-impl RetainedQemuAttemptWorkspace<LinuxQemuAttemptHostResourceOwner> {
-    /// Allocates and seals one aggregate Linux request workspace.
+impl RetainedQemuAttemptWorkspace<AttemptHostResourceOwner> {
+    /// Allocates and seals one aggregate request workspace under `config`.
     pub(crate) fn allocate(
-        config: LinuxQemuAttemptHostConfig,
+        config: impl Into<QemuAttemptHostConfig>,
         resources: AttemptResourceLimits,
     ) -> Result<Self, QemuVmRealizationError> {
-        let mut factory = LinuxQemuAttemptHostResourceFactory::open(config)?;
+        let mut factory = AttemptHostResourceFactory::open(config)?;
         let mut owner = factory.begin(resources)?;
-        let path = owner.host.seal_supervisor_workspace()?;
+        let path = owner.seal_supervisor_workspace()?;
 
         Ok(Self::from_owner(owner, path))
     }

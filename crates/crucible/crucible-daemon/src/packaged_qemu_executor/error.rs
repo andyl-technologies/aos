@@ -60,6 +60,9 @@ pub enum PackagedQemuExecutorError {
     /// Initial-runner construction disagreed with the configured hot-fork policy.
     #[error("packaged hot-fork policy and constructed source owner disagree")]
     HotForkCompositionMismatch,
+    /// Hot-fork retained sources were requested under an unprivileged attempt host.
+    #[error("packaged QEMU hot-fork execution currently requires guarded host isolation")]
+    HotForkRequiresGuardedHost,
     /// Campaign or lineage authentication failed.
     #[error(transparent)]
     Repository(#[from] CampaignRepositoryError),

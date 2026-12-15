@@ -4,7 +4,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) struct ChildProcessContractRaw {
-    pub(in crate::spawn) cgroup_procs: RawFd,
+    pub(in crate::spawn) cgroup_procs: Option<RawFd>,
     pub(in crate::spawn) cancellation_event: RawFd,
     pub(in crate::spawn) maximum_file_bytes: u64,
     pub(in crate::spawn) credentials: Option<QemuChildCredentials>,
@@ -89,20 +89,22 @@ pub(super) fn install_guarded_launch_image_pins(
 pub(super) fn install_attempt_process_contract(
     contract: ChildProcessContractRaw,
 ) -> io::Result<()> {
-    let attached = unsafe {
-        // SAFETY: `cgroup_procs` is a live descriptor supplied by the parent,
-        // and the static two-byte buffer remains valid for the syscall.
-        libc::write(
-            contract.cgroup_procs,
-            CGROUP_ATTACH_SELF.as_ptr().cast(),
-            CGROUP_ATTACH_SELF.len(),
-        )
-    };
-    if attached < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if attached != 2 {
-        return Err(io::Error::from_raw_os_error(libc::EIO));
+    if let Some(cgroup_procs) = contract.cgroup_procs {
+        let attached = unsafe {
+            // SAFETY: `cgroup_procs` is a live descriptor supplied by the parent,
+            // and the static two-byte buffer remains valid for the syscall.
+            libc::write(
+                cgroup_procs,
+                CGROUP_ATTACH_SELF.as_ptr().cast(),
+                CGROUP_ATTACH_SELF.len(),
+            )
+        };
+        if attached < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if attached != 2 {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
     }
 
     let mut cancellation = libc::pollfd {
@@ -137,6 +139,23 @@ pub(super) fn install_attempt_process_contract(
     if limited != 0 {
         return Err(io::Error::last_os_error());
     }
+
+    // Prevent guest memory core dumps without setting PR_SET_DUMPABLE(0),
+    // which on Linux turns `/proc/<pid>/*` into root:root and breaks same-UID
+    // `/proc/<pid>/exe` and `/proc/<pid>/cwd` verification in unprivileged mode.
+    let core_limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let core_limited = unsafe {
+        // SAFETY: `core_limit` is initialized and `setrlimit` copies it during
+        // this async-signal-safe syscall.
+        libc::setrlimit(libc::RLIMIT_CORE, &core_limit)
+    };
+    if core_limited != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
     let no_new_privileges = unsafe {
         // SAFETY: PR_SET_NO_NEW_PRIVS takes scalar arguments and permanently
         // prevents this child from regaining privilege across exec.
