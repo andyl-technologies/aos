@@ -166,8 +166,11 @@ pub(crate) fn live_qemu_artifact_evidence_from_run(
         budget_timed_out: report.budget_timed_out,
         max_virtual_time_ticks: recipe.max_virtual_time_ticks,
         max_quanta: recipe.max_quanta,
-        run_ceiling_ticks: Some(scenario_run_ceiling_ticks(scenario)),
-        lifecycle_quantum_budget: Some(PRODUCTION_CLI_QUANTUM_BUDGET),
+        run_ceiling_ticks: Some(resolved_run_ceiling_ticks(
+            scenario,
+            recipe.max_virtual_time_ticks,
+        )),
+        lifecycle_quantum_budget: Some(resolved_quantum_budget(recipe.max_quanta)),
         coverage: recipe.coverage,
         fingerprint_scope,
         branch: recipe.branch,

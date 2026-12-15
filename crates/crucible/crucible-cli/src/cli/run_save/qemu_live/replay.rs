@@ -112,12 +112,22 @@ pub(crate) fn run_live_qemu_artifact_replay(
         config = config
             .with_formal_sink(Arc::clone(shared_sink) as Arc<dyn crucible_engine::FormalEventSink>);
     }
-    if let Some(run_ceiling_ticks) = contract.run_ceiling_ticks {
-        config = config.with_run_ceiling_ticks(run_ceiling_ticks);
-    }
-    if let Some(quantum_budget) = contract.lifecycle_quantum_budget {
-        config = config.with_quantum_budget(quantum_budget);
-    }
+    let run_ceiling_ticks = match contract.run_ceiling_ticks {
+        Some(recorded) => match contract.max_virtual_time_ticks {
+            Some(deadline) => recorded.max(deadline.saturating_add(1)),
+            None => recorded,
+        },
+        None => resolved_run_ceiling_ticks(&scenario, contract.max_virtual_time_ticks),
+    };
+    config = config.with_run_ceiling_ticks(run_ceiling_ticks);
+    let quantum_budget = match contract.lifecycle_quantum_budget {
+        Some(recorded) => match contract.max_quanta {
+            Some(requested) => recorded.max(requested),
+            None => recorded,
+        },
+        None => resolved_quantum_budget(contract.max_quanta),
+    };
+    config = config.with_quantum_budget(quantum_budget);
     if let Some(lifecycle_artifacts) = resources.lifecycle_artifacts {
         config = config
             .with_world_artifacts(lifecycle_artifacts.clone())

@@ -281,7 +281,7 @@ pub(crate) fn run_local_qemu_verify_workflow(
         run_plan.collect_execution_fingerprints = false;
         let (lifecycle, preemption_evidence) = verify_qemu_lifecycle_config(
             backend,
-            seeded_scenario.scenario_form(),
+            &run_plan,
             reduction.host_profile,
             &verify_plan.store_root,
             &verify_plan.artifact_dir,
@@ -424,9 +424,35 @@ pub(crate) fn scenario_run_ceiling_ticks(scenario: &crucible_engine::ScenarioDef
     }
 }
 
+/// Computes the virtual-time run ceiling for a live QEMU lifecycle session.
+///
+/// Covers every authored coordinate in `scenario`, never below
+/// [`PRODUCTION_CLI_RUN_CEILING_TICKS`]. When an explicit virtual-time deadline
+/// is configured, the ceiling is strictly above that deadline (saturating at
+/// `u64::MAX`) so a requested `VirtualTime` or `PolicyTimeout` stop fires
+/// before `SingleScheduler::reached_time_limit()`.
+pub(crate) fn resolved_run_ceiling_ticks(
+    scenario: &crucible_engine::ScenarioDefForm,
+    max_virtual_time_ticks: Option<u64>,
+) -> u64 {
+    let base = scenario_run_ceiling_ticks(scenario);
+    match max_virtual_time_ticks {
+        Some(deadline) => base.max(deadline.saturating_add(1)),
+        None => base,
+    }
+}
+
+/// Computes the scheduler quantum budget for a live QEMU lifecycle session,
+/// never below [`PRODUCTION_CLI_QUANTUM_BUDGET`].
+pub(crate) fn resolved_quantum_budget(max_quanta: Option<u64>) -> u64 {
+    max_quanta
+        .unwrap_or(PRODUCTION_CLI_QUANTUM_BUDGET)
+        .max(PRODUCTION_CLI_QUANTUM_BUDGET)
+}
+
 fn verify_qemu_lifecycle_config(
     backend: &ResolvedLocalBackend,
-    scenario: &crucible_engine::ScenarioDefForm,
+    run_plan: &RunInvocationPlan,
     profile: VerifyHostProfile,
     store_root: &Path,
     artifact_dir: &Path,
@@ -450,7 +476,11 @@ fn verify_qemu_lifecycle_config(
     );
     let default_run_state = default_run_state_root(artifact_dir)?;
     let mut config = production_qemu_lifecycle_config(backend, guest_assets, &default_run_state)?
-        .with_run_ceiling_ticks(scenario_run_ceiling_ticks(scenario))
+        .with_run_ceiling_ticks(resolved_run_ceiling_ticks(
+            run_plan.scenario.scenario_form(),
+            run_plan.max_virtual_time_ticks,
+        ))
+        .with_quantum_budget(resolved_quantum_budget(run_plan.max_quanta))
         .with_maximum_host_workers(profile.executor_workers)
         .with_world_artifacts(artifacts.clone())
         .with_signal_artifacts(artifacts);

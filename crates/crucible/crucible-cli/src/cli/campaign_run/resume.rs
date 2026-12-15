@@ -97,6 +97,21 @@ pub(crate) fn run_local_qemu_campaign_resume_workflow(
     }
 }
 
+pub(super) fn resolved_resume_run_ceiling_ticks(
+    resume_plan: &ResumeInvocationPlan,
+    evidence: &ResumeHandleEvidence,
+) -> u64 {
+    let checkpoint_floor = evidence
+        .checkpoint
+        .virtual_time
+        .ticks
+        .saturating_add(PRODUCTION_CLI_RUN_CEILING_TICKS);
+    let requested_deadline = resume_plan
+        .max_virtual_time_ticks
+        .map(|deadline| deadline.max(evidence.checkpoint.virtual_time.ticks));
+    resolved_run_ceiling_ticks(&evidence.scenario_form, requested_deadline).max(checkpoint_floor)
+}
+
 pub(super) fn run_local_qemu_direct_exact_resume_workflow(
     backend: &ResolvedLocalBackend,
     resume_plan: &ResumeInvocationPlan,
@@ -111,6 +126,7 @@ pub(super) fn run_local_qemu_direct_exact_resume_workflow(
     let default_run_state = default_run_state_root(&resume_plan.artifact_dir)?;
     let lifecycle =
         production_qemu_lifecycle_config(backend, &resume_plan.guest_assets, &default_run_state)?
+            .with_run_ceiling_ticks(resolved_resume_run_ceiling_ticks(resume_plan, evidence))
             .with_world_artifacts(Arc::clone(&artifacts))
             .with_signal_artifacts(artifacts);
     let resumed_loop = crucible_daemon::build_guarded_resumed_qemu_session(
@@ -163,6 +179,7 @@ pub(super) fn run_local_qemu_interactive_fallback_resume_workflow(
         &resume_plan.guest_assets,
         &deployment.run_state_root,
     )?
+    .with_run_ceiling_ticks(resolved_resume_run_ceiling_ticks(resume_plan, evidence))
     .with_world_artifacts(Arc::clone(&artifacts))
     .with_signal_artifacts(artifacts);
     let checkpoint_directory = tempfile::Builder::new()
@@ -266,6 +283,7 @@ pub(super) fn run_local_qemu_campaign_continuation_workflow(
         &resume_plan.guest_assets,
         &deployment.run_state_root,
     )?
+    .with_run_ceiling_ticks(resolved_resume_run_ceiling_ticks(resume_plan, evidence))
     .with_world_artifacts(Arc::clone(&artifacts))
     .with_signal_artifacts(artifacts);
     let final_stop = guarded_resume_stop(resume_plan, evidence)?;

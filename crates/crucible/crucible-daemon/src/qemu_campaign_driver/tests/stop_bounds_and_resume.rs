@@ -1084,3 +1084,106 @@ fn time_limit_no_progress_quantum_stops_immediately_instead_of_spinning() {
     assert_eq!(pending.terminal_at.ticks, 16_000);
     assert!(matches!(pending.stop, ModeledStop::TerminalPassed));
 }
+
+#[test]
+fn time_limit_no_progress_under_non_terminal_execute_seals_modeled_timeout() {
+    let input = input(StopCondition::NextChoice);
+    let configuration = starting_configuration(&input);
+    let mut lifecycle = TimeLimitQuiescentLifecycle {
+        configuration,
+        limit_ticks: 16_000,
+        frontier_ticks: 0,
+        completed_quanta: 0,
+        drives: 0,
+    };
+    let large_budget_context = AttemptExecutionContext::new(
+        AttemptResourceLimits::new(1, 1024 * 1024, 0, 10_000).expect("resource limits"),
+        ExecutionRetentionIntent::Discard,
+        ExecutionCancellation::default(),
+        ExecutionCheckpointRequest::default(),
+        crucible_campaign::AttemptRetentionPolicyDisposition::Disabled,
+    );
+
+    let pending = expect_observation(
+        drive_modeled_attempt(
+            &mut lifecycle,
+            &input,
+            &large_budget_context,
+            QemuFreshStartMaterialization::genesis(),
+        )
+        .expect("non-terminal execute should seal a modeled virtual-time timeout"),
+    );
+
+    assert_eq!(lifecycle.drives, 2);
+    assert_eq!(pending.completed_quanta, 1);
+    assert_eq!(pending.terminal_at.ticks, 16_000);
+    assert!(matches!(
+        pending.stop,
+        ModeledStop::ModeledTimeout(ref reason) if reason == "virtual-time"
+    ));
+
+    let candidate = prepared_semantic_observation(
+        QemuFreshModeledDriver::new()
+            .seal(pending, Vec::new())
+            .expect("seal virtual-time modeled timeout"),
+    );
+    assert_eq!(
+        candidate.observation().stop(),
+        &StopOutcome::ModeledTimeout(String::from("virtual-time"))
+    );
+}
+
+#[test]
+fn time_limit_no_progress_during_savepoint_capture_fails_closed() {
+    let input = input(StopCondition::NamedBoundary(String::from("never-reached")));
+    let configuration = starting_configuration(&input);
+    let mut lifecycle = TimeLimitQuiescentLifecycle {
+        configuration,
+        limit_ticks: 16_000,
+        frontier_ticks: 0,
+        completed_quanta: 0,
+        drives: 0,
+    };
+    let savepoint_context = AttemptExecutionContext::new(
+        AttemptResourceLimits::new(1, 1024 * 1024, 0, 10_000).expect("resource limits"),
+        ExecutionRetentionIntent::RetainAlways,
+        ExecutionCancellation::default(),
+        ExecutionCheckpointRequest::default(),
+        crucible_campaign::AttemptRetentionPolicyDisposition::Disabled,
+    )
+    .with_start_mode(AttemptStartMode::SavepointCapture {
+        request: CampaignFactId::parse(&format!(
+            "crucible.campaign.fact@{}",
+            ContentId::for_bytes(
+                ObjectKind::CampaignFact,
+                crucible_campaign::CampaignRecordKind::Fact.schema_version(),
+                b"time-limit-capture-request",
+            )
+        ))
+        .expect("capture request ID"),
+        configuration: ConfigurationArtifactId::parse(&format!(
+            "crucible.campaign.configuration-artifact@{}",
+            ContentId::for_bytes(
+                ObjectKind::Configuration,
+                1,
+                b"time-limit-capture-configuration",
+            )
+        ))
+        .expect("configuration artifact ID"),
+    });
+
+    let error = drive_modeled_attempt(
+        &mut lifecycle,
+        &input,
+        &savepoint_context,
+        QemuFreshStartMaterialization::genesis(),
+    )
+    .expect_err("savepoint capture reaching time limit must fail closed");
+
+    assert!(matches!(
+        error,
+        AttemptWorkerFailure::Terminal(QemuFreshModeledDriverError::Scheduler(
+            SchedulerError::BoundaryViolation { ref message }
+        )) if message.contains("scheduler reached virtual time limit")
+    ));
+}

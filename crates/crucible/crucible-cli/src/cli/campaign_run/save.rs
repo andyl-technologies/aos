@@ -45,18 +45,7 @@ pub(in super::super) fn run_local_qemu_campaign_save_workflow(
     let checkpoint_root = resolve_save_checkpoint_store_root(save_plan);
     let checkpoints =
         open_durable_exact_checkpoint_store(&checkpoint_root, resources.maximum_disk_bytes())?;
-    let mut lifecycle = production_qemu_lifecycle_config(
-        backend,
-        &run_plan.guest_assets,
-        &deployment.run_state_root,
-    )?;
-    if let Some(store_root) = &run_plan.save_store_root {
-        let artifacts: Arc<dyn crucible_engine::DagStore> =
-            Arc::new(crucible_engine::LocalDagStore::new(store_root));
-        lifecycle = lifecycle
-            .with_world_artifacts(Arc::clone(&artifacts))
-            .with_signal_artifacts(artifacts);
-    }
+    let lifecycle = run_qemu_lifecycle_config(backend, run_plan, &deployment.run_state_root)?;
     let scenario = run_plan.scenario.scenario_form().clone();
     let seed = run_plan
         .request_seed

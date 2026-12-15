@@ -198,7 +198,12 @@ pub(super) fn build_daemon_production_qemu_session(
     )?;
     let (isolated_root, retention) =
         allocate_isolated_session_run_state_root(base_config.run_state_root())?;
-    let session_config = base_config.with_run_state_root(isolated_root);
+    let run_ceiling = base_config
+        .run_ceiling_ticks()
+        .max(scenario_run_ceiling_ticks(source));
+    let session_config = base_config
+        .with_run_state_root(isolated_root)
+        .with_run_ceiling_ticks(run_ceiling);
     let loop_instance = crucible_daemon::build_guarded_interactive_qemu_session(
         scenario,
         source,
