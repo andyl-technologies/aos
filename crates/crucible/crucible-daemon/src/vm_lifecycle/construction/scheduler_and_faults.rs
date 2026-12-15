@@ -63,7 +63,7 @@ pub(super) fn wire_scheduler_and_faults(
     scenario: &ScenarioDef,
     source: &ScenarioDefForm,
     config: &ProductionVmLifecycleConfig,
-    basis: &mut PreparedConstructionBasis<'_>,
+    basis: &mut PreparedConstructionBasis,
     assembled: &mut AssembledNodes,
     hot_fork_restore: &mut Option<ProductionVmHotForkRestore>,
 ) -> Result<WiredSchedulerAndFaults, LifecycleApiError> {
@@ -238,7 +238,7 @@ fn build_or_restore_scheduler(
     scenario: &ScenarioDef,
     source: &ScenarioDefForm,
     config: &ProductionVmLifecycleConfig,
-    basis: &PreparedConstructionBasis<'_>,
+    basis: &PreparedConstructionBasis,
     assembled: &AssembledNodes,
     hot_fork_restore: &mut Option<ProductionVmHotForkRestore>,
 ) -> Result<SingleScheduler, LifecycleApiError> {
@@ -374,7 +374,7 @@ type PreparedSignalArtifacts = (
 fn prepare_signal_artifacts(
     signal_plan: &crucible_engine::model::FaultSignalPlan,
     config: &ProductionVmLifecycleConfig,
-    basis: &PreparedConstructionBasis<'_>,
+    basis: &PreparedConstructionBasis,
     is_hot_fork: bool,
 ) -> Result<PreparedSignalArtifacts, LifecycleApiError> {
     if signal_plan.programs().is_empty() {
@@ -424,11 +424,11 @@ type RestoredFaultRuntime = (
     VirtualTime,
 );
 
-struct FaultRuntimeBuildInput<'a, 'b> {
+struct FaultRuntimeBuildInput<'a> {
     scenario: &'a ScenarioDef,
     source: &'a ScenarioDefForm,
     config: &'a ProductionVmLifecycleConfig,
-    basis: &'a mut PreparedConstructionBasis<'b>,
+    basis: &'a mut PreparedConstructionBasis,
     backends: &'a mut QemuNodeSet,
     scheduler: &'a mut SingleScheduler,
     signal_plan: crucible_engine::model::FaultSignalPlan,
@@ -438,7 +438,7 @@ struct FaultRuntimeBuildInput<'a, 'b> {
 }
 
 fn build_or_restore_fault_runtime(
-    input: FaultRuntimeBuildInput<'_, '_>,
+    input: FaultRuntimeBuildInput<'_>,
 ) -> Result<RestoredFaultRuntime, LifecycleApiError> {
     let FaultRuntimeBuildInput {
         scenario,

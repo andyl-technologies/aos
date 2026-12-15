@@ -74,11 +74,11 @@ impl DagStore for PrehydratedDagStore {
 
 /// Validated pre-launch construction context transferred to node assembly and
 /// scheduler wiring.
-pub(super) struct PreparedConstructionBasis<'a> {
+pub(super) struct PreparedConstructionBasis {
     pub(super) restore_checkpoint: Option<ProductionVmExactCheckpointSet>,
     pub(super) host_fault_manifests: HostFaultAdapterManifests,
     pub(super) checkpoint_dag: Arc<dyn DagStore>,
-    pub(super) selected_initrds: Vec<Option<&'a Path>>,
+    pub(super) resolved_guest_assets: Vec<ResolvedVmGuestAssets>,
     pub(super) cold_branches: Vec<ProductionVmBranchConfig>,
     pub(super) bounded_scheduler_preemption:
         Option<crucible_qemu_host::BoundedSchedulerPreemptionEvidenceClaim>,
@@ -95,13 +95,13 @@ pub(super) struct PreparedConstructionBasis<'a> {
 /// Validates every pre-launch configuration invariant, hydrates checkpoint
 /// event-log dependencies, and allocates run-scoped host directories and RAM
 /// permits.
-pub(super) fn prepare_construction_basis<'a>(
+pub(super) fn prepare_construction_basis(
     scenario: &ScenarioDef,
-    source: &'a ScenarioDefForm,
-    config: &'a ProductionVmLifecycleConfig,
+    source: &ScenarioDefForm,
+    config: &ProductionVmLifecycleConfig,
     mut restore_checkpoint: Option<ProductionVmExactCheckpointSet>,
     hot_fork_restore: Option<&ProductionVmHotForkRestore>,
-) -> Result<PreparedConstructionBasis<'a>, LifecycleApiError> {
+) -> Result<PreparedConstructionBasis, LifecycleApiError> {
     if !cfg!(target_os = "linux") {
         return Err(loop_factory_error(
             "production local-QEMU lifecycle requires a Linux host",
@@ -137,10 +137,33 @@ pub(super) fn prepare_construction_basis<'a>(
     )?;
 
     let nodes = source.world().vm_nodes();
-    // Reject incompatible per-node initrd identities before launching any VM.
-    let mut selected_initrds = Vec::with_capacity(nodes.len());
+    validate_node_guest_asset_keys(source.world(), config)?;
+    // Resolve and validate per-node guest assets (including store fallback and
+    // initrds) before launching any VM.
+    let mut resolved_guest_assets = Vec::with_capacity(nodes.len());
     for vm in nodes {
-        selected_initrds.push(selected_initrd_for_vm(vm, config)?);
+        let authenticated_root = hot_fork_restore
+            .and_then(|restore| restore.disk_bases.get(&vm.id))
+            .and_then(|basis| {
+                let candidate_root = config
+                    .node_guest_assets
+                    .get(&vm.id)
+                    .and_then(|o| o.root_image.as_deref())
+                    .or_else(|| {
+                        config
+                            .guest_assets
+                            .get(&vm.arch)
+                            .map(|a| a.root_image.as_path())
+                    })?;
+                basis
+                    .matches_large_boot_image_path(candidate_root)
+                    .then_some((candidate_root, basis.boot_content()))
+            });
+        resolved_guest_assets.push(resolve_guest_assets_for_vm_with_authenticated_root(
+            vm,
+            config,
+            authenticated_root,
+        )?);
     }
 
     let cold_branches = configured_branches(config).cloned().collect::<Vec<_>>();
@@ -199,7 +222,7 @@ pub(super) fn prepare_construction_basis<'a>(
         restore_checkpoint,
         host_fault_manifests,
         checkpoint_dag,
-        selected_initrds,
+        resolved_guest_assets,
         cold_branches,
         bounded_scheduler_preemption,
         run_directory,

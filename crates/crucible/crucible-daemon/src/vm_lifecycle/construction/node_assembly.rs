@@ -31,11 +31,11 @@ pub(super) struct AssembledNodes {
     pub(super) initial_ticks: u64,
 }
 
-pub(super) struct NodeLaunchContext<'a, 'b> {
+pub(super) struct NodeLaunchContext<'a> {
     pub(super) scenario: &'a ScenarioDef,
     pub(super) source: &'a ScenarioDefForm,
     pub(super) config: &'a ProductionVmLifecycleConfig,
-    pub(super) basis: &'a mut PreparedConstructionBasis<'b>,
+    pub(super) basis: &'a mut PreparedConstructionBasis,
     pub(super) hot_fork_restore: &'a mut Option<ProductionVmHotForkRestore>,
     node_launcher: &'a mut Box<dyn ProductionVmNodeLauncher>,
     repository_restore: Option<RepositoryExactRestoreAuthority>,
@@ -59,11 +59,11 @@ struct PreparedNodeLaunch {
 
 /// Validates, configures, launches or adopts, and registers every VM node in
 /// the scenario world.
-pub(super) fn assemble_and_launch_nodes<'a, 'b>(
+pub(super) fn assemble_and_launch_nodes<'a>(
     scenario: &'a ScenarioDef,
     source: &'a ScenarioDefForm,
     config: &'a ProductionVmLifecycleConfig,
-    basis: &'a mut PreparedConstructionBasis<'b>,
+    basis: &'a mut PreparedConstructionBasis,
     hot_fork_restore: &'a mut Option<ProductionVmHotForkRestore>,
     node_launcher: &'a mut Box<dyn ProductionVmNodeLauncher>,
 ) -> Result<AssembledNodes, LifecycleApiError> {
@@ -132,18 +132,13 @@ pub(super) fn assemble_and_launch_nodes<'a, 'b>(
     Ok(ctx.state)
 }
 
-impl<'a, 'b> NodeLaunchContext<'a, 'b> {
+impl<'a> NodeLaunchContext<'a> {
     fn prepare_node_launch(
         &mut self,
         index: usize,
         vm: &crucible_engine::model::WorldNode,
     ) -> Result<PreparedNodeLaunch, LifecycleApiError> {
-        let guest_assets = self.config.guest_assets.get(&vm.arch).ok_or_else(|| {
-            loop_factory_error(format!(
-                "production QEMU lifecycle has no boot artifacts for {:?}",
-                vm.arch
-            ))
-        })?;
+        let guest_assets = self.basis.resolved_guest_assets[index].clone();
         let node_directory = self
             .basis
             .run_directory
@@ -172,11 +167,17 @@ impl<'a, 'b> NodeLaunchContext<'a, 'b> {
         {
             validate_hot_fork_guest_assets_with_authenticated_boot(
                 vm,
-                guest_assets,
+                &guest_assets.kernel,
+                &guest_assets.root_image,
                 basis.boot_content(),
             )?
         } else {
-            validate_guest_assets_and_hash_root(vm, guest_assets)?
+            validate_guest_assets_and_hash_root(
+                vm,
+                &guest_assets.kernel,
+                &guest_assets.root_image,
+                guest_assets.authenticated_root_image_hash,
+            )?
         };
 
         let restored_service_state = self
@@ -224,7 +225,7 @@ impl<'a, 'b> NodeLaunchContext<'a, 'b> {
         let launch = self.build_launch_config(NodeLaunchBuildInput {
             index,
             vm,
-            guest_assets,
+            guest_assets: &guest_assets,
             qemu_executable: &qemu_executable,
             node_directory: &node_directory,
             generation,

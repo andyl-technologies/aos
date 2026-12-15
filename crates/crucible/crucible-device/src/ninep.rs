@@ -59,7 +59,9 @@ pub use device::{
 pub use fault::*;
 pub use server::{FidEntry, FidState, MAX_MSIZE, MIN_MSIZE, NinepServer, NinepServerSnapshot};
 pub use tree::{
-    BadComponent, DirEntry, FsTree, FsTreeDecodeError, Node, qid_path, validate_component,
+    BadComponent, DEFAULT_PACK_MAX_DEPTH, DEFAULT_PACK_MAX_ENTRIES, DEFAULT_PACK_MAX_TOTAL_BYTES,
+    DirEntry, FsTree, FsTreeDecodeError, FsTreeError, FsTreePackLimits, Node, qid_path,
+    validate_component,
 };
 
 #[cfg(test)]

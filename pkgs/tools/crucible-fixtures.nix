@@ -210,7 +210,7 @@ in
             printf '02:%s:%s:%s:%s:%s\n' "$o1" "$o2" "$o3" "$o4" "$o5"
           }
 
-          mkdir -p rootfs/bin rootfs/dev rootfs/etc rootfs/mnt/host-store
+          mkdir -p rootfs/bin rootfs/dev rootfs/etc rootfs/mnt/host-store rootfs/mnt/crucible
           mkdir -p rootfs/nix/store rootfs/proc rootfs/root rootfs/run rootfs/sys rootfs/tmp
           mkdir -p rootfs/sbin rootfs/var/empty rootfs/var/tmp rootfs/usr/bin rootfs/usr/sbin
 
@@ -327,6 +327,37 @@ in
               echo 'CRUCIBLE_DEBUG_ACTIVATION_READER_READY'
             fi
           done
+
+          # Strictly cmdline-gated 9p staging hook: inactive unless
+          # `crucible.stage=9p` appears in /proc/cmdline.
+          if [ -r /proc/cmdline ]; then
+            IFS= read -r kernel_cmdline < /proc/cmdline || kernel_cmdline=""
+            case " $kernel_cmdline " in
+              *" crucible.stage=9p "*)
+                stage_exec=""
+                for cmdline_arg in $kernel_cmdline; do
+                  case "$cmdline_arg" in
+                    crucible.stage_exec=*)
+                      stage_exec="''${cmdline_arg#crucible.stage_exec=}"
+                      ;;
+                  esac
+                done
+                mkdir -p /mnt/crucible
+                if mount -t 9p -o trans=virtio,version=9p2000.L,msize=4096,cache=none,ro crucible /mnt/crucible; then
+                  export PATH="/mnt/crucible/bin:/mnt/crucible:$PATH"
+                  export LD_LIBRARY_PATH="/mnt/crucible/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+                  echo 'CRUCIBLE_STAGE_9P_READY'
+                  if [ -n "$stage_exec" ]; then
+                    "$stage_exec" || true
+                  elif [ -x /mnt/crucible/entrypoint ]; then
+                    /mnt/crucible/entrypoint || true
+                  fi
+                else
+                  echo 'CRUCIBLE_STAGE_9P_UNAVAILABLE'
+                fi
+                ;;
+            esac
+          fi
 
           while :; do
             :

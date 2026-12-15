@@ -238,6 +238,7 @@ pub(super) fn verify_run_invocation_plan(
         ],
         invalid_scenario_exit_code: CliError::InvalidScenario(String::new()).exit_code(),
         formal_oracle: FormalOracleArgs::default(),
+        guest_assets: GuestAssetOverrides::default(),
     }
 }
 

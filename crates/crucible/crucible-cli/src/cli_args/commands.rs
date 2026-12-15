@@ -37,6 +37,10 @@ pub(crate) struct RunArgs {
     pub(crate) watch: bool,
     #[command(flatten)]
     pub(crate) formal_oracle: FormalOracleArgs,
+    #[command(flatten)]
+    pub(crate) guest_assets: GuestAssetArgs,
+    #[command(flatten)]
+    pub(crate) stage: StageArgs,
     /// Emit a mock failure artifact for gate testing.
     #[cfg(any(test, feature = "test-double"))]
     #[arg(long, hide = true, action = ArgAction::SetTrue)]
@@ -90,6 +94,10 @@ pub(crate) struct VerifyArgs {
     /// Diff two existing reproduction artifacts instead of running.
     #[arg(long, value_names = ["a", "b"], num_args = 2)]
     pub(crate) compare: Vec<PathBuf>,
+    #[command(flatten)]
+    pub(crate) guest_assets: GuestAssetArgs,
+    #[command(flatten)]
+    pub(crate) stage: StageArgs,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -161,6 +169,8 @@ pub(crate) struct SaveArgs {
     /// Durable exact checkpoint store directory.
     #[arg(long, value_name = "dir")]
     pub(crate) checkpoint_store: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) guest_assets: GuestAssetArgs,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -188,6 +198,8 @@ pub(crate) struct ResumeArgs {
     /// Durable exact checkpoint store directory.
     #[arg(long, value_name = "dir")]
     pub(crate) checkpoint_store: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) guest_assets: GuestAssetArgs,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -209,6 +221,8 @@ pub(crate) struct ReplayArgs {
     pub(crate) bounded_scheduler_preemption: bool,
     #[command(flatten)]
     pub(crate) formal_oracle: FormalOracleArgs,
+    #[command(flatten)]
+    pub(crate) guest_assets: GuestAssetArgs,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -242,6 +256,8 @@ pub(crate) struct SearchArgs {
     /// Load backend-retained assertion evidence.
     #[arg(long, value_name = "path")]
     pub(crate) retained_evidence: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) guest_assets: GuestAssetArgs,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -278,6 +294,8 @@ pub(crate) struct FuzzArgs {
     /// Write the signed findings ledger to this path.
     #[arg(long, value_name = "path")]
     pub(crate) findings_out: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) guest_assets: GuestAssetArgs,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -442,6 +460,8 @@ pub(crate) struct DebugArgs {
     pub(crate) guest_idle_timeout: Option<String>,
     #[command(flatten)]
     pub(crate) formal_oracle: FormalOracleArgs,
+    #[command(flatten)]
+    pub(crate) guest_assets: GuestAssetArgs,
     #[command(subcommand)]
     pub(crate) verb: Option<DebugVerbArgs>,
 }
@@ -648,6 +668,8 @@ pub(crate) struct ServeArgs {
         value_parser = parse_campaign_socket_mode
     )]
     pub(crate) campaign_socket_mode: u32,
+    #[command(flatten)]
+    pub(crate) guest_assets: GuestAssetArgs,
 }
 
 pub(crate) fn parse_campaign_socket_mode(value: &str) -> Result<u32, String> {

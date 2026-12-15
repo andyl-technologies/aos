@@ -215,11 +215,13 @@ pub(crate) fn run_live_qemu_backend_probe(
         }
     };
     let kernel = required_live_qemu_asset(
+        None,
         "CRUCIBLE_KERNEL",
         option_env!("CRUCIBLE_AOS_KERNEL"),
         "kernel",
     )?;
     let root_image = required_live_qemu_asset(
+        None,
         "CRUCIBLE_ROOT_IMAGE",
         option_env!("CRUCIBLE_AOS_ROOT_IMAGE"),
         "root image",
@@ -227,7 +229,7 @@ pub(crate) fn run_live_qemu_backend_probe(
     let architecture = live_qemu_native_guest_architecture()?;
     let mut request =
         ProductionPluginProbeRequest::new(qemu, plugin, kernel, root_image, architecture, host);
-    if let Some(cmdline) = live_qemu_kernel_cmdline() {
+    if let Some(cmdline) = live_qemu_kernel_cmdline(None) {
         request = request.with_kernel_cmdline(cmdline);
     }
     run_guarded_production_plugin_probe(request).map_err(|error| {
@@ -247,16 +249,18 @@ pub(crate) fn run_live_qemu_backend_probe(
 }
 
 pub(super) fn required_live_qemu_asset(
+    cli_override: Option<&Path>,
     environment_name: &'static str,
     package_hint: Option<&'static str>,
     label: &'static str,
 ) -> Result<PathBuf, CliError> {
-    let path = std::env::var_os(environment_name)
-        .map(PathBuf::from)
+    let path = cli_override
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os(environment_name).map(PathBuf::from))
         .or_else(|| package_hint.map(PathBuf::from))
         .ok_or_else(|| {
             backend_error(format!(
-                "live local QEMU execution requires the AOS {label}; set {environment_name} or use the packaged CLI closure"
+                "live local QEMU execution requires the AOS {label}; pass the CLI flag, set {environment_name}, or use the packaged CLI closure"
             ))
         })?;
     validate_readable_file_artifact(label, &path)?;
@@ -264,12 +268,14 @@ pub(super) fn required_live_qemu_asset(
 }
 
 pub(super) fn optional_live_qemu_asset(
+    cli_override: Option<&Path>,
     environment_name: &'static str,
     package_hint: Option<&'static str>,
     label: &'static str,
 ) -> Result<Option<PathBuf>, CliError> {
-    let Some(path) = std::env::var_os(environment_name)
-        .map(PathBuf::from)
+    let Some(path) = cli_override
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os(environment_name).map(PathBuf::from))
         .or_else(|| package_hint.map(PathBuf::from))
     else {
         return Ok(None);
@@ -278,10 +284,31 @@ pub(super) fn optional_live_qemu_asset(
     Ok(Some(path))
 }
 
-pub(super) fn live_qemu_kernel_cmdline() -> Option<String> {
-    std::env::var("CRUCIBLE_KERNEL_CMDLINE")
-        .ok()
+pub(super) fn live_qemu_kernel_cmdline(cli_override: Option<&str>) -> Option<String> {
+    cli_override
+        .map(str::to_owned)
+        .or_else(|| std::env::var("CRUCIBLE_KERNEL_CMDLINE").ok())
         .or_else(|| option_env!("CRUCIBLE_AOS_KERNEL_CMDLINE").map(str::to_owned))
+}
+
+pub(super) fn live_qemu_root_image_format(
+    cli_override: Option<RootImageFormatArg>,
+) -> Result<crucible_daemon::QemuRootImageFormat, CliError> {
+    if let Some(format) = cli_override {
+        return Ok(format.qemu_format());
+    }
+    match std::env::var("CRUCIBLE_ROOT_IMAGE_FORMAT").as_deref() {
+        Ok("raw") | Err(std::env::VarError::NotPresent) => {
+            Ok(crucible_daemon::QemuRootImageFormat::Raw)
+        }
+        Ok("qcow2") => Ok(crucible_daemon::QemuRootImageFormat::Qcow2),
+        Ok(value) => Err(backend_error(format!(
+            "CRUCIBLE_ROOT_IMAGE_FORMAT has unsupported value `{value}` (expected `raw` or `qcow2`)"
+        ))),
+        Err(std::env::VarError::NotUnicode(_)) => Err(backend_error(
+            "CRUCIBLE_ROOT_IMAGE_FORMAT is not valid UTF-8",
+        )),
+    }
 }
 
 /// Resolves the architecture of the package-native guest artifact triplet.
@@ -310,11 +337,13 @@ pub(super) fn live_qemu_native_guest_architecture()
 pub(super) fn live_qemu_aarch64_assets()
 -> Result<Option<(PathBuf, PathBuf, Option<String>)>, CliError> {
     let kernel = optional_live_qemu_asset(
+        None,
         "CRUCIBLE_KERNEL_AARCH64",
         option_env!("CRUCIBLE_AOS_KERNEL_AARCH64"),
         "AArch64 kernel",
     )?;
     let root_image = optional_live_qemu_asset(
+        None,
         "CRUCIBLE_ROOT_IMAGE_AARCH64",
         option_env!("CRUCIBLE_AOS_ROOT_IMAGE_AARCH64"),
         "AArch64 root image",

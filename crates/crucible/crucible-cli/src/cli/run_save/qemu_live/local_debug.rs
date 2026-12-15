@@ -184,7 +184,7 @@ pub(super) fn run_ephemeral_local_qemu_debug(
 
     let debug_authorization = local_debug_authorization_policy(plan.read_only);
     let deployment = load_guarded_campaign_deployment(plan.campaign_deployment.as_deref())?;
-    let mut lifecycle = production_qemu_lifecycle_config(backend)?;
+    let mut lifecycle = production_qemu_lifecycle_config(backend, &plan.guest_assets)?;
     lifecycle = production_session_lifecycle_config(lifecycle, &debug_authorization);
     if let Some(stride) = plan.checkpoint_stride {
         lifecycle = lifecycle.with_checkpoint_stride(stride);

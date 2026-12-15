@@ -13,6 +13,7 @@ pub(super) struct LazyProductionQemuInputs {
     pub(super) rendezvous_interval_ticks: Option<u64>,
     pub(super) quantum_budget: Option<u64>,
     pub(super) debug_authorization: DebugAuthorizationPolicy,
+    pub(super) guest_assets: GuestAssetOverrides,
 }
 
 #[derive(Clone)]
@@ -27,6 +28,7 @@ impl LazyProductionQemuInputs {
         cli: &Cli,
         args: &ServeArgs,
         debug_authorization: &DebugAuthorizationPolicy,
+        guest_assets: GuestAssetOverrides,
     ) -> Self {
         Self {
             qemu: cli.qemu.clone(),
@@ -38,6 +40,7 @@ impl LazyProductionQemuInputs {
             ),
             quantum_budget: args.qemu_quantum_budget,
             debug_authorization: debug_authorization.clone(),
+            guest_assets,
         }
     }
 
@@ -73,7 +76,7 @@ impl LazyProductionQemuInputs {
                 ));
             }
         };
-        let mut config = production_qemu_lifecycle_config(&backend)?;
+        let mut config = production_qemu_lifecycle_config(&backend, &self.guest_assets)?;
         if let Some(interval) = self.rendezvous_interval_ticks {
             config = config.with_rendezvous_interval_ticks(interval);
         }
@@ -90,11 +93,14 @@ pub(super) fn resolve_serve_production_qemu(
     args: &ServeArgs,
     debug_authorization: &DebugAuthorizationPolicy,
 ) -> Result<ResolvedServeProductionQemu, CliError> {
-    let lazy_inputs = LazyProductionQemuInputs::from_cli(cli, args, debug_authorization);
+    let guest_assets = args.guest_assets.to_overrides()?;
+    let lazy_inputs =
+        LazyProductionQemuInputs::from_cli(cli, args, debug_authorization, guest_assets);
     let require_eager = args.production_qemu
         || args.campaign_packaged_executor.is_some()
         || args.qemu_rendezvous_ticks.is_some()
-        || args.qemu_quantum_budget.is_some();
+        || args.qemu_quantum_budget.is_some()
+        || args.guest_assets.has_any();
     match lazy_inputs.resolve_runtime() {
         Ok((config, qemu_build_id)) => Ok(ResolvedServeProductionQemu {
             config: Some(config),
@@ -244,6 +250,7 @@ mod tests {
                 rendezvous_interval_ticks: None,
                 quantum_budget: None,
                 debug_authorization: DebugAuthorizationPolicy::deny_all(),
+                guest_assets: GuestAssetOverrides::default(),
             },
         };
 

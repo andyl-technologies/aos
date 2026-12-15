@@ -423,6 +423,16 @@ pub(crate) enum StoreCommand {
     Cleanup(StoreCleanupArgs),
     /// Repair one physical copy from an independently authenticated peer.
     Repair(StoreRepairArgs),
+    /// Pack a host file or directory into a canonical 9p tree in --store.
+    #[command(name = "pack-9p")]
+    Pack9p(StorePack9pArgs),
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub(crate) struct StorePack9pArgs {
+    /// Host file or directory to pack into a deterministic 9p FsTree.
+    #[arg(value_name = "PATH")]
+    pub(crate) path: PathBuf,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]

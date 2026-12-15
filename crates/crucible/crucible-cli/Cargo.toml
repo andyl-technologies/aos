@@ -41,6 +41,7 @@ clap_complete = { workspace = true }
 crucible-control-api = { path = "../crucible-control-api" }
 crucible-campaign = { path = "../crucible-campaign" }
 crucible-daemon = { path = "../crucible-daemon" }
+crucible-device = { path = "../crucible-device" }
 crucible-session = { path = "../crucible-session" }
 hex = { workspace = true }
 rcgen = { workspace = true }
@@ -58,7 +59,6 @@ crucible-control-server = { path = "../crucible-control-server", features = ["te
 crucible-store = { path = "../crucible-store" }
 crucible-engine = { path = "../crucible-engine", features = ["test-support"] }
 crucible-daemon = { path = "../crucible-daemon", features = ["test-support"] }
-crucible-device = { path = "../crucible-device" }
 crucible-test-support = { path = "../crucible-test-support" }
 crucible-guest = { path = "../crucible-guest" }
 crucible-qemu-protocol = { path = "../crucible-qemu-protocol" }

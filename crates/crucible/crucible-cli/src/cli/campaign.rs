@@ -543,6 +543,7 @@ fn run_campaign_debug_command(
             record_transcript: None,
             guest_idle_timeout: None,
             formal_oracle: debug.formal_oracle.clone(),
+            guest_assets: GuestAssetArgs::default(),
             verb: Some(DebugVerbArgs::ForkDebug),
         };
         let fork_plan = plan_debug_invocation(cli, &fork_args)?;
@@ -577,6 +578,7 @@ fn run_campaign_debug_command(
         record_transcript: None,
         guest_idle_timeout: None,
         formal_oracle: debug.formal_oracle.clone(),
+        guest_assets: GuestAssetArgs::default(),
         verb: Some(DebugVerbArgs::AttachGdb),
     };
     let plan = plan_debug_invocation(cli, &relay_args)?;

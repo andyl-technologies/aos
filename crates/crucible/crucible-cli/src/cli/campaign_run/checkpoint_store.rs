@@ -203,6 +203,7 @@ mod tests {
             marker: None,
             out: Some(PathBuf::from("/tmp/example/boot.crucible-savepoint")),
             checkpoint_store: Some(PathBuf::from("/tmp/custom-checkpoints")),
+            guest_assets: GuestAssetArgs::default(),
         };
         let plan = plan_save_invocation(
             &save_args,
@@ -313,6 +314,7 @@ mod tests {
             startup_commands: vec![SessionCommandKind::Start, SessionCommandKind::Continue],
             initial_control_commands: vec![SessionCommandKind::Query],
             accepted_interactive_commands: Vec::new(),
+            guest_assets: GuestAssetOverrides::default(),
         };
 
         // Present in durable checkpoint store -> direct restore available.

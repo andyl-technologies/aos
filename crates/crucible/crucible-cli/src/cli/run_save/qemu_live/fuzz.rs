@@ -26,7 +26,7 @@ pub(crate) fn run_local_qemu_fuzz_workflow(
     let lifecycle_artifacts =
         std::sync::Arc::new(crucible_engine::LocalDagStore::new(plan.store_root.clone()));
     let config = crucible_daemon::with_production_qemu_coverage(
-        production_qemu_lifecycle_config(backend)?,
+        production_qemu_lifecycle_config(backend, &plan.guest_assets)?,
         true,
     )
     .with_run_ceiling_ticks(LIVE_FUZZ_RUN_CEILING_TICKS)
@@ -782,6 +782,7 @@ fn qemu_fuzz_iteration_plan(
         ],
         invalid_scenario_exit_code: 4,
         formal_oracle: FormalOracleArgs::default(),
+        guest_assets: GuestAssetOverrides::default(),
     }
 }
 

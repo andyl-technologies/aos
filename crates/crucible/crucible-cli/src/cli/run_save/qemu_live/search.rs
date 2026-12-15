@@ -311,7 +311,7 @@ fn run_local_qemu_search_scenario(
     let lifecycle_artifacts =
         std::sync::Arc::new(crucible_engine::LocalDagStore::new(plan.store_root.clone()));
     let lifecycle = crucible_daemon::with_production_qemu_coverage(
-        production_qemu_lifecycle_config(backend)?,
+        production_qemu_lifecycle_config(backend, &plan.guest_assets)?,
         coverage,
     )
     .with_run_ceiling_ticks(LIVE_EXPLORATION_RUN_CEILING_TICKS)

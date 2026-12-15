@@ -157,6 +157,7 @@ pub(super) fn default_resume_plan(
         startup_commands: vec![SessionCommandKind::Start, SessionCommandKind::Continue],
         initial_control_commands: vec![SessionCommandKind::Query],
         accepted_interactive_commands: Vec::new(),
+        guest_assets: GuestAssetOverrides::default(),
     }
 }
 

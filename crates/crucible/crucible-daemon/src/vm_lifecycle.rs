@@ -27,13 +27,13 @@ use crucible_engine::{
     VmArchitecture, World, WorldIoNodeKind,
 };
 pub use crucible_engine::{GuestTapeRecorder, GuestTapeSink};
+pub use crucible_qemu_host::QemuRootImageFormat;
 pub use crucible_qemu_host::{
     BoundedSchedulerPreemptionEvidence, BoundedSchedulerPreemptionEvidenceSnapshot,
 };
 use crucible_qemu_host::{
     DEFAULT_ROOT_OVERLAY_FILE_NAME, LivePluginGuestArchitecture, QemuGdbstubChannelConfig,
     QemuLaunchAppRandomConfig, QemuLaunchPluginSwitch, QemuLiveNodeStepGateConfig, QemuNodeSet,
-    QemuRootImageFormat,
 };
 use crucible_qemu_host::{
     ProductionFaultRuntime, ProductionFaultRuntimeCheckpoint, ProductionNetworkStateCheckpoint,
@@ -62,13 +62,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod assets;
+#[cfg(test)]
+use assets::production_kernel_cmdline_prefix;
 #[cfg(target_os = "linux")]
 use assets::validate_hot_fork_guest_assets_with_authenticated_boot;
 use assets::{
-    ProductionVmGuestAssets, production_kernel_cmdline_prefix, selected_initrd_for_vm,
-    validate_guest_assets_and_hash_root,
+    ProductionVmGuestAssets, ResolvedVmGuestAssets, resolve_guest_assets_for_vm,
+    resolve_guest_assets_for_vm_with_authenticated_root, validate_guest_assets_and_hash_root,
+    validate_node_guest_asset_keys,
 };
-pub use assets::{ProductionVmPortableReplayAssetPaths, ProductionVmPortableReplayGuestAssetPaths};
+pub use assets::{
+    ProductionVmNodeAssetOverrides, ProductionVmPortableReplayAssetPaths,
+    ProductionVmPortableReplayGuestAssetPaths, ProductionVmPortableReplayNodeAssetPaths,
+};
 mod checkpoint_store;
 use checkpoint_store::load_exact_checkpoint_set;
 #[cfg(any(test, feature = "test-support"))]
@@ -160,6 +166,7 @@ pub struct ProductionVmLifecycleConfig {
     plugin: PathBuf,
     native_guest_architecture: VmArchitecture,
     guest_assets: BTreeMap<VmArchitecture, ProductionVmGuestAssets>,
+    node_guest_assets: BTreeMap<NodeId, ProductionVmNodeAssetOverrides>,
     initrd: Option<PathBuf>,
     kernel_cmdline_prefix: Option<String>,
     root_image_format: QemuRootImageFormat,
@@ -239,6 +246,7 @@ impl std::fmt::Debug for ProductionVmLifecycleConfig {
             .field("plugin", &self.plugin)
             .field("native_guest_architecture", &self.native_guest_architecture)
             .field("guest_assets", &self.guest_assets)
+            .field("node_guest_assets", &self.node_guest_assets)
             .field("initrd", &self.initrd)
             .field("root_image_format", &self.root_image_format)
             .field("run_state_root", &self.run_state_root)

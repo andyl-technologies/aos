@@ -229,7 +229,7 @@ fn prepared_multi_node_hot_fork_source_world_with_time_limit_and_powered_off_for
             ._run_directory
             .path()
             .join(format!("retained-hot-fork-source-{index}"));
-        let assets = &lifecycle.inputs.config.guest_assets[&vm.arch];
+        let assets = resolve_guest_assets_for_vm(vm, &lifecycle.inputs.config)?;
         lifecycle.caches.launch_configs.insert(
             retained_node.clone(),
             QemuLiveNodeStepGateConfig::new_with_root_image(
@@ -351,8 +351,8 @@ fn lifecycle_with_permanently_failed_nodes_with_time_limit(
 ) -> Result<ProductionVmLifecycleLoop, LifecycleApiError> {
     let mut lifecycle = lifecycle_without_backends(source, time_limit_ticks)?;
     for vm in source.world().vm_nodes() {
-        let root_image = &lifecycle.inputs.config.guest_assets[&vm.arch].root_image;
-        let root_image = std::fs::File::open(root_image)
+        let assets = resolve_guest_assets_for_vm(vm, &lifecycle.inputs.config)?;
+        let root_image = std::fs::File::open(&assets.root_image)
             .map_err(|error| test_support_error("open scripted root image", error))?;
         let root_image_hash = ContentHash::from_reader(root_image)
             .map_err(|error| test_support_error("hash scripted root image", error))?;
