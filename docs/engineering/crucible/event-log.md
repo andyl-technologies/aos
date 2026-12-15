@@ -58,7 +58,7 @@ Trigger firings are causal (derived deterministically from the prefix) and are
 not schedule decisions. Black-box observations and guest markers are
 observational even when icount-stamped.
 
-## Append path and binary segments (v5)
+## Append path and binary segments (v6)
 
 `EventLog::append_entries` is the sole append path: validates dense sequences
 and catalog classes -> encodes one binary segment chained to `previous_prefix`
@@ -72,7 +72,7 @@ Binary segment layout (little-endian, `u64`-length UTF-8, `0|1` optionals;
 older versions and trailing bytes rejected):
 
 ```text
-magic[16] = "CRUCIBLE-ELOGSEG" | version: u32 = 5 | previous_prefix[32] | entry_count: u64
+magic[16] = "CRUCIBLE-ELOGSEG" | version: u32 = 6 | previous_prefix[32] | entry_count: u64
 entries[]: sequence, at_virtual_time_ticks, at_tick, opt at_raw_retired, opt at_node,
            source, level: u8, class: u8, payload_kind, payload_attr_count,
            content_hash[32], entry_material

@@ -50,7 +50,7 @@ of virtual time and the scheduler's total order, never of host producer timing:
 
 | Category | Source | Elimination | Owner |
 | --- | --- | --- | --- |
-| CPU & RNG | `RDRAND`/`RDSEED`, host CPU features, FPU | Fixed `-cpu` (default `qemu64,-rdrand,-rdseed`; AArch64 `pmu=off`), never `host`; TCG soft-float | Launch |
+| CPU & RNG | `RDRAND`/`RDSEED`/`RNDR`, host CPU features, FPU | Fixed `-cpu` (x86_64 default `qemu64,-rdrand,-rdseed`; AArch64 default `cortex-a57,pmu=off`, rejecting `rndr` and requiring `pmu=off`), never `host`; TCG soft-float | Launch |
 | CPU & RNG | Guest CSPRNG, QEMU PRNG, KASLR/ASLR, reset | 32-byte `fw_cfg` seed `opt/crucible/seed`, `virtio-rng-pci` + `rng-builtin`, `-seed <run_seed>` (seeds `qemu_guest_getrandom` + GLib PRNG; errors if absent under `sim`), deterministic zeroed RAM & reset; KASLR/ASLR stay enabled from seeded entropy | Launch, patch |
 | Time | Idle warp, realtime TB deadlines | Disabled under `sim`; idle advances only via authorized jumps; TB budgets use `QEMU_CLOCK_VIRTUAL` only ([virtual-time.md](virtual-time.md#no-warp-and-no-realtime-budget)) | Patch, plugin |
 | Time | TSC, RTC, timers (LAPIC/PIT/HPET/RTC), IRQs | `TSC = floor(logical_tick / 250)` ([virtual-time.md](virtual-time.md#guest-visible-clocks)); `-rtc base=2026-01-01T00:00:00,clock=vm`; picosecond `QEMU_CLOCK_VIRTUAL`; TB-boundary IRQ delivery | Launch, patch |
@@ -68,9 +68,11 @@ of virtual time and the scheduler's total order, never of host producer timing:
 guest-injected core content, or host interactive inputs.
 
 `scenario_hash_material` encodes the validated profile as `crucible.launch.v3`
-plus the full argv into scenario identity. Default cmdline is
-`console=ttyS0 reboot=k panic=1 quiet`; Crucible never requires `nokaslr` or
-guest-side entropy workarounds.
+plus the full argv into scenario identity. Default baselines cover both
+x86_64 (`qemu-system-x86_64`, `pc-q35-9.2`, `qemu64,-rdrand,-rdseed`, cmdline
+`console=ttyS0 reboot=k panic=1 quiet`) and AArch64 (`qemu-system-aarch64`,
+`virt-9.2`, `cortex-a57,pmu=off`, cmdline `console=ttyAMA0 reboot=k panic=1
+quiet`); Crucible never requires `nokaslr` or guest-side entropy workarounds.
 
 ## Intended randomness: the seeded decision source
 
@@ -78,13 +80,16 @@ All intended randomness (faults, link jitter/loss, randomized workloads) draws
 from one seeded source rooted at the 256-bit scenario `Seed`
 (`crucible-determinism/src/lib.rs`):
 
-- Algorithm: `splitmix64-v1` (`DecisionRng::new(0).fork("known-vector")` ->
-  `0xfe32_417a_273f_d586`, `0x44bf_2b53_3f3e_07fd`); 64-bit root derived under
-  `crucible.model.seed-decision-rng-root.v1`.
-- Per-entity streams fork by cross-platform `StableHasher` name hash in distinct
+- Algorithm: `keyed-blake3-v2` (`DecisionRng::new(0).fork("known-vector")` ->
+  `0x1e76_8e32_8b90_978a`, `0x7227_aa57_219e_8e38`); 64-bit root derived under
+  `crucible.model.seed-decision-rng-root.v1`, expanded into a world key via
+  `BLAKE3.derive_key("crucible decision-rng keyed-blake3-v2 world-key", root)`.
+  The legacy `splitmix64-v1` algorithm is recognized only to refuse it.
+- Per-entity streams derive independent keyed BLAKE3 stream keys in distinct
   domains (`crucible.decision-rng.{name-hash,node-stream,link-stream,device-stream}.v1`),
-  so adding, removing, or reordering entities never perturbs peer streams.
-  `DecisionStream::advance_by` skips in O(1).
+  addressing draws by position (`counter`) or order-independent event identity
+  (`event_in_domain`), so adding, removing, or reordering entities never
+  perturbs peer streams. `DecisionStream::advance_by` skips in O(1).
 - Every draw records as `Decision::RngDraw` in the `Schedule`.
 
 **Ambient vs app-requested guest entropy**: Ambient `fw_cfg` / `virtio-rng`
@@ -134,7 +139,11 @@ randomized hashers via `crates/clippy.toml` and `gate:harness-lint`
 ## Scope and verification
 
 **Non-goals**: MTTCG (no deterministic memory ordering), in-process host-code
-nodes, formal model checking in runtime, wall-clock benchmarking, and
+nodes, an in-runtime exhaustive or symbolic model checker (Crucible instead
+supports out-of-process `crucible.formal-oracle.v1` live trace oracles via
+`--formal-model` / `--workload-oracle` and offline verification via
+`crucible-model diff-run` and `crucible-model diff-campaign`; see
+[formal-model.md](formal-model.md)), wall-clock benchmarking, and
 record/replay as a determinism mechanism.
 
 **Not guaranteed**: Cross-QEMU-build or cross-ABI-version replay; byte identity

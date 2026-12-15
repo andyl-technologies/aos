@@ -153,14 +153,13 @@ checks shape and channel agreement, and enforces resource limits. Exact
 checkpoints copy transitively referenced signal objects into their execution
 closure.
 
-The packaged CLI has no command that turns a raw capture path into canonical
-objects. Its local `search` path attaches the selected `--store` for signal
-materialization, and reproduction artifacts can carry signal objects into
-replay. Ordinary packaged `run` and `verify` do not currently attach `--store`
-as the lifecycle's signal-artifact store. Use the direct Rust lifecycle for a
-new trace-driven run, or a supported search/replay artifact path; do not assume
-that a manifest placed in `--store` is automatically available to every
-command.
+The packaged CLI has no subcommand that converts a raw capture file into
+canonical objects; use the Rust import API to populate a `LocalDagStore`. Once
+the manifest, chunks, and provenance are stored there, packaged `run`, `verify`,
+`save`, `resume`, `search`, and `fuzz` all attach `--store` for both world and
+signal artifacts and evaluate `SignalArtifactRef` inputs directly. Reproduction
+artifacts also carry authenticated transitive signal closures for self-contained
+replay.
 
 ## Search and replay
 

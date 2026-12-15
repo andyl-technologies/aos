@@ -4,7 +4,11 @@ Crucible checks runs using a closed five-quantifier temporal vocabulary folded
 deterministically over the run's event log. The same `HostAssertionEvaluator`
 fold runs online as entries append and offline over a retained log, so amended
 or post-hoc properties grade historical logs identically. There is no in-runtime
-model checker or LTL/CTL evaluator.
+exhaustive or symbolic model checker or LTL/CTL evaluator; out-of-process
+`crucible.formal-oracle.v1` live trace oracles (`--formal-model`,
+`--workload-oracle`) and offline differential checkers (`crucible-model
+diff-run`, `crucible-model diff-campaign`) complement this closed property fold
+(see [formal-model.md](formal-model.md) and [cli.md](cli.md#formal-oracle-flags)).
 
 Authoritative sources: `crucible-engine/src/model/{plan_properties,guest_assertion,validation,toml}.rs`,
 `crucible-engine/src/trigger/{assertions,evaluation,evidence,guest_assertion_declarations,guest_assertion_observation,conditions,conditions/host_oracle}.rs`,
@@ -156,7 +160,11 @@ entries; see [event-log.md](event-log.md#assertion-proximity-projection).
 `ExternalFormalTraceExporter::export_event_log` validates a dense, hash-valid
 entry slice and emits deterministic UTF-8 (`format=crucible.external-formal-trace.v1`,
 previous prefix hash, count, and per-entry sequence, ticks, class, hash, and
-typed payload) plus its BLAKE3 `content_hash` for external formal checkers.
+typed payload) plus its BLAKE3 `content_hash` for external formal checkers. For
+live out-of-process checking and offline tape/campaign verification against the
+Lean 4 specification, see the `crucible.formal-oracle.v1` protocol (`--formal-model`,
+`--workload-oracle`) and `crucible-model diff-run` / `diff-campaign` in
+[formal-model.md](formal-model.md).
 
 **Determinism & black-box guarantee**: Properties enter `ScenarioDef` via
 `properties_ref`, but evaluation is read-only and guest markers are

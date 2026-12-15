@@ -98,9 +98,11 @@ unsorted names):
 - Sub-floor declared base latency is rejected at construction; sub-floor faults
   clamp up to `MIN_LINK_LATENCY` (1,000 ticks) and raise one-shot
   `take_lookahead_recompute` for boundary-time scheduler recompute.
-- **Device randomness**: `DeviceRng` (SplitMix64) forks by name hash in
-  `crucible.decision-rng.device-stream.v1`, records link draws as
-  `Decision::RngDraw`, and checkpoints its cursor.
+- **Device randomness**: `DeviceRng` (a thin newtype over
+  `crucible_determinism::DecisionStream` using `keyed-blake3-v2`) forks
+  ordinal-addressed streams (`fork`) or event-addressed streams (`for_event`)
+  in `crucible.decision-rng.device-stream.v1`, records link draws as
+  `Decision::RngDraw`, and checkpoints its draw cursor.
 
 **Scheduler integration**: `DeviceSchedulingSubNode` (`device_subnode.rs`)
 projects `next_exact_local_event` into the owning VM's

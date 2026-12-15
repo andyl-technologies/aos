@@ -26,7 +26,8 @@ and sim mode are defined in the [glossary](glossary.md).
 | `pkgs.crucible-qemu-plugin` | `pkgs/emulation/crucible-qemu-plugin.nix` | GPL-2.0-only | Rust `cdylib` loaded into QEMU. |
 | `pkgs.qemu-crucible-source` | `pkgs/emulation/qemu-crucible-source.nix` | mixed | Complete corresponding source for the patched QEMU and the plugin. |
 | `pkgs.crucible-controller` | `pkgs/tools/crucible/crucible.nix` with `controllerOnly = true` | Apache-2.0 | Controller, daemon, and `crucible` CLI with no QEMU-side code in its closure. |
-| `pkgs.crucible` | `pkgs/tools/crucible/crucible.nix` | aggregate | The release suite: wrapper, controller, gateway, QEMU, plugin, source, kernel, fixtures. |
+| `pkgs.crucible-model` | `pkgs/tools/crucible/crucible-model.nix` | Apache-2.0 | Lean 4 formal model (`bin/crucible-model`), pilot workload oracle (`bin/spatial-pacing-oracle`), and `share/crucible/formal` User SDK sources and conformance vectors. |
+| `pkgs.crucible` | `pkgs/tools/crucible/crucible.nix` | aggregate | The release suite: wrapper, controller, formal model, gateway, QEMU, plugin, source, kernel, fixtures. |
 | `pkgs.linux-crucible` | `pkgs/kernel/linux-crucible.nix` | GPL-2.0-only | Stock fixture guest kernel. |
 | `pkgs.crucible-fixtures` | `pkgs/tools/crucible-fixtures.nix` | MIT (images contain GPL userland) | Fixture root images, entropy seed, and QEMU launch fragment. |
 | `pkgs.crucible-guest` | `pkgs/tools/crucible-guest.nix` | Apache-2.0 | Static in-guest marker and typed-selectable client used by fixtures. |
@@ -39,7 +40,11 @@ The debugger gateway (`crucible-debug-gateway`, GPL-2.0-only) is built inside
 ```text
   crucible (suite, aggregate-release-root)
    +-- bin/crucible            wrapper -> crucible-controller/bin/crucible
+   +-- bin/crucible-model      symlink -> crucible-model/bin/crucible-model
+   +-- bin/spatial-pacing-oracle symlink -> crucible-model/bin/spatial-pacing-oracle
+   +-- share/crucible/formal   symlink -> crucible-model/share/crucible/formal
    +-- crucible-controller     Apache host; disallowed from referencing QEMU side
+   +-- crucible-model          Apache Lean 4 formal model, oracle binaries, User SDK
    +-- crucible-debug-gateway  GPL RSP mediation process
    +-- qemu-crucible           internal-component, needs its source pair
    +-- crucible-qemu-plugin    built against qemu-crucible headers
@@ -202,6 +207,7 @@ The `crucible` suite installs `bin/crucible` as a Bash wrapper (AOS Bash, not
 | `CRUCIBLE_QEMU` | `qemu-crucible/bin/qemu-system-x86_64` or `-aarch64`, matching the host |
 | `CRUCIBLE_PLUGIN` | `crucible-qemu-plugin/lib/libcrucible_qemu_plugin.so` |
 | `CRUCIBLE_DEBUG_GATEWAY` | `crucible-debug-gateway/bin/crucible-debug-gateway` |
+| `CRUCIBLE_MODEL` | `crucible-model/bin/crucible-model` |
 | `CRUCIBLE_NATIVE_GUEST_ARCHITECTURE` | `x86_64` or `aarch64` |
 | `CRUCIBLE_KERNEL` | `linux-crucible/boot/vmlinuz-<version>` |
 | `CRUCIBLE_ROOT_IMAGE` | `crucible-fixtures/share/crucible/fixtures/root/aos-minimal-root.ext4` |
@@ -209,8 +215,9 @@ The `crucible` suite installs `bin/crucible` as a Bash wrapper (AOS Bash, not
 
 Architecture-suffixed variants (`CRUCIBLE_KERNEL_X86_64` and so on) default to
 the same values. Each default uses `: "${VAR:=...}"`, so a caller's value wins.
-The suite also links `gdb`, `gdbserver`, and `ssh`, and installs
-`crucible-debugger-live-matrix`.
+The suite also symlinks `bin/crucible-model`, `bin/spatial-pacing-oracle`,
+`share/crucible/formal`, `gdb`, `gdbserver`, and `ssh`, exposes
+`passthru.model = crucible-model`, and installs `crucible-debugger-live-matrix`.
 
 The CLI resolves QEMU and the plugin in
 `crates/crucible/crucible-cli/src/cli/backend.rs`
