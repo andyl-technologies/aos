@@ -1,7 +1,7 @@
 //! Content-addressed Terrane snapshot archival and verified restoration.
 //!
 //! Translates between local XFS sandbox snapshots (`upper/`, `work/`,
-//! `roots.json`) and NAR-compatible Terrane commits so snapshots can be
+//! `roots.json`) and canonical Terrane commits so snapshots can be
 //! published (`snapshot publish`) and restored across hosts
 //! (`restore --from-terrane`) while preserving overlayfs whiteouts, opaque
 //! directory xattrs, and guest ownership/mode metadata.
@@ -37,9 +37,9 @@
 //!     ]
 //!   }
 //!   ```
-//! - `upper/`: NAR-sanitized copy of the snapshot overlay upper layer (regular
+//! - `upper/`: sanitized copy of the snapshot overlay upper layer (regular
 //!   files, directories, and symlinks; device nodes, FIFOs, and sockets stripped).
-//! - `work/`: NAR-sanitized copy of the snapshot `/work` tree.
+//! - `work/`: sanitized copy of the snapshot `/work` tree.
 //!
 //! During restoration, every path in `manifest.json`, `upper-meta.json`,
 //! `work/`, and `upper/` is validated with Linux
@@ -142,7 +142,7 @@ pub fn validate_relative_meta_path(rel: &str) -> Result<Vec<&str>, String> {
 }
 
 /// Stages a local snapshot directory (`snap_dir/{upper,work}`) into a clean,
-/// NAR-compatible directory at `stage_dir` alongside `manifest.json` and
+/// Terrane-compatible directory at `stage_dir` alongside `manifest.json` and
 /// `upper-meta.json`.
 ///
 /// # Errors
@@ -616,7 +616,7 @@ fn stage_upper_recursive(
                     mode: perm_mode,
                 });
             }
-            // Strip all character device nodes from staged NAR tree.
+            // Strip all character device nodes from staged Terrane tree.
             continue;
         }
 

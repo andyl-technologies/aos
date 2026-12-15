@@ -29,11 +29,11 @@ Unified Catalog    = Signed L0 WAL Segments  -->  Compacted L1 Prolly Multimap S
                      (per-writer inboxes)         + Hotcache + Signed Snapshot & Timestamp
 ```
 
-- **Filesystem trees** follow the NAR data model (regular files with owner
-  execute bit, symlinks up to 4,095 bytes, and nested directories). Identical
-  trees always hash to the same `blake3:<64-hex>` root digest regardless of
-  edit history, so diff, merge, and deduplication skip unchanged subtrees in
-  O(1).
+- **Filesystem trees** use a minimal, deterministic tree model (regular files
+  with an owner-execute bit, symlinks up to 4,095 bytes, and nested
+  directories). Identical trees always hash to the same `blake3:<64-hex>` root
+  digest regardless of edit history, so diff, merge, and deduplication skip
+  unchanged subtrees in O(1).
 - **Disclosure domains** isolate every object and route into `public` or
   `private/<name>` (`1..=63` characters from `[a-z0-9.-]`). Unauthorized domain
   requests return existence-hiding `404 Not Found`.
@@ -95,9 +95,9 @@ Terrane is a good fit when you need to:
 
 Terrane is not a POSIX lock server, a general-purpose relational database, or a
 replacement for Git's full commit/author/reflog workflow. Filesystem trees carry
-only NAR metadata (contents, symlink target, and owner execute bit `0100`);
-arbitrary POSIX permissions, ownership, xattrs, FIFOs, sockets, and device
-nodes are rejected on ingest.
+only minimal file metadata (contents, symlink target, and owner execute bit
+`0100`); arbitrary POSIX permissions, ownership, xattrs, FIFOs, sockets, and
+device nodes are rejected on ingest.
 
 ## Prerequisites
 
@@ -169,7 +169,7 @@ garbage collection.
 
 **Store and govern trees**
 
-- [Trees and refs](trees-and-refs.md) explains the NAR-compatible tree model,
+- [Trees and refs](trees-and-refs.md) explains the filesystem tree model,
   `View`/`Rev` syntax, CRDT `ns = "refs"`, `fork`/`merge`/`fold`/`tag`/`delete`,
   and `push`/`pull`.
 - [Tokens and provenance](tokens-and-provenance.md) covers disclosure domains,

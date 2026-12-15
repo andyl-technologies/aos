@@ -6,7 +6,7 @@
 ##!    `aos.sandbox.terrane.issuers` inherits `aos.terrane.issuers`).
 ##! 2. `terrane` CLI <-> `aos-sandboxd` `FsStore` interoperability (packs,
 ##!    indexes, ref records, and `StoreKey::Log` ref-log entries).
-##! 3. Canonical disclosure domains (`public`, `private/alice`), NAR-sanitized
+##! 3. Canonical disclosure domains (`public`, `private/alice`), sanitized
 ##!    `export terrane`, live `terrane:<ref>` attachments with durable
 ##!    `terrane-cached` lease pinning + debounced `access-log.txt`, setuid
 ##!    stripping (`0555`), `--noexec`, and atomic `MOVE_MOUNT_BENEATH` refresh
@@ -207,7 +207,7 @@ in
       run_as("alice", "aos-sandbox attach --noexec consumer art_nx terrane:heads/artifacts")
       run_as("alice", "aos-sandbox attach --domain private/alice --subpath sub consumer priv_sub terrane:heads/private-art")
 
-      # Verify contents, symlink, NAR setuid stripping (0555), read-only (EROFS),
+      # Verify contents, symlink, Terrane setuid stripping (0555), read-only (EROFS),
       # noexec enforcement, private subpath, AND durable `terrane-cached` lease + access-log!
       assert run_as("alice", "aos-sandbox exec consumer -- cat /mnt/art/data.txt").strip() == "v1"
       assert run_as("alice", "aos-sandbox exec consumer -- cat /mnt/art/latest").strip() == "v1"

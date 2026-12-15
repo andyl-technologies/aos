@@ -23,14 +23,14 @@ on the host side inside `aos-sandboxd`, `aos-sbx-rootfs`, and `aos-sbx-bind`:
   requiring non-empty `policy.terrane.issuers`). For `public` bases when
   `/dev/fuse` and `terrane-cached` are available, `aos-sbx-rootfs` mounts
   `terrane-fuse --uid <uid_first> --gid <uid_first>` directly on `lower_mapped`
-  so FUSE NAR inodes report the sandbox slot's mapped UID/GID without requiring
+  so FUSE tree inodes report the sandbox slot's mapped UID/GID without requiring
   `MOUNT_ATTR_IDMAP`; private domains and FUSE-less hosts fall back to
   XFS materialization under `<STATE_ROOT>/.bases/terrane-<digest>` + ID-mapped
   bind mount.
 - **Portable Terrane snapshots (`snapshot publish` & `restore --from-terrane`).**
   `snapshot_terrane.rs` archives local XFS snapshots into a schema-versioned
   Terrane tree (`aos.sandbox.terrane-snapshot/v1`) containing `manifest.json`,
-  NAR-sanitized `work/` and `upper/`, and `upper-meta.json` recording overlayfs
+  sanitized `work/` and `upper/` trees, and `upper-meta.json` recording overlayfs
   whiteouts (`S_IFCHR(0, 0)`), `trusted.overlay.opaque` xattrs, and guest
   `uid`/`gid`/`mode`. On restore, every relative path is validated under Linux
   `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` before replaying whiteouts,

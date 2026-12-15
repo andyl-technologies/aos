@@ -83,9 +83,9 @@ Every file's content identity is a pure function of its bytes:
   store a direct chunk reference; multi-chunk files store a canonical CBOR
   manifest referencing up to `381_300` ordered chunks.
 - **Prolly directory trees (`terrane-core::prolly`, `terrane-format::tree_load`)**:
-  Every directory is its own history-independent search tree following the NAR
-  data model (regular files with executable bit, symlinks up to `4095` bytes,
-  and nested directories). Levels (`<= 16`) partition lexicographically ordered
+  Every directory is its own history-independent search tree of regular files
+  (with an executable bit), symlinks (up to `4095` bytes), and nested
+  directories. Levels (`<= 16`) partition lexicographically ordered
   entries into nodes of at most `1024` items with disjoint `(lo, hi]` sibling
   key-bound verification on load. Equal trees always produce identical root
   digests regardless of edit history (`Prolly.shape_unique`,

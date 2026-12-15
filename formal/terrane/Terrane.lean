@@ -111,7 +111,7 @@ theorems.
 | --- | --- | --- |
 | Chunk | A run of file bytes cut by content. | `Chunker`, `Format.Gear` |
 | File content | One chunk, or a manifest listing chunks. Its identity is a function of the bytes alone. | `Content`, `Format.Manifest` |
-| Tree | A directory of files, symlinks, and directories: the NAR data model. Each directory is its own search tree. | `Tree`, `Algebra`, `Prolly`, `Format.Node` |
+| Tree | A canonical directory of regular files (with an execute bit), symlinks, and nested directories. Each directory is its own search tree. | `Tree`, `Algebra`, `Prolly`, `Format.Node` |
 | Commit | A tree, its parents, and a signature. | `History`, `Format.Commit` |
 | Ref | A branch, tag, or job name stored as signed `RefOp` rows in the `ns = "refs"` WAL/L1 multimap. | `Refs`, `Wal.Segment`, `Multimap.Core` |
 

@@ -981,7 +981,7 @@ fn mount_terrane_base(
         .map_err(|e| (1, format!("verify Terrane base `{base}`: {e}")))?;
 
     // Public-domain fast path: mount `terrane-fuse` directly on `lower_mapped`
-    // with `--uid <uid_first> --gid <uid_first>` so FUSE NAR inodes stack
+    // with `--uid <uid_first> --gid <uid_first>` so FUSE tree inodes stack
     // directly under overlayfs without `MOUNT_ATTR_IDMAP`.
     if domain == "public"
         && let Ok(slot_uid) = u32::try_from(uid_first)
