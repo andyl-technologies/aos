@@ -14,6 +14,8 @@ use terrane_authz::{
     Proof, SELECTOR_HEADER, parse_authorization_header_within_limits, parse_selector_header_bytes,
 };
 use terrane_catalog::{ACCESS_NAMESPACE, AccessTouch};
+use terrane_core::base::{Digest, Kind};
+use terrane_core::ident::object_id;
 use terrane_format::domain::Domain;
 use terrane_pack::HardenedZstdCodec;
 use terrane_store::backend::ObjectStore as _;
@@ -28,7 +30,7 @@ use terrane_wire::route::{ByteRange, Method, Route, cut_target};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::surfaces::{
-    SurfaceAuthContext, SurfaceId, SurfaceWriter, is_potentially_mutating,
+    SurfaceAuthContext, SurfaceDispatch, SurfaceId, SurfaceWriter, is_potentially_mutating,
     persistence_failure_response, route_to_surface,
 };
 
@@ -37,7 +39,10 @@ use super::persist::{
     build_surface_wal_effects, persist_effects,
 };
 use super::reapi_unix::{LocalUnixReapiPeer, SANDBOX_UID_BASE_MIN};
-use super::state::{DirtySurfaces, WireAdapter, hydrate_all_surfaces, hydrate_dirty_surfaces};
+use super::state::{
+    DirtySurfaces, WireAdapter, hydrate_all_surfaces, hydrate_dirty_surfaces,
+    hydrate_reapi_domain_from_parts,
+};
 use super::{TerranedService, TerranedState};
 
 /// Builds the Axum [`Router`] for `terraned`.
@@ -151,6 +156,152 @@ fn handle_metrics(service: &TerranedService, method: &HttpMethod) -> Response<Bo
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+/// Pre-warms `pack_cache` from the backing object store (with no state lock
+/// held) if a lazily-hydrated non-default REAPI domain has shelves in
+/// `gateway.store` whose pack payloads were evicted from the bounded LRU cache.
+async fn ensure_reapi_domain_packs_cached(service: &TerranedService, raw_path: &str, body: &[u8]) {
+    let missing_packs: Vec<(Domain, Digest, String)> = {
+        let state = service.inner.state.read().await;
+        let Some((Some(domain_key), target_domain)) =
+            state.surfaces.peek_reapi_target_domain(raw_path, body)
+        else {
+            return;
+        };
+        if state.hydrated_reapi_domains.contains(&domain_key)
+            || state.gateway.store.get_shelf(&target_domain).is_none()
+        {
+            return;
+        }
+        let pack_cache = service
+            .inner
+            .pack_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let search_domains: [&Domain; 2] = [&target_domain, &Domain::Public];
+        let domain_count = if target_domain == Domain::Public {
+            1
+        } else {
+            2
+        };
+        let mut missing = Vec::new();
+        for &dom in &search_domains[..domain_count] {
+            let Some(shelf) = state.gateway.store.get_shelf(dom) else {
+                continue;
+            };
+            for ((pack_id, _), _) in &shelf.packs {
+                let key = (dom.clone(), *pack_id);
+                if pack_cache.peek(&key).is_none()
+                    && let Some((store_key, _)) = state.pack_locations.get(&key)
+                {
+                    missing.push((dom.clone(), *pack_id, store_key.clone()));
+                }
+            }
+            for ((_, pack_id, _), _) in &shelf.wal_packs {
+                let key = (dom.clone(), *pack_id);
+                if pack_cache.peek(&key).is_none()
+                    && let Some((store_key, _)) = state.pack_locations.get(&key)
+                {
+                    missing.push((dom.clone(), *pack_id, store_key.clone()));
+                }
+            }
+        }
+        missing
+    };
+
+    for (dom, pack_id, store_key) in missing_packs {
+        if let Ok(Some(fetched)) = service.inner.store.backend().get(&store_key).await
+            && object_id(Kind::Pack, &fetched.value) == pack_id
+        {
+            let mut pack_cache = service
+                .inner
+                .pack_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pack_cache.insert((dom, pack_id), fetched.value);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_surface_with_state(
+    service: &TerranedService,
+    state: &mut TerranedState,
+    surface_hint: SurfaceId,
+    method: &HttpMethod,
+    raw_target: &str,
+    raw_path: &str,
+    raw_query: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    now: u64,
+    nonce: [u8; 16],
+    preverified_writer: Option<SurfaceWriter>,
+) -> Option<SurfaceDispatch> {
+    let recall_domain = if surface_hint == SurfaceId::Reapi && raw_path != "/reapi/v2/capabilities"
+    {
+        state
+            .surfaces
+            .peek_reapi_target_domain(raw_path, body)
+            .map(|(_, d)| d)
+            .unwrap_or_else(|| state.surfaces.policy(surface_hint).domain.clone())
+    } else {
+        state.surfaces.policy(surface_hint).domain.clone()
+    };
+    let active_recalls = state.active_recalls_for(&recall_domain, &service.inner.config);
+    let reapi_policy = state.surfaces.reapi_policy.clone();
+
+    let mut replay = service
+        .inner
+        .replay
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let TerranedState {
+        surfaces,
+        gateway,
+        global_recalls,
+        verified_wal_cache,
+        hydrated_reapi_domains,
+        ..
+    } = state;
+    let mut auth = SurfaceAuthContext {
+        issuers: &service.inner.config.issuers,
+        replay: &mut replay,
+        active_recalls: &active_recalls,
+        now,
+        nonce,
+        preverified_writer,
+    };
+    let mut reapi_loader = |target_domain: &Domain, domain_key: &str| {
+        let pack_cache = service
+            .inner
+            .pack_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        hydrate_reapi_domain_from_parts(
+            &gateway.store,
+            global_recalls,
+            verified_wal_cache,
+            hydrated_reapi_domains,
+            &reapi_policy,
+            &pack_cache,
+            &service.inner.config,
+            target_domain,
+            domain_key,
+            now,
+        )
+    };
+    surfaces.try_handle_detailed_with_reapi_loader(
+        method,
+        raw_target,
+        raw_path,
+        raw_query,
+        headers,
+        body,
+        &mut auth,
+        &mut reapi_loader,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_surface_request(
     service: &TerranedService,
@@ -190,6 +341,13 @@ async fn handle_surface_request(
         None
     };
 
+    if surface_hint == SurfaceId::Reapi
+        && raw_path != "/reapi/v2/capabilities"
+        && (unix_preverified_writer.is_some() || headers.contains_key(header::AUTHORIZATION))
+    {
+        ensure_reapi_domain_packs_cached(service, raw_path, body).await;
+    }
+
     let needs_persist_lock =
         service.inner.config.writable && is_potentially_mutating(surface_hint, method, raw_path);
 
@@ -198,27 +356,20 @@ async fn handle_surface_request(
             return empty_error_response(Outcome::Unavailable(5), None, now);
         };
         let mut state = service.inner.state.write().await;
-        let domain = state.surfaces.policy(surface_hint).domain.clone();
-        let active_recalls = state.active_recalls_for(&domain, &service.inner.config);
-        let dispatch = {
-            let mut replay = service
-                .inner
-                .replay
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let TerranedState { surfaces, .. } = &mut *state;
-            let mut auth = SurfaceAuthContext {
-                issuers: &service.inner.config.issuers,
-                replay: &mut replay,
-                active_recalls: &active_recalls,
-                now,
-                nonce,
-                preverified_writer: unix_preverified_writer,
-            };
-            surfaces.try_handle_detailed(
-                method, raw_target, raw_path, raw_query, headers, body, &mut auth,
-            )
-        };
+        let dispatch = dispatch_surface_with_state(
+            service,
+            &mut state,
+            surface_hint,
+            method,
+            raw_target,
+            raw_path,
+            raw_query,
+            headers,
+            body,
+            now,
+            nonce,
+            unix_preverified_writer,
+        );
         let Some(dispatch) = dispatch else {
             return empty_error_response(Outcome::Absent, None, now);
         };
@@ -237,27 +388,20 @@ async fn handle_surface_request(
 
         let prepared = {
             let mut state = service.inner.state.write().await;
-            let domain = state.surfaces.policy(surface_hint).domain.clone();
-            let active_recalls = state.active_recalls_for(&domain, &service.inner.config);
-            let dispatch = {
-                let mut replay = service
-                    .inner
-                    .replay
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let TerranedState { surfaces, .. } = &mut *state;
-                let mut auth = SurfaceAuthContext {
-                    issuers: &service.inner.config.issuers,
-                    replay: &mut replay,
-                    active_recalls: &active_recalls,
-                    now,
-                    nonce,
-                    preverified_writer: preverified_writer.clone(),
-                };
-                surfaces.try_handle_detailed(
-                    method, raw_target, raw_path, raw_query, headers, body, &mut auth,
-                )
-            };
+            let dispatch = dispatch_surface_with_state(
+                service,
+                &mut state,
+                surface_hint,
+                method,
+                raw_target,
+                raw_path,
+                raw_query,
+                headers,
+                body,
+                now,
+                nonce,
+                preverified_writer.clone(),
+            );
             let Some(dispatch) = dispatch else {
                 return empty_error_response(Outcome::Absent, None, now);
             };
@@ -267,7 +411,10 @@ async fn handle_surface_request(
             if !dispatch.state_changed {
                 return dispatch.response;
             }
-            let surface_domain = state.surfaces.policy(dispatch.surface).domain.clone();
+            let surface_domain = dispatch
+                .target_domain
+                .clone()
+                .unwrap_or_else(|| state.surfaces.policy(dispatch.surface).domain.clone());
             if preverified_writer.is_none() {
                 preverified_writer = dispatch.writer.clone();
             }
@@ -278,6 +425,7 @@ async fn handle_surface_request(
                 &state,
                 &catalog_id,
                 dispatch.surface,
+                &surface_domain,
                 rollback,
                 now,
                 service.inner.nonces.as_ref(),
@@ -308,6 +456,14 @@ async fn handle_surface_request(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 apply_effects_to_state(&mut state, &mut pack_cache, now, &effects);
+                if dispatch.surface == SurfaceId::Reapi
+                    && let Some(domain_key) = dispatch
+                        .rollback
+                        .as_ref()
+                        .and_then(|rb| rb.reapi_domain_key.as_ref())
+                {
+                    state.hydrated_reapi_domains.insert(domain_key.clone());
+                }
                 if state.store_refresh_epoch != start_refresh_epoch {
                     hydrate_all_surfaces(&mut state, &pack_cache, &service.inner.config, now);
                 }
