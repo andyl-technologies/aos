@@ -13,6 +13,10 @@ import Crucible.Core.Rng
 import Crucible.Core.RngExec
 import Crucible.Core.Time
 import Crucible.Core.Trace
+import Crucible.Cpu.InstructionBoundary
+import Crucible.Cpu.InterruptModel
+import Crucible.Cpu.MemoryFaultBus
+import Crucible.Cpu.RegisterFile
 import Crucible.Crypto.Blake3
 import Crucible.Crypto.Sha256
 import Crucible.Crypto.StableHasher
@@ -335,6 +339,21 @@ privilege and license boundaries.
 * `Crucible.Vm.ClockModel` — architectural x86 TSC / AArch64 CNTVCT projections,
   closed 9-source clock families, 6-mutation transforms, bounded wander, monotonicity
   policies, overdue timer resolution, source transitions, and weakened counterexample.
+* `Crucible.Cpu.MemoryFaultBus` — sparse 4 KiB `PagedGuestRam`, atomic `AllOrNothing`
+  `memory.mutation` batch engine, 6-phase fault-aware memory access bus, retention decay,
+  deterministic DRAM rowhammer, `memory.service` ticket ledger, `memory.ecc_event`,
+  Merkle page digest sync, and weakened `partialBatchCommit_corrupts_atomicity`.
+* `Crucible.Cpu.RegisterFile` — bit-exact 256-byte `CRUCREG1` register-mutation evidence
+  codec, manifest-parameterized `ArchRegisterFile` 4-way bit partition enforcement,
+  non-target register non-interference, and weakened `mutateReadOnlyBit_violates_manifest`.
+* `Crucible.Cpu.InterruptModel` — bit-exact 192-byte `CRUCEEV1` exception-delivery evidence
+  codec, x86 MCE vector 18 & AArch64 RAS hardware-error validation, 13-family interrupt
+  delivery pipeline (`edge` consume vs `level` repend), bounded interrupt storms, and
+  weakened `dropLevelWithoutRepend_loses_level_irq`.
+* `Crucible.Cpu.InstructionBoundary` — bit-exact 608-byte `CRUCIEV1` instruction evidence
+  and 56-byte `CRUCIOP1` + 24-byte x86 port-I/O transcript codecs, `skip`/`replay`/
+  `resultCorrupt` transforms, `CRUCIBLE_FAULT_ACTIVE_INSTRUCTION` TB-split chaining
+  prohibition, and weakened `chainTbPastArmedPc_misses_transform`.
 * `Crucible.Crypto.StableHasher` — exact 4-lane SplitMix64 `StableHasher` and
   `MaterialHash` matching `crucible-determinism` and `crucible-engine`.
 * `Crucible.Codec.Jcs` — RFC 8785 (JCS) integer-only canonical JSON serializer

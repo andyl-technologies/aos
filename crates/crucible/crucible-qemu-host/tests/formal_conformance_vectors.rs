@@ -2047,3 +2047,342 @@ fn live_rr_clock_ndjson_validates_against_crucible_model() -> TestResult {
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Stage 4: Live `crucible-model check-trace cpu-fault-slices` conformance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn live_cpu_fault_slices_ndjson_validates_against_crucible_model() -> TestResult {
+    let sink = VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask() | TraceChannel::SHMEM_RR);
+
+    let valid_events = vec![
+        // 1. Memory fault bus: atomic batch commit + Merkle sync.
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("memory"),
+            op: String::from("commit_batch"),
+            vcpu: 0,
+            icount: 100,
+            detail: serde_json::to_string(&json!({
+                "actions": [{
+                    "address": 0,
+                    "length": 4,
+                    "writable": true,
+                    "transform": {"kind": "bit_flip", "mask_hex": "deadbeef"}
+                }]
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("memory"),
+            op: String::from("sync_merkle"),
+            vcpu: 0,
+            icount: 100,
+            detail: String::from("{}"),
+        },
+        // 2. Register file: admit manifest descriptor + mutate writable bits.
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("register"),
+            op: String::from("register_descriptor"),
+            vcpu: 0,
+            icount: 110,
+            detail: serde_json::to_string(&json!({
+                "numeric_id": 1,
+                "name": "rflags",
+                "group": "flags",
+                "width_bits": 16,
+                "writable_mask_hex": "ff00",
+                "reserved_mask_hex": "00f0",
+                "ignored_mask_hex": "0000",
+                "read_only_mask_hex": "000f"
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("register"),
+            op: String::from("apply_transform"),
+            vcpu: 0,
+            icount: 120,
+            detail: serde_json::to_string(&json!({
+                "reg_id": 1,
+                "phase": 12,
+                "kind": "bit_flip",
+                "mask_hex": "5500",
+                "value_hex": "0000",
+                "rr_current_vcpu": 0,
+                "rr_cursor": 16,
+                "rr_quantum": 16
+            }))?,
+        },
+        // 3. Interrupt model: register level line, raise, drop (repends!), route, deliver.
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("interrupt"),
+            op: String::from("register_line"),
+            vcpu: 0,
+            icount: 130,
+            detail: serde_json::to_string(&json!({
+                "line_id": 1,
+                "source": "ioapic-lvl",
+                "family": "x86_io_apic",
+                "vector": 34,
+                "trigger": "level",
+                "target_vcpus": [0, 1],
+                "priority": 4
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("interrupt"),
+            op: String::from("raise_irq"),
+            vcpu: 0,
+            icount: 135,
+            detail: serde_json::to_string(&json!({"line_id": 1}))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("interrupt"),
+            op: String::from("apply_disposition"),
+            vcpu: 0,
+            icount: 136,
+            detail: serde_json::to_string(&json!({"line_id": 1, "mutation": "drop"}))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("interrupt"),
+            op: String::from("route_irq"),
+            vcpu: 0,
+            icount: 140,
+            detail: serde_json::to_string(&json!({"line_id": 1, "target_vcpu": 1}))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("interrupt"),
+            op: String::from("deliver_irq"),
+            vcpu: 1,
+            icount: 145,
+            detail: serde_json::to_string(&json!({"line_id": 1}))?,
+        },
+        // 4. Instruction boundary: arm skip rule, translate split TB (goto_tb disabled), execute skip.
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("instruction"),
+            op: String::from("arm_rule"),
+            vcpu: 0,
+            icount: 150,
+            detail: serde_json::to_string(&json!({
+                "rule_id": 1,
+                "pc_start": 4096,
+                "pc_length": 2,
+                "mutation": "skip"
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("instruction"),
+            op: String::from("translate_tb"),
+            vcpu: 0,
+            icount: 155,
+            detail: serde_json::to_string(&json!({
+                "start_pc": 4096,
+                "end_pc": 4112,
+                "enable_goto_tb": false
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("instruction"),
+            op: String::from("execute_step"),
+            vcpu: 0,
+            icount: 160,
+            detail: serde_json::to_string(&json!({
+                "pc": 4096,
+                "insn_bytes_hex": "6690",
+                "applied_transform": "skip",
+                "replay_count": 0
+            }))?,
+        },
+    ];
+
+    for event in &valid_events {
+        sink.record(event.clone());
+    }
+
+    let ndjson = sink.to_ndjson()?;
+    assert_eq!(ndjson.lines().count(), valid_events.len());
+    for (line, expected_event) in ndjson.lines().zip(&valid_events) {
+        let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(&decoded, expected_event);
+        assert_eq!(decoded.channel(), TraceChannel::FAULT_SIGNAL);
+        assert_eq!(decoded.kind_name(), "cpu_fault_slice_transition");
+    }
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    // Positive control: `crucible-model check-trace cpu-fault-slices`.
+    let (ok, verdict) = run_check_trace(&model_bin, "cpu-fault-slices", &ndjson)?;
+    assert!(ok, "check-trace cpu-fault-slices failed: {verdict}");
+    assert_eq!(verdict["ok"], Value::Bool(true));
+
+    let encode_ndjson = |events: &[FormalTraceEvent]| -> Result<String, Box<dyn Error>> {
+        Ok(events
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n")
+            + "\n")
+    };
+
+    // Negative control (a): `icount` regression on same node MUST fail closed.
+    let bad_icount = encode_ndjson(&[
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("memory"),
+            op: String::from("sync_merkle"),
+            vcpu: 0,
+            icount: 200,
+            detail: String::from("{}"),
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("memory"),
+            op: String::from("sync_merkle"),
+            vcpu: 0,
+            icount: 150,
+            detail: String::from("{}"),
+        },
+    ])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "cpu-fault-slices", &bad_icount)?;
+    assert!(!ok, "icount regression must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    // Negative control (b): memory batch targeting a read-only page MUST fail closed.
+    let bad_mem = encode_ndjson(&[FormalTraceEvent::CpuFaultSliceTransition {
+        node: String::from("node-0"),
+        slice: String::from("memory"),
+        op: String::from("commit_batch"),
+        vcpu: 0,
+        icount: 10,
+        detail: serde_json::to_string(&json!({
+            "actions": [{
+                "address": 0,
+                "length": 1,
+                "writable": false,
+                "transform": {"kind": "bit_flip", "mask_hex": "ff"}
+            }]
+        }))?,
+    }])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "cpu-fault-slices", &bad_mem)?;
+    assert!(!ok, "read-only memory batch must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    // Negative control (c): register mutation targeting a read-only bit MUST fail closed.
+    let bad_reg = encode_ndjson(&[
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("register"),
+            op: String::from("register_descriptor"),
+            vcpu: 0,
+            icount: 10,
+            detail: serde_json::to_string(&json!({
+                "numeric_id": 1,
+                "name": "rflags",
+                "group": "flags",
+                "width_bits": 16,
+                "writable_mask_hex": "ff00",
+                "reserved_mask_hex": "00f0",
+                "ignored_mask_hex": "0000",
+                "read_only_mask_hex": "000f"
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("register"),
+            op: String::from("apply_transform"),
+            vcpu: 0,
+            icount: 20,
+            detail: serde_json::to_string(&json!({
+                "reg_id": 1,
+                "phase": 11,
+                "kind": "bit_flip",
+                "mask_hex": "0001",
+                "value_hex": "0000",
+                "rr_current_vcpu": 0,
+                "rr_cursor": 4,
+                "rr_quantum": 16
+            }))?,
+        },
+    ])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "cpu-fault-slices", &bad_reg)?;
+    assert!(!ok, "read-only register bit mutation must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    // Negative control (d): x86 MCE on non-18 vector MUST fail closed.
+    let bad_irq = encode_ndjson(&[FormalTraceEvent::CpuFaultSliceTransition {
+        node: String::from("node-0"),
+        slice: String::from("interrupt"),
+        op: String::from("inject_exception"),
+        vcpu: 0,
+        icount: 30,
+        detail: serde_json::to_string(&json!({
+            "exception": {
+                "architecture": "x86_64",
+                "vector": 17,
+                "syndrome": 0,
+                "before_instruction": true,
+                "record": {"kind": "x86_machine_check", "bank": 0, "status": 1, "global_status": 1}
+            },
+            "evidence": {
+                "architecture": "x86_64",
+                "model_phase": 2,
+                "vector": 17,
+                "syndrome": 0,
+                "before_instruction": true,
+                "command_icount": 30,
+                "delivered_icount": 30,
+                "entry_pc": 4096
+            }
+        }))?,
+    }])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "cpu-fault-slices", &bad_irq)?;
+    assert!(!ok, "x86 MCE on vector 17 must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    // Negative control (e): TB chaining (`goto_tb`) across an armed instruction PC MUST fail closed.
+    let bad_tb = encode_ndjson(&[
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("instruction"),
+            op: String::from("arm_rule"),
+            vcpu: 0,
+            icount: 40,
+            detail: serde_json::to_string(&json!({
+                "rule_id": 1,
+                "pc_start": 4096,
+                "pc_length": 2,
+                "mutation": "skip"
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("instruction"),
+            op: String::from("translate_tb"),
+            vcpu: 0,
+            icount: 45,
+            detail: serde_json::to_string(&json!({
+                "start_pc": 4096,
+                "end_pc": 4112,
+                "enable_goto_tb": true
+            }))?,
+        },
+    ])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "cpu-fault-slices", &bad_tb)?;
+    assert!(!ok, "TB chaining past armed PC must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    Ok(())
+}

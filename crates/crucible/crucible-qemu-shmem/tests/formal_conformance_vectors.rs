@@ -40,14 +40,17 @@ use crucible_qemu_shmem::{
     FAULT_COMMAND_SLOT_RESERVATION_END_OFFSET, FAULT_COMMAND_SLOT_RESERVATION_START_OFFSET,
     FAULT_COMMAND_SLOT_RESERVED_OFFSET, FAULT_COMMAND_SLOT_V1_BYTES,
     FAULT_COMMAND_TARGET_ICOUNT_OFFSET, FAULT_COMMAND_TARGET_NODE_HASH_OFFSET,
-    FAULT_EVENT_HEADER_V1_BYTES, FAULT_EVENT_SLOT_V1_BYTES, FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1,
-    FAULT_HARDWARE_ERROR_PRIVILEGE_V1_MASK, FAULT_HARDWARE_ERROR_VISIBILITY_EXCEPTION,
-    FAULT_HARDWARE_ERROR_VISIBILITY_TELEMETRY, FAULT_INTERRUPT_MANIFEST_MAGIC_V1,
+    FAULT_EVENT_HEADER_V1_BYTES, FAULT_EVENT_SLOT_V1_BYTES, FAULT_EXCEPTION_EVIDENCE_V1_BYTES,
+    FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1, FAULT_HARDWARE_ERROR_PRIVILEGE_V1_MASK,
+    FAULT_HARDWARE_ERROR_VISIBILITY_EXCEPTION, FAULT_HARDWARE_ERROR_VISIBILITY_TELEMETRY,
+    FAULT_INSTRUCTION_EVIDENCE_HEADER_V1_BYTES, FAULT_INSTRUCTION_PORT_IO_EVIDENCE_ENTRY_V1_BYTES,
+    FAULT_INSTRUCTION_PORT_IO_EVIDENCE_HEADER_V1_BYTES, FAULT_INTERRUPT_MANIFEST_MAGIC_V1,
     FAULT_PAYLOAD_ARENA_HEADER_BYTES, FAULT_PAYLOAD_ARENA_READ_CURSOR_OFFSET,
     FAULT_PAYLOAD_ARENA_WRITE_CURSOR_OFFSET, FAULT_QUEUE_TERMINAL_EVIDENCE_MAGIC_V1,
     FAULT_REGISTER_CAPABILITY_IMPULSE, FAULT_REGISTER_CAPABILITY_VMSTATE,
-    FAULT_REGISTER_MANIFEST_MAGIC_V1, FAULT_RESOURCE_TERMINAL_EVIDENCE_MAGIC_V1,
-    FAULT_RESULT_ABI_MAJOR_OFFSET, FAULT_RESULT_ABI_MINOR_OFFSET, FAULT_RESULT_AFTER_HASH_OFFSET,
+    FAULT_REGISTER_EVIDENCE_HEADER_V1_BYTES, FAULT_REGISTER_MANIFEST_MAGIC_V1,
+    FAULT_RESOURCE_TERMINAL_EVIDENCE_MAGIC_V1, FAULT_RESULT_ABI_MAJOR_OFFSET,
+    FAULT_RESULT_ABI_MINOR_OFFSET, FAULT_RESULT_AFTER_HASH_OFFSET,
     FAULT_RESULT_APPLIED_ICOUNT_OFFSET, FAULT_RESULT_BEFORE_HASH_OFFSET,
     FAULT_RESULT_CAPABILITY_VERSION_OFFSET, FAULT_RESULT_EMITTED_TICK_OFFSET,
     FAULT_RESULT_EVIDENCE_HASH_OFFSET, FAULT_RESULT_HEADER_V2_BYTES, FAULT_RESULT_KIND_OFFSET,
@@ -64,30 +67,32 @@ use crucible_qemu_shmem::{
     FaultAcceleratorCapabilityRowV1, FaultBoundaryPhase, FaultCapabilityRowV1,
     FaultCapabilityScope, FaultClockCapabilityManifestV2, FaultClockCapabilityRowV2,
     FaultCommandHeaderV1, FaultCommandKind, FaultCommandSlotV1, FaultEventHeaderV1,
-    FaultEventOutcomeV1, FaultEventSlotV1, FaultHardwareErrorCapabilityManifestV1,
-    FaultHardwareErrorCapabilityRowV1, FaultHardwareErrorClassV1, FaultHardwareErrorMechanismV1,
-    FaultHardwareErrorRecordKindV1, FaultInstructionEvidenceOutcomeV1,
-    FaultInstructionMutationKindV1, FaultInstructionPortIoDirectionV1,
-    FaultInterruptCapabilityManifestV1, FaultInterruptCapabilityRowV1,
-    FaultInterruptDeliveryDropV1, FaultInterruptFamilyV1, FaultInterruptPolarityV1,
-    FaultInterruptTriggerV1, FaultPayloadArenaHeader, FaultRegisterCapabilityManifestV1,
-    FaultRegisterCapabilityRowV1, FaultRegisterGroupV1, FaultRegisterMutationKindV1,
-    FaultResultHeaderV2, FaultResultSlotV2, FaultResultStatus, FaultSystemCapabilityManifestV1,
-    FaultTargetManifestKind, FaultTargetManifestQueryV1, FaultTerminalEvidenceV1,
-    FaultTerminalReasonV1, FaultTerminalResourceV1, FaultTransportError, FrameEntry, FutexWait,
-    FutexWaitOutcome, HARD_FAULT_PAYLOAD_BYTES, HostPublicationWaitOutcome, IDLE_WAKE_NONE,
-    KIND_VM, LookaheadGateError, MEMORY_DIRTY_PAGE_BYTES_V1,
-    MEMORY_MUTATION_BATCH_EVIDENCE_HEADER_V1_BYTES, MEMORY_MUTATION_BATCH_EVIDENCE_MAGIC_V1,
-    MEMORY_MUTATION_BATCH_HEADER_V1_BYTES, MEMORY_MUTATION_BATCH_MAGIC_V1,
-    MEMORY_MUTATION_EVIDENCE_HEADER_V1_BYTES, MEMORY_MUTATION_EVIDENCE_MAGIC_V1,
-    MEMORY_MUTATION_FRAGMENT_TB_INVALIDATED, MEMORY_MUTATION_NO_VCPU,
-    MEMORY_MUTATION_PAYLOAD_HEADER_V1_BYTES, MEMORY_MUTATION_PAYLOAD_MAGIC_V1,
-    MEMORY_TRANSLATION_PERMISSION_READ, MEMORY_TRANSLATION_PERMISSION_WRITE, MemoryMappingRecordV1,
-    MemoryMutationAddressSpace, MemoryMutationAtomicity, MemoryMutationBatchActionV1,
-    MemoryMutationBatchEvidenceActionV1, MemoryMutationBatchEvidenceV1, MemoryMutationBatchV1,
-    MemoryMutationEvidenceV1, MemoryMutationFragmentV1, MemoryMutationPayloadV1,
-    MemoryMutationTransformKind, MemoryTranslationRecordV1, NODE_FAULT_EVIDENCE_MAGIC_V1,
-    NODE_FAULT_EVIDENCE_V1_BYTES, NODE_FAULT_PAYLOAD_HEADER_V1_BYTES, NODE_FAULT_PAYLOAD_MAGIC_V1,
+    FaultEventOutcomeV1, FaultEventSlotV1, FaultExceptionEvidenceV1,
+    FaultHardwareErrorCapabilityManifestV1, FaultHardwareErrorCapabilityRowV1,
+    FaultHardwareErrorClassV1, FaultHardwareErrorMechanismV1, FaultHardwareErrorRecordKindV1,
+    FaultInstructionEvidenceOutcomeV1, FaultInstructionEvidenceV1, FaultInstructionMutationKindV1,
+    FaultInstructionPortIoDirectionV1, FaultInstructionPortIoEntryV1,
+    FaultInstructionPortIoEvidenceV1, FaultInterruptCapabilityManifestV1,
+    FaultInterruptCapabilityRowV1, FaultInterruptDeliveryDropV1, FaultInterruptFamilyV1,
+    FaultInterruptPolarityV1, FaultInterruptTriggerV1, FaultPayloadArenaHeader,
+    FaultRegisterCapabilityManifestV1, FaultRegisterCapabilityRowV1, FaultRegisterGroupV1,
+    FaultRegisterMutationEvidenceV1, FaultRegisterMutationKindV1, FaultResultHeaderV2,
+    FaultResultSlotV2, FaultResultStatus, FaultSystemCapabilityManifestV1, FaultTargetManifestKind,
+    FaultTargetManifestQueryV1, FaultTerminalEvidenceV1, FaultTerminalReasonV1,
+    FaultTerminalResourceV1, FaultTransportError, FrameEntry, FutexWait, FutexWaitOutcome,
+    HARD_FAULT_PAYLOAD_BYTES, HostPublicationWaitOutcome, IDLE_WAKE_NONE, KIND_VM,
+    LookaheadGateError, MEMORY_DIRTY_PAGE_BYTES_V1, MEMORY_MUTATION_BATCH_EVIDENCE_HEADER_V1_BYTES,
+    MEMORY_MUTATION_BATCH_EVIDENCE_MAGIC_V1, MEMORY_MUTATION_BATCH_HEADER_V1_BYTES,
+    MEMORY_MUTATION_BATCH_MAGIC_V1, MEMORY_MUTATION_EVIDENCE_HEADER_V1_BYTES,
+    MEMORY_MUTATION_EVIDENCE_MAGIC_V1, MEMORY_MUTATION_FRAGMENT_TB_INVALIDATED,
+    MEMORY_MUTATION_NO_VCPU, MEMORY_MUTATION_PAYLOAD_HEADER_V1_BYTES,
+    MEMORY_MUTATION_PAYLOAD_MAGIC_V1, MEMORY_TRANSLATION_PERMISSION_READ,
+    MEMORY_TRANSLATION_PERMISSION_WRITE, MemoryMappingRecordV1, MemoryMutationAddressSpace,
+    MemoryMutationAtomicity, MemoryMutationBatchActionV1, MemoryMutationBatchEvidenceActionV1,
+    MemoryMutationBatchEvidenceV1, MemoryMutationBatchV1, MemoryMutationEvidenceV1,
+    MemoryMutationFragmentV1, MemoryMutationPayloadV1, MemoryMutationTransformKind,
+    MemoryTranslationRecordV1, NODE_FAULT_EVIDENCE_MAGIC_V1, NODE_FAULT_EVIDENCE_V1_BYTES,
+    NODE_FAULT_PAYLOAD_HEADER_V1_BYTES, NODE_FAULT_PAYLOAD_MAGIC_V1,
     NODE_FAULT_POLICY_JSON_MAGIC_V1, NodeFaultEvidenceV1, NodeFaultFieldTypeV1, NodeFaultFieldV1,
     NodeFaultOperationV1, NodeFaultPayloadV1, NodeFaultTargetKindV1, NodeSlot, NodeSlotError,
     PreemptionMailboxError, RingHeader, STATUS_DONE, STATUS_IDLE, STATUS_RUNNING,
@@ -4760,6 +4765,1125 @@ fn clock_model_vectors_match_rust_clock_transform_and_source_state() -> TestResu
         replayed > 0,
         "expected at least one non-weakened clock-model vector"
     );
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: Fault-Interacting CPU & Memory Slices differential conformance
+// ---------------------------------------------------------------------------
+
+const WEAKENED_MEMORY_FAULT_BUS_VECTORS: &[&str] = &["weakened_partial_batch_commit"];
+const WEAKENED_REGISTER_FILE_VECTORS: &[&str] = &["weakened_mutate_read_only_bit"];
+const WEAKENED_INTERRUPT_MODEL_VECTORS: &[&str] = &["weakened_drop_level_without_repend"];
+const WEAKENED_INSTRUCTION_BOUNDARY_VECTORS: &[&str] = &["weakened_chain_tb_past_armed_pc"];
+
+fn parse_stage4_arch(name: &str) -> Result<FaultCapabilityScope, Box<dyn Error>> {
+    match name {
+        "all" => Ok(FaultCapabilityScope::All),
+        "x86_64" => Ok(FaultCapabilityScope::X86_64),
+        "aarch64" => Ok(FaultCapabilityScope::Aarch64),
+        "virtio" => Ok(FaultCapabilityScope::Virtio),
+        "device" => Ok(FaultCapabilityScope::Device),
+        "accelerator" => Ok(FaultCapabilityScope::Accelerator),
+        other => Err(format!("unknown architecture `{other}`").into()),
+    }
+}
+
+fn parse_stage4_reg_group(name: &str) -> Result<FaultRegisterGroupV1, Box<dyn Error>> {
+    match name {
+        "general_purpose" => Ok(FaultRegisterGroupV1::GeneralPurpose),
+        "control_flow" => Ok(FaultRegisterGroupV1::ControlFlow),
+        "flags" => Ok(FaultRegisterGroupV1::Flags),
+        "segment" => Ok(FaultRegisterGroupV1::Segment),
+        "control" => Ok(FaultRegisterGroupV1::Control),
+        "system" => Ok(FaultRegisterGroupV1::System),
+        "debug" => Ok(FaultRegisterGroupV1::Debug),
+        "floating_point" => Ok(FaultRegisterGroupV1::FloatingPoint),
+        "vector" => Ok(FaultRegisterGroupV1::Vector),
+        "error" => Ok(FaultRegisterGroupV1::Error),
+        other => Err(format!("unknown register group `{other}`").into()),
+    }
+}
+
+fn parse_stage4_reg_mut_kind(name: &str) -> Result<FaultRegisterMutationKindV1, Box<dyn Error>> {
+    match name {
+        "bit_flip" => Ok(FaultRegisterMutationKindV1::BitFlip),
+        "stuck" => Ok(FaultRegisterMutationKindV1::Stuck),
+        "replace" => Ok(FaultRegisterMutationKindV1::Replace),
+        other => Err(format!("unknown register mutation kind `{other}`").into()),
+    }
+}
+
+fn parse_stage4_interrupt_family(name: &str) -> Result<FaultInterruptFamilyV1, Box<dyn Error>> {
+    match name {
+        "x86_local_apic_fixed" => Ok(FaultInterruptFamilyV1::X86LocalApicFixed),
+        "x86_ipi" => Ok(FaultInterruptFamilyV1::X86Ipi),
+        "x86_io_apic" => Ok(FaultInterruptFamilyV1::X86IoApic),
+        "x86_pic" => Ok(FaultInterruptFamilyV1::X86Pic),
+        "x86_msi" => Ok(FaultInterruptFamilyV1::X86Msi),
+        "x86_msi_x" => Ok(FaultInterruptFamilyV1::X86MsiX),
+        "x86_nmi" => Ok(FaultInterruptFamilyV1::X86Nmi),
+        "x86_timer" => Ok(FaultInterruptFamilyV1::X86Timer),
+        "arm_gic_sgi" => Ok(FaultInterruptFamilyV1::ArmGicSgi),
+        "arm_gic_ppi" => Ok(FaultInterruptFamilyV1::ArmGicPpi),
+        "arm_gic_spi" => Ok(FaultInterruptFamilyV1::ArmGicSpi),
+        "arm_gic_lpi" => Ok(FaultInterruptFamilyV1::ArmGicLpi),
+        "arm_timer" => Ok(FaultInterruptFamilyV1::ArmTimer),
+        other => Err(format!("unknown interrupt family `{other}`").into()),
+    }
+}
+
+fn parse_stage4_insn_mut_kind(
+    name: &str,
+) -> Result<FaultInstructionMutationKindV1, Box<dyn Error>> {
+    match name {
+        "result_corrupt" => Ok(FaultInstructionMutationKindV1::ResultCorrupt),
+        "skip" => Ok(FaultInstructionMutationKindV1::Skip),
+        "replay" => Ok(FaultInstructionMutationKindV1::Replay),
+        other => Err(format!("unknown instruction mutation kind `{other}`").into()),
+    }
+}
+
+fn parse_stage4_insn_outcome(
+    name: &str,
+) -> Result<FaultInstructionEvidenceOutcomeV1, Box<dyn Error>> {
+    match name {
+        "applied" => Ok(FaultInstructionEvidenceOutcomeV1::Applied),
+        "suppressed" => Ok(FaultInstructionEvidenceOutcomeV1::Suppressed),
+        "error" => Ok(FaultInstructionEvidenceOutcomeV1::Error),
+        other => Err(format!("unknown instruction outcome `{other}`").into()),
+    }
+}
+
+fn parse_stage4_port_io_dir(
+    name: &str,
+) -> Result<FaultInstructionPortIoDirectionV1, Box<dyn Error>> {
+    match name {
+        "read" => Ok(FaultInstructionPortIoDirectionV1::Read),
+        "write" => Ok(FaultInstructionPortIoDirectionV1::Write),
+        other => Err(format!("unknown port_io direction `{other}`").into()),
+    }
+}
+
+fn stage4_instruction_system_digest(
+    cpu_sha256: [u8; 32],
+    ram_sha256: [u8; 32],
+    device_sha256: [u8; 32],
+    ram_bytes: u64,
+    device_bytes: u64,
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"crucible.instruction-state.v1\0");
+    digest.update(cpu_sha256);
+    digest.update(ram_sha256);
+    digest.update(device_sha256);
+    digest.update(ram_bytes.to_le_bytes());
+    digest.update(device_bytes.to_le_bytes());
+    digest.finalize().into()
+}
+
+fn build_rust_register_evidence(
+    j: &Value,
+) -> Result<FaultRegisterMutationEvidenceV1, Box<dyn Error>> {
+    let architecture = parse_stage4_arch(j["architecture"].as_str().ok_or("architecture")?)?;
+    let model_phase = u16::try_from(j.get("model_phase").and_then(Value::as_u64).unwrap_or(11))?;
+    let vcpu_index = u32::try_from(j.get("vcpu_index").and_then(Value::as_u64).unwrap_or(0))?;
+    let numeric_id = u32::try_from(j.get("numeric_id").and_then(Value::as_u64).unwrap_or(1))?;
+    let mutation_kind =
+        parse_stage4_reg_mut_kind(j["mutation_kind"].as_str().ok_or("mutation_kind")?)?;
+    let declared_side_effects = u32::try_from(
+        j.get("declared_side_effects")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    )?;
+    let performed_side_effects = u32::try_from(
+        j.get("performed_side_effects")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::from(declared_side_effects)),
+    )?;
+    let first_bit = u32::try_from(j.get("first_bit").and_then(Value::as_u64).unwrap_or(0))?;
+    let bit_count = u32::try_from(j.get("bit_count").and_then(Value::as_u64).unwrap_or(1))?;
+    let observed_icount = j
+        .get("observed_icount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let rr_current_vcpu = j
+        .get("rr_current_vcpu")
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(vcpu_index));
+    let rr_cursor_position = j
+        .get("rr_cursor_position")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let rr_switch_quantum = j
+        .get("rr_switch_quantum")
+        .and_then(Value::as_u64)
+        .unwrap_or(100);
+    let before = decode_hex(j["before_hex"].as_str().ok_or("before_hex")?)?;
+    let after = decode_hex(j["after_hex"].as_str().ok_or("after_hex")?)?;
+    let mask = decode_hex(j["mask_hex"].as_str().ok_or("mask_hex")?)?;
+    let value = match j.get("value_hex").and_then(Value::as_str) {
+        Some(hex) => decode_hex(hex)?,
+        None if mutation_kind == FaultRegisterMutationKindV1::BitFlip => vec![0],
+        None => vec![0; mask.len()],
+    };
+    let manifest_digest = parse_hash32(j, "manifest_digest_hex", [3; 32])?;
+    let cpu_model_digest = parse_hash32(j, "cpu_model_digest_hex", [4; 32])?;
+    let before_sha256 = parse_hash32(j, "before_sha256_hex", Sha256::digest(&before).into())?;
+    let after_sha256 = parse_hash32(j, "after_sha256_hex", Sha256::digest(&after).into())?;
+    let execution_fingerprint_sha256 =
+        parse_hash32(j, "execution_fingerprint_sha256_hex", [5; 32])?;
+
+    Ok(FaultRegisterMutationEvidenceV1 {
+        architecture,
+        model_phase,
+        vcpu_index,
+        numeric_id,
+        mutation_kind,
+        declared_side_effects,
+        performed_side_effects,
+        first_bit,
+        bit_count,
+        observed_icount,
+        rr_current_vcpu,
+        rr_cursor_position,
+        rr_switch_quantum,
+        manifest_digest,
+        cpu_model_digest,
+        before_sha256,
+        after_sha256,
+        execution_fingerprint_sha256,
+        before,
+        after,
+        mask,
+        value,
+    })
+}
+
+fn build_rust_exception_evidence(j: &Value) -> Result<FaultExceptionEvidenceV1, Box<dyn Error>> {
+    let architecture = parse_stage4_arch(j["architecture"].as_str().ok_or("architecture")?)?;
+    let model_phase = u16::try_from(j.get("model_phase").and_then(Value::as_u64).unwrap_or(2))?;
+    let vcpu_index = u32::try_from(j.get("vcpu_index").and_then(Value::as_u64).unwrap_or(0))?;
+    let vector = u32::try_from(j["vector"].as_u64().ok_or("vector")?)?;
+    let syndrome = j.get("syndrome").and_then(Value::as_u64).unwrap_or(0);
+    let fault_address = j.get("fault_address").and_then(Value::as_u64);
+    let before_instruction = j
+        .get("before_instruction")
+        .and_then(Value::as_bool)
+        .unwrap_or(model_phase == 2);
+    let command_icount = j.get("command_icount").and_then(Value::as_u64).unwrap_or(0);
+    let delivered_icount = j
+        .get("delivered_icount")
+        .and_then(Value::as_u64)
+        .unwrap_or(command_icount);
+    let entry_pc = j.get("entry_pc").and_then(Value::as_u64).unwrap_or(0x800);
+    let before_sha256 = parse_hash32(j, "before_sha256_hex", [1; 32])?;
+    let after_sha256 = parse_hash32(j, "after_sha256_hex", [2; 32])?;
+
+    Ok(FaultExceptionEvidenceV1 {
+        architecture,
+        model_phase,
+        vcpu_index,
+        vector,
+        syndrome,
+        fault_address,
+        before_instruction,
+        command_icount,
+        delivered_icount,
+        entry_pc,
+        before_sha256,
+        after_sha256,
+    })
+}
+
+fn build_rust_port_io_evidence(
+    j: &Value,
+) -> Result<FaultInstructionPortIoEvidenceV1, Box<dyn Error>> {
+    let raw_entries = j["entries"].as_array().ok_or("missing entries")?;
+    let mut entries = Vec::with_capacity(raw_entries.len());
+    for entry in raw_entries {
+        entries.push(FaultInstructionPortIoEntryV1 {
+            direction: parse_stage4_port_io_dir(entry["direction"].as_str().ok_or("direction")?)?,
+            port: u32::try_from(entry["port"].as_u64().ok_or("port")?)?,
+            value: decode_hex(entry["value_hex"].as_str().ok_or("value_hex")?)?,
+            completed: entry
+                .get("completed")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        });
+    }
+    Ok(FaultInstructionPortIoEvidenceV1 { entries })
+}
+
+fn build_rust_instruction_evidence(
+    j: &Value,
+) -> Result<FaultInstructionEvidenceV1, Box<dyn Error>> {
+    let architecture = parse_stage4_arch(j["architecture"].as_str().ok_or("architecture")?)?;
+    let mutation_kind =
+        parse_stage4_insn_mut_kind(j["mutation_kind"].as_str().ok_or("mutation_kind")?)?;
+    let outcome = parse_stage4_insn_outcome(j["outcome"].as_str().ok_or("outcome")?)?;
+    let replay_ordinal =
+        u32::try_from(j.get("replay_ordinal").and_then(Value::as_u64).unwrap_or(0))?;
+    let replay_total = u32::try_from(j.get("replay_total").and_then(Value::as_u64).unwrap_or(0))?;
+    let opcode_class = u32::try_from(
+        j.get("opcode_class")
+            .and_then(Value::as_u64)
+            .unwrap_or(0x0100_0001),
+    )?;
+    let flags = u32::try_from(j.get("flags").and_then(Value::as_u64).unwrap_or(0))?;
+    let pc = j.get("pc").and_then(Value::as_u64).unwrap_or(0x1000);
+    let physical_address = j
+        .get("physical_address")
+        .and_then(Value::as_u64)
+        .unwrap_or(0x2000);
+    let observed_icount = j
+        .get("observed_icount")
+        .and_then(Value::as_u64)
+        .unwrap_or(17);
+    let vcpu_index = u32::try_from(j.get("vcpu_index").and_then(Value::as_u64).unwrap_or(0))?;
+    let mut destinations = Vec::new();
+    if let Some(arr) = j.get("destinations").and_then(Value::as_array) {
+        for v in arr {
+            destinations.push(u32::try_from(v.as_u64().ok_or("dest")?)?);
+        }
+    }
+    let instruction_bytes = decode_hex(
+        j["instruction_bytes_hex"]
+            .as_str()
+            .ok_or("instruction_bytes_hex")?,
+    )?;
+    let detail = if let Some(reg_ev) = j.get("detail_register_evidence") {
+        build_rust_register_evidence(reg_ev)?.encode()?
+    } else if let Some(pio) = j.get("detail_port_io") {
+        build_rust_port_io_evidence(pio)?.encode()?
+    } else if let Some(hex) = j.get("detail_hex").and_then(Value::as_str) {
+        decode_hex(hex)?
+    } else {
+        Vec::new()
+    };
+
+    let before_cpu_sha256 = parse_hash32(j, "before_cpu_sha256_hex", [1; 32])?;
+    let after_cpu_sha256 = parse_hash32(j, "after_cpu_sha256_hex", [2; 32])?;
+    let before_ram_sha256 = parse_hash32(j, "before_ram_sha256_hex", [5; 32])?;
+    let after_ram_sha256 = parse_hash32(j, "after_ram_sha256_hex", [6; 32])?;
+    let before_device_sha256 = parse_hash32(j, "before_device_sha256_hex", [7; 32])?;
+    let after_device_sha256 = parse_hash32(j, "after_device_sha256_hex", [8; 32])?;
+    let before_ram_bytes = j
+        .get("before_ram_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(4096);
+    let after_ram_bytes = j
+        .get("after_ram_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(4096);
+    let before_device_bytes = j
+        .get("before_device_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(128);
+    let after_device_bytes = j
+        .get("after_device_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(128);
+    let calc_before = stage4_instruction_system_digest(
+        before_cpu_sha256,
+        before_ram_sha256,
+        before_device_sha256,
+        before_ram_bytes,
+        before_device_bytes,
+    );
+    let calc_after = stage4_instruction_system_digest(
+        after_cpu_sha256,
+        after_ram_sha256,
+        after_device_sha256,
+        after_ram_bytes,
+        after_device_bytes,
+    );
+    let before_state_sha256 = parse_hash32(j, "before_state_sha256_hex", calc_before)?;
+    let after_state_sha256 = parse_hash32(j, "after_state_sha256_hex", calc_after)?;
+    let instruction_sha256 = parse_hash32(
+        j,
+        "instruction_sha256_hex",
+        Sha256::digest(&instruction_bytes).into(),
+    )?;
+    let manifest_sha256 = parse_hash32(j, "manifest_sha256_hex", [3; 32])?;
+    let code_page_count = usize::try_from(
+        j.get("code_page_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(1),
+    )?;
+    let cp0_base = j
+        .get("code_page_0_base")
+        .and_then(Value::as_u64)
+        .unwrap_or(0x2000);
+    let cp0_sha = parse_hash32(j, "code_page_0_sha256_hex", [4; 32])?;
+    let (code_page_bases, code_page_sha256) = if code_page_count == 2 {
+        let cp1_base = j
+            .get("code_page_1_base")
+            .and_then(Value::as_u64)
+            .unwrap_or(0x3000);
+        let cp1_sha = parse_hash32(j, "code_page_1_sha256_hex", [4; 32])?;
+        (vec![cp0_base, cp1_base], vec![cp0_sha, cp1_sha])
+    } else {
+        (vec![cp0_base], vec![cp0_sha])
+    };
+    let input_state_sha256 = if j
+        .get("input_state_sha256_hex")
+        .and_then(Value::as_str)
+        .is_some()
+    {
+        Some(parse_hash32(j, "input_state_sha256_hex", [0; 32])?)
+    } else {
+        None
+    };
+    let matched_input_state_sha256 =
+        parse_hash32(j, "matched_input_state_sha256_hex", before_state_sha256)?;
+
+    Ok(FaultInstructionEvidenceV1 {
+        architecture,
+        mutation_kind,
+        outcome,
+        replay_ordinal,
+        replay_total,
+        opcode_class,
+        flags,
+        pc,
+        physical_address,
+        observed_icount,
+        vcpu_index,
+        destinations,
+        instruction_sha256,
+        before_state_sha256,
+        after_state_sha256,
+        manifest_sha256,
+        before_cpu_sha256,
+        after_cpu_sha256,
+        input_state_sha256,
+        matched_input_state_sha256,
+        code_page_bases,
+        code_page_sha256,
+        before_ram_sha256,
+        after_ram_sha256,
+        before_device_sha256,
+        after_device_sha256,
+        before_ram_bytes,
+        after_ram_bytes,
+        before_device_bytes,
+        after_device_bytes,
+        instruction_bytes,
+        detail,
+    })
+}
+
+#[test]
+fn memory_fault_bus_vectors_match_rust_batch_codec_and_merkle() -> TestResult {
+    let vectors = load_vectors("memory-fault-bus.json")?;
+    let model_bin = find_crucible_model_bin();
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if WEAKENED_MEMORY_FAULT_BUS_VECTORS.contains(&name) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let steps = input["steps"].as_array().ok_or("missing input.steps")?;
+        let exp_steps = expected["steps"]
+            .as_array()
+            .ok_or("missing expected.steps")?;
+        assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+        let state = &expected["state"];
+        assert_eq!(
+            state["partial_commit_violations"].as_u64(),
+            Some(0),
+            "vector {name} strict memory bus must never partially commit"
+        );
+
+        // Verify CRUMBAT1 / CRUCMEM1 Rust wire framing for every commit_batch step.
+        for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+            if step["op"].as_str() != Some("commit_batch") {
+                continue;
+            }
+            let actions_val = step["actions"].as_array().ok_or("missing batch actions")?;
+            let expect_accepted = exp_step["accepted"].as_bool().ok_or("missing accepted")?;
+
+            let mut rust_actions = Vec::with_capacity(actions_val.len());
+            for (action_idx, act) in actions_val.iter().enumerate() {
+                let address = act["address"].as_u64().ok_or("action.address")?;
+                let length = u32::try_from(act["length"].as_u64().ok_or("action.length")?)?;
+                let is_gva = act.get("is_gva").and_then(Value::as_bool).unwrap_or(false);
+                let tr = &act["transform"];
+                let (transform_kind, mask, replacement_values) = match tr["kind"].as_str() {
+                    Some("bit_flip") => (
+                        MemoryMutationTransformKind::BitFlip,
+                        decode_hex(tr["mask_hex"].as_str().ok_or("mask_hex")?)?,
+                        Vec::new(),
+                    ),
+                    Some("replace") => (
+                        MemoryMutationTransformKind::Replace,
+                        decode_hex(tr["mask_hex"].as_str().ok_or("mask_hex")?)?,
+                        decode_hex(tr["values_hex"].as_str().ok_or("values_hex")?)?,
+                    ),
+                    other => {
+                        return Err(format!(
+                            "vector {name} step {step_idx} action {action_idx}: unknown transform {other:?}"
+                        )
+                        .into());
+                    }
+                };
+                let payload = MemoryMutationPayloadV1 {
+                    address_space: if is_gva {
+                        MemoryMutationAddressSpace::GuestVirtual
+                    } else {
+                        MemoryMutationAddressSpace::GuestPhysical
+                    },
+                    transform: transform_kind,
+                    atomicity: MemoryMutationAtomicity::AllOrNothing,
+                    vcpu_index: if is_gva { 0 } else { MEMORY_MUTATION_NO_VCPU },
+                    address,
+                    mask,
+                    values: replacement_values,
+                    expected_translation_sha256: [0; 32],
+                };
+                if expect_accepted {
+                    assert_eq!(payload.mask.len(), usize::try_from(length)?);
+                    let encoded = payload.encode_preparation()?;
+                    assert_eq!(
+                        MemoryMutationPayloadV1::decode_preparation(&encoded)?,
+                        payload
+                    );
+                }
+                rust_actions.push(MemoryMutationBatchActionV1 {
+                    action_hash: [u8::try_from(action_idx + 1)?; 32],
+                    mutation: payload,
+                });
+            }
+
+            let batch = MemoryMutationBatchV1 {
+                actions: rust_actions,
+                expected_precondition_sha256: [0; 32],
+            };
+            if actions_val.is_empty() {
+                assert!(!expect_accepted);
+                assert!(
+                    batch.encode_preparation().is_err(),
+                    "empty CRUMBAT1 must fail closed"
+                );
+            } else if expect_accepted {
+                let encoded = batch.encode_preparation()?;
+                assert_eq!(MemoryMutationBatchV1::decode(&encoded, true)?, batch);
+            }
+        }
+
+        // Verify deterministic Merkle page digest length (32B BLAKE3 hex = 64 chars)
+        // and clean zero-page consistency.
+        let total_pages = usize::try_from(state["total_pages"].as_u64().ok_or("total_pages")?)?;
+        let page_digests = state["page_digests_hex"]
+            .as_array()
+            .ok_or("missing page_digests_hex")?;
+        assert_eq!(page_digests.len(), total_pages);
+        for digest_val in page_digests {
+            let hex = digest_val.as_str().ok_or("digest string")?;
+            assert_eq!(
+                hex.len(),
+                64,
+                "vector {name} Merkle page digest must be 32 B"
+            );
+        }
+
+        if let Some(ref bin) = model_bin {
+            let live = run_crucible_model_subcommand(bin, "memory-fault-bus", input)?;
+            assert_eq!(
+                &live, expected,
+                "live crucible-model memory-fault-bus disagreed with checked-in vector `{name}`"
+            );
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(
+        skipped_counterexamples,
+        WEAKENED_MEMORY_FAULT_BUS_VECTORS.len()
+    );
+    assert!(replayed > 0);
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+#[test]
+fn register_file_vectors_match_rust_crucreg1_bit_for_bit() -> TestResult {
+    let vectors = load_vectors("register-file.json")?;
+    let model_bin = find_crucible_model_bin();
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if WEAKENED_REGISTER_FILE_VECTORS.contains(&name) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mode = input
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("machine");
+
+        match mode {
+            "codec" => {
+                let op = input["op"].as_str().ok_or("missing codec op")?;
+                let expect_ok = expected["ok"].as_bool().ok_or("missing ok")?;
+                match op {
+                    "encode_evidence" => {
+                        let ev = build_rust_register_evidence(input)?;
+                        match ev.encode() {
+                            Ok(wire) => {
+                                assert!(expect_ok, "vector {name} expected Rust encode failure");
+                                assert_eq!(
+                                    FAULT_REGISTER_EVIDENCE_HEADER_V1_BYTES, 256,
+                                    "CRUCREG1 fixed header must be 256 B"
+                                );
+                                assert_eq!(
+                                    encode_hex(&wire),
+                                    expected["wire_hex"].as_str().ok_or("wire_hex")?,
+                                    "vector {name} Rust CRUCREG1 wire bytes diverged from Lean"
+                                );
+                                assert_eq!(
+                                    wire.len() as u64,
+                                    expected["wire_len"].as_u64().ok_or("wire_len")?
+                                );
+                                assert_eq!(
+                                    FaultRegisterMutationEvidenceV1::decode(&wire)?,
+                                    ev,
+                                    "vector {name} Rust CRUCREG1 decode roundtrip"
+                                );
+                            }
+                            Err(err) => {
+                                assert!(
+                                    !expect_ok,
+                                    "vector {name} Rust encode failed unexpectedly: {err}"
+                                );
+                                assert_eq!(
+                                    Some(abi_error_tag(&err)),
+                                    expected.get("error").and_then(Value::as_str),
+                                    "vector {name} CRUCREG1 error tag mismatch"
+                                );
+                            }
+                        }
+                    }
+                    "decode_evidence" => {
+                        let wire = decode_hex(input["wire_hex"].as_str().ok_or("wire_hex")?)?;
+                        match FaultRegisterMutationEvidenceV1::decode(&wire) {
+                            Ok(ev) => {
+                                assert!(expect_ok, "vector {name} expected Rust decode failure");
+                                assert_eq!(encode_hex(&ev.encode()?), encode_hex(&wire));
+                            }
+                            Err(err) => {
+                                assert!(
+                                    !expect_ok,
+                                    "vector {name} Rust decode failed unexpectedly: {err}"
+                                );
+                                assert_eq!(
+                                    Some(abi_error_tag(&err)),
+                                    expected.get("error").and_then(Value::as_str),
+                                    "vector {name} CRUCREG1 decode error tag mismatch"
+                                );
+                            }
+                        }
+                    }
+                    other => return Err(format!("unknown register-file codec op `{other}`").into()),
+                }
+            }
+            "machine" => {
+                let arch = parse_stage4_arch(
+                    input
+                        .get("architecture")
+                        .and_then(Value::as_str)
+                        .unwrap_or("x86_64"),
+                )?;
+                let steps = input["steps"].as_array().ok_or("missing steps")?;
+                let exp_steps = expected["steps"].as_array().ok_or("missing exp_steps")?;
+                assert_eq!(steps.len(), exp_steps.len());
+
+                let mut manifest_rows = Vec::new();
+                let mut last_wire_hex: Option<String> = None;
+
+                for (step, exp_step) in steps.iter().zip(exp_steps) {
+                    let op = step["op"].as_str().ok_or("missing op")?;
+                    let accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    match op {
+                        "register_descriptor" if accepted => {
+                            manifest_rows.push(FaultRegisterCapabilityRowV1 {
+                                numeric_id: u32::try_from(
+                                    step["numeric_id"].as_u64().ok_or("numeric_id")?,
+                                )?,
+                                name: step["name"].as_str().ok_or("name")?.to_owned(),
+                                width_bits: u32::try_from(
+                                    step["width_bits"].as_u64().ok_or("width_bits")?,
+                                )?,
+                                group: parse_stage4_reg_group(
+                                    step["group"].as_str().ok_or("group")?,
+                                )?,
+                                model_phase_mask: (1_u64 << 10) | (1_u64 << 11),
+                                side_effects: 0,
+                                capabilities: FAULT_REGISTER_CAPABILITY_IMPULSE
+                                    | FAULT_REGISTER_CAPABILITY_VMSTATE,
+                                writable_mask: decode_hex(
+                                    step["writable_mask_hex"].as_str().ok_or("writable")?,
+                                )?,
+                                reserved_mask: decode_hex(
+                                    step["reserved_mask_hex"].as_str().ok_or("reserved")?,
+                                )?,
+                                ignored_mask: decode_hex(
+                                    step["ignored_mask_hex"].as_str().ok_or("ignored")?,
+                                )?,
+                                read_only_mask: decode_hex(
+                                    step["read_only_mask_hex"].as_str().ok_or("read_only")?,
+                                )?,
+                            });
+                        }
+                        "verify_evidence" if accepted => {
+                            let ev_json = step.get("evidence").unwrap_or(step);
+                            let ev = build_rust_register_evidence(ev_json)?;
+                            let wire = ev.encode()?;
+                            assert_eq!(FaultRegisterMutationEvidenceV1::decode(&wire)?, ev);
+                            last_wire_hex = Some(encode_hex(&wire));
+                        }
+                        _ => {}
+                    }
+                }
+
+                if !manifest_rows.is_empty() {
+                    let manifest = FaultRegisterCapabilityManifestV1 {
+                        architecture: arch,
+                        cpu_model: String::from("qemu64-x86_64-cpu"),
+                        rows: manifest_rows,
+                    };
+                    let encoded = manifest.encode()?;
+                    assert_eq!(
+                        FaultRegisterCapabilityManifestV1::decode(&encoded)?,
+                        manifest
+                    );
+                }
+
+                assert_eq!(
+                    last_wire_hex.as_deref(),
+                    expected["state"]["last_verified_wire_hex"].as_str(),
+                    "vector {name} Rust CRUCREG1 last_verified_wire_hex diverged from Lean"
+                );
+            }
+            other => return Err(format!("unknown register-file mode `{other}`").into()),
+        }
+
+        if let Some(ref bin) = model_bin {
+            let live = run_crucible_model_subcommand(bin, "register-file", input)?;
+            assert_eq!(
+                &live, expected,
+                "live crucible-model register-file disagreed with checked-in vector `{name}`"
+            );
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(
+        skipped_counterexamples,
+        WEAKENED_REGISTER_FILE_VECTORS.len()
+    );
+    assert!(replayed > 0);
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+#[test]
+fn interrupt_model_vectors_match_rust_cruceev1_bit_for_bit() -> TestResult {
+    let vectors = load_vectors("interrupt-model.json")?;
+    let model_bin = find_crucible_model_bin();
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if WEAKENED_INTERRUPT_MODEL_VECTORS.contains(&name) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mode = input
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("machine");
+
+        match mode {
+            "codec" => {
+                let op = input["op"].as_str().ok_or("missing codec op")?;
+                let expect_ok = expected["ok"].as_bool().ok_or("missing ok")?;
+                match op {
+                    "encode_evidence" => {
+                        let ev = build_rust_exception_evidence(input)?;
+                        match ev.encode() {
+                            Ok(wire) => {
+                                assert!(expect_ok, "vector {name} expected Rust encode failure");
+                                assert_eq!(wire.len(), FAULT_EXCEPTION_EVIDENCE_V1_BYTES);
+                                assert_eq!(FAULT_EXCEPTION_EVIDENCE_V1_BYTES, 192);
+                                assert_eq!(
+                                    encode_hex(&wire),
+                                    expected["wire_hex"].as_str().ok_or("wire_hex")?,
+                                    "vector {name} Rust CRUCEEV1 wire bytes diverged from Lean"
+                                );
+                                assert_eq!(
+                                    FaultExceptionEvidenceV1::decode(&wire)?,
+                                    ev,
+                                    "vector {name} Rust CRUCEEV1 decode roundtrip"
+                                );
+                            }
+                            Err(err) => {
+                                assert!(
+                                    !expect_ok,
+                                    "vector {name} Rust encode failed unexpectedly: {err}"
+                                );
+                                assert_eq!(
+                                    Some(abi_error_tag(&err)),
+                                    expected.get("error").and_then(Value::as_str),
+                                    "vector {name} CRUCEEV1 error tag mismatch"
+                                );
+                            }
+                        }
+                    }
+                    "decode_evidence" => {
+                        let wire = decode_hex(input["wire_hex"].as_str().ok_or("wire_hex")?)?;
+                        match FaultExceptionEvidenceV1::decode(&wire) {
+                            Ok(ev) => {
+                                assert!(expect_ok, "vector {name} expected Rust decode failure");
+                                assert_eq!(encode_hex(&ev.encode()?), encode_hex(&wire));
+                            }
+                            Err(err) => {
+                                assert!(
+                                    !expect_ok,
+                                    "vector {name} Rust decode failed unexpectedly: {err}"
+                                );
+                                assert_eq!(
+                                    Some(abi_error_tag(&err)),
+                                    expected.get("error").and_then(Value::as_str),
+                                    "vector {name} CRUCEEV1 decode error tag mismatch"
+                                );
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(format!("unknown interrupt-model codec op `{other}`").into());
+                    }
+                }
+            }
+            "machine" => {
+                let steps = input["steps"].as_array().ok_or("missing steps")?;
+                let exp_steps = expected["steps"].as_array().ok_or("missing exp_steps")?;
+                assert_eq!(steps.len(), exp_steps.len());
+
+                let mut last_wire_hex: Option<String> = None;
+                for (step, exp_step) in steps.iter().zip(exp_steps) {
+                    let op = step["op"].as_str().ok_or("missing op")?;
+                    let accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    match op {
+                        "register_line" => {
+                            let family = parse_stage4_interrupt_family(
+                                step["family"].as_str().ok_or("family")?,
+                            )?;
+                            let vector = u32::try_from(step["vector"].as_u64().ok_or("vector")?)?;
+                            let trigger = match step["trigger"].as_str().ok_or("trigger")? {
+                                "edge" => FaultInterruptTriggerV1::Edge,
+                                "level" => FaultInterruptTriggerV1::Level,
+                                other => {
+                                    return Err(format!("unknown trigger `{other}`").into());
+                                }
+                            };
+                            let delivery_drop = match trigger {
+                                FaultInterruptTriggerV1::Edge => {
+                                    FaultInterruptDeliveryDropV1::ConsumeEdge
+                                }
+                                FaultInterruptTriggerV1::Level => {
+                                    FaultInterruptDeliveryDropV1::RependAssertedLevel
+                                }
+                            };
+                            let mut target_vcpus = Vec::new();
+                            for v in step["target_vcpus"].as_array().ok_or("target_vcpus")? {
+                                target_vcpus.push(u32::try_from(v.as_u64().ok_or("vcpu")?)?);
+                            }
+                            let arch = match family {
+                                FaultInterruptFamilyV1::ArmGicSgi
+                                | FaultInterruptFamilyV1::ArmGicPpi
+                                | FaultInterruptFamilyV1::ArmGicSpi
+                                | FaultInterruptFamilyV1::ArmGicLpi
+                                | FaultInterruptFamilyV1::ArmTimer => FaultCapabilityScope::Aarch64,
+                                _ => FaultCapabilityScope::X86_64,
+                            };
+                            let line_id = step["line_id"].as_u64().ok_or("line_id")?;
+                            let manifest = FaultInterruptCapabilityManifestV1 {
+                                architecture: arch,
+                                rows: vec![FaultInterruptCapabilityRowV1 {
+                                    id: format!("line-{line_id}"),
+                                    controller: String::from("ctrl-0"),
+                                    source: step["source"].as_str().ok_or("source")?.to_owned(),
+                                    controller_version: String::from("test-irq-ctrl-v1"),
+                                    family,
+                                    vector_start: vector,
+                                    vector_end: vector,
+                                    replacement_vector_start: vector,
+                                    replacement_vector_end: vector,
+                                    trigger,
+                                    polarity: FaultInterruptPolarityV1::ActiveHigh,
+                                    target_vcpus,
+                                    model_phase_mask: 1_u64 << (23 - 1),
+                                    priority: u16::try_from(
+                                        step.get("priority").and_then(Value::as_u64).unwrap_or(0),
+                                    )?,
+                                    delivery_drop,
+                                    vmstate: true,
+                                }],
+                            };
+                            if accepted {
+                                let encoded = manifest.encode()?;
+                                assert_eq!(
+                                    FaultInterruptCapabilityManifestV1::decode(&encoded)?,
+                                    manifest
+                                );
+                            } else {
+                                assert!(
+                                    manifest.encode().is_err(),
+                                    "vector {name} rejected line config must fail Rust manifest encode"
+                                );
+                            }
+                        }
+                        "inject_exception" if accepted => {
+                            let ev = build_rust_exception_evidence(&step["evidence"])?;
+                            let wire = ev.encode()?;
+                            assert_eq!(wire.len(), FAULT_EXCEPTION_EVIDENCE_V1_BYTES);
+                            assert_eq!(FaultExceptionEvidenceV1::decode(&wire)?, ev);
+                            last_wire_hex = Some(encode_hex(&wire));
+                        }
+                        _ => {}
+                    }
+                }
+
+                assert_eq!(
+                    last_wire_hex.as_deref(),
+                    expected["state"]["last_evidence_wire_hex"].as_str(),
+                    "vector {name} Rust CRUCEEV1 last_evidence_wire_hex diverged from Lean"
+                );
+            }
+            other => return Err(format!("unknown interrupt-model mode `{other}`").into()),
+        }
+
+        if let Some(ref bin) = model_bin {
+            let live = run_crucible_model_subcommand(bin, "interrupt-model", input)?;
+            assert_eq!(
+                &live, expected,
+                "live crucible-model interrupt-model disagreed with checked-in vector `{name}`"
+            );
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(
+        skipped_counterexamples,
+        WEAKENED_INTERRUPT_MODEL_VECTORS.len()
+    );
+    assert!(replayed > 0);
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+#[test]
+fn instruction_boundary_vectors_match_rust_cruciev1_and_cruciop1_bit_for_bit() -> TestResult {
+    let vectors = load_vectors("instruction-boundary.json")?;
+    let model_bin = find_crucible_model_bin();
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if WEAKENED_INSTRUCTION_BOUNDARY_VECTORS.contains(&name) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mode = input
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("machine");
+
+        match mode {
+            "codec" => {
+                let op = input["op"].as_str().ok_or("missing codec op")?;
+                let expect_ok = expected["ok"].as_bool().ok_or("missing ok")?;
+                match op {
+                    "encode_port_io" => {
+                        let ev = build_rust_port_io_evidence(input)?;
+                        match ev.encode() {
+                            Ok(wire) => {
+                                assert!(expect_ok, "vector {name} expected Rust encode failure");
+                                assert_eq!(FAULT_INSTRUCTION_PORT_IO_EVIDENCE_HEADER_V1_BYTES, 56);
+                                assert_eq!(FAULT_INSTRUCTION_PORT_IO_EVIDENCE_ENTRY_V1_BYTES, 24);
+                                assert_eq!(
+                                    encode_hex(&wire),
+                                    expected["wire_hex"].as_str().ok_or("wire_hex")?,
+                                    "vector {name} Rust CRUCIOP1 wire bytes diverged from Lean"
+                                );
+                                assert_eq!(
+                                    FaultInstructionPortIoEvidenceV1::decode(&wire)?,
+                                    ev,
+                                    "vector {name} Rust CRUCIOP1 decode roundtrip"
+                                );
+                            }
+                            Err(err) => {
+                                assert!(
+                                    !expect_ok,
+                                    "vector {name} Rust port_io encode failed unexpectedly: {err}"
+                                );
+                                assert_eq!(
+                                    Some(abi_error_tag(&err)),
+                                    expected.get("error").and_then(Value::as_str)
+                                );
+                            }
+                        }
+                    }
+                    "decode_port_io" => {
+                        let wire = decode_hex(input["wire_hex"].as_str().ok_or("wire_hex")?)?;
+                        match FaultInstructionPortIoEvidenceV1::decode(&wire) {
+                            Ok(ev) => {
+                                assert!(expect_ok);
+                                assert_eq!(encode_hex(&ev.encode()?), encode_hex(&wire));
+                            }
+                            Err(err) => {
+                                assert!(!expect_ok);
+                                assert_eq!(
+                                    Some(abi_error_tag(&err)),
+                                    expected.get("error").and_then(Value::as_str)
+                                );
+                            }
+                        }
+                    }
+                    "encode_instruction_evidence" => {
+                        let ev = build_rust_instruction_evidence(input)?;
+                        match ev.encode() {
+                            Ok(wire) => {
+                                assert!(expect_ok, "vector {name} expected Rust encode failure");
+                                assert_eq!(FAULT_INSTRUCTION_EVIDENCE_HEADER_V1_BYTES, 608);
+                                assert_eq!(
+                                    encode_hex(&wire),
+                                    expected["wire_hex"].as_str().ok_or("wire_hex")?,
+                                    "vector {name} Rust CRUCIEV1 wire bytes diverged from Lean"
+                                );
+                                assert_eq!(
+                                    wire.len() as u64,
+                                    expected["wire_len"].as_u64().ok_or("wire_len")?
+                                );
+                                assert_eq!(
+                                    FaultInstructionEvidenceV1::decode(&wire)?,
+                                    ev,
+                                    "vector {name} Rust CRUCIEV1 decode roundtrip"
+                                );
+                            }
+                            Err(err) => {
+                                assert!(
+                                    !expect_ok,
+                                    "vector {name} Rust CRUCIEV1 encode failed unexpectedly: {err}"
+                                );
+                                assert_eq!(
+                                    Some(abi_error_tag(&err)),
+                                    expected.get("error").and_then(Value::as_str),
+                                    "vector {name} CRUCIEV1 error tag mismatch"
+                                );
+                            }
+                        }
+                    }
+                    "decode_instruction_evidence" => {
+                        let wire = decode_hex(input["wire_hex"].as_str().ok_or("wire_hex")?)?;
+                        match FaultInstructionEvidenceV1::decode(&wire) {
+                            Ok(ev) => {
+                                assert!(expect_ok);
+                                assert_eq!(encode_hex(&ev.encode()?), encode_hex(&wire));
+                            }
+                            Err(err) => {
+                                assert!(!expect_ok);
+                                assert_eq!(
+                                    Some(abi_error_tag(&err)),
+                                    expected.get("error").and_then(Value::as_str)
+                                );
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(
+                            format!("unknown instruction-boundary codec op `{other}`").into()
+                        );
+                    }
+                }
+            }
+            "machine" => {
+                assert_eq!(
+                    expected["state"]["missed_transforms"].as_u64(),
+                    Some(0),
+                    "vector {name} strict TB-split machine must never miss armed transforms"
+                );
+                let steps = input["steps"].as_array().ok_or("missing steps")?;
+                let exp_steps = expected["steps"].as_array().ok_or("missing exp_steps")?;
+                assert_eq!(steps.len(), exp_steps.len());
+
+                let mut last_wire_hex: Option<String> = None;
+                for (step, exp_step) in steps.iter().zip(exp_steps) {
+                    if step["op"].as_str() == Some("record_evidence")
+                        && exp_step["accepted"].as_bool() == Some(true)
+                    {
+                        let ev_json = step.get("evidence").unwrap_or(step);
+                        let ev = build_rust_instruction_evidence(ev_json)?;
+                        let wire = ev.encode()?;
+                        assert_eq!(FaultInstructionEvidenceV1::decode(&wire)?, ev);
+                        last_wire_hex = Some(encode_hex(&wire));
+                    }
+                }
+                assert_eq!(
+                    last_wire_hex.as_deref(),
+                    expected["state"]["last_evidence_wire_hex"].as_str(),
+                    "vector {name} Rust CRUCIEV1 last_evidence_wire_hex diverged from Lean"
+                );
+            }
+            other => return Err(format!("unknown instruction-boundary mode `{other}`").into()),
+        }
+
+        if let Some(ref bin) = model_bin {
+            let live = run_crucible_model_subcommand(bin, "instruction-boundary", input)?;
+            assert_eq!(
+                &live, expected,
+                "live crucible-model instruction-boundary disagreed with checked-in vector `{name}`"
+            );
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(
+        skipped_counterexamples,
+        WEAKENED_INSTRUCTION_BOUNDARY_VECTORS.len()
+    );
+    assert!(replayed > 0);
     assert_eq!(replayed + skipped_counterexamples, vectors.len());
     Ok(())
 }

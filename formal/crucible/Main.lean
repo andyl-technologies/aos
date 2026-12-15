@@ -2,6 +2,7 @@ import Reference.Authority
 import Reference.Campaign
 import Reference.Control
 import Reference.Core
+import Reference.CpuFaultSlices
 import Reference.CryptoCodecs
 import Reference.DeviceExec
 import Reference.Devices
@@ -44,6 +45,7 @@ Lean theorems are proved about.
 | `Reference.Shmem` | `NodeSlot` rendezvous, SPSC ring, `ControlLifecycle`, `"shmem-rr"` oracle | `Crucible.Protocol.*` |
 | `Reference.RrBoundary` | QEMU 8-state RR control boundary & fault active mask | `Crucible.Vm.RrBoundary` |
 | `Reference.RrClock` | Multi-vCPU RR machine, preemption mailbox, IPI boundaries, guest virtual clocks, `"rr-clock"` oracle | `Crucible.Vm.RrMachine`, `Crucible.Vm.ClockModel` |
+| `Reference.CpuFaultSlices` | Fault-interacting memory bus, register file (`CRUCREG1`), interrupt/exception model (`CRUCEEV1`), instruction-boundary TB split (`CRUCIEV1`/`CRUCIOP1`), `"cpu-fault-slices"` oracle | `Crucible.Cpu.{MemoryFaultBus,RegisterFile,InterruptModel,InstructionBoundary}` |
 | `Reference.VmLifecycle` | Registration, IdlePlan, Checkpoint, HotFork, Guest, `"hot-fork"` oracle | `Crucible.Vm.*` |
 | `Reference.RamPaging` | Paused-only RAM paging & `MemoryBudgetPermit`, `"ram-paging"` oracle | `Crucible.Vm.RamPaging` |
 | `Reference.Devices` | Deterministic `IoCore`, `Block`, `Ninep`, `NetLink` | `Crucible.Device.*` |
@@ -74,9 +76,9 @@ open Reference
 /-- Every vector command of `crucible-model`. -/
 def commands : List Command :=
   Core.commands ++ CryptoCodecs.commands ++ NodeContract.commands ++ Shmem.commands ++
-    RrBoundary.commands ++ RrClock.commands ++ VmLifecycle.commands ++ RamPaging.commands ++
-    Devices.commands ++ DeviceExec.commands ++ ProtocolRam.commands ++ Scheduler.commands ++
-    Topology.commands ++ FaultAdaptersAbi.commands ++ FaultEngine.commands ++
+    RrBoundary.commands ++ RrClock.commands ++ CpuFaultSlices.commands ++ VmLifecycle.commands ++
+    RamPaging.commands ++ Devices.commands ++ DeviceExec.commands ++ ProtocolRam.commands ++
+    Scheduler.commands ++ Topology.commands ++ FaultAdaptersAbi.commands ++ FaultEngine.commands ++
     FaultSignal.commands ++ SignalEval.commands ++ Triggers.commands ++
     TemporalGraph.commands ++ Store.commands ++ Authority.commands ++ Campaign.commands ++
     Control.commands ++ Workload.commands ++ WorldReducer.commands ++ DiffRun.commands ++
@@ -85,9 +87,9 @@ def commands : List Command :=
 /-- Every stateful oracle model exposed by `serve` and `check-trace`. -/
 def oracles : List Protocol.OracleModel :=
   [NodeContract.oracleModel, Shmem.oracleModel, RrBoundary.oracleModel, RrClock.rrClockOracle,
-   RamPaging.oracleModel, VmLifecycle.hotForkOracleModel, ProtocolRam.cnpOracleModel,
-   Scheduler.oracleModel, FaultEngine.faultEngineOracle, FaultSignal.oracleModel,
-   Triggers.oracleModel, TemporalGraph.oracleModel, Store.oracleModel,
+   CpuFaultSlices.cpuFaultSlicesOracle, RamPaging.oracleModel, VmLifecycle.hotForkOracleModel,
+   ProtocolRam.cnpOracleModel, Scheduler.oracleModel, FaultEngine.faultEngineOracle,
+   FaultSignal.oracleModel, Triggers.oracleModel, TemporalGraph.oracleModel, Store.oracleModel,
    Authority.oracleModel, Campaign.oracleModel, Control.oracleModel, Workload.oracleModel]
 
 def main (args : List String) : IO UInt32 :=
