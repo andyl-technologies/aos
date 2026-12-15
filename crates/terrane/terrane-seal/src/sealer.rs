@@ -1,6 +1,7 @@
 //! Pinned `*at` directory descriptors and the 9-step sealing & startup-recovery
 //! engine (`Terrane.Host.Seal`, `Terrane.Host.Recover`).
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
@@ -8,6 +9,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use aos_linux_fsverity::{FsVerityConfig, enable_verity, is_verity_enabled, measure_verity};
 use rustix::fs::{
@@ -262,6 +264,45 @@ impl Drop for StagingGuard<'_> {
     }
 }
 
+/// Per-digest serialization table preventing concurrent mutations of the same
+/// sealed or pending `file_id` while allowing distinct files to seal in
+/// parallel across worker threads.
+#[derive(Debug, Default)]
+struct DigestLockTable {
+    active: Mutex<BTreeSet<Digest>>,
+    ready: Condvar,
+}
+
+struct DigestLockGuard<'a> {
+    table: &'a DigestLockTable,
+    id: Digest,
+}
+
+impl DigestLockTable {
+    fn acquire(&self, id: Digest) -> Result<DigestLockGuard<'_>, SealError> {
+        let mut active = self.active.lock().map_err(|_| SealError::Io {
+            operation: "lock per-digest serialization table",
+            source: io::Error::other("per-digest serialization lock poisoned"),
+        })?;
+        while !active.insert(id) {
+            active = self.ready.wait(active).map_err(|_| SealError::Io {
+                operation: "wait for per-digest serialization lock",
+                source: io::Error::other("per-digest serialization lock poisoned"),
+            })?;
+        }
+        Ok(DigestLockGuard { table: self, id })
+    }
+}
+
+impl Drop for DigestLockGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.table.active.lock() {
+            active.remove(&self.id);
+            self.table.ready.notify_all();
+        }
+    }
+}
+
 /// Synchronous file sealer executing the 9-step sealing procedure and startup
 /// recovery over [`SealerDir`].
 #[derive(Debug)]
@@ -269,6 +310,7 @@ pub struct Sealer {
     dirs: SealerDir,
     verity_mode: VerityMode,
     nonce_counter: AtomicU64,
+    digest_locks: DigestLockTable,
 }
 
 impl Sealer {
@@ -283,6 +325,7 @@ impl Sealer {
             dirs: SealerDir::open(root)?,
             verity_mode: VerityMode::Enforced,
             nonce_counter: AtomicU64::new(1),
+            digest_locks: DigestLockTable::default(),
         })
     }
 
@@ -290,8 +333,8 @@ impl Sealer {
     /// Linux fs-verity (such as tmpfs).
     ///
     /// Production binaries MUST use [`Sealer::open`]. This constructor executes
-    /// every staging, copy, close, reopen+inode check, chmod, fsync, read-back
-    /// BLAKE3 measurement, hard-link, directory fsync, and unlink step, while
+    /// every staging, copy, close, reopen+inode check, chmod, fsync, BLAKE3
+    /// measurement, hard-link, directory fsync, and unlink step, while
     /// bypassing only the kernel fs-verity ioctl.
     ///
     /// # Errors
@@ -302,6 +345,7 @@ impl Sealer {
             dirs: SealerDir::open_with_mode_policy(root, false)?,
             verity_mode: VerityMode::SimulatedForTests,
             nonce_counter: AtomicU64::new(1),
+            digest_locks: DigestLockTable::default(),
         })
     }
 
@@ -346,6 +390,10 @@ impl Sealer {
             });
         }
 
+        // Serialize concurrent seals/deletes targeting the same `claim_id` while
+        // allowing distinct files to seal concurrently across worker threads.
+        let _digest_guard = self.digest_locks.acquire(claim_id)?;
+
         let staging_name = self.next_staging_name();
 
         // Step 1: create fresh file in staging/ with mode STAGING_MODE (0o600).
@@ -366,8 +414,20 @@ impl Sealer {
             source: errno.into(),
         })?;
 
-        // Step 2: copy strictly `claim_len` bytes from source_fd; reject short EOF and excess bytes.
-        copy_exact_bounded(source_fd, write_fd.as_fd(), claim_len)?;
+        // Step 2: copy strictly `claim_len` bytes from source_fd into our
+        // private staging file while streaming BLAKE3 over the exact private
+        // buffer written to disk. Reject short EOF, excess bytes, and claim
+        // mismatches before enabling fs-verity or fsyncing.
+        let compute_sim_verity = self.verity_mode == VerityMode::SimulatedForTests;
+        let (measured_id, simulated_verity) = copy_exact_bounded_and_hash(
+            source_fd,
+            write_fd.as_fd(),
+            claim_len,
+            compute_sim_verity,
+        )?;
+        if measured_id != claim_id {
+            return Err(SealError::ClaimMismatch);
+        }
 
         // Step 3: close writable descriptor before enabling fs-verity.
         drop(write_fd);
@@ -389,6 +449,7 @@ impl Sealer {
         })?;
         if reopened_stat.st_dev != created_stat.st_dev
             || reopened_stat.st_ino != created_stat.st_ino
+            || u64::try_from(reopened_stat.st_size).unwrap_or(u64::MAX) != claim_len
         {
             return Err(SealError::StagingIdentityChanged);
         }
@@ -409,15 +470,8 @@ impl Sealer {
             source: errno.into(),
         })?;
 
-        // Step 7: read back the immutable file to measure BLAKE3 file_id and
-        // verity digest, then hard-link into sealed/<aa>/<hex>.
-        let compute_sim_verity = self.verity_mode == VerityMode::SimulatedForTests;
-        let (measured_id, measured_len, simulated_verity) =
-            measure_file_id(ro_fd.as_fd(), compute_sim_verity)?;
-        if measured_id != claim_id || measured_len != claim_len {
-            return Err(SealError::ClaimMismatch);
-        }
-
+        // Step 7: measure kernel fs-verity digest on the immutable file, then
+        // hard-link into sealed/<aa>/<hex>.
         let verity_sha256 = match self.verity_mode {
             VerityMode::Enforced => *measure_verity(ro_fd.as_fd())?.as_bytes(),
             VerityMode::SimulatedForTests => simulated_verity,
@@ -480,6 +534,7 @@ impl Sealer {
     /// Returns [`SealError::NotFound`] if the sealed entry does not exist, or
     /// [`SealError::Io`] on filesystem failure.
     pub fn rename_to_pending(&self, id: Digest) -> Result<(), SealError> {
+        let _digest_guard = self.digest_locks.acquire(id)?;
         let hex_id = hex_encode(id.as_bytes());
         let bucket_fd = self.dirs.bucket_fd(id.as_bytes()[0]);
         match renameat(bucket_fd, &hex_id, self.dirs.pending_fd(), &hex_id) {
@@ -511,6 +566,7 @@ impl Sealer {
     /// Returns [`SealError::NotFound`] if the pending entry does not exist, or
     /// [`SealError::Io`] on filesystem failure.
     pub fn unlink_pending(&self, id: Digest) -> Result<(), SealError> {
+        let _digest_guard = self.digest_locks.acquire(id)?;
         let hex_id = hex_encode(id.as_bytes());
         match unlinkat(self.dirs.pending_fd(), &hex_id, AtFlags::empty()) {
             Ok(()) => {}
@@ -809,11 +865,12 @@ fn stat_allocated_bytes(stat: &rustix::fs::Stat) -> u64 {
     }
 }
 
-fn copy_exact_bounded(
+fn copy_exact_bounded_and_hash(
     source: BorrowedFd<'_>,
     dest: BorrowedFd<'_>,
     claim_len: u64,
-) -> Result<(), SealError> {
+    compute_sim_verity: bool,
+) -> Result<(Digest, [u8; 32]), SealError> {
     let mut src_file = dup_as_file(source, "dup source descriptor")?;
     src_file
         .seek(SeekFrom::Start(0))
@@ -824,6 +881,11 @@ fn copy_exact_bounded(
     let mut dst_file = dup_as_file(dest, "dup staging descriptor")?;
     let mut buf = vec![0u8; COPY_BUF_LEN];
     let mut copied = 0u64;
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(FILE_DOMAIN.as_bytes());
+    hasher.update(&[0x00]);
+    let mut sim_hash_input = Vec::new();
 
     while copied < claim_len {
         let remaining = claim_len - copied;
@@ -848,12 +910,16 @@ fn copy_exact_bounded(
                 actual: copied,
             });
         }
-        dst_file
-            .write_all(&buf[..n])
-            .map_err(|source| SealError::Io {
-                operation: "write staging file",
-                source,
-            })?;
+        let chunk = &buf[..n];
+        dst_file.write_all(chunk).map_err(|source| SealError::Io {
+            operation: "write staging file",
+            source,
+        })?;
+        hasher.update(chunk);
+        if compute_sim_verity && sim_hash_input.len() < 1024 * 1024 {
+            let take = (1024 * 1024 - sim_hash_input.len()).min(n);
+            sim_hash_input.extend_from_slice(&chunk[..take]);
+        }
         copied = copied.saturating_add(n as u64);
     }
 
@@ -875,7 +941,13 @@ fn copy_exact_bounded(
         return Err(SealError::OversizedInput { claimed: claim_len });
     }
 
-    Ok(())
+    let id = Digest::new(*hasher.finalize().as_bytes());
+    let simulated_verity = if compute_sim_verity {
+        sha256_hash(&sim_hash_input)
+    } else {
+        [0u8; 32]
+    };
+    Ok((id, simulated_verity))
 }
 
 fn measure_file_id(

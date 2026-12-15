@@ -1,0 +1,25 @@
+{
+  "caches": [
+    {
+      "writable": true,
+      "blobs": []
+    }
+  ],
+  "home": [],
+  "wals": [
+    {
+      "writer": "ci-1",
+      "seq": 1,
+      "segment": "seg-1-original"
+    }
+  ],
+  "catalog": [],
+  "op": {
+    "appendWal": {
+      "writer": "ci-1",
+      "seq": 1,
+      "segment": "seg-1-duplicate",
+      "homeAccepts": true
+    }
+  }
+}

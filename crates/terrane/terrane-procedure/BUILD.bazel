@@ -11,7 +11,7 @@ PACKAGE = aos_rust_package(
     version = "0.1.0",
     license_expression = "Apache-2.0",
     license_domain = "apache-host",
-    description = "Ordered mutating command procedures, transport adaptation, ref-swap builders, and collector cycle planning for Terrane",
+    description = "Ordered WAL/L1 mutating command procedures, transport adaptation, restore planning, and unified catalog collector cycle planning for Terrane",
 )
 
 rust_library(
@@ -22,11 +22,10 @@ rust_library(
     lint_config = "//tools/bazel/rules:workspace_lints",
     package = PACKAGE,
     deps = [
+        "//crates/terrane/terrane-catalog:terrane_catalog",
         "//crates/terrane/terrane-config:terrane_config",
         "//crates/terrane/terrane-core:terrane_core",
         "//crates/terrane/terrane-format:terrane_format",
-        "//crates/terrane/terrane-gc:terrane_gc",
-        "//crates/terrane/terrane-publish:terrane_publish",
     ] + aos_crates_deps([
         "thiserror",
     ]),

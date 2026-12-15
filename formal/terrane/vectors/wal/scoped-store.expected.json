@@ -1,0 +1,47 @@
+{
+  "probeOk": true,
+  "results": [
+    {
+      "answer": "created",
+      "bucket": "bucket-main",
+      "cred": "cred-wal-a",
+      "key": "public/wal/writer-a/00000000000000000001.wal"
+    },
+    {
+      "answer": "found:seg-1",
+      "bucket": "bucket-main",
+      "cred": "cred-wal-a",
+      "key": "public/wal/writer-a/00000000000000000001.wal"
+    },
+    {
+      "answer": "denied",
+      "bucket": "bucket-main",
+      "cred": "cred-wal-a",
+      "key": "public/wal/writer-a/00000000000000000001.wal"
+    },
+    {
+      "answer": "denied",
+      "bucket": "bucket-main",
+      "cred": "cred-wal-a",
+      "key": "public/wal/writer-a/00000000000000000001.wal"
+    },
+    {
+      "answer": "denied",
+      "bucket": "bucket-main",
+      "cred": "cred-ro",
+      "key": "public/wal/writer-b/00000000000000000001.wal"
+    },
+    {
+      "answer": "created",
+      "bucket": "bucket-main",
+      "cred": "cred-compact",
+      "key": "public/manifests/00000000000000000001-00000000000000000001.manifest"
+    },
+    {
+      "answer": "found:m1",
+      "bucket": "bucket-main",
+      "cred": "cred-compact",
+      "key": "public/manifests/00000000000000000001-00000000000000000001.manifest"
+    }
+  ]
+}

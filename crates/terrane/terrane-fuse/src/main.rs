@@ -145,6 +145,10 @@ struct Cli {
     /// Owner GID reported on FUSE inodes and mount options (e.g. sandbox slot gid_first).
     #[arg(long)]
     gid: Option<u32>,
+
+    /// Present owner-write permission bits (0644/0755) for writable overlayfs lower mounts.
+    #[arg(long, default_value_t = false)]
+    for_writable_lower: bool,
 }
 
 fn validate_inherited_fuse_fd(raw_fd: i32) -> Result<OwnedFd, String> {
@@ -242,6 +246,7 @@ fn start_mounted_generation(
         workers: cli.workers.max(1),
         uid: cli.uid.unwrap_or(0),
         gid: cli.gid.unwrap_or(0),
+        for_writable_lower: cli.for_writable_lower,
     };
     let server = Arc::new(
         FuseServer::with_lease(index, config, Arc::clone(cache), lease)
@@ -339,6 +344,7 @@ fn run_inherited_fd(
         workers: cli.workers.max(1),
         uid: cli.uid.unwrap_or(0),
         gid: cli.gid.unwrap_or(0),
+        for_writable_lower: cli.for_writable_lower,
     };
     let server = Arc::new(
         FuseServer::with_lease(index, config, cache, lease)

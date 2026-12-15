@@ -1,24 +1,31 @@
 //! Raw-URI Axum HTTP router, operational endpoints (`/healthz`, `/metrics`),
-//! strict HTTP `Range` parsing, and gateway/surface request dispatch for
-//! `terraned`.
+//! strict HTTP `Range` and `Terrane-Selector` parsing, authenticated
+//! `ns = "access"` LRU touch emission, and gateway/surface request dispatch
+//! for `terraned`.
 
 use std::collections::BTreeMap;
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, OriginalUri, Request as AxumRequest, State};
 use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, Response, StatusCode, header};
 use http_body_util::{BodyExt as _, Limited};
-use terrane_authz::{Proof, parse_authorization_header_within_limits};
+use terrane_authz::{
+    Proof, SELECTOR_HEADER, parse_authorization_header_within_limits, parse_selector_header_bytes,
+};
+use terrane_catalog::{ACCESS_NAMESPACE, AccessTouch};
 use terrane_format::domain::Domain;
 use terrane_pack::HardenedZstdCodec;
+use terrane_store::backend::ObjectStore as _;
 use terrane_store::http_date::format_http_date;
 use terrane_wire::edge::{PRIVATE_CACHE_CONTROL, cache_control_header};
 use terrane_wire::errors::Outcome;
 use terrane_wire::gateway::{
-    Effect, GatewayBody, GatewayRequest, handle_mut as gateway_handle_mut,
+    Effect, GatewayBody, GatewayRequest, GatewayResponse, authenticate_read,
+    handle_with_external_replay, serve_read,
 };
-use terrane_wire::route::{ByteRange, Method, Route, cut_target, format_etag};
+use terrane_wire::route::{ByteRange, Method, Route, cut_target};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::surfaces::{
     SurfaceAuthContext, SurfaceId, SurfaceWriter, is_potentially_mutating,
@@ -26,10 +33,10 @@ use crate::surfaces::{
 };
 
 use super::persist::{
-    MAX_SURFACE_CAS_RETRIES, apply_effects_to_state, build_surface_persistence_effects,
-    persist_effects,
+    MAX_SURFACE_WAL_RETRIES, apply_effects_to_state, build_access_touch_effect,
+    build_surface_wal_effects, persist_effects,
 };
-use super::state::{WireAdapter, hydrate_stale_surfaces};
+use super::state::{DirtySurfaces, WireAdapter, hydrate_all_surfaces, hydrate_dirty_surfaces};
 use super::{TerranedService, TerranedState};
 
 /// Builds the Axum [`Router`] for `terraned`.
@@ -78,6 +85,21 @@ fn parse_range_headers(headers: &HeaderMap) -> ParsedRangeHeader {
     parse_range_header(first.as_bytes())
 }
 
+/// Parses at most one `Terrane-Selector` header into raw canonical CBOR bytes.
+///
+/// Returns `Ok(Vec::new())` when absent, `Ok(bytes)` when valid, or `Err(())`
+/// when repeated or malformed (bad base64url, padding, or size limit exceeded).
+fn parse_selector_header(headers: &HeaderMap) -> Result<Vec<u8>, ()> {
+    let mut values = headers.get_all(SELECTOR_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(Vec::new());
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    parse_selector_header_bytes(first.as_bytes()).map_err(|_| ())
+}
+
 fn parse_wire_method(method: &HttpMethod) -> Option<Method> {
     match *method {
         HttpMethod::GET => Some(Method::Get),
@@ -95,11 +117,11 @@ fn handle_healthz(service: &TerranedService, method: &HttpMethod) -> Response<Bo
             .body(Body::empty())
             .unwrap_or_else(|_| Response::new(Body::empty()));
     }
-    let (packs, refs) = service.inner.metrics.public_counts();
+    let (packs, wal_segments) = service.inner.metrics.public_counts();
     let payload = serde_json::to_vec(&serde_json::json!({
         "status": "ok",
         "packs": packs,
-        "refs": refs,
+        "wal_segments": wal_segments,
     }))
     .unwrap_or_default();
     Response::builder()
@@ -156,15 +178,19 @@ async fn handle_surface_request(
             return empty_error_response(Outcome::Unavailable(5), None, now);
         };
         let mut state = service.inner.state.write().await;
+        let domain = state.surfaces.policy(surface_hint).domain.clone();
+        let active_recalls = state.active_recalls_for(&domain, &service.inner.config);
         let dispatch = {
-            let TerranedState {
-                gateway, surfaces, ..
-            } = &mut *state;
-            let store_ref = &gateway.store;
+            let mut replay = service
+                .inner
+                .replay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let TerranedState { surfaces, .. } = &mut *state;
             let mut auth = SurfaceAuthContext {
                 issuers: &service.inner.config.issuers,
-                replay: &mut gateway.replay,
-                epochs: |domain: &Domain, path: &[Vec<u8>]| store_ref.epoch_of_path(domain, path),
+                replay: &mut replay,
+                active_recalls: &active_recalls,
                 now,
                 nonce,
                 preverified_writer: None,
@@ -181,26 +207,29 @@ async fn handle_surface_request(
     }
 
     let _persist_guard = service.inner.persist_mutex.lock().await;
+    let catalog_id = service.inner.config.catalog_id();
     let mut preverified_writer: Option<SurfaceWriter> = None;
 
-    for attempt in 0..MAX_SURFACE_CAS_RETRIES {
+    for attempt in 0..MAX_SURFACE_WAL_RETRIES {
         let Ok(nonce) = service.inner.nonces.next_nonce() else {
             return empty_error_response(Outcome::Unavailable(5), None, now);
         };
 
         let prepared = {
             let mut state = service.inner.state.write().await;
+            let domain = state.surfaces.policy(surface_hint).domain.clone();
+            let active_recalls = state.active_recalls_for(&domain, &service.inner.config);
             let dispatch = {
-                let TerranedState {
-                    gateway, surfaces, ..
-                } = &mut *state;
-                let store_ref = &gateway.store;
+                let mut replay = service
+                    .inner
+                    .replay
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let TerranedState { surfaces, .. } = &mut *state;
                 let mut auth = SurfaceAuthContext {
                     issuers: &service.inner.config.issuers,
-                    replay: &mut gateway.replay,
-                    epochs: |domain: &Domain, path: &[Vec<u8>]| {
-                        store_ref.epoch_of_path(domain, path)
-                    },
+                    replay: &mut replay,
+                    active_recalls: &active_recalls,
                     now,
                     nonce,
                     preverified_writer: preverified_writer.clone(),
@@ -215,93 +244,80 @@ async fn handle_surface_request(
             if attempt == 0 {
                 service.inner.metrics.inc_surface_request(dispatch.surface);
             }
-            if !dispatch.tree_changed {
+            if !dispatch.state_changed {
                 return dispatch.response;
             }
             let surface_domain = state.surfaces.policy(dispatch.surface).domain.clone();
             if preverified_writer.is_none() {
                 preverified_writer = dispatch.writer.clone();
             }
-            let built = build_surface_persistence_effects(
-                &mut state,
+            let Some(ref rollback) = dispatch.rollback else {
+                return persistence_failure_response(dispatch.surface, &surface_domain);
+            };
+            let built = build_surface_wal_effects(
+                &state,
+                &catalog_id,
                 dispatch.surface,
-                dispatch.writer.clone(),
+                rollback,
                 now,
-                service.inner.config.timing,
-                &service.inner.surface_signing_seed,
                 service.inner.nonces.as_ref(),
             );
-            let Ok((commit_id, effects)) = built else {
-                if let Some(rollback) = dispatch.rollback {
-                    state
-                        .surfaces
-                        .rollback_surface(dispatch.surface, rollback, now);
+            let Ok(effects) = built else {
+                if let Some(rb) = dispatch.rollback {
+                    state.surfaces.rollback_surface(dispatch.surface, rb);
                 }
                 return persistence_failure_response(dispatch.surface, &surface_domain);
             };
-            let committed_tree = state.surfaces.tree(dispatch.surface).clone();
-            // Hide uncommitted tree from concurrent readers while remote store I/O is in flight.
-            if let Some(ref rollback) = dispatch.rollback {
-                state
-                    .surfaces
-                    .rollback_tree(dispatch.surface, rollback.prev_tree.clone(), now);
-            }
-            let next_etags = state.ref_etags.clone();
-            (
-                dispatch,
-                surface_domain,
-                commit_id,
-                effects,
-                committed_tree,
-                next_etags,
-            )
+            let start_refresh_epoch = state.store_refresh_epoch;
+            (dispatch, surface_domain, effects, start_refresh_epoch)
         };
 
-        let (dispatch, surface_domain, commit_id, effects, committed_tree, mut next_etags) =
-            prepared;
+        let (dispatch, surface_domain, effects, start_refresh_epoch) = prepared;
+
+        if effects.is_empty() {
+            return dispatch.response;
+        }
 
         // Perform remote object-store I/O with NO `state` lock held!
-        let persist_res = persist_effects(&service.inner.store, &effects, &mut next_etags).await;
-
-        match persist_res {
+        match persist_effects(&service.inner.store, &effects).await {
             Ok(()) => {
                 let mut state = service.inner.state.write().await;
-                state.ref_etags = next_etags;
-                apply_effects_to_state(&mut state, &effects);
-                state
-                    .surfaces
-                    .apply_committed_tree(dispatch.surface, committed_tree, now);
-                state.surface_heads.insert(dispatch.surface, commit_id);
+                let mut pack_cache = service
+                    .inner
+                    .pack_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                apply_effects_to_state(&mut state, &mut pack_cache, now, &effects);
+                if state.store_refresh_epoch != start_refresh_epoch {
+                    hydrate_all_surfaces(&mut state, &pack_cache, &service.inner.config, now);
+                }
                 service.inner.metrics.sync_public_gauges(&state);
                 return dispatch.response;
-            }
-            Err(err) if err.ref_swapped => {
-                tracing::warn!(
-                    "surface {} SwapRef succeeded but AppendLog failed; committing updated ref ETag and state",
-                    dispatch.surface.as_str()
-                );
-                let mut state = service.inner.state.write().await;
-                state.ref_etags = next_etags;
-                apply_effects_to_state(&mut state, &effects[..err.applied_count]);
-                state
-                    .surfaces
-                    .apply_committed_tree(dispatch.surface, committed_tree, now);
-                state.surface_heads.insert(dispatch.surface, commit_id);
-                service.inner.metrics.sync_public_gauges(&state);
-                return persistence_failure_response(dispatch.surface, &surface_domain);
             }
             Err(err) => {
                 {
                     let mut state = service.inner.state.write().await;
-                    if let Some(rollback) = dispatch.rollback {
-                        state
-                            .surfaces
-                            .rollback_surface(dispatch.surface, rollback, now);
+                    if err.applied_count > 0 {
+                        let mut pack_cache = service
+                            .inner
+                            .pack_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        apply_effects_to_state(
+                            &mut state,
+                            &mut pack_cache,
+                            now,
+                            &effects[..err.applied_count],
+                        );
                     }
+                    if let Some(rb) = dispatch.rollback {
+                        state.surfaces.rollback_surface(dispatch.surface, rb);
+                    }
+                    service.inner.metrics.sync_public_gauges(&state);
                 }
-                if matches!(err.outcome, Outcome::Conflict(_)) {
+                if err.outcome == Outcome::Conflict {
                     let _ = service.refresh_from_store().await;
-                    if attempt + 1 < MAX_SURFACE_CAS_RETRIES {
+                    if attempt + 1 < MAX_SURFACE_WAL_RETRIES {
                         continue;
                     }
                 }
@@ -311,6 +327,191 @@ async fn handle_surface_request(
     }
 
     empty_error_response(Outcome::Unavailable(5), None, now)
+}
+
+/// Bounded background queue capacity for asynchronous `ns = "access"` LRU touch
+/// emission. When saturated, best-effort touches are dropped so catalog reads
+/// never block on remote store writes.
+const ACCESS_TOUCH_CHANNEL_CAPACITY: usize = 1024;
+
+/// Commands delivered to the background `ns = "access"` touch batcher task.
+pub(super) enum AccessTouchCommand {
+    Record {
+        domain: Domain,
+        touches: Vec<AccessTouch>,
+        now: u64,
+    },
+    Flush(oneshot::Sender<()>),
+}
+
+async fn persist_touch_batch(
+    service: &TerranedService,
+    domain: &Domain,
+    touches: &[AccessTouch],
+    now: u64,
+) {
+    let Some(bundle) = service.inner.config.access_touch_bundle.as_ref() else {
+        return;
+    };
+    let catalog_id = service.inner.config.catalog_id();
+    for attempt in 0..2 {
+        let _persist_guard = service.inner.persist_mutex.lock().await;
+        let effect_opt = {
+            let state = service.inner.state.read().await;
+            build_access_touch_effect(&state, &catalog_id, domain, bundle, touches, now)
+        };
+        let Ok(Some(effect)) = effect_opt else {
+            return;
+        };
+        let effects = [effect];
+        match persist_effects(&service.inner.store, &effects).await {
+            Ok(()) => {
+                let mut state = service.inner.state.write().await;
+                let mut pack_cache = service
+                    .inner
+                    .pack_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                apply_effects_to_state(&mut state, &mut pack_cache, now, &effects);
+                service.inner.metrics.sync_public_gauges(&state);
+                return;
+            }
+            Err(err) if err.outcome == Outcome::Conflict && attempt == 0 => {
+                drop(_persist_guard);
+                let _ = service.refresh_from_store().await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    outcome = ?err.outcome,
+                    "access touch WAL emission failed; skipping without wedging reader"
+                );
+                return;
+            }
+        }
+    }
+}
+
+async fn run_access_touch_worker(
+    service: TerranedService,
+    mut rx: mpsc::Receiver<AccessTouchCommand>,
+) {
+    while let Some(first) = rx.recv().await {
+        let mut batches: BTreeMap<(Domain, u64), Vec<AccessTouch>> = BTreeMap::new();
+        let mut flushers: Vec<oneshot::Sender<()>> = Vec::new();
+        match first {
+            AccessTouchCommand::Record {
+                domain,
+                touches,
+                now,
+            } => {
+                batches.entry((domain, now)).or_default().extend(touches);
+            }
+            AccessTouchCommand::Flush(tx) => flushers.push(tx),
+        }
+        while let Ok(next) = rx.try_recv() {
+            match next {
+                AccessTouchCommand::Record {
+                    domain,
+                    touches,
+                    now,
+                } => {
+                    batches.entry((domain, now)).or_default().extend(touches);
+                }
+                AccessTouchCommand::Flush(tx) => flushers.push(tx),
+            }
+        }
+        for ((domain, now), touches) in batches {
+            persist_touch_batch(&service, &domain, &touches, now).await;
+        }
+        for tx in flushers {
+            let _ = tx.send(());
+        }
+    }
+}
+
+fn ensure_touch_worker(service: &TerranedService) -> Option<mpsc::Sender<AccessTouchCommand>> {
+    if !service.inner.config.writable || service.inner.config.access_touch_bundle.is_none() {
+        return None;
+    }
+    let mut slot = service
+        .inner
+        .touch_tx
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = slot.as_ref()
+        && !existing.is_closed()
+    {
+        return Some(existing.clone());
+    }
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    let (tx, rx) = mpsc::channel(ACCESS_TOUCH_CHANNEL_CAPACITY);
+    let worker_svc = service.clone();
+    handle.spawn(run_access_touch_worker(worker_svc, rx));
+    *slot = Some(tx.clone());
+    Some(tx)
+}
+
+async fn flush_access_touches(service: &TerranedService) {
+    let maybe_tx = {
+        let slot = service
+            .inner
+            .touch_tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.clone()
+    };
+    if let Some(tx) = maybe_tx {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if tx.send(AccessTouchCommand::Flush(ack_tx)).await.is_ok() {
+            let _ = ack_rx.await;
+        }
+    }
+}
+
+fn enqueue_access_touches_if_configured(
+    service: &TerranedService,
+    route: Option<&Route>,
+    body: &GatewayBody,
+    now: u64,
+) {
+    let (domain, touches): (&Domain, Vec<AccessTouch>) = match (route, body) {
+        (Some(Route::CatalogGet { domain, ns, .. }), GatewayBody::CatalogRow(row))
+            if ns.as_slice() != ACCESS_NAMESPACE =>
+        {
+            (
+                domain,
+                vec![AccessTouch {
+                    target_ns: ns.clone(),
+                    target_key: row.key.clone(),
+                    target_variant_id: row.variant_id,
+                    last_used: now,
+                }],
+            )
+        }
+        (Some(Route::CatalogScan { domain, ns, .. }), GatewayBody::CatalogScan { rows, .. })
+            if ns.as_slice() != ACCESS_NAMESPACE && !rows.is_empty() =>
+        {
+            (
+                domain,
+                rows.iter()
+                    .map(|row| AccessTouch {
+                        target_ns: ns.clone(),
+                        target_key: row.key.clone(),
+                        target_variant_id: row.variant_id,
+                        last_used: now,
+                    })
+                    .collect(),
+            )
+        }
+        _ => return,
+    };
+    if let Some(tx) = ensure_touch_worker(service) {
+        let _ = tx.try_send(AccessTouchCommand::Record {
+            domain: domain.clone(),
+            touches,
+            now,
+        });
+    }
 }
 
 async fn handle_raw_http(
@@ -385,13 +586,18 @@ async fn handle_raw_http(
         .and_then(cache_control_header)
         .or(fallback_cc);
 
+    // Parse Terrane-Selector lazily after authentication + revocation so
+    // unauthenticated or revoked callers never observe a 400 validation oracle.
+    let selector_parse = parse_selector_header(&headers);
+    let selector_malformed = selector_parse.is_err();
+    let selector_bytes = selector_parse.unwrap_or_default();
+
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| parse_authorization_header_within_limits(v.as_bytes()).ok());
     let proof = headers
         .get("terrane-proof")
         .and_then(|v| Proof::parse_header(v.as_bytes()).ok());
-    let if_match = headers.get(header::IF_MATCH).map(|v| v.as_bytes().to_vec());
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .map(|v| v.as_bytes().to_vec());
@@ -407,19 +613,35 @@ async fn handle_raw_http(
         query: raw_query_bytes.to_vec(),
         token,
         proof,
-        if_match,
         if_none_match,
         range,
         body: body.to_vec(),
+        selector_bytes,
     };
 
     let Ok(nonce) = service.inner.nonces.next_nonce() else {
         return empty_error_response(Outcome::Unavailable(5), cache_control, now);
     };
 
+    let is_access_read = matches!(
+        &parsed_route,
+        Some(Route::CatalogGet { ns, .. } | Route::CatalogScan { ns, .. })
+            if ns.as_slice() == ACCESS_NAMESPACE
+    );
+    if is_access_read {
+        flush_access_touches(&service).await;
+    }
+
     let is_mutating_route = matches!(
         parsed_route,
-        Some(Route::PackPut(_, _) | Route::RefPut(_, _))
+        Some(
+            Route::PackPut(_, _)
+                | Route::WalAppend(_, _)
+                | Route::WalPackPut(_, _, _)
+                | Route::Endorse(_)
+                | Route::Recall(_)
+                | Route::GlobalRecall
+        )
     );
     let _persist_guard = if is_mutating_route {
         Some(service.inner.persist_mutex.lock().await)
@@ -427,77 +649,210 @@ async fn handle_raw_http(
         None
     };
 
-    // Phase 1: run pure gateway logic under a brief write lock and drop the lock
-    // BEFORE issuing any remote store I/O.
-    let (response, effects, mut next_etags, mut fetched_pack) = {
-        let mut state = service.inner.state.write().await;
-        let (response, effects) = {
-            let TerranedState { gateway, index, .. } = &mut *state;
-            let adapter = WireAdapter {
-                config: &service.inner.config,
-                index,
-                codec: HardenedZstdCodec::default(),
-                nonce,
-                now,
-            };
-            gateway_handle_mut(&adapter, gateway, now, &wire_req)
+    let catalog_id = service.inner.config.catalog_id();
+
+    // Phase 1: run pure gateway logic under a shared `state.read().await` lock
+    // (dropping the lock BEFORE issuing any remote store I/O!).
+    let (response, effects, mut pack_location) = if is_mutating_route {
+        let state = service.inner.state.read().await;
+        let mut replay = service
+            .inner
+            .replay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let adapter = WireAdapter {
+            config: &service.inner.config,
+            catalog_id: &catalog_id,
+            global_recalls: &state.global_recalls,
+            index: &state.index,
+            codec: HardenedZstdCodec::default(),
+            nonce,
+            now,
         };
-        let next_etags = if effects.is_empty() {
-            BTreeMap::new()
-        } else {
-            state.ref_etags.clone()
-        };
-        let fetched_pack = if effects.is_empty() {
-            if let GatewayBody::Pack { domain, id, .. } = &response.body {
-                state.packs.get(&(domain.clone(), *id)).cloned()
-            } else {
-                None
+        let (response, effects) = handle_with_external_replay(
+            &adapter,
+            &state.gateway.store,
+            state.gateway.backing.as_ref(),
+            &mut replay,
+            now,
+            &wire_req,
+        );
+        (response, effects, None)
+    } else {
+        match &parsed_route {
+            None => (GatewayResponse::absent(), Vec::new(), None),
+            Some(Route::Store) => (
+                GatewayResponse {
+                    outcome: Outcome::Ok,
+                    body: GatewayBody::Info(service.inner.config.store_info.clone()),
+                },
+                Vec::new(),
+                None,
+            ),
+            Some(route) => {
+                let replay_ok = match wire_req.proof.as_ref() {
+                    Some(proof) => {
+                        let replay = service
+                            .inner
+                            .replay
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        replay.accepts(now, proof.timestamp, &proof.nonce)
+                    }
+                    None => false,
+                };
+                if !replay_ok {
+                    (GatewayResponse::absent(), Vec::new(), None)
+                } else {
+                    let (response, proof_opt, loc) = {
+                        let state = service.inner.state.read().await;
+                        let adapter = WireAdapter {
+                            config: &service.inner.config,
+                            catalog_id: &catalog_id,
+                            global_recalls: &state.global_recalls,
+                            index: &state.index,
+                            codec: HardenedZstdCodec::default(),
+                            nonce,
+                            now,
+                        };
+                        match authenticate_read(
+                            &adapter,
+                            &state.gateway.store,
+                            state.gateway.backing.as_ref(),
+                            now,
+                            &wire_req,
+                            route,
+                        ) {
+                            Some((token, proof)) => {
+                                let readable = token.readable_domains();
+                                let resp = serve_read(
+                                    &adapter,
+                                    &readable,
+                                    &state.gateway.store,
+                                    state.gateway.backing.as_ref(),
+                                    now,
+                                    &token,
+                                    &proof,
+                                    &wire_req,
+                                    route,
+                                );
+                                let loc = if let GatewayBody::Pack { domain, id, .. } = &resp.body {
+                                    state.pack_locations.get(&(domain.clone(), *id)).cloned()
+                                } else {
+                                    None
+                                };
+                                (resp, Some(proof), loc)
+                            }
+                            None => (GatewayResponse::absent(), None, None),
+                        }
+                    };
+                    if let Some(proof) = proof_opt {
+                        let accepted = {
+                            let mut replay = service
+                                .inner
+                                .replay
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if replay.accepts(now, proof.timestamp, &proof.nonce) {
+                                let _ = replay.record(now, proof.timestamp, proof.nonce);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if accepted {
+                            (response, Vec::new(), loc)
+                        } else {
+                            (GatewayResponse::absent(), Vec::new(), None)
+                        }
+                    } else {
+                        (response, Vec::new(), None)
+                    }
+                }
             }
-        } else {
-            None
-        };
-        (response, effects, next_etags, fetched_pack)
+        }
     };
 
-    // Phase 2: persist accepted effects to TypedStore with NO `state` lock held.
+    if selector_malformed {
+        if response.outcome == Outcome::Absent {
+            return empty_error_response(Outcome::Absent, cache_control, now);
+        }
+        return empty_error_response(Outcome::Invalid, cache_control, now);
+    }
+
+    // Phase 2: persist accepted immutable effects to TypedStore with NO `state` lock held.
     if !effects.is_empty() {
-        match persist_effects(&service.inner.store, &effects, &mut next_etags).await {
+        match persist_effects(&service.inner.store, &effects).await {
             Ok(()) => {
                 let mut state = service.inner.state.write().await;
-                state.ref_etags = next_etags;
-                apply_effects_to_state(&mut state, &effects);
-                if effects.iter().any(|e| matches!(e, Effect::SwapRef { .. })) {
-                    hydrate_stale_surfaces(&mut state, now);
+                let mut pack_cache = service
+                    .inner
+                    .pack_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                apply_effects_to_state(&mut state, &mut pack_cache, now, &effects);
+                let mut dirty = DirtySurfaces::default();
+                for effect in &effects {
+                    match effect {
+                        Effect::PutWal {
+                            domain, segment, ..
+                        } => {
+                            for entry in &segment.entries {
+                                dirty.namespaces.insert((domain.clone(), entry.ns.clone()));
+                            }
+                        }
+                        Effect::PutEndorsement { domain, .. }
+                        | Effect::PutRecall { domain, .. } => {
+                            dirty.domains_all.insert(domain.clone());
+                        }
+                        Effect::PutGlobalRecall { .. } => {
+                            dirty.all = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !dirty.is_empty() {
+                    hydrate_dirty_surfaces(
+                        &mut state,
+                        &pack_cache,
+                        &service.inner.config,
+                        now,
+                        &dirty,
+                    );
                 }
                 service.inner.metrics.sync_public_gauges(&state);
                 if let GatewayBody::Pack { domain, id, .. } = &response.body {
-                    fetched_pack = state.packs.get(&(domain.clone(), *id)).cloned();
+                    pack_location = state.pack_locations.get(&(domain.clone(), *id)).cloned();
                 }
             }
             Err(err) => {
-                if err.ref_swapped || err.applied_count > 0 {
-                    if err.ref_swapped {
-                        tracing::warn!(
-                            "gateway SwapRef succeeded but subsequent AppendLog failed; committing updated ref ETag and state"
-                        );
-                    }
+                if err.applied_count > 0 {
                     let mut state = service.inner.state.write().await;
-                    state.ref_etags = next_etags;
-                    apply_effects_to_state(&mut state, &effects[..err.applied_count]);
-                    if effects[..err.applied_count]
-                        .iter()
-                        .any(|e| matches!(e, Effect::SwapRef { .. }))
-                    {
-                        hydrate_stale_surfaces(&mut state, now);
-                    }
+                    let mut pack_cache = service
+                        .inner
+                        .pack_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    apply_effects_to_state(
+                        &mut state,
+                        &mut pack_cache,
+                        now,
+                        &effects[..err.applied_count],
+                    );
                     service.inner.metrics.sync_public_gauges(&state);
                 }
-                if matches!(err.outcome, Outcome::Conflict(_)) {
+                if err.outcome == Outcome::Conflict {
                     let _ = service.refresh_from_store().await;
                 }
                 return empty_error_response(err.outcome, cache_control, now);
             }
         }
+    }
+
+    // Queue authenticated `ns = "access"` LRU touch entries asynchronously off
+    // the synchronous HTTP read critical path.
+    if response.outcome == Outcome::Ok {
+        enqueue_access_touches_if_configured(&service, parsed_route.as_ref(), &response.body, now);
     }
 
     // Fail closed if presign was requested without configured SigV4 signing credentials.
@@ -516,21 +871,20 @@ async fn handle_raw_http(
     }
 
     // Materialize response bytes (including pack byte-range headers and 416 on
-    // out-of-bounds or unsupported open-ended/suffix/multi-range `Range` headers).
+    // out-of-bounds or unsupported open-ended/suffix/multi-range `Range` headers),
+    // serving pack payloads from the bounded LRU cache or `ObjectStore::get_range`.
     let mut content_range: Option<String> = None;
     let mut accept_ranges = false;
-    let (status_code, body_bytes, content_type, etag) = match &response.body {
-        GatewayBody::Pack { range, .. } => {
-            if let Some(pack_bytes) = fetched_pack {
+    let (status_code, body_bytes, content_type): (u16, Bytes, &'static str) = match &response.body {
+        GatewayBody::Pack { domain, id, range } => {
+            if let Some((store_key, total)) = pack_location {
                 accept_ranges = true;
-                let total = pack_bytes.len() as u64;
                 if parsed_range == ParsedRangeHeader::Unsatisfiable {
                     content_range = Some(format!("bytes */{total}"));
                     (
                         StatusCode::RANGE_NOT_SATISFIABLE.as_u16(),
-                        Vec::new(),
+                        Bytes::new(),
                         "application/octet-stream",
-                        None,
                     )
                 } else {
                     match range {
@@ -539,30 +893,102 @@ async fn handle_raw_http(
                                 content_range = Some(format!("bytes */{total}"));
                                 (
                                     StatusCode::RANGE_NOT_SATISFIABLE.as_u16(),
-                                    Vec::new(),
+                                    Bytes::new(),
                                     "application/octet-stream",
-                                    None,
                                 )
                             } else {
-                                let start = usize::try_from(r.offset).unwrap_or(pack_bytes.len());
-                                let len = usize::try_from(r.length).unwrap_or(0);
-                                let end_excl = start.saturating_add(len).min(pack_bytes.len());
-                                let end_incl = end_excl.saturating_sub(1);
-                                content_range = Some(format!("bytes {start}-{end_incl}/{total}"));
+                                let clamped_len = r.length.min(total.saturating_sub(r.offset));
+                                let end_incl =
+                                    r.offset.saturating_add(clamped_len).saturating_sub(1);
+                                let cached = {
+                                    let mut cache = service
+                                        .inner
+                                        .pack_cache
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    cache.get(&(domain.clone(), *id))
+                                };
+                                let slice_opt = if let Some(pack_bytes) = cached {
+                                    let start =
+                                        usize::try_from(r.offset).unwrap_or(pack_bytes.len());
+                                    let len = usize::try_from(clamped_len).unwrap_or(0);
+                                    let end_excl = start.saturating_add(len).min(pack_bytes.len());
+                                    Some(pack_bytes.slice(start..end_excl))
+                                } else {
+                                    service
+                                        .inner
+                                        .store
+                                        .backend()
+                                        .get_range(&store_key, r.offset, clamped_len)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                };
+                                if let Some(slice) = slice_opt {
+                                    content_range =
+                                        Some(format!("bytes {}-{end_incl}/{total}", r.offset));
+                                    (
+                                        StatusCode::PARTIAL_CONTENT.as_u16(),
+                                        slice,
+                                        "application/octet-stream",
+                                    )
+                                } else {
+                                    let absent_body = Outcome::Absent
+                                        .encode_body()
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_default();
+                                    (
+                                        Outcome::Absent.status(),
+                                        Bytes::from(absent_body),
+                                        "application/cbor",
+                                    )
+                                }
+                            }
+                        }
+                        None => {
+                            let cached = {
+                                let mut cache = service
+                                    .inner
+                                    .pack_cache
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                cache.get(&(domain.clone(), *id))
+                            };
+                            let full_opt = if let Some(pack_bytes) = cached {
+                                Some(pack_bytes)
+                            } else if let Ok(Some(fetched)) =
+                                service.inner.store.backend().get(&store_key).await
+                            {
+                                let mut cache = service
+                                    .inner
+                                    .pack_cache
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                cache.insert((domain.clone(), *id), fetched.value.clone());
+                                Some(fetched.value)
+                            } else {
+                                None
+                            };
+                            if let Some(pack_bytes) = full_opt {
                                 (
-                                    StatusCode::PARTIAL_CONTENT.as_u16(),
-                                    pack_bytes[start..end_excl].to_vec(),
+                                    response.outcome.status(),
+                                    pack_bytes,
                                     "application/octet-stream",
-                                    None,
+                                )
+                            } else {
+                                let absent_body = Outcome::Absent
+                                    .encode_body()
+                                    .ok()
+                                    .flatten()
+                                    .unwrap_or_default();
+                                (
+                                    Outcome::Absent.status(),
+                                    Bytes::from(absent_body),
+                                    "application/cbor",
                                 )
                             }
                         }
-                        None => (
-                            response.outcome.status(),
-                            pack_bytes,
-                            "application/octet-stream",
-                            None,
-                        ),
                     }
                 }
             } else {
@@ -573,9 +999,8 @@ async fn handle_raw_http(
                     .unwrap_or_default();
                 (
                     Outcome::Absent.status(),
-                    absent_body,
+                    Bytes::from(absent_body),
                     "application/cbor",
-                    None,
                 )
             }
         }
@@ -583,19 +1008,17 @@ async fn handle_raw_http(
             let encoded = response.encode_bytes().ok().flatten().unwrap_or_default();
             (
                 response.outcome.status(),
-                encoded,
+                Bytes::from(encoded),
                 "application/octet-stream",
-                None,
             )
-        }
-        GatewayBody::Record(record) => {
-            let encoded = response.encode_bytes().ok().flatten().unwrap_or_default();
-            let tag = String::from_utf8(format_etag(record.seq)).ok();
-            (response.outcome.status(), encoded, "application/cbor", tag)
         }
         _ => {
             let encoded = response.encode_bytes().ok().flatten().unwrap_or_default();
-            (response.outcome.status(), encoded, "application/cbor", None)
+            (
+                response.outcome.status(),
+                Bytes::from(encoded),
+                "application/cbor",
+            )
         }
     };
 
@@ -619,11 +1042,6 @@ async fn handle_raw_http(
         && let Ok(val) = HeaderValue::from_str(cc)
     {
         builder = builder.header(header::CACHE_CONTROL, val);
-    }
-    if let Some(tag) = etag
-        && let Ok(val) = HeaderValue::from_str(&tag)
-    {
-        builder = builder.header(header::ETAG, val);
     }
     if let Outcome::Redirect(loc) = &response.outcome
         && let Ok(val) = HeaderValue::from_bytes(loc)

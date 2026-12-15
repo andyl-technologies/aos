@@ -1,0 +1,18 @@
+{
+  "route": {
+    "route": "catalogGet",
+    "ns": "refs",
+    "key": "heads/main",
+    "domain": "public",
+    "allVariants": true
+  },
+  "required": {
+    "verb": "read",
+    "ref": "heads/main",
+    "domain": "public"
+  },
+  "rendered": {
+    "url": "/v1/public/catalog/refs/heads/main?all=1",
+    "method": "GET"
+  }
+}

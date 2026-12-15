@@ -1,0 +1,84 @@
+{
+  "bindings": [
+    {
+      "attestedAt": 200,
+      "hash": "0000000000000000000000000000000a",
+      "kind": "live",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "name": "app",
+      "payload": "app-tier1-old",
+      "refs": [],
+      "variant": "app-t1-live"
+    },
+    {
+      "attestedAt": 300,
+      "hash": "0000000000000000000000000000000a",
+      "kind": "tombstone",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "name": "app",
+      "payload": "app-tier1-old",
+      "refs": [],
+      "variant": "app-t1-tomb"
+    },
+    {
+      "attestedAt": 500,
+      "hash": "0000000000000000000000000000000a",
+      "kind": "live",
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "community"
+        }
+      ],
+      "name": "app",
+      "payload": "app-tier2-fallback",
+      "refs": [],
+      "variant": "app-t2-live"
+    }
+  ],
+  "op": "nixClosure",
+  "roots": [
+    "0000000000000000000000000000000a"
+  ],
+  "tiers": [
+    {
+      "allowFallbackOnMiss": true,
+      "allowFallbackOnRecall": true,
+      "name": "ci",
+      "priority": 10,
+      "requiredLabels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ]
+    },
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "community",
+      "priority": 5,
+      "requiredLabels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "community"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,192 @@
+{
+ "steps": [
+  {
+   "walCount": 0,
+   "storeNow": 0,
+   "step": 0,
+   "recallCount": 0,
+   "packCount": 0,
+   "manifestCount": 0,
+   "kind": "writerStart",
+   "allowed": true
+  },
+  {
+   "walCount": 1,
+   "storeNow": 0,
+   "step": 1,
+   "recallCount": 0,
+   "packCount": 1,
+   "manifestCount": 0,
+   "kind": "writerAppendWal",
+   "allowed": true
+  },
+  {
+   "walCount": 1,
+   "storeNow": 0,
+   "step": 2,
+   "recallCount": 0,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "compact",
+   "allowed": true
+  },
+  {
+   "walCount": 1,
+   "storeNow": 0,
+   "step": 3,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "addRecall",
+   "allowed": true
+  },
+  {
+   "walCount": 1,
+   "storeNow": 0,
+   "step": 4,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "compact",
+   "allowed": false
+  },
+  {
+   "walCount": 1,
+   "storeNow": 100,
+   "step": 5,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "tick",
+   "allowed": true
+  },
+  {
+   "walCount": 1,
+   "storeNow": 100,
+   "step": 6,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "mark",
+   "allowed": true
+  },
+  {
+   "walCount": 1,
+   "storeNow": 100,
+   "step": 7,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "tombstonePack",
+   "allowed": false
+  },
+  {
+   "walCount": 1,
+   "storeNow": 100,
+   "step": 8,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "deleteWal",
+   "allowed": false
+  },
+  {
+   "walCount": 1,
+   "storeNow": 90100,
+   "step": 9,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "tick",
+   "allowed": true
+  },
+  {
+   "walCount": 0,
+   "storeNow": 90100,
+   "step": 10,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "deleteWal",
+   "allowed": true
+  },
+  {
+   "walCount": 0,
+   "storeNow": 90100,
+   "step": 11,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "mark",
+   "allowed": true
+  },
+  {
+   "walCount": 0,
+   "storeNow": 90100,
+   "step": 12,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "tombstonePack",
+   "allowed": true
+  },
+  {
+   "walCount": 0,
+   "storeNow": 90100,
+   "step": 13,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "deletePack",
+   "allowed": false
+  },
+  {
+   "walCount": 0,
+   "storeNow": 180100,
+   "step": 14,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "tick",
+   "allowed": true
+  },
+  {
+   "walCount": 0,
+   "storeNow": 180100,
+   "step": 15,
+   "recallCount": 1,
+   "packCount": 2,
+   "manifestCount": 1,
+   "kind": "mark",
+   "allowed": true
+  },
+  {
+   "walCount": 0,
+   "storeNow": 180100,
+   "step": 16,
+   "recallCount": 1,
+   "packCount": 1,
+   "manifestCount": 1,
+   "kind": "deletePack",
+   "allowed": true
+  },
+  {
+   "walCount": 0,
+   "storeNow": 180100,
+   "step": 17,
+   "recallCount": 1,
+   "packCount": 1,
+   "manifestCount": 1,
+   "kind": "pruneRecall",
+   "allowed": true
+  }
+ ],
+ "probeRecalledAfterTrace": true,
+ "finalWalCount": 0,
+ "finalPackIds": [
+  "l1-pack-1"
+ ],
+ "finalManifestSeqs": [
+  1
+ ]
+}

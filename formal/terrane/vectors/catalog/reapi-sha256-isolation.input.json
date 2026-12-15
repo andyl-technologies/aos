@@ -1,0 +1,33 @@
+{
+  "actionPayload": "action-sha256",
+  "alg": "sha256",
+  "bindings": [
+    {
+      "alg": "sha256",
+      "attestedAt": 100,
+      "directBlobs": ["out-blob-1"],
+      "labels": [
+        { "key": "builder", "scope": "origin", "value": "ci" }
+      ],
+      "outputTrees": [],
+      "result": "res-sha256",
+      "variant": "v-sha256"
+    }
+  ],
+  "casBlobs": [
+    { "alg": "blake3", "files": [], "payload": "out-blob-1", "subdirs": [] }
+  ],
+  "depth": 2,
+  "op": "reapiAc",
+  "tiers": [
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "ci",
+      "priority": 10,
+      "requiredLabels": [
+        { "key": "builder", "scope": "origin", "value": "ci" }
+      ]
+    }
+  ]
+}

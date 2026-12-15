@@ -1,4 +1,0 @@
-{
-  "method": "GET",
-  "url": "/v1/private/secret/logs/heads/main?from=17"
-}

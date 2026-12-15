@@ -12,9 +12,8 @@ use axum::http::{HeaderMap, HeaderName, Method, Response, StatusCode};
 use prost::Message as _;
 use serde_json::json;
 use terrane_authz::Verb;
-use terrane_format::domain::Domain;
 use terrane_surfaces::reapi::{
-    self, BlobDigest, Call as ReapiCall, Capabilities, Compressor, DigestAlg, Op as ReapiOp,
+    self, BlobDigest, Call as ReapiCall, Capabilities, Compressor, DigestAlg,
     Request as ReapiRequest, Response as ReapiResponse, extract_action_result_outputs_bytes,
 };
 use terrane_surfaces::reapi_proto::{
@@ -43,17 +42,14 @@ const GRPC_RESOURCE_EXHAUSTED: i32 = 8;
 
 impl SurfaceRegistry {
     /// Serves the JSON capabilities discovery endpoint `/reapi/v2/capabilities`.
-    pub(super) fn handle_reapi_capabilities_json<F>(
+    pub(super) fn handle_reapi_capabilities_json(
         &self,
         method: &Method,
         raw_target: &str,
         headers: &HeaderMap,
         body: &[u8],
-        auth: &mut SurfaceAuthContext<'_, F>,
-    ) -> Response<Body>
-    where
-        F: Fn(&Domain, &[Vec<u8>]) -> u64,
-    {
+        auth: &mut SurfaceAuthContext<'_>,
+    ) -> Response<Body> {
         let mut unused_writer = None;
         if let Err(err) = check_auth(
             SurfaceId::Reapi,
@@ -93,20 +89,17 @@ impl SurfaceRegistry {
 
     /// Handles one REAPI v2 or Google ByteStream gRPC POST request.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_reapi_grpc<F>(
+    pub(super) fn handle_reapi_grpc(
         &mut self,
         method: &Method,
         raw_target: &str,
         raw_path: &str,
         headers: &HeaderMap,
         body: &[u8],
-        auth: &mut SurfaceAuthContext<'_, F>,
+        auth: &mut SurfaceAuthContext<'_>,
         writer_out: &mut Option<SurfaceWriter>,
         restored_upload_out: &mut Option<(String, ReapiUploadSession)>,
-    ) -> Response<Body>
-    where
-        F: Fn(&Domain, &[Vec<u8>]) -> u64,
-    {
+    ) -> Response<Body> {
         self.prune_expired(auth.now);
 
         let required_verb = match raw_path {
@@ -229,10 +222,11 @@ impl SurfaceRegistry {
         };
         let (resp, _) = reapi::serve(
             &self.reapi_config,
-            &mut self.reapi_contents,
-            &|_| Vec::new(),
+            &|_| None,
+            &|_| None,
+            0,
             &call,
-            &self.reapi_tree,
+            &self.reapi_state,
         );
         match resp {
             ReapiResponse::Missing(missing) => {
@@ -257,6 +251,7 @@ impl SurfaceRegistry {
             return grpc_error(GRPC_INVALID_ARGUMENT, "unsupported digest_function");
         };
         let prefer_zstd = req.acceptable_compressors.contains(&COMPRESSOR_ZSTD);
+        let store = self.reapi_state.to_store();
         let mut responses = Vec::with_capacity(req.digests.len());
         for proto_d in req.digests {
             let Some(blob) = proto_d.clone().into_blob(alg) else {
@@ -271,7 +266,7 @@ impl SurfaceRegistry {
                 });
                 continue;
             };
-            match reapi::read_blob(&self.reapi_contents, &self.reapi_tree, &blob) {
+            match reapi::read_blob(&store, &blob) {
                 Some(raw) => {
                     let (data, compressor) = if prefer_zstd {
                         match zstd::stream::encode_all(raw.as_slice(), 3) {
@@ -376,16 +371,9 @@ impl SurfaceRegistry {
                     continue;
                 }
             };
-            match reapi::apply(
-                &mut self.reapi_contents,
-                &ReapiOp::WriteBlob {
-                    digest: blob_digest,
-                    bytes: raw,
-                },
-                &self.reapi_tree,
-            ) {
-                Ok(next_tree) => {
-                    self.reapi_tree = next_tree;
+            match reapi::write_blob(&self.reapi_state, &blob_digest, &raw) {
+                Ok(next_state) => {
+                    self.reapi_state = next_state;
                     responses.push(BatchUpdateBlobsResponseEntry {
                         digest: proto_d,
                         status: Some(ProtoStatus::ok()),
@@ -418,17 +406,9 @@ impl SurfaceRegistry {
         let Some(action) = req.action_digest.and_then(|d| d.into_blob(alg)) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "missing or invalid action_digest");
         };
-        let raw = reapi::get_action_result_checked(
-            &self.reapi_contents,
-            &self.reapi_tree,
-            &|raw_ar| {
-                extract_action_result_outputs_bytes(
-                    alg,
-                    raw_ar,
-                    &self.reapi_contents,
-                    &self.reapi_tree,
-                )
-            },
+        let store = self.reapi_state.to_store();
+        let raw = self.reapi_state.get_action_result_exact(
+            &|raw_ar| extract_action_result_outputs_bytes(alg, raw_ar, &store),
             &action,
         );
         match raw {
@@ -441,6 +421,12 @@ impl SurfaceRegistry {
         let Ok(req) = UpdateActionResultRequest::decode(frame) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "invalid UpdateActionResultRequest");
         };
+        if req.instance_name.as_bytes() != self.reapi_config.instance_name.as_slice() {
+            return grpc_error(GRPC_NOT_FOUND, "unknown instance_name");
+        }
+        if !self.reapi_config.action_cache_update_enabled {
+            return grpc_error(GRPC_PERMISSION_DENIED, "action cache updates are disabled");
+        }
         let Some(alg) = digest_alg_from_proto(req.digest_function) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "unsupported digest_function");
         };
@@ -449,27 +435,27 @@ impl SurfaceRegistry {
         };
         let action_result = req.action_result.unwrap_or_default();
         let encoded_ar = action_result.encode_to_vec();
-        let call = ReapiRequest {
-            instance_name: req.instance_name.into_bytes(),
-            call: ReapiCall::Write(ReapiOp::UpdateActionResult {
-                action,
-                result: encoded_ar,
-            }),
-        };
-        let (resp, next_tree) = reapi::serve(
-            &self.reapi_config,
-            &mut self.reapi_contents,
-            &|_| Vec::new(),
-            &call,
-            &self.reapi_tree,
-        );
-        match resp {
-            ReapiResponse::Written => {
-                self.reapi_tree = next_tree;
+        let store = self.reapi_state.to_store();
+        match reapi::update_action_result_checked(
+            &self.reapi_state,
+            &|raw_ar| {
+                extract_action_result_outputs_bytes(alg, raw_ar, &store).map(|direct_blobs| {
+                    terrane_surfaces::reapi::ActionOutputs {
+                        direct_blobs,
+                        output_trees: Vec::new(),
+                    }
+                })
+            },
+            &|_| None,
+            0,
+            &action,
+            &encoded_ar,
+        ) {
+            Ok(next_state) => {
+                self.reapi_state = next_state;
                 grpc_ok(&action_result)
             }
-            ReapiResponse::Refused(err) => grpc_from_reapi_err(err),
-            _ => grpc_error(GRPC_INTERNAL, "unexpected response"),
+            Err(err) => grpc_from_reapi_err(err),
         }
     }
 
@@ -491,7 +477,8 @@ impl SurfaceRegistry {
         if req.read_limit < 0 {
             return grpc_error(GRPC_INVALID_ARGUMENT, "negative read_limit");
         }
-        let Some(raw) = reapi::read_blob(&self.reapi_contents, &self.reapi_tree, &digest) else {
+        let store = self.reapi_state.to_store();
+        let Some(raw) = reapi::read_blob(&store, &digest) else {
             return grpc_error(GRPC_NOT_FOUND, "blob not found");
         };
         let payload = if zstd_compressed {
@@ -626,9 +613,9 @@ impl SurfaceRegistry {
             );
         }
 
-        let removed_session = self.reapi_uploads.remove(&resource_name);
-        let uploaded = removed_session
-            .as_ref()
+        let uploaded = self
+            .reapi_uploads
+            .get(&resource_name)
             .map_or_else(Vec::new, |s| s.data.clone());
         let raw = if zstd_compressed {
             let Ok(decoder) = zstd::stream::read::Decoder::new(uploaded.as_slice()) else {
@@ -649,14 +636,10 @@ impl SurfaceRegistry {
         };
 
         let committed_size = i64::try_from(raw.len()).unwrap_or(i64::MAX);
-        match reapi::apply(
-            &mut self.reapi_contents,
-            &ReapiOp::WriteBlob { digest, bytes: raw },
-            &self.reapi_tree,
-        ) {
-            Ok(next_tree) => {
-                self.reapi_tree = next_tree;
-                if let Some(sess) = removed_session {
+        match reapi::write_blob(&self.reapi_state, &digest, &raw) {
+            Ok(next_state) => {
+                self.reapi_state = next_state;
+                if let Some(sess) = self.reapi_uploads.remove(&resource_name) {
                     *restored_upload_out = Some((resource_name, sess));
                 }
                 grpc_ok(&WriteResponse { committed_size })
@@ -675,9 +658,10 @@ impl SurfaceRegistry {
                 complete: false,
             });
         }
+        let store = self.reapi_state.to_store();
         if let Some((instance, digest, _)) = parse_bytestream_write_resource(&req.resource_name)
             && instance.as_bytes() == self.reapi_config.instance_name.as_slice()
-            && reapi::blob_exists(&self.reapi_contents, &self.reapi_tree, &digest)
+            && reapi::read_blob(&store, &digest).is_some()
         {
             return grpc_ok(&QueryWriteStatusResponse {
                 committed_size: i64::try_from(digest.size).unwrap_or(i64::MAX),
@@ -899,17 +883,10 @@ mod tests {
             hash: hash_hex.as_bytes().to_vec(),
             size: payload.len() as u64,
         };
-        let Ok(next_tree) = reapi::apply(
-            &mut reg.reapi_contents,
-            &ReapiOp::WriteBlob {
-                digest,
-                bytes: payload.clone(),
-            },
-            &reg.reapi_tree,
-        ) else {
+        let Ok(next_state) = reapi::write_blob(&reg.reapi_state, &digest, &payload) else {
             panic!("write blob must succeed");
         };
-        reg.reapi_tree = next_tree;
+        reg.reapi_state = next_state;
 
         let req = ReadRequest {
             resource_name: format!("blobs/{hash_hex}/{}", payload.len()),

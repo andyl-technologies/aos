@@ -19,8 +19,8 @@ use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::object_id;
 
 use crate::pack::{
-    FRAME_HEADER_SIZE, PACK_HEADER_SIZE, PACK_SIZE_LIMIT, PackBody, PackCodec, PackFlag,
-    PackRefusal, PackScanner, kind_byte, kind_from_byte, storable,
+    BorrowedFrame, FRAME_HEADER_SIZE, PACK_HEADER_SIZE, PACK_SIZE_LIMIT, PackBody, PackCodec,
+    PackFlag, PackRefusal, PackScanner, kind_byte, kind_from_byte, max_stored, storable,
 };
 
 /// Eight-byte ASCII magic prefix at the start of every pack index (`"TRNPKIDX"`).
@@ -65,11 +65,14 @@ impl IndexRow {
             .checked_add(self.length)
     }
 
-    /// Returns whether this row satisfies `Row.wellFormed`: storable kind and
-    /// non-overflowing frame bounds strictly below `2^32`.
+    /// Returns whether this row satisfies `Row.wellFormed`: storable kind,
+    /// stored length within `max_stored(codec, kind)`, and non-overflowing
+    /// frame bounds strictly below `2^32`.
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
-        storable(self.kind) && self.frame_end().is_some_and(|end| end < PACK_SIZE_LIMIT)
+        storable(self.kind)
+            && self.length <= max_stored(self.codec, self.kind)
+            && self.frame_end().is_some_and(|end| end < PACK_SIZE_LIMIT)
     }
 }
 
@@ -235,14 +238,49 @@ pub fn decode_index(bytes: &[u8]) -> Result<PackIndex, PackRefusal> {
     Ok(index)
 }
 
-/// Computes the canonical [`PackIndex`] for `pack_bytes` given its scanned
-/// `bodies` (`Terrane.Format.Pack.indexFor`).
+/// Computes the canonical [`PackIndex`] for an already-computed `pack`
+/// identifier and zero-copy borrowed `frames`, avoiding both payload clones
+/// and redundant full-pack BLAKE3 hashing.
+///
+/// # Errors
+///
+/// Returns [`PackRefusal::Malformed`] if `frames` cannot form a well-formed index.
+pub fn index_for_pack_id_borrowed(
+    pack: Digest,
+    frames: &[BorrowedFrame<'_>],
+) -> Result<PackIndex, PackRefusal> {
+    let mut offset = PACK_HEADER_SIZE as u64;
+    let mut rows = Vec::with_capacity(frames.len());
+
+    for frame in frames {
+        let length = u64::try_from(frame.stored.len()).map_err(|_| PackRefusal::Malformed)?;
+        let row = IndexRow {
+            kind: frame.kind,
+            id: frame.id,
+            codec: frame.codec,
+            offset,
+            length,
+        };
+        offset = row.frame_end().ok_or(PackRefusal::Malformed)?;
+        rows.push(row);
+    }
+
+    let index = PackIndex { pack, rows };
+    if !index.is_well_formed() {
+        return Err(PackRefusal::Malformed);
+    }
+
+    Ok(index)
+}
+
+/// Computes the canonical [`PackIndex`] for an already-computed `pack`
+/// identifier and its scanned `bodies`, avoiding a redundant full-pack BLAKE3
+/// hash when the caller already verified `object_id(Kind::Pack, pack_bytes)`.
 ///
 /// # Errors
 ///
 /// Returns [`PackRefusal::Malformed`] if `bodies` cannot form a well-formed index.
-pub fn index_for(pack_bytes: &[u8], bodies: &[PackBody]) -> Result<PackIndex, PackRefusal> {
-    let pack = object_id(Kind::Pack, pack_bytes);
+pub fn index_for_pack_id(pack: Digest, bodies: &[PackBody]) -> Result<PackIndex, PackRefusal> {
     let mut offset = PACK_HEADER_SIZE as u64;
     let mut rows = Vec::with_capacity(bodies.len());
 
@@ -267,15 +305,27 @@ pub fn index_for(pack_bytes: &[u8], bodies: &[PackBody]) -> Result<PackIndex, Pa
     Ok(index)
 }
 
-/// Scans `pack_bytes` and computes its canonical [`PackIndex`]
-/// (`Terrane.Format.Pack.indexOf`).
+/// Computes the canonical [`PackIndex`] for `pack_bytes` given its scanned
+/// `bodies` (`Terrane.Format.Pack.indexFor`).
+///
+/// # Errors
+///
+/// Returns [`PackRefusal::Malformed`] if `bodies` cannot form a well-formed index.
+pub fn index_for(pack_bytes: &[u8], bodies: &[PackBody]) -> Result<PackIndex, PackRefusal> {
+    let pack = object_id(Kind::Pack, pack_bytes);
+    index_for_pack_id(pack, bodies)
+}
+
+/// Scans `pack_bytes` without cloning payloads and computes its canonical
+/// [`PackIndex`] (`Terrane.Format.Pack.indexOf`).
 ///
 /// # Errors
 ///
 /// Returns [`PackRefusal`] if `pack_bytes` fails scanning or indexing.
 pub fn index_of(pack_bytes: &[u8]) -> Result<PackIndex, PackRefusal> {
-    let bodies = PackScanner::scan(pack_bytes)?;
-    index_for(pack_bytes, &bodies)
+    let frames = PackScanner::scan_borrowed(pack_bytes)?;
+    let pack = object_id(Kind::Pack, pack_bytes);
+    index_for_pack_id_borrowed(pack, &frames)
 }
 
 /// Returns the total byte span of a frame whose stored payload has `length`

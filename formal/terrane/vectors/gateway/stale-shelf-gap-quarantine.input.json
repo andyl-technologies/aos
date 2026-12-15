@@ -1,0 +1,83 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ],
+    "snapshotKeys": [
+      "snap-authority"
+    ],
+    "tsKeys": [
+      "ts-authority"
+    ]
+  },
+  "store": [
+    {
+      "domain": "public",
+      "catalog": {
+        "cacheFresh": false,
+        "manifestSeq": 1
+      }
+    }
+  ],
+  "backing": [
+    {
+      "domain": "public",
+      "catalog": {
+        "cacheFresh": true,
+        "manifestSeq": 2,
+        "hotcache": [
+          {
+            "ns": "nix",
+            "key": "pkg-a",
+            "variantId": "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "contentId": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+            "metadata": "nar-a",
+            "attestedAt": 500
+          }
+        ],
+        "watermarks": [
+          {
+            "writer": "writer-bad",
+            "seq": 1,
+            "walHash": "blake3:2222222222222222222222222222222222222222222222222222222222222222"
+          }
+        ],
+        "walSlots": [
+          {
+            "writer": "writer-bad",
+            "seq": 5
+          }
+        ]
+      }
+    }
+  ],
+  "now": 1000,
+  "request": {
+    "method": "GET",
+    "url": "/v1/public/catalog/nix/pkg-a",
+    "token": {
+      "subject": "reader-1",
+      "expiry": 100000,
+      "holder": "reader-key",
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "catalog/nix",
+          "verbs": [
+            "read"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      }
+    },
+    "proof": {
+      "timestamp": 1000,
+      "nonce": "gap-rt-1",
+      "signature": {
+        "key": "reader-key"
+      }
+    }
+  }
+}

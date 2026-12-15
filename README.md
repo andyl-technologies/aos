@@ -29,6 +29,10 @@ Check the [support-status matrix](docs/users/aos/support-status.md) before plann
   images.
 - **[Crucible](docs/users/crucible/)** provides deterministic state-space
   exploration and debugging for unmodified QEMU guests.
+- **[Terrane](docs/users/terrane/)** is a content-addressed object store with
+  branchable filesystem trees, a unified L0 WAL / L1 Prolly labeled-multimap
+  catalog, cryptographic provenance and recalls, fs-verity host caching, FUSE
+  7.40 and composefs mounts, and opt-in Nix/REAPI/OCI/Actions cache surfaces.
 
 ## Documentation
 
@@ -43,6 +47,9 @@ Check the [support-status matrix](docs/users/aos/support-status.md) before plann
   signing, publishing, staged rollouts, and incident response.
 - [Crucible documentation](docs/users/crucible/) covers deterministic
   exploration, reproduction, debugging, and CI.
+- [Terrane documentation](docs/users/terrane/) covers branchable trees,
+  capability tokens and provenance, host caching and mounts, daemon operations,
+  artifact-cache surfaces, sharded jobs, and the Cloudflare edge worker.
 - [Downstream flake guide](docs/engineering/downstream/quickstart.md) shows how
   another repository builds with AOS as its only flake input, under the
   versioned [downstream flake API](docs/engineering/downstream/flake-api.md).
@@ -50,7 +57,7 @@ Check the [support-status matrix](docs/users/aos/support-status.md) before plann
   package security, image production, repository development, and tests.
 - [Engineering documentation](docs/engineering/README.md) explains how each
   component is implemented and why, including build, boot, packages,
-  registries, Hub, releases, and Crucible.
+  registries, Hub, releases, Crucible, and Terrane.
 
 ## Contributing
 

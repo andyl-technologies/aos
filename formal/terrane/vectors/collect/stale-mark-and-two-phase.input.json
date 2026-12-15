@@ -1,0 +1,65 @@
+{
+  "graph": [],
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300
+  },
+  "state": {
+    "now": 500,
+    "lease": 1,
+    "packs": [
+      {
+        "id": "p1",
+        "members": [
+          "a"
+        ],
+        "born": 0,
+        "tombstone": null
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "markEnd",
+      "epoch": 1,
+      "mark": {
+        "taken": 500,
+        "live": []
+      }
+    },
+    {
+      "op": "markStart",
+      "epoch": 1
+    },
+    {
+      "op": "tick",
+      "elapsed": 50
+    },
+    {
+      "op": "markEnd",
+      "epoch": 1,
+      "mark": {
+        "taken": 500,
+        "live": []
+      }
+    },
+    {
+      "op": "markStart",
+      "epoch": 1
+    },
+    {
+      "op": "tick",
+      "elapsed": 100
+    },
+    {
+      "op": "markEnd",
+      "epoch": 1,
+      "mark": {
+        "taken": 550,
+        "live": []
+      }
+    }
+  ]
+}

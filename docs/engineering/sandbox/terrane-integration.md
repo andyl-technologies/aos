@@ -38,8 +38,9 @@ on the host side inside `aos-sandboxd`, `aos-sbx-rootfs`, and `aos-sbx-bind`:
 - **Real `terrane-store` + `.idx` index filtering.** `terrane_bridge.rs` reads
   and writes directly through `terrane_store::FsStore`, uses sibling `.idx`
   indexes to demand-load only the packs needed for the resolved commit closure,
-  verifies both raw and Zstd frames with `HardenedZstdCodec`, and writes
-  immutable `StoreKey::Log` ref-log provenance entries on publication.
+  verifies both raw and Zstd frames with `HardenedZstdCodec`, and appends
+  immutable signed L0 WAL segments (`WalKey::Segment`) for `ns = "refs"` on
+  publication.
 - **Issuer trust enforcement.** When `aos.sandbox.terrane.issuers` is
   configured, resolved commits fail closed if their Ed25519 signing key is not
   in the trusted issuer set (or the host daemon's local signer key).

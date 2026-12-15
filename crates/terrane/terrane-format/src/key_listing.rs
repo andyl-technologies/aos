@@ -1,34 +1,61 @@
 //! Store key listing prefixes and delimiter filtering (`Terrane.Format.KeyListing`).
 //!
 //! Every listing prefix ends in `/` so component boundaries cannot collide
-//! (for example `private/a/` never matches `private/ab/...`). Because ref
-//! names may nest (such as `heads/a` and `heads/a/b`), listing a ref's log
-//! entries under `<domain>/logs/<ref>/` additionally excludes keys whose
-//! remainder after the prefix contains `/` (matching S3 `delimiter = "/"`).
+//! (for example `private/a/` never matches `private/ab/...`).
 
-use terrane_core::refs::RefName;
+use terrane_core::base::Digest;
+use terrane_core::ident::hex_encode;
 
 use crate::domain::Domain;
 use crate::error::FormatError;
+use crate::keys::render_writer_name;
 
 /// Named prefix for listing keys in a Terrane store (`Terrane.Format.KeyListing`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListPrefix {
     /// Everything one domain owns: `public/` or `private/<name>/`.
     Domain(Domain),
-    /// Every ref of a domain: `<domain>/refs/`.
-    Refs(Domain),
     /// Every pack and index of a domain: `<domain>/packs/`.
     Packs(Domain),
-    /// Every collector tombstone: `gc/trash/`.
+    /// Every main-store collector tombstone: `gc/trash/`.
     Trash,
-    /// Log entries of one ref: `<domain>/logs/<ref>/` (filtered by delimiter `/`).
-    Logs {
+    /// Every crashed-writer WAL delta-pack tombstone: `gc/trash-wal/`.
+    WalTrash,
+    /// Every catalog metadata tombstone: `gc/trash-meta/`.
+    MetaTrash,
+    /// Every WAL quarantine marker: `gc/quarantine-wal/`.
+    WalQuarantine,
+    /// One writer's WAL inbox: `<domain>/wal/<writer>/`.
+    Wal {
         /// Owning disclosure domain.
         domain: Domain,
-        /// Validated ref name whose log entries are requested.
-        name: RefName,
+        /// Validated non-wildcard writer identifier.
+        writer: Vec<u8>,
     },
+    /// Every numbered L1 manifest and `_latest` hint of a domain: `<domain>/manifests/`.
+    Manifests(Domain),
+    /// Every bundled Hotcache of a domain: `<domain>/catalog/hotcache/`.
+    Hotcache(Domain),
+    /// Every external multimap shard of a domain: `<domain>/catalog/shards/`.
+    Shards(Domain),
+    /// Every consolidated pack-directory node of a domain: `<domain>/catalog/pack-dir/`.
+    PackDir(Domain),
+    /// Every signed Snapshot of a domain: `<domain>/provenance/snapshots/`.
+    Snapshots(Domain),
+    /// Every signed Endorsement targeting `target` in `domain`:
+    /// `<domain>/provenance/endorsements/<target64>/`.
+    Endorsements {
+        /// Owning disclosure domain.
+        domain: Domain,
+        /// Endorsed target digest.
+        target: Digest,
+    },
+    /// Every domain-scoped Recall of a domain: `<domain>/provenance/recalls/`.
+    Recalls(Domain),
+    /// Every store-wide GlobalRecall: `provenance/recalls/`.
+    GlobalRecalls,
+    /// Every per-domain maintenance lease of a domain: `<domain>/leases/`.
+    Leases(Domain),
 }
 
 impl ListPrefix {
@@ -36,30 +63,48 @@ impl ListPrefix {
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::InvalidKey`] if the domain is invalid.
+    /// Returns [`FormatError::InvalidKey`] if the domain or writer name is invalid.
     pub fn prefix(&self) -> Result<String, FormatError> {
         match self {
             Self::Domain(domain) => Ok(format!("{}/", domain.render()?)),
-            Self::Refs(domain) => Ok(format!("{}/refs/", domain.render()?)),
             Self::Packs(domain) => Ok(format!("{}/packs/", domain.render()?)),
             Self::Trash => Ok("gc/trash/".to_owned()),
-            Self::Logs { domain, name } => Ok(format!("{}/logs/{name}/", domain.render()?)),
+            Self::WalTrash => Ok("gc/trash-wal/".to_owned()),
+            Self::MetaTrash => Ok("gc/trash-meta/".to_owned()),
+            Self::WalQuarantine => Ok("gc/quarantine-wal/".to_owned()),
+            Self::Wal { domain, writer } => {
+                let dom = domain.render()?;
+                let writer_str = render_writer_name(writer)?;
+                Ok(format!("{dom}/wal/{writer_str}/"))
+            }
+            Self::Manifests(domain) => Ok(format!("{}/manifests/", domain.render()?)),
+            Self::Hotcache(domain) => Ok(format!("{}/catalog/hotcache/", domain.render()?)),
+            Self::Shards(domain) => Ok(format!("{}/catalog/shards/", domain.render()?)),
+            Self::PackDir(domain) => Ok(format!("{}/catalog/pack-dir/", domain.render()?)),
+            Self::Snapshots(domain) => Ok(format!("{}/provenance/snapshots/", domain.render()?)),
+            Self::Endorsements { domain, target } => Ok(format!(
+                "{}/provenance/endorsements/{}/",
+                domain.render()?,
+                hex_encode(target.as_bytes())
+            )),
+            Self::Recalls(domain) => Ok(format!("{}/provenance/recalls/", domain.render()?)),
+            Self::GlobalRecalls => Ok("provenance/recalls/".to_owned()),
+            Self::Leases(domain) => Ok(format!("{}/leases/", domain.render()?)),
         }
     }
 
     /// Returns whether listing results must exclude keys whose remainder after
-    /// [`Self::prefix`] contains `/` (`true` for [`Self::Logs`], `false` otherwise).
+    /// [`Self::prefix`] contains `/` (always `false` under the unified layout).
     #[must_use]
     pub const fn requires_delimiter_filter(&self) -> bool {
-        matches!(self, Self::Logs { .. })
+        false
     }
 
-    /// Returns whether `key_text` is matched by this listing prefix (including
-    /// delimiter `/` filtering for [`Self::Logs`]).
+    /// Returns whether `key_text` is matched by this listing prefix.
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::InvalidKey`] if the prefix's domain is invalid.
+    /// Returns [`FormatError::InvalidKey`] if the prefix's domain or writer is invalid.
     pub fn matches(&self, key_text: &str) -> Result<bool, FormatError> {
         let prefix = self.prefix()?;
         let Some(tail) = key_text.strip_prefix(&prefix) else {
@@ -72,11 +117,11 @@ impl ListPrefix {
     }
 
     /// Filters a slice of key strings, preserving input order, returning those
-    /// returned by a LIST with this prefix (and delimiter `/` for [`Self::Logs`]).
+    /// returned by a LIST with this prefix.
     ///
     /// # Errors
     ///
-    /// Returns [`FormatError::InvalidKey`] if the prefix's domain is invalid.
+    /// Returns [`FormatError::InvalidKey`] if the prefix's domain or writer is invalid.
     pub fn filter<'a, S: AsRef<str>>(&self, keys: &'a [S]) -> Result<Vec<&'a str>, FormatError> {
         let prefix = self.prefix()?;
         let no_slash_tail = self.requires_delimiter_filter();
@@ -98,22 +143,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn logs_listing_filters_nested_ref_subpaths() {
-        let Ok(name) = RefName::parse("heads/a") else {
-            panic!("ref name");
-        };
-        let list = ListPrefix::Logs {
-            domain: Domain::Public,
-            name,
-        };
-        let keys = [
-            "public/logs/heads/a/00000000000000000001",
-            "public/logs/heads/a/b/00000000000000000001",
-            "public/logs/heads/ab/00000000000000000001",
-        ];
+    fn prefixes_render_with_trailing_slash_and_partition_domains() {
         assert_eq!(
-            list.filter(&keys),
-            Ok(vec!["public/logs/heads/a/00000000000000000001"])
+            ListPrefix::WalTrash.prefix(),
+            Ok("gc/trash-wal/".to_owned())
         );
+        assert_eq!(
+            ListPrefix::MetaTrash.prefix(),
+            Ok("gc/trash-meta/".to_owned())
+        );
+        assert_eq!(
+            ListPrefix::WalQuarantine.prefix(),
+            Ok("gc/quarantine-wal/".to_owned())
+        );
+        assert_eq!(
+            ListPrefix::GlobalRecalls.prefix(),
+            Ok("provenance/recalls/".to_owned())
+        );
+        assert_eq!(
+            ListPrefix::Manifests(Domain::Public).prefix(),
+            Ok("public/manifests/".to_owned())
+        );
+        assert_eq!(
+            ListPrefix::Leases(Domain::Private(b"a".to_vec())).prefix(),
+            Ok("private/a/leases/".to_owned())
+        );
+
+        let domain_a = ListPrefix::Domain(Domain::Private(b"a".to_vec()));
+        assert_eq!(domain_a.matches("private/a/manifests/_latest"), Ok(true));
+        assert_eq!(domain_a.matches("private/ab/manifests/_latest"), Ok(false));
     }
 }

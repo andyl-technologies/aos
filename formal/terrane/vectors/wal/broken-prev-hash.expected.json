@@ -1,0 +1,10 @@
+{"staleScan":
+ {"writer": "writer-corrupt",
+  "status": "corruptChain",
+  "seq": 2,
+  "reason": "brokenPrevHash"},
+ "reloadScan":
+ {"writer": "writer-corrupt",
+  "status": "corruptChain",
+  "seq": 2,
+  "reason": "brokenPrevHash"}}

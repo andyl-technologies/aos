@@ -1,16 +1,23 @@
-//! Ordered mutating command procedures, direct-vs-gateway transport adaptation,
-//! compare-and-swap builders, restore planning, and collector cycle planning
-//! for Terrane (`Terrane.Procedure`).
+//! Ordered WAL/L1 mutating command procedures, direct-vs-gateway transport
+//! adaptation, pack planning, restore planning, and unified catalog collector
+//! cycle planning for Terrane (`Terrane.Procedure`).
 //!
-//! Every mutating Terrane command follows four strict phases ([`Steps`]):
+//! Every WAL-publishing procedure follows four strict phases ([`Steps`]):
 //!
-//! 1. **Before** ([`Prep`]): local preparation, ref reads, object fetches, and
-//!    commit signing.
-//! 2. **Ask**: at most one `has` batch covering every object the new commit needs.
-//! 3. **Upload**: packs planned by [`terrane_publish::plan`], each followed by
-//!    its index (stripped on [`Transport::Gateway`]).
-//! 4. **Finish**: at most one ref compare-and-swap, followed by the ref log
-//!    entry (stripped on [`Transport::Gateway`]).
+//! 1. **Before** ([`Prep`]): local work and reads — chunk and encode files,
+//!    resolve active `ns = "refs"` heads (possibly multiple diverged heads),
+//!    fetch commits/trees a merge needs, build and sign the new commit.
+//! 2. **Ask**: at most one `has` batch covering every object the new commit or
+//!    promotion needs.
+//! 3. **Upload**: missing objects are split by [`pack_plan`] (data pack +
+//!    metadata pack) and uploaded into the writer's WAL inbox via
+//!    [`Effect::PutDeltaPack`] followed by [`Effect::PutDeltaIndex`] (stripped
+//!    on [`Transport::Gateway`]).
+//! 4. **Finish** ([`Finish`]): one immutable create-if-absent terminal write —
+//!    [`Effect::AppendWal`], [`Effect::AppendCatalogWal`],
+//!    [`Effect::PutEndorsement`], [`Effect::PutRecall`], or the non-deleting
+//!    compaction sequence (`PutShard`* → `PutManifest` → `PutSnapshot` →
+//!    `PutTimestamp`).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -18,24 +25,100 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use terrane_catalog::gc_model::{CatalogEvent, CatalogMark, CatalogTiming};
 use terrane_config::Failure;
 use terrane_core::base::Digest;
-use terrane_core::refs::{
-    RefName, RefRecord, RefSpace, RefTarget, RefWrite, epoch_of, retired_after,
-};
+use terrane_core::refs::{RefName, RefSpace};
 use terrane_format::domain::Domain;
 use terrane_format::error::FormatError;
 use terrane_format::keys::{NONCE_BYTES, StoreKey};
-use terrane_format::records::{RestoreRequest, StoreRecord, restore_plan};
-use terrane_gc::protocol::Timing as CollectTiming;
-use terrane_publish::model::{ObjectGraph, plan as publish_plan};
+use terrane_format::records::{
+    RawRestoreRequest, RestoreRequest, RestoreTargets, StoreRecord, restore_raw_plan,
+};
+use terrane_format::wal_keys::WalKey;
+
+/// Directed object reference graph (`Terrane.Store.Graph`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObjectGraph<A: Ord> {
+    edges: BTreeMap<A, Vec<A>>,
+}
+
+impl<A: Ord> ObjectGraph<A> {
+    /// Creates an empty object reference graph.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            edges: BTreeMap::new(),
+        }
+    }
+
+    /// Declares the outgoing references of `node` in deterministic order.
+    pub fn insert(&mut self, node: A, refs: Vec<A>) {
+        self.edges.insert(node, refs);
+    }
+
+    /// Returns the outgoing references of `node` (empty slice if none).
+    #[must_use]
+    pub fn refs_of(&self, node: &A) -> &[A] {
+        self.edges.get(node).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the number of nodes with recorded edge lists.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.edges.len()
+    }
+
+    /// Returns `true` when the graph has no recorded nodes.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+}
+
+/// Splits missing objects into a data pack (chunks) and a metadata pack
+/// (manifests, nodes, commits), omitting any pack that would be empty
+/// (`Terrane.Procedure.packPlan`).
+#[must_use]
+pub fn pack_plan<A, FData, FPresent>(
+    is_data: FData,
+    present: FPresent,
+    objects: &[A],
+) -> Vec<Vec<A>>
+where
+    A: Clone,
+    FData: Fn(&A) -> bool,
+    FPresent: Fn(&A) -> bool,
+{
+    let mut data_pack = Vec::new();
+    let mut meta_pack = Vec::new();
+
+    for object in objects {
+        if !present(object) {
+            if is_data(object) {
+                data_pack.push(object.clone());
+            } else {
+                meta_pack.push(object.clone());
+            }
+        }
+    }
+
+    let mut packs = Vec::with_capacity(2);
+    if !data_pack.is_empty() {
+        packs.push(data_pack);
+    }
+    if !meta_pack.is_empty() {
+        packs.push(meta_pack);
+    }
+    packs
+}
 
 /// Which store a procedure step targets (`Terrane.Procedure.Site`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Site {
     /// The primary store (`--store`).
     Home,
-    /// The peer store of a `push` or `pull`.
+    /// The peer store of a `push`, `pull`, or cross-domain `promote`.
     Remote,
 }
 
@@ -50,20 +133,40 @@ impl Site {
     }
 }
 
-/// One step of a mutating command procedure (`Terrane.Procedure.Effect`).
+/// The ref transition recorded inside an immutable WAL segment
+/// (`Terrane.Procedure.WalOp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WalOp<A> {
+    /// Advance the ref to `commit_id`, declaring superseded parent head(s)
+    /// `parents` (`[]` for initial creation, `[old]` for linear advance, or
+    /// multiple parents when collapsing diverged heads or merging).
+    Advance {
+        /// New head commit identifier.
+        commit_id: A,
+        /// Superseded active parent heads.
+        parents: Vec<A>,
+    },
+    /// Delete/suppress every active head in `supersedes`.
+    Delete {
+        /// Active heads superseded by this deletion.
+        supersedes: Vec<A>,
+    },
+}
+
+/// One step of a WAL/L1-native mutating procedure (`Terrane.Procedure.Effect`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect<A> {
     /// Run the conditional-write startup probe on a fresh `PROBE/<nonce>` key.
     Probe(Site),
     /// Create `STORE` with a fresh 16-byte UUID if absent.
     CreateStore(Site),
-    /// Local work (no remote request): chunk files, encode manifests and tree nodes.
+    /// Local work (no request): chunk files, encode manifests and nodes.
     Prepare(Vec<A>),
-    /// Read a ref's record.
+    /// Resolve a ref's active heads from the `ns = "refs"` catalog.
     ReadRef {
         /// Store queried.
         site: Site,
-        /// Ref name read.
+        /// Ref name resolved.
         ref_name: RefName,
     },
     /// Fetch and verify objects from `site`.
@@ -73,7 +176,7 @@ pub enum Effect<A> {
         /// Objects fetched.
         objects: Vec<A>,
     },
-    /// Build and sign a commit object locally with the holder key.
+    /// Build and sign the commit object locally with the holder key.
     Sign(A),
     /// Ask whether `site` resolves each object in one batch.
     Has {
@@ -82,123 +185,211 @@ pub enum Effect<A> {
         /// Objects queried.
         objects: Vec<A>,
     },
-    /// Upload a pack containing `members`.
-    PutPack {
+    /// Upload a writer-scoped delta pack holding `members`.
+    PutDeltaPack {
         /// Destination store.
         site: Site,
-        /// Pack members.
+        /// Delta pack members.
         members: Vec<A>,
     },
-    /// Upload the sibling pack index for `members`.
-    PutIndex {
+    /// Upload the sibling index of the writer-scoped delta pack holding `members`.
+    PutDeltaIndex {
         /// Destination store.
         site: Site,
-        /// Pack members.
+        /// Delta pack members.
         members: Vec<A>,
     },
-    /// Compare-and-swap a ref from `expect` to `new` (`None` deletes the ref).
-    SwapRef {
+    /// Append one immutable WAL segment (`If-None-Match: *`) carrying `op` for `ref_name`.
+    AppendWal {
         /// Destination store.
         site: Site,
         /// Target ref name.
         ref_name: RefName,
-        /// Expected current head (`None` when absent/deleted).
-        expect: Option<A>,
-        /// New head (`None` writes the deleted tombstone record).
-        new: Option<A>,
-        /// Claim that `new` descends from `expect`.
-        descends: bool,
+        /// Multi-parent advance or delete operation.
+        op: WalOp<A>,
     },
-    /// Append a ref log entry for the accepted swap.
-    WriteLog {
+    /// Append one immutable catalog WAL segment (`If-None-Match: *`) promoting
+    /// `target` into `(ns, key)` after its closure delta packs have been copied.
+    AppendCatalogWal {
         /// Destination store.
         site: Site,
-        /// Ref whose swap was accepted.
-        ref_name: RefName,
+        /// Target catalog namespace.
+        ns: Vec<u8>,
+        /// Target catalog key.
+        key: Vec<u8>,
+        /// Promoted target object identifier.
+        target: A,
+    },
+    /// Write one immutable provenance endorsement for `target`.
+    PutEndorsement {
+        /// Destination store.
+        site: Site,
+        /// Endorsed target object identifier.
+        target: A,
+        /// Endorsed label key.
+        label_key: Vec<u8>,
+        /// Endorsed label value.
+        label_value: Vec<u8>,
+    },
+    /// Write one immutable domain or global recall record (requiring only an
+    /// admin token and never `terrane-compact`'s Snapshot signing key).
+    PutRecall {
+        /// Destination store.
+        site: Site,
+        /// Recalled target identifier.
+        target: A,
+        /// `true` for a global recall, `false` for a domain recall.
+        global: bool,
+    },
+    /// Upload one immutable L1 Prolly shard during compaction.
+    PutShard {
+        /// Destination store.
+        site: Site,
+        /// Members folded into this shard.
+        members: Vec<A>,
+    },
+    /// Upload one immutable L1 compaction manifest referencing uploaded shards.
+    PutManifest {
+        /// Destination store.
+        site: Site,
+        /// Compaction manifest sequence number.
+        manifest_seq: u64,
+    },
+    /// Publish one epoch-keyed signed Snapshot during compaction (exclusive to
+    /// `terrane-compact`).
+    PutSnapshot {
+        /// Destination store.
+        site: Site,
+        /// Compactor lease epoch.
+        epoch: u64,
+        /// Compaction manifest sequence number.
+        seq: u64,
+    },
+    /// Refresh the signed Timestamp referencing `seq` during compaction
+    /// (exclusive to `terrane-compact`).
+    PutTimestamp {
+        /// Destination store.
+        site: Site,
+        /// Snapshot sequence referenced by this timestamp.
+        seq: u64,
     },
 }
 
 impl<A> Effect<A> {
-    /// Returns whether this effect is a ref swap (`Terrane.Procedure.Effect.isSwap`).
+    /// Returns whether this effect is a terminal WAL segment append
+    /// (`Terrane.Procedure.Effect.isAppend`).
     #[must_use]
-    pub const fn is_swap(&self) -> bool {
-        matches!(self, Self::SwapRef { .. })
+    pub const fn is_append(&self) -> bool {
+        matches!(self, Self::AppendWal { .. } | Self::AppendCatalogWal { .. })
     }
 
-    /// Returns whether this effect uploads a pack or index (`Terrane.Procedure.Effect.isUpload`).
+    /// Returns whether this effect uploads a delta pack or delta index
+    /// (`Terrane.Procedure.Effect.isUpload`).
     #[must_use]
     pub const fn is_upload(&self) -> bool {
-        matches!(self, Self::PutPack { .. } | Self::PutIndex { .. })
+        matches!(self, Self::PutDeltaPack { .. } | Self::PutDeltaIndex { .. })
     }
 
-    /// Returns whether this effect is a `has` batch (`Terrane.Procedure.Effect.isHas`).
+    /// Returns whether this effect is a `has` batch
+    /// (`Terrane.Procedure.Effect.isHas`).
     #[must_use]
     pub const fn is_has(&self) -> bool {
         matches!(self, Self::Has { .. })
     }
 
-    /// Returns whether this effect writes a ref log entry (`Terrane.Procedure.Effect.isLog`).
-    #[must_use]
-    pub const fn is_log(&self) -> bool {
-        matches!(self, Self::WriteLog { .. })
-    }
-
-    /// Returns whether this effect reads a ref (`Terrane.Procedure.Effect.isReadRef`).
+    /// Returns whether this effect resolves a ref from the catalog
+    /// (`Terrane.Procedure.Effect.isReadRef`).
     #[must_use]
     pub const fn is_read_ref(&self) -> bool {
         matches!(self, Self::ReadRef { .. })
     }
 
-    /// Returns the store keys touched by this domain effect (`Terrane.Procedure.Effect.keys`).
+    /// Returns the objects uploaded by this effect (`PutDeltaPack` members;
+    /// empty for all other effects) (`Terrane.Procedure.Effect.members`).
     #[must_use]
-    pub fn keys<P, N, S>(&self, domain: &Domain, pack_id: P, pack_nonce: N, seq: S) -> Vec<StoreKey>
+    pub fn members(&self) -> &[A] {
+        match self {
+            Self::PutDeltaPack { members, .. } => members,
+            _ => &[],
+        }
+    }
+
+    /// Returns the objects queried by this effect (`Has` objects; empty for all
+    /// other effects) (`Terrane.Procedure.Effect.asked`).
+    #[must_use]
+    pub fn asked(&self) -> &[A] {
+        match self {
+            Self::Has { objects, .. } => objects,
+            _ => &[],
+        }
+    }
+
+    /// Returns the immutable WAL keys written by a domain effect in `domain`
+    /// for `writer` (`Terrane.Procedure.Effect.walKeys`).
+    #[must_use]
+    pub fn wal_keys<P, N, S, C>(
+        &self,
+        domain: &Domain,
+        writer: &[u8],
+        pack_id: P,
+        pack_nonce: N,
+        seq: S,
+        cat_seq: C,
+    ) -> Vec<WalKey>
     where
         P: FnOnce(&[A]) -> Digest,
         N: FnOnce(&[A]) -> [u8; NONCE_BYTES],
         S: FnOnce(&RefName) -> u64,
+        C: FnOnce(&[u8], &[u8]) -> u64,
     {
         match self {
-            Self::ReadRef { ref_name, .. } | Self::SwapRef { ref_name, .. } => {
-                vec![StoreKey::Ref {
-                    domain: domain.clone(),
-                    name: ref_name.clone(),
-                }]
-            }
-            Self::PutPack { members, .. } => vec![StoreKey::Pack {
+            Self::PutDeltaPack { members, .. } => vec![WalKey::DeltaPack {
                 domain: domain.clone(),
+                writer: writer.to_vec(),
                 id: pack_id(members),
                 nonce: pack_nonce(members),
             }],
-            Self::PutIndex { members, .. } => vec![StoreKey::Index {
+            Self::PutDeltaIndex { members, .. } => vec![WalKey::DeltaIndex {
                 domain: domain.clone(),
+                writer: writer.to_vec(),
                 id: pack_id(members),
                 nonce: pack_nonce(members),
             }],
-            Self::WriteLog { ref_name, .. } => vec![StoreKey::Log {
+            Self::AppendWal { ref_name, .. } => vec![WalKey::Segment {
                 domain: domain.clone(),
-                name: ref_name.clone(),
+                writer: writer.to_vec(),
                 seq: seq(ref_name),
             }],
-            Self::Probe(_)
-            | Self::CreateStore(_)
-            | Self::Prepare(_)
-            | Self::Fetch { .. }
-            | Self::Sign(_)
-            | Self::Has { .. } => Vec::new(),
+            Self::AppendCatalogWal { ns, key, .. } => vec![WalKey::Segment {
+                domain: domain.clone(),
+                writer: writer.to_vec(),
+                seq: cat_seq(ns, key),
+            }],
+            _ => Vec::new(),
         }
     }
+}
+
+/// Returns every object uploaded by `effects`, in order
+/// (`Terrane.Procedure.uploaded`).
+#[must_use]
+pub fn uploaded<A: Clone>(effects: &[Effect<A>]) -> Vec<A> {
+    effects
+        .iter()
+        .flat_map(|effect| effect.members().iter().cloned())
+        .collect()
 }
 
 /// A step of phase 1 (`Terrane.Procedure.Prep`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prep<A> {
-    /// Conditional-write probe.
+    /// Conditional-write startup probe.
     Probe(Site),
     /// Create `STORE`.
     CreateStore(Site),
     /// Local encoding/chunking.
     Prepare(Vec<A>),
-    /// Ref read.
+    /// Ref read from `ns = "refs"`.
     ReadRef(Site, RefName),
     /// Object fetch.
     Fetch(Site, Vec<A>),
@@ -221,84 +412,189 @@ impl<A> Prep<A> {
     }
 }
 
-/// Terminal ref swap description in phase 4.
+/// The terminal phase-4 action of a procedure (`Terrane.Procedure.Finish`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SwapStep<A> {
-    /// Target ref name.
-    pub ref_name: RefName,
-    /// Expected prior head (`None` when absent/deleted).
-    pub expect: Option<A>,
-    /// New head (`None` to delete).
-    pub new: Option<A>,
-    /// Claim that `new` descends from `expect`.
-    pub descends: bool,
+pub enum Finish<A> {
+    /// No terminal write (e.g. `init` or already-up-to-date merge/transfer).
+    None,
+    /// One create-if-absent `appendWal` committing a [`WalOp`] on `ref_name`.
+    RefWal {
+        /// Target ref name.
+        ref_name: RefName,
+        /// Multi-parent advance or delete operation.
+        op: WalOp<A>,
+    },
+    /// One create-if-absent `appendCatalogWal` promoting `target` into `(ns, key)`.
+    CatalogWal {
+        /// Target catalog namespace.
+        ns: Vec<u8>,
+        /// Target catalog key.
+        key: Vec<u8>,
+        /// Promoted object identifier.
+        target: A,
+    },
+    /// One immutable provenance endorsement write (`endorse`).
+    Endorse {
+        /// Target object identifier.
+        target: A,
+        /// Endorsed label key.
+        label_key: Vec<u8>,
+        /// Endorsed label value.
+        label_value: Vec<u8>,
+    },
+    /// One immutable domain or global recall write (`recall`).
+    Recall {
+        /// Recalled target identifier.
+        target: A,
+        /// `true` for a global recall, `false` for a domain recall.
+        global: bool,
+    },
+    /// Compaction (`terrane-compact`): upload immutable L1 shards, publish one
+    /// immutable manifest, publish one epoch-keyed signed Snapshot, and refresh
+    /// the signed Timestamp (never deleting WALs or packs).
+    Compact {
+        /// Shards uploaded during compaction.
+        shards: Vec<Vec<A>>,
+        /// Compactor lease epoch.
+        epoch: u64,
+        /// Manifest sequence number.
+        manifest_seq: u64,
+    },
 }
 
-/// A procedure organized into its four canonical phases (`Terrane.Procedure.Steps`).
+/// A WAL/L1 mutating procedure organized into its four canonical phases
+/// (`Terrane.Procedure.Steps`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Steps<A> {
-    /// Phase 1: local preparation and reads.
+    /// Phase 1: local preparation and catalog reads.
     pub before: Vec<Prep<A>>,
     /// Store written by phases 2 through 4.
     pub site: Site,
     /// Phase 2: objects in the single `has` batch (empty omits `has`).
     pub asked: Vec<A>,
-    /// For `push`/`pull`, the source store to fetch missing pack members from.
+    /// For `push`, `pull`, or `promote`, the source store missing pack members
+    /// are fetched from.
     pub origin: Option<Site>,
-    /// Phase 3: planned packs to upload.
+    /// Phase 3: planned delta packs to upload.
     pub packs: Vec<Vec<A>>,
-    /// Phase 4: optional single ref swap and log append.
-    pub swap: Option<SwapStep<A>>,
+    /// Phase 4: terminal WAL, provenance, recall, or compaction finish.
+    pub finish_op: Finish<A>,
 }
 
 impl<A: Clone> Steps<A> {
-    /// Flattens the four phases into the ordered effect list (`Terrane.Procedure.Steps.effects`).
+    /// Phase 2 as effects (`Terrane.Procedure.Steps.ask`).
+    #[must_use]
+    pub fn ask(&self) -> Vec<Effect<A>> {
+        if self.asked.is_empty() {
+            Vec::new()
+        } else {
+            vec![Effect::Has {
+                site: self.site,
+                objects: self.asked.clone(),
+            }]
+        }
+    }
+
+    /// Optional transfer fetch between phases 2 and 3 (`Terrane.Procedure.Steps.copy`).
+    #[must_use]
+    pub fn copy(&self) -> Vec<Effect<A>> {
+        match self.origin {
+            Some(origin) if !self.packs.is_empty() => vec![Effect::Fetch {
+                site: origin,
+                objects: self.packs.iter().flatten().cloned().collect(),
+            }],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Phase 3 as effects: each delta pack followed by its delta index
+    /// (`Terrane.Procedure.uploads`).
+    #[must_use]
+    pub fn uploads(&self) -> Vec<Effect<A>> {
+        let mut out = Vec::with_capacity(self.packs.len() * 2);
+        for members in &self.packs {
+            out.push(Effect::PutDeltaPack {
+                site: self.site,
+                members: members.clone(),
+            });
+            out.push(Effect::PutDeltaIndex {
+                site: self.site,
+                members: members.clone(),
+            });
+        }
+        out
+    }
+
+    /// Phase 4 as effects (`Terrane.Procedure.Steps.finish`).
+    #[must_use]
+    pub fn finish(&self) -> Vec<Effect<A>> {
+        match &self.finish_op {
+            Finish::None => Vec::new(),
+            Finish::RefWal { ref_name, op } => vec![Effect::AppendWal {
+                site: self.site,
+                ref_name: ref_name.clone(),
+                op: op.clone(),
+            }],
+            Finish::CatalogWal { ns, key, target } => vec![Effect::AppendCatalogWal {
+                site: self.site,
+                ns: ns.clone(),
+                key: key.clone(),
+                target: target.clone(),
+            }],
+            Finish::Endorse {
+                target,
+                label_key,
+                label_value,
+            } => vec![Effect::PutEndorsement {
+                site: self.site,
+                target: target.clone(),
+                label_key: label_key.clone(),
+                label_value: label_value.clone(),
+            }],
+            Finish::Recall { target, global } => vec![Effect::PutRecall {
+                site: self.site,
+                target: target.clone(),
+                global: *global,
+            }],
+            Finish::Compact {
+                shards,
+                epoch,
+                manifest_seq,
+            } => {
+                let mut out = Vec::with_capacity(shards.len() + 3);
+                for members in shards {
+                    out.push(Effect::PutShard {
+                        site: self.site,
+                        members: members.clone(),
+                    });
+                }
+                out.push(Effect::PutManifest {
+                    site: self.site,
+                    manifest_seq: *manifest_seq,
+                });
+                out.push(Effect::PutSnapshot {
+                    site: self.site,
+                    epoch: *epoch,
+                    seq: *manifest_seq,
+                });
+                out.push(Effect::PutTimestamp {
+                    site: self.site,
+                    seq: *manifest_seq,
+                });
+                out
+            }
+        }
+    }
+
+    /// Flattens the four phases into the ordered effect list
+    /// (`Terrane.Procedure.Steps.effects`).
     #[must_use]
     pub fn effects(&self) -> Vec<Effect<A>> {
         let mut out: Vec<Effect<A>> = self.before.iter().cloned().map(Prep::into_effect).collect();
-
-        if !self.asked.is_empty() {
-            out.push(Effect::Has {
-                site: self.site,
-                objects: self.asked.clone(),
-            });
-        }
-
-        if let Some(origin) = self.origin
-            && !self.packs.is_empty()
-        {
-            let flattened: Vec<A> = self.packs.iter().flatten().cloned().collect();
-            out.push(Effect::Fetch {
-                site: origin,
-                objects: flattened,
-            });
-        }
-
-        for members in &self.packs {
-            out.push(Effect::PutPack {
-                site: self.site,
-                members: members.clone(),
-            });
-            out.push(Effect::PutIndex {
-                site: self.site,
-                members: members.clone(),
-            });
-        }
-
-        if let Some(swap) = &self.swap {
-            out.push(Effect::SwapRef {
-                site: self.site,
-                ref_name: swap.ref_name.clone(),
-                expect: swap.expect.clone(),
-                new: swap.new.clone(),
-                descends: swap.descends,
-            });
-            out.push(Effect::WriteLog {
-                site: self.site,
-                ref_name: swap.ref_name.clone(),
-            });
-        }
-
+        out.extend(self.ask());
+        out.extend(self.copy());
+        out.extend(self.uploads());
+        out.extend(self.finish());
         out
     }
 }
@@ -307,40 +603,45 @@ impl<A: Clone> Steps<A> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Transport {
     /// Direct object-store access (`file://`, `s3://`, `gs://`): client uploads
-    /// pack indexes (`.idx`) and writes ref log entries itself.
+    /// writer-scoped delta pack indexes (`.idx`) itself.
     Direct,
-    /// Through `terraned` (`https://`): gateway derives `.idx` on pack upload
-    /// and appends the ref log entry on ref swap, so the client strips both.
+    /// Through `terraned` (`https://`): gateway derives `.idx` server-side on
+    /// pack upload, so the client strips [`Effect::PutDeltaIndex`].
     Gateway,
 }
 
-/// Adapts a procedure's effect list to `transport` (`Terrane.Procedure.forTransport`).
+/// Returns whether `effect` is sent by a client over [`Transport::Gateway`]
+/// (`Terrane.Procedure.gatewayEffect`).
+#[must_use]
+pub const fn gateway_effect<A>(effect: &Effect<A>) -> bool {
+    !matches!(effect, Effect::PutDeltaIndex { .. })
+}
+
+/// Adapts a procedure's effect list to `transport`
+/// (`Terrane.Procedure.forTransport`).
 #[must_use]
 pub fn for_transport<A>(transport: Transport, effects: Vec<Effect<A>>) -> Vec<Effect<A>> {
     match transport {
         Transport::Direct => effects,
-        Transport::Gateway => effects
-            .into_iter()
-            .filter(|effect| !matches!(effect, Effect::PutIndex { .. } | Effect::WriteLog { .. }))
-            .collect(),
+        Transport::Gateway => effects.into_iter().filter(gateway_effect).collect(),
     }
 }
 
-/// Snapshot of store refs, presence answers, and object graph used to plan a
-/// mutating command (`Terrane.Procedure.World`).
+/// Snapshot of multi-head store refs, presence answers, and object graph used
+/// to plan a mutating command (`Terrane.Procedure.World`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct World<A: Ord> {
     /// Directed object reference graph.
     pub graph: ObjectGraph<A>,
-    /// Current heads of refs at the home store.
-    pub refs: BTreeMap<RefName, A>,
+    /// Active heads of refs at the home store (empty or missing when absent).
+    pub refs: BTreeMap<RefName, Vec<A>>,
     /// Objects resolved by the home store.
     pub present: BTreeSet<A>,
-    /// Current heads of refs at the remote store.
-    pub remote_refs: BTreeMap<RefName, A>,
+    /// Active heads of refs at the remote store (empty or missing when absent).
+    pub remote_refs: BTreeMap<RefName, Vec<A>>,
     /// Objects resolved by the remote store.
     pub remote_present: BTreeSet<A>,
-    /// Set of objects classified as data chunks (going into data packs).
+    /// Objects classified as data chunks (routed into data packs).
     pub data_objects: BTreeSet<A>,
 }
 
@@ -358,6 +659,39 @@ impl<A: Ord + Clone> World<A> {
         }
     }
 
+    /// Constructs a world directly from an [`ObjectGraph`] and state maps
+    /// (`Terrane.Procedure.World.ofGraph`).
+    #[must_use]
+    pub const fn of_graph(
+        graph: ObjectGraph<A>,
+        refs: BTreeMap<RefName, Vec<A>>,
+        present: BTreeSet<A>,
+        remote_refs: BTreeMap<RefName, Vec<A>>,
+        remote_present: BTreeSet<A>,
+        data_objects: BTreeSet<A>,
+    ) -> Self {
+        Self {
+            graph,
+            refs,
+            present,
+            remote_refs,
+            remote_present,
+            data_objects,
+        }
+    }
+
+    /// Returns the active heads of `ref_name` at the home store.
+    #[must_use]
+    pub fn home_heads(&self, ref_name: &RefName) -> &[A] {
+        self.refs.get(ref_name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the active heads of `ref_name` at the remote store.
+    #[must_use]
+    pub fn remote_heads(&self, ref_name: &RefName) -> &[A] {
+        self.remote_refs.get(ref_name).map_or(&[], Vec::as_slice)
+    }
+
     /// Computes the ordered reachability closure of `commit` matching
     /// `Terrane.Store.closure?` layer-by-layer expansion.
     #[must_use]
@@ -370,7 +704,7 @@ impl<A: Ord + Clone> World<A> {
             let mut next_layer = Vec::new();
             for node in &s {
                 for target in self.graph.refs_of(node) {
-                    if !seen.contains(target) {
+                    if !seen.contains(target) && !next_layer.contains(target) {
                         next_layer.push(target.clone());
                     }
                 }
@@ -391,19 +725,20 @@ impl<A: Ord + Clone> World<A> {
         self.closure(b).contains(a)
     }
 
-    /// Returns whether `object` is a chunk (goes into a data pack).
+    /// Returns whether `object` is a chunk (routed into a data pack).
     #[must_use]
     pub fn is_data(&self, object: &A) -> bool {
         self.data_objects.contains(object)
     }
 }
 
-/// A mutating command with its client-computed inputs (`Terrane.Procedure.Command`).
+/// A mutating command over the unified WAL/L1 stack
+/// (`Terrane.Procedure.Command`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command<A> {
-    /// `terrane init`: conditional-write probe and `STORE` creation.
+    /// `terrane init`: conditional-write startup probe and `STORE` creation.
     Init,
-    /// `terrane commit`: publish objects and advance `ref_name` to `new`.
+    /// `terrane commit`: import a directory, upload delta packs, append WAL `Advance`.
     Commit {
         /// Target branch or job ref.
         ref_name: RefName,
@@ -419,13 +754,13 @@ pub enum Command<A> {
         /// Source ref to fork from.
         source: RefName,
     },
-    /// `terrane merge THEIRS` into `ref_name`.
+    /// `terrane merge THEIRS` into `ref_name` (collapsing multi-head divergence).
     Merge {
         /// Target branch or job ref.
         ref_name: RefName,
         /// Commit being merged in.
         theirs: A,
-        /// Merge commit built when neither side is an ancestor of the other.
+        /// Merge commit built when neither side dominates.
         merged: A,
         /// Merge commit and its tree objects.
         objects: Vec<A>,
@@ -441,31 +776,17 @@ pub enum Command<A> {
         /// Merge commit and its tree objects.
         objects: Vec<A>,
     },
-    /// `terrane tag NAME COMMIT`.
+    /// `terrane tag NAME COMMIT`: create an immutable tag ref via WAL `Advance`.
     Tag {
         /// Tag ref name (`tags/...`).
         name: RefName,
         /// Existing commit to tag.
         commit: A,
     },
-    /// `terrane delete REF`.
+    /// `terrane delete REF`: append WAL `Delete` superseding all active heads.
     Delete {
         /// Branch or job ref to delete.
         ref_name: RefName,
-    },
-    /// `terrane fence --ref REF`.
-    Fence {
-        /// Branch or job ref whose epoch is bumped.
-        ref_name: RefName,
-    },
-    /// `terrane retain`: replace a cache ref with a parentless retention commit.
-    Retain {
-        /// Cache ref name.
-        ref_name: RefName,
-        /// Parentless swept commit.
-        new: A,
-        /// Retention commit and swept tree objects.
-        objects: Vec<A>,
     },
     /// `terrane push REMOTE REF`.
     Push {
@@ -477,20 +798,61 @@ pub enum Command<A> {
         /// Ref to pull from remote to home.
         ref_name: RefName,
     },
+    /// `terrane promote`: copy `target`'s missing closure delta packs to remote
+    /// before appending the catalog WAL entry for `(ns, key)`.
+    Promote {
+        /// Target catalog namespace.
+        ns: Vec<u8>,
+        /// Target catalog key.
+        key: Vec<u8>,
+        /// Promoted target object identifier.
+        target: A,
+    },
+    /// `terrane endorse`: write one immutable provenance endorsement for `target`.
+    Endorse {
+        /// Endorsed target object identifier.
+        target: A,
+        /// Endorsed label key.
+        label_key: Vec<u8>,
+        /// Endorsed label value.
+        label_value: Vec<u8>,
+    },
+    /// `terrane recall`: write one immutable domain or global recall record.
+    Recall {
+        /// Recalled target identifier.
+        target: A,
+        /// `true` for a global recall, `false` for a domain recall.
+        global: bool,
+    },
+    /// `terrane-compact`: upload L1 shards followed by one manifest, one
+    /// epoch-keyed Snapshot, and one Timestamp refresh, never deleting WALs or packs.
+    Compact {
+        /// L1 Prolly shards uploaded during compaction.
+        shards: Vec<Vec<A>>,
+        /// Compactor lease epoch.
+        epoch: u64,
+        /// Compaction manifest sequence number.
+        manifest_seq: u64,
+    },
 }
 
 /// Why a mutating procedure is refused before starting (`Terrane.Procedure.Refusal`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, thiserror::Error)]
 pub enum Refusal {
     /// Ref namespace is incompatible with the command (`tag` vs non-tag).
+    #[error("ref namespace is incompatible with command")]
     WrongSpace,
-    /// A required ref or commit does not exist.
+    /// A required ref, commit, or closure object does not exist.
+    #[error("required ref, commit, or object not found")]
     NotFound,
     /// The ref to create already exists.
+    #[error("target ref already exists")]
     Exists,
-    /// A tag is immutable and cannot be committed to, merged, deleted, fenced, or moved.
+    /// A tag is immutable and cannot be committed to, merged, deleted, or moved.
+    #[error("tag refs are immutable")]
     TagFixed,
-    /// A push or pull would move a ref to a commit that does not descend from its current head.
+    /// A ref has multiple diverged active heads or a transfer is not fast-forward.
+    #[error("ref has diverged heads or transfer is not fast-forward")]
     Diverged,
 }
 
@@ -523,12 +885,11 @@ fn publish_steps<A: Ord + Clone>(
     world: &World<A>,
     before: Vec<Prep<A>>,
     ref_name: RefName,
-    expect: Option<A>,
+    parents: Vec<A>,
     new: A,
     objects: Vec<A>,
-    descends: bool,
 ) -> Steps<A> {
-    let packs = publish_plan(
+    let packs = pack_plan(
         |o| world.is_data(o),
         |o| world.present.contains(o),
         &objects,
@@ -539,12 +900,13 @@ fn publish_steps<A: Ord + Clone>(
         asked: objects,
         origin: None,
         packs,
-        swap: Some(SwapStep {
+        finish_op: Finish::RefWal {
             ref_name,
-            expect,
-            new: Some(new),
-            descends,
-        }),
+            op: WalOp::Advance {
+                commit_id: new,
+                parents,
+            },
+        },
     }
 }
 
@@ -554,17 +916,17 @@ fn publish_steps<A: Ord + Clone>(
 /// # Errors
 ///
 /// Returns [`Refusal::TagFixed`] if updating an existing tag or
-/// [`Refusal::Diverged`] if the destination head is not an ancestor of `commit`.
+/// [`Refusal::Diverged`] if any active head at `site` is not an ancestor of `commit`.
 pub fn transfer<A: Ord + Clone>(
     world: &World<A>,
     origin: Site,
     site: Site,
     dest_present: &BTreeSet<A>,
     ref_name: RefName,
-    head: Option<A>,
+    heads: Vec<A>,
     commit: A,
 ) -> Result<Steps<A>, Refusal> {
-    if head.as_ref() == Some(&commit) {
+    if heads.len() == 1 && heads[0] == commit {
         return Ok(Steps {
             before: vec![
                 Prep::ReadRef(origin, ref_name.clone()),
@@ -574,20 +936,17 @@ pub fn transfer<A: Ord + Clone>(
             asked: Vec::new(),
             origin: None,
             packs: Vec::new(),
-            swap: None,
+            finish_op: Finish::None,
         });
     }
-    if ref_name.space() == RefSpace::Tags && head.is_some() {
+    if ref_name.space() == RefSpace::Tags && !heads.is_empty() {
         return Err(Refusal::TagFixed);
     }
-    if let Some(old) = &head
-        && !world.is_ancestor(old, &commit)
-    {
+    if heads.iter().any(|old| !world.is_ancestor(old, &commit)) {
         return Err(Refusal::Diverged);
     }
     let closure = world.closure(&commit);
-    let packs = publish_plan(|o| world.is_data(o), |o| dest_present.contains(o), &closure);
-    let descends = head.is_some();
+    let packs = pack_plan(|o| world.is_data(o), |o| dest_present.contains(o), &closure);
     Ok(Steps {
         before: vec![
             Prep::ReadRef(origin, ref_name.clone()),
@@ -597,12 +956,13 @@ pub fn transfer<A: Ord + Clone>(
         asked: closure,
         origin: Some(origin),
         packs,
-        swap: Some(SwapStep {
+        finish_op: Finish::RefWal {
             ref_name,
-            expect: head,
-            new: Some(commit),
-            descends,
-        }),
+            op: WalOp::Advance {
+                commit_id: commit,
+                parents: heads,
+            },
+        },
     })
 }
 
@@ -619,7 +979,7 @@ pub fn plan<A: Ord + Clone>(world: &World<A>, command: Command<A>) -> Result<Ste
             asked: Vec::new(),
             origin: None,
             packs: Vec::new(),
-            swap: None,
+            finish_op: Finish::None,
         }),
         Command::Commit {
             ref_name,
@@ -629,8 +989,7 @@ pub fn plan<A: Ord + Clone>(world: &World<A>, command: Command<A>) -> Result<Ste
             if ref_name.space() == RefSpace::Tags {
                 return Err(Refusal::TagFixed);
             }
-            let expect = world.refs.get(&ref_name).cloned();
-            let descends = expect.is_some();
+            let parents = world.home_heads(&ref_name).to_vec();
             Ok(publish_steps(
                 world,
                 vec![
@@ -639,38 +998,41 @@ pub fn plan<A: Ord + Clone>(world: &World<A>, command: Command<A>) -> Result<Ste
                     Prep::Sign(new.clone()),
                 ],
                 ref_name,
-                expect,
+                parents,
                 new,
                 objects,
-                descends,
             ))
         }
         Command::Fork { new, source } => {
             if new.space() == RefSpace::Tags {
                 return Err(Refusal::WrongSpace);
             }
-            let Some(commit) = world.refs.get(&source).cloned() else {
-                return Err(Refusal::NotFound);
-            };
-            if world.refs.contains_key(&new) {
-                return Err(Refusal::Exists);
+            match world.home_heads(&source) {
+                [] => Err(Refusal::NotFound),
+                [commit] => {
+                    if !world.home_heads(&new).is_empty() {
+                        return Err(Refusal::Exists);
+                    }
+                    Ok(Steps {
+                        before: vec![
+                            Prep::ReadRef(Site::Home, source),
+                            Prep::ReadRef(Site::Home, new.clone()),
+                        ],
+                        site: Site::Home,
+                        asked: Vec::new(),
+                        origin: None,
+                        packs: Vec::new(),
+                        finish_op: Finish::RefWal {
+                            ref_name: new,
+                            op: WalOp::Advance {
+                                commit_id: commit.clone(),
+                                parents: Vec::new(),
+                            },
+                        },
+                    })
+                }
+                _ => Err(Refusal::Diverged),
             }
-            Ok(Steps {
-                before: vec![
-                    Prep::ReadRef(Site::Home, source),
-                    Prep::ReadRef(Site::Home, new.clone()),
-                ],
-                site: Site::Home,
-                asked: Vec::new(),
-                origin: None,
-                packs: Vec::new(),
-                swap: Some(SwapStep {
-                    ref_name: new,
-                    expect: None,
-                    new: Some(commit),
-                    descends: false,
-                }),
-            })
         }
         Command::Merge {
             ref_name,
@@ -681,51 +1043,55 @@ pub fn plan<A: Ord + Clone>(world: &World<A>, command: Command<A>) -> Result<Ste
             if ref_name.space() == RefSpace::Tags {
                 return Err(Refusal::TagFixed);
             }
-            let Some(ours) = world.refs.get(&ref_name).cloned() else {
+            let heads = world.home_heads(&ref_name).to_vec();
+            if heads.is_empty() {
                 return Err(Refusal::NotFound);
-            };
+            }
+            let mut fetched = heads.clone();
+            fetched.push(theirs.clone());
             let reads = vec![
                 Prep::ReadRef(Site::Home, ref_name.clone()),
-                Prep::Fetch(Site::Home, vec![ours.clone(), theirs.clone()]),
+                Prep::Fetch(Site::Home, fetched),
             ];
             if !world.present.contains(&theirs) {
                 return Err(Refusal::NotFound);
             }
-            if world.is_ancestor(&theirs, &ours) {
+            if heads.iter().all(|h| world.is_ancestor(&theirs, h)) {
                 Ok(Steps {
                     before: reads,
                     site: Site::Home,
                     asked: Vec::new(),
                     origin: None,
                     packs: Vec::new(),
-                    swap: None,
+                    finish_op: Finish::None,
                 })
-            } else if world.is_ancestor(&ours, &theirs) {
+            } else if heads.iter().all(|h| world.is_ancestor(h, &theirs)) {
+                let closure = world.closure(&theirs);
+                if !closure.iter().all(|o| world.present.contains(o)) {
+                    return Err(Refusal::NotFound);
+                }
                 Ok(Steps {
                     before: reads,
                     site: Site::Home,
-                    asked: vec![theirs.clone()],
+                    asked: closure,
                     origin: None,
                     packs: Vec::new(),
-                    swap: Some(SwapStep {
+                    finish_op: Finish::RefWal {
                         ref_name,
-                        expect: Some(ours),
-                        new: Some(theirs),
-                        descends: true,
-                    }),
+                        op: WalOp::Advance {
+                            commit_id: theirs,
+                            parents: heads,
+                        },
+                    },
                 })
             } else {
                 let mut before = reads;
                 before.push(Prep::Prepare(objects.clone()));
                 before.push(Prep::Sign(merged.clone()));
+                let mut parents = heads;
+                parents.push(theirs);
                 Ok(publish_steps(
-                    world,
-                    before,
-                    ref_name,
-                    Some(ours),
-                    merged,
-                    objects,
-                    true,
+                    world, before, ref_name, parents, merged, objects,
                 ))
             }
         }
@@ -738,159 +1104,179 @@ pub fn plan<A: Ord + Clone>(world: &World<A>, command: Command<A>) -> Result<Ste
             if target.space() == RefSpace::Tags {
                 return Err(Refusal::TagFixed);
             }
-            let (Some(onto), Some(fork)) = (
-                world.refs.get(&target).cloned(),
-                world.refs.get(&source).cloned(),
-            ) else {
+            let target_heads = world.home_heads(&target).to_vec();
+            let source_heads = world.home_heads(&source).to_vec();
+            if target_heads.is_empty() || source_heads.is_empty() {
                 return Err(Refusal::NotFound);
-            };
+            }
+            if !source_heads.iter().all(|o| world.present.contains(o)) {
+                return Err(Refusal::NotFound);
+            }
+            let mut combined = target_heads;
+            combined.extend(source_heads);
             Ok(publish_steps(
                 world,
                 vec![
                     Prep::ReadRef(Site::Home, target.clone()),
                     Prep::ReadRef(Site::Home, source),
-                    Prep::Fetch(Site::Home, vec![onto.clone(), fork]),
+                    Prep::Fetch(Site::Home, combined.clone()),
                     Prep::Prepare(objects.clone()),
                     Prep::Sign(merged.clone()),
                 ],
                 target,
-                Some(onto),
+                combined,
                 merged,
                 objects,
-                true,
             ))
         }
         Command::Tag { name, commit } => {
             if name.space() != RefSpace::Tags {
                 return Err(Refusal::WrongSpace);
             }
-            if world.refs.contains_key(&name) {
+            if !world.home_heads(&name).is_empty() {
                 return Err(Refusal::TagFixed);
             }
-            if !world.present.contains(&commit) {
+            let closure = world.closure(&commit);
+            if !world.present.contains(&commit)
+                || !closure.iter().all(|o| world.present.contains(o))
+            {
                 return Err(Refusal::NotFound);
             }
             Ok(Steps {
                 before: vec![Prep::ReadRef(Site::Home, name.clone())],
                 site: Site::Home,
-                asked: vec![commit.clone()],
+                asked: closure,
                 origin: None,
                 packs: Vec::new(),
-                swap: Some(SwapStep {
+                finish_op: Finish::RefWal {
                     ref_name: name,
-                    expect: None,
-                    new: Some(commit),
-                    descends: false,
-                }),
+                    op: WalOp::Advance {
+                        commit_id: commit,
+                        parents: Vec::new(),
+                    },
+                },
             })
         }
         Command::Delete { ref_name } => {
             if ref_name.space() == RefSpace::Tags {
                 return Err(Refusal::TagFixed);
             }
-            let Some(commit) = world.refs.get(&ref_name).cloned() else {
+            let heads = world.home_heads(&ref_name).to_vec();
+            if heads.is_empty() {
                 return Err(Refusal::NotFound);
-            };
+            }
             Ok(Steps {
                 before: vec![Prep::ReadRef(Site::Home, ref_name.clone())],
                 site: Site::Home,
                 asked: Vec::new(),
                 origin: None,
                 packs: Vec::new(),
-                swap: Some(SwapStep {
+                finish_op: Finish::RefWal {
                     ref_name,
-                    expect: Some(commit),
-                    new: None,
-                    descends: false,
-                }),
+                    op: WalOp::Delete { supersedes: heads },
+                },
             })
         }
-        Command::Fence { ref_name } => {
-            if ref_name.space() == RefSpace::Tags {
-                return Err(Refusal::TagFixed);
-            }
-            let Some(head) = world.refs.get(&ref_name).cloned() else {
-                return Err(Refusal::NotFound);
-            };
-            Ok(Steps {
-                before: vec![Prep::ReadRef(Site::Home, ref_name.clone())],
-                site: Site::Home,
-                asked: Vec::new(),
-                origin: None,
-                packs: Vec::new(),
-                swap: Some(SwapStep {
-                    ref_name,
-                    expect: Some(head.clone()),
-                    new: Some(head),
-                    descends: true,
-                }),
-            })
-        }
-        Command::Retain {
-            ref_name,
-            new,
-            objects,
-        } => {
-            if ref_name.space() == RefSpace::Tags {
-                return Err(Refusal::TagFixed);
-            }
-            let Some(old) = world.refs.get(&ref_name).cloned() else {
-                return Err(Refusal::NotFound);
-            };
-            Ok(publish_steps(
-                world,
-                vec![
-                    Prep::ReadRef(Site::Home, ref_name.clone()),
-                    Prep::Fetch(Site::Home, vec![old.clone()]),
-                    Prep::Prepare(objects.clone()),
-                    Prep::Sign(new.clone()),
-                ],
-                ref_name,
-                Some(old),
-                new,
-                objects,
-                false,
-            ))
-        }
-        Command::Push { ref_name } => {
-            let Some(commit) = world.refs.get(&ref_name).cloned() else {
-                return Err(Refusal::NotFound);
-            };
-            let remote_head = world.remote_refs.get(&ref_name).cloned();
-            transfer(
+        Command::Push { ref_name } => match world.home_heads(&ref_name) {
+            [] => Err(Refusal::NotFound),
+            [commit] => transfer(
                 world,
                 Site::Home,
                 Site::Remote,
                 &world.remote_present,
-                ref_name,
-                remote_head,
-                commit,
-            )
-        }
-        Command::Pull { ref_name } => {
-            let Some(commit) = world.remote_refs.get(&ref_name).cloned() else {
-                return Err(Refusal::NotFound);
-            };
-            let home_head = world.refs.get(&ref_name).cloned();
-            transfer(
+                ref_name.clone(),
+                world.remote_heads(&ref_name).to_vec(),
+                commit.clone(),
+            ),
+            _ => Err(Refusal::Diverged),
+        },
+        Command::Pull { ref_name } => match world.remote_heads(&ref_name) {
+            [] => Err(Refusal::NotFound),
+            [commit] => transfer(
                 world,
                 Site::Remote,
                 Site::Home,
                 &world.present,
-                ref_name,
-                home_head,
-                commit,
-            )
+                ref_name.clone(),
+                world.home_heads(&ref_name).to_vec(),
+                commit.clone(),
+            ),
+            _ => Err(Refusal::Diverged),
+        },
+        Command::Promote { ns, key, target } => {
+            let closure = world.closure(&target);
+            if !world.present.contains(&target)
+                || !closure.iter().all(|o| world.present.contains(o))
+            {
+                return Err(Refusal::NotFound);
+            }
+            let packs = pack_plan(
+                |o| world.is_data(o),
+                |o| world.remote_present.contains(o),
+                &closure,
+            );
+            Ok(Steps {
+                before: Vec::new(),
+                site: Site::Remote,
+                asked: closure,
+                origin: Some(Site::Home),
+                packs,
+                finish_op: Finish::CatalogWal { ns, key, target },
+            })
         }
+        Command::Endorse {
+            target,
+            label_key,
+            label_value,
+        } => {
+            if !world.present.contains(&target) {
+                return Err(Refusal::NotFound);
+            }
+            Ok(Steps {
+                before: Vec::new(),
+                site: Site::Home,
+                asked: Vec::new(),
+                origin: None,
+                packs: Vec::new(),
+                finish_op: Finish::Endorse {
+                    target,
+                    label_key,
+                    label_value,
+                },
+            })
+        }
+        Command::Recall { target, global } => Ok(Steps {
+            before: Vec::new(),
+            site: Site::Home,
+            asked: Vec::new(),
+            origin: None,
+            packs: Vec::new(),
+            finish_op: Finish::Recall { target, global },
+        }),
+        Command::Compact {
+            shards,
+            epoch,
+            manifest_seq,
+        } => Ok(Steps {
+            before: Vec::new(),
+            site: Site::Home,
+            asked: Vec::new(),
+            origin: None,
+            packs: Vec::new(),
+            finish_op: Finish::Compact {
+                shards,
+                epoch,
+                manifest_seq,
+            },
+        }),
     }
 }
 
-/// Plans `command` and flattens its steps into an ordered effect list
-/// (`Terrane.Procedure.procedure`).
+/// Returns the ordered effects of `command` in `world` (`Terrane.Procedure.procedure`).
 ///
 /// # Errors
 ///
-/// Returns [`Refusal`] when [`plan`] refuses the command.
+/// Returns [`Refusal`] when preconditions reject the command before starting.
 pub fn procedure<A: Ord + Clone>(
     world: &World<A>,
     command: Command<A>,
@@ -898,213 +1284,458 @@ pub fn procedure<A: Ord + Clone>(
     plan(world, command).map(|steps| steps.effects())
 }
 
-/// Builds the compare-and-swap [`RefWrite`] for a `swapRef` effect
-/// (`Terrane.Procedure.write`).
-#[must_use]
-pub fn write(
-    delay: u64,
-    name: RefName,
-    read: Option<RefRecord>,
-    target: RefTarget,
-    fence: Option<u64>,
-    descends: bool,
-    now: u64,
-) -> RefWrite {
-    let draft = RefWrite {
-        name,
-        expected: read.clone(),
-        new: RefRecord {
-            target,
-            seq: read.as_ref().map_or(0, |r| r.seq).saturating_add(1),
-            epoch: epoch_of(read.as_ref()),
-            retired: Vec::new(),
-        },
-        fence,
-        descends,
-        now,
-    };
-    let retired = retired_after(delay, read.as_ref(), &draft);
-    RefWrite {
-        new: RefRecord {
-            retired,
-            ..draft.new
-        },
-        ..draft
-    }
-}
-
-/// Builds the epoch-bumping compare-and-swap [`RefWrite`] for a `fence` command
-/// (`Terrane.Procedure.fenceWrite`).
-#[must_use]
-pub fn fence_write(delay: u64, name: RefName, read: RefRecord, now: u64) -> RefWrite {
-    let draft = RefWrite {
-        name,
-        expected: Some(read.clone()),
-        new: RefRecord {
-            target: read.target.clone(),
-            seq: read.seq.saturating_add(1),
-            epoch: read.epoch.saturating_add(1),
-            retired: Vec::new(),
-        },
-        fence: None,
-        descends: true,
-        now,
-    };
-    let retired = retired_after(delay, Some(&read), &draft);
-    RefWrite {
-        new: RefRecord {
-            retired,
-            ..draft.new
-        },
-        ..draft
-    }
-}
-
-/// Plans `terrane restore` requests: swap `STORE`, delete `gc/lease`, and delete
-/// every listed tombstone (`Terrane.Procedure.restore`).
+/// Plans the typed `StoreKey` operations of `terrane restore`
+/// (`Terrane.Procedure.restore`).
+///
+/// Swaps `STORE` to `fresh`, deletes `gc/lease`, and deletes every listed
+/// `gc/trash/`, `gc/trash-wal/`, `gc/trash-meta/`, and `gc/quarantine-wal/` key.
 ///
 /// # Errors
 ///
-/// Returns [`FormatError`] if encoding `fresh` fails or a tombstone domain is invalid.
+/// Returns [`FormatError`] if encoding `fresh` fails or any domain/writer is invalid.
 pub fn restore(
     fresh: &StoreRecord,
     store_tag: u64,
     tombstones: &[(Domain, Digest, [u8; NONCE_BYTES])],
+    wal_tombstones: &[(Domain, Vec<u8>, Digest, [u8; NONCE_BYTES])],
+    meta_tombstones: &[(Domain, Digest)],
+    wal_quarantines: &[(Domain, Vec<u8>, u64)],
 ) -> Result<Vec<RestoreRequest>, FormatError> {
-    restore_plan(fresh, store_tag, tombstones)
-}
+    let encoded_fresh = fresh.encode()?;
+    let mut requests = Vec::with_capacity(
+        2 + tombstones.len() + wal_tombstones.len() + meta_tombstones.len() + wal_quarantines.len(),
+    );
 
-/// One step of a collector cycle (`Terrane.Procedure.cycle`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CycleStep<P, A> {
-    /// Record live objects found during a mark pass at `epoch`.
-    Mark {
-        /// Collector lease epoch.
-        epoch: u64,
-        /// Reachable objects found.
-        live: Vec<A>,
-    },
-    /// Write a tombstone for candidate pack `pack` at `epoch`.
-    Tombstone {
-        /// Collector lease epoch.
-        epoch: u64,
-        /// Pack identifier.
-        pack: P,
-    },
-    /// Wait `seconds` (`timing.delay`) before the second mark.
-    Wait {
-        /// Wait duration in seconds.
-        seconds: u64,
-    },
-    /// Delete a pack still unreachable after the second mark.
-    Delete {
-        /// Collector lease epoch.
-        epoch: u64,
-        /// Pack identifier.
-        pack: P,
-    },
-    /// Remove the tombstone of a pack rescued by the second mark.
-    Restore {
-        /// Collector lease epoch.
-        epoch: u64,
-        /// Pack identifier.
-        pack: P,
-    },
-}
+    requests.push(RestoreRequest::Swap {
+        key: StoreKey::Store,
+        tag: store_tag,
+        value: encoded_fresh,
+    });
+    requests.push(RestoreRequest::Delete {
+        key: StoreKey::Lease,
+    });
 
-/// Plans one two-mark collector cycle (`Terrane.Procedure.cycle`).
-#[must_use]
-pub fn cycle<P: Clone, A: Clone, F: Fn(&P) -> bool>(
-    timing: CollectTiming,
-    epoch: u64,
-    first: Vec<A>,
-    candidates: &[P],
-    second: Vec<A>,
-    is_doomed: F,
-) -> Vec<CycleStep<P, A>> {
-    let mut steps = Vec::with_capacity(3 + candidates.len() * 2);
-    steps.push(CycleStep::Mark { epoch, live: first });
-    for pack in candidates {
-        steps.push(CycleStep::Tombstone {
-            epoch,
-            pack: pack.clone(),
+    for (domain, id, nonce) in tombstones {
+        if !domain.is_valid() {
+            return Err(FormatError::InvalidKey {
+                reason: "tombstone domain is invalid",
+            });
+        }
+        requests.push(RestoreRequest::Delete {
+            key: StoreKey::Tombstone {
+                domain: domain.clone(),
+                id: *id,
+                nonce: *nonce,
+            },
         });
     }
-    steps.push(CycleStep::Wait {
-        seconds: timing.delay,
-    });
-    steps.push(CycleStep::Mark {
-        epoch,
-        live: second,
-    });
+
+    for (domain, writer, id, nonce) in wal_tombstones {
+        let key = StoreKey::WalTombstone {
+            domain: domain.clone(),
+            writer: writer.clone(),
+            id: *id,
+            nonce: *nonce,
+        };
+        let _ = key.render()?;
+        requests.push(RestoreRequest::Delete { key });
+    }
+
+    for (domain, id) in meta_tombstones {
+        let key = StoreKey::MetaTombstone {
+            domain: domain.clone(),
+            id: *id,
+        };
+        let _ = key.render()?;
+        requests.push(RestoreRequest::Delete { key });
+    }
+
+    for (domain, writer, seq) in wal_quarantines {
+        let key = StoreKey::WalQuarantine {
+            domain: domain.clone(),
+            writer: writer.clone(),
+            seq: *seq,
+        };
+        let _ = key.render()?;
+        requests.push(RestoreRequest::Delete { key });
+    }
+
+    Ok(requests)
+}
+
+/// Plans the complete raw byte-keyed `terrane restore` sequence including
+/// per-domain compaction lease cleanup (`<domain>/leases/compact`)
+/// (`Terrane.Procedure.restoreWithCatalog`).
+///
+/// # Errors
+///
+/// Returns [`FormatError`] if encoding `fresh` fails or any target key is invalid.
+pub fn restore_with_catalog(
+    fresh: &StoreRecord,
+    store_tag: u64,
+    targets: &RestoreTargets,
+) -> Result<Vec<RawRestoreRequest>, FormatError> {
+    restore_raw_plan(fresh, store_tag, targets)
+}
+
+/// Optional extra inputs to [`cycle`] for metadata tombstones, WAL drain/quarantine,
+/// manifest expiration, recall pruning, and stale probe cleanup.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CycleExtras {
+    /// Drained WAL segments `(domain, writer, seq)` ready to delete in the late phase.
+    pub drained_wals: Vec<(Domain, Vec<u8>, u64)>,
+    /// Superseded expired manifests `(domain, compactor_epoch, seq)` ready to delete.
+    pub expired_manifests: Vec<(Domain, u64, u64)>,
+    /// Unreferenced metadata artifact keys to tombstone in the early phase.
+    pub meta_candidates: Vec<Vec<u8>>,
+    /// Stuck/corrupt/gapped WAL segments `(domain, writer, seq)` to quarantine in the early phase.
+    pub stuck_wals: Vec<(Domain, Vec<u8>, u64)>,
+    /// Domains (`None` for global) whose drained token recalls are pruned in the late phase.
+    pub prune_recall_domains: Vec<Option<Domain>>,
+    /// Stale `PROBE/<nonce>` keys to delete in the late phase.
+    pub stale_probes: Vec<Vec<u8>>,
+}
+
+/// Plans one complete unified two-mark catalog collector cycle
+/// (`Terrane.Procedure.cycle`).
+///
+/// 1. **Early phase (mark + stage):** `Mark(epoch, first)`, `TombstonePack` for
+///    each pack candidate, `TombstoneMeta` for each metadata candidate, and
+///    `QuarantineWal` for each stuck WAL segment. No deletion occurs before the
+///    grace wait.
+/// 2. **Wait + re-mark:** `Tick(timing.grace)`, then `Mark(epoch, second)`.
+/// 3. **Late phase (settle + reclaim):** settle packs (`DeletePack`/`RestorePack`),
+///    settle metadata artifacts (`DeleteMeta`/`RestoreMeta`), `DeleteWal`,
+///    `DeleteQuarantinedWal`, `DeleteManifest`, `PruneRecall`, and `DeleteProbe`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn cycle<I, A, FPack, FMeta, FQuar>(
+    timing: CatalogTiming,
+    epoch: u64,
+    first: CatalogMark<I, A>,
+    candidates: &[I],
+    second: CatalogMark<I, A>,
+    doomed: FPack,
+    extras: &CycleExtras,
+    meta_doomed: FMeta,
+    quarantined_doomed: FQuar,
+) -> Vec<CatalogEvent<I, A>>
+where
+    I: Clone,
+    FPack: Fn(&I) -> bool,
+    FMeta: Fn(&[u8]) -> bool,
+    FQuar: Fn(&(Domain, Vec<u8>, u64)) -> bool,
+{
+    let mut events = Vec::with_capacity(
+        3 + candidates.len() * 2
+            + extras.meta_candidates.len() * 2
+            + extras.stuck_wals.len() * 2
+            + extras.drained_wals.len()
+            + extras.expired_manifests.len()
+            + extras.prune_recall_domains.len()
+            + extras.stale_probes.len(),
+    );
+
+    // Early phase: first mark + non-destructive staging.
+    events.push(CatalogEvent::Mark { epoch, mark: first });
     for pack in candidates {
-        if is_doomed(pack) {
-            steps.push(CycleStep::Delete {
+        events.push(CatalogEvent::TombstonePack {
+            epoch,
+            pack_id: pack.clone(),
+        });
+    }
+    for key in &extras.meta_candidates {
+        events.push(CatalogEvent::TombstoneMeta {
+            epoch,
+            key: key.clone(),
+        });
+    }
+    for (domain, writer, seq) in &extras.stuck_wals {
+        events.push(CatalogEvent::QuarantineWal {
+            epoch,
+            domain: domain.clone(),
+            writer: writer.clone(),
+            seq: *seq,
+        });
+    }
+
+    // Grace wait + second mark.
+    events.push(CatalogEvent::Tick {
+        elapsed: timing.grace,
+    });
+    events.push(CatalogEvent::Mark {
+        epoch,
+        mark: second,
+    });
+
+    // Late phase: settle tombstones and reclaim drained artifacts.
+    for pack in candidates {
+        if doomed(pack) {
+            events.push(CatalogEvent::DeletePack {
                 epoch,
-                pack: pack.clone(),
+                pack_id: pack.clone(),
             });
         } else {
-            steps.push(CycleStep::Restore {
+            events.push(CatalogEvent::RestorePack {
                 epoch,
-                pack: pack.clone(),
+                pack_id: pack.clone(),
             });
         }
     }
-    steps
+    for key in &extras.meta_candidates {
+        if meta_doomed(key) {
+            events.push(CatalogEvent::DeleteMeta {
+                epoch,
+                key: key.clone(),
+            });
+        } else {
+            events.push(CatalogEvent::RestoreMeta {
+                epoch,
+                key: key.clone(),
+            });
+        }
+    }
+    for (domain, writer, seq) in &extras.drained_wals {
+        events.push(CatalogEvent::DeleteWal {
+            epoch,
+            domain: domain.clone(),
+            writer: writer.clone(),
+            seq: *seq,
+        });
+    }
+    for row in &extras.stuck_wals {
+        if quarantined_doomed(row) {
+            events.push(CatalogEvent::DeleteQuarantinedWal {
+                epoch,
+                domain: row.0.clone(),
+                writer: row.1.clone(),
+                seq: row.2,
+            });
+        }
+    }
+    for (domain, compactor_epoch, seq) in &extras.expired_manifests {
+        events.push(CatalogEvent::DeleteManifest {
+            epoch,
+            domain: domain.clone(),
+            compactor_epoch: *compactor_epoch,
+            seq: *seq,
+        });
+    }
+    for domain in &extras.prune_recall_domains {
+        events.push(CatalogEvent::PruneRecall {
+            epoch,
+            domain: domain.clone(),
+        });
+    }
+    for key in &extras.stale_probes {
+        events.push(CatalogEvent::DeleteProbe {
+            epoch,
+            key: key.clone(),
+        });
+    }
+
+    events
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use terrane_core::refs::{RefOutcome, check as check_ref_write};
 
-    #[test]
-    fn write_and_fence_write_are_accepted() {
-        let Ok(name) = RefName::parse("heads/main") else {
-            panic!("valid ref");
-        };
-        let commit = Digest::from([0x11; 32]);
-        let w1 = write(
-            28_800,
-            name.clone(),
-            None,
-            RefTarget::Commit(commit),
-            None,
-            false,
-            100,
-        );
-        assert_eq!(check_ref_write(28_800, None, &w1), RefOutcome::Written);
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-        let f = fence_write(28_800, name, w1.new.clone(), 200);
-        assert_eq!(f.new.epoch, w1.new.epoch + 1);
-        assert_eq!(
-            check_ref_write(28_800, Some(&w1.new), &f),
-            RefOutcome::Written
-        );
+    fn sample_world() -> Result<World<String>, Box<dyn std::error::Error>> {
+        let mut w = World::empty();
+        w.graph.insert("c2".to_owned(), vec!["c1".to_owned()]);
+        w.graph.insert("c1".to_owned(), vec!["d1".to_owned()]);
+        w.data_objects.insert("d1".to_owned());
+        w.refs
+            .insert(RefName::parse("heads/main")?, vec!["c1".to_owned()]);
+        w.present.insert("c1".to_owned());
+        w.present.insert("d1".to_owned());
+        Ok(w)
     }
 
     #[test]
-    fn fork_reads_source_and_target_and_gateway_strips_index_and_log() {
-        let Ok(source) = RefName::parse("heads/main") else {
-            panic!("ref");
-        };
-        let Ok(new) = RefName::parse("heads/feature") else {
-            panic!("ref");
-        };
-        let mut world = World::empty();
-        world.refs.insert(source.clone(), "c1".to_owned());
+    fn commit_emits_delta_pack_index_and_wal_append_and_gateway_strips_only_index() -> TestResult {
+        let w = sample_world()?;
+        let main = RefName::parse("heads/main")?;
+        let effects = procedure(
+            &w,
+            Command::Commit {
+                ref_name: main.clone(),
+                new: "c2".to_owned(),
+                objects: vec!["d1".to_owned(), "c2".to_owned()],
+            },
+        )?;
+        assert_eq!(
+            effects,
+            vec![
+                Effect::Prepare(vec!["d1".to_owned(), "c2".to_owned()]),
+                Effect::ReadRef {
+                    site: Site::Home,
+                    ref_name: main.clone(),
+                },
+                Effect::Sign("c2".to_owned()),
+                Effect::Has {
+                    site: Site::Home,
+                    objects: vec!["d1".to_owned(), "c2".to_owned()],
+                },
+                Effect::PutDeltaPack {
+                    site: Site::Home,
+                    members: vec!["c2".to_owned()],
+                },
+                Effect::PutDeltaIndex {
+                    site: Site::Home,
+                    members: vec!["c2".to_owned()],
+                },
+                Effect::AppendWal {
+                    site: Site::Home,
+                    ref_name: main,
+                    op: WalOp::Advance {
+                        commit_id: "c2".to_owned(),
+                        parents: vec!["c1".to_owned()],
+                    },
+                },
+            ]
+        );
 
-        let Ok(effects) = procedure(&world, Command::Fork { new, source }) else {
-            panic!("fork should succeed");
-        };
-        assert_eq!(effects.len(), 4);
-        assert!(matches!(effects[0], Effect::ReadRef { .. }));
-        assert!(matches!(effects[1], Effect::ReadRef { .. }));
-        assert!(matches!(effects[2], Effect::SwapRef { .. }));
-        assert!(matches!(effects[3], Effect::WriteLog { .. }));
+        let gw = for_transport(Transport::Gateway, effects.clone());
+        assert_eq!(gw.len(), effects.len() - 1);
+        assert!(
+            gw.iter()
+                .all(|e| !matches!(e, Effect::PutDeltaIndex { .. }))
+        );
+        assert_eq!(uploaded(&gw), vec!["c2".to_owned()]);
+        Ok(())
+    }
 
-        let gw = for_transport(Transport::Gateway, effects);
-        assert_eq!(gw.len(), 3);
-        assert!(!gw.iter().any(Effect::is_log));
+    #[test]
+    fn promote_copies_missing_closure_before_catalog_wal_append() -> TestResult {
+        let mut w = sample_world()?;
+        w.present.insert("c2".to_owned());
+        let effects = procedure(
+            &w,
+            Command::Promote {
+                ns: b"artifacts".to_vec(),
+                key: b"release".to_vec(),
+                target: "c2".to_owned(),
+            },
+        )?;
+        assert_eq!(
+            effects,
+            vec![
+                Effect::Has {
+                    site: Site::Remote,
+                    objects: vec!["c2".to_owned(), "c1".to_owned(), "d1".to_owned()],
+                },
+                Effect::Fetch {
+                    site: Site::Home,
+                    objects: vec!["d1".to_owned(), "c2".to_owned(), "c1".to_owned()],
+                },
+                Effect::PutDeltaPack {
+                    site: Site::Remote,
+                    members: vec!["d1".to_owned()],
+                },
+                Effect::PutDeltaIndex {
+                    site: Site::Remote,
+                    members: vec!["d1".to_owned()],
+                },
+                Effect::PutDeltaPack {
+                    site: Site::Remote,
+                    members: vec!["c2".to_owned(), "c1".to_owned()],
+                },
+                Effect::PutDeltaIndex {
+                    site: Site::Remote,
+                    members: vec!["c2".to_owned(), "c1".to_owned()],
+                },
+                Effect::AppendCatalogWal {
+                    site: Site::Remote,
+                    ns: b"artifacts".to_vec(),
+                    key: b"release".to_vec(),
+                    target: "c2".to_owned(),
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compact_never_deletes_and_emits_shards_manifest_snapshot_timestamp() -> TestResult {
+        let w = sample_world()?;
+        let effects = procedure(
+            &w,
+            Command::Compact {
+                shards: vec![vec!["s1".to_owned()]],
+                epoch: 4,
+                manifest_seq: 9,
+            },
+        )?;
+        assert_eq!(
+            effects,
+            vec![
+                Effect::PutShard {
+                    site: Site::Home,
+                    members: vec!["s1".to_owned()],
+                },
+                Effect::PutManifest {
+                    site: Site::Home,
+                    manifest_seq: 9,
+                },
+                Effect::PutSnapshot {
+                    site: Site::Home,
+                    epoch: 4,
+                    seq: 9,
+                },
+                Effect::PutTimestamp {
+                    site: Site::Home,
+                    seq: 9,
+                },
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cycle_waits_for_grace_before_any_deletion() {
+        let tm = CatalogTiming::standard();
+        let m1: CatalogMark<String, String> = CatalogMark {
+            taken: 100,
+            live: Vec::new(),
+            live_delta_packs: Vec::new(),
+            live_epochs: Vec::new(),
+            live_wal_base_seqs: Vec::new(),
+            live_meta: Vec::new(),
+        };
+        let m2: CatalogMark<String, String> = CatalogMark {
+            taken: 100 + tm.grace,
+            live: Vec::new(),
+            live_delta_packs: Vec::new(),
+            live_epochs: Vec::new(),
+            live_wal_base_seqs: Vec::new(),
+            live_meta: Vec::new(),
+        };
+        let events = cycle(
+            tm,
+            1,
+            m1,
+            &["p1".to_owned(), "p2".to_owned()],
+            m2,
+            |p| p == "p1",
+            &CycleExtras::default(),
+            |_| false,
+            |_| false,
+        );
+        let tick_pos = events
+            .iter()
+            .position(|e| matches!(e, CatalogEvent::Tick { elapsed } if *elapsed == tm.grace));
+        assert_eq!(tick_pos, Some(3));
+        assert!(matches!(
+            events.get(5),
+            Some(CatalogEvent::DeletePack { epoch: 1, pack_id }) if pack_id == "p1"
+        ));
+        assert!(matches!(
+            events.get(6),
+            Some(CatalogEvent::RestorePack { epoch: 1, pack_id }) if pack_id == "p2"
+        ));
     }
 }

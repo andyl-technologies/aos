@@ -1,0 +1,6 @@
+{
+  "op": "corruptSlotAndWatermarkEquivocation",
+  "domain": "public",
+  "writer": "w1",
+  "now": 1000
+}

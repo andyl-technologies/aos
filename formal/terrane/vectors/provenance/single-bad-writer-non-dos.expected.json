@@ -1,0 +1,5 @@
+{
+  "corruptBadWriterQuarantinedMetadata": "from-honest-writer",
+  "gapAfterReloadQuarantinedMetadata": "from-honest-writer",
+  "gapFirstPassTriggersReload": true
+}

@@ -132,17 +132,32 @@ abbrev fileId (bytes : Bytes) : Digest :=
 theorem fileId_length (bytes : Bytes) : (fileId bytes).bytes.length = 32 :=
   Ident.fileId_length bytes
 
-/-- If BLAKE3 has no collisions, two files with one sealed-file id have the
-same bytes. -/
-theorem fileId_injective (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) {a b : Bytes}
-    (same : fileId a = fileId b) : a = b :=
-  Ident.fileId_injective blake3 same
+/-- Under any injective hash function `h`, two files with the same
+`Ident.fileIdWith h` have identical bytes. -/
+theorem fileIdWith_injective {h : Bytes → Bytes} (inj : Blake3.HashInjective h) {a b : Bytes}
+    (same : Ident.fileIdWith h a = Ident.fileIdWith h b) : a = b :=
+  Ident.fileIdWith_injective inj same
 
-/-- If BLAKE3 has no collisions, a sealed-file id is never the id of a
-chunk, manifest, node, commit, pack, or token. -/
-theorem fileId_ne_id (blake3 : ∀ x y, Blake3.hash256 x = Blake3.hash256 y → x = y) (kind : Kind)
-    (file object : Bytes) : fileId file ≠ Ident.id kind object :=
-  Ident.fileId_ne_id blake3 kind file object
+/-- Under any injective hash function `h`, a sealed-file id is distinct from
+every chunk, manifest, node, commit, pack, or token id. -/
+theorem fileIdWith_ne_idWith {h : Bytes → Bytes} (inj : Blake3.HashInjective h)
+    (kind : Kind) (file object : Bytes) : Ident.fileIdWith h file ≠ Ident.idWith h kind object :=
+  Ident.fileIdWith_ne_idWith inj kind file object
+
+/-- Concrete pair-collision dichotomy: two files with the same sealed-file id
+either have equal bytes or their exact `Ident.filePreimage`s collide under
+`Blake3.hash256`. -/
+theorem fileId_eq_or_collides {a b : Bytes} (same : fileId a = fileId b) :
+    a = b ∨ Blake3.Collides Blake3.hash256 (Ident.filePreimage a) (Ident.filePreimage b) :=
+  Ident.fileId_eq_or_collides same
+
+/-- Concrete pair-collision dichotomy: a sealed-file id is distinct from every
+chunk, manifest, node, commit, pack, or token id unless their exact preimages
+collide under `Blake3.hash256`. -/
+theorem fileId_ne_id_or_collides (kind : Kind) (file object : Bytes) :
+    fileId file ≠ Ident.id kind object ∨
+      Blake3.Collides Blake3.hash256 (Ident.filePreimage file) (Ident.preimage kind object) :=
+  Ident.fileId_ne_id_or_collides kind file object
 
 /-! ## Entries -/
 
@@ -1099,5 +1114,53 @@ theorem corruption_refused {bytes other : Bytes} {index otherIndex : Index}
     (sameTree : otherIndex.tree = index.tree) (sameSealing : otherIndex.sealing = index.sealing) :
     other = bytes := by
   rw [validate_exact accepted, validate_exact alsoAccepted, sameTree, sameSealing]
+
+/-! ## Sealed-file size consistency -/
+
+/-- An index whose tree's declared file sizes agree with the actual byte
+lengths of the sealed files recorded by `index.sealing` in `store`. -/
+def SizeConsistent (store : Digest → Option Bytes) (index : Index) : Prop :=
+  Tree.SizeConsistent (fun ref => (store (index.sealing ref)).map List.length) index.tree
+
+/-- Partial / resident sealed-file size consistency for lazy FUSE and composefs:
+every regular file whose sealed file is currently present in `store` has
+`bytes.length = size`, without requiring unsealed empty files or unfetched lazy
+files to be present in `store`. -/
+def ResidentSizeConsistent (store : Digest → Option Bytes) (index : Index) : Prop :=
+  Tree.ResidentSizeConsistent (fun ref => (store (index.sealing ref)).map List.length) index.tree
+
+/-- Total `SizeConsistent` implies `ResidentSizeConsistent`. -/
+theorem ResidentSizeConsistent.of_sizeConsistent {store : Digest → Option Bytes} {index : Index}
+    (ok : SizeConsistent store index) : ResidentSizeConsistent store index :=
+  Tree.ResidentSizeConsistent.of_sizeConsistent ok
+
+/-- In a resident-size-consistent index, any regular file whose sealed bytes
+are present in `store` reports an attribute size equal to those bytes' length. -/
+theorem Index.residentSizeConsistent_attr {store : Digest → Option Bytes} {index : Index}
+    (consistent : ResidentSizeConsistent store index) {path : Path}
+    {executable : Bool} {size : Nat} {content : ContentRef} {bytes : Bytes}
+    (found : Tree.lookup index.tree path = some (.file executable size content))
+    (stored : store (index.sealing content) = some bytes) :
+    (Mount.attr (.file executable size content)).size = bytes.length := by
+  have ok := consistent.lookup found
+  cases ok with
+  | file _ _ _ hSize =>
+    have hEq := hSize bytes.length (by simp [stored])
+    exact hEq.symm
+
+/-- In a size-consistent index, any regular file whose sealed bytes are present
+in `store` reports an attribute size equal to those bytes' length. -/
+theorem Index.sizeConsistent_attr {store : Digest → Option Bytes} {index : Index}
+    (consistent : SizeConsistent store index) {path : Path}
+    {executable : Bool} {size : Nat} {content : ContentRef} {bytes : Bytes}
+    (found : Tree.lookup index.tree path = some (.file executable size content))
+    (stored : store (index.sealing content) = some bytes) :
+    (Mount.attr (.file executable size content)).size = bytes.length := by
+  have ok := consistent.lookup found
+  cases ok with
+  | file _ _ _ hSize =>
+    rw [stored] at hSize
+    simp only [Option.map_some, Option.some.injEq] at hSize
+    exact hSize.symm
 
 end Terrane.Format.Index

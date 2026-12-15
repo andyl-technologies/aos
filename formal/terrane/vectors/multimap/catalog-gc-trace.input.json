@@ -1,0 +1,130 @@
+{
+  "events": [
+    {
+      "baseL1Epoch": 0,
+      "kind": "writerStart",
+      "tokenId": "tok-w1",
+      "writer": "w1"
+    },
+    {
+      "contentIds": ["obj-1"],
+      "deltaPacks": [
+        { "id": "delta-1", "members": ["obj-1"] }
+      ],
+      "kind": "writerAppendWal",
+      "seq": 1,
+      "variants": [
+        {
+          "attestedAt": 10,
+          "content": "c-bad",
+          "key": "pkg-a",
+          "tokenId": "tok-w1",
+          "unsignedPayload": "p-bad",
+          "variant": "v-bad"
+        }
+      ],
+      "writer": "w1"
+    },
+    {
+      "compactorEpoch": 2,
+      "kind": "compact",
+      "newPacks": [
+        { "id": "l1-pack-1", "members": ["obj-1"] }
+      ],
+      "objects": ["obj-1"],
+      "seq": 1,
+      "variants": [
+        {
+          "attestedAt": 10,
+          "content": "c-bad",
+          "key": "pkg-a",
+          "tokenId": "tok-w1",
+          "unsignedPayload": "p-bad",
+          "variant": "v-bad"
+        }
+      ],
+      "watermarks": [
+        { "seq": 1, "writer": "w1" }
+      ]
+    },
+    {
+      "entry": {
+        "kind": "content",
+        "reason": "cve-2026",
+        "recalledAt": 0,
+        "target": "c-bad"
+      },
+      "kind": "addRecall"
+    },
+    {
+      "compactorEpoch": 1,
+      "kind": "compact",
+      "newPacks": [],
+      "objects": ["obj-1"],
+      "seq": 2,
+      "variants": [],
+      "watermarks": [
+        { "seq": 1, "writer": "w1" }
+      ]
+    },
+    {
+      "elapsed": 100,
+      "kind": "tick"
+    },
+    {
+      "kind": "mark"
+    },
+    {
+      "kind": "tombstonePack",
+      "pid": "delta-1"
+    },
+    {
+      "kind": "deleteWal",
+      "seq": 1,
+      "writer": "w1"
+    },
+    {
+      "elapsed": 90000,
+      "kind": "tick"
+    },
+    {
+      "kind": "deleteWal",
+      "seq": 1,
+      "writer": "w1"
+    },
+    {
+      "kind": "mark"
+    },
+    {
+      "kind": "tombstonePack",
+      "pid": "delta-1"
+    },
+    {
+      "kind": "deletePack",
+      "pid": "delta-1"
+    },
+    {
+      "elapsed": 90000,
+      "kind": "tick"
+    },
+    {
+      "kind": "mark"
+    },
+    {
+      "kind": "deletePack",
+      "pid": "delta-1"
+    },
+    {
+      "kind": "pruneRecall"
+    }
+  ],
+  "op": "catalogGc",
+  "probeRecall": {
+    "attestedAt": 10,
+    "content": "c-bad",
+    "key": "pkg-a",
+    "tokenId": "tok-w1",
+    "unsignedPayload": "p-bad",
+    "variant": "v-bad"
+  }
+}

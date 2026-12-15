@@ -1,0 +1,22 @@
+{
+  "args": [
+    "token",
+    "issue",
+    "--subject",
+    "ci-writer",
+    "--grant",
+    "wal/writer-1=commit",
+    "--claim",
+    "tier=prod",
+    "--claim",
+    "tier=staging",
+    "--expires",
+    "1900000000",
+    "--holder",
+    "/etc/terrane/holder.pub",
+    "--key",
+    "/etc/terrane/issuer.sec",
+    "--output",
+    "/etc/terrane/writer.tok"
+  ]
+}

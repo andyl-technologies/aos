@@ -1,0 +1,47 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ]
+  },
+  "store": [
+    {
+      "domain": "private:secret",
+      "catalog": {
+        "manifestSeq": 7,
+        "compactorEpoch": 2,
+        "timestampAt": 95
+      }
+    }
+  ],
+  "now": 100,
+  "request": {
+    "method": "GET",
+    "url": "/v1/private/secret/catalog/_manifest",
+    "token": {
+      "subject": "svc",
+      "expiry": 1000,
+      "holder": "client-key",
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "catalog/**",
+          "verbs": [
+            "read"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      },
+      "blocks": []
+    },
+    "proof": {
+      "timestamp": 100,
+      "nonce": "n4",
+      "signature": {
+        "key": "client-key"
+      }
+    }
+  }
+}

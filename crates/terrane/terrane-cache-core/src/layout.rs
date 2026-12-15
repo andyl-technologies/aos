@@ -1,9 +1,9 @@
-//! Shared cache content storage and canonical tree layout operations
-//! (`Terrane.Cache.Layout`, `Terrane.Cache.Store`).
+//! Shared cache content storage, canonical sorted-directory entry helpers,
+//! and hex/line codecs (`Terrane.Cache.Layout`, `Terrane.Cache.Store`).
 //!
-//! Every cache surface (Nix, REAPI, OCI, GitHub Actions) lays files out at
-//! fixed canonical paths inside one Terrane tree and reads/writes file bytes
-//! through [`CacheContents`].
+//! Cache surfaces (Nix, REAPI, OCI, GitHub Actions) read and write blob bytes
+//! through [`CacheContents`] and use the hex/line/directory-entry helpers here
+//! for wire digests and projected read-only trees.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -14,7 +14,6 @@ use terrane_core::content::{CborManifestCodec, ContentError, ManifestCodec};
 use terrane_core::ident::{blake3_hash, hex_encode, object_id, sha256_hash};
 use terrane_core::tree::Node;
 use terrane_format::manifest::{read_file, store_file};
-use terrane_mount::surface::View;
 
 /// Abstract file-content store used by all Terrane cache surfaces
 /// (`Terrane.Cache.Contents`).
@@ -220,10 +219,6 @@ impl CacheContents for StoredContents {
         match StoredContents::try_write(self, bytes) {
             Ok(content_ref) => content_ref,
             Err(err) => {
-                // Never fall back to inserting an invalid `ContentRef::Inline`
-                // that violates `ChunkerProfile::min()`. Record the error so
-                // callers can inspect/propagate it via `take_error()` and return
-                // an unbacked reference that fails closed on read.
                 self.last_error = Some(err);
                 ContentRef::Chunked(Digest::ZERO)
             }
@@ -253,43 +248,6 @@ impl CacheContents for StoredContents {
                     .all(|(chunk_id, _)| self.objects.contains_key(chunk_id))
             }
         }
-    }
-}
-
-/// Creates a confined [`View`] rooted at `subdir` inside `tree` for read-only
-/// path traversal without escaping the cache subtree.
-#[must_use]
-pub fn confined_view(tree: Node, subdir: Vec<Vec<u8>>) -> View {
-    View::new(tree, subdir)
-}
-
-/// Reads the bytes of a node when it is a readable regular file
-/// (`Terrane.Cache.bytesOf`).
-#[must_use]
-pub fn bytes_of<C: CacheContents + ?Sized>(contents: &C, node: Option<&Node>) -> Option<Vec<u8>> {
-    match node {
-        Some(Node::File { content, .. }) => contents.read(content),
-        _ => None,
-    }
-}
-
-/// Reads the bytes of the regular file at `path` (`Terrane.Cache.fileAt`).
-#[must_use]
-pub fn file_at<C, S>(contents: &C, tree: &Node, path: &[S]) -> Option<Vec<u8>>
-where
-    C: CacheContents + ?Sized,
-    S: AsRef<[u8]>,
-{
-    bytes_of(contents, tree.lookup(path))
-}
-
-/// Returns the directory entries at `path`, or an empty slice if `path` does
-/// not name a directory (`Terrane.Cache.dirAt`).
-#[must_use]
-pub fn dir_at<'a, S: AsRef<[u8]>>(tree: &'a Node, path: &[S]) -> &'a [(Vec<u8>, Node)] {
-    match tree.lookup(path) {
-        Some(Node::Dir(entries)) => entries.as_slice(),
-        _ => &[],
     }
 }
 
@@ -346,152 +304,6 @@ pub fn erase_entry(entries: &[(Vec<u8>, Node)], name: &[u8]) -> Vec<(Vec<u8>, No
         .filter(|(entry_name, _)| entry_name.as_slice() != name)
         .cloned()
         .collect()
-}
-
-/// Returns `tree` with top-level directory `top` replaced by `entries`
-/// (`Terrane.Cache.setDir`).
-///
-/// A non-directory root is treated as an empty directory.
-#[must_use]
-pub fn set_dir(tree: &Node, top: &[u8], entries: Vec<(Vec<u8>, Node)>) -> Node {
-    let root = dir_at::<&[u8]>(tree, &[]);
-    Node::Dir(insert_entry(root, top, Node::Dir(entries)))
-}
-
-/// Returns `tree` with `top/name` set to `node` (`Terrane.Cache.setEntry`).
-#[must_use]
-pub fn set_entry(tree: &Node, top: &[u8], name: &[u8], node: Node) -> Node {
-    let inner = dir_at(tree, &[top]);
-    set_dir(tree, top, insert_entry(inner, name, node))
-}
-
-/// Returns `tree` with `top/name` removed (`Terrane.Cache.dropEntry`).
-#[must_use]
-pub fn drop_entry(tree: &Node, top: &[u8], name: &[u8]) -> Node {
-    let inner = dir_at(tree, &[top]);
-    set_dir(tree, top, erase_entry(inner, name))
-}
-
-fn child_or_empty(tree: &Node, name: &[u8]) -> Node {
-    find_entry(dir_at::<&[u8]>(tree, &[]), name)
-        .cloned()
-        .unwrap_or_else(Node::empty_dir)
-}
-
-/// Writes `node` at `path`, creating intermediate directories as needed and
-/// replacing any non-directory along the way (`Terrane.Cache.place`).
-#[must_use]
-pub fn place<S: AsRef<[u8]>>(path: &[S], node: Node, tree: &Node) -> Node {
-    let Some((first, rest)) = path.split_first() else {
-        return node;
-    };
-    let name = first.as_ref();
-    let updated_child = place(rest, node, &child_or_empty(tree, name));
-    Node::Dir(insert_entry(
-        dir_at::<&[u8]>(tree, &[]),
-        name,
-        updated_child,
-    ))
-}
-
-/// Removes the entry at `path`, keeping intermediate directories in place and
-/// leaving `tree` unchanged if `path` does not exist (`Terrane.Cache.unplace`).
-#[must_use]
-pub fn unplace<S: AsRef<[u8]>>(path: &[S], tree: &Node) -> Node {
-    let Some((first, rest)) = path.split_first() else {
-        return tree.clone();
-    };
-    let name = first.as_ref();
-    let root = dir_at::<&[u8]>(tree, &[]);
-    if rest.is_empty() {
-        return Node::Dir(erase_entry(root, name));
-    }
-    match find_entry(root, name) {
-        Some(child) => {
-            let updated_child = unplace(rest, child);
-            Node::Dir(insert_entry(root, name, updated_child))
-        }
-        None => tree.clone(),
-    }
-}
-
-/// Enumerates every readable file within `depth` path components below `node`,
-/// in canonical tree order (`Terrane.Cache.files`).
-#[must_use]
-pub fn files<C: CacheContents + ?Sized>(
-    contents: &C,
-    depth: usize,
-    node: &Node,
-) -> Vec<(Vec<Vec<u8>>, Vec<u8>)> {
-    if depth == 0 {
-        return Vec::new();
-    }
-
-    let mut out = Vec::new();
-    for (name, child) in dir_at::<&[u8]>(node, &[]) {
-        match bytes_of(contents, Some(child)) {
-            Some(bytes) => out.push((vec![name.clone()], bytes)),
-            None => {
-                for (mut sub_path, bytes) in files(contents, depth - 1, child) {
-                    let mut full_path = Vec::with_capacity(sub_path.len() + 1);
-                    full_path.push(name.clone());
-                    full_path.append(&mut sub_path);
-                    out.push((full_path, bytes));
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Metadata for a regular file discovered by [`files_metadata`] without
-/// fetching or decoding its blob contents.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileMetadata {
-    /// Path components relative to the traversal root.
-    pub path: Vec<Vec<u8>>,
-    /// Whether the file's executable bit is set.
-    pub executable: bool,
-    /// Recorded file size in bytes.
-    pub size: u64,
-    /// Inline or chunked content reference.
-    pub content: ContentRef,
-}
-
-/// Enumerates every [`Node::File`] within `depth` path components below `node`
-/// in canonical tree order **without reading any blob contents**.
-#[must_use]
-pub fn files_metadata(depth: usize, node: &Node) -> Vec<FileMetadata> {
-    if depth == 0 {
-        return Vec::new();
-    }
-
-    let mut out = Vec::new();
-    for (name, child) in dir_at::<&[u8]>(node, &[]) {
-        match child {
-            Node::File {
-                executable,
-                size,
-                content,
-            } => out.push(FileMetadata {
-                path: vec![name.clone()],
-                executable: *executable,
-                size: *size,
-                content: *content,
-            }),
-            Node::Dir(_) => {
-                for mut meta in files_metadata(depth - 1, child) {
-                    let mut full_path = Vec::with_capacity(meta.path.len() + 1);
-                    full_path.push(name.clone());
-                    full_path.append(&mut meta.path);
-                    meta.path = full_path;
-                    out.push(meta);
-                }
-            }
-            Node::Symlink(_) => {}
-        }
-    }
-    out
 }
 
 /// Returns whether `b` is a lowercase hexadecimal ASCII digit (`0`-`9`, `a`-`f`)
@@ -570,33 +382,11 @@ mod tests {
         assert!(matches!(small_ref, ContentRef::Inline(_)));
         assert_eq!(store.read(&small_ref), Some(small.to_vec()));
 
-        // Anything strictly larger than `ChunkerProfile::production().min()` forces a chunked manifest.
         let min = terrane_core::chunker::ChunkerProfile::production().min();
         let large: Vec<u8> = (0..min + 1024).map(|i| (i % 251) as u8).collect();
         let large_ref = store.write(&large);
         assert!(matches!(large_ref, ContentRef::Chunked(_)));
         assert_eq!(store.read(&large_ref), Some(large));
-    }
-
-    #[test]
-    fn files_metadata_enumerates_without_reading_blobs() {
-        let missing_ref = ContentRef::Inline(Digest::new([0xAB; 32]));
-        let file_node = Node::File {
-            executable: false,
-            size: 123,
-            content: missing_ref,
-        };
-        let tree = place(&[b"v1".as_slice(), b"k1."], file_node, &Node::empty_dir());
-
-        let meta = files_metadata(4, &tree);
-        assert_eq!(meta.len(), 1);
-        assert_eq!(meta[0].path, vec![b"v1".to_vec(), b"k1.".to_vec()]);
-        assert_eq!(meta[0].size, 123);
-        assert_eq!(meta[0].content, missing_ref);
-
-        // `files` with an empty store cannot read `missing_ref`, whereas `files_metadata` succeeds.
-        let empty = InMemoryContents::new();
-        assert!(files(&empty, 4, &tree).is_empty());
     }
 
     #[test]

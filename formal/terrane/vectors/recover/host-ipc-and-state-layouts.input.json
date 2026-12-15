@@ -1,0 +1,5 @@
+{
+  "op": "ipcAndStateLayouts",
+  "ipcDir": "/run/terrane",
+  "privateDomain": "corp"
+}

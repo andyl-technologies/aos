@@ -6,15 +6,27 @@
 //! - Any token starting with `-` is a flag or an error, never a positional
 //!   argument or a separate flag value (unless after bare `--`).
 //! - Every flag and positional value is validated against its [`Kind`] before
-//!   any store I/O occurs.
+//!   any store I/O occurs, along with cross-flag token bounds and required
+//!   command flags.
 
-use terrane_authz::{Pattern, Verb};
+use terrane_authz::token::pattern_valid;
+use terrane_authz::{
+    MAX_CLAIMS, MAX_GRANTS_PER_BLOCK, MAX_PATTERN_SEGMENTS, Pattern, Verb, provenance_key_valid,
+};
+use terrane_catalog::Selector;
 pub use terrane_config::{
-    Failure, Rev, StoreUrl, View, parse_commit, parse_domain, parse_number, parse_ref, parse_rev,
-    parse_store_url, parse_tree_path, parse_view,
+    Failure, MAX_SELECTOR_SPEC_BYTES, Rev, StoreUrl, View, parse_commit, parse_domain,
+    parse_freshness, parse_number, parse_ref, parse_rev, parse_selector_spec, parse_store_url,
+    parse_tree_path, parse_view,
 };
 use terrane_core::algebra::MergePolicy;
-use terrane_core::refs::RefName;
+use terrane_core::base::{Digest, valid_utf8, valid_utf8_name};
+
+/// Parses a `blake3:<64 lowercase hex>` digest (`Terrane.Cli.digest?`).
+#[must_use]
+pub fn parse_digest(raw: &str) -> Option<Digest> {
+    terrane_core::ident::parse_digest(raw).ok()
+}
 
 /// Parses a merge policy (`"ours"`, `"theirs"`, or `"fail"`) (`Terrane.Cli.policy?`).
 #[must_use]
@@ -41,22 +53,60 @@ pub fn parse_verb(raw: &str) -> Option<Verb> {
     }
 }
 
+/// Parses a ref-name or WAL pattern, enforcing wire-format `patternValid` and
+/// `MAX_PATTERN_SEGMENTS` (`Terrane.Cli.pattern?`).
+#[must_use]
+pub fn parse_pattern(raw: &str) -> Option<Pattern> {
+    let pat = Pattern::parse(raw.as_bytes())?;
+    if pattern_valid(&pat) && pat.segments.len() <= MAX_PATTERN_SEGMENTS {
+        Some(pat)
+    } else {
+        None
+    }
+}
+
 /// Parses a grant `PATTERN=VERB[,VERB...]` (`Terrane.Cli.grant?`).
 #[must_use]
 pub fn parse_grant(raw: &str) -> Option<(Pattern, Vec<Verb>)> {
     let (pattern_str, verbs_str) = raw.split_once('=')?;
-    let pattern = Pattern::parse(pattern_str.as_bytes())?;
+    let pattern = parse_pattern(pattern_str)?;
     let verbs: Option<Vec<Verb>> = verbs_str.split(',').map(parse_verb).collect();
     Some((pattern, verbs?))
 }
 
-/// Parses an epoch caveat `REF=N` (`Terrane.Cli.epoch?`).
+/// Parses a structured `--selector SPEC` string into a canonical [`Selector`]
+/// (`Terrane.Cli.selector?`).
 #[must_use]
-pub fn parse_epoch(raw: &str) -> Option<(RefName, u64)> {
-    let (name_str, value_str) = raw.split_once('=')?;
-    let name = parse_ref(name_str)?;
-    let value = parse_number(value_str)?;
-    Some((name, value))
+pub fn parse_selector(raw: &str) -> Option<Selector> {
+    parse_selector_spec(raw)
+}
+
+/// Parses a `KEY=VALUE` claim (`token issue --claim` or `endorse --label`)
+/// (`Terrane.Cli.claim?`).
+#[must_use]
+pub fn parse_claim(raw: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (key, value) = raw.split_once('=')?;
+    let kb = key.as_bytes();
+    let vb = value.as_bytes();
+    if valid_utf8_name(kb) && valid_utf8(vb) && !vb.contains(&0x00) {
+        Some((kb.to_vec(), vb.to_vec()))
+    } else {
+        None
+    }
+}
+
+/// Parses an `(origin|endorsed).<name>=VALUE` provenance caveat requirement
+/// (`token attenuate --provenance`) (`Terrane.Cli.provenance?`).
+#[must_use]
+pub fn parse_provenance(raw: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (key, value) = raw.split_once('=')?;
+    let kb = key.as_bytes();
+    let vb = value.as_bytes();
+    if provenance_key_valid(kb) && valid_utf8(vb) && !vb.contains(&0x00) {
+        Some((kb.to_vec(), vb.to_vec()))
+    } else {
+        None
+    }
 }
 
 /// The value kind of a positional argument or flag (`Terrane.Cli.Kind`).
@@ -66,6 +116,8 @@ pub enum Kind {
     View,
     /// A ref name or commit digest.
     Rev,
+    /// A `blake3:<64-hex>` content, payload, or token digest.
+    Digest,
     /// A full ref name.
     Ref,
     /// Path below `tags/` or `jobs/`.
@@ -82,14 +134,18 @@ pub enum Kind {
     Policy,
     /// Unsigned decimal integer (1..=18 digits).
     Number,
-    /// Grant (`PATTERN=VERB[,VERB...]`).
+    /// Grant (`PATTERN=VERB[,VERB...]`, ref or `wal/<writerId>` pattern).
     Grant,
-    /// Ref-name pattern.
+    /// Wire-valid ref-name or WAL pattern.
     Pattern,
-    /// Epoch caveat (`REF=N`).
-    Epoch,
-    /// Cache surface (`reapi`, `oci`, `actions`).
-    Cache,
+    /// Snapshot freshness mode (`monotonic` or `strict:<seconds>` with `seconds > 0`).
+    Freshness,
+    /// Structured provenance selector specification.
+    Selector,
+    /// `KEY=VALUE` root claim or endorsement label.
+    Claim,
+    /// `(origin|endorsed).<name>=VALUE` provenance caveat requirement.
+    Provenance,
     /// Arbitrary text.
     Text,
 }
@@ -100,6 +156,7 @@ pub fn accepts(kind: Kind, raw: &str) -> bool {
     match kind {
         Kind::View => parse_view(raw).is_some(),
         Kind::Rev => parse_rev(raw).is_some(),
+        Kind::Digest => parse_digest(raw).is_some(),
         Kind::Ref => parse_ref(raw).is_some(),
         Kind::RefPath => !raw.contains(':') && parse_tree_path(raw).is_some(),
         Kind::TreePath => parse_tree_path(raw).is_some(),
@@ -109,9 +166,11 @@ pub fn accepts(kind: Kind, raw: &str) -> bool {
         Kind::Policy => parse_policy(raw).is_some(),
         Kind::Number => parse_number(raw).is_some(),
         Kind::Grant => parse_grant(raw).is_some(),
-        Kind::Pattern => Pattern::parse(raw.as_bytes()).is_some(),
-        Kind::Epoch => parse_epoch(raw).is_some(),
-        Kind::Cache => matches!(raw, "reapi" | "oci" | "actions"),
+        Kind::Pattern => parse_pattern(raw).is_some(),
+        Kind::Freshness => parse_freshness(raw).is_some(),
+        Kind::Selector => parse_selector(raw).is_some(),
+        Kind::Claim => parse_claim(raw).is_some(),
+        Kind::Provenance => parse_provenance(raw).is_some(),
         Kind::Text => true,
     }
 }
@@ -147,6 +206,8 @@ pub struct FlagSpec {
     pub value: Option<Kind>,
     /// Whether the flag may be repeated.
     pub many: bool,
+    /// Whether the command requires this flag to be present.
+    pub required: bool,
 }
 
 /// Command declaration (`Terrane.Cli.Command`).
@@ -185,6 +246,16 @@ const fn one(long: &'static str, kind: Kind) -> FlagSpec {
         long,
         value: Some(kind),
         many: false,
+        required: false,
+    }
+}
+
+const fn req(long: &'static str, kind: Kind) -> FlagSpec {
+    FlagSpec {
+        long,
+        value: Some(kind),
+        many: false,
+        required: true,
     }
 }
 
@@ -193,6 +264,7 @@ const fn many(long: &'static str, kind: Kind) -> FlagSpec {
         long,
         value: Some(kind),
         many: true,
+        required: false,
     }
 }
 
@@ -201,6 +273,7 @@ const fn switch(long: &'static str) -> FlagSpec {
         long,
         value: None,
         many: false,
+        required: false,
     }
 }
 
@@ -210,10 +283,12 @@ pub const GLOBAL_FLAGS: &[FlagSpec] = &[
     one("domain", Kind::Domain),
     one("ref", Kind::Ref),
     one("token", Kind::Path),
+    one("selector", Kind::Selector),
+    one("freshness", Kind::Freshness),
     switch("json"),
 ];
 
-/// Complete authoritative table of all 25 Terrane CLI commands (`Terrane.Cli.commands`).
+/// Complete authoritative table of all 29 Terrane CLI commands (`Terrane.Cli.commands`).
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         words: &["init"],
@@ -286,9 +361,46 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: &[],
     },
     CommandSpec {
-        words: &["fence"],
-        args: &[],
-        flags: &[],
+        words: &["promote"],
+        args: &[arg("rev", Kind::Rev)],
+        flags: &[one("into", Kind::Domain), one("target", Kind::Ref)],
+    },
+    CommandSpec {
+        words: &["endorse"],
+        args: &[ArgSpec {
+            field: "target",
+            kind: Kind::Rev,
+            arity: Arity::Optional,
+        }],
+        flags: &[
+            one("ns", Kind::Text),
+            one("catalog-key", Kind::Text),
+            one("target", Kind::Digest),
+            one("closure", Kind::Digest),
+            req("label", Kind::Claim),
+            req("key", Kind::Path),
+            req("expires", Kind::Number),
+        ],
+    },
+    CommandSpec {
+        words: &["recall", "content"],
+        args: &[arg("digest", Kind::Digest)],
+        flags: &[one("reason", Kind::Text), switch("global")],
+    },
+    CommandSpec {
+        words: &["recall", "payload"],
+        args: &[arg("digest", Kind::Digest)],
+        flags: &[one("reason", Kind::Text), switch("global")],
+    },
+    CommandSpec {
+        words: &["recall", "token"],
+        args: &[arg("tokenId", Kind::Digest)],
+        flags: &[
+            req("root-token", Kind::Path),
+            one("expires", Kind::Number),
+            one("reason", Kind::Text),
+            switch("global"),
+        ],
     },
     CommandSpec {
         words: &["push"],
@@ -330,6 +442,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: &[
             one("subject", Kind::Text),
             many("grant", Kind::Grant),
+            many("claim", Kind::Claim),
             one("expires", Kind::Number),
             one("holder", Kind::Path),
             one("key", Kind::Path),
@@ -343,7 +456,7 @@ pub const COMMANDS: &[CommandSpec] = &[
             many("grant", Kind::Grant),
             one("before", Kind::Number),
             one("within", Kind::Pattern),
-            one("epoch", Kind::Epoch),
+            many("provenance", Kind::Provenance),
             one("holder", Kind::Path),
             one("output", Kind::Path),
         ],
@@ -354,14 +467,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         flags: &[],
     },
     CommandSpec {
+        words: &["compact"],
+        args: &[],
+        flags: &[one("age", Kind::Number), switch("dry-run")],
+    },
+    CommandSpec {
         words: &["gc"],
         args: &[],
         flags: &[switch("dry-run")],
-    },
-    CommandSpec {
-        words: &["retain"],
-        args: &[arg("cache", Kind::Cache)],
-        flags: &[one("age", Kind::Number), switch("dry-run")],
     },
     CommandSpec {
         words: &["restore"],
@@ -408,7 +521,7 @@ pub enum ParseError {
     UnexpectedValue(String),
     /// Non-repeatable flag appeared more than once.
     Repeated(String),
-    /// Flag or positional value failed its [`Kind`] check.
+    /// Flag or positional value failed its [`Kind`] or cross-flag check.
     BadValue {
         /// Flag name or positional argument field name.
         field: String,
@@ -417,6 +530,8 @@ pub enum ParseError {
     },
     /// Required positional argument was missing.
     MissingArgument(String),
+    /// Required flag was missing.
+    MissingFlag(String),
     /// Too many positional arguments were supplied.
     ExtraArgument(String),
 }
@@ -435,6 +550,7 @@ impl ParseError {
             Self::Repeated(flag) => ("repeated", vec![flag.clone()]),
             Self::BadValue { field, raw } => ("badValue", vec![field.clone(), raw.clone()]),
             Self::MissingArgument(field) => ("missingArgument", vec![field.clone()]),
+            Self::MissingFlag(flag) => ("missingFlag", vec![flag.clone()]),
             Self::ExtraArgument(raw) => ("extraArgument", vec![raw.clone()]),
         }
     }
@@ -494,6 +610,41 @@ struct Scan {
     flags: Vec<(String, Option<String>)>,
 }
 
+/// Cross-flag validation for repeatable token flags (`Terrane.Cli.flagUseAllowed`).
+fn flag_use_allowed(flag: FlagSpec, raw: &str, used: &[(String, Option<String>)]) -> bool {
+    let prior_count = used.iter().filter(|(name, _)| name == flag.long).count();
+    match flag.value {
+        Some(Kind::Claim) => {
+            let Some((k, _)) = parse_claim(raw) else {
+                return false;
+            };
+            prior_count < MAX_CLAIMS
+                && !used.iter().any(|(name, val)| {
+                    name == flag.long
+                        && val
+                            .as_deref()
+                            .and_then(parse_claim)
+                            .is_some_and(|(k2, _)| k2 == k)
+                })
+        }
+        Some(Kind::Provenance) => {
+            let Some(kv) = parse_provenance(raw) else {
+                return false;
+            };
+            prior_count < MAX_CLAIMS
+                && !used.iter().any(|(name, val)| {
+                    name == flag.long
+                        && val
+                            .as_deref()
+                            .and_then(parse_provenance)
+                            .is_some_and(|kv2| kv2 == kv)
+                })
+        }
+        Some(Kind::Grant) => prior_count < MAX_GRANTS_PER_BLOCK,
+        _ => true,
+    }
+}
+
 fn add_flag(flag: FlagSpec, value: Option<&str>, acc: &mut Scan) -> Result<(), ParseError> {
     if !flag.many && acc.flags.iter().any(|(name, _)| name == flag.long) {
         return Err(ParseError::Repeated(flag.long.to_owned()));
@@ -506,7 +657,7 @@ fn add_flag(flag: FlagSpec, value: Option<&str>, acc: &mut Scan) -> Result<(), P
         (None, Some(_)) => Err(ParseError::UnexpectedValue(flag.long.to_owned())),
         (Some(_), None) => Err(ParseError::MissingValue(flag.long.to_owned())),
         (Some(kind), Some(raw)) => {
-            if accepts(kind, raw) {
+            if accepts(kind, raw) && flag_use_allowed(flag, raw, &acc.flags) {
                 acc.flags.push((flag.long.to_owned(), Some(raw.to_owned())));
                 Ok(())
             } else {
@@ -598,6 +749,19 @@ fn check_args(declared: &[ArgSpec], raw_args: &[String]) -> Result<(), ParseErro
     Ok(())
 }
 
+fn check_required_flags(
+    flags: &[FlagSpec],
+    used: &[(String, Option<String>)],
+) -> Result<(), ParseError> {
+    if let Some(missing) = flags
+        .iter()
+        .find(|f| f.required && !used.iter().any(|(name, _)| name == f.long))
+    {
+        return Err(ParseError::MissingFlag(missing.long.to_owned()));
+    }
+    Ok(())
+}
+
 /// A parsed and validated Terrane command invocation (`Terrane.Cli.Invocation`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
@@ -642,12 +806,13 @@ impl Invocation {
 /// # Errors
 ///
 /// Returns [`ParseError`] on any unknown command, unknown/repeated/malformed
-/// flag, or missing/extra/invalid positional argument.
+/// flag, missing required flag, or missing/extra/invalid positional argument.
 pub fn parse(tokens: &[String]) -> Result<Invocation, ParseError> {
     let (command, rest) = choose(tokens)?;
     let all_flags = command.all_flags();
     let scanned = scan(&all_flags, rest)?;
     check_args(command.args, &scanned.args)?;
+    check_required_flags(command.flags, &scanned.flags)?;
     Ok(Invocation {
         command,
         args: scanned.args,
@@ -665,6 +830,8 @@ mod tests {
 
     #[test]
     fn commands_and_flags_satisfy_specification_invariants() {
+        assert_eq!(COMMANDS.len(), 29);
+        assert_eq!(GLOBAL_FLAGS.len(), 7);
         let mut seen_words = std::collections::BTreeSet::new();
         for cmd in COMMANDS {
             assert!(seen_words.insert(cmd.words));
@@ -679,15 +846,19 @@ mod tests {
     }
 
     #[test]
-    fn parser_handles_double_dash_fence_and_dot_domain_refusal() {
+    fn parser_handles_double_dash_provenance_and_dot_domain_refusal() {
         let ok = parse(&toks(&[
-            "fence",
+            "promote",
+            "heads/main",
             "--store",
             "https://store.example/",
-            "--ref",
-            "heads/main",
+            "--into",
+            "public",
         ]));
         assert!(ok.is_ok());
+
+        let retired = parse(&toks(&["fence", "--store", "https://store.example/"]));
+        assert_eq!(retired, Err(ParseError::UnknownCommand("fence".to_owned())));
 
         let bad_domain = parse(&toks(&["status", "--domain", ".."]));
         assert_eq!(

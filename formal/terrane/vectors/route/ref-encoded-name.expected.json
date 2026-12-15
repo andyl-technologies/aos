@@ -1,6 +1,0 @@
-{"route":
- {"route": "refGet", "name": "heads/release notes/v1.0", "domain": "public"},
- "required":
- {"verb": "read", "ref": "heads/release notes/v1.0", "domain": "public"},
- "rendered":
- {"url": "/v1/public/refs/heads/release%20notes/v1.0", "method": "GET"}}

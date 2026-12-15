@@ -14,6 +14,7 @@ hex.workspace = true
 hmac.workspace = true
 sha2.workspace = true
 terrane-authz.workspace = true
+terrane-catalog.workspace = true
 terrane-core.workspace = true
 terrane-format.workspace = true
 terrane-pack.workspace = true

@@ -1,0 +1,14 @@
+{
+  "op": "scopedStore",
+  "probePrefix": "public/wal/writer-a/",
+  "requests": [],
+  "routes": [
+    {
+      "bucket": "bucket-broken",
+      "cred": "cred-wal-a",
+      "mode": "createOnly",
+      "prefix": "public/wal/writer-a/"
+    }
+  ],
+  "unconditional": true
+}

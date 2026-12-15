@@ -1,0 +1,17 @@
+{
+  "commEq": true,
+  "idemEq": true,
+  "mergedCount": 3,
+  "orderedKeys": [
+    "a/z",
+    "a/z",
+    "a-/a"
+  ],
+  "queryCount": 2,
+  "secondaryIndexCount": 3,
+  "secondaryIndexKeys": [
+    "stage",
+    "stage",
+    "stage"
+  ]
+}

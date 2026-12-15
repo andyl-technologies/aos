@@ -1,0 +1,14 @@
+{
+  "status": 400,
+  "remembered": [
+    {
+      "timestamp": 100,
+      "nonce": "n2"
+    }
+  ],
+  "outcome": "invalid",
+  "effects": [],
+  "detail": null,
+  "bytes": "8108",
+  "body": null
+}

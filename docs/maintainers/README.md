@@ -87,6 +87,13 @@ continue with the [registry operator documentation](../users/registry/).
 | [Crucible live QEMU verification scope](../engineering/crucible/testing-and-gates.md#live-qemu-verification-scope) | Tell component tests apart from live QEMU evidence |
 | [Crucible campaign performance baseline](../engineering/crucible/campaigns/performance-and-validation.md#pinning-the-performance-baseline) | Collect and pin the reference baseline for `gate:campaign-performance` |
 
+## Qualify Terrane
+
+| Page | Use it to |
+| --- | --- |
+| [Terrane qualification gates](../engineering/terrane/testing-and-gates.md#qualification-gates) | Run the Lean formal audit, 862-vector conformance completeness gate, Bazel suite, kernel config check, and Firecracker/systemd KVM VM suites |
+| [Terrane packaging](../engineering/terrane/packaging.md) | Build `pkgs.terrane` (eight native binaries) and `pkgs.terrane-edge-dist` (Cloudflare Worker WASM bundle) and inspect their smoke probes |
+
 ## Glossary
 
 The release pages use these terms throughout. Each is defined in full by the
@@ -205,7 +212,7 @@ the evaluation checks.
 | --- | --- |
 | [`stdenv/`](../../stdenv/) and [`pkgs/`](../../pkgs/) | Bootstrap chain, toolchain, and package graph |
 | [`lib/`](../../lib/), [`modules/`](../../modules/), and [`systems/`](../../systems/) | Module framework and image variants |
-| [`crates/`](../../crates/) | AOS tools, registry services, and Crucible |
+| [`crates/`](../../crates/) | AOS tools, registry services, Crucible, and Terrane |
 | [`tests/`](../../tests/) | Evaluation, build, VM, fleet, and integration coverage |
 
 ## Runtime ability infrastructure

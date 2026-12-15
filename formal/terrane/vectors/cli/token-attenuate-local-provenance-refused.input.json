@@ -1,0 +1,9 @@
+{
+  "args": [
+    "token",
+    "attenuate",
+    "/etc/terrane/writer.tok",
+    "--provenance",
+    "local.secret=1"
+  ]
+}

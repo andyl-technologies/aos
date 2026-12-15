@@ -1,39 +1,643 @@
-//! Pure read and write route handlers for the Terrane gateway
-//! (`Terrane.Wire.Gateway`).
+//! Pure read and write route handlers for the unified Terrane gateway
+//! (`Terrane.Wire.Gateway.Model`).
 //!
-//! Implements [`serve_read`] for all read-only routes (shared with
-//! [`crate::edge`]) and the write handlers `serve_pack_put` and `serve_ref_put`
-//! used by [`super::handle`] and [`super::handle_mut`].
+//! Implements [`serve_read`] for all 9 read routes (shared with [`crate::edge`])
+//! and the 6 create-if-absent write handlers used by [`super::handle`] and
+//! [`super::handle_mut`].
 
-use terrane_authz::{AuthzRequest, Caveat, Token, Verb};
-use terrane_core::base::Digest;
-use terrane_core::refs::{
-    RefName, RefOutcome, RefRecord, RefTarget, RefWrite, check as check_ref_write, epoch_of,
+use std::collections::BTreeSet;
+
+use terrane_authz::{Proof, Token, WRITER_ID_CLAIM_KEY, WireScheme};
+use terrane_catalog::{
+    Endorsement, EntryKind, MAX_ATTEST_SKEW, PulledSegment, RecallTarget, Selector, Snapshot,
+    Timestamp, Variant, WalSegment, attribute_segment, authorized_prefix_scan, authorized_select,
+    authorized_select_all, check_freshness, collect_validated_wal_entries,
+    freshness_policy_allowed, hotcache_authorized_select, manifest_hash, record_of_attributed,
+    token_recall_covers_root, validate_segment, verified_hotcache_authorized_prefix_scan,
+    verified_hotcache_authorized_select, verified_hotcache_authorized_select_all, within_budget,
 };
+use terrane_core::base::Digest;
+use terrane_format::commit::SignatureScheme;
 use terrane_format::domain::Domain;
-use terrane_format::keys::StoreKey;
-use terrane_format::records::{LogEntry, Tombstone};
-use terrane_format::ref_record::decode_ref_record;
-use terrane_pack::PackVerifier;
+use terrane_pack::{FRAME_HEADER_SIZE, PACK_HEADER_SIZE, PACK_SIZE_LIMIT, PackIndex, PackVerifier};
 use terrane_trust::domains::{Answer, Query, observe};
 
 use super::codec::{Effect, GatewayBody, GatewayResponse};
 use super::{
-    CollectTiming, DEFAULT_PACK_NONCE, GatewayConfig, GatewayReader, GatewayRequest, GatewayStore,
+    GatewayConfig, GatewayReader, GatewayRequest, GatewayShelf, GatewayStore, ReaderSigScheme,
+    effective_shelf_ref, router_env,
 };
-use crate::body::{PresignLink, decode_has_request, decode_presign_request};
+use crate::body::{
+    CatalogRow, CatalogVariantRow, ManifestSummary, PresignLink, decode_has_request,
+    decode_presign_request, decode_recall_request,
+};
 use crate::errors::Outcome;
-use crate::route::{Condition, Route, format_etag, ref_path};
+use crate::route::{Condition, Route};
+
+/// Computes the exact byte length of a pack from its stored [`PackIndex`]
+/// (`Terrane.Wire.Gateway.packSizeOf`).
+#[must_use]
+pub fn pack_size_of(index: &PackIndex) -> u64 {
+    let mut size = PACK_HEADER_SIZE as u64;
+    for row in &index.rows {
+        let end = row
+            .offset
+            .saturating_add(FRAME_HEADER_SIZE as u64)
+            .saturating_add(row.length);
+        if end > size {
+            size = end;
+        }
+    }
+    size
+}
+
+/// Returns whether a direct gateway `packGet` byte range `(off, len)` is
+/// non-empty, free of `u64` overflow, and within `pack_size`
+/// (`Terrane.Wire.Gateway.validByteRange`).
+#[must_use]
+pub fn valid_byte_range(pack_size: u64, off: u64, len: u64) -> bool {
+    len > 0
+        && u128::from(off) + u128::from(len) < (1u128 << 64)
+        && u128::from(off) + u128::from(len) <= u128::from(pack_size)
+}
+
+/// Returns whether a `presign` byte range `(off, len)` is satisfiable per
+/// RFC 9110 section 14.1.2 (`Terrane.Wire.Gateway.validPresignRange`).
+#[must_use]
+pub fn valid_presign_range(pack_size: u64, off: u64, len: u64) -> bool {
+    len > 0
+        && len <= PACK_SIZE_LIMIT
+        && u128::from(off) + u128::from(len) < (1u128 << 64)
+        && off < pack_size
+}
+
+pub(crate) fn variant_to_row(key: &[u8], v: &Variant) -> CatalogRow {
+    CatalogRow {
+        key: key.to_vec(),
+        content_id: v.content_id,
+        variant_id: v.variant_id,
+        metadata: v.metadata.clone(),
+    }
+}
+
+pub(crate) fn variant_to_variant_row(v: &Variant) -> CatalogVariantRow {
+    CatalogVariantRow {
+        variant_id: v.variant_id,
+        content_id: v.content_id,
+        kind: v.kind,
+        attested_at: v.attested_at,
+        metadata: v.metadata.clone(),
+        labels: v.labels.clone(),
+    }
+}
+
+fn writers_distinct(wals: &[(Vec<u8>, Vec<terrane_catalog::ListedWalObject>)]) -> bool {
+    let mut seen = BTreeSet::new();
+    wals.iter().all(|(w, _)| seen.insert(w.as_slice()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_on_shelf<R: GatewayReader>(
+    reader: &R,
+    shelf: &GatewayShelf,
+    now: u64,
+    token: &Token,
+    proof: &Proof,
+    request: &GatewayRequest,
+    sel: &Selector,
+    domain: &Domain,
+    ns: &[u8],
+    key: &[u8],
+    reloaded_after_gap: bool,
+) -> Option<Variant> {
+    let cat = &shelf.catalog;
+    let manifest = cat.manifest.as_ref()?;
+    let snap = cat.snapshot.as_ref()?;
+    let envelope = request.envelope(proof);
+    let auth_scheme = WireScheme::new(|k, m, s| reader.verify_signature(k, m, s), &envelope);
+    let sig_scheme = ReaderSigScheme(reader);
+    let env = router_env(reader, &sig_scheme, &auth_scheme, domain.clone(), now);
+    let extra = cat.uncompacted_recalls(reader);
+    if let Some(vhc) = &cat.verified_hotcache {
+        verified_hotcache_authorized_select(
+            &env,
+            token,
+            &proof.signature,
+            manifest,
+            vhc,
+            reader.budget(),
+            &cat.wals,
+            snap,
+            cat.timestamp.as_ref(),
+            reader.policies(),
+            |r| reader.local_labels(r),
+            &cat.endorsements,
+            |r| reader.closure_of(r),
+            sel,
+            ns,
+            key,
+            reloaded_after_gap,
+            &extra,
+        )
+    } else if let Some((hc, shards)) = &cat.hotcache {
+        hotcache_authorized_select(
+            &env,
+            token,
+            &proof.signature,
+            manifest,
+            hc,
+            |id| {
+                shards
+                    .iter()
+                    .find(|(nid, _)| *nid == id)
+                    .map(|(_, recs)| recs.clone())
+            },
+            reader.budget(),
+            &cat.wals,
+            snap,
+            cat.timestamp.as_ref(),
+            reader.policies(),
+            |r| reader.local_labels(r),
+            &cat.endorsements,
+            |r| reader.closure_of(r),
+            sel,
+            ns,
+            key,
+            reloaded_after_gap,
+            &extra,
+        )
+    } else {
+        authorized_select(
+            &env,
+            token,
+            &proof.signature,
+            manifest,
+            &cat.l1,
+            reader.budget(),
+            &cat.wals,
+            snap,
+            cat.timestamp.as_ref(),
+            reader.policies(),
+            |r| reader.local_labels(r),
+            &cat.endorsements,
+            |r| reader.closure_of(r),
+            sel,
+            ns,
+            key,
+            reloaded_after_gap,
+            &extra,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_all_on_shelf<R: GatewayReader>(
+    reader: &R,
+    shelf: &GatewayShelf,
+    now: u64,
+    token: &Token,
+    proof: &Proof,
+    request: &GatewayRequest,
+    sel: &Selector,
+    domain: &Domain,
+    ns: &[u8],
+    key: &[u8],
+    reloaded_after_gap: bool,
+) -> Option<Vec<Variant>> {
+    let cat = &shelf.catalog;
+    let manifest = cat.manifest.as_ref()?;
+    let snap = cat.snapshot.as_ref()?;
+    let envelope = request.envelope(proof);
+    let auth_scheme = WireScheme::new(|k, m, s| reader.verify_signature(k, m, s), &envelope);
+    let sig_scheme = ReaderSigScheme(reader);
+    let env = router_env(reader, &sig_scheme, &auth_scheme, domain.clone(), now);
+    let extra = cat.uncompacted_recalls(reader);
+    if let Some(vhc) = &cat.verified_hotcache {
+        verified_hotcache_authorized_select_all(
+            &env,
+            token,
+            &proof.signature,
+            manifest,
+            vhc,
+            reader.budget(),
+            &cat.wals,
+            snap,
+            cat.timestamp.as_ref(),
+            reader.policies(),
+            |r| reader.local_labels(r),
+            &cat.endorsements,
+            |r| reader.closure_of(r),
+            sel,
+            ns,
+            key,
+            reloaded_after_gap,
+            &extra,
+        )
+    } else {
+        authorized_select_all(
+            &env,
+            token,
+            &proof.signature,
+            manifest,
+            &cat.l1,
+            reader.budget(),
+            &cat.wals,
+            snap,
+            cat.timestamp.as_ref(),
+            reader.policies(),
+            |r| reader.local_labels(r),
+            &cat.endorsements,
+            |r| reader.closure_of(r),
+            sel,
+            ns,
+            key,
+            reloaded_after_gap,
+            &extra,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_on_shelf<R: GatewayReader>(
+    reader: &R,
+    shelf: &GatewayShelf,
+    now: u64,
+    token: &Token,
+    proof: &Proof,
+    request: &GatewayRequest,
+    sel: &Selector,
+    domain: &Domain,
+    ns: &[u8],
+    prefix: &[u8],
+    reloaded_after_gap: bool,
+) -> Option<Vec<(Vec<u8>, Variant)>> {
+    let cat = &shelf.catalog;
+    let manifest = cat.manifest.as_ref()?;
+    let snap = cat.snapshot.as_ref()?;
+    let envelope = request.envelope(proof);
+    let auth_scheme = WireScheme::new(|k, m, s| reader.verify_signature(k, m, s), &envelope);
+    let sig_scheme = ReaderSigScheme(reader);
+    let env = router_env(reader, &sig_scheme, &auth_scheme, domain.clone(), now);
+    let extra = cat.uncompacted_recalls(reader);
+    if let Some(vhc) = &cat.verified_hotcache {
+        verified_hotcache_authorized_prefix_scan(
+            &env,
+            token,
+            &proof.signature,
+            manifest,
+            vhc,
+            reader.budget(),
+            &cat.wals,
+            snap,
+            cat.timestamp.as_ref(),
+            reader.policies(),
+            |r| reader.local_labels(r),
+            &cat.endorsements,
+            |r| reader.closure_of(r),
+            sel,
+            ns,
+            prefix,
+            reloaded_after_gap,
+            &extra,
+        )
+    } else {
+        authorized_prefix_scan(
+            &env,
+            token,
+            &proof.signature,
+            manifest,
+            &cat.l1,
+            reader.budget(),
+            &cat.wals,
+            snap,
+            cat.timestamp.as_ref(),
+            reader.policies(),
+            |r| reader.local_labels(r),
+            &cat.endorsements,
+            |r| reader.closure_of(r),
+            sel,
+            ns,
+            prefix,
+            reloaded_after_gap,
+            &extra,
+        )
+    }
+}
+
+fn shelf_has_wal_gap<R: GatewayReader>(
+    reader: &R,
+    shelf: &GatewayShelf,
+    now: u64,
+    proof: &Proof,
+    request: &GatewayRequest,
+    domain: &Domain,
+) -> bool {
+    let Some(manifest) = shelf.catalog.manifest.as_ref() else {
+        return false;
+    };
+    let envelope = request.envelope(proof);
+    let auth_scheme = WireScheme::new(|k, m, s| reader.verify_signature(k, m, s), &envelope);
+    let sig_scheme = ReaderSigScheme(reader);
+    let env = router_env(reader, &sig_scheme, &auth_scheme, domain.clone(), now);
+    collect_validated_wal_entries(
+        env.sig_scheme,
+        env.auth_scheme,
+        env.issuers,
+        reader.budget(),
+        env.catalog_id,
+        &env.domain,
+        manifest,
+        &shelf.catalog.wals,
+        false,
+    )
+    .is_none()
+        && writers_distinct(&shelf.catalog.wals)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_catalog_get<R: GatewayReader>(
+    reader: &R,
+    shelves: &GatewayStore,
+    backing: Option<&GatewayStore>,
+    now: u64,
+    token: &Token,
+    proof: &Proof,
+    request: &GatewayRequest,
+    domain: &Domain,
+    ns: &[u8],
+    key: &[u8],
+    all_variants: bool,
+) -> GatewayResponse {
+    let Some(sel) = request.parsed_selector(reader) else {
+        return GatewayResponse {
+            outcome: Outcome::Invalid,
+            body: GatewayBody::None,
+        };
+    };
+    let Some(shelf1) = effective_shelf_ref(shelves, backing, domain) else {
+        return GatewayResponse::absent();
+    };
+
+    if all_variants {
+        if let Some(vs) = select_all_on_shelf(
+            reader, shelf1, now, token, proof, request, &sel, domain, ns, key, false,
+        ) {
+            return GatewayResponse {
+                outcome: Outcome::Ok,
+                body: GatewayBody::CatalogVariants(vs.iter().map(variant_to_variant_row).collect()),
+            };
+        }
+        if shelf_has_wal_gap(reader, shelf1, now, proof, request, domain)
+            && let Some(refreshed) = backing.and_then(|b| b.get_shelf(domain))
+            && let Some(vs) = select_all_on_shelf(
+                reader, refreshed, now, token, proof, request, &sel, domain, ns, key, true,
+            )
+        {
+            return GatewayResponse {
+                outcome: Outcome::Ok,
+                body: GatewayBody::CatalogVariants(vs.iter().map(variant_to_variant_row).collect()),
+            };
+        }
+        GatewayResponse::absent()
+    } else {
+        if let Some(v) = select_on_shelf(
+            reader, shelf1, now, token, proof, request, &sel, domain, ns, key, false,
+        ) {
+            return GatewayResponse {
+                outcome: Outcome::Ok,
+                body: GatewayBody::CatalogRow(variant_to_row(key, &v)),
+            };
+        }
+        if shelf_has_wal_gap(reader, shelf1, now, proof, request, domain)
+            && let Some(refreshed) = backing.and_then(|b| b.get_shelf(domain))
+            && let Some(v) = select_on_shelf(
+                reader, refreshed, now, token, proof, request, &sel, domain, ns, key, true,
+            )
+        {
+            return GatewayResponse {
+                outcome: Outcome::Ok,
+                body: GatewayBody::CatalogRow(variant_to_row(key, &v)),
+            };
+        }
+        GatewayResponse::absent()
+    }
+}
+
+fn paginate_scan(
+    pairs: Vec<(Vec<u8>, Variant)>,
+    limit: u64,
+    after: Option<&[u8]>,
+) -> GatewayResponse {
+    let filtered: Vec<(Vec<u8>, Variant)> = match after {
+        None => pairs,
+        Some(cursor) => pairs
+            .into_iter()
+            .filter(|(k, _)| cursor < k.as_slice())
+            .collect(),
+    };
+    let take_n = usize::try_from(limit).unwrap_or(usize::MAX);
+    let has_more = filtered.len() > take_n;
+    let page: Vec<(Vec<u8>, Variant)> = filtered.into_iter().take(take_n).collect();
+    let next_after = if has_more {
+        page.last().map(|(k, _)| k.clone())
+    } else {
+        None
+    };
+    let rows = page.iter().map(|(k, v)| variant_to_row(k, v)).collect();
+    GatewayResponse {
+        outcome: Outcome::Ok,
+        body: GatewayBody::CatalogScan { rows, next_after },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_catalog_scan<R: GatewayReader>(
+    reader: &R,
+    shelves: &GatewayStore,
+    backing: Option<&GatewayStore>,
+    now: u64,
+    token: &Token,
+    proof: &Proof,
+    request: &GatewayRequest,
+    domain: &Domain,
+    ns: &[u8],
+    prefix: &[u8],
+    limit: u64,
+    after: Option<&[u8]>,
+) -> GatewayResponse {
+    let Some(sel) = request.parsed_selector(reader) else {
+        return GatewayResponse {
+            outcome: Outcome::Invalid,
+            body: GatewayBody::None,
+        };
+    };
+    let effective_limit = limit.min(reader.max_scan_limit());
+    let Some(shelf1) = effective_shelf_ref(shelves, backing, domain) else {
+        return GatewayResponse::absent();
+    };
+    if let Some(pairs) = scan_on_shelf(
+        reader, shelf1, now, token, proof, request, &sel, domain, ns, prefix, false,
+    ) {
+        return paginate_scan(pairs, effective_limit, after);
+    }
+    if shelf_has_wal_gap(reader, shelf1, now, proof, request, domain)
+        && let Some(refreshed) = backing.and_then(|b| b.get_shelf(domain))
+        && let Some(pairs) = scan_on_shelf(
+            reader, refreshed, now, token, proof, request, &sel, domain, ns, prefix, true,
+        )
+    {
+        return paginate_scan(pairs, effective_limit, after);
+    }
+    GatewayResponse::absent()
+}
+
+fn verified_timestamp_now<R: GatewayReader>(
+    reader: &R,
+    domain: &Domain,
+    now: u64,
+    snap: &Snapshot,
+    ts: Option<&Timestamp>,
+) -> Option<u64> {
+    let t = ts?;
+    let snap_digest = snap.digest().ok()?;
+    let preimage = t.preimage().ok()?;
+    let sig_scheme = ReaderSigScheme(reader);
+    if t.is_well_formed()
+        && t.catalog_id == reader.catalog_id()
+        && &t.domain == domain
+        && reader.ts_keys().iter().any(|k| k == &t.signer)
+        && t.snapshot_seq == snap.manifest_seq
+        && t.snapshot_hash == snap_digest
+        && t.issued_at <= now
+        && now <= t.expires_at
+        && sig_scheme.verify(&t.signer, &preimage, &t.signature)
+    {
+        Some(t.issued_at)
+    } else {
+        None
+    }
+}
+
+/// Handles `GET /v1/<domain>/catalog/_manifest` (`Terrane.Wire.Gateway.serveCatalogManifest`).
+#[must_use]
+pub fn serve_catalog_manifest<R: GatewayReader>(
+    reader: &R,
+    shelves: &GatewayStore,
+    backing: Option<&GatewayStore>,
+    now: u64,
+    request: &GatewayRequest,
+    domain: &Domain,
+) -> GatewayResponse {
+    let Some(sel) = request.parsed_selector(reader) else {
+        return GatewayResponse {
+            outcome: Outcome::Invalid,
+            body: GatewayBody::None,
+        };
+    };
+    let Some(shelf) = effective_shelf_ref(shelves, backing, domain) else {
+        return GatewayResponse::absent();
+    };
+    let cat = &shelf.catalog;
+    let (Some(m), Some(snap)) = (&cat.manifest, &cat.snapshot) else {
+        return GatewayResponse::absent();
+    };
+    let sig_scheme = ReaderSigScheme(reader);
+    let Ok(m_hash) = manifest_hash(m) else {
+        return GatewayResponse::absent();
+    };
+    if freshness_policy_allowed(reader.min_freshness(), sel.freshness)
+        && check_freshness(
+            &sig_scheme,
+            reader.snapshot_keys(),
+            reader.ts_keys(),
+            reader.catalog_id(),
+            domain,
+            sel.freshness,
+            sel.local_floor_seq,
+            now,
+            snap,
+            cat.timestamp.as_ref(),
+        )
+        && m.is_well_formed()
+        && m.catalog_id == reader.catalog_id()
+        && &m.domain == domain
+        && snap.catalog_id == reader.catalog_id()
+        && &snap.domain == domain
+        && snap.manifest_seq == m.seq
+        && snap.catalog_root == m.tree_root
+        && snap.recall_root == m.recall_root
+        && snap.manifest_hash == m_hash
+    {
+        GatewayResponse {
+            outcome: Outcome::Ok,
+            body: GatewayBody::Manifest(ManifestSummary {
+                epoch: m.compactor_epoch,
+                seq: m.seq,
+                hotcache_digest: m.hotcache_hash,
+                snapshot_seq: snap.manifest_seq,
+                timestamp_now: verified_timestamp_now(
+                    reader,
+                    domain,
+                    now,
+                    snap,
+                    cat.timestamp.as_ref(),
+                ),
+            }),
+        }
+    } else {
+        GatewayResponse::absent()
+    }
+}
+
+fn serve_wal_head(
+    shelves: &GatewayStore,
+    backing: Option<&GatewayStore>,
+    token: &Token,
+    domain: &Domain,
+    writer: &[u8],
+) -> GatewayResponse {
+    if !token
+        .root
+        .claims
+        .iter()
+        .any(|(k, v)| k.as_slice() == WRITER_ID_CLAIM_KEY && v.as_slice() == writer)
+    {
+        return GatewayResponse {
+            outcome: Outcome::Invalid,
+            body: GatewayBody::None,
+        };
+    }
+    let next_expected = match effective_shelf_ref(shelves, backing, domain) {
+        Some(shelf) => shelf.catalog.wal_next_expected(writer),
+        None => Some((1, terrane_catalog::GENESIS_HASH)),
+    };
+    match next_expected {
+        Some((next_seq, expected_prev_wal_hash)) => GatewayResponse {
+            outcome: Outcome::Ok,
+            body: GatewayBody::WalHead {
+                next_seq,
+                expected_prev_wal_hash,
+            },
+        },
+        None => GatewayResponse {
+            outcome: Outcome::Conflict,
+            body: GatewayBody::None,
+        },
+    }
+}
 
 /// Handles any read route against an already-masked `store`
 /// (`Terrane.Wire.Gateway.serveRead`).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn serve_read<R: GatewayReader>(
     reader: &R,
     readable: &[Domain],
     masked_store: &GatewayStore,
+    backing: Option<&GatewayStore>,
     now: u64,
     token: &Token,
+    proof: &Proof,
     request: &GatewayRequest,
     route: &Route,
 ) -> GatewayResponse {
@@ -49,87 +653,113 @@ pub fn serve_read<R: GatewayReader>(
                     body: GatewayBody::None,
                 };
             };
-            let live_store = masked_store.to_domain_store(true);
             let parsed: Vec<Option<Digest>> = raw_ids
                 .iter()
                 .map(|raw| Digest::try_from(raw.as_slice()).ok())
                 .collect();
-            let valid_ids: Vec<Digest> = parsed.iter().copied().flatten().collect();
-            let valid_bits = if valid_ids.is_empty() {
-                Vec::new()
-            } else {
-                match observe(
-                    |id| reader.children(id),
-                    readable,
-                    &live_store,
-                    &Query::Has {
-                        domain: domain.clone(),
-                        ids: valid_ids,
-                    },
-                ) {
-                    Answer::Bits(bits) => bits,
-                    _ => Vec::new(),
+            let present = if !readable.contains(domain) {
+                vec![false; parsed.len()]
+            } else if let Some(shelf) = masked_store.get_shelf(domain) {
+                let valid_count = parsed.iter().filter(|slot| slot.is_some()).count();
+                if valid_count > 1 {
+                    let mut held: BTreeSet<Digest> = BTreeSet::new();
+                    for ((pack_id, nonce), idx) in &shelf.packs {
+                        if shelf.is_live(pack_id, nonce) {
+                            for row in &idx.rows {
+                                held.insert(row.id);
+                            }
+                        }
+                    }
+                    for ((writer, pack_id, nonce), idx) in &shelf.wal_packs {
+                        if !shelf.wal_pack_tombstoned(writer, pack_id, nonce) {
+                            for row in &idx.rows {
+                                held.insert(row.id);
+                            }
+                        }
+                    }
+                    parsed
+                        .into_iter()
+                        .map(|slot| slot.is_some_and(|id| held.contains(&id)))
+                        .collect()
+                } else {
+                    parsed
+                        .into_iter()
+                        .map(|slot| {
+                            slot.is_some_and(|id| {
+                                shelf.packs.iter().any(|((pack_id, nonce), idx)| {
+                                    shelf.is_live(pack_id, nonce)
+                                        && idx.rows.iter().any(|row| row.id == id)
+                                }) || shelf.wal_packs.iter().any(|((w, pack_id, nonce), idx)| {
+                                    !shelf.wal_pack_tombstoned(w, pack_id, nonce)
+                                        && idx.rows.iter().any(|row| row.id == id)
+                                })
+                            })
+                        })
+                        .collect()
                 }
+            } else {
+                vec![false; parsed.len()]
             };
-            let mut valid_iter = valid_bits.into_iter();
-            let present = parsed
-                .into_iter()
-                .map(|slot| match slot {
-                    Some(_) => valid_iter.next().unwrap_or(false),
-                    None => false,
-                })
-                .collect();
             GatewayResponse {
                 outcome: Outcome::Ok,
                 body: GatewayBody::Bitmap(present),
             }
         }
         Route::PackGet(domain, pack) => {
-            let all_store = masked_store.to_domain_store(false);
-            match observe(
-                |id| reader.children(id),
-                readable,
-                &all_store,
-                &Query::Index {
-                    domain: domain.clone(),
-                    pack: *pack,
-                },
-            ) {
-                Answer::Members(Some(_)) => GatewayResponse {
-                    outcome: if request.range.is_some() {
-                        Outcome::PartialContent
-                    } else {
-                        Outcome::Ok
+            if !readable.contains(domain) {
+                return GatewayResponse::absent();
+            }
+            let found = masked_store
+                .get_shelf(domain)
+                .and_then(|s| s.find_readable_pack(pack));
+            match found {
+                Some(found_pack) => match request.range {
+                    None => GatewayResponse {
+                        outcome: Outcome::Ok,
+                        body: GatewayBody::Pack {
+                            domain: domain.clone(),
+                            id: *pack,
+                            range: None,
+                        },
                     },
-                    body: GatewayBody::Pack {
-                        domain: domain.clone(),
-                        id: *pack,
-                        range: request.range,
-                    },
+                    Some(range) => {
+                        if valid_byte_range(
+                            pack_size_of(found_pack.index()),
+                            range.offset,
+                            range.length,
+                        ) {
+                            GatewayResponse {
+                                outcome: Outcome::PartialContent,
+                                body: GatewayBody::Pack {
+                                    domain: domain.clone(),
+                                    id: *pack,
+                                    range: Some(range),
+                                },
+                            }
+                        } else {
+                            GatewayResponse {
+                                outcome: Outcome::Invalid,
+                                body: GatewayBody::None,
+                            }
+                        }
+                    }
                 },
-                _ => GatewayResponse::absent(),
+                None => GatewayResponse::absent(),
             }
         }
         Route::Index(domain, pack) => {
-            let all_store = masked_store.to_domain_store(false);
-            let observed = observe(
-                |id| reader.children(id),
-                readable,
-                &all_store,
-                &Query::Index {
-                    domain: domain.clone(),
-                    pack: *pack,
-                },
-            );
-            let stored = masked_store
+            if !readable.contains(domain) {
+                return GatewayResponse::absent();
+            }
+            let found = masked_store
                 .get_shelf(domain)
-                .and_then(|s| s.pack_index(pack));
-            match (observed, stored) {
-                (Answer::Members(Some(_)), Some(index)) => GatewayResponse {
+                .and_then(|s| s.find_readable_pack(pack));
+            match found {
+                Some(found_pack) => GatewayResponse {
                     outcome: Outcome::Ok,
-                    body: GatewayBody::Index(index.clone()),
+                    body: GatewayBody::Index(found_pack.index().clone()),
                 },
-                _ => GatewayResponse::absent(),
+                None => GatewayResponse::absent(),
             }
         }
         Route::Presign(domain) => {
@@ -139,35 +769,35 @@ pub fn serve_read<R: GatewayReader>(
                     body: GatewayBody::None,
                 };
             };
-            let all_store = masked_store.to_domain_store(false);
-            let shelf = masked_store.get_shelf(domain);
+            let all_valid_bounds = ranges.iter().all(|r| {
+                r.length > 0
+                    && r.length <= PACK_SIZE_LIMIT
+                    && u128::from(r.offset) + u128::from(r.length) < (1u128 << 64)
+            });
+            if !all_valid_bounds {
+                return GatewayResponse {
+                    outcome: Outcome::Invalid,
+                    body: GatewayBody::None,
+                };
+            }
+            let domain_readable = readable.contains(domain);
+            let shelf_opt = if domain_readable {
+                masked_store.get_shelf(domain)
+            } else {
+                None
+            };
             let expires = now.saturating_add(reader.presign_lifetime_secs());
             let links = ranges
                 .into_iter()
                 .map(|range| {
                     let pack = range.pack_digest()?;
-                    match observe(
-                        |id| reader.children(id),
-                        readable,
-                        &all_store,
-                        &Query::Presign {
-                            domain: domain.clone(),
-                            pack,
-                        },
-                    ) {
-                        Answer::Url(Some((dom, id))) => {
-                            let nonce = shelf.map_or(DEFAULT_PACK_NONCE, |s| s.nonce_of(&id));
-                            let url = reader.sign_url(
-                                &StoreKey::Pack {
-                                    domain: dom,
-                                    id,
-                                    nonce,
-                                },
-                                expires,
-                            );
-                            Some(PresignLink { url, expires })
-                        }
-                        _ => None,
+                    let found = shelf_opt?.find_readable_pack(&pack)?;
+                    if valid_presign_range(pack_size_of(found.index()), range.offset, range.length)
+                    {
+                        let url = reader.sign_found_pack(domain, pack, &found, expires);
+                        Some(PresignLink { url, expires })
+                    } else {
+                        None
                     }
                 })
                 .collect();
@@ -176,89 +806,83 @@ pub fn serve_read<R: GatewayReader>(
                 body: GatewayBody::Links(links),
             }
         }
-        Route::RefGet(domain, name) => {
-            let Some(record) = masked_store.get_shelf(domain).and_then(|s| s.record(name)) else {
+        Route::WalHead(domain, writer) => {
+            serve_wal_head(masked_store, backing, token, domain, writer)
+        }
+        Route::CatalogGet {
+            domain,
+            ns,
+            key,
+            all_variants,
+        } => {
+            if !readable.contains(domain) {
                 return GatewayResponse::absent();
-            };
-            if request.if_none_match.as_deref() == Some(format_etag(record.seq).as_slice()) {
-                GatewayResponse {
-                    outcome: Outcome::NotModified,
-                    body: GatewayBody::None,
-                }
-            } else {
-                GatewayResponse {
-                    outcome: Outcome::Ok,
-                    body: GatewayBody::Record(record.clone()),
-                }
             }
+            serve_catalog_get(
+                reader,
+                masked_store,
+                backing,
+                now,
+                token,
+                proof,
+                request,
+                domain,
+                ns,
+                key,
+                *all_variants,
+            )
         }
-        Route::RefList(domain, prefix) => {
-            let all_store = masked_store.to_domain_store(false);
-            let scope = token.scope();
-            let rows = match observe(
-                |id| reader.children(id),
-                readable,
-                &all_store,
-                &Query::Refs {
-                    domain: domain.clone(),
-                    prefix: prefix.clone(),
-                },
-            ) {
-                Answer::Names(all_rows) => all_rows
-                    .into_iter()
-                    .filter(|(path, _)| {
-                        scope.permits(
-                            now,
-                            |d, p| masked_store.epoch_of_path(d, p),
-                            &AuthzRequest {
-                                domain: domain.clone(),
-                                ref_name: Some(path.clone()),
-                                verb: Verb::Read,
-                            },
-                        )
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
-            GatewayResponse {
-                outcome: Outcome::Ok,
-                body: GatewayBody::Listing(rows),
+        Route::CatalogScan {
+            domain,
+            ns,
+            prefix,
+            limit,
+            after,
+        } => {
+            if !readable.contains(domain) {
+                return GatewayResponse::absent();
             }
+            serve_catalog_scan(
+                reader,
+                masked_store,
+                backing,
+                now,
+                token,
+                proof,
+                request,
+                domain,
+                ns,
+                prefix,
+                *limit,
+                after.as_deref(),
+            )
         }
-        Route::Log(domain, name, start) => {
-            let records = masked_store
-                .get_shelf(domain)
-                .map(|shelf| {
-                    shelf
-                        .logs
-                        .iter()
-                        .filter(|(entry_name, rec)| entry_name == name && rec.seq >= *start)
-                        .map(|(_, rec)| rec.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            GatewayResponse {
-                outcome: Outcome::Ok,
-                body: GatewayBody::Log(records),
+        Route::CatalogManifest(domain) => {
+            if !readable.contains(domain) {
+                return GatewayResponse::absent();
             }
+            serve_catalog_manifest(reader, masked_store, backing, now, request, domain)
         }
-        Route::PackPut(_, _) | Route::RefPut(_, _) => GatewayResponse::absent(),
+        Route::PackPut(_, _)
+        | Route::WalAppend(_, _)
+        | Route::WalPackPut(_, _, _)
+        | Route::Endorse(_)
+        | Route::Recall(_)
+        | Route::GlobalRecall => GatewayResponse::absent(),
     }
 }
 
 // ---------------------------------------------------------------------------
-// Pack upload and ref compare-and-swap handlers
+// Write handlers (all 6 strictly create-if-absent / append-only)
 // ---------------------------------------------------------------------------
 
-fn is_tombstone_recent(timing: CollectTiming, now: u64, mark: (Tombstone, u64)) -> bool {
-    let since = mark.0.since(mark.1);
-    u128::from(now) + u128::from(timing.skew) < u128::from(since) + u128::from(timing.delay)
-}
-
+#[allow(clippy::too_many_arguments)]
 pub(super) fn serve_pack_put<C: GatewayConfig>(
     config: &C,
-    masked_store: &GatewayStore,
-    now: u64,
+    readable: &[Domain],
+    store: &GatewayStore,
+    backing: Option<&GatewayStore>,
+    _now: u64,
     request: &GatewayRequest,
     domain: &Domain,
     pack: Digest,
@@ -291,180 +915,137 @@ pub(super) fn serve_pack_put<C: GatewayConfig>(
         );
     };
 
-    let shelf = masked_store.get_shelf(domain);
-    match (
-        shelf.and_then(|s| s.pack_index(&pack)),
-        shelf.and_then(|s| s.tombstone(&pack)),
-    ) {
-        (Some(_), None) => (
+    let shelf = store.effective_write_shelf(backing, readable, domain, None);
+    if shelf.find_live_pack(&pack).is_some() {
+        return (
             GatewayResponse {
                 outcome: Outcome::Ok,
                 body: GatewayBody::None,
             },
             Vec::new(),
-        ),
-        (Some(_), Some(mark)) => {
-            if is_tombstone_recent(config.timing(), now, mark) {
-                (
-                    GatewayResponse {
-                        outcome: Outcome::Ok,
-                        body: GatewayBody::None,
-                    },
-                    vec![Effect::Restore {
-                        domain: domain.clone(),
-                        pack,
-                        nonce: shelf.map_or(DEFAULT_PACK_NONCE, |s| s.nonce_of(&pack)),
-                    }],
-                )
-            } else {
-                (
-                    GatewayResponse {
-                        outcome: Outcome::Pending,
-                        body: GatewayBody::None,
-                    },
-                    Vec::new(),
-                )
-            }
-        }
-        (None, Some(_)) => (
+        );
+    }
+    let nonce = config.pack_nonce();
+    if !shelf.is_live(&pack, &nonce) {
+        return (
             GatewayResponse {
                 outcome: Outcome::Pending,
                 body: GatewayBody::None,
             },
             Vec::new(),
-        ),
-        (None, None) => {
-            if request.body.len() > config.room() {
-                (
-                    GatewayResponse {
-                        outcome: Outcome::Quota,
-                        body: GatewayBody::None,
-                    },
-                    Vec::new(),
-                )
-            } else {
-                (
-                    GatewayResponse {
-                        outcome: Outcome::Created,
-                        body: GatewayBody::None,
-                    },
-                    vec![Effect::PutPack {
-                        domain: domain.clone(),
-                        pack,
-                        nonce: config.pack_nonce(),
-                        bytes: request.body.clone(),
-                        index,
-                    }],
-                )
-            }
-        }
+        );
     }
-}
-
-fn condition_expected(
-    current: Option<&RefRecord>,
-    condition: Condition,
-) -> Option<Option<RefRecord>> {
-    match condition {
-        Condition::IfNoneMatchStar => Some(None),
-        Condition::IfMatch(seq) => match current {
-            Some(record) if record.seq == seq => Some(Some(record.clone())),
-            _ => None,
+    if request.body.len() > config.room() {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Quota,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    (
+        GatewayResponse {
+            outcome: Outcome::Created,
+            body: GatewayBody::None,
         },
-        Condition::IfNoneMatch(_) => None,
-    }
+        vec![Effect::PutPack {
+            domain: domain.clone(),
+            pack,
+            nonce,
+            bytes: request.body.clone(),
+            index,
+        }],
+    )
 }
 
-fn token_fence(token: &Token, path: &[Vec<u8>]) -> Option<u64> {
-    for link in &token.links {
-        for caveat in &link.block.caveats {
-            if let Caveat::Epoch { name, value } = caveat
-                && name.as_slice() == path
-            {
-                return Some(*value);
-            }
-        }
-    }
-    None
-}
-
-fn computes_descends<C: GatewayConfig>(
+#[allow(clippy::too_many_arguments)]
+fn wal_append_checks_ok<C: GatewayConfig>(
     config: &C,
-    current: Option<&RefRecord>,
-    new: &RefRecord,
-) -> bool {
-    match (current, &new.target) {
-        (Some(old), RefTarget::Commit(new_id)) => match &old.target {
-            RefTarget::Commit(old_id) => config.descends(new_id, old_id),
-            RefTarget::Deleted => false,
-        },
-        _ => false,
-    }
-}
-
-fn target_closed<R: GatewayReader>(
-    reader: &R,
     readable: &[Domain],
-    masked_store: &GatewayStore,
+    store: &GatewayStore,
+    backing: Option<&GatewayStore>,
+    shelf: &GatewayShelf,
+    proof: &Proof,
+    request: &GatewayRequest,
+    route: &Route,
     domain: &Domain,
-    target: &RefTarget,
+    writer: &[u8],
+    pulled: &PulledSegment,
 ) -> bool {
-    match target {
-        RefTarget::Deleted => true,
-        RefTarget::Commit(id) => {
-            let live_store = masked_store.to_domain_store(true);
-            matches!(
-                observe(
-                    |obj| reader.children(obj),
-                    readable,
-                    &live_store,
+    let seg = &pulled.segment;
+    let chain_ok = match shelf.catalog.wal_next_expected(writer) {
+        Some((exp_seq, exp_prev)) => {
+            seg.header.seq == exp_seq && seg.header.prev_wal_hash == exp_prev
+        }
+        None => false,
+    };
+    if !chain_ok {
+        return false;
+    }
+
+    let delta_packs_ok = seg.header.delta_packs.iter().all(|(dp_id, dp_nonce)| {
+        let Ok(nonce_arr) =
+            <[u8; terrane_format::keys::NONCE_BYTES]>::try_from(dp_nonce.as_slice())
+        else {
+            return false;
+        };
+        shelf
+            .find_live_wal_pack_exact(writer, dp_id, &nonce_arr)
+            .is_some()
+    });
+    if !delta_packs_ok {
+        return false;
+    }
+
+    let envelope = request.envelope(proof);
+    let auth_scheme = WireScheme::new(|k, m, s| config.verify_signature(k, m, s), &envelope);
+    let mut live_store = None;
+    let publish_readable = [domain.clone(), Domain::Public];
+    for ae in attribute_segment(pulled) {
+        if ae.entry.kind == EntryKind::Live {
+            let Ok(rec) = record_of_attributed(&auth_scheme, &ae) else {
+                return false;
+            };
+            if let Some(root) = config.closure_of(&rec) {
+                let ds = live_store.get_or_insert_with(|| {
+                    let visible = store.masked_for_route(readable, route);
+                    let visible_backing = backing.map(|b| b.masked_for_route(readable, route));
+                    let resolved = visible.resolve_shelves(visible_backing.as_ref());
+                    resolved.to_domain_store(true)
+                });
+                if observe(
+                    |id| config.children(id),
+                    &publish_readable,
+                    ds,
                     &Query::Publish {
                         domain: domain.clone(),
-                        commit: *id,
+                        target: root,
                     },
-                ),
-                Answer::Accepted(true)
-            )
+                ) != Answer::Accepted(true)
+                {
+                    return false;
+                }
+            }
         }
     }
+    true
 }
 
-fn conflicted_response(
-    masked_store: &GatewayStore,
-    now: u64,
-    token: &Token,
-    domain: &Domain,
-    name: &RefName,
-    current: Option<&RefRecord>,
-) -> GatewayResponse {
-    if token.scope().permits(
-        now,
-        |d, p| masked_store.epoch_of_path(d, p),
-        &AuthzRequest {
-            domain: domain.clone(),
-            ref_name: Some(ref_path(name)),
-            verb: Verb::Read,
-        },
-    ) {
-        GatewayResponse {
-            outcome: Outcome::Conflict(current.cloned()),
-            body: GatewayBody::None,
-        }
-    } else {
-        GatewayResponse::absent()
-    }
-}
-
-pub(super) fn serve_ref_put<C: GatewayConfig>(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn serve_wal_append<C: GatewayConfig>(
     config: &C,
     readable: &[Domain],
-    masked_store: &GatewayStore,
+    store: &GatewayStore,
+    backing: Option<&GatewayStore>,
     now: u64,
     token: &Token,
+    proof: &Proof,
     request: &GatewayRequest,
-    target: (&Domain, &RefName),
+    route: &Route,
+    domain: &Domain,
+    writer: &[u8],
 ) -> (GatewayResponse, Vec<Effect>) {
-    let (domain, name) = target;
     if !config.writable() {
         return (
             GatewayResponse {
@@ -474,11 +1055,7 @@ pub(super) fn serve_ref_put<C: GatewayConfig>(
             Vec::new(),
         );
     }
-
-    let Some(condition) = Condition::parse_ref_put(
-        request.if_match.as_deref(),
-        request.if_none_match.as_deref(),
-    ) else {
+    if Condition::parse(request.if_none_match.as_deref()) != Some(Condition::Create) {
         return (
             GatewayResponse {
                 outcome: Outcome::PreconditionRequired,
@@ -486,9 +1063,17 @@ pub(super) fn serve_ref_put<C: GatewayConfig>(
             },
             Vec::new(),
         );
-    };
-
-    let Ok(new_record) = decode_ref_record(&request.body) else {
+    }
+    if request.body.len() > config.budget().max_segment_bytes {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Invalid,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    let Ok(seg) = WalSegment::decode(&request.body) else {
         return (
             GatewayResponse {
                 outcome: Outcome::Invalid,
@@ -497,40 +1082,40 @@ pub(super) fn serve_ref_put<C: GatewayConfig>(
             Vec::new(),
         );
     };
-
-    let current = masked_store.get_shelf(domain).and_then(|s| s.record(name));
-    let path = ref_path(name);
-
-    let Some(expected) = condition_expected(current, condition) else {
+    if !within_budget(config.budget(), &seg) {
         return (
-            conflicted_response(masked_store, now, token, domain, name, current),
+            GatewayResponse {
+                outcome: Outcome::Invalid,
+                body: GatewayBody::None,
+            },
             Vec::new(),
         );
+    }
+
+    let envelope = request.envelope(proof);
+    let auth_scheme = WireScheme::new(|k, m, s| config.verify_signature(k, m, s), &envelope);
+    let sig_scheme = ReaderSigScheme(config);
+    let seq = seg.header.seq;
+    let pulled = PulledSegment {
+        segment: seg,
+        key_seq: seq,
+        server_created_at: now,
     };
 
-    if epoch_of(current) < new_record.epoch
-        && !token.scope().permits(
-            now,
-            |d, p| masked_store.epoch_of_path(d, p),
-            &AuthzRequest {
-                domain: domain.clone(),
-                ref_name: Some(path.clone()),
-                verb: Verb::Admin,
-            },
+    if &pulled.segment.header.domain != domain
+        || pulled.segment.header.writer_id.as_slice() != writer
+        || &pulled.segment.header.token != token
+        || pulled.segment.header.signer.as_slice() != token.holder()
+        || !validate_segment(
+            &sig_scheme,
+            &auth_scheme,
+            config.issuers(),
+            config.budget(),
+            config.catalog_id(),
+            domain,
+            &pulled,
         )
     {
-        return (GatewayResponse::absent(), Vec::new());
-    }
-
-    if !target_closed(config, readable, masked_store, domain, &new_record.target) {
-        return (GatewayResponse::absent(), Vec::new());
-    }
-
-    // Commit target validity is checked strictly AFTER closure so callers
-    // cannot probe objects outside their readable domains.
-    if let RefTarget::Commit(commit_id) = new_record.target
-        && !config.commit_valid(&commit_id)
-    {
         return (
             GatewayResponse {
                 outcome: Outcome::Invalid,
@@ -540,56 +1125,290 @@ pub(super) fn serve_ref_put<C: GatewayConfig>(
         );
     }
 
-    let write = RefWrite {
-        name: name.clone(),
-        expected: expected.clone(),
-        new: new_record.clone(),
-        fence: token_fence(token, &path),
-        descends: computes_descends(config, current, &new_record),
-        now,
+    let shelf = store.effective_write_shelf(backing, readable, domain, Some(writer));
+    if shelf.catalog.wal_slot_occupied(writer, seq) {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Conflict,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    if !wal_append_checks_ok(
+        config, readable, store, backing, &shelf, proof, request, route, domain, writer, &pulled,
+    ) {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Invalid,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    if request.body.len() > config.room() {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Quota,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+
+    (
+        GatewayResponse {
+            outcome: Outcome::Created,
+            body: GatewayBody::None,
+        },
+        vec![Effect::PutWal {
+            domain: domain.clone(),
+            writer: writer.to_vec(),
+            seq,
+            bytes: request.body.clone(),
+            segment: pulled.segment,
+        }],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn serve_wal_pack_put<C: GatewayConfig>(
+    config: &C,
+    readable: &[Domain],
+    store: &GatewayStore,
+    backing: Option<&GatewayStore>,
+    _now: u64,
+    token: &Token,
+    request: &GatewayRequest,
+    domain: &Domain,
+    writer: &[u8],
+    pack: Digest,
+) -> (GatewayResponse, Vec<Effect>) {
+    if !config.writable() {
+        return (
+            GatewayResponse {
+                outcome: Outcome::ReadOnly,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    if !token
+        .root
+        .claims
+        .iter()
+        .any(|(k, v)| k.as_slice() == WRITER_ID_CLAIM_KEY && v.as_slice() == writer)
+    {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Invalid,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    if request.body.len() > config.max_pack() {
+        return (
+            GatewayResponse {
+                outcome: Outcome::TooLarge,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    let Ok(index) = PackVerifier::verify(pack, &request.body, config.codec()) else {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Invalid,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
     };
 
-    match check_ref_write(config.timing().delay, current, &write) {
-        RefOutcome::Written => {
-            let commit_stamp = match new_record.target {
-                RefTarget::Commit(id) => Some(config.stamp(&id)),
-                RefTarget::Deleted => None,
-            };
-            let log_entry = LogEntry {
-                record: new_record.clone(),
-                commit: commit_stamp,
-            };
-            let outcome = if current.is_some() {
-                Outcome::Ok
-            } else {
-                Outcome::Created
-            };
-            (
-                GatewayResponse {
-                    outcome,
-                    body: GatewayBody::Record(new_record.clone()),
-                },
-                vec![
-                    Effect::SwapRef {
-                        domain: domain.clone(),
-                        name: name.clone(),
-                        expected,
-                        new: new_record,
-                    },
-                    Effect::AppendLog {
-                        domain: domain.clone(),
-                        name: name.clone(),
-                        entry: log_entry,
-                    },
-                ],
-            )
-        }
-        RefOutcome::Conflict => (
-            conflicted_response(masked_store, now, token, domain, name, current),
+    let shelf = store.effective_write_shelf(backing, readable, domain, Some(writer));
+    if let Some((existing_nonce, _)) = shelf.find_live_wal_pack(writer, &pack) {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Ok,
+                body: GatewayBody::WalPackPutResponse(existing_nonce),
+            },
             Vec::new(),
+        );
+    }
+    let nonce = config.pack_nonce();
+    if shelf.wal_pack_tombstoned(writer, &pack, &nonce) {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Pending,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    if request.body.len() > config.room() {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Quota,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    (
+        GatewayResponse {
+            outcome: Outcome::Created,
+            body: GatewayBody::WalPackPutResponse(nonce),
+        },
+        vec![Effect::PutWalPack {
+            domain: domain.clone(),
+            writer: writer.to_vec(),
+            pack,
+            nonce,
+            bytes: request.body.clone(),
+            index,
+        }],
+    )
+}
+
+pub(super) fn serve_endorse<C: GatewayConfig>(
+    config: &C,
+    now: u64,
+    request: &GatewayRequest,
+    domain: &Domain,
+) -> (GatewayResponse, Vec<Effect>) {
+    if !config.writable() {
+        return (
+            GatewayResponse {
+                outcome: Outcome::ReadOnly,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    if request.body.len() > config.room() {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Quota,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    let Ok(e) = Endorsement::decode(&request.body) else {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Invalid,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    };
+    let Ok(preimage) = e.preimage() else {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Invalid,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    };
+    let policy_matches = config.policies().iter().any(|p| {
+        p.label_key == e.label_key
+            && p.label_value == e.label_value
+            && p.authorized_endorsers.iter().any(|k| k == &e.endorser)
+    });
+    if e.is_well_formed()
+        && e.is_live_at(now)
+        && e.target.catalog_id == config.catalog_id()
+        && &e.target.domain == domain
+        && policy_matches
+        && config.verify_sig(&e.endorser, &preimage, &e.signature)
+    {
+        (
+            GatewayResponse {
+                outcome: Outcome::Created,
+                body: GatewayBody::None,
+            },
+            vec![Effect::PutEndorsement {
+                domain: domain.clone(),
+                endorsement: e,
+            }],
+        )
+    } else {
+        (
+            GatewayResponse {
+                outcome: Outcome::Invalid,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        )
+    }
+}
+
+fn validate_recall_request<C: GatewayConfig>(
+    config: &C,
+    now: u64,
+    proof: &Proof,
+    request: &GatewayRequest,
+) -> Option<terrane_catalog::RecallEntry> {
+    let (r, root_opt) = decode_recall_request(&request.body).ok()?;
+    let root_ok = match r.target {
+        RecallTarget::TokenId { .. } => {
+            let root = root_opt.as_ref()?;
+            let envelope = request.envelope(proof);
+            let auth_scheme =
+                WireScheme::new(|k, m, s| config.verify_signature(k, m, s), &envelope);
+            token_recall_covers_root(&auth_scheme, root, &r)
+        }
+        RecallTarget::ContentDigest(_) | RecallTarget::UnsignedPayload(_) => true,
+    };
+    let skew_ok = u128::from(now) <= u128::from(r.recalled_at) + u128::from(MAX_ATTEST_SKEW)
+        && u128::from(r.recalled_at) <= u128::from(now) + u128::from(MAX_ATTEST_SKEW);
+    if r.is_well_formed() && skew_ok && root_ok {
+        Some(r)
+    } else {
+        None
+    }
+}
+
+pub(super) fn serve_recall<C: GatewayConfig>(
+    config: &C,
+    now: u64,
+    proof: &Proof,
+    request: &GatewayRequest,
+    domain: &Domain,
+) -> (GatewayResponse, Vec<Effect>) {
+    if !config.writable() {
+        return (
+            GatewayResponse {
+                outcome: Outcome::ReadOnly,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    if request.body.len() > config.room() {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Quota,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    match validate_recall_request(config, now, proof, request) {
+        Some(entry) => (
+            GatewayResponse {
+                outcome: Outcome::Created,
+                body: GatewayBody::None,
+            },
+            vec![Effect::PutRecall {
+                domain: domain.clone(),
+                entry,
+            }],
         ),
-        RefOutcome::Fenced => (GatewayResponse::absent(), Vec::new()),
-        RefOutcome::BadName | RefOutcome::Invalid => (
+        None => (
             GatewayResponse {
                 outcome: Outcome::Invalid,
                 body: GatewayBody::None,
@@ -599,37 +1418,44 @@ pub(super) fn serve_ref_put<C: GatewayConfig>(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn is_tombstone_recent_handles_u64_max_without_overflow() {
-        let timing = CollectTiming {
-            window: 10,
-            grace: 10,
-            delay: 500,
-            skew: 300,
-            list_lag: 10,
-        };
-        // `u64::MAX + 300` vs `u64::MAX + 500`: saturating_add would falsely
-        // collapse both sides to `u64::MAX` and return `false`.
-        let mark = (
-            Tombstone {
-                epoch: 1,
-                written: u64::MAX,
+pub(super) fn serve_global_recall<C: GatewayConfig>(
+    config: &C,
+    now: u64,
+    proof: &Proof,
+    request: &GatewayRequest,
+) -> (GatewayResponse, Vec<Effect>) {
+    if !config.writable() {
+        return (
+            GatewayResponse {
+                outcome: Outcome::ReadOnly,
+                body: GatewayBody::None,
             },
-            0,
+            Vec::new(),
         );
-        assert!(is_tombstone_recent(timing, u64::MAX, mark));
-
-        // When skew == delay at the same timestamp, `now + skew == since + delay`,
-        // so strict `<` returns `false`.
-        let equal_timing = CollectTiming {
-            delay: 300,
-            skew: 300,
-            ..timing
-        };
-        assert!(!is_tombstone_recent(equal_timing, u64::MAX, mark));
+    }
+    if request.body.len() > config.room() {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Quota,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        );
+    }
+    match validate_recall_request(config, now, proof, request) {
+        Some(entry) => (
+            GatewayResponse {
+                outcome: Outcome::Created,
+                body: GatewayBody::None,
+            },
+            vec![Effect::PutGlobalRecall { entry }],
+        ),
+        None => (
+            GatewayResponse {
+                outcome: Outcome::Invalid,
+                body: GatewayBody::None,
+            },
+            Vec::new(),
+        ),
     }
 }

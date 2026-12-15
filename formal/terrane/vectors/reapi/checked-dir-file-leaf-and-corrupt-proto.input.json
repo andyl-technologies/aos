@@ -1,0 +1,173 @@
+{
+  "tree": {
+    "type": "dir",
+    "entries": [
+      {
+        "name": "cas",
+        "node": {
+          "type": "dir",
+          "entries": [
+            {
+              "name": "sha256",
+              "node": {
+                "type": "dir",
+                "entries": [
+                  {
+                    "name": "aff43685f0b35af330e1770393257f110c01e61f244951749098919a5233ecdb",
+                    "node": {
+                      "type": "file",
+                      "contents": "valid-dir-proto"
+                    }
+                  },
+                  {
+                    "name": "bb51002b2da4ef59362f44babed386106453e46320ae08f62fd570536c6a2f50",
+                    "node": {
+                      "type": "file",
+                      "contents": "corrupt-dir-proto"
+                    }
+                  },
+                  {
+                    "name": "c13a29e06bc8fd082a1b865706f2ce628a0b83eadbcbc8a695541c77791d5824",
+                    "node": {
+                      "type": "file",
+                      "contents": "elf-binary-not-a-directory"
+                    }
+                  },
+                  {
+                    "name": "f78b4cf4b6995655308c3e0f00ce183a84522dc2775a6999eb418ce70c6679cf",
+                    "node": {
+                      "type": "file",
+                      "contents": "valid-dir-missing-leaf"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "treeDepth": 0,
+  "treeOutputs": [
+    {
+      "result": "res-file-leaf",
+      "directBlobs": [],
+      "outputTrees": [
+        {
+          "hash": "aff43685f0b35af330e1770393257f110c01e61f244951749098919a5233ecdb",
+          "size": 15
+        }
+      ]
+    },
+    {
+      "result": "res-corrupt-dir",
+      "directBlobs": [],
+      "outputTrees": [
+        {
+          "hash": "bb51002b2da4ef59362f44babed386106453e46320ae08f62fd570536c6a2f50",
+          "size": 17
+        }
+      ]
+    },
+    {
+      "result": "res-missing-leaf",
+      "directBlobs": [],
+      "outputTrees": [
+        {
+          "hash": "f78b4cf4b6995655308c3e0f00ce183a84522dc2775a6999eb418ce70c6679cf",
+          "size": 22
+        }
+      ]
+    }
+  ],
+  "treeFiles": [
+    {
+      "bytes": "valid-dir-proto",
+      "digests": [
+        {
+          "hash": "c13a29e06bc8fd082a1b865706f2ce628a0b83eadbcbc8a695541c77791d5824",
+          "size": 26
+        }
+      ]
+    },
+    {
+      "bytes": "valid-dir-missing-leaf",
+      "digests": [
+        {
+          "hash": "3ebae1283baf64e37a7994f29ee9439fde7018a3ce2ddfc2e70ddb48eb4fcdac",
+          "size": 18
+        }
+      ]
+    }
+  ],
+  "corruptResults": [
+    "res-corrupt-proto"
+  ],
+  "corruptTrees": [
+    "elf-binary-not-a-directory",
+    "corrupt-dir-proto"
+  ],
+  "requests": [
+    {
+      "call": "updateActionResult",
+      "action": {
+        "hash": "88e7a7617c241f30412b14e4825a94a3c4a4eb7c3692f5b577608414b3bd14bc",
+        "size": 10
+      },
+      "result": "res-file-leaf"
+    },
+    {
+      "call": "getActionResult",
+      "action": {
+        "hash": "88e7a7617c241f30412b14e4825a94a3c4a4eb7c3692f5b577608414b3bd14bc",
+        "size": 10
+      }
+    },
+    {
+      "call": "updateActionResult",
+      "action": {
+        "hash": "d19b2ad12723d2c974657c6df0e2e0926a01f2a8e90430d9aa2be7b005f103d0",
+        "size": 10
+      },
+      "result": "res-corrupt-dir"
+    },
+    {
+      "call": "getActionResult",
+      "action": {
+        "hash": "d19b2ad12723d2c974657c6df0e2e0926a01f2a8e90430d9aa2be7b005f103d0",
+        "size": 10
+      }
+    },
+    {
+      "call": "updateActionResult",
+      "action": {
+        "hash": "1cfba237dac15e7c3b233deecad82ee400c1b8f5edb5d90f0a5579b8d12f8342",
+        "size": 10
+      },
+      "result": "res-corrupt-proto"
+    },
+    {
+      "call": "getActionResult",
+      "action": {
+        "hash": "1cfba237dac15e7c3b233deecad82ee400c1b8f5edb5d90f0a5579b8d12f8342",
+        "size": 10
+      }
+    },
+    {
+      "call": "updateActionResult",
+      "action": {
+        "hash": "4d3afd921f14fdb8ddb4001a271abd518f5ec3a1b27950813ea01d288d590a29",
+        "size": 16
+      },
+      "result": "res-missing-leaf"
+    },
+    {
+      "call": "getActionResult",
+      "action": {
+        "hash": "4d3afd921f14fdb8ddb4001a271abd518f5ec3a1b27950813ea01d288d590a29",
+        "size": 16
+      }
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "dropSeqs": [],
+  "equivocateSeq": 2,
+  "op": "overlayGap",
+  "reloadWatermarkSeq": 1,
+  "staleWatermarkSeq": 0,
+  "totalSegments": 3,
+  "writer": "writer-a"
+}

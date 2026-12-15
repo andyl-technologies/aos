@@ -6,8 +6,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
+use terrane_cbor::{CborValue, encode as cbor_encode};
 use terrane_conformance::{
     ConformanceError, VectorPair, assert_json_eq, discover_vectors, vectors_root,
+};
+use terrane_core::base::Digest;
+use terrane_core::ident::{blake3_xof, file_id, sha256_hash};
+use terrane_format::domain::Domain;
+use terrane_host_ipc::{
+    CacheIpcRequest, CacheIpcResponse, SealerIpcRequest, SealerIpcResponse, cache_socket_path,
+    decode_lease_table, decode_verity_table, encode_lease_table, encode_verity_table,
+    sealer_socket_path,
 };
 use terrane_host_model::cache::{
     CacheOp, CacheState, Entry, Lease, Ledger, Place, Quarantined, apply_cache,
@@ -16,12 +25,13 @@ use terrane_host_model::evict::{
     QueueItem, Queues, items_bytes, plan, plan_preferring, reserve_evicting,
 };
 use terrane_host_model::recover::{
-    Reason, full_audit_fs, full_audit_verdict, missing, recover, recover_fs, removals,
-    sealed_verdict, valid_sealed_hex,
+    Reason, full_audit_fs, full_audit_fs_with_verity, full_audit_verdict,
+    full_audit_verdict_with_verity, missing, recover, recover_fs, recover_fs_with_verity, removals,
+    sealed_verdict, sealed_verdict_with_verity, valid_sealed_hex,
 };
 use terrane_host_model::seal::{
-    Claim, File as SealFile, SEALED_MODE, STAGING_MODE, SealFs, SealOp, run_seal, seal_procedure,
-    sealed_id_hex,
+    Claim, File as SealFile, SEALED_MODE, STAGING_MODE, SealFs, SealOp, fanout, run_seal_with,
+    seal_procedure_with_fan, sealed_id_hex,
 };
 
 const PR7_SUITES: &[&str] = &["seal", "cache", "evict", "reclaim", "recover"];
@@ -188,7 +198,16 @@ fn parse_seal_step(j: &Value) -> Result<Vec<SealOp<String>>, ConformanceError> {
                     .map_err(|_| err_msg("length", "length overflow"))?,
             },
         }]),
-        "fsyncDir" => Ok(vec![SealOp::FsyncDir]),
+        "fsyncDir" => {
+            let fan = if let Some(fanout_str) = j.get("fanout").and_then(Value::as_str) {
+                fanout_str.to_owned()
+            } else if let Some(id_str) = j.get("id").and_then(Value::as_str) {
+                fanout(id_str).to_owned()
+            } else {
+                String::new()
+            };
+            Ok(vec![SealOp::FsyncDir { fan }])
+        }
         "unlink" => Ok(vec![SealOp::Unlink { name }]),
         "crash" => {
             let keep: BTreeSet<String> = string_list(j, "keep")?.into_iter().collect();
@@ -203,7 +222,14 @@ fn parse_seal_step(j: &Value) -> Result<Vec<SealOp<String>>, ConformanceError> {
             let id = req_str(j, "id")?.to_owned();
             let length = usize::try_from(req_u64(j, "length")?)
                 .map_err(|_| err_msg("length", "length overflow"))?;
-            Ok(seal_procedure(name, inode, source, Claim { id, length }))
+            let fan = fanout(&id).to_owned();
+            Ok(seal_procedure_with_fan(
+                name,
+                inode,
+                source,
+                Claim { id, length },
+                fan,
+            ))
         }
         other => Err(err_msg("do", format!("unknown seal step `{other}`"))),
     }
@@ -222,9 +248,31 @@ fn vectors_seal() {
             .get("ids")
             .and_then(Value::as_str)
             .unwrap_or("text");
+        let uses_fanout = ops
+            .iter()
+            .any(|op| matches!(op, SealOp::FsyncDir { fan } if !fan.is_empty()));
+        let fanout_of = |id: &String| -> String {
+            if uses_fanout {
+                fanout(id).to_owned()
+            } else {
+                String::new()
+            }
+        };
         let (final_fs, results) = match ids_mode {
-            "text" => run_seal(&measure_text, SealFs::empty(), &ops),
-            "blake3" => run_seal(&sealed_id_hex, SealFs::empty(), &ops),
+            "text" => run_seal_with(
+                &measure_text,
+                &fanout_of,
+                &|b: &[u8]| file_id(b),
+                SealFs::empty(),
+                &ops,
+            ),
+            "blake3" => run_seal_with(
+                &sealed_id_hex,
+                &fanout_of,
+                &|b: &[u8]| file_id(b),
+                SealFs::empty(),
+                &ops,
+            ),
             other => return Err(err_msg("ids", format!("unknown ids mode `{other}`"))),
         };
 
@@ -310,6 +358,10 @@ fn parse_cache_op(j: &Value) -> Result<CacheOp<String>, ConformanceError> {
         "lease" => Ok(CacheOp::Lease {
             id: req_u64(j, "id")?,
             keys: string_list(j, "keys")?,
+            expiry: req_u64(j, "expiry")?,
+        }),
+        "renewLease" => Ok(CacheOp::RenewLease {
+            lease: req_u64(j, "lease")?,
             expiry: req_u64(j, "expiry")?,
         }),
         "release" => Ok(CacheOp::Release {
@@ -611,21 +663,305 @@ fn removed_json(source: &str, name: Value, reason: Reason) -> Value {
     })
 }
 
+fn symbolic_verity_digest(label: &str) -> Digest {
+    Digest::new(sha256_hash(label.as_bytes()))
+}
+
+fn eval_ipc_and_state_layouts(j: &Value) -> Result<Value, ConformanceError> {
+    let ipc_dir = j
+        .get("ipcDir")
+        .and_then(Value::as_str)
+        .unwrap_or("/run/terrane");
+    let private_domain = j
+        .get("privateDomain")
+        .and_then(Value::as_str)
+        .unwrap_or("corp");
+    let seal_sock = String::from_utf8(sealer_socket_path(ipc_dir.as_bytes()))
+        .map_err(|err| err_msg("ipcAndStateLayouts.sealSock", err.to_string()))?;
+    let pub_sock = String::from_utf8(cache_socket_path(ipc_dir.as_bytes(), &Domain::Public))
+        .map_err(|err| err_msg("ipcAndStateLayouts.pubSock", err.to_string()))?;
+    let priv_sock = String::from_utf8(cache_socket_path(
+        ipc_dir.as_bytes(),
+        &Domain::Private(private_domain.as_bytes().to_vec()),
+    ))
+    .map_err(|err| err_msg("ipcAndStateLayouts.privSock", err.to_string()))?;
+
+    let fid1 = file_id(b"sealed-file-1");
+    let fid2 = file_id(b"sealed-file-2");
+    let verity_raw = blake3_xof(b"fs-verity-sha256", 32);
+    let verity_dig = Digest::try_from(verity_raw.as_slice())
+        .map_err(|_| err_msg("ipcAndStateLayouts", "digest len mismatch"))?;
+
+    let sealer_reqs = [
+        SealerIpcRequest::Seal {
+            file_id: fid1,
+            length: 4096,
+        },
+        SealerIpcRequest::RenameToPending { file_id: fid1 },
+        SealerIpcRequest::UnlinkPending { file_id: fid1 },
+        SealerIpcRequest::SyncRecover { full_audit: false },
+        SealerIpcRequest::SyncRecover { full_audit: true },
+    ];
+    let sealer_reqs_ok = sealer_reqs.iter().all(|r| {
+        r.encode()
+            .ok()
+            .and_then(|bytes| SealerIpcRequest::decode(&bytes).ok())
+            .as_ref()
+            == Some(r)
+    });
+    let sealer_fd_flags: Vec<bool> = sealer_reqs
+        .iter()
+        .map(SealerIpcRequest::passes_fd)
+        .collect();
+
+    let sealer_resps = [
+        SealerIpcResponse::Ok,
+        SealerIpcResponse::Sealed {
+            size: 4096,
+            verity_digest: verity_dig,
+        },
+        SealerIpcResponse::Recovered {
+            sealed_ids: vec![fid1, fid2],
+        },
+        SealerIpcResponse::Err { errno: 13 },
+    ];
+    let sealer_resps_ok = sealer_resps.iter().all(|r| {
+        r.encode()
+            .ok()
+            .and_then(|bytes| SealerIpcResponse::decode(&bytes).ok())
+            .as_ref()
+            == Some(r)
+    });
+
+    let cache_reqs = [
+        CacheIpcRequest::AcquireLease {
+            expiry: 1_700_000_300,
+            keys: vec![fid1, fid2],
+        },
+        CacheIpcRequest::RenewLease {
+            lease_id: 7,
+            new_expiry: 1_700_000_600,
+        },
+        CacheIpcRequest::ReleaseLease { lease_id: 7 },
+        CacheIpcRequest::OpenSealed {
+            lease_id: 7,
+            file_id: fid1,
+        },
+        CacheIpcRequest::CloseHandle { handle_id: 3 },
+        CacheIpcRequest::ReadRange {
+            lease_id: 7,
+            object_id: fid2,
+            offset: 64,
+            length: 128,
+        },
+        CacheIpcRequest::MeasureVerity {
+            lease_id: 7,
+            file_id: fid1,
+        },
+    ];
+    let cache_reqs_ok = cache_reqs.iter().all(|r| {
+        r.encode()
+            .ok()
+            .and_then(|bytes| CacheIpcRequest::decode(&bytes).ok())
+            .as_ref()
+            == Some(r)
+    });
+
+    let cache_resps = [
+        CacheIpcResponse::Ok,
+        CacheIpcResponse::Lease { lease_id: 7 },
+        CacheIpcResponse::Opened { handle_id: 3 },
+        CacheIpcResponse::Data {
+            bytes: b"hello-range".to_vec(),
+        },
+        CacheIpcResponse::Verity { digest: verity_dig },
+        CacheIpcResponse::Err { errno: 2 },
+    ];
+    let cache_resps_ok = cache_resps.iter().all(|r| {
+        r.encode()
+            .ok()
+            .and_then(|bytes| CacheIpcResponse::decode(&bytes).ok())
+            .as_ref()
+            == Some(r)
+    });
+    let cache_resp_fd_flags: Vec<bool> = cache_resps
+        .iter()
+        .map(CacheIpcResponse::passes_fd)
+        .collect();
+
+    let lease_rows = vec![
+        Lease {
+            id: 7,
+            keys: vec![fid1, fid2],
+            expiry: 1_700_000_300,
+            released: false,
+        },
+        Lease {
+            id: 8,
+            keys: vec![fid2],
+            expiry: 1_700_000_900,
+            released: true,
+        },
+    ];
+    let lease_bytes = encode_lease_table(&lease_rows)
+        .map_err(|err| err_msg("ipcAndStateLayouts.lease", err.to_string()))?;
+    let lease_ok = decode_lease_table(&lease_bytes).ok().as_ref() == Some(&lease_rows);
+
+    let dup_lease_rows = vec![
+        Lease {
+            id: 7,
+            keys: vec![fid1],
+            expiry: 1_700_000_300,
+            released: false,
+        },
+        Lease {
+            id: 7,
+            keys: vec![fid2],
+            expiry: 1_700_000_400,
+            released: true,
+        },
+    ];
+    let dup_lease_rejected = match encode_lease_table(&dup_lease_rows) {
+        Ok(bytes) => decode_lease_table(&bytes).is_err(),
+        Err(_) => {
+            // Manually craft duplicate-id CBOR table to verify decode rejects duplicates.
+            let raw = cbor_encode(&CborValue::Array(vec![
+                CborValue::Array(vec![
+                    CborValue::Uint(7),
+                    CborValue::Array(vec![CborValue::Bytes(fid1.as_bytes().to_vec())]),
+                    CborValue::Uint(1_700_000_300),
+                    CborValue::Uint(0),
+                ]),
+                CborValue::Array(vec![
+                    CborValue::Uint(7),
+                    CborValue::Array(vec![CborValue::Bytes(fid2.as_bytes().to_vec())]),
+                    CborValue::Uint(1_700_000_400),
+                    CborValue::Uint(1),
+                ]),
+            ]))
+            .map_err(|err| err_msg("ipcAndStateLayouts.dupLease", err.to_string()))?;
+            decode_lease_table(&raw).is_err()
+        }
+    };
+
+    let verity_rows = vec![(fid1, verity_dig), (fid2, verity_dig)];
+    let verity_bytes = encode_verity_table(&verity_rows)
+        .map_err(|err| err_msg("ipcAndStateLayouts.verity", err.to_string()))?;
+    let verity_ok = decode_verity_table(&verity_bytes).ok().as_ref() == Some(&verity_rows);
+
+    let dup_verity_rows = vec![(fid1, verity_dig), (fid1, fid2)];
+    let dup_verity_rejected = match encode_verity_table(&dup_verity_rows) {
+        Ok(bytes) => decode_verity_table(&bytes).is_err(),
+        Err(_) => {
+            let raw = cbor_encode(&CborValue::Array(vec![
+                CborValue::Array(vec![
+                    CborValue::Bytes(fid1.as_bytes().to_vec()),
+                    CborValue::Bytes(verity_dig.as_bytes().to_vec()),
+                ]),
+                CborValue::Array(vec![
+                    CborValue::Bytes(fid1.as_bytes().to_vec()),
+                    CborValue::Bytes(fid2.as_bytes().to_vec()),
+                ]),
+            ]))
+            .map_err(|err| err_msg("ipcAndStateLayouts.dupVerity", err.to_string()))?;
+            decode_verity_table(&raw).is_err()
+        }
+    };
+
+    let bad_digest_bytes = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Bytes(vec![0x01, 0x02]),
+    ]))
+    .map_err(|err| err_msg("ipcAndStateLayouts.badDigest", err.to_string()))?;
+    let ipc_bad_digest_rejected = SealerIpcRequest::decode(&bad_digest_bytes).is_err();
+
+    let bad_tag_bytes = cbor_encode(&CborValue::Array(vec![CborValue::Uint(99)]))
+        .map_err(|err| err_msg("ipcAndStateLayouts.badTag", err.to_string()))?;
+    let ipc_bad_tag_rejected = CacheIpcRequest::decode(&bad_tag_bytes).is_err();
+
+    let bad_bool_bytes = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(3),
+        CborValue::Uint(2),
+    ]))
+    .map_err(|err| err_msg("ipcAndStateLayouts.badBool", err.to_string()))?;
+    let ipc_bad_bool_rejected = SealerIpcRequest::decode(&bad_bool_bytes).is_err();
+
+    Ok(json!({
+        "sealerSocketPath": seal_sock,
+        "publicCacheSocketPath": pub_sock,
+        "privateCacheSocketPath": priv_sock,
+        "socketsDistinct": seal_sock != pub_sock && seal_sock != priv_sock && pub_sock != priv_sock,
+        "sealerRequestsRoundTrip": sealer_reqs_ok,
+        "sealerRequestPassesFd": sealer_fd_flags,
+        "sealerResponsesRoundTrip": sealer_resps_ok,
+        "cacheRequestsRoundTrip": cache_reqs_ok,
+        "cacheResponsesRoundTrip": cache_resps_ok,
+        "cacheResponsePassesFd": cache_resp_fd_flags,
+        "leaseTableRoundTrip": lease_ok,
+        "leaseTableCborLen": lease_bytes.len(),
+        "leaseDuplicateIdRejected": dup_lease_rejected,
+        "verityTableRoundTrip": verity_ok,
+        "verityTableCborLen": verity_bytes.len(),
+        "verityDuplicateKeyRejected": dup_verity_rejected,
+        "ipcBadDigestRejected": ipc_bad_digest_rejected,
+        "ipcBadTagRejected": ipc_bad_tag_rejected,
+        "ipcBadBoolRejected": ipc_bad_bool_rejected,
+    }))
+}
+
 #[test]
 fn vectors_recover() {
     let count = run_suite("recover", |pair| {
+        if pair.input.get("op").and_then(Value::as_str) == Some("ipcAndStateLayouts") {
+            return eval_ipc_and_state_layouts(&pair.input);
+        }
+
         let mut sealed_inputs = Vec::new();
         for raw in opt_array(&pair.input, "sealed") {
             let id = req_str(raw, "id")?.to_owned();
+            let verity_digest = match raw.get("verityDigest") {
+                Some(Value::String(s)) => Some(symbolic_verity_digest(s)),
+                Some(Value::Null) | None => None,
+                Some(_) => {
+                    return Err(err_msg(
+                        "verityDigest",
+                        "verityDigest must be a string or null",
+                    ));
+                }
+            };
             let file = SealFile {
                 content: req_str(raw, "content")?.as_bytes().to_vec(),
                 writers: raw.get("writers").and_then(Value::as_u64).unwrap_or(0),
                 verity: req_bool(raw, "verity")?,
                 mode: parse_octal_mode(req_str(raw, "mode")?)?,
                 synced: false,
+                cache_group: raw
+                    .get("cacheGroup")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                verity_digest,
             };
             sealed_inputs.push((id, file));
         }
+
+        let expected_verity: Option<BTreeMap<String, Digest>> =
+            match pair.input.get("expectedVerity") {
+                None | Some(Value::Null) => None,
+                Some(Value::Object(map)) => {
+                    let mut parsed = BTreeMap::new();
+                    for (k, v) in map {
+                        let s = v.as_str().ok_or_else(|| {
+                            err_msg(
+                                "expectedVerity",
+                                format!("expectedVerity[{k}] must be a string"),
+                            )
+                        })?;
+                        parsed.insert(k.clone(), symbolic_verity_digest(s));
+                    }
+                    Some(parsed)
+                }
+                Some(_) => return Err(err_msg("expectedVerity", "must be a JSON object")),
+            };
 
         let staging = opt_u64_list(&pair.input, "staging")?;
         let pending = opt_string_list(&pair.input, "pending")?;
@@ -670,6 +1006,8 @@ fn vectors_recover() {
                     verity: false,
                     mode: STAGING_MODE,
                     synced: false,
+                    cache_group: true,
+                    verity_digest: None,
                 },
             );
             fs.staging.entry(name).or_insert(ino);
@@ -684,6 +1022,8 @@ fn vectors_recover() {
                     verity: true,
                     mode: SEALED_MODE,
                     synced: true,
+                    cache_group: true,
+                    verity_digest: None,
                 },
             );
             fs.pending.entry(id.clone()).or_insert(ino);
@@ -704,10 +1044,17 @@ fn vectors_recover() {
             }
         };
 
-        let fs_after = if full_verify {
-            full_audit_fs(&valid_name, &measure_sealed, &fs)
-        } else {
-            recover_fs(&valid_name, &fs)
+        let fs_after = match (&expected_verity, full_verify) {
+            (Some(ev), true) => {
+                let lookup = |id: &String| ev.get(id).copied();
+                full_audit_fs_with_verity(&valid_name, &measure_sealed, &fs, Some(&lookup))
+            }
+            (Some(ev), false) => {
+                let lookup = |id: &String| ev.get(id).copied();
+                recover_fs_with_verity(&valid_name, &fs, Some(&lookup))
+            }
+            (None, true) => full_audit_fs(&valid_name, &measure_sealed, &fs),
+            (None, false) => recover_fs(&valid_name, &fs),
         };
 
         let ids = erase_dups(sealed_inputs.iter().map(|(id, _)| id.clone()).collect());
@@ -773,10 +1120,24 @@ fn vectors_recover() {
         }
         for id in &ids {
             if let Some(&ino) = fs.sealed.get(id) {
-                let reason = if full_verify {
-                    full_audit_verdict(&valid_name, &measure_sealed, &fs, id, ino)
-                } else {
-                    sealed_verdict(&valid_name, &fs, id, ino)
+                let reason = match (&expected_verity, full_verify) {
+                    (Some(ev), true) => {
+                        let lookup = |k: &String| ev.get(k).copied();
+                        full_audit_verdict_with_verity(
+                            &valid_name,
+                            &measure_sealed,
+                            &fs,
+                            id,
+                            ino,
+                            Some(&lookup),
+                        )
+                    }
+                    (Some(ev), false) => {
+                        let lookup = |k: &String| ev.get(k).copied();
+                        sealed_verdict_with_verity(&valid_name, &fs, id, ino, Some(&lookup))
+                    }
+                    (None, true) => full_audit_verdict(&valid_name, &measure_sealed, &fs, id, ino),
+                    (None, false) => sealed_verdict(&valid_name, &fs, id, ino),
                 };
                 if let Some(reason) = reason {
                     removed.push(removed_json("sealed", json!(id), reason));
@@ -815,8 +1176,8 @@ fn vectors_recover() {
         }))
     });
     assert!(
-        count >= 7,
-        "expected at least 7 recover vectors, got {count}"
+        count >= 10,
+        "expected at least 10 recover vectors, got {count}"
     );
 }
 
@@ -831,7 +1192,7 @@ fn pr7_suite_inventory_is_non_empty() {
         total += pairs.len();
     }
     assert_eq!(
-        total, 44,
-        "expected all 44 PR 7 host vectors across 5 suites"
+        total, 49,
+        "expected all 49 PR 7 host vectors across 5 suites"
     );
 }

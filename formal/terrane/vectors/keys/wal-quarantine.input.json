@@ -1,0 +1,10 @@
+{
+  "key": {
+    "type": "wal_quarantine",
+    "domain": {
+      "private": "team-a"
+    },
+    "writer": "writer-ci-1",
+    "seq": 42
+  }
+}

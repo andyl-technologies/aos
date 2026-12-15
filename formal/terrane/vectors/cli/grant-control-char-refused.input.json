@@ -1,0 +1,18 @@
+{
+  "args": [
+    "token",
+    "issue",
+    "--subject",
+    "ci-writer",
+    "--grant",
+    "heads/bad\u0007=read",
+    "--expires",
+    "1900000000",
+    "--holder",
+    "/etc/terrane/holder.pub",
+    "--key",
+    "/etc/terrane/issuer.sec",
+    "--output",
+    "/etc/terrane/writer.tok"
+  ]
+}

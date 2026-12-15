@@ -87,6 +87,17 @@ pub const fn max_decompressed(kind: Kind) -> usize {
     }
 }
 
+/// Maximum permitted stored frame payload length for `(codec, kind)`
+/// (`Terrane.Format.Pack.maxStored`).
+#[must_use]
+pub const fn max_stored(codec: PackCodec, kind: Kind) -> u64 {
+    let base = max_decompressed(kind) as u64;
+    match codec {
+        PackCodec::Raw => base,
+        PackCodec::Zstd => base + 65_536,
+    }
+}
+
 /// Partition flag carried in a pack's 8-byte header (`Terrane.Format.Pack.Flag`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PackFlag {
@@ -443,6 +454,42 @@ impl PackBuilder {
     }
 }
 
+/// Zero-copy borrowed view of one framed object body inside a raw pack slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BorrowedFrame<'a> {
+    /// Object kind (`Chunk`, `Manifest`, `Node`, or `Commit`).
+    pub kind: Kind,
+    /// Domain-separated BLAKE3 identifier of the decoded bytes under `kind`.
+    pub id: Digest,
+    /// Wire codec used to encode `stored`.
+    pub codec: PackCodec,
+    /// Borrowed encoded payload bytes stored in the pack frame.
+    pub stored: &'a [u8],
+}
+
+impl BorrowedFrame<'_> {
+    /// Returns the 33-byte `(kind_byte, id)` sort key used to order frames and
+    /// index rows, or `None` if `kind` is not storable.
+    #[must_use]
+    pub fn sort_key(&self) -> Option<[u8; 33]> {
+        let mut key = [0u8; 33];
+        key[0] = kind_byte(self.kind)?;
+        key[1..].copy_from_slice(self.id.as_bytes());
+        Some(key)
+    }
+
+    /// Allocates an owned [`PackBody`] cloning `self.stored`.
+    #[must_use]
+    pub fn to_owned_body(&self) -> PackBody {
+        PackBody {
+            kind: self.kind,
+            id: self.id,
+            codec: self.codec,
+            stored: self.stored.to_vec(),
+        }
+    }
+}
+
 /// Stateless parser and structural validator for raw pack bytes
 /// (`Terrane.Format.Pack.{scan, scanRefusal}`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -458,10 +505,11 @@ impl PackScanner {
         PackFlag::from_byte(pack[7])
     }
 
-    /// Reads one frame from the start of `bytes`, returning the parsed
-    /// [`PackBody`] and the remaining unread suffix.
+    /// Reads one zero-copy [`BorrowedFrame`] from the start of `bytes`,
+    /// returning the borrowed frame and the remaining unread suffix without
+    /// allocating payload storage.
     #[must_use]
-    pub fn read_frame(bytes: &[u8]) -> Option<(PackBody, &[u8])> {
+    pub fn read_frame_borrowed(bytes: &[u8]) -> Option<(BorrowedFrame<'_>, &[u8])> {
         if bytes.len() < FRAME_HEADER_SIZE {
             return None;
         }
@@ -473,10 +521,10 @@ impl PackScanner {
         if payload_end > bytes.len() {
             return None;
         }
-        let stored = bytes[FRAME_HEADER_SIZE..payload_end].to_vec();
+        let stored = &bytes[FRAME_HEADER_SIZE..payload_end];
         let rest = &bytes[payload_end..];
         Some((
-            PackBody {
+            BorrowedFrame {
                 kind,
                 id,
                 codec,
@@ -486,19 +534,52 @@ impl PackScanner {
         ))
     }
 
-    /// Reads all frames following the 8-byte header until the exact end of `pack`.
-    fn read_all_frames(pack: &[u8]) -> Option<Vec<PackBody>> {
-        if pack.len() < PACK_HEADER_SIZE {
-            return None;
-        }
+    /// Reads one frame from the start of `bytes`, returning the owned
+    /// [`PackBody`] and the remaining unread suffix.
+    #[must_use]
+    pub fn read_frame(bytes: &[u8]) -> Option<(PackBody, &[u8])> {
+        let (frame, rest) = Self::read_frame_borrowed(bytes)?;
+        Some((frame.to_owned_body(), rest))
+    }
+
+    /// Scans `pack` bytes into strictly ordered zero-copy [`BorrowedFrame`]s
+    /// without cloning frame payloads, returning the exact [`PackRefusal`]
+    /// specified by `Terrane.Format.Pack.scanRefusal` on failure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PackRefusal::Malformed`], [`PackRefusal::Mixed`], or
+    /// [`PackRefusal::Unordered`] in specification priority order.
+    pub fn scan_borrowed(pack: &[u8]) -> Result<Vec<BorrowedFrame<'_>>, PackRefusal> {
+        let flag = Self::read_flag(pack).ok_or(PackRefusal::Malformed)?;
         let mut rest = &pack[PACK_HEADER_SIZE..];
-        let mut bodies = Vec::new();
+        let mut frames = Vec::new();
         while !rest.is_empty() {
-            let (body, next) = Self::read_frame(rest)?;
-            bodies.push(body);
+            let (frame, next) = Self::read_frame_borrowed(rest).ok_or(PackRefusal::Malformed)?;
+            frames.push(frame);
             rest = next;
         }
-        Some(bodies)
+
+        if !frames.iter().all(|f| PackFlag::of_kind(f.kind) == flag) {
+            return Err(PackRefusal::Mixed);
+        }
+
+        let mut prev_key: Option<[u8; 33]> = None;
+        for frame in &frames {
+            let key = frame.sort_key().ok_or(PackRefusal::Malformed)?;
+            if let Some(prev) = prev_key
+                && key <= prev
+            {
+                return Err(PackRefusal::Unordered);
+            }
+            prev_key = Some(key);
+        }
+
+        if frames.is_empty() || (pack.len() as u64) >= PACK_SIZE_LIMIT {
+            return Err(PackRefusal::Malformed);
+        }
+
+        Ok(frames)
     }
 
     /// Scans `pack` bytes into its strictly ordered [`PackBody`] list
@@ -513,29 +594,8 @@ impl PackScanner {
     /// - [`PackRefusal::Mixed`] if any body's kind disagrees with the header flag.
     /// - [`PackRefusal::Unordered`] if frames are not strictly ascending by `(kind, id)`.
     pub fn scan(pack: &[u8]) -> Result<Vec<PackBody>, PackRefusal> {
-        let flag = Self::read_flag(pack).ok_or(PackRefusal::Malformed)?;
-        let bodies = Self::read_all_frames(pack).ok_or(PackRefusal::Malformed)?;
-
-        if !bodies.iter().all(|b| PackFlag::of_kind(b.kind) == flag) {
-            return Err(PackRefusal::Mixed);
-        }
-
-        let mut prev_key: Option<[u8; 33]> = None;
-        for body in &bodies {
-            let key = body.sort_key().ok_or(PackRefusal::Malformed)?;
-            if let Some(prev) = prev_key
-                && key <= prev
-            {
-                return Err(PackRefusal::Unordered);
-            }
-            prev_key = Some(key);
-        }
-
-        if bodies.is_empty() || (pack.len() as u64) >= PACK_SIZE_LIMIT {
-            return Err(PackRefusal::Malformed);
-        }
-
-        Ok(bodies)
+        let frames = Self::scan_borrowed(pack)?;
+        Ok(frames.iter().map(BorrowedFrame::to_owned_body).collect())
     }
 
     /// Returns the refusal reason for an invalid pack (`Terrane.Format.Pack.scanRefusal`).

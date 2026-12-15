@@ -2,9 +2,10 @@ import Lean.Data.Json
 import Terrane.Format.PackIndex
 import Terrane.Format.KeyListing
 import Terrane.Format.Records
+import Terrane.Wal.Keys
 import Reference.Encoding
 import Reference.Tree
-import Reference.Formats
+import Terrane.Refs
 
 /-!
 # Reference commands: Packs
@@ -242,7 +243,7 @@ def domainToJson : Domains.Domain → Json
 /-- A ref name from its text. The first component must name a kind of ref;
 the rest is kept as written. -/
 def refNameFromJson (j : Json) : Except String Refs.Name := do
-  match Refs.split (utf8 (← j.getStr?)) with
+  match SlashPath.split (utf8 (← j.getStr?)) with
   | first :: path =>
     match Refs.Space.parse first with
     | some space => return ⟨space, path⟩
@@ -253,7 +254,6 @@ def keyFromJson (j : Json) : Except String Keys.Key := do
   let domain := do domainFromJson (← j.getObjVal? "domain")
   let id := do digestFromJson (← j.getObjVal? "id")
   let nonce := do unhex (← j.getObjValAs? String "nonce")
-  let name := do refNameFromJson (← j.getObjVal? "name")
   match ← j.getObjValAs? String "type" with
   | "store" => return .store
   | "probe" => return .probe (← nonce)
@@ -261,8 +261,14 @@ def keyFromJson (j : Json) : Except String Keys.Key := do
   | "pack" => return .pack (← domain) (← id) (← nonce)
   | "index" => return .index (← domain) (← id) (← nonce)
   | "tombstone" => return .tombstone (← domain) (← id) (← nonce)
-  | "ref" => return .ref (← domain) (← name)
-  | "log" => return .log (← domain) (← name) (← j.getObjValAs? Nat "seq")
+  | "wal_tombstone" =>
+    let writer := (← j.getObjValAs? String "writer").toUTF8.toList
+    return .walTombstone (← domain) writer (← id) (← nonce)
+  | "meta_tombstone" => return .metaTombstone (← domain) (← id)
+  | "wal_quarantine" =>
+    let writer := (← j.getObjValAs? String "writer").toUTF8.toList
+    let seq ← j.getObjValAs? Nat "seq"
+    return .walQuarantine (← domain) writer seq
   | other => throw s!"unknown key type: {other}"
 
 def keyToJson : Keys.Key → Json
@@ -278,10 +284,13 @@ def keyToJson : Keys.Key → Json
   | .tombstone d id nonce =>
     Json.mkObj [("type", "tombstone"), ("domain", domainToJson d), ("id", digestToJson id),
       ("nonce", hex nonce)]
-  | .ref d name =>
-    Json.mkObj [("type", "ref"), ("domain", domainToJson d), ("name", ascii name.render)]
-  | .log d name seq =>
-    Json.mkObj [("type", "log"), ("domain", domainToJson d), ("name", ascii name.render),
+  | .walTombstone d writer id nonce =>
+    Json.mkObj [("type", "wal_tombstone"), ("domain", domainToJson d), ("writer", ascii writer),
+      ("id", digestToJson id), ("nonce", hex nonce)]
+  | .metaTombstone d id =>
+    Json.mkObj [("type", "meta_tombstone"), ("domain", domainToJson d), ("id", digestToJson id)]
+  | .walQuarantine d writer seq =>
+    Json.mkObj [("type", "wal_quarantine"), ("domain", domainToJson d), ("writer", ascii writer),
       ("seq", seq)]
 
 def classToJson : Option Store.KeyClass → Json
@@ -290,25 +299,19 @@ def classToJson : Option Store.KeyClass → Json
   | some .tombstone => "tombstone"
   | none => Json.null
 
-/-- The prefix a listing description names, paired with whether the listing
-excludes keys whose remainder after the prefix contains `/` (true for `"logs"`,
-matching `Keys.list_logs` with delimiter `/`). -/
+/-- The prefix a listing description names. -/
 def prefixFromJson (j : Json) : Except String (Bytes × Bool) :=
   match j with
   | .str "trash" => pure (Keys.trashPrefix, false)
+  | .str "wal_trash" => pure (Keys.walTrashPrefix, false)
+  | .str "meta_trash" => pure (Keys.metaTrashPrefix, false)
+  | .str "wal_quarantine" => pure (Keys.walQuarantinePrefix, false)
   | _ =>
-    match j.getObjVal? "domain", j.getObjVal? "refs", j.getObjVal? "packs",
-        j.getObjVal? "logs" with
-    | .ok d, _, _, _ => return (Keys.domainPrefix (← domainFromJson d), false)
-    | _, .ok d, _, _ => return (Keys.refsPrefix (← domainFromJson d), false)
-    | _, _, .ok d, _ => return (Keys.packsPrefix (← domainFromJson d), false)
-    | _, _, _, .ok logs => do
-      let d ← domainFromJson (← logs.getObjVal? "domain")
-      let name ← refNameFromJson (← logs.getObjVal? "name")
-      return (Keys.logsPrefix d name, true)
-    | _, _, _, _ =>
-      throw ("a prefix is \"trash\", {\"domain\": D}, {\"refs\": D}, {\"packs\": D}, " ++
-        "or {\"logs\": {\"domain\": D, \"name\": NAME}}")
+    match j.getObjVal? "domain", j.getObjVal? "packs" with
+    | .ok d, _ => return (Keys.domainPrefix (← domainFromJson d), false)
+    | _, .ok d => return (Keys.packsPrefix (← domainFromJson d), false)
+    | _, _ =>
+      throw "a prefix is \"trash\", \"wal_trash\", \"meta_trash\", \"wal_quarantine\", {\"domain\": D}, or {\"packs\": D}"
 
 /-- `keys`: renders a key, parses a key's text, or lists by prefix.
 
@@ -357,18 +360,6 @@ def leaseFromJson (j : Json) : Except String Records.Lease := do
 def leaseFields (lease : Records.Lease) : List (String × Json) :=
   [("store", hex lease.store), ("holder", nameToJson lease.holder), ("epoch", lease.epoch),
     ("expiry", lease.expiry)]
-
-def logFromJson (j : Json) : Except String Records.LogEntry := do
-  let record ← Reference.Formats.recordFromJson (← j.getObjVal? "record")
-  match optional j "token" with
-  | none => return ⟨record, none⟩
-  | some token => return ⟨record, some (← digestFromJson token, ← j.getObjValAs? Nat "time")⟩
-
-def logToJson (entry : Records.LogEntry) : Json :=
-  Json.mkObj ([("type", Json.str "log"), ("record", Reference.Formats.recordToJson entry.record)] ++
-    match entry.commit with
-    | some (token, time) => [("token", digestToJson token), ("time", toJson time)]
-    | none => [])
 
 /-- The bytes of a record the writer's check accepts, else `null`. -/
 def written {ρ : Type} [DecidableEq ρ] (layout : Layout ρ) (record : ρ) : Json :=
@@ -420,38 +411,66 @@ the given holding may act afterwards under the lease the bucket held before
 the restore (false when it held none). -/
 def records (j : Json) : Except String Json := do
   if let some described := optional j "restore" then
-    let fresh : Records.StoreRecord := ⟨← unhex (← described.getObjValAs? String "fresh")⟩
-    let items ← (← described.getObjValAs? (List Json) "bucket").mapM fun item => do
+    let freshUuid ← unhex (← described.getObjValAs? String "fresh")
+    let rawItems ← (← described.getObjValAs? (List Json) "bucket").mapM fun item => do
       let text ← item.getObjValAs? String "key"
-      match Keys.parse (utf8 text) with
-      | some key => pure (key, ← unhex (← item.getObjValAs? String "hex"))
-      | none => throw s!"not a key: {text}"
-    let empty : Records.Bucket := ⟨fun _ => none, 0, 0⟩
-    let bucket := Records.run empty (items.map fun (key, value) => .create key value)
-    let current ← match bucket.entries .store with
+      let rawKey := utf8 text
+      let val ← unhex (← item.getObjValAs? String "hex")
+      match Keys.parse rawKey with
+      | some key => pure (rawKey, some key, (none : Option Keys.CatalogKey), val)
+      | none =>
+        match Keys.CatalogKey.parse rawKey with
+        | some ck => pure (rawKey, (none : Option Keys.Key), some ck, val)
+        | none =>
+          match Wal.parse rawKey with
+          | some _ => pure (rawKey, (none : Option Keys.Key), (none : Option Keys.CatalogKey), val)
+          | none => throw s!"not a key: {text}"
+    let emptyRaw : Records.RawBucket := ⟨fun _ => none, 0, 0⟩
+    let rawBucket := Records.runRaw emptyRaw (rawItems.map fun (rawKey, _, _, value) => .create rawKey value)
+    let current ← match rawBucket.entries (Keys.render .store) with
       | some entry => pure entry
       | none => throw "the bucket has no STORE"
-    let tombstones := items.filterMap fun (key, _) =>
-      match key with
-      | .tombstone domain id nonce => some (domain, id, nonce)
+    let old ← match Records.decodeStore current.value with
+      | some rec => pure rec
+      | none => throw "the bucket STORE record is invalid"
+    let fresh : Records.StoreRecord := old.forRestore freshUuid
+    let tombstones := rawItems.filterMap fun (_, key?, _, _) =>
+      match key? with
+      | some (.tombstone domain id nonce) => some (domain, id, nonce)
       | _ => none
-    let requests := Records.restore fresh current.tag tombstones
-    let after := Records.run bucket requests
-    let text (key : Keys.Key) : Json := ascii (Keys.render key)
-    let requestJson : Store.Request Keys.Key Bytes → Json
+    let walTombstones := rawItems.filterMap fun (_, key?, _, _) =>
+      match key? with
+      | some (.walTombstone domain writer id nonce) => some (domain, writer, id, nonce)
+      | _ => none
+    let metaTombstones := rawItems.filterMap fun (_, key?, _, _) =>
+      match key? with
+      | some (.metaTombstone domain id) => some (domain, id)
+      | _ => none
+    let walQuarantines := rawItems.filterMap fun (_, key?, _, _) =>
+      match key? with
+      | some (.walQuarantine domain writer seq) => some (domain, writer, seq)
+      | _ => none
+    let compactLeaseDomains := rawItems.filterMap fun (_, _, ck?, _) =>
+      match ck? with
+      | some (.compactLease domain) => some domain
+      | _ => none
+    let requests := Records.restoreRaw fresh current.tag tombstones walTombstones compactLeaseDomains
+      metaTombstones walQuarantines
+    let after := Records.runRaw rawBucket requests
+    let requestJson : Store.Request Bytes Bytes → Json
       | .swap key tag value =>
-        Json.mkObj [("op", "swap"), ("key", text key), ("tag", tag), ("hex", hex value)]
-      | .delete key => Json.mkObj [("op", "delete"), ("key", text key)]
-      | .create key value => Json.mkObj [("op", "create"), ("key", text key), ("hex", hex value)]
-      | .get key => Json.mkObj [("op", "get"), ("key", text key)]
-    let left := items.filterMap fun (key, _) =>
-      (after.entries key).map fun entry => Json.mkObj [("key", text key), ("hex", hex entry.value)]
+        Json.mkObj [("op", "swap"), ("key", ascii key), ("tag", tag), ("hex", hex value)]
+      | .delete key => Json.mkObj [("op", "delete"), ("key", ascii key)]
+      | .create key value => Json.mkObj [("op", "create"), ("key", ascii key), ("hex", hex value)]
+      | .get key => Json.mkObj [("op", "get"), ("key", ascii key)]
+    let left := rawItems.filterMap fun (rawKey, _, _, _) =>
+      (after.entries rawKey).map fun entry => Json.mkObj [("key", ascii rawKey), ("hex", hex entry.value)]
     let holding ← described.getObjVal? "holding"
     let mine : Records.Holding :=
       ⟨← unhex (← holding.getObjValAs? String "store"),
         utf8 (← holding.getObjValAs? String "holder"), ← holding.getObjValAs? Nat "epoch"⟩
     let now ← described.getObjValAs? Nat "now"
-    let permits := match (bucket.entries .lease).bind fun entry =>
+    let permits := match (rawBucket.entries (Keys.render .lease)).bind fun entry =>
         Records.decodeLease entry.value with
       | some lease => lease.permits fresh mine now
       | none => false
@@ -460,15 +479,28 @@ def records (j : Json) : Except String Json := do
   if let some described := optional j "encode" then
     match ← described.getObjValAs? String "type" with
     | "store" =>
-      return written Records.storeLayout ⟨← unhex (← described.getObjValAs? String "uuid")⟩
+      let uuid ← unhex (← described.getObjValAs? String "uuid")
+      let catalogId? ← match optional described "catalogId" with
+        | none => pure none
+        | some v =>
+          if v.isNull then pure none
+          else pure (some (← unhex (← v.getStr?)))
+      return written Records.storeLayout { uuid, catalogId? }
     | "lease" => return written Records.leaseLayout (← leaseFromJson described)
     | "tombstone" =>
       return written Records.tombstoneLayout
         ⟨← described.getObjValAs? Nat "epoch", ← described.getObjValAs? Nat "written"⟩
-    | "log" => return written Records.logLayout (← logFromJson described)
+    | "meta_tombstone" =>
+      return written Records.metaTombstoneLayout
+        ⟨← described.getObjValAs? Nat "epoch", ← described.getObjValAs? Nat "written",
+          utf8 (← described.getObjValAs? String "targetKey")⟩
+    | "wal_quarantine" =>
+      return written Records.walQuarantineLayout
+        ⟨← described.getObjValAs? Nat "epoch", ← described.getObjValAs? Nat "quarantinedAt",
+          utf8 (← described.getObjValAs? String "reason")⟩
     | other => throw s!"unknown record type: {other}"
   if let some described := optional j "collector" then
-    let store : Records.StoreRecord := ⟨← unhex (← described.getObjValAs? String "store")⟩
+    let store : Records.StoreRecord := { uuid := ← unhex (← described.getObjValAs? String "store") }
     let lease ← (optional described "lease").mapM leaseFromJson
     let holding ← described.getObjVal? "holding"
     let mine : Records.Holding :=
@@ -476,15 +508,21 @@ def records (j : Json) : Except String Json := do
         utf8 (← holding.getObjValAs? String "holder"), ← holding.getObjValAs? Nat "epoch"⟩
     let now ← described.getObjValAs? Nat "now"
     let term ← described.getObjValAs? Nat "term"
+    let margin := (optional described "margin").bind (fun m => m.getNat?.toOption)
+      |>.getD Records.defaultLeaseMargin
     let permits := match lease with
-      | some lease => lease.permits store mine now
+      | some lease => lease.permits store mine now margin
       | none => false
     return Json.mkObj [("permits", permits), ("vacant", Records.vacant store now lease),
       ("takeover", Json.mkObj (leaseFields (Records.takeover store mine.holder now term lease)))]
   let bytes ← unhex (← j.getObjValAs? String "decode")
   match ← j.getObjValAs? String "type" with
   | "store" =>
-    return read (fun r => Json.mkObj [("type", "store"), ("uuid", hex r.uuid)])
+    return read (fun r =>
+      let base := [("type", Json.str "store"), ("uuid", Json.str (hex r.uuid))]
+      match r.catalogId? with
+      | none => Json.mkObj base
+      | some cid => Json.mkObj (base ++ [("catalogId", Json.str (hex cid))]))
       (Records.decodeStore bytes)
   | "lease" =>
     return read (fun r => Json.mkObj (("type", Json.str "lease") :: leaseFields r))
@@ -492,7 +530,13 @@ def records (j : Json) : Except String Json := do
   | "tombstone" =>
     return read (fun r => Json.mkObj [("type", "tombstone"), ("epoch", r.epoch),
       ("written", r.written)]) (Records.decodeTombstone bytes)
-  | "log" => return read logToJson (Records.decodeLogEntry bytes)
+  | "meta_tombstone" =>
+    return read (fun r => Json.mkObj [("type", "meta_tombstone"), ("epoch", r.epoch),
+      ("written", r.written), ("targetKey", ascii r.targetKey)]) (Records.decodeMetaTombstone bytes)
+  | "wal_quarantine" =>
+    return read (fun r => Json.mkObj [("type", "wal_quarantine"), ("epoch", r.epoch),
+      ("quarantinedAt", r.quarantinedAt), ("reason", nameToJson r.reason)])
+      (Records.decodeWalQuarantine bytes)
   | other => throw s!"unknown record type: {other}"
 
 /-- The `terrane-model` commands of this area: name and JSON function. -/

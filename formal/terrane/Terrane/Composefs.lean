@@ -33,8 +33,8 @@ SIZE     decimal: a file's size, a link's target length, 0 for a directory
 MODE     octal, type and permission bits: 100444 or 100555 for a file,
          120777 for a link, 40555 for a directory
 NLINK    decimal link count
-UID      0
-GID      0
+UID      0 by default, or mapped host buildUid for userns copy-up
+GID      0 by default, or mapped host buildGid for userns copy-up
 RDEV     0
 MTIME    1.0
 PAYLOAD  a file: "aa/<64 hex>", the sealed file's path relative to the
@@ -387,10 +387,13 @@ structure Line where
   digest : Option Bytes
 
 /-- The line of a node. `sealing` gives a file's sealed-file id and `verity`
-the fs-verity digest of the sealed file with an id. -/
-def line (sealing : ContentRef → Digest) (verity : Digest → Bytes) (path : Path) (node : Node) : Line :=
+the fs-verity digest of the sealed file with an id. Optional `uid` and `gid`
+default to `0` (`Mount.attr`); passing mapped host `(buildUid, buildGid)` emits
+composefs lines whose lower-layer inodes satisfy `Mount.UsernsMap.canCopyUp`. -/
+def line (sealing : ContentRef → Digest) (verity : Digest → Bytes) (path : Path) (node : Node)
+    (uid : Nat := 0) (gid : Nat := 0) : Line :=
   { path := path
-    attr := Mount.attr node
+    attr := if uid = 0 ∧ gid = 0 then Mount.attr node else { Mount.attr node with uid := uid, gid := gid }
     payload :=
       match node with
       | .file _ size content => if size = 0 then none else some (payloadPath (sealing content))
@@ -401,10 +404,37 @@ def line (sealing : ContentRef → Digest) (verity : Digest → Bytes) (path : P
       | .file _ size content => if size = 0 then none else some (Ident.hexEncode (verity (sealing content)))
       | _ => none }
 
-/-- A line carries its node's attributes. -/
+/-- A line with default ownership (`0`, `0`) carries its node's read-only
+attributes. -/
 theorem line_attr (sealing : ContentRef → Digest) (verity : Digest → Bytes) (path : Path) (node : Node) :
     (line sealing verity path node).attr = Mount.attr node :=
   rfl
+
+/-- A line built with explicit owner `(uid, gid)` reports `attr.uid = uid` and
+`attr.gid = gid`. -/
+theorem line_attr_owner (sealing : ContentRef → Digest) (verity : Digest → Bytes) (path : Path)
+    (node : Node) (uid gid : Nat) :
+    (line sealing verity path node uid gid).attr.uid = uid ∧
+      (line sealing verity path node uid gid).attr.gid = gid := by
+  unfold line
+  split
+  · next hZero =>
+    obtain ⟨rfl, rfl⟩ := hZero
+    cases node <;> exact ⟨rfl, rfl⟩
+  · exact ⟨rfl, rfl⟩
+
+/-- Every composefs dump line built with mapped host ownership
+`(buildUid, buildGid)` reports `attr.uid = buildUid` and `attr.gid = buildGid`,
+so Linux 6.x overlayfs copy-up inside a `0 buildUid 1` user namespace
+(`Mount.UsernsMap.mk 0 buildUid 0 buildGid`) succeeds without `-EOVERFLOW`. -/
+theorem mapped_owner_can_copy_up (sealing : ContentRef → Digest) (verity : Digest → Bytes)
+    (path : Path) (node : Node) (buildUid buildGid : Nat) :
+    let entry := line sealing verity path node buildUid buildGid
+    let m := Mount.UsernsMap.mk 0 buildUid 0 buildGid
+    entry.attr.uid = buildUid ∧ entry.attr.gid = buildGid ∧
+      m.canCopyUp entry.attr.uid entry.attr.gid = true := by
+  have ⟨hUid, hGid⟩ := line_attr_owner sealing verity path node buildUid buildGid
+  exact ⟨hUid, hGid, by rw [hUid, hGid]; exact Mount.userns_can_copy_up_mapped_owner buildUid buildGid⟩
 
 /-- The seven numeric fields of a line: size, mode, link count, owner,
 group, device, and time. -/
@@ -560,9 +590,10 @@ def walkEntries : List (Bytes × Node) → List (Path × Node)
 
 end
 
-/-- The lines of a tree, in order. -/
-def lines (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node) : List Line :=
-  (walk tree).map fun item => line sealing verity item.1 item.2
+/-- The lines of a tree, in order. Optional `uid` and `gid` default to `0`. -/
+def lines (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node)
+    (uid : Nat := 0) (gid : Nat := 0) : List Line :=
+  (walk tree).map fun item => line sealing verity item.1 item.2 uid gid
 
 /-- Lines written one after another, each ended by a newline. -/
 def render : List Line → Bytes
@@ -570,10 +601,12 @@ def render : List Line → Bytes
   | entry :: rest => entry.text ++ newline :: render rest
 
 /-- The dump of a tree: the input of `mkcomposefs --from-file`. It is a
-function of the tree, the sealed-file ids, and the fs-verity digests, and of
-nothing else, so equal trees give byte-identical dumps and one image. -/
-def dump (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node) : Bytes :=
-  render (lines sealing verity tree)
+function of the tree, the sealed-file ids, the fs-verity digests, and the
+optional owner `(uid, gid)`, so equal inputs give byte-identical dumps and one
+image. -/
+def dump (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node)
+    (uid : Nat := 0) (gid : Nat := 0) : Bytes :=
+  render (lines sealing verity tree uid gid)
 
 /-- The dump splits at newlines into exactly its lines, followed by the
 empty text after the last newline. -/
@@ -766,16 +799,20 @@ def expressible (tree : Node) : Bool :=
 
 /-- The dump to build the image mount's image from, or nothing when a file
 is not resident with a 32-byte fs-verity digest or the tree has no image.
-The caller then serves the tree with the FUSE mount. -/
-def image (present : Digest → Bool) (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node) :
+Optional `uid` and `gid` default to `0`. The caller then serves the tree with
+the FUSE mount. -/
+def image (present : Digest → Bool) (sealing : ContentRef → Digest) (verity : Digest → Bytes) (tree : Node)
+    (uid : Nat := 0) (gid : Nat := 0) :
     Option Bytes :=
-  if resident present sealing verity tree && expressible tree then some (dump sealing verity tree) else none
+  if resident present sealing verity tree && expressible tree then some (dump sealing verity tree uid gid) else none
 
 /-- An image exists only for a tree whose files are all resident with valid
 32-byte fs-verity digests and which the builder accepts. -/
 theorem image_requires {present : Digest → Bool} {sealing : ContentRef → Digest} {verity : Digest → Bytes}
-    {tree : Node} {text : Bytes} (built : image present sealing verity tree = some text) :
-    resident present sealing verity tree = true ∧ expressible tree = true ∧ text = dump sealing verity tree := by
+    {tree : Node} {uid gid : Nat} {text : Bytes}
+    (built : image present sealing verity tree uid gid = some text) :
+    resident present sealing verity tree = true ∧ expressible tree = true ∧
+      text = dump sealing verity tree uid gid := by
   unfold image at built
   split at built
   · next holds =>
@@ -820,5 +857,78 @@ theorem digest_resident {present : Digest → Bool} {sealing : ContentRef → Di
   have len := (here.resolve_left nonempty).2
   refine ⟨Ident.hexEncode (verity (sealing content)), by simp [line, nonempty], ?_⟩
   rw [length_hexEncode, len]
+
+/-- Under `Tree.ResidentSizeConsistent` against the sealed-file store and
+`resident present sealing verity tree = true` (where `present` witnesses
+presence in `store`), every regular file's composefs dump line agrees with its
+backing file in `store`:
+* when `size = 0`, the dump line has no payload (`none`), requiring no sealed
+  file to exist for empty files;
+* when `size ≠ 0`, `store (sealing content)` holds bytes of length `size` and
+  the dump line's payload is `some (payloadPath (sealing content))`. -/
+theorem line_size_matches_backing_resident {present : Digest → Bool}
+    {sealing : ContentRef → Digest} {store : Digest → Option Bytes}
+    {verity : Digest → Bytes} {tree : Node}
+    (canon : Tree.Canonical tree)
+    (all : resident present sealing verity tree = true)
+    (presentInStore : ∀ id, present id = true → (store id).isSome = true)
+    (consistent : Tree.ResidentSizeConsistent (fun ref => (store (sealing ref)).map List.length) tree)
+    {path : Path} {executable : Bool} {size : Nat} {content : ContentRef}
+    (found : Tree.lookup tree path = some (.file executable size content)) :
+    (size = 0 → (line sealing verity path (.file executable size content)).payload = none) ∧
+    (size ≠ 0 →
+      ∃ bytes, store (sealing content) = some bytes ∧ bytes.length = size ∧
+        (line sealing verity path (.file executable size content)).payload =
+          some (payloadPath (sealing content))) := by
+  constructor
+  · intro hZero
+    subst hZero
+    simp [line]
+  · intro hNe
+    have hMem : (path, Node.file executable size content) ∈ walk tree :=
+      (walk_lookup canon path (.file executable size content)).mpr found
+    have hHere := List.all_eq_true.mp all _ hMem
+    simp only [Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq] at hHere
+    have hPres : present (sealing content) = true := (hHere.resolve_left hNe).1
+    have hSome := presentInStore (sealing content) hPres
+    cases hStore : store (sealing content) with
+    | none => simp [hStore] at hSome
+    | some bytes =>
+      have ok := consistent.lookup found
+      cases ok with
+      | file _ _ _ hSize =>
+        exact ⟨bytes, rfl, hSize bytes.length (by simp [hStore]), by simp [line, hNe]⟩
+
+/-- Under `Tree.SizeConsistent` against the sealed-file store, every regular
+file's composefs dump line agrees with its backing file in `store`:
+* when `size = 0`, the dump line has no payload and `store (sealing content) = some []`;
+* when `size ≠ 0`, `store (sealing content)` holds bytes of length `size` and
+  the dump line's payload is `some (payloadPath (sealing content))`. -/
+theorem line_size_matches_backing {sealing : ContentRef → Digest} {store : Digest → Option Bytes}
+    {verity : Digest → Bytes} {tree : Node}
+    (consistent : Tree.SizeConsistent (fun ref => (store (sealing ref)).map List.length) tree)
+    {path : Path} {executable : Bool} {size : Nat} {content : ContentRef}
+    (found : Tree.lookup tree path = some (.file executable size content)) :
+    (size = 0 →
+      (line sealing verity path (.file executable size content)).payload = none ∧
+        store (sealing content) = some []) ∧
+    (size ≠ 0 →
+      ∃ bytes, store (sealing content) = some bytes ∧ bytes.length = size ∧
+        (line sealing verity path (.file executable size content)).payload =
+          some (payloadPath (sealing content))) := by
+  have ok := consistent.lookup found
+  cases ok with
+  | file _ _ _ hSize =>
+    cases hStore : store (sealing content) with
+    | none => simp [hStore] at hSize
+    | some bytes =>
+      rw [hStore] at hSize
+      simp only [Option.map_some, Option.some.injEq] at hSize
+      constructor
+      · intro hZero
+        subst hZero
+        exact ⟨by simp [line], by rw [List.eq_nil_of_length_eq_zero hSize]⟩
+      · intro hNe
+        exact ⟨bytes, rfl, hSize, by simp [line, hNe]⟩
 
 end Terrane.Composefs

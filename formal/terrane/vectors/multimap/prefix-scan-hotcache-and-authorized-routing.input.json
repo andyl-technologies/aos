@@ -1,0 +1,107 @@
+{
+  "op": "prefixScanAndAuthz",
+  "domain": "public",
+  "now": 1000,
+  "ns": "refs",
+  "keyPrefix": "heads/",
+  "bloomBits": 64,
+  "shardSize": 2,
+  "l1Records": [
+    {
+      "ns": "actions",
+      "key": "v1/arm64",
+      "variant": "v-act-arm64",
+      "content": "c-act-arm64",
+      "metadata": "act-arm64",
+      "attestedAt": 895,
+      "labels": [{"scope": "origin", "key": "builder", "value": "hydra"}]
+    },
+    {
+      "ns": "actions",
+      "key": "v1/linux",
+      "variant": "v-act",
+      "content": "c-act",
+      "metadata": "act-meta",
+      "attestedAt": 900,
+      "labels": [{"scope": "origin", "key": "builder", "value": "hydra"}]
+    },
+    {
+      "ns": "refs",
+      "key": "heads/alpha",
+      "variant": "v-alpha-dev",
+      "content": "c-alpha-dev",
+      "metadata": "alpha-dev",
+      "attestedAt": 910,
+      "labels": [{"scope": "origin", "key": "builder", "value": "dev"}]
+    },
+    {
+      "ns": "refs",
+      "key": "heads/alpha",
+      "variant": "v-alpha-hydra",
+      "content": "c-alpha-hydra",
+      "metadata": "alpha-hydra",
+      "attestedAt": 905,
+      "labels": [{"scope": "origin", "key": "builder", "value": "hydra"}]
+    },
+    {
+      "ns": "refs",
+      "key": "heads/beta",
+      "variant": "v-beta-recalled",
+      "content": "c-beta-bad",
+      "metadata": "beta-recalled",
+      "attestedAt": 920,
+      "labels": [{"scope": "origin", "key": "builder", "value": "hydra"}]
+    },
+    {
+      "ns": "refs",
+      "key": "heads/gamma",
+      "variant": "v-gamma-dev",
+      "content": "c-gamma-dev",
+      "metadata": "gamma-dev",
+      "attestedAt": 930,
+      "labels": [{"scope": "origin", "key": "builder", "value": "dev"}]
+    },
+    {
+      "ns": "refs",
+      "key": "tags/v1.0",
+      "variant": "v-tag-1",
+      "content": "c-tag-1",
+      "metadata": "tag-v1",
+      "attestedAt": 940,
+      "labels": [{"scope": "origin", "key": "builder", "value": "hydra"}]
+    },
+    {
+      "ns": "refs",
+      "key": "tags/v2.0",
+      "variant": "v-tag-2",
+      "content": "c-tag-2",
+      "metadata": "tag-v2",
+      "attestedAt": 945,
+      "labels": [{"scope": "origin", "key": "builder", "value": "hydra"}]
+    }
+  ],
+  "recalls": [
+    {
+      "kind": "content",
+      "target": "c-beta-bad",
+      "reason": "compromised-beta",
+      "recalledAt": 950
+    }
+  ],
+  "tiers": [
+    {
+      "name": "hydra-ci",
+      "priority": 20,
+      "requiredLabels": [{"scope": "origin", "key": "builder", "value": "hydra"}],
+      "allowFallbackOnMiss": true,
+      "allowFallbackOnRecall": false
+    },
+    {
+      "name": "dev-ci",
+      "priority": 10,
+      "requiredLabels": [{"scope": "origin", "key": "builder", "value": "dev"}],
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false
+    }
+  ]
+}

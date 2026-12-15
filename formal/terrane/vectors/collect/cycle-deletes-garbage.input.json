@@ -1,94 +1,88 @@
 {
- "graph": [
-  {
-   "id": "c1",
-   "refs": [
-    "t1"
-   ]
-  },
-  {
-   "id": "t1",
-   "refs": []
-  },
-  {
-   "id": "x",
-   "refs": []
-  },
-  {
-   "id": "c9",
-   "refs": [
-    "t9"
-   ]
-  },
-  {
-   "id": "t9",
-   "refs": []
-  }
- ],
- "timing": {
-  "window": 10,
-  "grace": 100,
-  "delay": 20,
-  "skew": 2,
-  "listLag": 5
- },
- "state": {
-  "now": 200,
-  "lease": 0,
-  "packs": [
-   {
-    "id": "p-live",
-    "members": [
-     "c1",
-     "t1"
-    ],
-    "born": 0,
-    "tombstone": null
-   },
-   {
-    "id": "p-old",
-    "members": [
-     "x"
-    ],
-    "born": 0,
-    "tombstone": null
-   }
+  "graph": [
+    {
+      "id": "c1",
+      "refs": [
+        "t1"
+      ]
+    },
+    {
+      "id": "t1",
+      "refs": []
+    }
   ],
-  "refs": [
-   {
-    "name": "heads/main",
-    "created": 0,
-    "head": "c1"
-   }
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300
+  },
+  "state": {
+    "now": 500,
+    "lease": 1,
+    "packs": [
+      {
+        "id": "live-pack",
+        "members": [
+          "c1",
+          "t1"
+        ],
+        "born": 0,
+        "tombstone": null
+      },
+      {
+        "id": "dead-pack",
+        "members": [
+          "orphan"
+        ],
+        "born": 0,
+        "tombstone": null
+      }
+    ],
+    "manifests": [
+      {
+        "domain": "public",
+        "compactorEpoch": 1,
+        "seq": 1,
+        "objects": [
+          "c1"
+        ],
+        "createdAt": 0
+      }
+    ]
+  },
+  "steps": [
+    {
+      "op": "mark",
+      "epoch": 1
+    },
+    {
+      "op": "tombstonePack",
+      "epoch": 1,
+      "pack": "live-pack"
+    },
+    {
+      "op": "tombstonePack",
+      "epoch": 1,
+      "pack": "dead-pack"
+    },
+    {
+      "op": "deletePack",
+      "epoch": 1,
+      "pack": "dead-pack"
+    },
+    {
+      "op": "tick",
+      "elapsed": 300
+    },
+    {
+      "op": "mark",
+      "epoch": 1
+    },
+    {
+      "op": "deletePack",
+      "epoch": 1,
+      "pack": "dead-pack"
+    }
   ]
- },
- "steps": [
-  {
-   "op": "mark",
-   "epoch": 0
-  },
-  {
-   "op": "tombstone",
-   "epoch": 0,
-   "pack": "p-old"
-  },
-  {
-   "op": "delete",
-   "epoch": 0,
-   "pack": "p-old"
-  },
-  {
-   "op": "tick",
-   "elapsed": 20
-  },
-  {
-   "op": "mark",
-   "epoch": 0
-  },
-  {
-   "op": "delete",
-   "epoch": 0,
-   "pack": "p-old"
-  }
- ]
 }

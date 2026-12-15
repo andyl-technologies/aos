@@ -14,6 +14,7 @@ use terrane_core::base::{Digest, valid_utf8_name};
 use terrane_core::ident::{format_digest, hex_encode};
 use terrane_core::refs::RefName;
 use terrane_format::domain::Domain;
+use terrane_jobs::MAX_JOB_NAME_BYTES;
 use terrane_jobs::runner::{JobCredentials, RunnerError, ShardRunRequest, fold_job, run_shard};
 
 enum RunnerMode {
@@ -92,7 +93,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
             "--token" => token_path = Some(value.to_owned()),
             "--key-file" => key_file = Some(value.to_owned()),
             "--job" => {
-                if !valid_utf8_name(value.as_bytes()) {
+                if !valid_utf8_name(value.as_bytes()) || value.len() > MAX_JOB_NAME_BYTES {
                     return Err(format!("invalid job name: {value}"));
                 }
                 job = Some(value.to_owned());

@@ -1,0 +1,67 @@
+{
+  "lease": 1,
+  "manifests": [
+    {
+      "compactorEpoch": 1,
+      "createdAt": 500,
+      "domain": "public",
+      "objects": [
+        "a"
+      ],
+      "seq": 2
+    },
+    {
+      "compactorEpoch": 1,
+      "createdAt": 0,
+      "domain": "public",
+      "objects": [
+        "a"
+      ],
+      "seq": 1
+    }
+  ],
+  "now": 500,
+  "packs": [
+    {
+      "born": 0,
+      "id": "p1",
+      "members": [
+        "a"
+      ],
+      "tombstone": null
+    }
+  ],
+  "readable": [
+    "a"
+  ],
+  "resolvable": [
+    "a"
+  ],
+  "steps": [
+    {
+      "accepted": true
+    },
+    {
+      "accepted": true
+    },
+    {
+      "accepted": false,
+      "reason": "metaTombstoned"
+    },
+    {
+      "accepted": false,
+      "reason": "staleLease"
+    },
+    {
+      "accepted": true
+    },
+    {
+      "accepted": false,
+      "reason": "metaNotTombstoned"
+    },
+    {
+      "accepted": true
+    }
+  ],
+  "walCount": 0
+}

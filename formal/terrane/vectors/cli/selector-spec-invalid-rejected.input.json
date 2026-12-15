@@ -1,0 +1,9 @@
+{
+  "args": [
+    "status",
+    "--selector",
+    "unstructured-selector",
+    "--store",
+    "https://store.example/"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+ "op": "catalogKeys",
+ "domain": "private:team-a",
+ "seq": 42,
+ "malformedKeys": [
+  "public/manifests/00000000000000000000.manifest",
+  "public/manifests/18446744073709551616.manifest",
+  "public/manifests/00000000000000000000-00000000000000000001.manifest",
+  "public/manifests/00000000000000000001-00000000000000000000.manifest",
+  "public/manifests/18446744073709551616-00000000000000000001.manifest",
+  "public/catalog/hotcache/ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789.cbor",
+  "public/catalog/shards/short.cbor",
+  "public/leases/compact/",
+  "public//leases/compact"
+ ]
+}

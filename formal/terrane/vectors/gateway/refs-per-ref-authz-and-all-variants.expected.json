@@ -1,0 +1,33 @@
+{
+  "status": 200,
+  "remembered": [
+    {
+      "timestamp": 100,
+      "nonce": "ra-1"
+    }
+  ],
+  "outcome": "ok",
+  "effects": [],
+  "detail": null,
+  "bytes": "82865820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5820111111111111111111111111111111111111111111111111111111111111111100185a46686561642d6180865820bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb5820222222222222222222222222222222222222222222222222222222222222222200185c46686561642d6280",
+  "body": {
+    "variants": [
+      {
+        "variantId": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "metadata": "head-a",
+        "labels": [],
+        "kind": "live",
+        "contentId": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+        "attestedAt": 90
+      },
+      {
+        "variantId": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "metadata": "head-b",
+        "labels": [],
+        "kind": "live",
+        "contentId": "blake3:2222222222222222222222222222222222222222222222222222222222222222",
+        "attestedAt": 92
+      }
+    ]
+  }
+}

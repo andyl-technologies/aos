@@ -1,0 +1,19 @@
+{
+  "route": {
+    "route": "catalogScan",
+    "prefix": "abc",
+    "ns": "nix",
+    "limit": 50,
+    "domain": "public",
+    "after": "abd"
+  },
+  "required": {
+    "verb": "read",
+    "ref": "catalog/nix",
+    "domain": "public"
+  },
+  "rendered": {
+    "url": "/v1/public/catalog/nix?prefix=abc&n=50&after=abd",
+    "method": "GET"
+  }
+}
