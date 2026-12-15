@@ -16,21 +16,22 @@ use aos_sandbox_core::helpers::HelperCall;
 use aos_sandbox_core::layout::{Item, Runtime, STATE_ROOT, sandbox_dir, unit};
 use aos_sandbox_core::lifecycle::{Op, Phase};
 use aos_sandbox_core::report::{AuditRecord, Status, observe_phase};
-use aos_sandbox_core::spec::Cache;
+use aos_sandbox_core::spec::{Cache, Target};
 use aos_sandbox_core::text::{parse_number, valid_name};
 use aos_sandbox_core::wire::{WireResult, grant_to_json, parse_grant_json};
 use serde_json::{Value, json};
 
 use crate::ipc::write_json_frame;
 use crate::state::{
-    detect_residue_with_units, list_named_entries, list_sandboxes, write_access_with_mappings,
+    detect_residue_with_units, list_named_entries, list_sandboxes, load_sandbox,
+    write_access_with_mappings,
 };
 use crate::sys::{FileLock, lookup_groupname, lookup_username};
 use crate::terrane_bridge::probe_terrane_health;
 use crate::xfs::get_project_usage;
 
 use super::config_modules::list_config_modules;
-use super::context::{LockMode, RequestCtx};
+use super::context::{CallerOrigin, LockMode, RequestCtx};
 use super::exec::session_registry;
 use super::helpers::run_helper;
 
@@ -94,15 +95,60 @@ pub(crate) async fn handle_list(
     Ok(())
 }
 
+/// Builds a strictly attenuated `limits` payload for a nested sandbox caller
+/// (`CallerOrigin::Sandbox`), exposing only the parent sandbox's own base and
+/// resource envelope with zero host policy internals (no host subnet, roots,
+/// destinations, issuers, signer public keys, or store paths).
+fn attenuated_sandbox_limits_body(parent: &crate::state::LoadedSandbox) -> Value {
+    let max_disk = parent.spec.limits.disk.min(parent.spec.nesting.disk_pool);
+    let internet = parent
+        .spec
+        .network
+        .allow
+        .iter()
+        .any(|rule| matches!(rule.target, Target::Internet));
+    json!({
+        "version": 1,
+        "result": "ok",
+        "capacity": parent.spec.nesting.max_children,
+        "maxDisk": max_disk,
+        "maxMemory": parent.spec.limits.memory,
+        "maxCpu": parent.spec.limits.cpu,
+        "maxTasks": parent.spec.limits.tasks,
+        "bases": [parent.spec.base],
+        "attachRoots": [],
+        "secretRoots": [],
+        "socketRoots": [],
+        "destinations": [],
+        "internet": internet,
+        "hostRegistry": false,
+    })
+}
+
 /// Handles a `limits` request returning host policy limits and Terrane health.
+///
+/// For nested sandbox callers (`CallerOrigin::Sandbox`), returns only the
+/// sanitized parent-attenuated envelope so host policy internals are never
+/// disclosed over `child.sock`.
 pub(crate) fn handle_limits(ctx: &RequestCtx<'_>, stream: &mut UnixStream) {
     let allowed = may_create(&ctx.authz_pol, &ctx.peer);
-    let res = if allowed {
-        WireResult::Decided(Response::Ok)
+    let (res, body) = if !allowed {
+        (
+            WireResult::Decided(Response::Denied),
+            json!({"version": 1, "result": "denied"}),
+        )
+    } else if let CallerOrigin::Sandbox { parent_id } = ctx.origin {
+        match load_sandbox(parent_id).ok().flatten() {
+            Some(parent) => (
+                WireResult::Decided(Response::Ok),
+                attenuated_sandbox_limits_body(&parent),
+            ),
+            None => (
+                WireResult::Decided(Response::Denied),
+                json!({"version": 1, "result": "denied"}),
+            ),
+        }
     } else {
-        WireResult::Decided(Response::Denied)
-    };
-    let body = if allowed {
         let mut obj = ctx
             .policy
             .to_json()
@@ -115,9 +161,7 @@ pub(crate) fn handle_limits(ctx: &RequestCtx<'_>, stream: &mut UnixStream) {
         );
         obj.insert("version".to_string(), json!(1));
         obj.insert("result".to_string(), json!("ok"));
-        Value::Object(obj)
-    } else {
-        json!({"version": 1, "result": "denied"})
+        (WireResult::Decided(Response::Ok), Value::Object(obj))
     };
     ctx.audit_and_send(
         stream,

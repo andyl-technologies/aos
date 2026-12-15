@@ -30,10 +30,16 @@ execution:
 
 - **Host-only global socket.** `/run/aos-sandbox/daemon.sock` unconditionally
   refuses every peer UID in the sandbox UID range (`Sandbox.Authz.sandbox_peer_refused`).
-- **Per-sandbox attenuated socket.** When `spec.nesting.max_depth > 0`,
-  `aos-sandboxd` listens on `/run/aos-sandbox/<P>/child.sock`, bind-mounted into
-  `P` at `/run/host/sandbox.sock`. Caller identity is bound to the listening
-  socket rather than guest-supplied claims.
+- **Per-sandbox attenuated socket (`0700` runtime dir + strict verb allowlist).**
+  Each sandbox's runtime directory `/run/aos-sandbox/<P>` is created with mode
+  `0700` so unprivileged host users cannot traverse or connect to per-sandbox
+  sockets. When `spec.nesting.max_depth > 0`, `aos-sandboxd` listens on
+  `/run/aos-sandbox/<P>/child.sock`, bind-mounted into `P` at
+  `/run/host/sandbox.sock`. Caller identity is bound to the listening socket
+  rather than guest-supplied claims, `SO_PEERCRED` verifies the peer UID lies
+  within `P`'s shifted slot UID range, and `child.sock` enforces a strict
+  nesting verb allowlist (refusing host-only verbs such as `share`, `access`,
+  `repair`, `export`, or host attachment/secret operations).
 - **Monotonic attenuation.** Every child request over `child.sock` is checked
   by `aos_sandbox_core::nesting::check_child_attenuated` (verified by
   `formal/sandbox/Sandbox/Nesting.lean`):
@@ -83,40 +89,61 @@ Build workers and REAPI actions do not need guest `systemd`, `dbus`, or
 (`aos-sandbox-nix-daemon`, `nixbld1..32`, writable `nix-store-upper/`, and
 `nix-store --dump-db | --load-db`):
 
-- **Immutable per-socket `BuildScope`.** Each listener binds a scope
-  `(parent_sandbox_id, domain, closure_paths, session_built, selector_tier)`.
-  Nix worker protocol operations (`IsValidPath`, `QueryPathInfo`,
-  `QueryValidPaths`, `QueryMissing`, `AddToStore*`, `BuildPaths*`,
-  `BuildDerivation`) answer strictly within that scope, returning absent for
-  anything outside it.
-- **Output tainting and host promotion.** Output taint is computed as the
-  lattice join of all input domains (`D_drv <= D_S`); a sandbox that reads
-  `private/<name>` can never publish into `public`. After a worker exits,
-  `promote.rs` scans `<worker>/output` under `openat2(RESOLVE_BENEATH |
+- **Immutable per-socket `BuildScope` and `SO_PEERCRED` slot UID binding.**
+  Each listener binds a scope
+  `(parent_sandbox_id, domain, closure_paths, session_built, selector_tier)`
+  and enforces `--allowed-uid-range <first>:<span` via `SO_PEERCRED` on both
+  `build.sock` and `reapi.sock`, rejecting host UID `0` and any peer outside
+  the owning sandbox's shifted slot UID range. Nix worker protocol operations
+  (`IsValidPath`, `QueryPathInfo`, `QueryValidPaths`, `QueryMissing`,
+  `AddToStore*`, `BuildPaths*`, `BuildDerivation`) answer strictly within that
+  scope, returning absent for anything outside it.
+- **Output tainting, domain-partitioned `.broker-store`, and host promotion.**
+  Output taint is computed as the lattice join of all input domains
+  (`D_drv <= D_S`); a sandbox that reads `private/<name>` can never publish
+  into `public`. Promoted outputs are stored under domain-partitioned
+  `/var/lib/aos-sandbox/.broker-store/<domain>/` so distinct disclosure domains
+  never collide on store paths or leak outputs into `public`. After a worker
+  exits, `promote.rs` scans `<worker>/output` under `openat2(RESOLVE_BENEATH |
   RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`, independently serializes
   canonical NAR bytes, computes `NarHash`, `NarSize`, and allowed `References`,
   verifies FOD `outputHash`, and emits a `terrane-catalog` WAL entry under
   `D_drv`.
-- **Terrane CAS-backed fetch store & live provenance promotion.**
+- **Streaming Terrane CAS-backed fetch store & live provenance promotion.**
   `aos-net-proxy` supports [`TerraneFetchBlobStore`](../../../crates/sandbox/aos-net-proxy/src/terrane_store.rs)
   (`aos.sandbox.netProxy.terraneReapiSocket`), composing a bounded local L1
   `DiskFetchBlobStore` (for streaming staging and `SCM_RIGHTS` read-only FD
-  handoff) with `terraned`'s domain-partitioned REAPI v2 CAS + ActionCache
-  (independently re-verifying SHA-256, SHA-512, and BLAKE3 digests on every L2
-  read). `aos-build-broker` feeds real `BuildScope` reference NAR digests,
+  handoff) with `terraned`'s domain-partitioned REAPI v2 CAS + ActionCache.
+  L2 ByteStream uploads and downloads stream directly to/from temporary files
+  with bounded chunk buffers (avoiding whole-blob heap buffering) and
+  independently re-verify SHA-256, SHA-512, and BLAKE3 digests on every L2
+  read. `aos-build-broker` feeds real `BuildScope` reference NAR digests,
   `selector_tier`, and wall-clock `attested_at` timestamps into
   `promote_output` and emits canonical CBOR `WalEntry` records + verified NAR
   blobs through `TerraneCatalogPublisher` (`TerraneWalCatalogPublisher`).
-- **Live HTTP/2 gRPC REAPI v2 & Bazel RemoteAsset.** `aos-build-broker` serves
-  REAPI v2 (`Capabilities`, `ContentAddressableStorage`, `ActionCache`,
-  `ByteStream`, `Execution`, `Operations`) and `RemoteAsset/FetchBlob`
-  (fail-closed without `checksum.sri`) over `/run/host/reapi.sock`, sharing
-  one `Arc<RwLock<BuildScope>>` with `/run/host/build.sock` and validating
-  every `**/closure.json` entry against `Scope(S)` before running an ephemeral
-  direct-PID-1 child sandbox. `terraned` exposes a domain-partitioned
-  Unix-socket HTTP/2 gRPC REAPI v2 listener (`--reapi-unix-socket`,
-  `aos.terrane.gateway.reapiUnixSocket`) with `:authority` normalization and
-  async WAL micro-batching; `accache` connects directly over
+- **Live HTTP/2 gRPC REAPI v2, default-deny guest `ActionCache` writes, & Bazel RemoteAsset.**
+  `aos-build-broker` serves REAPI v2 (`Capabilities`,
+  `ContentAddressableStorage`, `ActionCache`, `ByteStream`, `Execution`,
+  `Operations`) and `RemoteAsset/FetchBlob` (fail-closed without
+  `checksum.sri`) over `/run/host/reapi.sock`, sharing one
+  `Arc<RwLock<BuildScope>>` with `/run/host/build.sock` and validating every
+  `**/closure.json` entry against `Scope(S)` before running an ephemeral
+  direct-PID-1 child sandbox. Direct guest `ActionCache/UpdateActionResult`
+  writes are denied by default (`PERMISSION_DENIED`) so guests cannot poison
+  broker-verified results or provenance bindings; authoritative `ActionCache`
+  entries are populated by broker-verified `Execution/Execute` (an explicit
+  `--allow-guest-action-cache-write` opt-in isolates guest writes under a
+  sandbox-namespaced key).
+- **Hardened `terraned` REAPI Unix socket.** `terraned` exposes its
+  domain-partitioned Unix-socket HTTP/2 gRPC REAPI v2 listener in a dedicated
+  `2750` subdirectory (`/run/terraned/reapi/reapi.sock`, owned by
+  `terraned:terrane-reapi`, never directly under `/run` so `ProtectSystem=strict`
+  is never weakened by `ReadWritePaths=/run`). The socket defaults to mode
+  `0660` (`--reapi-unix-mode`, world permission bits forbidden) and verifies
+  every peer via `SO_PEERCRED` against `--reapi-unix-allowed-uid` /
+  `--reapi-unix-allowed-gid` (defaulting to root UID `0` and, when enabled,
+  `aos-net-proxy`'s static UID `962`). `terraned` performs `:authority`
+  normalization and async WAL micro-batching; `accache` connects directly over
   `ACCACHE_REAPI_SOCKET`.
 
 ## Host configuration
@@ -124,10 +151,23 @@ Build workers and REAPI actions do not need guest `systemd`, `dbus`, or
 ```nix
 aos.terrane = {
   enable = true;
-  gateway.reapiUnixSocket = "/run/aos-reapi.sock";
+  issuers = ["<64-hex-ed25519-pubkey>"];
+  gateway = {
+    reapiUnixSocket = "/run/terraned/reapi/reapi.sock";
+    reapiUnixMode = "0660";
+    reapiUnixGroup = "terrane-reapi";
+    # Defaults to [0] plus `aos.sandbox.netProxy.uid` when `aos-net-proxy` targets the socket.
+    reapiUnixAllowedUids = [0 962];
+  };
   cache.domains = {
-    public = { projectId = 1001; };
-    "private/team-a" = { projectId = 1002; };
+    public = {
+      domain = "public";
+      projectId = 1001;
+    };
+    private-team-a = {
+      domain = "private/team-a";
+      projectId = 1002;
+    };
   };
 };
 
@@ -135,7 +175,12 @@ aos.sandbox = {
   enable = true;
   buildBroker = {
     enable = true;
+    reapiSocketPath = "/run/terraned/reapi/reapi.sock";
     retireHostNixDaemon = true;
+  };
+  netProxy = {
+    enable = true;
+    terraneReapiSocket = "/run/terraned/reapi/reapi.sock";
   };
 };
 ```
@@ -157,9 +202,17 @@ host daemon (`aos-net-proxy`), removing direct network clients from
      `getsockopt(SOL_SOCKET, SO_MARK)` with zero credentials inside sandboxes,
      looks up the live policy pushed by `aos-sandboxd` over
      `/run/aos-net-proxy/admin.sock`, enforces hostname allowlists + taint +
-     DNS + IP pinning, verifies TLS `ClientHello` SNI == `CONNECT` host before
+     DNS + IP pinning, rejects IP-literal `CONNECT` targets when
+     `requireSniMatch = true`, rejects `https://` targets on plain HTTP
+     `GET`/`HEAD`, verifies TLS `ClientHello` SNI == `CONNECT` host before
      forwarding any payload byte upstream, and kills active tunnels immediately
      on live `aos-sandbox deny` or `stop`.
+   - `aos-net-proxy.service` runs unprivileged (`aos-net-proxy`, UID 962) with
+     `PrivateDevices=yes`, `ProtectProc=invisible`, `MemoryMax` (default 512
+     MiB), `LimitNOFILE` (default 4096), `AF_INET6` gated strictly on
+     `allowIpv6`, and supplementary group membership in `terrane-reapi` when
+     `terraneReapiSocket` is configured (rejecting any socket directly under
+     `/run` or contradictory `mode = "cache-only"` with `connectAllowed = true`).
 2. **Domain-partitioned content-addressed fetch (`/run/aos-net-proxy/fetch.sock`)**:
    - `aos-build-broker` routes `builtin:fetchurl` derivations (and REAPI
      `RemoteAsset/FetchBlob`) to `aos-net-proxy` over host-only `fetch.sock`

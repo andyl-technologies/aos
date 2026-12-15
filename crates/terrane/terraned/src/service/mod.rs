@@ -61,7 +61,10 @@ use self::state::PackLruCache;
 
 pub use self::h2_unix::UnixH2Stream;
 pub use self::http::build_router;
-pub use self::reapi_unix::{bind_reapi_unix_listener, serve_reapi_unix};
+pub use self::reapi_unix::{
+    DEFAULT_REAPI_UNIX_MODE, ReapiUnixPeerPolicy, SANDBOX_UID_BASE_MIN, bind_reapi_unix_listener,
+    serve_reapi_unix, validate_reapi_unix_mode,
+};
 pub use self::state::TerranedState;
 
 /// Dynamic [`ObjectStore`] adapter allowing [`TypedStore`] to wrap `FsStore`,

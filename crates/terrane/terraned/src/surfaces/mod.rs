@@ -486,6 +486,7 @@ impl SurfaceRegistry {
         let mut restored_oci_upload: Option<(String, OciUploadSession)> = None;
         let mut restored_actions_upload: Option<(u64, ActionsUploadSession)> = None;
 
+        let mut resolved_domain = self.policy(surface).domain.clone();
         let mut response = match surface {
             SurfaceId::Nix => self.handle_nix(
                 method,
@@ -505,6 +506,7 @@ impl SurfaceRegistry {
                 auth,
                 &mut writer,
                 &mut restored_reapi_upload,
+                &mut resolved_domain,
             ),
             SurfaceId::Oci => self.handle_oci(
                 method,
@@ -530,8 +532,7 @@ impl SurfaceRegistry {
             ),
         };
 
-        let domain = self.policy(surface).domain.clone();
-        apply_private_cache_control(&mut response, &domain);
+        apply_private_cache_control(&mut response, &resolved_domain);
 
         let state_changed = match surface {
             SurfaceId::Nix => prev_nix_state

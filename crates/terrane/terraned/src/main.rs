@@ -23,8 +23,9 @@ use terrane_store::fs::FsStore;
 use terrane_store::memory::MemoryBucket;
 use terrane_store::s3::{S3Config, S3Credentials, S3Store};
 use terraned::{
-    DynStore, TerranedConfig, TerranedService, bind_reapi_unix_listener, build_router,
-    load_tls_acceptor, serve_reapi_unix,
+    DEFAULT_REAPI_UNIX_MODE, DynStore, ReapiUnixPeerPolicy, TerranedConfig, TerranedService,
+    bind_reapi_unix_listener, build_router, load_tls_acceptor, serve_reapi_unix,
+    validate_reapi_unix_mode,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -87,22 +88,27 @@ fn refresh_interval_secs() -> u64 {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     config_path: String,
     reapi_unix_socket: Option<String>,
     reapi_unix_mode: u32,
+    reapi_unix_allowed_uids: Vec<u32>,
+    reapi_unix_allowed_gids: Vec<u32>,
 }
 
 fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: terraned --config <PATH> [--reapi-unix-socket <PATH>] [--reapi-unix-mode <OCTAL>]"
+            "Usage: terraned --config <PATH> [--reapi-unix-socket <PATH>] [--reapi-unix-mode <OCTAL>] [--reapi-unix-allowed-uid <UID>]... [--reapi-unix-allowed-gid <GID>]..."
         );
         return Ok(None);
     }
     let mut config_path: Option<String> = None;
     let mut reapi_unix_socket: Option<String> = None;
-    let mut reapi_unix_mode: u32 = 0o666;
+    let mut reapi_unix_mode: u32 = DEFAULT_REAPI_UNIX_MODE;
+    let mut reapi_unix_allowed_uids: Vec<u32> = Vec::new();
+    let mut reapi_unix_allowed_gids: Vec<u32> = Vec::new();
     let mut idx = 0;
     while idx < args.len() {
         if let Some(val) = args[idx].strip_prefix("--config=") {
@@ -134,10 +140,41 @@ fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             reapi_unix_mode = u32::from_str_radix(val.trim_start_matches("0o"), 8)
                 .map_err(|_| format!("invalid octal mode for --reapi-unix-mode: {val}"))?;
             idx += 2;
+        } else if let Some(val) = args[idx].strip_prefix("--reapi-unix-allowed-uid=") {
+            let uid = val
+                .parse::<u32>()
+                .map_err(|_| format!("invalid UID for --reapi-unix-allowed-uid: {val}"))?;
+            reapi_unix_allowed_uids.push(uid);
+            idx += 1;
+        } else if args[idx] == "--reapi-unix-allowed-uid" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("missing value for --reapi-unix-allowed-uid".to_owned());
+            };
+            let uid = val
+                .parse::<u32>()
+                .map_err(|_| format!("invalid UID for --reapi-unix-allowed-uid: {val}"))?;
+            reapi_unix_allowed_uids.push(uid);
+            idx += 2;
+        } else if let Some(val) = args[idx].strip_prefix("--reapi-unix-allowed-gid=") {
+            let gid = val
+                .parse::<u32>()
+                .map_err(|_| format!("invalid GID for --reapi-unix-allowed-gid: {val}"))?;
+            reapi_unix_allowed_gids.push(gid);
+            idx += 1;
+        } else if args[idx] == "--reapi-unix-allowed-gid" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("missing value for --reapi-unix-allowed-gid".to_owned());
+            };
+            let gid = val
+                .parse::<u32>()
+                .map_err(|_| format!("invalid GID for --reapi-unix-allowed-gid: {val}"))?;
+            reapi_unix_allowed_gids.push(gid);
+            idx += 2;
         } else {
             return Err(format!("unknown argument: {}", args[idx]));
         }
     }
+    validate_reapi_unix_mode(reapi_unix_mode)?;
     let Some(path) = config_path else {
         return Err("missing required flag --config <PATH>".to_owned());
     };
@@ -145,6 +182,8 @@ fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         config_path: path,
         reapi_unix_socket,
         reapi_unix_mode,
+        reapi_unix_allowed_uids,
+        reapi_unix_allowed_gids,
     }))
 }
 
@@ -528,10 +567,14 @@ async fn main() -> ExitCode {
                     return ExitCode::from(6);
                 }
             };
+        let peer_policy = ReapiUnixPeerPolicy {
+            allowed_uids: cli.reapi_unix_allowed_uids,
+            allowed_gids: cli.reapi_unix_allowed_gids,
+        };
         let unix_app = app.clone();
         let unix_rx = shutdown_tx.subscribe();
         Some(tokio::spawn(async move {
-            serve_reapi_unix(unix_listener, unix_app, unix_rx).await
+            serve_reapi_unix(unix_listener, unix_app, peer_policy, unix_rx).await
         }))
     } else {
         None
@@ -567,4 +610,97 @@ async fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_args(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn cli_args_defaults_reapi_unix_mode_to_0660() {
+        let parsed = parse_cli_args(&to_args(&["--config", "/etc/terrane/config.toml"]))
+            .unwrap_or_else(|e| panic!("parse_cli_args: {e}"))
+            .unwrap_or_else(|| panic!("expected CliArgs"));
+        assert_eq!(parsed.reapi_unix_mode, 0o660);
+        assert!(parsed.reapi_unix_allowed_uids.is_empty());
+        assert!(parsed.reapi_unix_allowed_gids.is_empty());
+    }
+
+    #[test]
+    fn cli_args_rejects_world_accessible_reapi_unix_modes() {
+        for mode in ["0666", "0o664", "662", "0661", "0607", "0777"] {
+            let err = parse_cli_args(&to_args(&[
+                "--config",
+                "/etc/terrane/config.toml",
+                "--reapi-unix-mode",
+                mode,
+            ]));
+            assert!(
+                err.is_err(),
+                "mode {mode} with world bits must be rejected fail-closed"
+            );
+        }
+
+        for mode in ["0660", "0o600", "640"] {
+            let ok = parse_cli_args(&to_args(&[
+                "--config",
+                "/etc/terrane/config.toml",
+                "--reapi-unix-mode",
+                mode,
+            ]));
+            assert!(
+                ok.is_ok(),
+                "mode {mode} without world bits must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_args_parses_repeatable_allowed_uid_and_gid() {
+        let parsed = parse_cli_args(&to_args(&[
+            "--config=/etc/terrane/config.toml",
+            "--reapi-unix-socket",
+            "/run/aos-reapi.sock",
+            "--reapi-unix-mode=0660",
+            "--reapi-unix-allowed-uid",
+            "0",
+            "--reapi-unix-allowed-uid=100",
+            "--reapi-unix-allowed-gid",
+            "200",
+            "--reapi-unix-allowed-gid=300",
+        ]))
+        .unwrap_or_else(|e| panic!("parse_cli_args: {e}"))
+        .unwrap_or_else(|| panic!("expected CliArgs"));
+
+        assert_eq!(
+            parsed.reapi_unix_socket.as_deref(),
+            Some("/run/aos-reapi.sock")
+        );
+        assert_eq!(parsed.reapi_unix_mode, 0o660);
+        assert_eq!(parsed.reapi_unix_allowed_uids, vec![0, 100]);
+        assert_eq!(parsed.reapi_unix_allowed_gids, vec![200, 300]);
+
+        assert!(
+            parse_cli_args(&to_args(&[
+                "--config",
+                "/etc/terrane/config.toml",
+                "--reapi-unix-allowed-uid",
+                "not-a-uid",
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_cli_args(&to_args(&[
+                "--config",
+                "/etc/terrane/config.toml",
+                "--reapi-unix-allowed-gid",
+                "-1",
+            ]))
+            .is_err()
+        );
+    }
 }

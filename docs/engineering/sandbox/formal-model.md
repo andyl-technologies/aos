@@ -85,7 +85,7 @@ lists the rest.
 | `procedure_crash`, `procedure_recovery_converges`, `hostStep_star_safe` | An update interrupted after any action, with any concurrent host steps, leaves a safe host from which a replanned update converges cleanly under further concurrent GC. |
 | `mount_before_dep_unsafe`, `unmount_before_referrer_unsafe`, `dropRoot_before_unmount_unsafe`, `split_realize_root_unsafe` | Constructive necessity counterexamples proving dependency-first mount, referrer-first unmount, unmount-before-dropRoot, and atomic realize+root are each required for safety. |
 | `start_only_mounts` | Starting a sandbox mounts and does nothing else: it registers no root and realizes nothing. |
-| `argv_no_host_nix_daemon` | `Unit.argv` never bind-mounts the host `/nix/var/nix/daemon-socket/socket` into any sandbox. |
+| `argv_no_host_nix_daemon` | `Unit.argv` never bind-mounts host `/nix/store` directly (`--bind-ro=/nix/store`) or the host `nix-daemon` socket; every read-write `--bind` targets only the sandbox's own isolated staging store (`Runtime.store`) or its per-sandbox attenuated sockets (`Runtime.childSocket`, `Runtime.buildSocket`, `Runtime.reapiSocket`). |
 
 **Requests and access**
 
@@ -98,7 +98,8 @@ lists the rest.
 | `fork_owner`, `removed_permanent` | A fork's child is a new sandbox owned by the requesting client with no grants, and a removed identifier is never reused. |
 | `step_inv`, `System.star_inv`, `Observe.star_audit_prefix` | Across any sequence of requests, grant updates, exits, reboots, and foreign journal entries, a sandbox holds a slot iff it is live and the audit trail is strictly append-only. |
 | `Disclosure.listView_agree`, `statusView_agree`, `denied_independent_of_phase`, `firewall_ignores_foreign_owners` | Multi-tenant non-interference: unauthorized sandboxes and foreign owners never influence `list`, `status`, lifecycle error codes, or firewall verdicts. |
-| `Programs.one_audit_writer`, `one_nftables_writer`, `one_store_mounter`, `one_bind_mounter`, `init_confined` | Least-privilege capability separation across all 10 binaries, mechanically verified against the source tree and vector directories. |
+| `Programs.one_audit_writer`, `one_nftables_writer`, `one_secret_reader`, `cli_unprivileged`, `init_confined`, `logs_read_only`, `netProxy_unprivileged_network_only`, `buildBroker_no_external_network` | Least-privilege capability separation across all 12 binaries, mechanically verified against the source tree and vector directories (root helpers are architecturally role-scoped rather than separated by a kernel MAC single-mounter boundary). |
+| `Nesting.child_attenuated_depth_strict`, `child_attenuated_host_authority_free`, `child_attenuated_domain_non_escalating`, `child_attenuated_limits_monotonic`, `global_daemon_still_refuses_sandbox_peers`, `cascadeTeardownOrder_no_ancestor_before_descendant` | Hierarchical nesting enforces strict depth decrease, zero host authority on child sockets, Terrane disclosure-domain monotonicity, resource/network monotonicity, global `daemon.sock` sandbox refusal, and bottom-up cascade teardown. |
 | `start_allowed` | Every running sandbox's spec satisfied the host policy in force at its last start. |
 
 **Lifecycle and recovery**
@@ -280,8 +281,8 @@ runtime implementation must check each with a VM test.
 
 `sandbox-model COMMAND INPUT` reads one JSON input and prints the model's
 answer, computed by the definitions the theorems are about.
-`formal/sandbox/vectors/COMMAND/` holds inputs and the model's answers for
-that command: `NAME.input.json` and `NAME.expected.json`.
+`formal/sandbox/vectors/COMMAND/` holds 282 conformance vectors across 34
+commands covering all 12 binaries: `NAME.input.json` and `NAME.expected.json`.
 
 | Command | Runtime part that must reproduce it | What a vector fixes |
 | --- | --- | --- |
@@ -316,7 +317,9 @@ that command: `NAME.input.json` and `NAME.expected.json`.
 | `layers` | `aos-sbx-rootfs` | Writable layer snapshots, restores, discards, and fork image inheritance. |
 | `secrets` | `aos-sandboxd` | Owner-credential secret resolution, foreign-fork stripping, and unit-scoped lifetime clearing. |
 | `caches` | `aos-sbx-rootfs` | Multi-sandbox isolated cache pool over shared read-only seeds. |
-| `programs` | `tests/formal` | Complete program-to-module-to-command inventory mechanically diffed against the tree. |
+| `nesting` | `aos-sandboxd`, `aos-build-broker` | Monotonic hierarchical nesting attenuation, disclosure-domain non-escalation, strict subtree visibility, and bottom-up cascade teardown. |
+| `net-proxy` | `aos-net-proxy`, `aos-build-broker` | `SO_MARK` attribution encoding/decoding, SSRF IPv4/IPv6 exclusion, hostname/SNI `CONNECT` gating, proxy network attenuation, and domain-scoped CAS/singleflight isolation. |
+| `programs` | `tests/formal` | Complete 12-program-to-module-to-command inventory mechanically diffed against the tree. |
 
 Each command's input and output format is documented above its namespace in
 [`Reference/Abstract.lean`](../../../formal/sandbox/Reference/Abstract.lean),

@@ -440,7 +440,7 @@ fn operation_record_weight(rec: &OperationRecord) -> usize {
     };
     rec.name
         .len()
-        .saturating_add(rec.action_digest.hash_hex.len())
+        .saturating_add(rec.action_digest.hash.len())
         .saturating_add(state_bytes)
 }
 

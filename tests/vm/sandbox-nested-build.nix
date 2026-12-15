@@ -314,6 +314,18 @@ in
       )
       assert [s["name"] for s in parent_list_after["sandboxes"]] == ["child"], parent_list_after
 
+      # Hardening checks (C4): `limits` over `child.sock` returns only parent's
+      # attenuated envelope (no host subnet/roots/terrane internals), and
+      # post-create escalation via `allow` / `share` is rejected.
+      parent_limits = json.loads(
+          run_as("alice", f"aos-sandbox exec parent -- {AOS_SANDBOX_PKG}/bin/aos-sandbox limits --json")
+      )
+      assert parent_limits["bases"] == [SANDBOX_BASE], parent_limits
+      assert "subnet" not in parent_limits and "terrane" not in parent_limits, parent_limits
+      assert parent_limits["attachRoots"] == [] and parent_limits["secretRoots"] == [], parent_limits
+      fail_as("alice", f"aos-sandbox exec parent -- {AOS_SANDBOX_PKG}/bin/aos-sandbox allow child internet")
+      fail_as("alice", f"aos-sandbox exec parent -- {AOS_SANDBOX_PKG}/bin/aos-sandbox share child bob:operator")
+
       # 6. Inside the NESTED sandbox `child`, run a REAL multi-derivation `nix-build`
       #    talking to `/run/host/build.sock` (`aos-build-broker`), which spawns real
       #    ephemeral direct-PID-1 child build sandboxes, promotes outputs via `openat2`,

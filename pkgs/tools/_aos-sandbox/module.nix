@@ -159,6 +159,11 @@
 
   netProxyNeedsHostNetwork = cfg.netProxy.connectAllowed || cfg.netProxy.mode != "cache-only";
 
+  netProxyReapiGroup =
+    if (options.aos ? terrane) && config.aos.terrane.enable
+    then config.aos.terrane.gateway.reapiUnixGroup
+    else "terrane-reapi";
+
   netProxyEgressConfig =
     if cfg.netProxy.mode == "cache-only"
     then {mode = "cache-only";}
@@ -204,7 +209,7 @@
     };
     resource_control_delegation = false;
     resource_control_access = "read-only";
-    device_access_scope = "shared";
+    device_access_scope = "private";
     host_clock_mutation = false;
     host_name_mutation = false;
     operating_system_log_access = false;
@@ -215,11 +220,11 @@
     remove_interprocess_communication = false;
     isolation_domains = [];
     isolation_domain_creation = "denied";
-    network_families = ["ipv4" "ipv6" "local"];
+    network_families = ["ipv4"] ++ lib.optional cfg.netProxy.allowIpv6 "ipv6" ++ ["local"];
     memory_pressure_adjustment = 0;
     permit_realtime = false;
     permit_elevated_file_identity = false;
-    process_visibility = "all";
+    process_visibility = "self";
     operation_architectures = [];
     operation_allow = [];
     operation_deny = [];
@@ -236,7 +241,7 @@
       if netProxyNeedsHostNetwork
       then "host"
       else "private";
-    process_visibility = "host";
+    process_visibility = "private";
     termination_scope = "all-processes";
     temporary_directory = "private";
     devices = [];
@@ -422,6 +427,21 @@ in {
             in
               base != "" && builtins.elem base cfg.bases) (builtins.attrNames enabledSandboxes);
             message = "every declarative aos.sandbox.sandboxes.<name>.base must be non-empty and listed in aos.sandbox.bases";
+          }
+          {
+            assertion =
+              cfg.netProxy.terraneReapiSocket
+              == null
+              || builtins.dirOf cfg.netProxy.terraneReapiSocket != "/run";
+            message = "aos.sandbox.netProxy.terraneReapiSocket must live in a dedicated subdirectory (e.g. /run/terraned/reapi/reapi.sock), not directly under /run, because mounting /run read-write defeats ProtectSystem=strict";
+          }
+          {
+            assertion = !(cfg.netProxy.enable && cfg.netProxy.mode == "cache-only" && cfg.netProxy.connectAllowed);
+            message = "aos.sandbox.netProxy.connectAllowed cannot be true when aos.sandbox.netProxy.mode = \"cache-only\"";
+          }
+          {
+            assertion = !cfg.netProxy.enable || (cfg.netProxy.memoryMaxBytes > 0 && cfg.netProxy.openFiles > 0);
+            message = "aos.sandbox.netProxy.memoryMaxBytes and openFiles must be positive";
           }
         ];
 
@@ -668,7 +688,10 @@ in {
             dependencies = {
               after =
                 ["aos-sbx-gateway.service"]
-                ++ lib.optional (cfg.terrane.enable && cfg.netProxy.terraneReapiSocket != null) "terraned.service";
+                ++ lib.optionals (cfg.terrane.enable && cfg.netProxy.terraneReapiSocket != null) [
+                  "terrane-accounts.service"
+                  "terraned.service"
+                ];
               requires = ["aos-sbx-gateway.service"];
               before = ["aos-sandboxd.service"];
               wanted_by = ["multi-user.target"];
@@ -694,9 +717,20 @@ in {
             identity = {
               principal = identityOps.principal.effects.aos-net-proxy.outputs.name;
               primary_group = identityOps.group.effects.aos-net-proxy.outputs.name;
-              supplementary_groups = [];
+              supplementary_groups =
+                lib.optional (cfg.terrane.enable && cfg.netProxy.terraneReapiSocket != null) netProxyReapiGroup;
               ephemeral = false;
               file_creation_mask = "0027";
+            };
+            resources = {
+              memory_max_bytes = {
+                kind = "maximum";
+                value = cfg.netProxy.memoryMaxBytes;
+              };
+              open_files = {
+                kind = "maximum";
+                value = cfg.netProxy.openFiles;
+              };
             };
             isolation = netProxyIsolation;
             policy.hardening = netProxyHardening;
@@ -786,8 +820,10 @@ in {
                   AOS_SANDBOX_HELPER_PATH = helperPath;
                   AOS_SANDBOX_NSPAWN = "${dependencies.systemd}/bin/systemd-nspawn";
                   AOS_SANDBOX_SOCKET_PROXYD = "${dependencies.systemd}/lib/systemd/systemd-socket-proxyd";
-                  AOS_BUILD_BROKER_WAL_DIR = "/var/lib/aos-sandbox/.wal";
                   PATH = helperPath;
+                }
+                // lib.optionalAttrs (cfg.buildBroker.walDir != null) {
+                  AOS_BUILD_BROKER_WAL_DIR = cfg.buildBroker.walDir;
                 }
                 // lib.optionalAttrs (cfg.buildBroker.reapiSocketPath != null) {
                   AOS_TERRANE_REAPI_SOCKET = cfg.buildBroker.reapiSocketPath;
@@ -808,6 +844,10 @@ in {
                       if cfg.netProxy.allowFodNetwork
                       then "1"
                       else "0";
+                    AOS_NET_PROXY_ALLOW_TAINTED_EXPLICIT_CIDR =
+                      if cfg.netProxy.allowTaintedExplicitCidr
+                      then "1"
+                      else "0";
                   }
                   // lib.optionalAttrs cfg.netProxy.connectAllowed {
                     AOS_NET_PROXY_PORT = toString cfg.netProxy.listenPort;
@@ -822,9 +862,11 @@ in {
           aos-build-broker = lib.mkIf cfg.buildBroker.enable {
             enable = true;
             autoStart = true;
-            activationAfter = [
-              serviceEffects.aos-sandboxd.outputs.resource
-            ];
+            activationAfter =
+              [
+                serviceEffects.aos-sandboxd.outputs.resource
+              ]
+              ++ lib.optional cfg.netProxy.enable serviceEffects.aos-net-proxy.outputs.resource;
             lifecycle = {
               description = "AOS unified Nix and REAPI v2 sandbox build broker";
               execution_model = "foreground";
@@ -843,6 +885,10 @@ in {
                     "--daemon-socket"
                     "/run/aos-sandbox/daemon.sock"
                   ]
+                  ++ lib.optionals (cfg.buildBroker.reapiListenSocketPath != null) [
+                    "--reapi-listen-socket"
+                    cfg.buildBroker.reapiListenSocketPath
+                  ]
                   ++ lib.optionals (cfg.bases != []) [
                     "--base-image"
                     (builtins.head cfg.bases)
@@ -851,11 +897,20 @@ in {
                     "--reapi-socket"
                     cfg.buildBroker.reapiSocketPath
                   ]
+                  ++ lib.optionals (cfg.buildBroker.walDir != null) [
+                    "--wal-dir"
+                    cfg.buildBroker.walDir
+                  ]
+                  ++ lib.optionals (cfg.buildBroker.networkPolicyPath != null) [
+                    "--network-policy"
+                    cfg.buildBroker.networkPolicyPath
+                  ]
                   ++ lib.optionals cfg.netProxy.enable [
                     "--fetch-proxy-socket"
                     "/run/aos-net-proxy/fetch.sock"
                   ]
                   ++ lib.optional (cfg.netProxy.enable && cfg.netProxy.allowFodNetwork) "--allow-fod-network"
+                  ++ lib.optional (cfg.netProxy.enable && cfg.netProxy.allowTaintedExplicitCidr) "--allow-tainted-explicit-cidr"
                 ))
               ];
               post_start = [];
@@ -870,8 +925,11 @@ in {
             dependencies = {
               after =
                 ["aos-sandboxd.service"]
+                ++ lib.optional cfg.netProxy.enable "aos-net-proxy.service"
                 ++ lib.optionals cfg.terrane.enable ["terraned.service"];
-              wants = ["aos-sandboxd.service"];
+              wants =
+                ["aos-sandboxd.service"]
+                ++ lib.optional cfg.netProxy.enable "aos-net-proxy.service";
               wanted_by = ["multi-user.target"];
             };
             environment = {

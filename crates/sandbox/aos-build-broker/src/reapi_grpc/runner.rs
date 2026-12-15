@@ -259,7 +259,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    use terrane_catalog::reapi_catalog::{BlobDigest, DigestAlg};
+    use terrane_surfaces::reapi::{DigestAlg, digest_of};
 
     use super::*;
     use crate::reapi_exec::{ReapiAction, plan_action_spec};
@@ -324,7 +324,7 @@ mod tests {
         });
         let runner = SandboxDaemonActionRunner::new(transport);
         let action = ReapiAction {
-            action_digest: BlobDigest::of(DigestAlg::Sha256, b"reapi-stop-test"),
+            action_digest: digest_of(DigestAlg::Sha256, b"reapi-stop-test"),
             command_argv: vec!["/bin/true".to_string()],
             env: BTreeMap::new(),
             input_files: BTreeMap::from([("in.txt".to_string(), b"input".to_vec())]),

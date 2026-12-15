@@ -146,6 +146,12 @@ in
       assert proxy_uid != "0", f"aos-net-proxy must not run as root (uid={proxy_uid})"
       seccomp_mode = vm.succeed(f"awk '/^Seccomp:/ {{print $2}}' /proc/{proxy_pid}/status").strip()
       assert seccomp_mode == "2", f"expected SECCOMP_MODE_FILTER (2), got {seccomp_mode!r}"
+      assert vm.succeed("systemctl show -p PrivateDevices --value aos-net-proxy.service").strip() == "yes"
+      assert vm.succeed("systemctl show -p ProtectProc --value aos-net-proxy.service").strip() == "invisible"
+      mem_max = vm.succeed("systemctl show -p MemoryMax --value aos-net-proxy.service").strip()
+      assert mem_max.isdigit() and int(mem_max) == 536870912, f"unexpected MemoryMax: {mem_max!r}"
+      nofile = vm.succeed("systemctl show -p LimitNOFILE --value aos-net-proxy.service").strip()
+      assert nofile.isdigit() and int(nofile) == 4096, f"unexpected LimitNOFILE: {nofile!r}"
       vm.succeed("test -S /run/aos-net-proxy/admin.sock")
       vm.succeed("test -S /run/aos-net-proxy/fetch.sock")
 
@@ -403,6 +409,35 @@ in
           "alice",
           f"aos-sandbox exec pub-net -- {PYTHON_PKG}/bin/python3 /tmp/sni_probe.py evil.test",
       )
+
+      # 6b. Negative proxy hardening checks:
+      #     - IP-literal `CONNECT 1.1.1.10:443` MUST be rejected (403) when `requireSniMatch=true` (H6).
+      #     - Plain HTTP `GET https://...` MUST be rejected (403) to prevent host-side TLS termination (M1).
+      neg_proxy_script = textwrap.dedent("""
+          import socket, sys
+          CASES = {
+              "ip-connect": b"CONNECT 1.1.1.10:443 HTTP/1.1\\r\\nHost: 1.1.1.10:443\\r\\n\\r\\n",
+              "plain-https": b"GET https://good.test:8443/good.bin HTTP/1.1\\r\\nHost: good.test:8443\\r\\n\\r\\n",
+          }
+          sock = socket.create_connection(("10.200.0.1", 3128), timeout=5)
+          sock.sendall(CASES[sys.argv[1]])
+          resp = sock.recv(1024)
+          sock.close()
+          first_line = resp.split(b"\\r\\n", 1)[0].decode("ascii", errors="replace")
+          assert first_line.startswith("HTTP/1.1 403"), f"expected 403 Forbidden, got {first_line!r}"
+          print("REJECTED_403")
+      """).strip()
+      run_as(
+          "alice",
+          f"aos-sandbox exec pub-net -- {BASH_PKG}/bin/bash -c "
+          + shlex.quote(f"{COREUTILS_PKG}/bin/cat > /tmp/neg_proxy_probe.py << 'PY'\n" + neg_proxy_script + "\nPY"),
+      )
+      for case_name in ["ip-connect", "plain-https"]:
+          out = run_as(
+              "alice",
+              f"aos-sandbox exec pub-net -- {PYTHON_PKG}/bin/python3 /tmp/neg_proxy_probe.py {case_name}",
+          ).strip()
+          assert out == "REJECTED_403", f"unexpected output for {case_name}: {out!r}"
 
       # 7. Test live `aos-sandbox net deny pub-net internet` kills CONNECT and blocks subsequent fetches!
       run_as("alice", "aos-sandbox net deny pub-net internet")

@@ -76,11 +76,19 @@ for the complete zero-`nix-daemon` execution architecture.
   `/lib/systemd/systemd` as PID 1. In `InitMode::Ephemeral` (`--ephemeral`),
   it remains PID 1, signals `READY=1` directly over `NOTIFY_SOCKET`, and serves
   build commands with minimal startup overhead.
-- **Host build broker (`/run/host/build.sock`).** Guest `/etc/nix/nix.conf`,
-  `/etc/systemd/system.conf`, `/etc/profile`, `apply-host-config`, and
-  `host-config-ctl` route Nix commands to `NIX_REMOTE=unix:///run/host/build.sock`,
-  served by `aos-build-broker` with an immutable per-sandbox `BuildScope` and
-  host-side `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` output promotion.
+- **Host build broker (`/run/host/build.sock` & `/run/host/reapi.sock`).**
+  Guest `/etc/nix/nix.conf`, `/etc/systemd/system.conf`, `/etc/profile`,
+  `apply-host-config`, and `host-config-ctl` route Nix commands to
+  `NIX_REMOTE=unix:///run/host/build.sock`, served by `aos-build-broker` with
+  an immutable per-sandbox `BuildScope`, `0700` `/run/aos-sandbox/<id>` runtime
+  directories, `SO_PEERCRED` slot UID range binding (`--allowed-uid-range`),
+  domain-partitioned `.broker-store/<domain>/`, default-deny direct guest
+  `ActionCache/UpdateActionResult` writes, and host-side
+  `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` output promotion.
+  Upstream REAPI CAS access targets `terraned`'s dedicated `0660` socket at
+  `/run/terraned/reapi/reapi.sock` (`2750` `terraned:terrane-reapi` parent
+  directory with `SO_PEERCRED` UID/GID allowlist), backed by streaming L2
+  ByteStream transfers in `TerraneFetchBlobStore`.
 - **Scoped read-only `/nix/store` + atomic `terrane-fuse` reloads.**
   `aos-sbx-store` supports `StoreMode::Broker` (strictly read-only `/nix/store`
   without writable `nix-store-upper/` or SQLite DB seeding), and
@@ -98,9 +106,11 @@ for the complete zero-`nix-daemon` execution architecture.
     **before** atomically replacing `.trnindex` and sending `SIGHUP`, so newly
     exposed store files are already pinned under `terrane-fuse`'s startup
     `--lease` without acquiring a second orphaned lease.
-  - `Sandbox.Unit.argv_no_host_nix_daemon` continues to guarantee that the
-    legacy host `/nix/var/nix/daemon-socket/socket` is never bound into any
-    sandbox.
+  - `Sandbox.Unit.argv_no_host_nix_daemon` guarantees that neither a direct host
+    `/nix/store` bind mount nor the legacy host `/nix/var/nix/daemon-socket/socket`
+    is ever bound into any sandbox; every read-write `--bind` targets only the
+    sandbox's own isolated `Runtime.store` or its per-sandbox attenuated
+    `child.sock`, `build.sock`, and `reapi.sock` sockets.
 
 ## Formal invariants
 
@@ -111,7 +121,7 @@ The Sandbox Lean model (`formal/sandbox/`) verifies:
 | `Sandbox.Spec` | `valid_terrane_attachments` | Every Terrane attachment uses canonical `public` or `private/<name>` disclosure domains, a valid ref or digest, clean subpath, and `write = false`. |
 | `Sandbox.HostPolicy` | `permits_terrane` | Host policy accepts a Terrane attachment only when Terrane is enabled, a store URL is configured, and the domain is permitted. |
 | `Sandbox.Attach` | `terrane_read_only` | `openOne` refuses every writable Terrane mount (`write = true`) regardless of host policy. |
-| `Sandbox.Unit` | `argv_no_host_nix_daemon` | `Unit.argv` never emits `--bind=...:/nix/var/nix/daemon-socket/socket` for any spec. |
+| `Sandbox.Unit` | `argv_no_host_nix_daemon` | `Unit.argv` never emits `--bind-ro=/nix/store` or a host `nix-daemon` bind mount; read-write `--bind` options target only `Runtime.store` and the sandbox's own `child.sock`, `build.sock`, or `reapi.sock`. |
 
 ## Host configuration
 

@@ -444,7 +444,8 @@
     st, msg, frames = grpc_unix_call(SOCK, "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities", b"")
     assert st == 0 and len(frames) == 1, f"GetCapabilities failed: {st} {msg}"
 
-    # (b) CAS + ActionCache byte-exact canonical protobuf round-trip (broker -> terraned)
+    # (b) CAS byte-exact canonical protobuf round-trip (broker -> terraned) and
+    #     default-deny direct guest ActionCache/UpdateActionResult (H7).
     sample = b"reapi-cas-roundtrip-blob-42"
     _, sample_h, sample_sz = put_cas(sample)
     code, got = get_cas(sample_h, sample_sz)
@@ -455,11 +456,11 @@
     raw_ar = pb_field_bytes(5, b"cached-stdout-bytes")
     upd_req = pb_field_str(1, "public") + pb_field_bytes(2, ac_dig) + pb_field_bytes(3, raw_ar) + pb_field_varint(5, 1)
     st, msg, _ = grpc_unix_call(SOCK, "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult", upd_req)
-    assert st == 0, f"UpdateActionResult failed: {st} {msg}"
+    assert st == 7, f"expected PERMISSION_DENIED (7) for direct guest UpdateActionResult, got {st} {msg}"
 
     get_ar_req = pb_field_str(1, "public") + pb_field_bytes(2, ac_dig) + pb_field_varint(3, 1) + pb_field_varint(6, 1)
-    st, msg, frames = grpc_unix_call(SOCK, "/build.bazel.remote.execution.v2.ActionCache/GetActionResult", get_ar_req)
-    assert st == 0 and frames[0] == raw_ar, f"ActionCache roundtrip mismatch: {st} {msg} {frames!r}"
+    st, msg, _ = grpc_unix_call(SOCK, "/build.bazel.remote.execution.v2.ActionCache/GetActionResult", get_ar_req)
+    assert st == 5, f"expected NOT_FOUND (5) after denied guest UpdateActionResult, got {st} {msg}"
 
     # (c) Live Execution/Execute with valid real-narHash closure.json
     def run_execute(closure_entries, cmd_args, output_file="out.txt"):
@@ -476,13 +477,14 @@
         action_dig, _, _ = put_cas(action_bytes)
 
         exec_req = pb_field_str(1, "public") + pb_field_varint(2, 1) + pb_field_bytes(6, action_dig) + pb_field_varint(8, 1)
-        return grpc_unix_call(SOCK, "/build.bazel.remote.execution.v2.Execution/Execute", exec_req)
+        st, msg, frames = grpc_unix_call(SOCK, "/build.bazel.remote.execution.v2.Execution/Execute", exec_req)
+        return st, msg, frames, action_dig
 
     valid_closure = [
         {"path": BASH_PKG, "narHash": BASH_NAR},
         {"path": COREUTILS_PKG, "narHash": COREUTILS_NAR},
     ]
-    st, msg, frames = run_execute(
+    st, msg, frames, exec_action_dig = run_execute(
         valid_closure,
         [f"{BASH_PKG}/bin/bash", "-c", f"{COREUTILS_PKG}/bin/printf 'REAPI_EXEC_OK' > out.txt"],
     )
@@ -508,8 +510,15 @@
     code, harvested = get_cas(out_files[0][1], out_files[0][2])
     assert code == 0 and harvested == b"REAPI_EXEC_OK", f"harvested output mismatch: {code} {harvested!r}"
 
+    # Verify ActionCache/GetActionResult hits the broker-verified ActionResult populated by Execution/Execute (H7).
+    get_exec_ar_req = pb_field_str(1, "public") + pb_field_bytes(2, exec_action_dig) + pb_field_varint(3, 1) + pb_field_varint(6, 1)
+    st, msg, ar_frames = grpc_unix_call(SOCK, "/build.bazel.remote.execution.v2.ActionCache/GetActionResult", get_exec_ar_req)
+    assert st == 0 and len(ar_frames) == 1 and ar_frames[0] == exec_resp_fields[1], (
+        f"broker-verified ActionCache hit mismatch: st={st} msg={msg!r}"
+    )
+
     def assert_execute_rejected(closure_entries, label):
-        st, msg, frames = run_execute(closure_entries, [f"{BASH_PKG}/bin/bash", "-c", "true"])
+        st, msg, frames, _ = run_execute(closure_entries, [f"{BASH_PKG}/bin/bash", "-c", "true"])
         if st != 0:
             return
         assert len(frames) >= 1, f"{label}: expected Operation error frame"
@@ -553,6 +562,8 @@
 
   hostIsolationTestPy = ''
     import json
+    import os
+    import stat
     import sys
 
     sys.path.insert(0, "/tmp")
@@ -561,8 +572,10 @@
     )
 
     CFG = json.loads(open("/tmp/host_iso_cfg.json").read())
-    TERRANED_SOCK = "/run/terraned/reapi.sock"
+    TERRANED_SOCK = "/run/terraned/reapi/reapi.sock"
     BROKER_SOCK = CFG["broker_sock"]
+    RUN_DIR = CFG["run_dir"]
+    PROBE_OUT = CFG["probe_out"]
     ASSET_PAYLOAD = CFG["asset_payload"].encode("utf-8")
     ASSET_SHA256 = CFG["asset_sha256"]
 
@@ -580,11 +593,20 @@
                 return code, ef.get(2, b"")
         return 5, b""
 
-    # (a) Verify `aos-net-proxy`'s `TerraneFetchBlobStore` populated L2 `terraned` CAS under "public".
+    # (a) Verify hardened directory & socket modes (C5 + C6).
+    run_dir_mode = stat.S_IMODE(os.stat(RUN_DIR).st_mode)
+    assert run_dir_mode == 0o700, f"expected {RUN_DIR} mode 0700, got {oct(run_dir_mode)}"
+
+    reapi_dir_mode = stat.S_IMODE(os.stat("/run/terraned/reapi").st_mode)
+    assert (reapi_dir_mode & 0o777) == 0o750, f"expected /run/terraned/reapi perm 0750, got {oct(reapi_dir_mode)}"
+    reapi_sock_mode = stat.S_IMODE(os.stat(TERRANED_SOCK).st_mode)
+    assert reapi_sock_mode == 0o660, f"expected {TERRANED_SOCK} mode 0660, got {oct(reapi_sock_mode)}"
+
+    # (b) Verify `aos-net-proxy`'s `TerraneFetchBlobStore` populated L2 `terraned` CAS under "public".
     code, got = read_blob(TERRANED_SOCK, "public", ASSET_SHA256, len(ASSET_PAYLOAD))
     assert code == 0 and got == ASSET_PAYLOAD, f"TerraneFetchBlobStore did not populate terraned L2 CAS: {code}"
 
-    # (b) Put a private blob strictly into "private/acme" on terraned.
+    # (c) Put a private blob strictly into "private/acme" on terraned.
     secret = b"acme-top-secret-private-cas-blob"
     s_dig, s_h, s_sz = pb_digest(secret)
     entry = pb_field_bytes(1, s_dig) + pb_field_bytes(2, secret)
@@ -592,17 +614,59 @@
     st, msg, _ = grpc_unix_call(TERRANED_SOCK, "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs", put_req)
     assert st == 0, f"private BatchUpdateBlobs failed: {st} {msg}"
 
-    # Private domain can read it directly on terraned...
+    # Private domain can read it directly on terraned, while "public" MUST NOT see it.
     code, got = read_blob(TERRANED_SOCK, "private/acme", s_h, s_sz)
     assert code == 0 and got == secret, f"private/acme read failed: {code}"
 
-    # ...but "public" on terraned AND "public" via the public sandbox's broker MUST NOT see it!
     code_pub_direct, _ = read_blob(TERRANED_SOCK, "public", s_h, s_sz)
     assert code_pub_direct == 5, f"private blob leaked to public on terraned: code={code_pub_direct}"
-    code_pub_broker, _ = read_blob(BROKER_SOCK, "private/acme", s_h, s_sz)
-    assert code_pub_broker == 5, f"public broker allowed reading private/acme blob: code={code_pub_broker}"
+
+    # (d) Host UID 0 MUST be rejected when connecting to the sandbox's BROKER_SOCK (C5).
+    host_rejected = False
+    try:
+        st_host, _, _ = grpc_unix_call(
+            BROKER_SOCK,
+            "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+            b"",
+        )
+        if st_host != 0:
+            host_rejected = True
+    except (EOFError, BrokenPipeError, ConnectionResetError, OSError, RuntimeError):
+        host_rejected = True
+    assert host_rejected, f"host UID 0 must be rejected on per-sandbox {BROKER_SOCK}"
+
+    # Export private digest so the cross-domain BROKER_SOCK probe runs from inside `reapi-pub`.
+    with open(PROBE_OUT, "w", encoding="utf-8") as f:
+        json.dump({"hash": s_h, "size": s_sz}, f)
+    os.chmod(PROBE_OUT, 0o644)
 
     print("HOST_DOMAIN_ISOLATION_OK")
+  '';
+
+  guestCrossDomainProbePy = ''
+    import json
+    import sys
+
+    sys.path.insert(0, "/work")
+    from reapi_helper import (
+        grpc_unix_call, pb_field_bytes, pb_field_str, pb_field_varint, pb_parse
+    )
+
+    PROBE = json.loads(open("/work/private_probe.json").read())
+    SOCK = "/run/host/reapi.sock"
+    dig = pb_field_str(1, PROBE["hash"]) + pb_field_varint(2, PROBE["size"])
+    req = pb_field_str(1, "private/acme") + pb_field_bytes(2, dig) + pb_field_varint(4, 1)
+    st, msg, frames = grpc_unix_call(SOCK, "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs", req)
+    assert st == 0, f"BatchReadBlobs failed on guest broker socket: {st} {msg}"
+    code = 5
+    for k, _, v in pb_parse(frames[0]):
+        if k == 1:
+            ef = dict((ek, ev) for ek, _, ev in pb_parse(v))
+            code = 0
+            if 3 in ef:
+                code = dict((sk, sv) for sk, _, sv in pb_parse(ef[3])).get(1, 0)
+    assert code == 5, f"public broker allowed reading private/acme blob: code={code}"
+    print("GUEST_CROSS_DOMAIN_ISOLATION_OK")
   '';
 
   sandboxSystem = mkSystem {
@@ -616,7 +680,10 @@
           ];
           gateway = {
             enable = true;
-            reapiUnixSocket = "/run/terraned/reapi.sock";
+            reapiUnixSocket = "/run/terraned/reapi/reapi.sock";
+            reapiUnixMode = "0660";
+            reapiUnixGroup = "terrane-reapi";
+            reapiUnixAllowedUids = [0 962];
           };
           exposures = [
             {
@@ -649,7 +716,7 @@
           terrane.domains = ["public" "private/acme"];
           buildBroker = {
             enable = true;
-            reapiSocketPath = "/run/terraned/reapi.sock";
+            reapiSocketPath = "/run/terraned/reapi/reapi.sock";
             retireHostNixDaemon = true;
           };
           netProxy = {
@@ -660,13 +727,14 @@
             requireSniMatch = true;
             allowHttp = true;
             allowFodNetwork = true;
-            terraneReapiSocket = "/run/terraned/reapi.sock";
+            terraneReapiSocket = "/run/terraned/reapi/reapi.sock";
           };
         };
 
         environment.etc = {
           "aos-reapi-test/reapi_helper.py".text = reapiHelperPy;
           "aos-reapi-test/guest_reapi_test.py".text = guestReapiTestPy;
+          "aos-reapi-test/guest_cross_domain_probe.py".text = guestCrossDomainProbePy;
           "aos-reapi-test/host_isolation_test.py".text = hostIsolationTestPy;
           "aos-reapi-test/lease_test.py".text = leaseTestPy;
         };
@@ -717,6 +785,7 @@ in
       PYTHON_PKG = ${builtins.toJSON pythonPkg}
       REAPI_HELPER_PY = "/etc/aos-reapi-test/reapi_helper.py"
       GUEST_REAPI_TEST_PY = "/etc/aos-reapi-test/guest_reapi_test.py"
+      GUEST_CROSS_DOMAIN_PROBE_PY = "/etc/aos-reapi-test/guest_cross_domain_probe.py"
       HOST_ISOLATION_TEST_PY = "/etc/aos-reapi-test/host_isolation_test.py"
       LEASE_TEST_PY = "/etc/aos-reapi-test/lease_test.py"
 
@@ -756,11 +825,11 @@ in
           chmod 0711 /var/lib/aos-sandbox
 
           mkfs.ext4 -q -F -b 4096 -O verity,project,quota /dev/vdc
-          mkdir -p /var/lib/terrane/store /var/cache/terrane /run/terrane /run/terraned /etc/terrane
+          mkdir -p /var/lib/terrane/store /var/cache/terrane /run/terrane /etc/terrane
           mount -t ext4 -o prjquota /dev/vdc /var/cache/terrane
           mkdir -p /var/cache/terrane/cache
-          chown terraned:terraned /run/terraned
-          chmod 0755 /run/terraned
+          systemd-sysusers /etc/sysusers.d/terrane.conf
+          systemd-tmpfiles --create /etc/tmpfiles.d/terrane.conf
           touch /etc/terrane/reapi.token
           chmod 0600 /etc/terrane/reapi.token
 
@@ -780,7 +849,7 @@ in
           systemctl start terrane-cached.service
           systemctl start terraned.service
           for _ in $(seq 1 50); do
-            test -S /run/terraned/reapi.sock && break
+            test -S /run/terraned/reapi/reapi.sock && break
             sleep 0.1
           done
           systemctl start aos-sbx-gateway.service
@@ -795,7 +864,7 @@ in
       vm.wait_until_succeeds("systemctl is-active --quiet aos-net-proxy.service")
       vm.wait_until_succeeds("systemctl is-active --quiet aos-sandboxd.service")
       vm.fail("systemctl is-active --quiet nix-daemon.service")
-      vm.succeed("test -S /run/terraned/reapi.sock")
+      vm.succeed("test -S /run/terraned/reapi/reapi.sock")
       vm.succeed("test -S /run/aos-net-proxy/fetch.sock")
 
       # 2. Set up offline routed `ext-peer` netns (`1.1.1.10:8080`) serving a test Bazel asset.
@@ -915,15 +984,40 @@ in
       vm.succeed('test -n "$(ls /var/lib/aos-sandbox/.wal/public/*.wal.cbor 2>/dev/null)"')
       vm.succeed('test -n "$(ls /var/lib/aos-sandbox/.wal/public/*.nar 2>/dev/null)"')
 
-      # 6. Verify `TerraneFetchBlobStore` L2 CAS population & cross-domain isolation on `terraned`.
+      # 6. Verify `TerraneFetchBlobStore` L2 CAS population, hardened permissions/peer auth (C5 + C6),
+      #    and cross-domain isolation on both `terraned` and `reapi-pub`'s broker socket.
       host_iso_cfg = json.dumps({
           "broker_sock": f"/run/aos-sandbox/{reapi_pub_id}/reapi.sock",
+          "run_dir": f"/run/aos-sandbox/{reapi_pub_id}",
+          "probe_out": f"{work_dir}/private_probe.json",
           "asset_payload": asset_payload,
           "asset_sha256": asset_sha256,
       })
-      vm.succeed(f"printf %s {shlex.quote(host_iso_cfg)} > /tmp/host_iso_cfg.json")
+      vm.succeed(
+          f"printf %s {shlex.quote(host_iso_cfg)} > /tmp/host_iso_cfg.json && "
+          f"cp {shlex.quote(GUEST_CROSS_DOMAIN_PROBE_PY)} {shlex.quote(work_dir)}/probe_cross_domain.py && "
+          f"chmod 0644 {shlex.quote(work_dir)}/probe_cross_domain.py"
+      )
       iso_out = vm.succeed(f"python3 {shlex.quote(HOST_ISOLATION_TEST_PY)}")
       assert "HOST_DOMAIN_ISOLATION_OK" in iso_out, iso_out
+
+      # Cross-domain BROKER_SOCK probe runs from inside `reapi-pub` (shifted slot UID range).
+      guest_iso_out = run_as(
+          "alice",
+          f"aos-sandbox exec reapi-pub -- {shlex.quote(PYTHON_PKG + '/bin/python3')} /work/probe_cross_domain.py",
+          timeout=60,
+      )
+      assert "GUEST_CROSS_DOMAIN_ISOLATION_OK" in guest_iso_out, guest_iso_out
+
+      # Unprivileged host user (`nobody`, UID 65534) MUST be rejected on both sockets (C5 + C6).
+      for restricted_sock in [
+          f"/run/aos-sandbox/{reapi_pub_id}/reapi.sock",
+          "/run/terraned/reapi/reapi.sock",
+      ]:
+          vm.fail(
+              "setpriv --reuid=65534 --regid=65534 --clear-groups "
+              f"python3 -c {shlex.quote(f'import socket; s = socket.socket(socket.AF_UNIX); s.connect({restricted_sock!r}); s.close()')}"
+          )
 
       # 7. Verify `terrane-cached` `AcquireLease` + `ExtendLease` + `terrane-gc --once`.
       assert "LEASE_EXTEND_OK" in vm.succeed(f"python3 {shlex.quote(LEASE_TEST_PY)}")

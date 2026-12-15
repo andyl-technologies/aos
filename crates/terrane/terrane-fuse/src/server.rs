@@ -574,7 +574,7 @@ impl UnixCacheClient {
                 ttl_secs: batch_ttl,
                 replace_keys: batch_replace,
             };
-            let (resp, _) = self.round_trip(&req, true, None)?;
+            let (_, resp, _) = self.round_trip(&req, true, None)?;
             match resp {
                 CacheResponse::LeaseRenewed {
                     key_count, expiry, ..

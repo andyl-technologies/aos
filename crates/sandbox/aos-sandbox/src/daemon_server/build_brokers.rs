@@ -90,6 +90,12 @@ fn registry() -> &'static Mutex<BTreeMap<u64, BrokerEntry>> {
     REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+}
+
 fn resolve_broker_bin(config: &DaemonConfig) -> Option<PathBuf> {
     for dir in std::env::split_paths(&config.helper_path) {
         let candidate = dir.join("aos-build-broker");
@@ -331,6 +337,9 @@ pub(crate) fn start_build_broker(
     ]);
     if config.net_proxy_allow_fod_network {
         cmd.arg("--allow-fod-network");
+    }
+    if env_flag_enabled("AOS_NET_PROXY_ALLOW_TAINTED_EXPLICIT_CIDR") {
+        cmd.arg("--allow-tainted-explicit-cidr");
     }
     if let Some(fetch_sock) = &config.net_proxy_fetch_socket {
         cmd.args(["--fetch-proxy-socket", &fetch_sock.to_string_lossy()]);

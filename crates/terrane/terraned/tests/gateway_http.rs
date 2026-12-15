@@ -4007,3 +4007,451 @@ async fn gateway_provenance_endorse_recall_global_recall_selector_and_access_tou
     let Ok(resp) = app.clone().oneshot(revoked_req).await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }
+
+fn issue_domain_rw_token(
+    issuer_key: &SigningKey,
+    holder_key: &SigningKey,
+    domain: Domain,
+    now: u64,
+) -> Token {
+    let Some(pattern) = Pattern::parse(b"**") else {
+        panic!("pattern");
+    };
+    let root = RootBlock {
+        subject: b"domain-tester".to_vec(),
+        grants: vec![Grant {
+            domain,
+            pattern,
+            verbs: vec![Verb::Read, Verb::Commit],
+        }],
+        expiry: now + 3600,
+        holder: holder_key.verifying_key().to_bytes().to_vec(),
+        claims: Vec::new(),
+    };
+    let Ok(token) = issue_token_ed25519(issuer_key, root) else {
+        panic!("issue domain token");
+    };
+    token
+}
+
+#[tokio::test]
+async fn reapi_cross_domain_authz_and_private_cache_control() {
+    let issuer_key = SigningKey::from_bytes(&[0xB1; 32]);
+    let holder_key = SigningKey::from_bytes(&[0xB2; 32]);
+    let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
+    let now = 1_700_100_000u64;
+
+    let Ok(domain_a) = Domain::private_from_str("tenant-a") else {
+        panic!("domain a");
+    };
+    let Ok(domain_b) = Domain::private_from_str("tenant-b") else {
+        panic!("domain b");
+    };
+    let public_token = issue_public_rw_token(&issuer_key, &holder_key, now);
+    let token_a = issue_domain_rw_token(&issuer_key, &holder_key, domain_a.clone(), now);
+    let token_b = issue_domain_rw_token(&issuer_key, &holder_key, domain_b.clone(), now);
+
+    let Ok(store_bytes) = StoreRecord::new([0xB3; 16]).encode() else {
+        panic!("store encode");
+    };
+    let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
+    cfg.exposures = vec![make_exposure(
+        SurfaceKind::Reapi,
+        "heads/surface/reapi",
+        Domain::Public,
+        true,
+    )];
+    let Ok(service) = TerranedService::new(
+        cfg,
+        Arc::new(ManualClock::new(now, now)),
+        Arc::new(CounterNonceSource::new([0xB3; 8], 1)),
+    ) else {
+        panic!("svc");
+    };
+    let app = build_router(service.clone());
+
+    let secret_blob = b"tenant-a-private-artifact".to_vec();
+    let secret_digest = reapi_digest_of(DigestAlg::Sha256, &secret_blob);
+    let secret_proto = ProtoDigest::from_blob(&secret_digest);
+    let secret_hash = String::from_utf8(secret_digest.hash.clone()).unwrap_or_default();
+
+    // 1. Authorized tenant-a token uploads a blob into `private/tenant-a` and receives
+    //    `Cache-Control: private, no-store` even though the exposure default is Domain::Public.
+    let write_a_body = encode_grpc_frame(&BatchUpdateBlobsRequest {
+        instance_name: "private/tenant-a".to_owned(),
+        requests: vec![BatchUpdateBlobsRequestEntry {
+            digest: Some(secret_proto.clone()),
+            data: secret_blob.clone(),
+            compressor: COMPRESSOR_IDENTITY,
+        }],
+        digest_function: DIGEST_FUNCTION_SHA256,
+    });
+    let write_a_req = make_signed_surface_request_for(
+        HttpMethod::POST,
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+        Some("application/grpc"),
+        write_a_body.clone(),
+        &token_a,
+        &holder_key,
+        domain_a.clone(),
+        "heads/surface/reapi",
+        Verb::Commit,
+        now,
+        [1u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(write_a_req).await;
+    assert_eq!(
+        resp.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+
+    // 2. Unauthenticated `public_read` MUST be DENIED on `private/tenant-a` across all read RPCs,
+    //    and every rejection MUST carry `Cache-Control: private, no-store`.
+    let read_rpcs: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+            encode_grpc_frame(&GetCapabilitiesRequest {
+                instance_name: "private/tenant-a".to_owned(),
+            }),
+        ),
+        (
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
+            encode_grpc_frame(&FindMissingBlobsRequest {
+                instance_name: "private/tenant-a".to_owned(),
+                blob_digests: vec![secret_proto.clone()],
+                digest_function: DIGEST_FUNCTION_SHA256,
+            }),
+        ),
+        (
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+            encode_grpc_frame(&BatchReadBlobsRequest {
+                instance_name: "private/tenant-a".to_owned(),
+                digests: vec![secret_proto.clone()],
+                acceptable_compressors: vec![COMPRESSOR_IDENTITY],
+                digest_function: DIGEST_FUNCTION_SHA256,
+            }),
+        ),
+        (
+            "/build.bazel.remote.execution.v2.ActionCache/GetActionResult",
+            encode_grpc_frame(&GetActionResultRequest {
+                instance_name: "private/tenant-a".to_owned(),
+                action_digest: Some(secret_proto.clone()),
+                inline_stdout: false,
+                inline_stderr: false,
+                inline_output_files: Vec::new(),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            }),
+        ),
+        (
+            "/google.bytestream.ByteStream/Read",
+            encode_grpc_frame(&ReadRequest {
+                resource_name: format!(
+                    "private/tenant-a/blobs/{secret_hash}/{}",
+                    secret_blob.len()
+                ),
+                read_offset: 0,
+                read_limit: 0,
+            }),
+        ),
+        (
+            "/google.bytestream.ByteStream/QueryWriteStatus",
+            encode_grpc_frame(&QueryWriteStatusRequest {
+                resource_name: format!(
+                    "private/tenant-a/uploads/u1/blobs/{secret_hash}/{}",
+                    secret_blob.len()
+                ),
+            }),
+        ),
+    ];
+    for (uri, body) in &read_rpcs {
+        let Ok(unauth_req) = Request::builder()
+            .method(HttpMethod::POST)
+            .uri(*uri)
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .body(Body::from(body.clone()))
+        else {
+            panic!("unauth req {uri}");
+        };
+        let Ok(resp) = app.clone().oneshot(unauth_req).await;
+        assert_eq!(
+            resp.headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("16"),
+            "unauthenticated read on private/tenant-a ({uri}) must return UNAUTHENTICATED"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store"),
+            "private REAPI rejection ({uri}) must carry Cache-Control: private, no-store"
+        );
+    }
+
+    // 3. A token issued for Domain::Public MUST NOT authorize reading or writing `private/tenant-a`
+    //    (whether proof is signed for Domain::Public or Domain::Private("tenant-a")).
+    let pub_read_signed_priv = make_signed_surface_request_for(
+        HttpMethod::POST,
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+        Some("application/grpc"),
+        read_rpcs[2].1.clone(),
+        &public_token,
+        &holder_key,
+        domain_a.clone(),
+        "heads/surface/reapi",
+        Verb::Read,
+        now,
+        [2u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(pub_read_signed_priv).await;
+    assert_eq!(
+        resp.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("7"),
+        "public token reading private/tenant-a must return PERMISSION_DENIED"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+
+    let pub_write_signed_pub = make_signed_surface_request_for(
+        HttpMethod::POST,
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+        Some("application/grpc"),
+        write_a_body.clone(),
+        &public_token,
+        &holder_key,
+        Domain::Public,
+        "heads/surface/reapi",
+        Verb::Commit,
+        now,
+        [3u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(pub_write_signed_pub).await;
+    assert_eq!(
+        resp.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("16"),
+        "public token with public proof writing private/tenant-a must return UNAUTHENTICATED"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+
+    // 4. A token issued for `private/tenant-b` MUST NOT authorize reading or writing `private/tenant-a`.
+    let b_read_a = make_signed_surface_request_for(
+        HttpMethod::POST,
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+        Some("application/grpc"),
+        read_rpcs[2].1.clone(),
+        &token_b,
+        &holder_key,
+        domain_a.clone(),
+        "heads/surface/reapi",
+        Verb::Read,
+        now,
+        [4u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(b_read_a).await;
+    assert_eq!(
+        resp.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("7"),
+        "tenant-b token reading private/tenant-a must return PERMISSION_DENIED"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+
+    let b_write_a = make_signed_surface_request_for(
+        HttpMethod::POST,
+        "/google.bytestream.ByteStream/Write",
+        Some("application/grpc"),
+        encode_grpc_frame(&WriteRequest {
+            resource_name: format!(
+                "private/tenant-a/uploads/u2/blobs/{secret_hash}/{}",
+                secret_blob.len()
+            ),
+            write_offset: 0,
+            finish_write: true,
+            data: secret_blob.clone(),
+        }),
+        &token_b,
+        &holder_key,
+        domain_a.clone(),
+        "heads/surface/reapi",
+        Verb::Commit,
+        now,
+        [5u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(b_write_a).await;
+    assert_eq!(
+        resp.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("7"),
+        "tenant-b token writing private/tenant-a via ByteStream must return PERMISSION_DENIED"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+
+    // 5. Authorized tenant-a token CAN read its own blob from `private/tenant-a` with
+    //    `Cache-Control: private, no-store`.
+    let a_read_a = make_signed_surface_request_for(
+        HttpMethod::POST,
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+        Some("application/grpc"),
+        read_rpcs[2].1.clone(),
+        &token_a,
+        &holder_key,
+        domain_a.clone(),
+        "heads/surface/reapi",
+        Verb::Read,
+        now,
+        [6u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(a_read_a).await;
+    assert_eq!(
+        resp.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    let Ok(collected) = resp.into_body().collect().await else {
+        panic!("collect");
+    };
+    let raw = collected.to_bytes();
+    let Ok(frames) = decode_grpc_frames(&raw) else {
+        panic!("frames");
+    };
+    let Ok(brb) = BatchReadBlobsResponse::decode(frames[0]) else {
+        panic!("decode brb");
+    };
+    assert_eq!(brb.responses[0].data, secret_blob);
+
+    // 6. H8: Authenticated FindMissingBlobs against an uninitialized private domain (`private/tenant-b`)
+    //    MUST NOT insert an entry into `reapi_domain_states`.
+    let fmb_b = make_signed_surface_request_for(
+        HttpMethod::POST,
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
+        Some("application/grpc"),
+        encode_grpc_frame(&FindMissingBlobsRequest {
+            instance_name: "private/tenant-b".to_owned(),
+            blob_digests: vec![secret_proto.clone()],
+            digest_function: DIGEST_FUNCTION_SHA256,
+        }),
+        &token_b,
+        &holder_key,
+        domain_b,
+        "heads/surface/reapi",
+        Verb::Read,
+        now,
+        [7u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(fmb_b).await;
+    assert_eq!(
+        resp.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+    let has_tenant_b = service
+        .with_state_mut(|s| {
+            s.surfaces
+                .reapi_domain_states
+                .contains_key("private/tenant-b")
+        })
+        .await;
+    assert!(
+        !has_tenant_b,
+        "read-only FindMissingBlobs must not insert empty domain state for private/tenant-b"
+    );
+
+    // 7. H7: UpdateActionResult referencing a missing output blob MUST fail with
+    //    FAILED_PRECONDITION (9) over HTTP/gRPC.
+    let missing_out =
+        ProtoDigest::from_blob(&reapi_digest_of(DigestAlg::Sha256, b"never-uploaded"));
+    let action_d = ProtoDigest::from_blob(&reapi_digest_of(DigestAlg::Sha256, b"dangling-action"));
+    let uar_missing = make_signed_surface_request_for(
+        HttpMethod::POST,
+        "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult",
+        Some("application/grpc"),
+        encode_grpc_frame(&UpdateActionResultRequest {
+            instance_name: "private/tenant-a".to_owned(),
+            action_digest: Some(action_d),
+            action_result: Some(ActionResult {
+                output_files: vec![OutputFile {
+                    path: "poisoned.o".to_owned(),
+                    digest: Some(missing_out),
+                    is_executable: false,
+                    contents: Vec::new(),
+                }],
+                output_directories: Vec::new(),
+                exit_code: 0,
+                stdout_raw: Vec::new(),
+                stdout_digest: None,
+                stderr_raw: Vec::new(),
+                stderr_digest: None,
+            }),
+            digest_function: DIGEST_FUNCTION_SHA256,
+        }),
+        &token_a,
+        &holder_key,
+        domain_a,
+        "heads/surface/reapi",
+        Verb::Commit,
+        now,
+        [8u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(uar_missing).await;
+    assert_eq!(
+        resp.headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok()),
+        Some("9"),
+        "UpdateActionResult with missing output blob must return FAILED_PRECONDITION"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+}
