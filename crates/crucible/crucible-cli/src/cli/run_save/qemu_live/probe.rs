@@ -4,7 +4,7 @@ use super::*;
 
 #[cfg(all(target_os = "linux", not(any(test, feature = "test-double"))))]
 use crucible_daemon::{
-    LinuxQemuAttemptHostConfig, ProductionPluginProbeRequest, run_guarded_production_plugin_probe,
+    ProductionPluginProbeRequest, QemuAttemptHostConfig, run_guarded_production_plugin_probe,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,14 +42,17 @@ pub(super) struct ProductionLiveQemuProbeRunner {
     #[cfg(target_os = "linux")]
     deployment_path: Option<PathBuf>,
     #[cfg(target_os = "linux")]
-    host: Option<LinuxQemuAttemptHostConfig>,
+    artifact_dir: PathBuf,
+    #[cfg(target_os = "linux")]
+    host: Option<QemuAttemptHostConfig>,
 }
 
 #[cfg(all(target_os = "linux", not(any(test, feature = "test-double"))))]
 impl ProductionLiveQemuProbeRunner {
-    pub(super) fn new(deployment_path: Option<PathBuf>) -> Self {
+    pub(super) fn new(deployment_path: Option<PathBuf>, artifact_dir: PathBuf) -> Self {
         Self {
             deployment_path,
+            artifact_dir,
             host: None,
         }
     }
@@ -75,14 +78,17 @@ impl LiveQemuProbeRunner for ProductionLiveQemuProbeRunner {
         #[cfg(target_os = "linux")]
         let report = {
             if self.host.is_none() {
-                let deployment = load_guarded_campaign_deployment(self.deployment_path.as_deref())
-                    .map_err(|error| {
-                        backend_error(format!("load guarded selftest host deployment: {error}"))
-                    })?;
+                let deployment = resolve_cli_attempt_deployment(
+                    self.deployment_path.as_deref(),
+                    &self.artifact_dir,
+                )
+                .map_err(|error| {
+                    backend_error(format!("load selftest host deployment: {error}"))
+                })?;
                 self.host = Some(deployment.host);
             }
             let host = self.host.clone().ok_or_else(|| {
-                backend_error("live QEMU selftest has no guarded host deployment")
+                backend_error("live QEMU selftest has no resolved host deployment")
             })?;
             run_live_qemu_backend_probe(backend, host)?
         };
@@ -205,7 +211,7 @@ fn escape_debug_plan_field(value: &str) -> String {
 #[cfg(all(target_os = "linux", not(any(test, feature = "test-double"))))]
 pub(crate) fn run_live_qemu_backend_probe(
     backend: &ResolvedLocalBackend,
-    host: LinuxQemuAttemptHostConfig,
+    host: QemuAttemptHostConfig,
 ) -> Result<crucible_daemon::ProductionPluginProbeReport, CliError> {
     let (qemu, plugin) = match backend {
         ResolvedLocalBackend::Qemu { qemu, plugin, .. } => (qemu, plugin),

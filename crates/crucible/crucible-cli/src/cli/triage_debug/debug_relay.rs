@@ -130,6 +130,7 @@ pub(crate) fn plan_debug_invocation(
     }
 
     let plan = DebugInvocationPlan {
+        artifact_dir: _cli.artifact_dir.clone(),
         campaign_deployment: _cli.campaign_deployment.clone(),
         target,
         coordinate,

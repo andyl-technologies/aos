@@ -8,8 +8,8 @@
 mod daemon_sessions;
 
 use super::packaged_executor::{
-    load_campaign_run_deployment, prepare_cli_packaged_executor,
-    resolve_guarded_campaign_deployment_path,
+    prepare_cli_packaged_executor, prepare_cli_packaged_executor_unprivileged,
+    resolve_cli_attempt_deployment,
 };
 use super::*;
 use crate::cli_campaign_import::apply_campaign_import_manifests;
@@ -63,12 +63,16 @@ where
     S: Future<Output = Result<(), CliError>> + Send + 'static,
 {
     let debug_authorization = debug_authorization_policy(args)?;
-    let tls_acceptor = match (&args.tls_cert, &args.tls_key, &args.client_ca) {
-        (Some(certificate), Some(private_key), Some(client_ca)) => Some(
-            mutual_tls_acceptor_from_pem(certificate, private_key, client_ca)
-                .map_err(|error| serve_error(format!("serve mutual-TLS error: {error}")))?,
-        ),
-        _ => None,
+    let tls_acceptor = if args.listen.is_some() {
+        match (&args.tls_cert, &args.tls_key, &args.client_ca) {
+            (Some(certificate), Some(private_key), Some(client_ca)) => Some(
+                mutual_tls_acceptor_from_pem(certificate, private_key, client_ca)
+                    .map_err(|error| serve_error(format!("serve mutual-TLS error: {error}")))?,
+            ),
+            _ => None,
+        }
+    } else {
+        None
     };
     let use_test_double = serve_uses_test_double(cli, args);
     let resolved_production = if use_test_double {
@@ -80,25 +84,31 @@ where
             &debug_authorization,
         )?)
     };
-    let listener = tokio::net::TcpListener::bind(&args.listen)
-        .await
-        .map_err(|error| serve_error(format!("serve bind error: {error}")))?;
-    let address = listener
-        .local_addr()
-        .map_err(|error| serve_error(format!("serve bind error: {error}")))?;
-    if !cli.quiet {
-        let mode = if args.read_only {
-            "read-only"
-        } else {
-            "read-write"
-        };
-        let scheme = if tls_acceptor.is_some() {
-            "https"
-        } else {
-            "http"
-        };
-        println!("crucible: serving API daemon at {scheme}://{address} mode={mode}");
-    }
+    let listener = match args.listen.as_deref() {
+        Some(bind_address) => {
+            let listener = tokio::net::TcpListener::bind(bind_address)
+                .await
+                .map_err(|error| serve_error(format!("serve bind error: {error}")))?;
+            let address = listener
+                .local_addr()
+                .map_err(|error| serve_error(format!("serve bind error: {error}")))?;
+            if !cli.quiet {
+                let mode = if args.read_only {
+                    "read-only"
+                } else {
+                    "read-write"
+                };
+                let scheme = if tls_acceptor.is_some() {
+                    "https"
+                } else {
+                    "http"
+                };
+                println!("crucible: serving API daemon at {scheme}://{address} mode={mode}");
+            }
+            Some(listener)
+        }
+        None => None,
+    };
     let mode = if args.read_only {
         LifecycleServerMode::read_only()
     } else {
@@ -140,16 +150,13 @@ where
                         }
                     })?,
             };
-            let deployment_path =
-                resolve_guarded_campaign_deployment_path(observation_deployment.as_deref())
-                    .map_err(|error| {
-                        crucible_control_api::LifecycleApiError::ResumeObservationSource {
-                            message: format!("resolve guarded campaign deployment: {error}"),
-                        }
-                    })?;
-            let deployment = load_campaign_run_deployment(&deployment_path).map_err(|error| {
+            let deployment = resolve_cli_attempt_deployment(
+                observation_deployment.as_deref(),
+                observation_resolved.lazy_inputs.default_state_base_dir(),
+            )
+            .map_err(|error| {
                 crucible_control_api::LifecycleApiError::ResumeObservationSource {
-                    message: format!("load guarded campaign deployment: {error}"),
+                    message: format!("resolve campaign deployment: {error}"),
                 }
             })?;
             crucible_daemon::qemu_campaign_lifecycle::RemoteObservationResumeFactory::new(
@@ -393,32 +400,53 @@ fn open_local_campaign_service_with_store(
             "private finding target requires exactly one campaign runtime",
         ));
     }
-    let packaged_executor = match args.campaign_packaged_executor.as_deref() {
-        Some(deployment) => {
-            let executor_socket = args.campaign_executor_socket.first().ok_or_else(|| {
+    let packaged_executor_socket = if args.campaign_packaged_executor.is_some() {
+        Some(
+            args.campaign_executor_socket
+                .first()
+                .cloned()
+                .unwrap_or_else(|| state.join("executor.sock")),
+        )
+    } else {
+        None
+    };
+    let packaged_executor = match args.campaign_packaged_executor.as_ref() {
+        Some(deployment_override) => {
+            let executor_socket = packaged_executor_socket.as_deref().ok_or_else(|| {
                 usage_error("--campaign-packaged-executor requires one executor socket")
             })?;
-            Some(prepare_cli_packaged_executor(
-                &prepared,
-                args,
-                selected_campaigns.clone(),
-                executor_socket,
-                deployment,
-                production_qemu.ok_or_else(|| {
-                    serve_error("--campaign-packaged-executor requires --production-qemu")
-                })?,
-            )?)
+            let lifecycle = production_qemu.ok_or_else(|| {
+                serve_error("--campaign-packaged-executor requires --production-qemu")
+            })?;
+            let prepared_executor = match deployment_override.as_deref() {
+                Some(deployment) => prepare_cli_packaged_executor(
+                    &prepared,
+                    args,
+                    selected_campaigns.clone(),
+                    executor_socket,
+                    deployment,
+                    lifecycle,
+                )?,
+                None => prepare_cli_packaged_executor_unprivileged(
+                    &prepared,
+                    args,
+                    selected_campaigns.clone(),
+                    executor_socket,
+                    lifecycle,
+                )?,
+            };
+            Some(prepared_executor)
         }
         None => None,
     };
     let runtime_targets = if packaged_executor.is_some() {
-        let executor_socket = args.campaign_executor_socket.first().ok_or_else(|| {
+        let executor_socket = packaged_executor_socket.as_deref().ok_or_else(|| {
             usage_error("--campaign-packaged-executor requires one executor socket")
         })?;
         selected_campaigns
             .iter()
             .cloned()
-            .map(|campaign| (campaign, executor_socket.as_path()))
+            .map(|campaign| (campaign, executor_socket))
             .collect::<Vec<_>>()
     } else {
         args.campaign_runtime
@@ -490,7 +518,7 @@ pub(crate) struct PrivatePackagedCampaignRun<'a> {
     pub(crate) authority: &'a Path,
     pub(crate) campaign_socket: &'a Path,
     pub(crate) executor_socket: &'a Path,
-    pub(crate) deployment: &'a Path,
+    pub(crate) deployment: Option<&'a Path>,
     pub(crate) campaign: &'a str,
     pub(crate) target_attempt: crucible_campaign::AttemptId,
     pub(crate) lifecycle: &'a crucible_daemon::ProductionVmLifecycleConfig,
@@ -511,7 +539,7 @@ where
     F: FnMut() -> Result<bool, CliError>,
 {
     let args = ServeArgs {
-        listen: String::from("127.0.0.1:0"),
+        listen: None,
         max_sessions: None,
         production_qemu: true,
         qemu_rendezvous_ticks: None,
@@ -535,7 +563,7 @@ where
         campaign_runtime: vec![run.campaign.to_owned()],
         campaign_runtime_all: false,
         campaign_executor_socket: vec![run.executor_socket.to_path_buf()],
-        campaign_packaged_executor: Some(run.deployment.to_path_buf()),
+        campaign_packaged_executor: Some(run.deployment.map(Path::to_path_buf)),
         campaign_socket_mode: 0o600,
         guest_assets: GuestAssetArgs::default(),
     };
@@ -633,7 +661,7 @@ fn start_local_campaign_service(
 }
 
 async fn run_bound_daemon_services<L, F, S>(
-    listener: tokio::net::TcpListener,
+    listener: Option<tokio::net::TcpListener>,
     control_plane: Arc<tokio::sync::Mutex<LifecycleControlPlane<L, F>>>,
     mode: LifecycleServerMode,
     tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
@@ -654,6 +682,11 @@ where
     S: Future<Output = Result<(), CliError>> + Send + 'static,
 {
     let Some(campaign) = campaign else {
+        let Some(listener) = listener else {
+            return Err(usage_error(
+                "serve requires --listen <addr> or --campaign-socket <path> (at least one listener is required)",
+            ));
+        };
         return run_bound_lifecycle_server(
             listener,
             control_plane,
@@ -669,11 +702,33 @@ where
         thread: campaign_thread,
         mut done,
     } = start_local_campaign_service(campaign)?;
-    let wait_shutdown = campaign_shutdown.clone();
-    let combined_shutdown = async move {
+    let post_campaign_control_plane = Arc::clone(&control_plane);
+    let lifecycle_result = if let Some(listener) = listener {
+        let wait_shutdown = campaign_shutdown.clone();
+        let combined_shutdown = async move {
+            match crate::host_boundary::first_completed(shutdown, &mut done).await {
+                crate::host_boundary::HostRaceOutcome::First(result) => {
+                    wait_shutdown.shutdown();
+                    result
+                }
+                crate::host_boundary::HostRaceOutcome::Second(report) => {
+                    Err(campaign_service_stopped_error(report.ok().flatten()))
+                }
+            }
+        };
+        run_bound_lifecycle_server(
+            listener,
+            control_plane,
+            mode,
+            tls_acceptor,
+            debug_authorization,
+            combined_shutdown,
+        )
+        .await
+    } else {
         match crate::host_boundary::first_completed(shutdown, &mut done).await {
             crate::host_boundary::HostRaceOutcome::First(result) => {
-                wait_shutdown.shutdown();
+                campaign_shutdown.shutdown();
                 result
             }
             crate::host_boundary::HostRaceOutcome::Second(report) => {
@@ -681,16 +736,6 @@ where
             }
         }
     };
-    let post_campaign_control_plane = Arc::clone(&control_plane);
-    let lifecycle_result = run_bound_lifecycle_server(
-        listener,
-        control_plane,
-        mode,
-        tls_acceptor,
-        debug_authorization,
-        combined_shutdown,
-    )
-    .await;
     campaign_shutdown.shutdown();
     let campaign_result = match tokio::task::spawn_blocking(move || campaign_thread.join()).await {
         Err(error) => Err(serve_error(format!("campaign service join error: {error}"))),
@@ -964,6 +1009,11 @@ pub(crate) fn validate_serve_invocation_for_backend(
         let _ = backend;
         false
     };
+    if args.listen.is_none() && args.campaign_socket.is_none() {
+        return Err(usage_error(
+            "serve requires --listen <addr> or --campaign-socket <path> (at least one listener is required)",
+        ));
+    }
     if args.max_sessions == Some(0) {
         return Err(usage_error("--max-sessions must be greater than zero"));
     }
@@ -1017,28 +1067,30 @@ pub(crate) fn validate_serve_invocation_for_backend(
             "--campaign-socket-mode must grant write access and contain only permission bits",
         ));
     }
-    let tls_file_count = [
-        args.tls_cert.is_some(),
-        args.tls_key.is_some(),
-        args.client_ca.is_some(),
-    ]
-    .into_iter()
-    .filter(|present| *present)
-    .count();
-    if tls_file_count != 0 && tls_file_count != 3 {
-        return Err(usage_error(
-            "--tls-cert, --tls-key, and --client-ca must be supplied together",
-        ));
-    }
-    if tls_file_count == 3 && args.trusted_unauthenticated_bind {
-        return Err(usage_error(
-            "--trusted-unauthenticated-bind cannot be combined with mutual TLS",
-        ));
-    }
-    if tls_file_count == 0 && !args.trusted_unauthenticated_bind {
-        return Err(usage_error(
-            "serve requires mutual TLS or explicit --trusted-unauthenticated-bind",
-        ));
+    if args.listen.is_some() {
+        let tls_file_count = [
+            args.tls_cert.is_some(),
+            args.tls_key.is_some(),
+            args.client_ca.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count();
+        if tls_file_count != 0 && tls_file_count != 3 {
+            return Err(usage_error(
+                "--tls-cert, --tls-key, and --client-ca must be supplied together",
+            ));
+        }
+        if tls_file_count == 3 && args.trusted_unauthenticated_bind {
+            return Err(usage_error(
+                "--trusted-unauthenticated-bind cannot be combined with mutual TLS",
+            ));
+        }
+        if tls_file_count == 0 && !args.trusted_unauthenticated_bind {
+            return Err(usage_error(
+                "serve requires mutual TLS or explicit --trusted-unauthenticated-bind",
+            ));
+        }
     }
     let _ = debug_authorization_policy(args)?;
     Ok(())
@@ -1083,12 +1135,18 @@ fn campaign_store_maintenance_config(
 
 fn validate_campaign_runtime_attachments(args: &ServeArgs) -> Result<(), CliError> {
     let packaged = args.campaign_packaged_executor.is_some();
+    if let Some(Some(path)) = args.campaign_packaged_executor.as_ref()
+        && path.as_os_str().is_empty()
+    {
+        return Err(usage_error(
+            "--campaign-packaged-executor path cannot be empty",
+        ));
+    }
     if packaged {
-        if args.campaign_executor_socket.is_empty()
-            || args
-                .campaign_executor_socket
-                .windows(2)
-                .any(|pair| pair[0] != pair[1])
+        if args
+            .campaign_executor_socket
+            .windows(2)
+            .any(|pair| pair[0] != pair[1])
         {
             return Err(usage_error(
                 "--campaign-packaged-executor requires one shared executor socket value",

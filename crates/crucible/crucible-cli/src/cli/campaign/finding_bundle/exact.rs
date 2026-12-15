@@ -70,12 +70,15 @@ pub(super) fn replay_exact_finding(
     closure
         .validate_for_schedule(model.scenario_form(), model.schedule())
         .map_err(|error| backend_error(format!("finding replay choices are invalid: {error}")))?;
-    let deployment = crate::cli_verify_serve::load_guarded_campaign_deployment(
+    let deployment = crate::cli_verify_serve::resolve_cli_attempt_deployment(
         cli.campaign_deployment.as_deref(),
+        &cli.artifact_dir,
     )?;
-    guests
-        .grant_read_only_access_to_child_group(deployment.host.child_group_id())
-        .map_err(CliError::Io)?;
+    if let Some(gid) = deployment.host.guarded_child_group_id() {
+        guests
+            .grant_read_only_access_to_child_group(gid)
+            .map_err(CliError::Io)?;
+    }
     let recipe = capture.recipe();
     if deployment.resources.maximum_execution_quanta() < recipe.lifecycle_quantum_budget {
         return Err(backend_error(

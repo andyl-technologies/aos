@@ -830,7 +830,11 @@ mod tests {
             plugin_source: QemuDiscoverySource::Flag,
         };
 
-        let config = crate::cli_run_save::production_qemu_lifecycle_config(&backend, &overrides)?;
+        let config = crate::cli_run_save::production_qemu_lifecycle_config(
+            &backend,
+            &overrides,
+            &temp.path().join("default-run-state"),
+        )?;
         let alpha = config
             .node_guest_assets()
             .get(&crucible_engine::NodeId {
@@ -856,6 +860,26 @@ mod tests {
             })
             .expect("gamma node override");
         assert_eq!(gamma.initrd, Some(node_initrd));
+
+        if std::env::var_os("CRUCIBLE_RUN_STATE_ROOT").is_none() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut default_overrides = overrides;
+            default_overrides.run_state_root = None;
+            let fallback_run_state = temp.path().join("auto-default-run-state");
+            assert!(!fallback_run_state.exists());
+            let fallback_config = crate::cli_run_save::production_qemu_lifecycle_config(
+                &backend,
+                &default_overrides,
+                &fallback_run_state,
+            )?;
+            assert_eq!(fallback_config.run_state_root(), fallback_run_state);
+            assert!(fallback_run_state.is_dir());
+            assert_eq!(
+                fs::metadata(&fallback_run_state)?.permissions().mode() & 0o777,
+                0o700
+            );
+        }
 
         Ok(())
     }

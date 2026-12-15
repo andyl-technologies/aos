@@ -302,6 +302,7 @@ mod tests {
             source_observation_evidence: None,
         };
         let mut resume_plan = ResumeInvocationPlan {
+            artifact_dir: temp.path().to_path_buf(),
             campaign_deployment: None,
             savepoint: ResumeSavepointRef::CheckpointHash(saved_checkpoint.id),
             store_root: temp.path().join("dag-store"),

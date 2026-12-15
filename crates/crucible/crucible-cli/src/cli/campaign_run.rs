@@ -8,9 +8,7 @@ use super::*;
 
 use std::sync::Arc;
 
-use super::packaged_executor::{
-    load_campaign_run_deployment, resolve_guarded_campaign_deployment_path,
-};
+use super::packaged_executor::{default_run_state_root, resolve_cli_attempt_deployment};
 use crucible_campaign::{
     AttemptResourceLimits, CampaignState, ObservationCondition, ObservationStopSatisfaction,
     StopCondition, StopOutcome,
@@ -73,10 +71,12 @@ pub(super) fn run_local_qemu_campaign_workflow(
     ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
     run_plan: &RunInvocationPlan,
 ) -> Result<BackendCommandOutcome, CliError> {
-    let mut lifecycle = production_qemu_lifecycle_config(backend, &run_plan.guest_assets)?
-        .with_run_ceiling_ticks(scenario_run_ceiling_ticks(
-            run_plan.scenario.scenario_form(),
-        ));
+    let default_run_state = default_run_state_root(&run_plan.artifact_dir)?;
+    let mut lifecycle =
+        production_qemu_lifecycle_config(backend, &run_plan.guest_assets, &default_run_state)?
+            .with_run_ceiling_ticks(scenario_run_ceiling_ticks(
+                run_plan.scenario.scenario_form(),
+            ));
     if let Some(store_root) = &run_plan.save_store_root {
         let artifacts: Arc<dyn crucible_engine::DagStore> =
             Arc::new(crucible_engine::LocalDagStore::new(store_root));
@@ -112,14 +112,19 @@ pub(super) fn run_local_qemu_interactive_workflow(
         ));
     }
 
-    let deployment_path =
-        resolve_guarded_campaign_deployment_path(run_plan.campaign_deployment.as_deref())?;
-    let deployment = load_campaign_run_deployment(&deployment_path)?;
+    let deployment = resolve_cli_attempt_deployment(
+        run_plan.campaign_deployment.as_deref(),
+        &run_plan.artifact_dir,
+    )?;
     let resources = guarded_run_resources(deployment.resources, run_plan.max_quanta)?;
-    let mut lifecycle = production_qemu_lifecycle_config(backend, &run_plan.guest_assets)?
-        .with_run_ceiling_ticks(scenario_run_ceiling_ticks(
-            run_plan.scenario.scenario_form(),
-        ));
+    let mut lifecycle = production_qemu_lifecycle_config(
+        backend,
+        &run_plan.guest_assets,
+        &deployment.run_state_root,
+    )?
+    .with_run_ceiling_ticks(scenario_run_ceiling_ticks(
+        run_plan.scenario.scenario_form(),
+    ));
     if let Some(store_root) = &run_plan.save_store_root {
         let artifacts: Arc<dyn crucible_engine::DagStore> =
             Arc::new(crucible_engine::LocalDagStore::new(store_root));

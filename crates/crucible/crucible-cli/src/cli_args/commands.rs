@@ -540,10 +540,16 @@ impl DebugStepGrainArg {
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
+#[command(group(
+    ArgGroup::new("serve_listener")
+        .args(["listen", "campaign_socket"])
+        .required(true)
+        .multiple(true)
+))]
 pub(crate) struct ServeArgs {
-    /// Address to bind the API on. Required.
-    #[arg(long, value_name = "addr", required = true)]
-    pub(crate) listen: String,
+    /// Address to bind the API on.
+    #[arg(long, value_name = "addr")]
+    pub(crate) listen: Option<String>,
     /// Concurrency cap on live sessions.
     #[arg(long, value_name = "n")]
     pub(crate) max_sessions: Option<usize>,
@@ -620,8 +626,7 @@ pub(crate) struct ServeArgs {
         value_name = "name",
         requires_all = [
             "campaign_socket",
-            "campaign_component_authority",
-            "campaign_executor_socket"
+            "campaign_component_authority"
         ],
         conflicts_with = "read_only"
     )]
@@ -632,7 +637,6 @@ pub(crate) struct ServeArgs {
         requires_all = [
             "campaign_socket",
             "campaign_component_authority",
-            "campaign_executor_socket",
             "campaign_packaged_executor"
         ],
         conflicts_with_all = ["campaign_runtime", "read_only"]
@@ -647,18 +651,18 @@ pub(crate) struct ServeArgs {
         conflicts_with = "read_only"
     )]
     pub(crate) campaign_executor_socket: Vec<PathBuf>,
-    /// Start one scenario-catalogued packaged QEMU pool from this deployment file.
+    /// Start one scenario-catalogued packaged QEMU pool, optionally from a deployment file.
     #[arg(
         long,
         value_name = "path",
+        num_args = 0..=1,
         requires_all = [
             "campaign_socket",
-            "campaign_component_authority",
-            "campaign_executor_socket"
+            "campaign_component_authority"
         ],
         conflicts_with = "read_only"
     )]
-    pub(crate) campaign_packaged_executor: Option<PathBuf>,
+    pub(crate) campaign_packaged_executor: Option<Option<PathBuf>>,
     /// Set the managed campaign socket's Unix permission bits in octal.
     #[arg(
         long,

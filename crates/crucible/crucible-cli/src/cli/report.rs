@@ -120,6 +120,7 @@ impl TriageInvocationPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DebugInvocationPlan {
+    pub(super) artifact_dir: PathBuf,
     pub(super) campaign_deployment: Option<PathBuf>,
     pub(super) target: DebugPlanTarget,
     pub(super) coordinate: DebugPlanCoordinate,

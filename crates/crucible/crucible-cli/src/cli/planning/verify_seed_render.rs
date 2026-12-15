@@ -55,6 +55,7 @@ pub(crate) fn plan_verify_invocation(
     let plan = VerifyInvocationPlan {
         mode,
         store_root: store_root.to_path_buf(),
+        artifact_dir: PathBuf::from("./.crucible"),
         campaign_deployment: None,
         requested_runs: args.runs,
         reductions,

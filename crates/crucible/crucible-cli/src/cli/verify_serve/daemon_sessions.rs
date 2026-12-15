@@ -1,8 +1,6 @@
 //! Production QEMU session factory and isolated per-session state retention for `crucible serve`.
 
-use super::packaged_executor::{
-    load_campaign_run_deployment, resolve_guarded_campaign_deployment_path,
-};
+use super::packaged_executor::{default_run_state_root, resolve_cli_attempt_deployment};
 use super::*;
 
 #[derive(Clone)]
@@ -10,6 +8,8 @@ pub(super) struct LazyProductionQemuInputs {
     pub(super) qemu: Option<PathBuf>,
     pub(super) plugin: Option<PathBuf>,
     pub(super) store: Option<PathBuf>,
+    pub(super) artifact_dir: PathBuf,
+    pub(super) campaign_state: Option<PathBuf>,
     pub(super) rendezvous_interval_ticks: Option<u64>,
     pub(super) quantum_budget: Option<u64>,
     pub(super) debug_authorization: DebugAuthorizationPolicy,
@@ -34,6 +34,8 @@ impl LazyProductionQemuInputs {
             qemu: cli.qemu.clone(),
             plugin: cli.plugin.clone(),
             store: cli.store.clone(),
+            artifact_dir: cli.artifact_dir.clone(),
+            campaign_state: args.campaign_state.clone(),
             rendezvous_interval_ticks: packaged_executor::production_rendezvous_interval(
                 args.qemu_rendezvous_ticks,
                 args.campaign_packaged_executor.is_some(),
@@ -42,6 +44,10 @@ impl LazyProductionQemuInputs {
             debug_authorization: debug_authorization.clone(),
             guest_assets,
         }
+    }
+
+    pub(super) fn default_state_base_dir(&self) -> &Path {
+        self.campaign_state.as_deref().unwrap_or(&self.artifact_dir)
     }
 
     pub(super) fn resolve_runtime(
@@ -61,7 +67,7 @@ impl LazyProductionQemuInputs {
             campaign_deployment: None,
             format: None,
             trace: None,
-            artifact_dir: PathBuf::from("./.crucible"),
+            artifact_dir: self.artifact_dir.clone(),
             verbose: 0,
             quiet: true,
             command: Commands::Selftest(SelftestArgs::default()),
@@ -76,7 +82,9 @@ impl LazyProductionQemuInputs {
                 ));
             }
         };
-        let mut config = production_qemu_lifecycle_config(&backend, &self.guest_assets)?;
+        let default_run_state = default_run_state_root(self.default_state_base_dir())?;
+        let mut config =
+            production_qemu_lifecycle_config(&backend, &self.guest_assets, &default_run_state)?;
         if let Some(interval) = self.rendezvous_interval_ticks {
             config = config.with_rendezvous_interval_ticks(interval);
         }
@@ -179,17 +187,15 @@ pub(super) fn build_daemon_production_qemu_session(
                 .0
         }
     };
-    let deployment_path =
-        resolve_guarded_campaign_deployment_path(campaign_deployment).map_err(|error| {
-            crucible_control_api::LifecycleApiError::LoopFactory {
-                message: format!("resolve guarded campaign deployment: {error}"),
-            }
-        })?;
-    let deployment = load_campaign_run_deployment(&deployment_path).map_err(|error| {
-        crucible_control_api::LifecycleApiError::LoopFactory {
-            message: format!("load guarded campaign deployment: {error}"),
-        }
-    })?;
+    let deployment = resolve_cli_attempt_deployment(
+        campaign_deployment,
+        resolved.lazy_inputs.default_state_base_dir(),
+    )
+    .map_err(
+        |error| crucible_control_api::LifecycleApiError::LoopFactory {
+            message: format!("resolve campaign deployment: {error}"),
+        },
+    )?;
     let (isolated_root, retention) =
         allocate_isolated_session_run_state_root(base_config.run_state_root())?;
     let session_config = base_config.with_run_state_root(isolated_root);
@@ -247,6 +253,8 @@ mod tests {
                 qemu: None,
                 plugin: None,
                 store: None,
+                artifact_dir: PathBuf::from("./.crucible"),
+                campaign_state: None,
                 rendezvous_interval_ticks: None,
                 quantum_budget: None,
                 debug_authorization: DebugAuthorizationPolicy::deny_all(),

@@ -1584,7 +1584,7 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "run_state_root",
             ][..],
             concat!(
-                "about=Run the daemon hosting the API\nusage=Usage: crucible serve [OPTIONS] --listen <addr>\nlisten=Address to bind the API on. Required\nmax_sessions=Concurrency cap on live sessions\nproduction_qemu=Host sessions with the packaged production QEMU lifecycle\nqemu_rendezvous_ticks=Cap production-QEMU RUNs at this exact simulation-tick interval\nqemu_quantum_budget=Limit the number of scheduler quanta in a production-QEMU session\nread_only=Accept only read-only API calls (query/watch); no mutate\ntls_cert=Server certificate chain for authenticated remote access\ntls_key=Server private key for authenticated remote access\nclient_ca=CA certificate used to authenticate remote clients\ntrusted_unauthenticated_bind=Permit cleartext access on this explicitly trusted bind address\ndebug_role=Map a client certificate fingerprint to debugger capabilities\ncampaign_socket=Host the local CampaignService on this managed Unix socket\ncampaign_state=Retain local campaign objects and refs below this existing directory\ncampaign_policy=Load the strict local campaign peer policy from this file\ncampaign_store=Load a strict composed campaign repository-store deployment\ncampaign_maintenance_interval_ms=Run bounded campaign-store maintenance at this fixed cadence\ncampaign_maintenance_write_back_transfers=Complete at most this many write-back transfers per maintenance pass\ncampaign_maintenance_s3_nodes=Visit at most this many S3 leaves per maintenance pass\ncampaign_maintenance_s3_uploads=Abort at most this many unfinished uploads per visited S3 leaf\ncampaign_component_authority=Load distinct planner/debugger component authority keys from this file\ncampaign_import_manifest=Import verified campaign creation artifacts before binding the socket\ncampaign_runtime=Attach the packaged planner and an authenticated local executor to a campaign\ncampaign_runtime_all=Attach every authenticated campaign in the bounded local catalog\ncampaign_executor_socket=Connect one attached campaign runtime to this owner-only Unix socket; repeat in runtime order unless a packaged pool shares one endpoint\ncampaign_packaged_executor=Start one scenario-catalogued packaged QEMU pool from this deployment file\ncampaign_socket_mode=Set the managed campaign socket's Unix permission bits in octal\n",
+                "about=Run the daemon hosting the API\nusage=Usage: crucible serve [OPTIONS] <--listen <addr>|--campaign-socket <path>>\nlisten=Address to bind the API on\nmax_sessions=Concurrency cap on live sessions\nproduction_qemu=Host sessions with the packaged production QEMU lifecycle\nqemu_rendezvous_ticks=Cap production-QEMU RUNs at this exact simulation-tick interval\nqemu_quantum_budget=Limit the number of scheduler quanta in a production-QEMU session\nread_only=Accept only read-only API calls (query/watch); no mutate\ntls_cert=Server certificate chain for authenticated remote access\ntls_key=Server private key for authenticated remote access\nclient_ca=CA certificate used to authenticate remote clients\ntrusted_unauthenticated_bind=Permit cleartext access on this explicitly trusted bind address\ndebug_role=Map a client certificate fingerprint to debugger capabilities\ncampaign_socket=Host the local CampaignService on this managed Unix socket\ncampaign_state=Retain local campaign objects and refs below this existing directory\ncampaign_policy=Load the strict local campaign peer policy from this file\ncampaign_store=Load a strict composed campaign repository-store deployment\ncampaign_maintenance_interval_ms=Run bounded campaign-store maintenance at this fixed cadence\ncampaign_maintenance_write_back_transfers=Complete at most this many write-back transfers per maintenance pass\ncampaign_maintenance_s3_nodes=Visit at most this many S3 leaves per maintenance pass\ncampaign_maintenance_s3_uploads=Abort at most this many unfinished uploads per visited S3 leaf\ncampaign_component_authority=Load distinct planner/debugger component authority keys from this file\ncampaign_import_manifest=Import verified campaign creation artifacts before binding the socket\ncampaign_runtime=Attach the packaged planner and an authenticated local executor to a campaign\ncampaign_runtime_all=Attach every authenticated campaign in the bounded local catalog\ncampaign_executor_socket=Connect one attached campaign runtime to this owner-only Unix socket; repeat in runtime order unless a packaged pool shares one endpoint\ncampaign_packaged_executor=Start one scenario-catalogued packaged QEMU pool, optionally from a deployment file\ncampaign_socket_mode=Set the managed campaign socket's Unix permission bits in octal\n",
                 guest_asset_help!(),
             ),
         ),
@@ -1887,7 +1887,7 @@ pub(super) fn cli_help_surface_rejects_unimplemented_future_flags() {
     let Commands::Serve(args) = serve.command else {
         panic!("expected serve command");
     };
-    assert_eq!(args.listen, "127.0.0.1:9001");
+    assert_eq!(args.listen.as_deref(), Some("127.0.0.1:9001"));
 
     let max_sessions_serve = Cli::parse_from([
         "crucible",
@@ -2670,7 +2670,43 @@ pub(super) fn cli_serve_campaign_profile_rejects_partial_or_invalid_input() {
         ],
     ));
     assert!(discovered.campaign_runtime_all);
+    assert_eq!(
+        discovered.campaign_packaged_executor,
+        Some(Some(PathBuf::from("/tmp/executor-deployment.toml")))
+    );
     validate_serve_invocation(&discovered).expect("automatic packaged runtime discovery");
+
+    // Omitting both --listen and --campaign-socket is rejected at parse time and validation.
+    assert!(Cli::try_parse_from(["crucible", "serve"]).is_err());
+    let mut no_listener = discovered;
+    no_listener.listen = None;
+    no_listener.campaign_socket = None;
+    assert!(matches!(
+        validate_serve_invocation(&no_listener),
+        Err(CliError::Usage(_))
+    ));
+
+    // Unix-socket-only serve without --listen or --trusted-unauthenticated-bind is valid,
+    // including bare --campaign-packaged-executor with default executor socket.
+    let unix_only = parse_serve(vec![
+        "crucible",
+        "serve",
+        "--campaign-socket",
+        "/tmp/campaign.sock",
+        "--campaign-state",
+        "/tmp/campaign-state",
+        "--campaign-policy",
+        "/tmp/campaign-policy",
+        "--campaign-component-authority",
+        "/tmp/component-authority",
+        "--campaign-runtime-all",
+        "--campaign-packaged-executor",
+    ]);
+    assert_eq!(unix_only.listen, None);
+    assert_eq!(unix_only.campaign_packaged_executor, Some(None));
+    assert!(unix_only.campaign_executor_socket.is_empty());
+    validate_serve_invocation(&unix_only)
+        .expect("unix-socket-only serve with bare unprivileged packaged executor is valid");
 }
 
 #[test]

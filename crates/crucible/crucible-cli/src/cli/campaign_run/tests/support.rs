@@ -145,6 +145,7 @@ pub(super) fn default_resume_plan(
     store: &Path,
 ) -> ResumeInvocationPlan {
     ResumeInvocationPlan {
+        artifact_dir: store.to_path_buf(),
         campaign_deployment: None,
         savepoint: ResumeSavepointRef::CheckpointHash(evidence.checkpoint.id),
         store_root: store.to_path_buf(),

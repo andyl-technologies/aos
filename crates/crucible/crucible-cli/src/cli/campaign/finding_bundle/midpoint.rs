@@ -17,7 +17,7 @@ pub(super) struct PreparedFindingBundleMidpoint {
     pub(super) midpoint: crucible_daemon::ArchivedFindingDebugMidpoint,
     pub(super) checkpoints: Arc<ExactCheckpointStore>,
     pub(super) lifecycle: crucible_daemon::ProductionVmLifecycleConfig,
-    pub(super) host: crucible_daemon::LinuxQemuAttemptHostConfig,
+    pub(super) host: crucible_daemon::QemuAttemptHostConfig,
     pub(super) resources: AttemptResourceLimits,
     pub(super) report: Value,
     pub(super) private: tempfile::TempDir,
@@ -210,12 +210,15 @@ pub(super) fn prepare_finding_bundle_midpoint(
     if let Some(trace) = &fault_trace {
         lifecycle = lifecycle.with_fault_replay(trace.clone());
     }
-    let deployment = crate::cli_verify_serve::load_guarded_campaign_deployment(
+    let deployment = crate::cli_verify_serve::resolve_cli_attempt_deployment(
         cli.campaign_deployment.as_deref(),
+        &cli.artifact_dir,
     )?;
-    guests
-        .grant_read_only_access_to_child_group(deployment.host.child_group_id())
-        .map_err(CliError::Io)?;
+    if let Some(gid) = deployment.host.guarded_child_group_id() {
+        guests
+            .grant_read_only_access_to_child_group(gid)
+            .map_err(CliError::Io)?;
+    }
     let recipe = capture.recipe();
     if deployment.resources.maximum_execution_quanta() < recipe.lifecycle_quantum_budget {
         return Err(backend_error(

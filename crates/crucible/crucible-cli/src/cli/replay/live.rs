@@ -295,6 +295,7 @@ pub(crate) fn replay_live_qemu_evidence_with_oracles(
     let (_run_plan, report) = run_live_qemu_artifact_replay(
         backend,
         cli.campaign_deployment.as_deref(),
+        &cli.artifact_dir,
         scenario,
         model.schedule(),
         &contract,
@@ -619,17 +620,22 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
         None
     };
 
-    let deployment = crate::cli_verify_serve::load_guarded_campaign_deployment(
+    let deployment = crate::cli_verify_serve::resolve_cli_attempt_deployment(
         cli.campaign_deployment.as_deref(),
+        &cli.artifact_dir,
     )?;
     let resources =
         crate::cli_verify_serve::campaign_run::guarded_run_resources(deployment.resources, None)?;
     let artifacts: std::sync::Arc<dyn crucible_engine::DagStore> = std::sync::Arc::new(
         crucible_engine::LocalDagStore::new(default_run_store_root(cli)),
     );
-    let mut lifecycle = production_qemu_lifecycle_config(backend, &GuestAssetOverrides::default())?
-        .with_world_artifacts(artifacts.clone())
-        .with_signal_artifacts(artifacts);
+    let mut lifecycle = production_qemu_lifecycle_config(
+        backend,
+        &GuestAssetOverrides::default(),
+        &deployment.run_state_root,
+    )?
+    .with_world_artifacts(artifacts.clone())
+    .with_signal_artifacts(artifacts);
     if let Some((_, shared_sink)) = &formal_oracles {
         lifecycle = lifecycle
             .with_formal_sink(Arc::clone(shared_sink) as Arc<dyn crucible_engine::FormalEventSink>);

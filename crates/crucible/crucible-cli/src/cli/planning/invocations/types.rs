@@ -94,6 +94,7 @@ pub(crate) const SERVE_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(1)
 pub(crate) struct RunInvocationPlan {
     pub(crate) scenario: RunScenarioRef,
     pub(crate) save_store_root: Option<PathBuf>,
+    pub(crate) artifact_dir: PathBuf,
     pub(crate) campaign_deployment: Option<PathBuf>,
     pub(crate) request_seed: Option<crucible_engine::Seed>,
     pub(crate) terminal_condition: RunTerminalCondition,
@@ -169,6 +170,7 @@ impl SaveOutputTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResumeInvocationPlan {
+    pub(crate) artifact_dir: PathBuf,
     pub(crate) campaign_deployment: Option<PathBuf>,
     pub(crate) savepoint: ResumeSavepointRef,
     pub(crate) store_root: PathBuf,
@@ -547,6 +549,7 @@ impl RunScenarioRef {
 pub(crate) struct VerifyInvocationPlan {
     pub(crate) mode: VerifyMode,
     pub(crate) store_root: PathBuf,
+    pub(crate) artifact_dir: PathBuf,
     pub(crate) campaign_deployment: Option<PathBuf>,
     pub(crate) requested_runs: usize,
     pub(crate) reductions: Vec<VerifyReductionPlan>,

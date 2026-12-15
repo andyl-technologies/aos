@@ -63,6 +63,7 @@ pub(crate) fn plan_run_invocation(
     Ok(RunInvocationPlan {
         scenario,
         save_store_root: Some(store_root.to_path_buf()),
+        artifact_dir: PathBuf::from("./.crucible"),
         campaign_deployment: None,
         request_seed: None,
         terminal_condition,
@@ -349,6 +350,7 @@ pub(crate) fn plan_resume_invocation(
     };
 
     Ok(ResumeInvocationPlan {
+        artifact_dir: PathBuf::from("./.crucible"),
         campaign_deployment: None,
         savepoint,
         store_root: store_root.to_path_buf(),
