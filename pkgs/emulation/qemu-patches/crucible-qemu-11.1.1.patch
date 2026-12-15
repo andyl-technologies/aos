@@ -1,4 +1,4 @@
-From b2e300744a948348b8a86c999c49e9dce6838d33 Mon Sep 17 00:00:00 2001
+From 95b441c05084a6b5bfa906d23caf6d6fc034d714 Mon Sep 17 00:00:00 2001
 From: Dylan Plecki <dylan@andyl.com>
 Date: Thu, 3 Dec 2026 18:25:00 -0800
 Subject: [PATCH] Integrate deterministic execution, slimmed targets, and
@@ -27,8 +27,9 @@ reactivation, zero-copy synchronous incremental 4 KiB BLAKE3 RAM
 fingerprinting, deterministic sim-mode SoftMMU TLB sizing, split x86
 iTLB/dTLB, observer-invariant dirty tracking, logical TLB VMState
 migration, schema v4 optional cgroup placement in hot-fork child process
-contracts, and 4 KiB max_transfer limits with defensive transfer chunking in
-crucible-shmem.
+contracts, 4 KiB max_transfer limits with defensive transfer chunking in
+crucible-shmem, and bdrv_co_flush registration on crucible-shmem to prevent
+short-circuited host-timed flush completion bottom halves.
 
 Signed-off-by: Dylan Plecki <dylan@andyl.com>
 
@@ -12551,10 +12552,10 @@ index 0000000000000000000000000000000000000000..9fd94deb66d7e8c432664e9f32766f56
 +}
 diff --git a/block/crucible-shmem.c b/block/crucible-shmem.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..c4904bb91de8c3f74c21c2445a88e79f15880a24
+index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcda087784e
 --- /dev/null
 +++ b/block/crucible-shmem.c
-@@ -0,0 +1,1123 @@
+@@ -0,0 +1,1131 @@
 +/*
 + * Crucible shmem block driver
 + *
@@ -13665,7 +13666,15 @@ index 0000000000000000000000000000000000000000..c4904bb91de8c3f74c21c2445a88e79f
 +    .bdrv_co_getlength      = crucible_shmem_co_getlength,
 +    .bdrv_co_preadv         = crucible_shmem_co_preadv,
 +    .bdrv_co_pwritev        = crucible_shmem_co_pwritev,
-+    .bdrv_co_flush_to_disk  = crucible_shmem_co_flush,
++    /*
++     * Register bdrv_co_flush rather than bdrv_co_flush_to_disk so QEMU's
++     * generic bdrv_co_flush never short-circuits consecutive guest flushes on
++     * flushed_gen == write_gen.  A short-circuited flush would bypass the
++     * shmem durability/latency model and return synchronously inside
++     * blk_aio_prwv, scheduling a host-timed blk_aio_complete_bh that can wake
++     * a halted vCPU after sim+icount publishes an idle boundary.
++     */
++    .bdrv_co_flush          = crucible_shmem_co_flush,
 +    .bdrv_co_pdiscard       = crucible_shmem_co_pdiscard,
 +    .bdrv_refresh_limits    = crucible_shmem_refresh_limits,
 +    .bdrv_refresh_filename  = crucible_shmem_refresh_filename,
