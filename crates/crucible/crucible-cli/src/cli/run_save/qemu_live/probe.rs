@@ -235,7 +235,7 @@ pub(crate) fn run_live_qemu_backend_probe(
     let architecture = live_qemu_native_guest_architecture()?;
     let mut request =
         ProductionPluginProbeRequest::new(qemu, plugin, kernel, root_image, architecture, host);
-    if let Some(cmdline) = live_qemu_kernel_cmdline(None) {
+    if let Some(cmdline) = live_qemu_kernel_cmdline(None, architecture) {
         request = request.with_kernel_cmdline(cmdline);
     }
     run_guarded_production_plugin_probe(request).map_err(|error| {
@@ -290,11 +290,33 @@ pub(super) fn optional_live_qemu_asset(
     Ok(Some(path))
 }
 
-pub(super) fn live_qemu_kernel_cmdline(cli_override: Option<&str>) -> Option<String> {
-    cli_override
+const DEFAULT_X86_64_KERNEL_CMDLINE: &str =
+    "console=ttyS0 reboot=k panic=1 root=/dev/vda ro net.ifnames=0 init=/init";
+const DEFAULT_AARCH64_KERNEL_CMDLINE: &str =
+    "console=ttyAMA0 reboot=k panic=1 root=/dev/vda ro net.ifnames=0 init=/init";
+
+pub(super) fn default_live_qemu_kernel_cmdline(
+    architecture: crucible_engine::VmArchitecture,
+) -> &'static str {
+    match architecture {
+        crucible_engine::VmArchitecture::X86_64 => DEFAULT_X86_64_KERNEL_CMDLINE,
+        crucible_engine::VmArchitecture::Aarch64 => DEFAULT_AARCH64_KERNEL_CMDLINE,
+    }
+}
+
+pub(super) fn live_qemu_kernel_cmdline(
+    cli_override: Option<&str>,
+    architecture: crucible_engine::VmArchitecture,
+) -> Option<String> {
+    let explicit = cli_override
         .map(str::to_owned)
         .or_else(|| std::env::var("CRUCIBLE_KERNEL_CMDLINE").ok())
-        .or_else(|| option_env!("CRUCIBLE_AOS_KERNEL_CMDLINE").map(str::to_owned))
+        .or_else(|| option_env!("CRUCIBLE_AOS_KERNEL_CMDLINE").map(str::to_owned));
+    match explicit {
+        Some(value) if value.trim().is_empty() => None,
+        Some(value) => Some(value),
+        None => Some(default_live_qemu_kernel_cmdline(architecture).to_owned()),
+    }
 }
 
 pub(super) fn live_qemu_root_image_format(
@@ -368,11 +390,17 @@ fn resolve_aarch64_guest_assets(
 ) -> Result<Option<(PathBuf, PathBuf, Option<String>)>, CliError> {
     match (kernel, root_image, kernel_cmdline) {
         (Some(kernel), Some(root_image), Some(kernel_cmdline)) => {
-            Ok(Some((kernel, root_image, Some(kernel_cmdline))))
+            let cmdline = (!kernel_cmdline.trim().is_empty()).then_some(kernel_cmdline);
+            Ok(Some((kernel, root_image, cmdline)))
         }
+        (Some(kernel), Some(root_image), None) => Ok(Some((
+            kernel,
+            root_image,
+            Some(DEFAULT_AARCH64_KERNEL_CMDLINE.to_owned()),
+        ))),
         (None, None, None) => Ok(None),
         _ => Err(backend_error(
-            "AArch64 guest support requires CRUCIBLE_KERNEL_AARCH64, CRUCIBLE_ROOT_IMAGE_AARCH64, and CRUCIBLE_KERNEL_CMDLINE_AARCH64 together",
+            "AArch64 guest support requires CRUCIBLE_KERNEL_AARCH64 and CRUCIBLE_ROOT_IMAGE_AARCH64 together",
         )),
     }
 }
@@ -380,6 +408,29 @@ fn resolve_aarch64_guest_assets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_kernel_cmdline_is_built_into_the_cli_per_architecture() {
+        assert_eq!(
+            default_live_qemu_kernel_cmdline(crucible_engine::VmArchitecture::X86_64),
+            "console=ttyS0 reboot=k panic=1 root=/dev/vda ro net.ifnames=0 init=/init"
+        );
+        assert_eq!(
+            default_live_qemu_kernel_cmdline(crucible_engine::VmArchitecture::Aarch64),
+            "console=ttyAMA0 reboot=k panic=1 root=/dev/vda ro net.ifnames=0 init=/init"
+        );
+        assert_eq!(
+            live_qemu_kernel_cmdline(Some(""), crucible_engine::VmArchitecture::X86_64),
+            None
+        );
+        assert_eq!(
+            live_qemu_kernel_cmdline(
+                Some("console=ttyS0 custom=1"),
+                crucible_engine::VmArchitecture::X86_64
+            ),
+            Some(String::from("console=ttyS0 custom=1"))
+        );
+    }
 
     #[test]
     fn absent_aarch64_assets_disable_cross_architecture_support() {
@@ -407,16 +458,35 @@ mod tests {
     }
 
     #[test]
+    fn aarch64_assets_without_explicit_cmdline_use_builtin_default() {
+        let kernel = PathBuf::from("aarch64-kernel");
+        let root_image = PathBuf::from("aarch64-root-image");
+
+        let assets = match resolve_aarch64_guest_assets(
+            Some(kernel.clone()),
+            Some(root_image.clone()),
+            None,
+        ) {
+            Ok(assets) => assets,
+            Err(error) => panic!("AArch64 assets with default cmdline did not resolve: {error}"),
+        };
+
+        assert_eq!(
+            assets,
+            Some((
+                kernel,
+                root_image,
+                Some(String::from(DEFAULT_AARCH64_KERNEL_CMDLINE)),
+            ))
+        );
+    }
+
+    #[test]
     fn incomplete_aarch64_assets_fail_closed() {
         let configurations = [
             (Some(PathBuf::from("kernel")), None, None),
             (None, Some(PathBuf::from("root-image")), None),
             (None, None, Some(String::from("console=ttyAMA0"))),
-            (
-                Some(PathBuf::from("kernel")),
-                Some(PathBuf::from("root-image")),
-                None,
-            ),
         ];
 
         for (kernel, root_image, kernel_cmdline) in configurations {
@@ -426,7 +496,7 @@ mod tests {
             };
 
             assert!(error.to_string().contains(
-                "CRUCIBLE_KERNEL_AARCH64, CRUCIBLE_ROOT_IMAGE_AARCH64, and CRUCIBLE_KERNEL_CMDLINE_AARCH64 together"
+                "CRUCIBLE_KERNEL_AARCH64 and CRUCIBLE_ROOT_IMAGE_AARCH64 together"
             ));
         }
     }
