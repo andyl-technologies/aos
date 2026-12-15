@@ -14,7 +14,8 @@ use terrane_core::base::Digest;
 use crate::error::CatalogError;
 use crate::multimap::{
     Manifest, Record, RecordKey, ZoneShardMeta, composite_key, is_canonical, is_valid_multimap,
-    lookup_records, prefix_scan, prolly_leaf_shards, shard_digest, shard_tree_root, shards_ordered,
+    lookup_records_sorted, prefix_scan_sorted, prolly_leaf_shards, shard_digest, shard_tree_root,
+    shards_ordered,
 };
 use crate::wal::{digest_from_cbor, domain_hash};
 
@@ -74,34 +75,56 @@ pub fn unpack_bits(num_bits: usize, bytes: &[u8]) -> Option<Vec<bool>> {
     Some(out)
 }
 
-/// Builds a 2-hash Bloom filter over `keys` (`Terrane.Multimap.buildBloom`).
+/// Returns whether `bytes` is a canonical LSB-first packed bitset of
+/// `num_bits` bits (`num_bits > 0`, exact byte length, and zero trailing
+/// padding bits).
 #[must_use]
-pub fn build_bloom(num_bits: usize, keys: &[RecordKey]) -> Vec<bool> {
-    let mut bits = vec![false; num_bits];
+pub fn packed_bloom_well_formed(num_bits: usize, bytes: &[u8]) -> bool {
+    if num_bits == 0 || bytes.len() != num_bits.div_ceil(8) {
+        return false;
+    }
+    let trailing = num_bits % 8;
+    if trailing != 0
+        && let Some(&last) = bytes.last()
+        && (last >> trailing) != 0
+    {
+        return false;
+    }
+    true
+}
+
+/// Builds a packed LSB-first 2-hash Bloom filter over `keys` (`Terrane.Multimap.buildBloom`).
+#[must_use]
+pub fn build_bloom(num_bits: usize, keys: &[RecordKey]) -> Vec<u8> {
+    let mut bytes = vec![0u8; num_bits.div_ceil(8)];
     if num_bits == 0 {
-        return bits;
+        return bytes;
     }
     for rk in keys {
         let i0 = bloom_bit_index(num_bits, 0, &rk.ns, &rk.key);
         let i1 = bloom_bit_index(num_bits, 1, &rk.ns, &rk.key);
-        bits[i0] = true;
-        bits[i1] = true;
+        bytes[i0 >> 3] |= 1u8 << (i0 & 7);
+        bytes[i1 >> 3] |= 1u8 << (i1 & 7);
     }
-    bits
+    bytes
 }
 
-/// Tests whether `(ns, key)` may be present in `bloom` (`Terrane.Multimap.bloomTest`).
+/// Tests whether `(ns, key)` may be present in packed LSB-first `bloom`
+/// (`Terrane.Multimap.bloomTest`).
 #[must_use]
-pub fn bloom_test(num_bits: usize, bloom: &[bool], ns: &[u8], key: &[u8]) -> bool {
-    if num_bits == 0 || bloom.len() != num_bits {
+pub fn bloom_test(num_bits: usize, bloom: &[u8], ns: &[u8], key: &[u8]) -> bool {
+    if !packed_bloom_well_formed(num_bits, bloom) {
         return false;
     }
     let i0 = bloom_bit_index(num_bits, 0, ns, key);
+    if ((bloom[i0 >> 3] >> (i0 & 7)) & 1) == 0 {
+        return false;
+    }
     let i1 = bloom_bit_index(num_bits, 1, ns, key);
-    bloom[i0] && bloom[i1]
+    ((bloom[i1 >> 3] >> (i1 & 7)) & 1) == 1
 }
 
-/// Compact L1 hotcache pairing a Prolly zone map and Bloom filter
+/// Compact L1 hotcache pairing a Prolly zone map and packed LSB-first Bloom filter
 /// (`Terrane.Multimap.Hotcache`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hotcache {
@@ -113,11 +136,25 @@ pub struct Hotcache {
     pub shards: Vec<ZoneShardMeta>,
     /// Number of bits in the Bloom filter (`> 0`).
     pub bloom_bits: usize,
-    /// Unpacked Bloom filter bits (`bloom.len() == bloom_bits`).
-    pub bloom: Vec<bool>,
+    /// Packed LSB-first Bloom filter bytes (`bloom.len() == bloom_bits.div_ceil(8)`,
+    /// with zero trailing padding bits).
+    pub bloom: Vec<u8>,
 }
 
 impl Hotcache {
+    /// Returns whether `self.bloom` has exact packed length for `self.bloom_bits`
+    /// (`> 0`) and zero trailing padding bits.
+    #[must_use]
+    pub fn bloom_is_well_formed(&self) -> bool {
+        packed_bloom_well_formed(self.bloom_bits, &self.bloom)
+    }
+
+    /// Tests whether `(ns, key)` may be present in this hotcache's Bloom filter.
+    #[must_use]
+    pub fn bloom_test(&self, ns: &[u8], key: &[u8]) -> bool {
+        bloom_test(self.bloom_bits, &self.bloom, ns, key)
+    }
+
     /// Converts this hotcache into its canonical 5-item [`CborValue`] (`hotcacheLayout`).
     #[must_use]
     pub fn to_cbor(&self) -> CborValue {
@@ -137,7 +174,7 @@ impl Hotcache {
             CborValue::Array(top_levels),
             CborValue::Array(shards),
             CborValue::Uint(self.bloom_bits as u64),
-            CborValue::Bytes(pack_bits(&self.bloom)),
+            CborValue::Bytes(self.bloom.clone()),
         ])
     }
 
@@ -201,16 +238,18 @@ impl Hotcache {
         let bloom_bytes = items[4]
             .as_bytes()
             .ok_or(CatalogError::InvalidLayout { kind: "hotcache" })?;
-        let bloom = unpack_bits(bloom_bits, bloom_bytes).ok_or(CatalogError::MalformedValue {
-            kind: "hotcache.bloom",
-        })?;
+        if !packed_bloom_well_formed(bloom_bits, bloom_bytes) {
+            return Err(CatalogError::MalformedValue {
+                kind: "hotcache.bloom",
+            });
+        }
 
         Ok(Self {
             root,
             top_levels,
             shards,
             bloom_bits,
-            bloom,
+            bloom: bloom_bytes.to_vec(),
         })
     }
 
@@ -233,19 +272,14 @@ impl Hotcache {
         Self::from_cbor(&value)
     }
 
-    /// Returns whether this hotcache round-trips canonically and has ordered
-    /// zone shards (`Terrane.Multimap.hotcacheWellFormed`).
+    /// Returns whether this hotcache has a well-formed packed Bloom bitset and
+    /// ordered zone shards (`Terrane.Multimap.hotcacheWellFormed`).
+    ///
+    /// Validates all structural invariants directly in memory without
+    /// allocating a CBOR encode/decode round-trip.
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
-        self.bloom_bits > 0
-            && self.bloom.len() == self.bloom_bits
-            && shards_ordered(&self.shards)
-            && self
-                .encode()
-                .ok()
-                .and_then(|bytes| Self::decode(&bytes).ok())
-                .as_ref()
-                == Some(self)
+        self.bloom_is_well_formed() && shards_ordered(&self.shards)
     }
 }
 
@@ -338,13 +372,21 @@ where
     if !verify_hotcache_against_manifest(manifest, hc) {
         return None;
     }
-    if !bloom_test(hc.bloom_bits, &hc.bloom, ns, key) {
+    if !hc.bloom_test(ns, key) {
         return Some(Vec::new());
     }
 
     let ck = composite_key(ns, key);
+    // `hc.shards` is verified monotonically ordered (`a.max_key <= b.min_key`),
+    // so binary-search for the first shard whose `max_key >= ck`.
+    let start = hc
+        .shards
+        .partition_point(|meta| meta.max_key.as_slice() < ck.as_slice());
     let mut out = Vec::new();
-    for meta in &hc.shards {
+    for meta in &hc.shards[start..] {
+        if meta.min_key.as_slice() > ck.as_slice() {
+            break;
+        }
         if !meta.contains(&ck) {
             continue;
         }
@@ -352,7 +394,7 @@ where
         if !is_valid_multimap(&shard) || shard_digest(&shard).ok()? != meta.node_id {
             return None;
         }
-        out.extend(lookup_records(&shard, ns, key));
+        out.extend(lookup_records_sorted(&shard, ns, key));
     }
     if !is_canonical(&out) {
         return None;
@@ -397,8 +439,15 @@ where
         return None;
     }
 
+    let low = composite_key(ns, key_prefix);
+    let start = hc
+        .shards
+        .partition_point(|meta| meta.max_key.as_slice() < low.as_slice());
     let mut out = Vec::new();
-    for meta in &hc.shards {
+    for meta in &hc.shards[start..] {
+        if meta.min_key.as_slice() > low.as_slice() && !meta.min_key.starts_with(&low) {
+            break;
+        }
         if !shard_overlaps_prefix(meta, ns, key_prefix) {
             continue;
         }
@@ -406,7 +455,7 @@ where
         if !is_valid_multimap(&shard) || shard_digest(&shard).ok()? != meta.node_id {
             return None;
         }
-        out.extend(prefix_scan(&shard, ns, key_prefix));
+        out.extend(prefix_scan_sorted(&shard, ns, key_prefix));
     }
     Some(out)
 }

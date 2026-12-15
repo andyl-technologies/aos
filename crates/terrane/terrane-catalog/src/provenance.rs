@@ -16,7 +16,7 @@
 //! selector      = [[tier, ...], [scoped_label, ...], freshness_mode, uint(localFloorSeq)]
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use terrane_authz::token::{
     MAX_SELECTOR_BYTES, domain_from_cbor, domain_to_cbor, encode_selector_header_bytes,
@@ -34,10 +34,10 @@ use terrane_format::keys::valid_catalog_namespace;
 use terrane_format::records::STORE_UUID_LEN;
 
 use crate::error::CatalogError;
-use crate::hotcache::{Hotcache, hotcache_digest, hotcache_lookup};
+use crate::hotcache::{Hotcache, hotcache_lookup};
 use crate::multimap::{
-    Manifest, Record, is_canonical, is_valid_multimap, manifest_hash, merge_records, multimap_root,
-    normalize_records, overlay_attributed, record_of_attributed,
+    Manifest, Record, is_canonical, is_valid_multimap, lookup_records_sorted, manifest_hash,
+    merge_records, multimap_root, normalize_records, prefix_scan_sorted, record_of_attributed,
 };
 use crate::recall::{
     FreshnessMode, RecallSet, Snapshot, Timestamp, check_freshness, effective_recalls, is_recalled,
@@ -1379,12 +1379,27 @@ where
         pulled_by_writer,
         reloaded_after_gap,
     )?;
-    let overlaid = overlay_attributed(env.auth_scheme, l1, &l0_entries).ok()?;
-    let variants: Vec<Variant> = overlaid
+    // Validate every L0 entry so fail-closed behavior matches full overlay,
+    // while only merging and materializing variants for the queried `(ns, key)`.
+    let mut l0_matching = Vec::new();
+    for ae in &l0_entries {
+        let rec = record_of_attributed(env.auth_scheme, ae).ok()?;
+        if rec.rkey.ns == ns && rec.rkey.key == key {
+            l0_matching.push(rec);
+        }
+    }
+    let l1_key_recs = lookup_records_sorted(l1, ns, key);
+    let key_recs = if l0_matching.is_empty() {
+        l1_key_recs
+    } else {
+        let l0_key_recs = normalize_records(&l0_matching);
+        merge_records(&l1_key_recs, &l0_key_recs)
+    };
+    let key_variants: Vec<Variant> = key_recs
         .iter()
         .map(|r| variant_of_record(env, policies, &local_labels, endorsements, &closure_of, r))
         .collect();
-    select(env, snap, ts, &variants, sel, ns, key, extra_recalls)
+    select(env, snap, ts, &key_variants, sel, ns, key, extra_recalls)
 }
 
 /// Walks tiers in descending priority order and returns all non-recalled
@@ -1527,12 +1542,25 @@ where
         pulled_by_writer,
         reloaded_after_gap,
     )?;
-    let overlaid = overlay_attributed(env.auth_scheme, l1, &l0_entries).ok()?;
-    let variants: Vec<Variant> = overlaid
+    let mut l0_matching = Vec::new();
+    for ae in &l0_entries {
+        let rec = record_of_attributed(env.auth_scheme, ae).ok()?;
+        if rec.rkey.ns == ns && rec.rkey.key == key {
+            l0_matching.push(rec);
+        }
+    }
+    let l1_key_recs = lookup_records_sorted(l1, ns, key);
+    let key_recs = if l0_matching.is_empty() {
+        l1_key_recs
+    } else {
+        let l0_key_recs = normalize_records(&l0_matching);
+        merge_records(&l1_key_recs, &l0_key_recs)
+    };
+    let key_variants: Vec<Variant> = key_recs
         .iter()
         .map(|r| variant_of_record(env, policies, &local_labels, endorsements, &closure_of, r))
         .collect();
-    select_all_admitted_variants(env, snap, ts, &variants, sel, ns, key, extra_recalls)
+    select_all_admitted_variants(env, snap, ts, &key_variants, sel, ns, key, extra_recalls)
 }
 
 /// Zero-trust hotcache-accelerated authorized point lookup
@@ -1579,11 +1607,12 @@ where
     if !freshness_policy_allowed(env.min_freshness, sel.freshness) {
         return None;
     }
-    if !manifest_snapshot_bound(env, manifest, snap)
-        || hotcache_digest(hc).ok()? != manifest.hotcache_hash
-    {
+    if !manifest_snapshot_bound(env, manifest, snap) {
         return None;
     }
+    // `hotcache_lookup` verifies `hc.is_well_formed()`, `hc.root == manifest.tree_root`,
+    // `shard_tree_root(&hc.shards) == manifest.tree_root`, and
+    // `hotcache_digest(hc) == manifest.hotcache_hash` in a single CBOR encode.
     let l1_key_recs = hotcache_lookup(manifest, hc, fetch_shard, ns, key)?;
     let l0_entries = collect_validated_wal_entries(
         env.sig_scheme,
@@ -1625,14 +1654,36 @@ pub fn select_prefix<S: SignatureScheme, A: TokenSignatureScheme>(
     key_prefix: &[u8],
     extra_recalls: &RecallSet,
 ) -> Vec<(Vec<u8>, Variant)> {
-    let mut keys = BTreeSet::new();
+    if !freshness_policy_allowed(env.min_freshness, sel.freshness)
+        || !check_freshness(
+            env.sig_scheme,
+            env.snapshot_keys,
+            env.ts_keys,
+            env.catalog_id,
+            &env.domain,
+            sel.freshness,
+            sel.local_floor_seq,
+            env.now,
+            snap,
+            ts,
+        )
+    {
+        return Vec::new();
+    }
+    let mut by_key: BTreeMap<&[u8], Vec<Variant>> = BTreeMap::new();
     for v in variants {
         if v.ns == ns && v.key.starts_with(key_prefix) {
-            keys.insert(v.key.clone());
+            by_key.entry(v.key.as_slice()).or_default().push(v.clone());
         }
     }
-    keys.into_iter()
-        .filter_map(|k| select(env, snap, ts, variants, sel, ns, &k, extra_recalls).map(|v| (k, v)))
+    let eff = effective_recalls(snap, extra_recalls);
+    let ordered = sort_tiers_desc(&sel.tiers);
+    by_key
+        .into_iter()
+        .filter_map(|(k, k_variants)| {
+            select_from_tiers(&sel.required_local, &eff, &k_variants, &ordered)
+                .map(|v| (k.to_vec(), v))
+        })
         .collect()
 }
 
@@ -1729,8 +1780,21 @@ where
         pulled_by_writer,
         reloaded_after_gap,
     )?;
-    let overlaid = overlay_attributed(env.auth_scheme, l1, &l0_entries).ok()?;
-    let variants: Vec<Variant> = overlaid
+    let mut l0_matching = Vec::new();
+    for ae in &l0_entries {
+        let rec = record_of_attributed(env.auth_scheme, ae).ok()?;
+        if rec.rkey.ns == ns && rec.rkey.key.starts_with(key_prefix) {
+            l0_matching.push(rec);
+        }
+    }
+    let l1_prefix_recs = prefix_scan_sorted(l1, ns, key_prefix);
+    let prefix_recs = if l0_matching.is_empty() {
+        l1_prefix_recs
+    } else {
+        let l0_prefix_recs = normalize_records(&l0_matching);
+        merge_records(&l1_prefix_recs, &l0_prefix_recs)
+    };
+    let variants: Vec<Variant> = prefix_recs
         .iter()
         .map(|r| variant_of_record(env, policies, &local_labels, endorsements, &closure_of, r))
         .collect();

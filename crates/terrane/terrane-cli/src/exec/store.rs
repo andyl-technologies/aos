@@ -75,6 +75,15 @@ impl ObjectStore for DynObjectStore {
         self.0.get(key).await
     }
 
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        self.0.get_range(key, offset, len).await
+    }
+
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
         self.0.head(key).await
     }

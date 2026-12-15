@@ -53,13 +53,12 @@ pub enum ChunkerError {
     },
 }
 
-/// Derives the canonical 256-word production gear table from `BLAKE3-XOF("terrane-gear-v1\0", 2048)`.
-///
-/// Entry `b` is the little-endian `u64` at byte offset `8 * b`.
+/// Returns a static reference to the canonical 256-word production gear table
+/// derived from `BLAKE3-XOF("terrane-gear-v1\0", 2048)` without copying 2 KiB.
 #[must_use]
-pub fn production_gear_table() -> [u64; 256] {
+pub fn production_gear_table_ref() -> &'static [u64; 256] {
     static TABLE: OnceLock<[u64; 256]> = OnceLock::new();
-    *TABLE.get_or_init(|| {
+    TABLE.get_or_init(|| {
         let bytes = blake3_xof(GEAR_SEED, 256 * 8);
         let mut table = [0u64; 256];
         for (i, slot) in table.iter_mut().enumerate() {
@@ -77,6 +76,14 @@ pub fn production_gear_table() -> [u64; 256] {
         }
         table
     })
+}
+
+/// Derives the canonical 256-word production gear table from `BLAKE3-XOF("terrane-gear-v1\0", 2048)`.
+///
+/// Entry `b` is the little-endian `u64` at byte offset `8 * b`.
+#[must_use]
+pub fn production_gear_table() -> [u64; 256] {
+    *production_gear_table_ref()
 }
 
 /// Validated FastCDC chunker profile obeying `Terrane.Chunker.Profile.WellFormed`.
@@ -118,17 +125,25 @@ impl ChunkerProfile {
         })
     }
 
-    /// Returns the canonical production chunker profile (`Terrane.Format.Gear.profile`).
+    /// Returns a static reference to the canonical production chunker profile
+    /// (`Terrane.Format.Gear.profile`) without copying the 2 KiB gear table.
     #[must_use]
-    pub fn production() -> Self {
-        Self {
+    pub fn production_ref() -> &'static Self {
+        static PROFILE: OnceLock<ChunkerProfile> = OnceLock::new();
+        PROFILE.get_or_init(|| Self {
             min: PRODUCTION_MIN,
             target: PRODUCTION_TARGET,
             max: PRODUCTION_MAX,
             mask_small: PRODUCTION_MASK_SMALL,
             mask_large: PRODUCTION_MASK_LARGE,
-            gear: production_gear_table(),
-        }
+            gear: *production_gear_table_ref(),
+        })
+    }
+
+    /// Returns the canonical production chunker profile (`Terrane.Format.Gear.profile`).
+    #[must_use]
+    pub fn production() -> Self {
+        Self::production_ref().clone()
     }
 
     /// Returns the unhashed prefix size `min`.
@@ -199,16 +214,37 @@ impl ChunkerProfile {
             return None;
         }
 
+        // Split the rolling scan into two branch-free slice phases:
+        //   1. `min..small_end` with `mask_small` (`len <= target` and `len < max`)
+        //   2. `small_end..limit` with `mask_large` (`target < len < max`)
+        // If neither triggers and `bytes.len() >= max`, the cut unconditionally
+        // fires at `len == max`.
+        let limit = bytes.len().min(self.max - 1);
+        let small_end = limit.min(self.target);
+        let gear = &self.gear;
+        let mask_small = self.mask_small;
+        let mask_large = self.mask_large;
+
         let mut fp = 0u64;
-        for (idx, &byte) in bytes.iter().enumerate().skip(self.min) {
-            fp = self.roll(fp, byte);
-            let len = idx + 1;
-            if self.cuts_at(fp, len) {
-                return Some(len);
+        for (offset, &byte) in bytes[self.min..small_end].iter().enumerate() {
+            fp = (fp << 1).wrapping_add(gear[byte as usize]);
+            if (fp & mask_small) == 0 {
+                return Some(self.min + offset + 1);
             }
         }
 
-        None
+        for (offset, &byte) in bytes[small_end..limit].iter().enumerate() {
+            fp = (fp << 1).wrapping_add(gear[byte as usize]);
+            if (fp & mask_large) == 0 {
+                return Some(small_end + offset + 1);
+            }
+        }
+
+        if bytes.len() >= self.max {
+            Some(self.max)
+        } else {
+            None
+        }
     }
 
     /// Computes the ordered chunk lengths for `bytes` (`Terrane.Chunker.chunkLengths`).

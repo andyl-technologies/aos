@@ -216,6 +216,22 @@ impl<B: ObjectStore> ObjectStore for CountingStore<B> {
         Ok(res)
     }
 
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let _guard = self.counters.begin_wave();
+        if self.track_waves {
+            yield_once().await;
+        }
+        let res = self.inner.get_range(key, offset, len).await?;
+        let n = res.as_ref().map_or(0, |r| r.len() as u64);
+        self.counters.record_get_range(n);
+        Ok(res)
+    }
+
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
         let _guard = self.counters.begin_wave();
         if self.track_waves {

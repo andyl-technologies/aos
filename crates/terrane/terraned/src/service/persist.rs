@@ -18,7 +18,7 @@ use terrane_catalog::{
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::ident::object_id;
 use terrane_format::domain::Domain;
-use terrane_format::keys::NONCE_BYTES;
+use terrane_format::keys::{NONCE_BYTES, StoreKey};
 use terrane_format::manifest::store_file;
 use terrane_format::wal_keys::WalKey;
 use terrane_pack::{HardenedZstdCodec, PackBody, PackVerifier, SEAL_AT, close_pack};
@@ -43,6 +43,7 @@ use terrane_wire::gateway::{Effect, GatewayStore, StoreOperation};
 
 use crate::surfaces::{SurfaceId, SurfaceRollback};
 
+use super::state::PackLruCache;
 use super::{DynStore, TerranedState};
 
 /// Maximum retry attempts for surface WAL writes after a concurrent
@@ -679,8 +680,14 @@ pub(super) fn build_access_touch_effect(
     Ok(Some(effect))
 }
 
-/// Applies persisted immutable [`Effect`]s to in-memory [`TerranedState`].
-pub(super) fn apply_effects_to_state(state: &mut TerranedState, now: u64, effects: &[Effect]) {
+/// Applies persisted immutable [`Effect`]s to in-memory [`TerranedState`] and
+/// the bounded [`PackLruCache`].
+pub(super) fn apply_effects_to_state(
+    state: &mut TerranedState,
+    pack_cache: &mut PackLruCache,
+    now: u64,
+    effects: &[Effect],
+) {
     let codec = HardenedZstdCodec::default();
     for effect in effects {
         if let Some(domain) = effect.domain() {
@@ -691,10 +698,22 @@ pub(super) fn apply_effects_to_state(state: &mut TerranedState, now: u64, effect
             Effect::PutPack {
                 domain,
                 pack,
+                nonce,
                 bytes,
                 ..
             } => {
-                state.packs.insert((domain.clone(), *pack), bytes.clone());
+                if let Ok(key) = (StoreKey::Pack {
+                    domain: domain.clone(),
+                    id: *pack,
+                    nonce: *nonce,
+                })
+                .render()
+                {
+                    state
+                        .pack_locations
+                        .insert((domain.clone(), *pack), (key, bytes.len() as u64));
+                }
+                pack_cache.insert((domain.clone(), *pack), Bytes::from(bytes.clone()));
                 state.index.index_pack_bytes(bytes, &codec);
                 state.local_write_epoch = state.local_write_epoch.saturating_add(1);
                 state
@@ -705,10 +724,23 @@ pub(super) fn apply_effects_to_state(state: &mut TerranedState, now: u64, effect
                 domain,
                 writer,
                 pack,
+                nonce,
                 bytes,
                 ..
             } => {
-                state.packs.insert((domain.clone(), *pack), bytes.clone());
+                if let Ok(key) = (WalKey::DeltaPack {
+                    domain: domain.clone(),
+                    writer: writer.clone(),
+                    id: *pack,
+                    nonce: *nonce,
+                })
+                .render()
+                {
+                    state
+                        .pack_locations
+                        .insert((domain.clone(), *pack), (key, bytes.len() as u64));
+                }
+                pack_cache.insert((domain.clone(), *pack), Bytes::from(bytes.clone()));
                 state.index.index_pack_bytes(bytes, &codec);
                 state.local_write_epoch = state.local_write_epoch.saturating_add(1);
                 state.local_added_wal_packs.insert(

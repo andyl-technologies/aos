@@ -801,6 +801,52 @@ impl ObjectStore for FsStore {
         })?
     }
 
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        use std::os::unix::fs::FileExt as _;
+
+        let objects_dir = self.objects_dir();
+        let encoded = encode_key(key)?;
+        let locks_dir = self.locks_dir();
+        let shard_name = Self::lock_shard_name(key);
+
+        tokio::task::spawn_blocking(move || {
+            let _lock = ShardLock::acquire(&locks_dir, &shard_name, FlockOperation::LockShared)?;
+            let Some(parent_fd) = open_parent_dir_nofollow(&objects_dir, &encoded.dir_segments)?
+            else {
+                return Ok(None);
+            };
+            let file = match open_file_nofollow_readonly(parent_fd.as_fd(), &encoded.data_name) {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(StoreError::Io(err)),
+            };
+            if len == 0 {
+                return Ok(Some(Bytes::new()));
+            }
+            let file_len = file.metadata()?.len();
+            if offset >= file_len {
+                return Ok(None);
+            }
+            let available = file_len.saturating_sub(offset);
+            let to_read =
+                usize::try_from(len.min(available)).map_err(|_| StoreError::InvalidResponse {
+                    message: "requested range exceeds platform usize".to_owned(),
+                })?;
+            let mut buf = vec![0u8; to_read];
+            file.read_exact_at(&mut buf, offset)?;
+            Ok(Some(Bytes::from(buf)))
+        })
+        .await
+        .map_err(|err| StoreError::InvalidResponse {
+            message: format!("blocking get_range task failed: {err}"),
+        })?
+    }
+
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
         let objects_dir = self.objects_dir();
         let encoded = encode_key(key)?;

@@ -238,14 +238,14 @@ pub fn decode_index(bytes: &[u8]) -> Result<PackIndex, PackRefusal> {
     Ok(index)
 }
 
-/// Computes the canonical [`PackIndex`] for `pack_bytes` given its scanned
-/// `bodies` (`Terrane.Format.Pack.indexFor`).
+/// Computes the canonical [`PackIndex`] for an already-computed `pack`
+/// identifier and its scanned `bodies`, avoiding a redundant full-pack BLAKE3
+/// hash when the caller already verified `object_id(Kind::Pack, pack_bytes)`.
 ///
 /// # Errors
 ///
 /// Returns [`PackRefusal::Malformed`] if `bodies` cannot form a well-formed index.
-pub fn index_for(pack_bytes: &[u8], bodies: &[PackBody]) -> Result<PackIndex, PackRefusal> {
-    let pack = object_id(Kind::Pack, pack_bytes);
+pub fn index_for_pack_id(pack: Digest, bodies: &[PackBody]) -> Result<PackIndex, PackRefusal> {
     let mut offset = PACK_HEADER_SIZE as u64;
     let mut rows = Vec::with_capacity(bodies.len());
 
@@ -268,6 +268,17 @@ pub fn index_for(pack_bytes: &[u8], bodies: &[PackBody]) -> Result<PackIndex, Pa
     }
 
     Ok(index)
+}
+
+/// Computes the canonical [`PackIndex`] for `pack_bytes` given its scanned
+/// `bodies` (`Terrane.Format.Pack.indexFor`).
+///
+/// # Errors
+///
+/// Returns [`PackRefusal::Malformed`] if `bodies` cannot form a well-formed index.
+pub fn index_for(pack_bytes: &[u8], bodies: &[PackBody]) -> Result<PackIndex, PackRefusal> {
+    let pack = object_id(Kind::Pack, pack_bytes);
+    index_for_pack_id(pack, bodies)
 }
 
 /// Scans `pack_bytes` and computes its canonical [`PackIndex`]

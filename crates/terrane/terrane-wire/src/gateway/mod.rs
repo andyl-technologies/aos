@@ -1045,13 +1045,35 @@ pub struct GatewayResult {
 // Credential verification and gateway entry points
 // ---------------------------------------------------------------------------
 
-/// Verifies token wire well-formedness, DoS limits, replay freshness, token
-/// chain, possession signature, route scope, and active caller token revocation
-/// (`Terrane.Wire.Gateway.credentials`).
+/// Returns a borrowed reference to the effective shelf for `domain` without
+/// cloning, matching [`read_through_on_miss`] semantics.
+pub(crate) fn effective_shelf_ref<'a>(
+    store: &'a GatewayStore,
+    backing: Option<&'a GatewayStore>,
+    domain: &Domain,
+) -> Option<&'a GatewayShelf> {
+    let cached = store.get_shelf(domain)?;
+    if cached.catalog.cache_fresh {
+        Some(cached)
+    } else if let Some(b) = backing {
+        b.get_shelf(domain)
+    } else {
+        Some(cached)
+    }
+}
+
+/// Verifies token wire well-formedness, DoS limits, token chain, possession
+/// signature, route scope, and active caller token revocation without cloning
+/// `store` or locking a [`ReplayCache`].
+///
+/// Callers using this for lock-split concurrent read paths MUST still check
+/// [`ReplayCache::accepts`] before returning and atomically check-and-record
+/// with [`ReplayCache::record`].
 #[must_use]
-pub fn verify_credentials<R: GatewayReader>(
+pub fn authenticate_read<R: GatewayReader>(
     reader: &R,
-    state: &GatewayState,
+    store: &GatewayStore,
+    backing: Option<&GatewayStore>,
     now: u64,
     request: &GatewayRequest,
     route: &Route,
@@ -1065,9 +1087,6 @@ pub fn verify_credentials<R: GatewayReader>(
     }
     let encoded_len = encode_token(token).ok()?.len();
     if !within_limits(token, encoded_len) {
-        return None;
-    }
-    if !state.replay.accepts(now, proof.timestamp, &proof.nonce) {
         return None;
     }
 
@@ -1089,15 +1108,54 @@ pub fn verify_credentials<R: GatewayReader>(
     }
 
     let tok_id = token.id().ok()?;
-    let active_recalls = state
-        .active_shelf_for(&needed.domain)
-        .catalog
-        .active_recalls(reader, &needed.domain);
+    let active_recalls = match effective_shelf_ref(store, backing, &needed.domain) {
+        Some(shelf) => shelf.catalog.active_recalls(reader, &needed.domain),
+        None => reader.global_recalls(),
+    };
     if active_recalls.is_token_revoked(tok_id) {
         return None;
     }
 
     Some((token.clone(), proof.clone()))
+}
+
+/// Verifies token wire well-formedness, DoS limits, replay freshness, token
+/// chain, possession signature, route scope, and active caller token revocation
+/// (`Terrane.Wire.Gateway.credentials`).
+#[must_use]
+pub fn verify_credentials<R: GatewayReader>(
+    reader: &R,
+    state: &GatewayState,
+    now: u64,
+    request: &GatewayRequest,
+    route: &Route,
+) -> Option<(Token, Proof)> {
+    let proof = request.proof.as_ref()?;
+    if !state.replay.accepts(now, proof.timestamp, &proof.nonce) {
+        return None;
+    }
+    authenticate_read(
+        reader,
+        &state.store,
+        state.backing.as_ref(),
+        now,
+        request,
+        route,
+    )
+}
+
+/// Executes a gateway request against an immutable `&GatewayStore` and an
+/// externally guarded `&mut ReplayCache` without cloning `store` on read routes.
+#[must_use]
+pub fn handle_with_external_replay<C: GatewayConfig>(
+    config: &C,
+    store: &GatewayStore,
+    backing: Option<&GatewayStore>,
+    replay: &mut ReplayCache,
+    now: u64,
+    request: &GatewayRequest,
+) -> (GatewayResponse, Vec<Effect>) {
+    handle_with_replay_mut(config, store, backing, replay, now, request)
 }
 
 fn handle_with_replay_mut<C: GatewayConfig>(
@@ -1122,58 +1180,62 @@ fn handle_with_replay_mut<C: GatewayConfig>(
         );
     }
 
-    let temp_state = GatewayState {
-        store: store.clone(),
-        replay: replay.clone(),
-        backing: backing.cloned(),
+    let Some(proof_ref) = request.proof.as_ref() else {
+        return (GatewayResponse::absent(), Vec::new());
     };
-    let Some((token, proof)) = verify_credentials(config, &temp_state, now, request, &route) else {
+    if !replay.accepts(now, proof_ref.timestamp, &proof_ref.nonce) {
+        return (GatewayResponse::absent(), Vec::new());
+    }
+    let Some((token, proof)) = authenticate_read(config, store, backing, now, request, &route)
+    else {
         return (GatewayResponse::absent(), Vec::new());
     };
 
     let readable = token.readable_domains();
-    let visible = store.masked_for_route(&readable, &route);
-    let visible_backing = backing.map(|b| b.masked_for_route(&readable, &route));
-    let write_shelves = visible.resolve_shelves(visible_backing.as_ref());
 
     let (response, effects) = match &route {
         Route::PackPut(domain, pack) => {
+            let visible = store.masked_for_route(&readable, &route);
+            let visible_backing = backing.map(|b| b.masked_for_route(&readable, &route));
+            let write_shelves = visible.resolve_shelves(visible_backing.as_ref());
             serve::serve_pack_put(config, &write_shelves, now, request, domain, *pack)
         }
-        Route::WalAppend(domain, writer) => serve::serve_wal_append(
-            config,
-            &write_shelves,
-            now,
-            &token,
-            &proof,
-            request,
-            domain,
-            writer,
-        ),
-        Route::WalPackPut(domain, writer, pack) => serve::serve_wal_pack_put(
-            config,
-            &write_shelves,
-            now,
-            &token,
-            request,
-            domain,
-            writer,
-            *pack,
-        ),
+        Route::WalAppend(domain, writer) => {
+            let visible = store.masked_for_route(&readable, &route);
+            let visible_backing = backing.map(|b| b.masked_for_route(&readable, &route));
+            let write_shelves = visible.resolve_shelves(visible_backing.as_ref());
+            serve::serve_wal_append(
+                config,
+                &write_shelves,
+                now,
+                &token,
+                &proof,
+                request,
+                domain,
+                writer,
+            )
+        }
+        Route::WalPackPut(domain, writer, pack) => {
+            let visible = store.masked_for_route(&readable, &route);
+            let visible_backing = backing.map(|b| b.masked_for_route(&readable, &route));
+            let write_shelves = visible.resolve_shelves(visible_backing.as_ref());
+            serve::serve_wal_pack_put(
+                config,
+                &write_shelves,
+                now,
+                &token,
+                request,
+                domain,
+                writer,
+                *pack,
+            )
+        }
         Route::Endorse(domain) => serve::serve_endorse(config, now, request, domain),
         Route::Recall(domain) => serve::serve_recall(config, now, &proof, request, domain),
         Route::GlobalRecall => serve::serve_global_recall(config, now, &proof, request),
         other => (
             serve_read(
-                config,
-                &readable,
-                &visible,
-                visible_backing.as_ref(),
-                now,
-                &token,
-                &proof,
-                request,
-                other,
+                config, &readable, store, backing, now, &token, &proof, request, other,
             ),
             Vec::new(),
         ),

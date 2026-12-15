@@ -2135,7 +2135,7 @@ fn eval_provenance(j: &Value) -> Result<Value, ConformanceError> {
             let fetch_shard = |id: Digest| shard_map.get(&id).cloned();
 
             let mut forged_hc = hc.clone();
-            forged_hc.bloom = vec![false; 64];
+            forged_hc.bloom = vec![0u8; 64usize.div_ceil(8)];
 
             let rs = RecallSet::default();
             let manifest = Manifest {
@@ -2890,7 +2890,7 @@ fn eval_multimap(j: &Value) -> Result<Value, ConformanceError> {
             if stale_root {
                 hc.root = mk_digest("stale-root");
             } else if forged_bloom {
-                hc.bloom = vec![false; bloom_bits];
+                hc.bloom = vec![0u8; bloom_bits.div_ceil(8)];
             } else if forged_shards == "omit" {
                 hc.shards = hc.shards.into_iter().skip(1).collect();
             } else if forged_shards == "bounds" {
@@ -5883,7 +5883,7 @@ fn eval_catalog(j: &Value) -> Result<Value, ConformanceError> {
             let shard_map: BTreeMap<Digest, Vec<Record>> = ext_shards.into_iter().collect();
             let fetch_shard = |d: Digest| shard_map.get(&d).cloned();
             let mut forged_hc = hc.clone();
-            forged_hc.bloom = vec![false; 64];
+            forged_hc.bloom = vec![0u8; 64usize.div_ceil(8)];
 
             let rs = RecallSet::empty();
             let manifest = Manifest {
@@ -6206,7 +6206,7 @@ fn eval_catalog(j: &Value) -> Result<Value, ConformanceError> {
             let shard_map: BTreeMap<Digest, Vec<Record>> = ext_shards.into_iter().collect();
             let fetch_shard = |d: &Digest| shard_map.get(d).cloned();
             let mut forged_hc = hc.clone();
-            forged_hc.bloom = vec![false; 64];
+            forged_hc.bloom = vec![0u8; 64usize.div_ceil(8)];
 
             let rs = RecallSet::empty();
             let manifest = Manifest {

@@ -1205,8 +1205,7 @@ where
     if hc.root != manifest.tree_root
         || hc_digest != manifest.hotcache_hash
         || !hc.is_well_formed()
-        || hc.bloom_bits == 0
-        || hc.bloom.len() != hc.bloom_bits
+        || !hc.bloom_is_well_formed()
     {
         return Err(ClosureError::Unauthorized);
     }

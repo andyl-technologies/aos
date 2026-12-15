@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use axum::body::Bytes;
 use terrane_authz::{Envelope, Proof, TokenBundle, WireScheme, verify_ed25519_strict};
 use terrane_catalog::{
     Budget, EntryKind, FreshnessMode, GENESIS_HASH, OverlayResult, QuorumPolicy, RecallSet, Record,
@@ -121,6 +122,93 @@ impl ObjectIndex {
     }
 }
 
+/// Default maximum total raw pack bytes held in the bounded LRU pack cache
+/// (64 MiB). Requests for evicted ranges fall through to `ObjectStore::get_range`.
+pub(super) const DEFAULT_PACK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Deterministic bounded-memory LRU cache of verified raw `.pack` payloads
+/// keyed by `(Domain, Digest)` using zero-copy [`Bytes`].
+#[derive(Debug, Clone)]
+pub(super) struct PackLruCache {
+    max_bytes: usize,
+    total_bytes: usize,
+    tick: u64,
+    entries: BTreeMap<(Domain, Digest), (Bytes, u64)>,
+    order: BTreeMap<u64, (Domain, Digest)>,
+}
+
+impl Default for PackLruCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_PACK_CACHE_BYTES)
+    }
+}
+
+impl PackLruCache {
+    pub(super) const fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            total_bytes: 0,
+            tick: 0,
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn peek(&self, key: &(Domain, Digest)) -> Option<&[u8]> {
+        self.entries.get(key).map(|(b, _)| b.as_ref())
+    }
+
+    pub(super) fn get(&mut self, key: &(Domain, Digest)) -> Option<Bytes> {
+        let (bytes, old_tick) = self.entries.get(key)?;
+        let out = bytes.clone();
+        let old = *old_tick;
+        self.order.remove(&old);
+        self.tick = self.tick.saturating_add(1);
+        let new_tick = self.tick;
+        if let Some((_, t)) = self.entries.get_mut(key) {
+            *t = new_tick;
+        }
+        self.order.insert(new_tick, key.clone());
+        Some(out)
+    }
+
+    pub(super) fn insert(&mut self, key: (Domain, Digest), bytes: Bytes) {
+        if let Some((old_bytes, old_tick)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes.len());
+            self.order.remove(&old_tick);
+        }
+        if bytes.len() > self.max_bytes {
+            return;
+        }
+        while self.total_bytes.saturating_add(bytes.len()) > self.max_bytes {
+            let Some((&oldest_tick, _)) = self.order.first_key_value() else {
+                break;
+            };
+            if let Some(evict_key) = self.order.remove(&oldest_tick)
+                && let Some((evicted, _)) = self.entries.remove(&evict_key)
+            {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.tick = self.tick.saturating_add(1);
+        let t = self.tick;
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        self.order.insert(t, key.clone());
+        self.entries.insert(key, (bytes, t));
+    }
+
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&(Domain, Digest)) -> bool) {
+        let doomed: Vec<(Domain, Digest)> =
+            self.entries.keys().filter(|k| !keep(k)).cloned().collect();
+        for key in doomed {
+            if let Some((old_bytes, old_tick)) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes.len());
+                self.order.remove(&old_tick);
+            }
+        }
+    }
+}
+
 /// Mutable gateway state guarded by an async lock inside
 /// [`super::TerranedService`].
 #[derive(Debug, Clone, Default)]
@@ -130,9 +218,9 @@ pub struct TerranedState {
     pub gateway: GatewayState,
     /// Store-wide permanent recalls loaded from `provenance/recalls/`.
     pub global_recalls: RecallSet,
-    /// Raw verified pack bytes (main and WAL delta packs) keyed by
-    /// `(domain, pack_id)` for serving `GET /packs/<id>` and object reads.
-    pub packs: BTreeMap<(Domain, Digest), Vec<u8>>,
+    /// Authoritative backing object-store key and byte length for each known
+    /// main or WAL delta pack `(domain, pack_id) -> (store_key, total_bytes)`.
+    pub(super) pack_locations: BTreeMap<(Domain, Digest), (String, u64)>,
     /// Object dependency graph index.
     pub(super) index: ObjectIndex,
     /// Mounted protocol surfaces (Nix, REAPI, OCI, Actions).
@@ -264,7 +352,7 @@ impl TerranedState {
 
     pub(super) fn public_pack_count(&self) -> u64 {
         let count = self
-            .packs
+            .pack_locations
             .keys()
             .filter(|(domain, _)| *domain == Domain::Public)
             .count();
@@ -413,7 +501,7 @@ impl GatewayConfig for WireAdapter<'_> {
 /// Fails closed with `None` if an index entry resolves to a pack frame whose
 /// header `(body.kind, body.id)` does not match the requested lookup key.
 pub(super) fn read_verified_object(
-    packs: &BTreeMap<(Domain, Digest), Vec<u8>>,
+    packs: &PackLruCache,
     store: &GatewayStore,
     domain: &Domain,
     kind: Kind,
@@ -428,7 +516,7 @@ pub(super) fn read_verified_object(
         };
         for ((pack_id, _nonce), index) in &shelf.packs {
             if let Some(row) = index.lookup(kind, id)
-                && let Some(pack_bytes) = packs.get(&(dom.clone(), *pack_id))
+                && let Some(pack_bytes) = packs.peek(&(dom.clone(), *pack_id))
                 && let Some(body) = extract(pack_bytes, row.offset, row.length)
             {
                 if body.kind != kind || body.id != *id {
@@ -448,7 +536,7 @@ pub(super) fn read_verified_object(
         }
         for ((_writer, pack_id, _nonce), index) in &shelf.wal_packs {
             if let Some(row) = index.lookup(kind, id)
-                && let Some(pack_bytes) = packs.get(&(dom.clone(), *pack_id))
+                && let Some(pack_bytes) = packs.peek(&(dom.clone(), *pack_id))
                 && let Some(body) = extract(pack_bytes, row.offset, row.length)
             {
                 if body.kind != kind || body.id != *id {
@@ -471,7 +559,7 @@ pub(super) fn read_verified_object(
 }
 
 fn read_content_ref(
-    packs: &BTreeMap<(Domain, Digest), Vec<u8>>,
+    packs: &PackLruCache,
     store: &GatewayStore,
     domain: &Domain,
     cref: &ContentRef,
@@ -722,7 +810,12 @@ fn effective_live_records_for_exposure(
 
 /// Hydrates all enabled protocol surfaces directly from the unified L1/L0
 /// catalog records and verified pack blobs in `state`.
-pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedConfig, now: u64) {
+pub(super) fn hydrate_all_surfaces(
+    state: &mut TerranedState,
+    packs: &PackLruCache,
+    config: &TerranedConfig,
+    now: u64,
+) {
     let codec = HardenedZstdCodec::default();
 
     for surface in SurfaceId::ALL {
@@ -752,7 +845,7 @@ pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedC
                         continue;
                     };
                     let Some(payload_bytes) = read_content_ref(
-                        &state.packs,
+                        packs,
                         &state.gateway.store,
                         &policy.domain,
                         &wal_meta.payload_content_ref,
@@ -764,7 +857,7 @@ pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedC
                         continue;
                     };
                     let Some(nar_bytes) = read_content_ref(
-                        &state.packs,
+                        packs,
                         &state.gateway.store,
                         &policy.domain,
                         &payload.nar_content_ref,
@@ -812,7 +905,7 @@ pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedC
                         if let Some(bd) = parse_action_key(&rec.rkey.key)
                             && let Some(cref) = decode_reapi_blob_meta(&rec.val.metadata)
                             && let Some(raw) = read_content_ref(
-                                &state.packs,
+                                packs,
                                 &state.gateway.store,
                                 &policy.domain,
                                 &cref,
@@ -825,7 +918,7 @@ pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedC
                         && let Some(bd) = parse_action_key(&rec.rkey.key)
                         && let Some(cref) = decode_reapi_action_meta(&rec.val.metadata)
                         && let Some(raw) = read_content_ref(
-                            &state.packs,
+                            packs,
                             &state.gateway.store,
                             &policy.domain,
                             &cref,
@@ -850,7 +943,7 @@ pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedC
                         OciKey::Blob(hash) => {
                             if let Some(meta) = decode_blob_meta(&rec.val.metadata)
                                 && let Some(raw) = read_content_ref(
-                                    &state.packs,
+                                    packs,
                                     &state.gateway.store,
                                     &policy.domain,
                                     &meta.content_ref,
@@ -863,7 +956,7 @@ pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedC
                         OciKey::Manifest { repo, digest } => {
                             if let Some(meta) = decode_manifest_meta(&rec.val.metadata)
                                 && let Some(raw) = read_content_ref(
-                                    &state.packs,
+                                    packs,
                                     &state.gateway.store,
                                     &policy.domain,
                                     &meta.content_ref,
@@ -902,7 +995,7 @@ pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedC
                     if let Some((version, norm_key)) = decode_actions_key(&rec.rkey.key)
                         && let Some(cref) = decode_actions_meta(&rec.val.metadata)
                         && let Some(archive) = read_content_ref(
-                            &state.packs,
+                            packs,
                             &state.gateway.store,
                             &policy.domain,
                             &cref,
@@ -943,8 +1036,8 @@ mod tests {
             panic!("pack verify must succeed");
         };
 
-        let mut packs = BTreeMap::new();
-        packs.insert((Domain::Public, pack_id), pack_bytes);
+        let mut packs = PackLruCache::default();
+        packs.insert((Domain::Public, pack_id), Bytes::from(pack_bytes));
 
         let forged_id = object_id(Kind::Node, b"other");
         let mut tampered_index = valid_index.clone();

@@ -599,6 +599,47 @@ impl ObjectStore for S3Store {
         }))
     }
 
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        if len == 0 {
+            return Ok(self.head(key).await?.map(|_| Bytes::new()));
+        }
+        let end = offset.saturating_add(len.saturating_sub(1));
+        let range_header = format!("bytes={offset}-{end}");
+        let full_key = self.full_key(key);
+        let result = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .range(range_header)
+            .send()
+            .await;
+
+        let output = match result {
+            Ok(out) => out,
+            Err(err) if is_not_found(&err) => return Ok(None),
+            Err(err)
+                if err
+                    .raw_response()
+                    .is_some_and(|raw| raw.status().as_u16() == 416) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(format_s3_error("GetObject(range)", &err)),
+        };
+
+        let collected = output.body.collect().await.map_err(|err| StoreError::S3 {
+            operation: "GetObject(range body)",
+            message: err.to_string(),
+        })?;
+        Ok(Some(collected.into_bytes()))
+    }
+
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
         let capture = ResponseCapture::new();
         let full_key = self.full_key(key);

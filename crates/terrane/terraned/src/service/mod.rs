@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use axum::body::Bytes;
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use terrane_authz::TokenBundle;
+use terrane_authz::{ReplayCache, TokenBundle};
 use terrane_catalog::{CatalogTiming, FreshnessMode, QuorumPolicy, Selector, Tier};
 use terrane_config::{
     Config as DaemonConfig, DEFAULT_MAX_SCAN_LIMIT, Exposure, SurfaceKind, parse_selector_spec,
@@ -52,7 +52,9 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::surfaces::SurfaceId;
 
+use self::http::AccessTouchCommand;
 use self::refresh::{KnownStoreKeys, merge_store_delta, scan_store_delta};
+use self::state::PackLruCache;
 
 pub use self::http::build_router;
 pub use self::state::TerranedState;
@@ -72,6 +74,15 @@ impl std::fmt::Debug for DynStore {
 impl ObjectStore for DynStore {
     async fn get(&self, key: &str) -> Result<Option<GetResult>, StoreError> {
         self.0.get(key).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        self.0.get_range(key, offset, len).await
     }
 
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
@@ -418,6 +429,14 @@ pub(super) struct TerranedInner {
     pub(super) clock: Arc<dyn Clock>,
     pub(super) nonces: Arc<dyn NonceSource>,
     pub(super) metrics: TerranedMetrics,
+    /// Dedicated monotonic replay cache split out of [`TerranedState`] so read
+    /// routes can run concurrently under `state.read().await`.
+    pub(super) replay: std::sync::Mutex<ReplayCache>,
+    /// Bounded LRU cache of verified raw `.pack` payloads; misses fall through
+    /// to `ObjectStore::get_range` without holding `state`.
+    pack_cache: std::sync::Mutex<PackLruCache>,
+    /// Lazily spawned background `ns = "access"` LRU touch batching channel.
+    touch_tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<AccessTouchCommand>>>,
     /// Serializes remote object-store persistence mutations without holding
     /// `state.write().await` across network/disk I/O.
     pub(super) persist_mutex: Mutex<()>,
@@ -477,6 +496,9 @@ impl TerranedService {
                 clock,
                 nonces,
                 metrics,
+                replay: std::sync::Mutex::new(ReplayCache::default()),
+                pack_cache: std::sync::Mutex::new(PackLruCache::default()),
+                touch_tx: std::sync::Mutex::new(None),
                 persist_mutex: Mutex::new(()),
                 state: RwLock::new(state),
             }),
@@ -546,7 +568,8 @@ impl TerranedService {
 
         let delta = scan_store_delta(&store, &KnownStoreKeys::default()).await?;
         let now = clock.realtime_secs();
-        merge_store_delta(&mut state, &config, delta, 0, now);
+        let mut pack_cache = PackLruCache::default();
+        merge_store_delta(&mut state, &mut pack_cache, &config, delta, 0, now);
 
         let metrics = TerranedMetrics::default();
         metrics.sync_public_gauges(&state);
@@ -558,6 +581,9 @@ impl TerranedService {
                 clock,
                 nonces,
                 metrics,
+                replay: std::sync::Mutex::new(ReplayCache::default()),
+                pack_cache: std::sync::Mutex::new(pack_cache),
+                touch_tx: std::sync::Mutex::new(None),
                 persist_mutex: Mutex::new(()),
                 state: RwLock::new(state),
             }),

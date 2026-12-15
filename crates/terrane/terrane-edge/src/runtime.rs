@@ -5,6 +5,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
 
 use terrane_authz::{
     AuthzRequest, Caveat, Ed25519TokenScheme, Preimage, Proof, Token, TokenSignatureScheme, fresh,
@@ -14,7 +16,7 @@ use terrane_authz::{
 use terrane_catalog::{
     Endorsement, FreshnessMode, Hotcache, ListedWalObject, Manifest, QuorumPolicy, RecallEntry,
     RecallSet, Record, Selector, Snapshot, Tier, Timestamp, composite_key, decode_shard,
-    resolve_latest_manifest_keyed,
+    lookup_records, resolve_latest_manifest_keyed,
 };
 use terrane_core::base::Digest;
 use terrane_core::ident::hex_encode;
@@ -38,6 +40,124 @@ use crate::sigv4::{SigV4Config, presign_get_url};
 /// Maximum number of ranges accepted in a single `POST /v1/<domain>/presign`
 /// request before returning `400 invalid`.
 pub const MAX_PRESIGN_RANGES: usize = 256;
+
+/// Bounded concurrency cap for overlapping read-only bucket operations on a
+/// single edge request (pure-`std`, WASM-clean).
+const EDGE_CONCURRENCY: usize = 16;
+
+/// Polls two independent futures concurrently without any external runtime or
+/// `unsafe` code, keeping `terrane-edge` strictly `wasm32`-clean.
+async fn join2<F1, F2>(f1: F1, f2: F2) -> (F1::Output, F2::Output)
+where
+    F1: Future,
+    F2: Future,
+{
+    let mut f1 = Box::pin(f1);
+    let mut f2 = Box::pin(f2);
+    let mut o1 = None;
+    let mut o2 = None;
+    std::future::poll_fn(|cx| {
+        if o1.is_none()
+            && let Poll::Ready(v) = f1.as_mut().poll(cx)
+        {
+            o1 = Some(v);
+        }
+        if o2.is_none()
+            && let Poll::Ready(v) = f2.as_mut().poll(cx)
+        {
+            o2 = Some(v);
+        }
+        if o1.is_some() && o2.is_some() {
+            match (o1.take(), o2.take()) {
+                (Some(a), Some(b)) => Poll::Ready((a, b)),
+                _ => Poll::Pending,
+            }
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Polls three independent futures concurrently (pure-`std`, WASM-clean).
+async fn join3<F1, F2, F3>(f1: F1, f2: F2, f3: F3) -> (F1::Output, F2::Output, F3::Output)
+where
+    F1: Future,
+    F2: Future,
+    F3: Future,
+{
+    let (a, (b, c)) = join2(f1, join2(f2, f3)).await;
+    (a, b, c)
+}
+
+/// Polls four independent futures concurrently (pure-`std`, WASM-clean).
+async fn join4<F1, F2, F3, F4>(
+    f1: F1,
+    f2: F2,
+    f3: F3,
+    f4: F4,
+) -> (F1::Output, F2::Output, F3::Output, F4::Output)
+where
+    F1: Future,
+    F2: Future,
+    F3: Future,
+    F4: Future,
+{
+    let ((a, b), (c, d)) = join2(join2(f1, f2), join2(f3, f4)).await;
+    (a, b, c, d)
+}
+
+/// Executes a list of fallible futures with bounded concurrency (`limit`),
+/// preserving exact input order and returning the first error encountered.
+async fn try_join_bounded<'a, I, T, F, Fut>(
+    items: Vec<I>,
+    limit: usize,
+    mut make_fut: F,
+) -> Result<Vec<T>, EdgeError>
+where
+    F: FnMut(I) -> Fut,
+    Fut: Future<Output = Result<T, EdgeError>> + 'a,
+{
+    let total = items.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let cap = limit.max(1);
+    let mut pending = items.into_iter().enumerate();
+    let mut active: Vec<(usize, Pin<Box<Fut>>)> = Vec::with_capacity(cap.min(total));
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+
+    for (idx, item) in pending.by_ref().take(cap) {
+        active.push((idx, Box::pin(make_fut(item))));
+    }
+
+    std::future::poll_fn(|cx| {
+        let mut i = 0;
+        while i < active.len() {
+            match active[i].1.as_mut().poll(cx) {
+                Poll::Ready(Ok(val)) => {
+                    let (idx, _) = active.swap_remove(i);
+                    results[idx] = Some(val);
+                    if let Some((next_idx, next_item)) = pending.next() {
+                        active.push((next_idx, Box::pin(make_fut(next_item))));
+                    }
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => {
+                    i += 1;
+                }
+            }
+        }
+        if active.is_empty() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await?;
+
+    Ok(results.into_iter().flatten().collect())
+}
 
 /// Returns the default catch-all monotonic [`Selector`] used when an edge
 /// request omits `Terrane-Selector`.
@@ -286,18 +406,151 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             Vec::new()
         };
 
-        // Always load global, domain, and snapshot recalls and check active
-        // caller token revocation BEFORE returning any 400 Invalid error!
-        let global_recalls = self.load_recalls("provenance/recalls/").await?;
         let mut shelf = GatewayShelf::empty();
         let dom_prefix = domain.render()?;
-        shelf.catalog.recalls = self
-            .load_recalls(&format!("{dom_prefix}/provenance/recalls/"))
-            .await?;
+        let latest_key = CatalogKey::ManifestLatest {
+            domain: domain.clone(),
+        }
+        .render()?;
+        let dom_recalls_prefix = format!("{dom_prefix}/provenance/recalls/");
 
-        self.load_latest_manifest_and_snapshot(&catalog_id, domain, &mut shelf)
-            .await?;
+        // Wave 1: overlap global recall LIST, domain recall LIST, `_latest`
+        // manifest hint GET, and speculative route-specific prefix LISTs.
+        let (global_recall_keys, domain_recall_keys, latest_raw, spec_wal_keys, spec_pack_lists) =
+            match &route {
+                Route::CatalogGet {
+                    all_variants: false,
+                    ..
+                } => {
+                    let wal_prefix = format!("{dom_prefix}/wal/");
+                    let (g, d, l, w) = join4(
+                        self.bucket.list_prefix("provenance/recalls/"),
+                        self.bucket.list_prefix(&dom_recalls_prefix),
+                        self.bucket.get_object(&latest_key),
+                        self.bucket.list_prefix(&wal_prefix),
+                    )
+                    .await;
+                    (g?, d?, l?, Some(w?), None)
+                }
+                Route::PackGet(_, pack) | Route::Index(_, pack) => {
+                    let id_hex = hex_encode(pack.as_bytes());
+                    let fan = &id_hex[..2];
+                    let main_trash_prefix = format!("gc/trash/{dom_prefix}/{id_hex}-");
+                    let main_pack_prefix = format!("{dom_prefix}/packs/{fan}/{id_hex}-");
+                    let wal_trash_prefix = format!("gc/trash-wal/{dom_prefix}/");
+                    let wal_prefix = format!("{dom_prefix}/wal/");
+                    let ((g, d, l), (mt, mp, wt, wp)) = join2(
+                        join3(
+                            self.bucket.list_prefix("provenance/recalls/"),
+                            self.bucket.list_prefix(&dom_recalls_prefix),
+                            self.bucket.get_object(&latest_key),
+                        ),
+                        join4(
+                            self.bucket.list_prefix(&main_trash_prefix),
+                            self.bucket.list_prefix(&main_pack_prefix),
+                            self.bucket.list_prefix(&wal_trash_prefix),
+                            self.bucket.list_prefix(&wal_prefix),
+                        ),
+                    )
+                    .await;
+                    (g?, d?, l?, None, Some((mt?, mp?, wt?, wp?)))
+                }
+                _ => {
+                    let (g, d, l) = join3(
+                        self.bucket.list_prefix("provenance/recalls/"),
+                        self.bucket.list_prefix(&dom_recalls_prefix),
+                        self.bucket.get_object(&latest_key),
+                    )
+                    .await;
+                    (g?, d?, l?, None, None)
+                }
+            };
 
+        // Check whether Wave 1's WAL listing found any uncompacted L0 segment.
+        let mut has_uncompacted_wal = false;
+        if let Some(wal_keys) = spec_wal_keys {
+            for key_str in wal_keys {
+                if let Ok(WalKey::Segment {
+                    domain: parsed_dom,
+                    writer,
+                    seq,
+                }) = WalKey::parse(&key_str)
+                    && &parsed_dom == domain
+                {
+                    shelf.catalog.wals.push((
+                        writer,
+                        vec![ListedWalObject {
+                            key_seq: seq,
+                            parsed: None,
+                        }],
+                    ));
+                    has_uncompacted_wal = true;
+                    break;
+                }
+            }
+        }
+
+        // Validate `_latest` hint candidate before Wave 2 so we can pipeline
+        // Snapshot + Timestamp + Hotcache GETs alongside recall + pack GETs.
+        let valid_latest_hint = latest_raw
+            .as_deref()
+            .and_then(|raw| Manifest::decode(raw).ok())
+            .filter(|m| m.is_well_formed() && m.catalog_id == catalog_id && &m.domain == domain);
+        let prefetch_hotcache = matches!(
+            route,
+            Route::CatalogGet {
+                all_variants: false,
+                ..
+            }
+        ) && !has_uncompacted_wal;
+
+        // Wave 2: concurrently fetch global recalls, domain recalls, companion
+        // Snapshot/Timestamp/Hotcache (or fallback manifest/snapshot scan), and
+        // any matched pack indexes/tombstones.
+        let single_pack_target = match &route {
+            Route::PackGet(_, pack) | Route::Index(_, pack) => Some(*pack),
+            _ => None,
+        };
+        let ((global_recalls, domain_recalls), (resolved_l1, loaded_pack)) = join2(
+            join2(
+                self.fetch_recall_keys(global_recall_keys),
+                self.fetch_recall_keys(domain_recall_keys),
+            ),
+            join2(
+                self.resolve_manifest_snapshot_and_hotcache(
+                    &catalog_id,
+                    domain,
+                    valid_latest_hint,
+                    prefetch_hotcache,
+                ),
+                async {
+                    if let (Some(pack), Some(lists)) = (single_pack_target, spec_pack_lists) {
+                        self.fetch_pack_index_from_lists(domain, pack, lists)
+                            .await
+                            .map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                },
+            ),
+        )
+        .await;
+
+        let global_recalls = global_recalls?;
+        shelf.catalog.recalls = domain_recalls?;
+        let (manifest_opt, snap_opt, ts_opt, mut prefetched_hc) = resolved_l1?;
+        shelf.catalog.manifest = manifest_opt;
+        shelf.catalog.snapshot = snap_opt;
+        shelf.catalog.timestamp = ts_opt;
+        if let Some((tombstones, packs, wal_tombstones, wal_packs)) = loaded_pack? {
+            shelf.tombstones.extend(tombstones);
+            shelf.packs.extend(packs);
+            shelf.wal_tombstones.extend(wal_tombstones);
+            shelf.wal_packs.extend(wal_packs);
+        }
+
+        // Always check active caller token revocation BEFORE returning any
+        // 400 Invalid error or fetching Hotcache shards / endorsements!
         let reader = EdgeWireReader {
             config: &self.config,
             catalog_id: catalog_id.clone(),
@@ -351,9 +604,129 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             None
         };
 
-        // Load route-specific objects strictly within `domain`.
-        self.load_route_objects(domain, &route, presign_ranges.as_deref(), &mut shelf)
-            .await?;
+        // Load remaining route-specific objects strictly within `domain`.
+        match &route {
+            Route::Presign(_) => {
+                if let Some(ranges) = presign_ranges.as_deref() {
+                    let unique_packs: Vec<Digest> = ranges
+                        .iter()
+                        .filter_map(PresignRange::pack_digest)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let loaded = try_join_bounded(unique_packs, EDGE_CONCURRENCY, |pack| {
+                        self.load_pack_index_parts(domain, pack)
+                    })
+                    .await?;
+                    for (tombstones, packs, wal_tombstones, wal_packs) in loaded {
+                        shelf.tombstones.extend(tombstones);
+                        shelf.packs.extend(packs);
+                        shelf.wal_tombstones.extend(wal_tombstones);
+                        shelf.wal_packs.extend(wal_packs);
+                    }
+                }
+            }
+            Route::CatalogGet {
+                ns,
+                key,
+                all_variants: false,
+                ..
+            } if !has_uncompacted_wal => {
+                // If Hotcache was not prefetched in Wave 2, fetch it now.
+                if prefetched_hc.is_none()
+                    && let Some(manifest) = shelf.catalog.manifest.as_ref()
+                {
+                    let hc_key = CatalogKey::Hotcache {
+                        domain: domain.clone(),
+                        digest: manifest.hotcache_hash,
+                    }
+                    .render()?;
+                    if let Some(hc_raw) = self.bucket.get_object(&hc_key).await?
+                        && let Ok(hc) = Hotcache::decode(&hc_raw)
+                    {
+                        prefetched_hc = Some(hc);
+                    }
+                }
+
+                if let Some(hc) = prefetched_hc {
+                    // Check the Hotcache Bloom filter BEFORE fetching any shard
+                    // or listing any endorsements!
+                    if !hc.bloom_test(ns, key) {
+                        shelf.catalog.hotcache = Some((hc, Vec::new()));
+                    } else {
+                        let target = composite_key(ns, key);
+                        let start = hc.shards.partition_point(|meta| meta.max_key < target);
+                        let mut matching_nodes: Vec<Digest> = Vec::new();
+                        for meta in &hc.shards[start..] {
+                            if meta.min_key > target {
+                                break;
+                            }
+                            if meta.min_key <= target && target <= meta.max_key {
+                                matching_nodes.push(meta.node_id);
+                            }
+                        }
+
+                        // Wave 3: fetch matching shard(s) concurrently.
+                        let fetched_shards = try_join_bounded(
+                            matching_nodes,
+                            EDGE_CONCURRENCY,
+                            |node_id| async move {
+                                let shard_key = CatalogKey::HotcacheShard {
+                                    domain: domain.clone(),
+                                    node_id,
+                                }
+                                .render()?;
+                                let raw = self.bucket.get_object(&shard_key).await?;
+                                Ok(raw
+                                    .and_then(|bytes| decode_shard(&bytes).ok())
+                                    .map(|recs| (node_id, recs)))
+                            },
+                        )
+                        .await?;
+
+                        let mut shards: Vec<(Digest, Vec<Record>)> = Vec::new();
+                        let mut matched_content_ids: BTreeSet<Digest> = BTreeSet::new();
+                        for pair in fetched_shards.into_iter().flatten() {
+                            for rec in lookup_records(&pair.1, ns, key) {
+                                matched_content_ids.insert(rec.val.content_id);
+                            }
+                            shards.push(pair);
+                        }
+                        shelf.catalog.hotcache = Some((hc, shards));
+
+                        // Wave 4+: scope endorsement LIST strictly to the
+                        // matched record content_id(s) instead of the entire domain!
+                        if !matched_content_ids.is_empty() && !self.config.policies.is_empty() {
+                            let cids: Vec<Digest> = matched_content_ids.into_iter().collect();
+                            let listed_groups = try_join_bounded(cids, EDGE_CONCURRENCY, |cid| {
+                                let prefix = format!(
+                                    "{dom_prefix}/provenance/endorsements/{}/",
+                                    hex_encode(cid.as_bytes())
+                                );
+                                async move { self.bucket.list_prefix(&prefix).await }
+                            })
+                            .await?;
+                            let endorse_keys: Vec<String> =
+                                listed_groups.into_iter().flatten().collect();
+                            let fetched_endorsements = try_join_bounded(
+                                endorse_keys,
+                                EDGE_CONCURRENCY,
+                                |key_str| async move {
+                                    let raw = self.bucket.get_object(&key_str).await?;
+                                    Ok(raw.and_then(|bytes| Endorsement::decode(&bytes).ok()))
+                                },
+                            )
+                            .await?;
+                            shelf
+                                .catalog
+                                .endorsements
+                                .extend(fetched_endorsements.into_iter().flatten());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
 
         // On PackGet, check pack existence (`404 absent`) BEFORE rejecting a
         // malformed `Range` header (`400 invalid`) to match Gateway parity.
@@ -392,56 +765,111 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         render_response(&response, cache_control)
     }
 
-    async fn load_recalls(&self, prefix: &str) -> Result<RecallSet, EdgeError> {
-        let mut entries = Vec::new();
-        for key in self.bucket.list_prefix(prefix).await? {
-            if let Some(raw) = self.bucket.get_object(&key).await?
-                && let Ok(entry) = RecallEntry::decode(&raw)
-            {
-                entries.push(entry);
-            }
-        }
-        Ok(RecallSet::new(entries))
+    async fn fetch_recall_keys(&self, keys: Vec<String>) -> Result<RecallSet, EdgeError> {
+        let fetched = try_join_bounded(keys, EDGE_CONCURRENCY, |key| async move {
+            let raw = self.bucket.get_object(&key).await?;
+            Ok(raw.and_then(|bytes| RecallEntry::decode(&bytes).ok()))
+        })
+        .await?;
+        Ok(RecallSet::new(fetched.into_iter().flatten().collect()))
     }
 
-    async fn load_latest_manifest_and_snapshot(
+    async fn resolve_manifest_snapshot_and_hotcache(
         &self,
         catalog_id: &[u8],
         domain: &Domain,
-        shelf: &mut GatewayShelf,
-    ) -> Result<(), EdgeError> {
-        let dom_prefix = domain.render()?;
-        let keys = self
-            .bucket
-            .list_prefix(&format!("{dom_prefix}/manifests/"))
-            .await?;
-        let mut latest_hint: Option<Manifest> = None;
-        let mut listed: Vec<(Vec<u8>, Manifest)> = Vec::new();
-        for key_str in keys {
-            match CatalogKey::parse(&key_str) {
-                Ok(CatalogKey::ManifestLatest { domain: parsed_dom }) if &parsed_dom == domain => {
-                    if let Some(raw) = self.bucket.get_object(&key_str).await?
-                        && let Ok(manifest) = Manifest::decode(&raw)
-                    {
-                        latest_hint = Some(manifest);
-                    }
-                }
-                Ok(CatalogKey::Manifest {
-                    domain: parsed_dom, ..
-                }) if &parsed_dom == domain => {
-                    if let Some(raw) = self.bucket.get_object(&key_str).await?
-                        && let Ok(manifest) = Manifest::decode(&raw)
-                    {
-                        listed.push((key_str.into_bytes(), manifest));
-                    }
-                }
-                _ => {}
+        latest_hint: Option<Manifest>,
+        prefetch_hotcache: bool,
+    ) -> Result<
+        (
+            Option<Manifest>,
+            Option<Snapshot>,
+            Option<Timestamp>,
+            Option<Hotcache>,
+        ),
+        EdgeError,
+    > {
+        // Fast path: when `<domain>/manifests/_latest` is present and valid,
+        // fetch its companion Snapshot, Timestamp, and (optionally) Hotcache
+        // concurrently in 1 RTT without listing historical manifests.
+        if let Some(hint) = latest_hint {
+            let snap_key = CatalogKey::Snapshot {
+                domain: domain.clone(),
+                epoch: hint.compactor_epoch,
+                seq: hint.seq,
             }
+            .render()?;
+            let ts_key = CatalogKey::Timestamp {
+                domain: domain.clone(),
+            }
+            .render()?;
+            let hc_key = if prefetch_hotcache {
+                Some(
+                    CatalogKey::Hotcache {
+                        domain: domain.clone(),
+                        digest: hint.hotcache_hash,
+                    }
+                    .render()?,
+                )
+            } else {
+                None
+            };
+
+            let (snap_raw, ts_raw, hc_raw) = join3(
+                self.bucket.get_object(&snap_key),
+                self.bucket.get_object(&ts_key),
+                async {
+                    if let Some(ref k) = hc_key {
+                        self.bucket.get_object(k).await
+                    } else {
+                        Ok(None)
+                    }
+                },
+            )
+            .await;
+
+            if let Some(snap) = snap_raw?.and_then(|raw| Snapshot::decode(&raw).ok()) {
+                let ts = ts_raw?.and_then(|raw| Timestamp::decode(&raw).ok());
+                let hc = hc_raw?.and_then(|raw| Hotcache::decode(&raw).ok());
+                return Ok((Some(hint), Some(snap), ts, hc));
+            }
+            // Fall through to full manifest/snapshot scan if `_latest`'s
+            // companion Snapshot was absent or unreadable.
+            return self
+                .resolve_manifest_from_listing(catalog_id, domain, Some(hint), prefetch_hotcache)
+                .await;
         }
-        let snap_keys = self
-            .bucket
-            .list_prefix(&format!("{dom_prefix}/provenance/snapshots/"))
-            .await?;
+
+        self.resolve_manifest_from_listing(catalog_id, domain, None, prefetch_hotcache)
+            .await
+    }
+
+    async fn resolve_manifest_from_listing(
+        &self,
+        catalog_id: &[u8],
+        domain: &Domain,
+        latest_hint: Option<Manifest>,
+        prefetch_hotcache: bool,
+    ) -> Result<
+        (
+            Option<Manifest>,
+            Option<Snapshot>,
+            Option<Timestamp>,
+            Option<Hotcache>,
+        ),
+        EdgeError,
+    > {
+        let dom_prefix = domain.render()?;
+        let manifests_prefix = format!("{dom_prefix}/manifests/");
+        let snapshots_prefix = format!("{dom_prefix}/provenance/snapshots/");
+        let (keys, snap_keys) = join2(
+            self.bucket.list_prefix(&manifests_prefix),
+            self.bucket.list_prefix(&snapshots_prefix),
+        )
+        .await;
+        let keys = keys?;
+        let snap_keys = snap_keys?;
+
         let mut snapshot_slots: BTreeSet<(u64, u64)> = BTreeSet::new();
         for key_str in snap_keys {
             if let Ok(CatalogKey::Snapshot {
@@ -454,6 +882,30 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                 snapshot_slots.insert((epoch, seq));
             }
         }
+
+        let manifest_keys: Vec<String> = keys
+            .into_iter()
+            .filter(|k| {
+                matches!(
+                    CatalogKey::parse(k),
+                    Ok(CatalogKey::Manifest {
+                        domain: parsed_dom,
+                        ..
+                    }) if &parsed_dom == domain
+                )
+            })
+            .collect();
+
+        let fetched_manifests =
+            try_join_bounded(manifest_keys, EDGE_CONCURRENCY, |key_str| async move {
+                let raw = self.bucket.get_object(&key_str).await?;
+                Ok(raw
+                    .and_then(|bytes| Manifest::decode(&bytes).ok())
+                    .map(|m| (key_str.into_bytes(), m)))
+            })
+            .await?;
+        let listed: Vec<(Vec<u8>, Manifest)> = fetched_manifests.into_iter().flatten().collect();
+
         let Some(latest) = resolve_latest_manifest_keyed(
             catalog_id,
             domain,
@@ -461,218 +913,213 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             latest_hint.as_ref(),
             &listed,
         ) else {
-            return Ok(());
+            return Ok((None, None, None, None));
         };
+
         let snap_key = CatalogKey::Snapshot {
             domain: domain.clone(),
             epoch: latest.compactor_epoch,
             seq: latest.seq,
         }
         .render()?;
-        if let Some(snap_raw) = self.bucket.get_object(&snap_key).await?
-            && let Ok(snap) = Snapshot::decode(&snap_raw)
-        {
-            shelf.catalog.snapshot = Some(snap);
-        }
         let ts_key = CatalogKey::Timestamp {
             domain: domain.clone(),
         }
         .render()?;
-        if let Some(ts_raw) = self.bucket.get_object(&ts_key).await?
-            && let Ok(ts) = Timestamp::decode(&ts_raw)
-        {
-            shelf.catalog.timestamp = Some(ts);
-        }
-        shelf.catalog.manifest = Some(latest);
-        Ok(())
+        let hc_key = if prefetch_hotcache {
+            Some(
+                CatalogKey::Hotcache {
+                    domain: domain.clone(),
+                    digest: latest.hotcache_hash,
+                }
+                .render()?,
+            )
+        } else {
+            None
+        };
+
+        let (snap_raw, ts_raw, hc_raw) = join3(
+            self.bucket.get_object(&snap_key),
+            self.bucket.get_object(&ts_key),
+            async {
+                if let Some(ref k) = hc_key {
+                    self.bucket.get_object(k).await
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .await;
+
+        let snap = snap_raw?.and_then(|raw| Snapshot::decode(&raw).ok());
+        let ts = ts_raw?.and_then(|raw| Timestamp::decode(&raw).ok());
+        let hc = hc_raw?.and_then(|raw| Hotcache::decode(&raw).ok());
+        Ok((Some(latest), snap, ts, hc))
     }
 
-    async fn load_route_objects(
-        &self,
-        domain: &Domain,
-        route: &Route,
-        presign_ranges: Option<&[PresignRange]>,
-        shelf: &mut GatewayShelf,
-    ) -> Result<(), EdgeError> {
-        match route {
-            Route::Index(_, pack) | Route::PackGet(_, pack) => {
-                self.load_pack_index(domain, *pack, shelf).await?;
-            }
-            Route::Presign(_) => {
-                if let Some(ranges) = presign_ranges {
-                    let mut unique_packs = BTreeSet::new();
-                    for range in ranges {
-                        if let Some(pack) = range.pack_digest() {
-                            unique_packs.insert(pack);
-                        }
-                    }
-                    for pack in unique_packs {
-                        self.load_pack_index(domain, pack, shelf).await?;
-                    }
-                }
-            }
-            Route::CatalogGet {
-                ns,
-                key,
-                all_variants: false,
-                ..
-            } => {
-                let dom_prefix = domain.render()?;
-                // Check `<domain>/wal/` for any uncompacted WAL segments.
-                let wal_keys = self
-                    .bucket
-                    .list_prefix(&format!("{dom_prefix}/wal/"))
-                    .await?;
-                for key_str in wal_keys {
-                    if let Ok(WalKey::Segment {
-                        domain: parsed_dom,
-                        writer,
-                        seq,
-                    }) = WalKey::parse(&key_str)
-                        && &parsed_dom == domain
-                    {
-                        shelf.catalog.wals.push((
-                            writer,
-                            vec![ListedWalObject {
-                                key_seq: seq,
-                                parsed: None,
-                            }],
-                        ));
-                        return Ok(());
-                    }
-                }
-
-                // Load zero-trust Hotcache + matching external shards.
-                if let Some(manifest) = shelf.catalog.manifest.clone() {
-                    let hc_key = CatalogKey::Hotcache {
-                        domain: domain.clone(),
-                        digest: manifest.hotcache_hash,
-                    }
-                    .render()?;
-                    if let Some(hc_raw) = self.bucket.get_object(&hc_key).await?
-                        && let Ok(hc) = Hotcache::decode(&hc_raw)
-                    {
-                        let target = composite_key(ns, key);
-                        let mut shards: Vec<(Digest, Vec<Record>)> = Vec::new();
-                        for meta in &hc.shards {
-                            if meta.min_key <= target && target <= meta.max_key {
-                                let shard_key = CatalogKey::HotcacheShard {
-                                    domain: domain.clone(),
-                                    node_id: meta.node_id,
-                                }
-                                .render()?;
-                                if let Some(shard_raw) = self.bucket.get_object(&shard_key).await?
-                                    && let Ok(recs) = decode_shard(&shard_raw)
-                                {
-                                    shards.push((meta.node_id, recs));
-                                }
-                            }
-                        }
-                        shelf.catalog.hotcache = Some((hc, shards));
-                    }
-                }
-
-                // Load domain endorsements for quorum derivation.
-                let endorse_prefix = format!("{dom_prefix}/provenance/endorsements/");
-                for key_str in self.bucket.list_prefix(&endorse_prefix).await? {
-                    if let Some(raw) = self.bucket.get_object(&key_str).await?
-                        && let Ok(e) = Endorsement::decode(&raw)
-                    {
-                        shelf.catalog.endorsements.push(e);
-                    }
-                }
-            }
-            Route::CatalogManifest(_) => {}
-            _ => {}
-        }
-
-        Ok(())
-    }
-
-    async fn load_pack_index(
+    async fn load_pack_index_parts(
         &self,
         domain: &Domain,
         pack: Digest,
-        shelf: &mut GatewayShelf,
-    ) -> Result<(), EdgeError> {
+    ) -> Result<LoadedPackParts, EdgeError> {
         let dom_prefix = domain.render()?;
         let id_hex = hex_encode(pack.as_bytes());
         let fan = &id_hex[..2];
-
-        // Load main pack tombstones for this pack so `find_readable_pack` /
-        // `find_live_pack` prefers live non-tombstoned uploads over tombstoned ones.
         let main_trash_prefix = format!("gc/trash/{dom_prefix}/{id_hex}-");
-        for key_str in self.bucket.list_prefix(&main_trash_prefix).await? {
-            if let Ok(StoreKey::Tombstone {
-                domain: parsed_domain,
-                id,
-                nonce,
-            }) = StoreKey::parse(&key_str)
-                && &parsed_domain == domain
-                && id == pack
-                && let Some(raw) = self.bucket.get_object(&key_str).await?
-                && let Ok(tomb) = terrane_format::records::Tombstone::decode(&raw)
-            {
-                let written = tomb.written;
-                shelf.tombstones.push(((id, nonce), tomb, written));
-            }
-        }
-
-        // Load ALL matching main pack indexes (do not stop at a tombstoned copy).
-        let prefix = format!("{dom_prefix}/packs/{fan}/{id_hex}-");
-        for key_str in self.bucket.list_prefix(&prefix).await? {
-            if let Ok(StoreKey::Index {
-                domain: parsed_domain,
-                id,
-                nonce,
-            }) = StoreKey::parse(&key_str)
-                && &parsed_domain == domain
-                && id == pack
-                && let Some(raw) = self.bucket.get_object(&key_str).await?
-                && let Ok(index) = decode_index(&raw)
-            {
-                shelf.packs.push(((pack, nonce), index));
-            }
-        }
-
-        // Load WAL delta pack tombstones & live L0 WAL delta pack indexes so
-        // edge workers can also serve live L0 WAL delta packs.
+        let main_pack_prefix = format!("{dom_prefix}/packs/{fan}/{id_hex}-");
         let wal_trash_prefix = format!("gc/trash-wal/{dom_prefix}/");
-        for key_str in self.bucket.list_prefix(&wal_trash_prefix).await? {
-            if let Ok(StoreKey::WalTombstone {
-                domain: parsed_domain,
-                writer,
-                id,
-                nonce,
-            }) = StoreKey::parse(&key_str)
-                && &parsed_domain == domain
-                && id == pack
-                && let Some(raw) = self.bucket.get_object(&key_str).await?
-                && let Ok(tomb) = terrane_format::records::Tombstone::decode(&raw)
-            {
-                shelf.wal_tombstones.push((writer, id, nonce, tomb.written));
-            }
-        }
-
         let wal_prefix = format!("{dom_prefix}/wal/");
-        for key_str in self.bucket.list_prefix(&wal_prefix).await? {
-            if let Ok(WalKey::DeltaIndex {
-                domain: parsed_domain,
-                writer,
-                id,
-                nonce,
-            }) = WalKey::parse(&key_str)
-                && &parsed_domain == domain
-                && id == pack
-                && let Some(raw) = self.bucket.get_object(&key_str).await?
-                && let Ok(index) = decode_index(&raw)
-            {
-                shelf.wal_packs.push(((writer, pack, nonce), index));
-            }
-        }
-        Ok(())
+        let (mt, mp, wt, wp) = join4(
+            self.bucket.list_prefix(&main_trash_prefix),
+            self.bucket.list_prefix(&main_pack_prefix),
+            self.bucket.list_prefix(&wal_trash_prefix),
+            self.bucket.list_prefix(&wal_prefix),
+        )
+        .await;
+        self.fetch_pack_index_from_lists(domain, pack, (mt?, mp?, wt?, wp?))
+            .await
+    }
+
+    async fn fetch_pack_index_from_lists(
+        &self,
+        domain: &Domain,
+        pack: Digest,
+        lists: (Vec<String>, Vec<String>, Vec<String>, Vec<String>),
+    ) -> Result<LoadedPackParts, EdgeError> {
+        let (main_trash_keys, main_pack_keys, wal_trash_keys, wal_keys) = lists;
+
+        let main_trash_items: Vec<(String, Digest, [u8; terrane_format::keys::NONCE_BYTES])> =
+            main_trash_keys
+                .into_iter()
+                .filter_map(|key_str| match StoreKey::parse(&key_str) {
+                    Ok(StoreKey::Tombstone {
+                        domain: parsed_domain,
+                        id,
+                        nonce,
+                    }) if &parsed_domain == domain && id == pack => Some((key_str, id, nonce)),
+                    _ => None,
+                })
+                .collect();
+
+        let main_pack_items: Vec<(String, [u8; terrane_format::keys::NONCE_BYTES])> =
+            main_pack_keys
+                .into_iter()
+                .filter_map(|key_str| match StoreKey::parse(&key_str) {
+                    Ok(StoreKey::Index {
+                        domain: parsed_domain,
+                        id,
+                        nonce,
+                    }) if &parsed_domain == domain && id == pack => Some((key_str, nonce)),
+                    _ => None,
+                })
+                .collect();
+
+        let wal_trash_items: Vec<(
+            String,
+            Vec<u8>,
+            Digest,
+            [u8; terrane_format::keys::NONCE_BYTES],
+        )> = wal_trash_keys
+            .into_iter()
+            .filter_map(|key_str| match StoreKey::parse(&key_str) {
+                Ok(StoreKey::WalTombstone {
+                    domain: parsed_domain,
+                    writer,
+                    id,
+                    nonce,
+                }) if &parsed_domain == domain && id == pack => Some((key_str, writer, id, nonce)),
+                _ => None,
+            })
+            .collect();
+
+        let wal_pack_items: Vec<(String, Vec<u8>, [u8; terrane_format::keys::NONCE_BYTES])> =
+            wal_keys
+                .into_iter()
+                .filter_map(|key_str| match WalKey::parse(&key_str) {
+                    Ok(WalKey::DeltaIndex {
+                        domain: parsed_domain,
+                        writer,
+                        id,
+                        nonce,
+                    }) if &parsed_domain == domain && id == pack => Some((key_str, writer, nonce)),
+                    _ => None,
+                })
+                .collect();
+
+        let (tombstones, packs, wal_tombstones, wal_packs) = join4(
+            try_join_bounded(
+                main_trash_items,
+                EDGE_CONCURRENCY,
+                |(key_str, id, nonce)| async move {
+                    let raw = self.bucket.get_object(&key_str).await?;
+                    Ok(raw
+                        .and_then(|bytes| terrane_format::records::Tombstone::decode(&bytes).ok())
+                        .map(|tomb| {
+                            let written = tomb.written;
+                            ((id, nonce), tomb, written)
+                        }))
+                },
+            ),
+            try_join_bounded(
+                main_pack_items,
+                EDGE_CONCURRENCY,
+                |(key_str, nonce)| async move {
+                    let raw = self.bucket.get_object(&key_str).await?;
+                    Ok(raw
+                        .and_then(|bytes| decode_index(&bytes).ok())
+                        .map(|index| ((pack, nonce), index)))
+                },
+            ),
+            try_join_bounded(
+                wal_trash_items,
+                EDGE_CONCURRENCY,
+                |(key_str, writer, id, nonce)| async move {
+                    let raw = self.bucket.get_object(&key_str).await?;
+                    Ok(raw
+                        .and_then(|bytes| terrane_format::records::Tombstone::decode(&bytes).ok())
+                        .map(|tomb| (writer, id, nonce, tomb.written)))
+                },
+            ),
+            try_join_bounded(
+                wal_pack_items,
+                EDGE_CONCURRENCY,
+                |(key_str, writer, nonce)| async move {
+                    let raw = self.bucket.get_object(&key_str).await?;
+                    Ok(raw
+                        .and_then(|bytes| decode_index(&bytes).ok())
+                        .map(|index| ((writer, pack, nonce), index)))
+                },
+            ),
+        )
+        .await;
+
+        Ok((
+            tombstones?.into_iter().flatten().collect(),
+            packs?.into_iter().flatten().collect(),
+            wal_tombstones?.into_iter().flatten().collect(),
+            wal_packs?.into_iter().flatten().collect(),
+        ))
     }
 }
+
+type LoadedPackParts = (
+    Vec<(
+        (Digest, [u8; terrane_format::keys::NONCE_BYTES]),
+        terrane_format::records::Tombstone,
+        u64,
+    )>,
+    Vec<(
+        (Digest, [u8; terrane_format::keys::NONCE_BYTES]),
+        terrane_pack::PackIndex,
+    )>,
+    Vec<(
+        Vec<u8>,
+        Digest,
+        [u8; terrane_format::keys::NONCE_BYTES],
+        u64,
+    )>,
+    Vec<terrane_wire::gateway::WalPackEntry>,
+);
 
 struct EdgeWireReader<'a> {
     config: &'a EdgeRuntimeConfig,

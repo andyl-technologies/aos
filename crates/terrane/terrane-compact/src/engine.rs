@@ -37,14 +37,15 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use terrane_authz::{Ed25519TokenScheme, Envelope};
-use terrane_catalog::hotcache::{Hotcache, build_hotcache_with_shards, hotcache_digest};
+use terrane_catalog::hotcache::{HOTCACHE_DOMAIN, Hotcache, build_hotcache_with_shards};
 use terrane_catalog::multimap::{
-    CompactLease, Manifest, Record, decode_shard, encode_shard, manifest_hash, overlay_attributed,
-    renew_lease, resolve_latest_manifest_keyed, shard_digest, shard_tree_root, takeover_lease,
+    CompactLease, Manifest, Record, SHARD_DOMAIN, decode_shard, encode_shard, manifest_hash,
+    overlay_attributed, renew_lease, resolve_latest_manifest_keyed, shard_tree_root,
+    takeover_lease,
 };
 use terrane_catalog::pack_dir::{
-    PackDirEntry, PackLocation, encode_pack_dir_index, encode_pack_dir_shard, normalize_pack_dir,
-    pack_dir_tree_root, prolly_pack_dir_shards,
+    PackDirEntry, PackLocation, decode_pack_dir_index, encode_pack_dir_index,
+    encode_pack_dir_shard, normalize_pack_dir, pack_dir_tree_root, prolly_pack_dir_shards,
 };
 use terrane_catalog::provenance::{ScopedLabel, TrustScope, Variant};
 use terrane_catalog::recall::{RecallEntry, RecallSet, Snapshot, Timestamp, canonicalize_recalls};
@@ -53,7 +54,7 @@ use terrane_catalog::retention::{
 };
 use terrane_catalog::wal::{
     AttributedEntry, Budget, GENESIS_HASH, OverlayResult, PulledSegment, PulledSlot, WalSegment,
-    Watermark, attribute_segment, scan_writer_slots, segment_hash, validate_segment,
+    Watermark, attribute_segment, domain_hash, scan_writer_slots, segment_hash, validate_segment,
 };
 use terrane_core::base::Digest;
 use terrane_core::ident::hex_decode;
@@ -80,6 +81,55 @@ pub const DEFAULT_LEASE_MARGIN_SECS: u64 = 30;
 
 /// Default signed `Timestamp` TTL in seconds (10 minutes).
 pub const DEFAULT_TIMESTAMP_TTL_SECS: u64 = 600;
+
+/// Maximum number of concurrent object-store requests in flight during a
+/// compaction tick.
+const COMPACT_IO_CONCURRENCY: usize = 16;
+
+/// Executes `futs` concurrently with at most `concurrency` futures in flight,
+/// preserving deterministic input order without requiring `'static`.
+async fn run_bounded<T, F>(futs: Vec<F>, concurrency: usize) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let limit = concurrency.max(1);
+    let mut results: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
+    let mut iter = futs.into_iter().enumerate();
+    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> = Vec::with_capacity(limit);
+
+    for _ in 0..limit {
+        let Some((idx, fut)) = iter.next() else {
+            break;
+        };
+        active.push((idx, Box::pin(fut)));
+    }
+
+    std::future::poll_fn(|cx| {
+        let mut i = 0;
+        while i < active.len() {
+            match active[i].1.as_mut().poll(cx) {
+                std::task::Poll::Ready(val) => {
+                    let (idx, _) = active.swap_remove(i);
+                    results[idx] = Some(val);
+                    if let Some((next_idx, next_fut)) = iter.next() {
+                        active.push((next_idx, Box::pin(next_fut)));
+                    }
+                }
+                std::task::Poll::Pending => {
+                    i += 1;
+                }
+            }
+        }
+        if active.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+
+    results.into_iter().flatten().collect()
+}
 
 /// Distinct Ed25519 signing seeds for `Snapshot` and `Timestamp` authorities.
 ///
@@ -645,9 +695,13 @@ impl<B: ObjectStore> Compactor<B> {
         // 1. Resolve latest accepted L1 manifest for this domain, requiring a
         //    companion Snapshot object and failing closed on equivocation.
         let manifest_prefix = format!("{dom_str}/manifests/");
-        let manifest_entries = self.store.list_prefix(&manifest_prefix).await?;
         let snapshot_prefix = format!("{dom_str}/provenance/snapshots/");
-        let snapshot_entries = self.store.list_prefix(&snapshot_prefix).await?;
+        let wal_prefix = format!("{dom_str}/wal/");
+        let (manifest_entries, snapshot_entries, wal_entries) = tokio::try_join!(
+            self.store.list_prefix(&manifest_prefix),
+            self.store.list_prefix(&snapshot_prefix),
+            self.store.list_prefix(&wal_prefix),
+        )?;
         let mut snapshot_slots: BTreeSet<(u64, u64)> = BTreeSet::new();
         for entry in &snapshot_entries {
             if let Ok(CatalogKey::Snapshot { domain, epoch, seq }) = CatalogKey::parse(&entry.key)
@@ -656,19 +710,33 @@ impl<B: ObjectStore> Compactor<B> {
                 snapshot_slots.insert((epoch, seq));
             }
         }
-        let mut keyed_manifests: Vec<(Vec<u8>, Manifest)> = Vec::new();
-        for entry in &manifest_entries {
-            if let Ok(CatalogKey::Manifest { domain, .. }) = CatalogKey::parse(&entry.key)
-                && domain == self.config.domain
-            {
-                let res = self.store.backend().get(&entry.key).await?.ok_or_else(|| {
+        let manifest_keys: Vec<String> = manifest_entries
+            .iter()
+            .filter_map(|entry| {
+                if let Ok(CatalogKey::Manifest { domain, .. }) = CatalogKey::parse(&entry.key)
+                    && domain == self.config.domain
+                {
+                    Some(entry.key.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let manifest_futs: Vec<_> = manifest_keys
+            .iter()
+            .map(|key| async move {
+                let res = self.store.backend().get(key).await?.ok_or_else(|| {
                     CompactError::CorruptCatalogState {
-                        detail: format!("listed manifest `{}` vanished before load", entry.key),
+                        detail: format!("listed manifest `{key}` vanished before load"),
                     }
                 })?;
                 let m = Manifest::decode(&res.value)?;
-                keyed_manifests.push((entry.key.as_bytes().to_vec(), m));
-            }
+                Ok::<_, CompactError>((key.as_bytes().to_vec(), m))
+            })
+            .collect();
+        let mut keyed_manifests: Vec<(Vec<u8>, Manifest)> = Vec::with_capacity(manifest_keys.len());
+        for item in run_bounded(manifest_futs, COMPACT_IO_CONCURRENCY).await {
+            keyed_manifests.push(item?);
         }
         let latest_manifest = resolve_latest_manifest_keyed(
             &catalog_id,
@@ -686,10 +754,16 @@ impl<B: ObjectStore> Compactor<B> {
             });
         }
 
-        // 2. Scan per-writer L0 WAL slots sequentially after each writer's watermark.
-        let wal_prefix = format!("{dom_str}/wal/");
-        let wal_entries = self.store.list_prefix(&wal_prefix).await?;
-        let mut slots_by_writer: BTreeMap<Vec<u8>, Vec<PulledSlot>> = BTreeMap::new();
+        // 2. Scan per-writer L0 WAL slots strictly after each writer's committed
+        //    watermark (`seq > wm.seq`), skipping already-compacted immutable WALs.
+        let mut new_watermarks: BTreeMap<Vec<u8>, Watermark> = BTreeMap::new();
+        if let Some(prev) = &latest_manifest {
+            for (w, wm) in &prev.watermarks {
+                new_watermarks.insert(w.clone(), *wm);
+            }
+        }
+
+        let mut pending_wal_specs: Vec<(Vec<u8>, u64, u64, String)> = Vec::new();
         let mut wal_delta_index_keys: BTreeMap<(Vec<u8>, Digest, [u8; NONCE_BYTES]), String> =
             BTreeMap::new();
 
@@ -701,25 +775,11 @@ impl<B: ObjectStore> Compactor<B> {
                         writer,
                         seq,
                     } if domain == self.config.domain => {
-                        let slot = match self.store.backend().get(&entry.key).await? {
-                            Some(res) => match WalSegment::decode(&res.value) {
-                                Ok(seg) => {
-                                    let ps = PulledSegment {
-                                        key_seq: seq,
-                                        server_created_at: entry.modified,
-                                        segment: seg,
-                                    };
-                                    if self.validate_pulled_segment(&catalog_id, &ps) {
-                                        PulledSlot::Valid(Box::new(ps))
-                                    } else {
-                                        PulledSlot::Corrupt(seq)
-                                    }
-                                }
-                                Err(_) => PulledSlot::Corrupt(seq),
-                            },
-                            None => continue,
-                        };
-                        slots_by_writer.entry(writer).or_default().push(slot);
+                        let wm_seq = new_watermarks.get(&writer).map_or(0, |wm| wm.seq);
+                        if seq <= wm_seq {
+                            continue;
+                        }
+                        pending_wal_specs.push((writer, seq, entry.modified, entry.key.clone()));
                     }
                     WalKey::DeltaIndex {
                         domain,
@@ -734,13 +794,42 @@ impl<B: ObjectStore> Compactor<B> {
             }
         }
 
-        let mut new_attributed: Vec<AttributedEntry> = Vec::new();
-        let mut new_watermarks: BTreeMap<Vec<u8>, Watermark> = BTreeMap::new();
-        if let Some(prev) = &latest_manifest {
-            for (w, wm) in &prev.watermarks {
-                new_watermarks.insert(w.clone(), *wm);
+        let wal_futs: Vec<_> = pending_wal_specs
+            .into_iter()
+            .map(|(writer, seq, modified, key)| {
+                let cid = &catalog_id;
+                async move {
+                    let slot = match self.store.backend().get(&key).await? {
+                        Some(res) => match WalSegment::decode(&res.value) {
+                            Ok(seg) => {
+                                let ps = PulledSegment {
+                                    key_seq: seq,
+                                    server_created_at: modified,
+                                    segment: seg,
+                                };
+                                if self.validate_pulled_segment(cid, &ps) {
+                                    Some(PulledSlot::Valid(Box::new(ps)))
+                                } else {
+                                    Some(PulledSlot::Corrupt(seq))
+                                }
+                            }
+                            Err(_) => Some(PulledSlot::Corrupt(seq)),
+                        },
+                        None => None,
+                    };
+                    Ok::<_, CompactError>((writer, slot))
+                }
+            })
+            .collect();
+        let mut slots_by_writer: BTreeMap<Vec<u8>, Vec<PulledSlot>> = BTreeMap::new();
+        for item in run_bounded(wal_futs, COMPACT_IO_CONCURRENCY).await {
+            let (writer, maybe_slot) = item?;
+            if let Some(slot) = maybe_slot {
+                slots_by_writer.entry(writer).or_default().push(slot);
             }
         }
+
+        let mut new_attributed: Vec<AttributedEntry> = Vec::new();
         let mut newly_compacted_deltas: Vec<(Vec<u8>, Digest, [u8; NONCE_BYTES])> = Vec::new();
 
         for (writer, slots) in slots_by_writer {
@@ -829,10 +918,12 @@ impl<B: ObjectStore> Compactor<B> {
             return Ok(report);
         }
 
-        // 4. Load existing L1 records from previous manifest's Hotcache/shards.
-        let prev_records = match &latest_manifest {
-            Some(prev) => self.load_manifest_records(prev).await?,
-            None => Vec::new(),
+        // 4. Load existing L1 records and previously published shard IDs from
+        //    the previous manifest so unchanged content-addressed shards are
+        //    reused without re-encoding or re-uploading.
+        let (prev_records, prev_shard_ids, prev_pack_dir_ids) = match &latest_manifest {
+            Some(prev) => self.load_manifest_records_and_ids(prev).await?,
+            None => (Vec::new(), BTreeSet::new(), BTreeSet::new()),
         };
 
         // Overlay new WAL entries onto L1 records.
@@ -903,11 +994,11 @@ impl<B: ObjectStore> Compactor<B> {
         let pack_dir_root = pack_dir_tree_root(&pack_dir_metas)?;
         let pack_dir_index_bytes = encode_pack_dir_index(&pack_dir_metas)?;
 
-        // 7. Build Prolly multimap shards & Hotcache.
+        // 7. Build Prolly multimap shards & Hotcache (single CBOR encode!).
         let (hotcache, external_shards) =
             build_hotcache_with_shards(&retained_records, self.config.bloom_bits)?;
         let hc_bytes = hotcache.encode()?;
-        let hc_digest = hotcache_digest(&hotcache)?;
+        let hc_digest = domain_hash(HOTCACHE_DOMAIN, &hc_bytes);
 
         // 8. Construct next L1 Manifest, signed Snapshot, and signed Timestamp.
         let (next_seq, prev_seq, prev_hash) = match &latest_manifest {
@@ -954,9 +1045,22 @@ impl<B: ObjectStore> Compactor<B> {
         )?;
         let ts_bytes = timestamp.encode()?;
 
+        // Filter out already-published content-addressed pack-dir & L1 shards.
+        let new_pack_dir_shards: Vec<_> = pack_dir_shards
+            .iter()
+            .filter(|(meta, _)| !prev_pack_dir_ids.contains(&meta.node_id))
+            .collect();
+        let pack_dir_root_unchanged = latest_manifest
+            .as_ref()
+            .is_some_and(|prev| prev.pack_dir_root == pack_dir_root);
+        let new_external_shards: Vec<_> = external_shards
+            .iter()
+            .filter(|(node_id, _)| !prev_shard_ids.contains(node_id))
+            .collect();
+
         report.manifest_seq = next_seq;
-        report.pack_dir_shards_uploaded = pack_dir_shards.len();
-        report.shards_uploaded = external_shards.len();
+        report.pack_dir_shards_uploaded = new_pack_dir_shards.len();
+        report.shards_uploaded = new_external_shards.len();
 
         if self.config.dry_run {
             report.compacted = true;
@@ -966,68 +1070,91 @@ impl<B: ObjectStore> Compactor<B> {
 
         // ------------------------------------------------------------------
         // Strict crash-safe commit order (NO DELETE anywhere!):
-        //   pack-dir shards -> pack-dir root -> multimap shards -> Hotcache
+        //   pack-dir shards & multimap shards (bounded concurrent)
+        //   -> pack-dir root & Hotcache
+        //   -> verify STORE UUID + fencing
         //   -> Manifest -> Snapshot -> Timestamp -> best-effort _latest.
         // ------------------------------------------------------------------
-        for (meta, shard) in &pack_dir_shards {
-            let _ = self.verify_store_uuid(lease).await?;
+        lease.ensure_fenced(self.clock.as_ref())?;
+
+        // Prepare and upload all new content-addressed shards concurrently.
+        let mut shard_uploads: Vec<(String, Bytes)> =
+            Vec::with_capacity(new_pack_dir_shards.len() + new_external_shards.len() + 2);
+        for (meta, shard) in &new_pack_dir_shards {
             let key = (CatalogKey::PackDir {
                 domain: self.config.domain.clone(),
                 node_id: meta.node_id,
             })
             .render()?;
             let encoded = encode_pack_dir_shard(shard)?;
-            let _ = self
-                .store
-                .backend()
-                .create(&key, Bytes::from(encoded))
-                .await?;
+            shard_uploads.push((key, Bytes::from(encoded)));
         }
-        {
-            let _ = self.verify_store_uuid(lease).await?;
-            let key = (CatalogKey::PackDir {
-                domain: self.config.domain.clone(),
-                node_id: pack_dir_root,
-            })
-            .render()?;
-            let _ = self
-                .store
-                .backend()
-                .create(&key, Bytes::from(pack_dir_index_bytes))
-                .await?;
-        }
-
-        for (node_id, records) in &external_shards {
-            let _ = self.verify_store_uuid(lease).await?;
+        for (node_id, records) in &new_external_shards {
             let key = (CatalogKey::HotcacheShard {
                 domain: self.config.domain.clone(),
                 node_id: *node_id,
             })
             .render()?;
             let encoded = encode_shard(records)?;
-            let _ = self
-                .store
-                .backend()
-                .create(&key, Bytes::from(encoded))
-                .await?;
+            shard_uploads.push((key, Bytes::from(encoded)));
+        }
+        if !shard_uploads.is_empty() {
+            let lease_ref: &ActiveCompactLease = lease;
+            let upload_futs: Vec<_> = shard_uploads
+                .into_iter()
+                .map(|(key, bytes)| async move {
+                    lease_ref.ensure_fenced(self.clock.as_ref())?;
+                    let _ = self.store.backend().create(&key, bytes).await?;
+                    Ok::<(), CompactError>(())
+                })
+                .collect();
+            for item in run_bounded(upload_futs, COMPACT_IO_CONCURRENCY).await {
+                item?;
+            }
         }
 
+        // Upload pack-dir root (if changed) and Hotcache (if changed) after all
+        // child shards exist, preserving create-before-reference order.
+        let mut root_uploads: Vec<(String, Bytes)> = Vec::with_capacity(2);
+        if !pack_dir_root_unchanged {
+            let key = (CatalogKey::PackDir {
+                domain: self.config.domain.clone(),
+                node_id: pack_dir_root,
+            })
+            .render()?;
+            root_uploads.push((key, Bytes::from(pack_dir_index_bytes)));
+        }
+        if !latest_manifest
+            .as_ref()
+            .is_some_and(|prev| prev.hotcache_hash == hc_digest)
         {
-            let _ = self.verify_store_uuid(lease).await?;
             let hc_key = (CatalogKey::Hotcache {
                 domain: self.config.domain.clone(),
                 digest: hc_digest,
             })
             .render()?;
-            let _ = self
-                .store
-                .backend()
-                .create(&hc_key, Bytes::from(hc_bytes))
-                .await?;
+            root_uploads.push((hc_key, Bytes::from(hc_bytes)));
+        }
+        if !root_uploads.is_empty() {
+            let lease_ref: &ActiveCompactLease = lease;
+            let root_futs: Vec<_> = root_uploads
+                .into_iter()
+                .map(|(key, bytes)| async move {
+                    lease_ref.ensure_fenced(self.clock.as_ref())?;
+                    let _ = self.store.backend().create(&key, bytes).await?;
+                    Ok::<(), CompactError>(())
+                })
+                .collect();
+            for item in run_bounded(root_futs, COMPACT_IO_CONCURRENCY).await {
+                item?;
+            }
         }
 
+        // Single authoritative STORE UUID & fencing verification right before
+        // publishing the visible Manifest + Snapshot + Timestamp commit.
+        let _ = self.verify_store_uuid(lease).await?;
+
         {
-            let _ = self.verify_store_uuid(lease).await?;
             let m_key = (CatalogKey::Manifest {
                 domain: self.config.domain.clone(),
                 epoch: lease.lease.epoch,
@@ -1051,7 +1178,7 @@ impl<B: ObjectStore> Compactor<B> {
         }
 
         {
-            let _ = self.verify_store_uuid(lease).await?;
+            lease.ensure_fenced(self.clock.as_ref())?;
             let snap_key = (CatalogKey::Snapshot {
                 domain: self.config.domain.clone(),
                 epoch: lease.lease.epoch,
@@ -1066,9 +1193,9 @@ impl<B: ObjectStore> Compactor<B> {
         }
 
         let ts_written = self
-            .write_timestamp_cas(lease, Bytes::from(ts_bytes))
+            .write_timestamp_cas_fenced(lease, Bytes::from(ts_bytes))
             .await?;
-        self.write_latest_hint_best_effort(lease, Bytes::from(manifest_bytes))
+        self.write_latest_hint_best_effort_fenced(lease, Bytes::from(manifest_bytes))
             .await?;
 
         report.compacted = true;
@@ -1091,18 +1218,33 @@ impl<B: ObjectStore> Compactor<B> {
     }
 
     async fn load_active_recalls(&self, dom_str: &str) -> Result<RecallSet, CompactError> {
-        let mut entries = Vec::new();
-        for prefix in [
-            "provenance/recalls/".to_owned(),
-            format!("{dom_str}/provenance/recalls/"),
-        ] {
-            for item in self.store.list_prefix(&prefix).await? {
-                if let Some(res) = self.store.backend().get(&item.key).await?
+        let global_prefix = "provenance/recalls/";
+        let domain_prefix = format!("{dom_str}/provenance/recalls/");
+        let (global_list, domain_list) = tokio::try_join!(
+            self.store.list_prefix(global_prefix),
+            self.store.list_prefix(&domain_prefix),
+        )?;
+        let keys: Vec<String> = global_list
+            .into_iter()
+            .chain(domain_list)
+            .map(|item| item.key)
+            .collect();
+        let futs: Vec<_> = keys
+            .into_iter()
+            .map(|key| async move {
+                if let Some(res) = self.store.backend().get(&key).await?
                     && let Ok(entry) = RecallEntry::decode(&res.value)
                     && entry.is_well_formed()
                 {
-                    entries.push(entry);
+                    return Ok::<_, CompactError>(Some(entry));
                 }
+                Ok(None)
+            })
+            .collect();
+        let mut entries = Vec::new();
+        for item in run_bounded(futs, COMPACT_IO_CONCURRENCY).await {
+            if let Some(entry) = item? {
+                entries.push(entry);
             }
         }
         Ok(RecallSet {
@@ -1110,22 +1252,33 @@ impl<B: ObjectStore> Compactor<B> {
         })
     }
 
-    async fn load_manifest_records(
+    async fn load_manifest_records_and_ids(
         &self,
         manifest: &Manifest,
-    ) -> Result<Vec<Record>, CompactError> {
+    ) -> Result<(Vec<Record>, BTreeSet<Digest>, BTreeSet<Digest>), CompactError> {
         let hc_key = (CatalogKey::Hotcache {
             domain: self.config.domain.clone(),
             digest: manifest.hotcache_hash,
         })
         .render()?;
-        let hc_res = self.store.backend().get(&hc_key).await?.ok_or_else(|| {
-            CompactError::CorruptCatalogState {
-                detail: format!("prior manifest hotcache `{hc_key}` is missing"),
-            }
+        let pd_root_key = (CatalogKey::PackDir {
+            domain: self.config.domain.clone(),
+            node_id: manifest.pack_dir_root,
+        })
+        .render()?;
+
+        let (hc_res, pd_res) = tokio::try_join!(
+            self.store.backend().get(&hc_key),
+            self.store.backend().get(&pd_root_key),
+        )?;
+
+        let hc_res = hc_res.ok_or_else(|| CompactError::CorruptCatalogState {
+            detail: format!("prior manifest hotcache `{hc_key}` is missing"),
         })?;
+        // Hotcache::decode enforces strict canonical CBOR, so hashing the raw
+        // verified bytes avoids a redundant re-encode.
         let hc = Hotcache::decode(&hc_res.value)?;
-        if hotcache_digest(&hc)? != manifest.hotcache_hash {
+        if domain_hash(HOTCACHE_DOMAIN, &hc_res.value) != manifest.hotcache_hash {
             return Err(CompactError::CorruptCatalogState {
                 detail: format!("hotcache `{hc_key}` digest mismatch"),
             });
@@ -1135,27 +1288,52 @@ impl<B: ObjectStore> Compactor<B> {
                 detail: format!("hotcache `{hc_key}` shard tree root mismatch"),
             });
         }
-        let mut records = Vec::new();
+
+        let mut prev_pack_dir_ids: BTreeSet<Digest> = BTreeSet::new();
+        if let Some(pd_root_res) = pd_res
+            && let Ok(pd_metas) = decode_pack_dir_index(&pd_root_res.value)
+            && pack_dir_tree_root(&pd_metas).ok() == Some(manifest.pack_dir_root)
+        {
+            for sm in pd_metas {
+                prev_pack_dir_ids.insert(sm.node_id);
+            }
+        }
+
+        let mut prev_shard_ids: BTreeSet<Digest> = BTreeSet::new();
+        let mut shard_specs: Vec<(String, Digest)> = Vec::with_capacity(hc.shards.len());
         for meta in &hc.shards {
+            prev_shard_ids.insert(meta.node_id);
             let sh_key = (CatalogKey::HotcacheShard {
                 domain: self.config.domain.clone(),
                 node_id: meta.node_id,
             })
             .render()?;
-            let sh_res = self.store.backend().get(&sh_key).await?.ok_or_else(|| {
-                CompactError::CorruptCatalogState {
-                    detail: format!("prior manifest shard `{sh_key}` is missing"),
-                }
-            })?;
-            let shard_records = decode_shard(&sh_res.value)?;
-            if shard_digest(&shard_records)? != meta.node_id {
-                return Err(CompactError::CorruptCatalogState {
-                    detail: format!("prior manifest shard `{sh_key}` digest mismatch"),
-                });
-            }
-            records.extend(shard_records);
+            shard_specs.push((sh_key, meta.node_id));
         }
-        Ok(records)
+
+        let shard_futs: Vec<_> = shard_specs
+            .into_iter()
+            .map(|(sh_key, expected_id)| async move {
+                let sh_res = self.store.backend().get(&sh_key).await?.ok_or_else(|| {
+                    CompactError::CorruptCatalogState {
+                        detail: format!("prior manifest shard `{sh_key}` is missing"),
+                    }
+                })?;
+                let shard_records = decode_shard(&sh_res.value)?;
+                if domain_hash(SHARD_DOMAIN, &sh_res.value) != expected_id {
+                    return Err(CompactError::CorruptCatalogState {
+                        detail: format!("prior manifest shard `{sh_key}` digest mismatch"),
+                    });
+                }
+                Ok::<_, CompactError>(shard_records)
+            })
+            .collect();
+
+        let mut records = Vec::new();
+        for item in run_bounded(shard_futs, COMPACT_IO_CONCURRENCY).await {
+            records.extend(item?);
+        }
+        Ok((records, prev_shard_ids, prev_pack_dir_ids))
     }
 
     async fn build_pack_dir_rows(
@@ -1163,57 +1341,64 @@ impl<B: ObjectStore> Compactor<B> {
         dom_str: &str,
         wal_delta_index_keys: &BTreeMap<(Vec<u8>, Digest, [u8; NONCE_BYTES]), String>,
     ) -> Result<Vec<(Digest, PackDirEntry)>, CompactError> {
-        let mut rows: Vec<(Digest, PackDirEntry)> = Vec::new();
+        let mut fetch_specs: Vec<(PackLocation, String)> = Vec::new();
 
         // Main domain packs (`<domain>/packs/`).
         let pack_prefix = format!("{dom_str}/packs/");
         for entry in self.store.list_prefix(&pack_prefix).await? {
             if let Ok(StoreKey::Index { domain, id, nonce }) = StoreKey::parse(&entry.key)
                 && domain == self.config.domain
-                && let Some(res) = self.store.backend().get(&entry.key).await?
-                && let Ok(idx) = decode_index(&res.value)
             {
-                let loc = PackLocation::Main {
-                    domain,
-                    pack_id: id,
-                    nonce: nonce.to_vec(),
-                };
-                for row in &idx.rows {
-                    rows.push((
-                        row.id,
-                        PackDirEntry {
-                            location: loc.clone(),
-                            offset: row.offset,
-                            len: row.length,
-                        },
-                    ));
-                }
+                fetch_specs.push((
+                    PackLocation::Main {
+                        domain,
+                        pack_id: id,
+                        nonce: nonce.to_vec(),
+                    },
+                    entry.key,
+                ));
             }
         }
 
         // All live WAL delta packs under `<domain>/wal/` (preserving packs
         // compacted on earlier ticks until GC removes their `.idx`).
         for ((writer, id, nonce), idx_key) in wal_delta_index_keys {
-            if let Some(res) = self.store.backend().get(idx_key).await?
-                && let Ok(idx) = decode_index(&res.value)
-            {
-                let loc = PackLocation::WalDelta {
+            fetch_specs.push((
+                PackLocation::WalDelta {
                     domain: self.config.domain.clone(),
                     writer: writer.clone(),
                     pack_id: *id,
                     nonce: nonce.to_vec(),
-                };
-                for row in &idx.rows {
-                    rows.push((
-                        row.id,
-                        PackDirEntry {
-                            location: loc.clone(),
-                            offset: row.offset,
-                            len: row.length,
-                        },
-                    ));
+                },
+                idx_key.clone(),
+            ));
+        }
+
+        let idx_futs: Vec<_> = fetch_specs
+            .into_iter()
+            .map(|(loc, idx_key)| async move {
+                let mut local_rows = Vec::new();
+                if let Some(res) = self.store.backend().get(&idx_key).await?
+                    && let Ok(idx) = decode_index(&res.value)
+                {
+                    for row in &idx.rows {
+                        local_rows.push((
+                            row.id,
+                            PackDirEntry {
+                                location: loc.clone(),
+                                offset: row.offset,
+                                len: row.length,
+                            },
+                        ));
+                    }
                 }
-            }
+                Ok::<_, CompactError>(local_rows)
+            })
+            .collect();
+
+        let mut rows: Vec<(Digest, PackDirEntry)> = Vec::new();
+        for item in run_bounded(idx_futs, COMPACT_IO_CONCURRENCY).await {
+            rows.extend(item?);
         }
 
         Ok(normalize_pack_dir(&rows))
@@ -1277,6 +1462,15 @@ impl<B: ObjectStore> Compactor<B> {
         bytes: Bytes,
     ) -> Result<bool, CompactError> {
         let _ = self.verify_store_uuid(lease).await?;
+        self.write_timestamp_cas_fenced(lease, bytes).await
+    }
+
+    async fn write_timestamp_cas_fenced(
+        &self,
+        lease: &ActiveCompactLease,
+        bytes: Bytes,
+    ) -> Result<bool, CompactError> {
+        lease.ensure_fenced(self.clock.as_ref())?;
         let ts_key = (CatalogKey::Timestamp {
             domain: self.config.domain.clone(),
         })
@@ -1298,12 +1492,12 @@ impl<B: ObjectStore> Compactor<B> {
         }
     }
 
-    async fn write_latest_hint_best_effort(
+    async fn write_latest_hint_best_effort_fenced(
         &self,
         lease: &ActiveCompactLease,
         bytes: Bytes,
     ) -> Result<(), CompactError> {
-        let _ = self.verify_store_uuid(lease).await?;
+        lease.ensure_fenced(self.clock.as_ref())?;
         let latest_key = (CatalogKey::ManifestLatest {
             domain: self.config.domain.clone(),
         })

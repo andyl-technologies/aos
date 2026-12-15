@@ -19,6 +19,33 @@ pub trait ObjectStore: Send + Sync {
     /// Reads the value and metadata stored under `key`, or `None` if absent.
     async fn get(&self, key: &str) -> Result<Option<GetResult>, StoreError>;
 
+    /// Reads up to `len` bytes starting at byte `offset` of `key`, or `None`
+    /// if `key` is absent or `offset` lies at or past EOF.
+    ///
+    /// Backends that support positional reads (`FsStore`, `MemoryBucket`,
+    /// `S3Store`) override this method to transfer only `[offset, offset + len)`.
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let Some(res) = self.get(key).await? else {
+            return Ok(None);
+        };
+        if len == 0 {
+            return Ok(Some(Bytes::new()));
+        }
+        let total = res.value.len() as u64;
+        if offset >= total {
+            return Ok(None);
+        }
+        let start = usize::try_from(offset).unwrap_or(res.value.len());
+        let take = usize::try_from(len).unwrap_or(res.value.len());
+        let end = start.saturating_add(take).min(res.value.len());
+        Ok(Some(res.value.slice(start..end)))
+    }
+
     /// Reads metadata for `key` without transferring its body, or `None` if absent.
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError>;
 
@@ -150,6 +177,23 @@ impl<B: ObjectStore> TypedStore<B> {
     pub async fn get(&self, key: &StoreKey) -> Result<Option<GetResult>, StoreError> {
         let rendered = self.authorize(key, StoreOp::Get)?;
         self.backend.get(&rendered).await
+    }
+
+    /// Reads up to `len` bytes starting at byte `offset` of `key`, enforcing
+    /// key-class rules without transferring the entire object when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ProbeKeyForbidden`] for `StoreKey::Probe`,
+    /// [`StoreError::Format`] for invalid keys, or any backend I/O error.
+    pub async fn get_range(
+        &self,
+        key: &StoreKey,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let rendered = self.authorize(key, StoreOp::Get)?;
+        self.backend.get_range(&rendered, offset, len).await
     }
 
     /// Reads metadata for `key` without transferring its body.

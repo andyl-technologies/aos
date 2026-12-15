@@ -1084,15 +1084,12 @@ impl<C: CacheClient + 'static> FuseServer<C> {
             if guard.fuse.is_destroyed() {
                 return (encode_errno(unique, Errno::Io), ReplyRollback::None);
             }
-            let Some(path) = guard.fuse.path(ino) else {
+            let Some(entry) = guard.fuse.entry(ino) else {
                 return (encode_errno(unique, Errno::Stale), ReplyRollback::None);
             };
             if writing {
                 return (encode_errno(unique, Errno::ReadOnly), ReplyRollback::None);
             }
-            let Some(entry) = view.locate(&path) else {
-                return (encode_errno(unique, Errno::Io), ReplyRollback::None);
-            };
             match (view.attr_of(entry), view.sealed_of(entry)) {
                 (Some(attr), Some(sealed_id)) => {
                     if attr.size == 0 {
@@ -1277,7 +1274,7 @@ impl<C: CacheClient + 'static> FuseServer<C> {
             if guard.fuse.is_destroyed() {
                 return encode_errno(unique, Errno::Io);
             }
-            if guard.fuse.path(ino).is_none() {
+            if guard.fuse.entry(ino).is_none() {
                 return encode_errno(unique, Errno::Stale);
             }
             match guard.fuse.handle(handle) {

@@ -60,8 +60,8 @@ use terrane_format::records::{
 };
 use terrane_format::wal_keys::WalKey;
 use terrane_pack::{
-    HardenedZstdCodec, IndexRow, PackCodec, PackIndex, ZstdCodec, decode_index, extract,
-    max_decompressed,
+    HardenedZstdCodec, IndexRow, PackCodec, PackIndex, ZstdCodec, decode_index, extract_frame,
+    max_decompressed, span,
 };
 use terrane_store::{
     Clock, CreateOutcome, NonceSource, ObjectStore, OpenMode, SwapOutcome, TypedStore,
@@ -346,52 +346,53 @@ struct LoadedRecall {
 
 type ObjectIndex = BTreeMap<(Domain, Kind, Digest), Vec<(PackIdent, IndexRow)>>;
 
-/// Hard upper bound on pack bytes cached in memory during Phase 2 mark (128 MiB).
-const MAX_MARK_PACK_CACHE_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum number of concurrent object-store `GET`/`get_range` calls issued in
+/// flight during Phase 1 inventory and Phase 2 object-graph mark.
+const GC_IO_CONCURRENCY: usize = 16;
 
-/// FIFO-evicting byte-bounded pack cache used during Phase 2 object-graph mark.
-struct BoundedPackCache {
-    max_bytes: usize,
-    total_bytes: usize,
-    entries: BTreeMap<PackIdent, Bytes>,
-    order: VecDeque<PackIdent>,
-}
+/// Executes `futs` concurrently with at most `concurrency` futures in flight,
+/// preserving deterministic input order without requiring `'static`.
+async fn run_bounded<T, F>(futs: Vec<F>, concurrency: usize) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    let limit = concurrency.max(1);
+    let mut results: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
+    let mut iter = futs.into_iter().enumerate();
+    let mut active: Vec<(usize, std::pin::Pin<Box<F>>)> = Vec::with_capacity(limit);
 
-impl BoundedPackCache {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            max_bytes,
-            total_bytes: 0,
-            entries: BTreeMap::new(),
-            order: VecDeque::new(),
-        }
+    for _ in 0..limit {
+        let Some((idx, fut)) = iter.next() else {
+            break;
+        };
+        active.push((idx, Box::pin(fut)));
     }
 
-    fn get(&self, ident: &PackIdent) -> Option<Bytes> {
-        self.entries.get(ident).cloned()
-    }
-
-    fn insert(&mut self, ident: PackIdent, bytes: Bytes) {
-        let len = bytes.len();
-        if len > self.max_bytes {
-            return;
-        }
-        if let Some(prev) = self.entries.remove(&ident) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
-            self.order.retain(|existing| existing != &ident);
-        }
-        while self.total_bytes.saturating_add(len) > self.max_bytes {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+    std::future::poll_fn(|cx| {
+        let mut i = 0;
+        while i < active.len() {
+            match active[i].1.as_mut().poll(cx) {
+                std::task::Poll::Ready(val) => {
+                    let (idx, _) = active.swap_remove(i);
+                    results[idx] = Some(val);
+                    if let Some((next_idx, next_fut)) = iter.next() {
+                        active.push((next_idx, Box::pin(next_fut)));
+                    }
+                }
+                std::task::Poll::Pending => {
+                    i += 1;
+                }
             }
         }
-        self.total_bytes = self.total_bytes.saturating_add(len);
-        self.entries.insert(ident.clone(), bytes);
-        self.order.push_back(ident);
-    }
+        if active.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+
+    results.into_iter().flatten().collect()
 }
 
 /// Production unified two-mark catalog garbage collector over a [`TypedStore`].
@@ -910,83 +911,141 @@ impl<B: ObjectStore> Collector<B> {
             report.orphan_tombstones_swept += 1;
         }
 
-        // Load L1 manifests per domain (fail-closed on any missing or corrupt
-        // manifest, hotcache, shard, or pack-dir index so GC never under-marks).
-        let mut loaded_manifests: Vec<LoadedManifest> = Vec::new();
-        for (domain, epoch, seq, key, modified) in manifest_entries {
-            let res = self.store.backend().get(&key).await?.ok_or_else(|| {
-                GcError::CorruptStoreObject {
-                    key: key.clone(),
-                    detail: "listed L1 manifest missing during mark".to_owned(),
-                }
-            })?;
-            let manifest = Manifest::decode(&res.value)?;
-            let mut meta_artifacts = Vec::new();
-            let mut root_digests = Vec::new();
-            let mut variants = Vec::new();
-
-            // Record matching Snapshot key as a metadata artifact of this manifest.
-            let snap_key = (CatalogKey::Snapshot {
-                domain: domain.clone(),
-                epoch,
-                seq,
+        // Load L1 manifests per domain concurrently (fail-closed on any missing
+        // or corrupt manifest, hotcache, shard, or pack-dir index so GC never
+        // under-marks), deduplicating content-addressed Hotcache, PackDir, and
+        // HotcacheShard fetches across historical manifests.
+        let manifest_futs: Vec<_> = manifest_entries
+            .iter()
+            .map(|(domain, epoch, seq, key, modified)| async move {
+                let res = self.store.backend().get(key).await?.ok_or_else(|| {
+                    GcError::CorruptStoreObject {
+                        key: key.clone(),
+                        detail: "listed L1 manifest missing during mark".to_owned(),
+                    }
+                })?;
+                let manifest = Manifest::decode(&res.value)?;
+                Ok::<_, GcError>((
+                    domain.clone(),
+                    *epoch,
+                    *seq,
+                    key.clone(),
+                    *modified,
+                    manifest,
+                ))
             })
-            .render()?;
-            meta_artifacts.push(snap_key);
+            .collect();
+        let mut raw_loaded_manifests = Vec::with_capacity(manifest_entries.len());
+        for item in run_bounded(manifest_futs, GC_IO_CONCURRENCY).await {
+            raw_loaded_manifests.push(item?);
+        }
 
-            // Record and verify pack-dir root + any referenced pack-dir shard keys.
+        // Collect unique pack-dir root keys and hotcache keys across all manifests.
+        let mut unique_pd_roots: BTreeMap<String, (Domain, Digest)> = BTreeMap::new();
+        let mut unique_hotcaches: BTreeMap<String, (Domain, Digest)> = BTreeMap::new();
+        for (domain, _, _, _, _, manifest) in &raw_loaded_manifests {
             let pd_root_key = (CatalogKey::PackDir {
                 domain: domain.clone(),
                 node_id: manifest.pack_dir_root,
             })
             .render()?;
-            meta_artifacts.push(pd_root_key.clone());
-            if let Some(pd_res) = self.store.backend().get(&pd_root_key).await? {
-                let pd_metas = decode_pack_dir_index(&pd_res.value)?;
-                if pack_dir_tree_root(&pd_metas)? != manifest.pack_dir_root {
-                    return Err(GcError::CorruptStoreObject {
-                        key: pd_root_key,
-                        detail: "pack-dir root index digest mismatch".to_owned(),
-                    });
-                }
-                for sm in pd_metas {
-                    let sh_key = (CatalogKey::PackDir {
-                        domain: domain.clone(),
-                        node_id: sm.node_id,
-                    })
-                    .render()?;
-                    meta_artifacts.push(sh_key);
-                }
-            } else if meta_objects.contains_key(&pd_root_key) {
-                return Err(GcError::CorruptStoreObject {
-                    key: pd_root_key,
-                    detail: "listed pack-dir root index vanished during mark".to_owned(),
-                });
-            }
+            unique_pd_roots
+                .entry(pd_root_key)
+                .or_insert_with(|| (domain.clone(), manifest.pack_dir_root));
 
-            // Record and cryptographically verify hotcache + all referenced
-            // multimap shard keys and extract root content digests & variants.
-            let hc_digest = manifest.hotcache_hash;
             let hc_key = (CatalogKey::Hotcache {
                 domain: domain.clone(),
-                digest: hc_digest,
+                digest: manifest.hotcache_hash,
             })
             .render()?;
-            meta_artifacts.push(hc_key.clone());
-            let hc_res = self.store.backend().get(&hc_key).await?.ok_or_else(|| {
-                GcError::CorruptStoreObject {
-                    key: hc_key.clone(),
-                    detail: "manifest hotcache missing during mark".to_owned(),
+            unique_hotcaches
+                .entry(hc_key)
+                .or_insert_with(|| (domain.clone(), manifest.hotcache_hash));
+        }
+
+        // Fetch unique pack-dir root indexes concurrently.
+        let pd_futs: Vec<_> = unique_pd_roots
+            .iter()
+            .map(|(pd_root_key, (domain, expected_root))| {
+                let listed = meta_objects.contains_key(pd_root_key);
+                async move {
+                    let mut shard_keys = Vec::new();
+                    if let Some(pd_res) = self.store.backend().get(pd_root_key).await? {
+                        let pd_metas = decode_pack_dir_index(&pd_res.value)?;
+                        if pack_dir_tree_root(&pd_metas)? != *expected_root {
+                            return Err(GcError::CorruptStoreObject {
+                                key: pd_root_key.clone(),
+                                detail: "pack-dir root index digest mismatch".to_owned(),
+                            });
+                        }
+                        for sm in pd_metas {
+                            shard_keys.push(
+                                (CatalogKey::PackDir {
+                                    domain: domain.clone(),
+                                    node_id: sm.node_id,
+                                })
+                                .render()?,
+                            );
+                        }
+                    } else if listed {
+                        return Err(GcError::CorruptStoreObject {
+                            key: pd_root_key.clone(),
+                            detail: "listed pack-dir root index vanished during mark".to_owned(),
+                        });
+                    }
+                    Ok::<_, GcError>((pd_root_key.clone(), shard_keys))
                 }
-            })?;
-            let hc = Hotcache::decode(&hc_res.value)?;
-            if hotcache_digest(&hc)? != manifest.hotcache_hash {
+            })
+            .collect();
+        let mut pd_shard_keys_by_root: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for item in run_bounded(pd_futs, GC_IO_CONCURRENCY).await {
+            let (k, sk) = item?;
+            pd_shard_keys_by_root.insert(k, sk);
+        }
+
+        // Fetch and verify unique Hotcache blobs concurrently.
+        let hc_futs: Vec<_> = unique_hotcaches
+            .iter()
+            .map(|(hc_key, (_, expected_digest))| async move {
+                let hc_res = self.store.backend().get(hc_key).await?.ok_or_else(|| {
+                    GcError::CorruptStoreObject {
+                        key: hc_key.clone(),
+                        detail: "manifest hotcache missing during mark".to_owned(),
+                    }
+                })?;
+                let hc = Hotcache::decode(&hc_res.value)?;
+                if hotcache_digest(&hc)? != *expected_digest {
+                    return Err(GcError::CorruptStoreObject {
+                        key: hc_key.clone(),
+                        detail: "hotcache digest does not match manifest.hotcache_hash".to_owned(),
+                    });
+                }
+                let computed_tree_root = shard_tree_root(&hc.shards)?;
+                Ok::<_, GcError>((hc_key.clone(), hc, computed_tree_root))
+            })
+            .collect();
+        let mut hotcache_cache: BTreeMap<String, (Hotcache, Digest)> = BTreeMap::new();
+        for item in run_bounded(hc_futs, GC_IO_CONCURRENCY).await {
+            let (k, hc, computed_root) = item?;
+            hotcache_cache.insert(k, (hc, computed_root));
+        }
+
+        // Collect unique HotcacheShard keys across all verified Hotcaches and
+        // fetch/verify each distinct shard at most ONCE across historical manifests.
+        let mut unique_shards: BTreeMap<String, Digest> = BTreeMap::new();
+        for (domain, _, _, _, _, manifest) in &raw_loaded_manifests {
+            let hc_key = (CatalogKey::Hotcache {
+                domain: domain.clone(),
+                digest: manifest.hotcache_hash,
+            })
+            .render()?;
+            let Some((hc, computed_root)) = hotcache_cache.get(&hc_key) else {
                 return Err(GcError::CorruptStoreObject {
-                    key: hc_key.clone(),
-                    detail: "hotcache digest does not match manifest.hotcache_hash".to_owned(),
+                    key: hc_key,
+                    detail: "manifest hotcache missing during mark".to_owned(),
                 });
-            }
-            if hc.root != manifest.tree_root || shard_tree_root(&hc.shards)? != manifest.tree_root {
+            };
+            if hc.root != manifest.tree_root || *computed_root != manifest.tree_root {
                 return Err(GcError::CorruptStoreObject {
                     key: hc_key,
                     detail: "hotcache shard tree root does not match manifest.tree_root".to_owned(),
@@ -998,24 +1057,85 @@ impl<B: ObjectStore> Collector<B> {
                     node_id: sm.node_id,
                 })
                 .render()?;
-                meta_artifacts.push(sh_key.clone());
-                let sh_res = self.store.backend().get(&sh_key).await?.ok_or_else(|| {
+                unique_shards.entry(sh_key).or_insert(sm.node_id);
+            }
+        }
+
+        let shard_futs: Vec<_> = unique_shards
+            .iter()
+            .map(|(sh_key, expected_node_id)| async move {
+                let sh_res = self.store.backend().get(sh_key).await?.ok_or_else(|| {
                     GcError::CorruptStoreObject {
                         key: sh_key.clone(),
                         detail: "hotcache shard missing during mark".to_owned(),
                     }
                 })?;
                 let records = decode_shard(&sh_res.value)?;
-                if shard_digest(&records)? != sm.node_id {
+                if shard_digest(&records)? != *expected_node_id {
                     return Err(GcError::CorruptStoreObject {
-                        key: sh_key,
+                        key: sh_key.clone(),
                         detail: "hotcache shard digest mismatch".to_owned(),
                     });
                 }
+                let mut shard_roots = Vec::new();
+                let mut shard_variants = Vec::with_capacity(records.len());
                 for rec in &records {
                     let variant = record_to_variant(rec);
-                    root_digests.extend(live_object_roots(&variant));
-                    variants.push(variant);
+                    shard_roots.extend(live_object_roots(&variant));
+                    shard_variants.push(variant);
+                }
+                Ok::<_, GcError>((sh_key.clone(), shard_roots, shard_variants))
+            })
+            .collect();
+        let mut shard_cache: BTreeMap<String, (Vec<Digest>, Vec<Variant>)> = BTreeMap::new();
+        for item in run_bounded(shard_futs, GC_IO_CONCURRENCY).await {
+            let (sh_key, s_roots, s_variants) = item?;
+            shard_cache.insert(sh_key, (s_roots, s_variants));
+        }
+
+        let mut loaded_manifests: Vec<LoadedManifest> =
+            Vec::with_capacity(raw_loaded_manifests.len());
+        for (domain, epoch, seq, key, modified, manifest) in raw_loaded_manifests {
+            let mut meta_artifacts = Vec::new();
+            let mut root_digests = Vec::new();
+            let mut variants = Vec::new();
+
+            let snap_key = (CatalogKey::Snapshot {
+                domain: domain.clone(),
+                epoch,
+                seq,
+            })
+            .render()?;
+            meta_artifacts.push(snap_key);
+
+            let pd_root_key = (CatalogKey::PackDir {
+                domain: domain.clone(),
+                node_id: manifest.pack_dir_root,
+            })
+            .render()?;
+            meta_artifacts.push(pd_root_key.clone());
+            if let Some(pd_shards) = pd_shard_keys_by_root.get(&pd_root_key) {
+                meta_artifacts.extend(pd_shards.iter().cloned());
+            }
+
+            let hc_key = (CatalogKey::Hotcache {
+                domain: domain.clone(),
+                digest: manifest.hotcache_hash,
+            })
+            .render()?;
+            meta_artifacts.push(hc_key.clone());
+            if let Some((hc, _)) = hotcache_cache.get(&hc_key) {
+                for sm in &hc.shards {
+                    let sh_key = (CatalogKey::HotcacheShard {
+                        domain: domain.clone(),
+                        node_id: sm.node_id,
+                    })
+                    .render()?;
+                    meta_artifacts.push(sh_key.clone());
+                    if let Some((s_roots, s_variants)) = shard_cache.get(&sh_key) {
+                        root_digests.extend_from_slice(s_roots);
+                        variants.extend(s_variants.iter().cloned());
+                    }
                 }
             }
 
@@ -1057,74 +1177,90 @@ impl<B: ObjectStore> Collector<B> {
             accepted_manifests_by_domain.insert(domain.clone(), accepted);
         }
 
-        // Load L0 WAL segments.
-        let mut loaded_wals: Vec<LoadedWal> = Vec::new();
-        for (domain, writer, seq, key, modified) in wal_entries {
-            let Some(res) = self.store.backend().get(&key).await? else {
-                continue;
-            };
-            let (qkey, quarantined_at) = wal_quarantines
-                .get(&(domain.clone(), writer.clone(), seq))
-                .map_or((None, None), |(k, ts)| (Some(k.clone()), Some(*ts)));
-
-            let dummy_env = empty_envelope();
-            let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
-            match WalSegment::decode(&res.value) {
-                Ok(seg) => {
-                    let ps = PulledSegment {
-                        key_seq: seq,
-                        server_created_at: modified,
-                        segment: seg.clone(),
+        // Load L0 WAL segments concurrently.
+        let wal_futs: Vec<_> = wal_entries
+            .into_iter()
+            .map(|(domain, writer, seq, key, modified)| {
+                let qinfo = wal_quarantines
+                    .get(&(domain.clone(), writer.clone(), seq))
+                    .map(|(k, ts)| (k.clone(), *ts));
+                async move {
+                    let Some(res) = self.store.backend().get(&key).await? else {
+                        return Ok::<_, GcError>(None);
                     };
-                    let attributed = attribute_segment(&ps);
-                    let mut variants = Vec::new();
-                    for attr in &attributed {
-                        if let Ok(rec) = record_of_attributed(&auth_scheme, attr) {
-                            variants.push(record_to_variant(&rec));
+                    let (qkey, quarantined_at) =
+                        qinfo.map_or((None, None), |(k, ts)| (Some(k), Some(ts)));
+                    let dummy_env = empty_envelope();
+                    let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
+                    let loaded = match WalSegment::decode(&res.value) {
+                        Ok(seg) => {
+                            let ps = PulledSegment {
+                                key_seq: seq,
+                                server_created_at: modified,
+                                segment: seg.clone(),
+                            };
+                            let attributed = attribute_segment(&ps);
+                            let mut variants = Vec::new();
+                            for attr in &attributed {
+                                if let Ok(rec) = record_of_attributed(&auth_scheme, attr) {
+                                    variants.push(record_to_variant(&rec));
+                                }
+                            }
+                            LoadedWal {
+                                key,
+                                domain,
+                                writer,
+                                seq,
+                                created_at: modified,
+                                segment: Some(seg),
+                                corrupt: false,
+                                quarantined_at,
+                                quarantine_key: qkey,
+                                variants,
+                            }
                         }
-                    }
-                    loaded_wals.push(LoadedWal {
-                        key,
-                        domain,
-                        writer,
-                        seq,
-                        created_at: modified,
-                        segment: Some(seg),
-                        corrupt: false,
-                        quarantined_at,
-                        quarantine_key: qkey,
-                        variants,
-                    });
+                        Err(_) => LoadedWal {
+                            key,
+                            domain,
+                            writer,
+                            seq,
+                            created_at: modified,
+                            segment: None,
+                            corrupt: true,
+                            quarantined_at,
+                            quarantine_key: qkey,
+                            variants: Vec::new(),
+                        },
+                    };
+                    Ok(Some(loaded))
                 }
-                Err(_) => {
-                    loaded_wals.push(LoadedWal {
-                        key,
-                        domain,
-                        writer,
-                        seq,
-                        created_at: modified,
-                        segment: None,
-                        corrupt: true,
-                        quarantined_at,
-                        quarantine_key: qkey,
-                        variants: Vec::new(),
-                    });
-                }
+            })
+            .collect();
+        let mut loaded_wals: Vec<LoadedWal> = Vec::new();
+        for item in run_bounded(wal_futs, GC_IO_CONCURRENCY).await {
+            if let Some(w) = item? {
+                loaded_wals.push(w);
             }
         }
         report.wals_scanned = loaded_wals.len();
 
-        // Load global and per-domain recalls (fail-closed on corrupt recall).
+        // Load global and per-domain recalls concurrently (fail-closed on corrupt recall).
+        let recall_futs: Vec<_> = recall_entries
+            .into_iter()
+            .map(|(domain, key)| async move {
+                let res = self.store.backend().get(&key).await?.ok_or_else(|| {
+                    GcError::CorruptStoreObject {
+                        key: key.clone(),
+                        detail: "listed recall entry missing during mark".to_owned(),
+                    }
+                })?;
+                let entry = RecallEntry::decode(&res.value)?;
+                Ok::<_, GcError>(LoadedRecall { key, domain, entry })
+            })
+            .collect();
         let mut loaded_recalls: Vec<LoadedRecall> = Vec::new();
-        for (domain, key) in recall_entries {
-            let res = self.store.backend().get(&key).await?.ok_or_else(|| {
-                GcError::CorruptStoreObject {
-                    key: key.clone(),
-                    detail: "listed recall entry missing during mark".to_owned(),
-                }
-            })?;
-            let entry = RecallEntry::decode(&res.value)?;
-            loaded_recalls.push(LoadedRecall { key, domain, entry });
+        for item in run_bounded(recall_futs, GC_IO_CONCURRENCY).await {
+            loaded_recalls.push(item?);
         }
 
         // Enforce Phase 1 mark budget strictly before descending into Phase 2.
@@ -1206,9 +1342,19 @@ impl<B: ObjectStore> Collector<B> {
         let mut orphan_packs: Vec<(PackIdent, u64)> = Vec::new();
         let mut orphan_indexes: Vec<(PackIdent, u64)> = Vec::new();
 
+        let mut complete_pack_specs: Vec<(PackIdent, u64, String, Option<u64>)> = Vec::new();
         for (ident, &born) in &pack_born {
             if idx_born.contains_key(ident) {
                 let idx_key = ident.index_key()?;
+                let tombstone_since = pack_tombstones.get(ident).map(|(_, ts)| *ts);
+                complete_pack_specs.push((ident.clone(), born, idx_key, tombstone_since));
+            } else {
+                orphan_packs.push((ident.clone(), born));
+            }
+        }
+        let idx_futs: Vec<_> = complete_pack_specs
+            .into_iter()
+            .map(|(ident, born, idx_key, tombstone_since)| async move {
                 let res = self.store.backend().get(&idx_key).await?.ok_or_else(|| {
                     GcError::CorruptStoreObject {
                         key: idx_key.clone(),
@@ -1216,19 +1362,17 @@ impl<B: ObjectStore> Collector<B> {
                     }
                 })?;
                 let index = decode_index(&res.value)?;
-                let tombstone_since = pack_tombstones.get(ident).map(|(_, ts)| *ts);
-                complete_packs.insert(
-                    ident.clone(),
-                    LivePack {
-                        ident: ident.clone(),
-                        index,
-                        born,
-                        tombstone_since,
-                    },
-                );
-            } else {
-                orphan_packs.push((ident.clone(), born));
-            }
+                Ok::<_, GcError>(LivePack {
+                    ident,
+                    index,
+                    born,
+                    tombstone_since,
+                })
+            })
+            .collect();
+        for item in run_bounded(idx_futs, GC_IO_CONCURRENCY).await {
+            let pack = item?;
+            complete_packs.insert(pack.ident.clone(), pack);
         }
         for (ident, &born) in &idx_born {
             if !pack_born.contains_key(ident) {
@@ -1334,7 +1478,6 @@ impl<B: ObjectStore> Collector<B> {
     ) -> Result<BTreeSet<(Domain, Digest)>, GcError> {
         let mut live: BTreeSet<(Domain, Digest)> = BTreeSet::new();
         let mut queue: VecDeque<(Domain, Digest)> = VecDeque::new();
-        let mut pack_cache = BoundedPackCache::new(MAX_MARK_PACK_CACHE_BYTES);
 
         for (domain, roots) in domain_roots {
             for &digest in roots {
@@ -1345,30 +1488,59 @@ impl<B: ObjectStore> Collector<B> {
         }
 
         let mut steps: usize = 0;
-        while let Some((domain, digest)) = queue.pop_front() {
-            steps += 1;
-            if steps.is_multiple_of(64) {
-                self.maybe_renew_lease(lease).await?;
+        while !queue.is_empty() {
+            // Drain up to `GC_IO_CONCURRENCY` metadata objects for concurrent
+            // ranged fetching, while resolving `Kind::Chunk` leaves immediately
+            // with zero pack I/O (chunks have no outgoing object-graph edges).
+            let mut batch: Vec<(Domain, Digest)> = Vec::with_capacity(GC_IO_CONCURRENCY);
+            while batch.len() < GC_IO_CONCURRENCY
+                && let Some((domain, digest)) = queue.pop_front()
+            {
+                steps += 1;
+                if steps.is_multiple_of(64) {
+                    self.maybe_renew_lease(lease).await?;
+                }
+
+                if has_metadata_witness(&domain, digest, object_index) {
+                    batch.push((domain, digest));
+                } else if let Some(chunk_domain) = find_chunk_domain(&domain, digest, object_index)
+                {
+                    live.insert((chunk_domain, digest));
+                } else {
+                    return Err(GcError::MissingReachableObject {
+                        id: hex_encode(digest.as_bytes()),
+                    });
+                }
             }
 
-            // Locate and cryptographically verify the reachable object in `domain`
-            // (or `Public` fallback for `Private` domains per `Domains::may_reference`).
-            // Fail closed on any missing or corrupted reachable object so GC
-            // never deletes live transitive children.
-            let Some((resolved_domain, kind, payload)) = self
-                .fetch_any_kind(&domain, digest, object_index, &mut pack_cache)
-                .await?
-            else {
-                return Err(GcError::MissingReachableObject {
-                    id: hex_encode(digest.as_bytes()),
-                });
-            };
-            live.insert((resolved_domain.clone(), digest));
+            if batch.is_empty() {
+                continue;
+            }
 
-            let children = extract_child_digests(kind, &payload)?;
-            for child in children {
-                if live.insert((domain.clone(), child)) {
-                    queue.push_back((domain.clone(), child));
+            let fetch_futs: Vec<_> = batch
+                .iter()
+                .map(|(domain, digest)| async move {
+                    let fetched = self
+                        .fetch_metadata_object(domain, *digest, object_index)
+                        .await?;
+                    Ok::<_, GcError>((domain.clone(), *digest, fetched))
+                })
+                .collect();
+
+            for item in run_bounded(fetch_futs, GC_IO_CONCURRENCY).await {
+                let (domain, digest, fetched) = item?;
+                let Some((resolved_domain, kind, payload)) = fetched else {
+                    return Err(GcError::MissingReachableObject {
+                        id: hex_encode(digest.as_bytes()),
+                    });
+                };
+                live.insert((resolved_domain, digest));
+
+                let children = extract_child_digests(kind, &payload)?;
+                for child in children {
+                    if live.insert((domain.clone(), child)) {
+                        queue.push_back((domain.clone(), child));
+                    }
                 }
             }
         }
@@ -1376,12 +1548,11 @@ impl<B: ObjectStore> Collector<B> {
         Ok(live)
     }
 
-    async fn fetch_any_kind(
+    async fn fetch_metadata_object(
         &self,
         domain: &Domain,
         digest: Digest,
         object_index: &ObjectIndex,
-        pack_cache: &mut BoundedPackCache,
     ) -> Result<Option<(Domain, Kind, Bytes)>, GcError> {
         let search_domains: Vec<Domain> = if *domain == Domain::Public {
             vec![Domain::Public]
@@ -1390,22 +1561,27 @@ impl<B: ObjectStore> Collector<B> {
         };
 
         for cand_domain in search_domains {
-            for kind in [Kind::Commit, Kind::Node, Kind::Manifest, Kind::Chunk] {
+            for kind in [Kind::Commit, Kind::Node, Kind::Manifest] {
                 let Some(witnesses) = object_index.get(&(cand_domain.clone(), kind, digest)) else {
                     continue;
                 };
                 for (ident, row) in witnesses {
-                    let pack_bytes = if let Some(cached) = pack_cache.get(ident) {
-                        cached
-                    } else {
-                        let Some(res) = self.store.backend().get(&ident.pack_key()?).await? else {
-                            continue;
-                        };
-                        pack_cache.insert(ident.clone(), res.value.clone());
-                        res.value
+                    let Some(frame_len) = span(row.length) else {
+                        continue;
+                    };
+                    let Some(frame_bytes) = self
+                        .store
+                        .backend()
+                        .get_range(&ident.pack_key()?, row.offset, frame_len)
+                        .await?
+                    else {
+                        continue;
                     };
 
-                    if let Some(body) = extract(&pack_bytes, row.offset, row.length) {
+                    if let Some(body) = extract_frame(&frame_bytes)
+                        && body.kind == kind
+                        && body.id == digest
+                    {
                         let decoded: Result<Vec<u8>, _> = match body.codec {
                             PackCodec::Raw => Ok(body.stored),
                             PackCodec::Zstd => self
@@ -1438,6 +1614,10 @@ impl<B: ObjectStore> Collector<B> {
         orphan_indexes: &[(PackIdent, u64)],
         report: &mut GcReport,
     ) -> Result<(), GcError> {
+        // Secondary index of all live digests across any domain so Public
+        // pack checks run in O(log N) instead of scanning `live_objects`.
+        let live_any_domain: BTreeSet<Digest> = live_objects.iter().map(|(_, d)| *d).collect();
+
         // Count non-tombstoned witnesses per `(domain, digest)`.
         let mut witness_counts: BTreeMap<(Domain, Digest), usize> = BTreeMap::new();
         for pack in complete_packs.values() {
@@ -1469,7 +1649,12 @@ impl<B: ObjectStore> Collector<B> {
             }
 
             let needed = live_delta_packs.contains(&ident)
-                || pack_has_unwitnessed_live_object(pack, live_objects, &witness_counts);
+                || pack_has_unwitnessed_live_object(
+                    pack,
+                    live_objects,
+                    &live_any_domain,
+                    &witness_counts,
+                );
             let tkey = pack_tombstones
                 .get(&ident)
                 .map_or_else(|| ident.tombstone_key(), |(k, _)| Ok(k.clone()))?;
@@ -1551,7 +1736,7 @@ impl<B: ObjectStore> Collector<B> {
             let Some(pack) = complete_packs.get(&ident) else {
                 continue;
             };
-            let is_spare = pack_is_spare(pack, live_objects, &witness_counts);
+            let is_spare = pack_is_spare(pack, live_objects, &live_any_domain, &witness_counts);
             if !is_spare {
                 continue;
             }
@@ -1896,15 +2081,44 @@ fn build_object_index(packs: &BTreeMap<PackIdent, LivePack>) -> ObjectIndex {
     index
 }
 
+fn has_metadata_witness(domain: &Domain, digest: Digest, object_index: &ObjectIndex) -> bool {
+    for kind in [Kind::Commit, Kind::Node, Kind::Manifest] {
+        if object_index.contains_key(&(domain.clone(), kind, digest)) {
+            return true;
+        }
+        if *domain != Domain::Public && object_index.contains_key(&(Domain::Public, kind, digest)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_chunk_domain(
+    domain: &Domain,
+    digest: Digest,
+    object_index: &ObjectIndex,
+) -> Option<Domain> {
+    if object_index.contains_key(&(domain.clone(), Kind::Chunk, digest)) {
+        return Some(domain.clone());
+    }
+    if *domain != Domain::Public
+        && object_index.contains_key(&(Domain::Public, Kind::Chunk, digest))
+    {
+        return Some(Domain::Public);
+    }
+    None
+}
+
 fn pack_has_unwitnessed_live_object(
     pack: &LivePack,
     live_objects: &BTreeSet<(Domain, Digest)>,
+    live_any_domain: &BTreeSet<Digest>,
     witness_counts: &BTreeMap<(Domain, Digest), usize>,
 ) -> bool {
     let domain = pack.ident.domain();
     for row in &pack.index.rows {
         let is_live = live_objects.contains(&(domain.clone(), row.id))
-            || (*domain == Domain::Public && live_objects.iter().any(|(_, d)| *d == row.id));
+            || (*domain == Domain::Public && live_any_domain.contains(&row.id));
         if is_live {
             let count = witness_counts
                 .get(&(domain.clone(), row.id))
@@ -1921,12 +2135,13 @@ fn pack_has_unwitnessed_live_object(
 fn pack_is_spare(
     pack: &LivePack,
     live_objects: &BTreeSet<(Domain, Digest)>,
+    live_any_domain: &BTreeSet<Digest>,
     witness_counts: &BTreeMap<(Domain, Digest), usize>,
 ) -> bool {
     let domain = pack.ident.domain();
     for row in &pack.index.rows {
         let is_live = live_objects.contains(&(domain.clone(), row.id))
-            || (*domain == Domain::Public && live_objects.iter().any(|(_, d)| *d == row.id));
+            || (*domain == Domain::Public && live_any_domain.contains(&row.id));
         if is_live {
             let count = witness_counts
                 .get(&(domain.clone(), row.id))

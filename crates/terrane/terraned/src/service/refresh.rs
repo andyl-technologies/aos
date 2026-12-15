@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use axum::body::Bytes;
 use terrane_catalog::{
     Endorsement, Hotcache, ListedWalObject, Manifest, PulledSegment, RecallEntry, Record, Snapshot,
     Timestamp, WalSegment, decode_shard, hotcache_digest, normalize_records,
@@ -25,7 +26,7 @@ use terrane_pack::{HardenedZstdCodec, PackIndex, decode_index};
 use terrane_store::backend::{ObjectStore as _, TypedStore};
 use terrane_wire::gateway::GatewayShelf;
 
-use super::state::hydrate_all_surfaces;
+use super::state::{PackLruCache, hydrate_all_surfaces};
 use super::{DynStore, TerranedConfig, TerranedError, TerranedService, TerranedState};
 
 /// Snapshot of immutable object keys already cached in memory before Phase 2.
@@ -367,10 +368,11 @@ pub(super) async fn scan_store_delta(
     Ok(delta)
 }
 
-/// Applies `delta` into `state` without touching `state.gateway.replay`,
-/// preserving any locally persisted writes newer than `start_write_epoch`.
+/// Applies `delta` into `state` and `pack_cache` without touching the replay
+/// cache, preserving any locally persisted writes newer than `start_write_epoch`.
 pub(super) fn merge_store_delta(
     state: &mut TerranedState,
+    pack_cache: &mut PackLruCache,
     config: &TerranedConfig,
     delta: ScannedStoreDelta,
     start_write_epoch: u64,
@@ -424,7 +426,7 @@ pub(super) fn merge_store_delta(
     let local_wal_packs = &state.local_added_wal_packs;
     let local_wals = &state.local_added_wals;
 
-    state.packs.retain(|(domain, pack_id), _| {
+    state.pack_locations.retain(|(domain, pack_id), _| {
         let in_main = delta
             .live_main_packs
             .iter()
@@ -441,6 +443,8 @@ pub(super) fn merge_store_delta(
                 .any(|((d, _, pid), &ep)| d == domain && pid == pack_id && ep > start_write_epoch);
         in_main || in_wal
     });
+    let live_locations = &state.pack_locations;
+    pack_cache.retain(|k| live_locations.contains_key(k));
 
     for (domain, shelf) in &mut shelves {
         shelf.packs.retain(|((pack_id, nonce), _)| {
@@ -471,9 +475,20 @@ pub(super) fn merge_store_delta(
         shelf.catalog.wals.retain(|(_, objs)| !objs.is_empty());
     }
 
-    for (domain, id, _nonce, raw) in delta.new_packs {
+    for (domain, id, nonce, raw) in delta.new_packs {
         state.index.index_pack_bytes(&raw, &codec);
-        state.packs.insert((domain, id), raw);
+        if let Ok(key) = (StoreKey::Pack {
+            domain: domain.clone(),
+            id,
+            nonce,
+        })
+        .render()
+        {
+            state
+                .pack_locations
+                .insert((domain.clone(), id), (key, raw.len() as u64));
+        }
+        pack_cache.insert((domain, id), Bytes::from(raw));
     }
     for (domain, id, nonce, index) in delta.new_indexes {
         let shelf = shelves.entry(domain).or_default();
@@ -486,9 +501,21 @@ pub(super) fn merge_store_delta(
         }
     }
 
-    for (domain, _writer, id, _nonce, raw) in delta.new_wal_packs {
+    for (domain, writer, id, nonce, raw) in delta.new_wal_packs {
         state.index.index_pack_bytes(&raw, &codec);
-        state.packs.insert((domain, id), raw);
+        if let Ok(key) = (WalKey::DeltaPack {
+            domain: domain.clone(),
+            writer,
+            id,
+            nonce,
+        })
+        .render()
+        {
+            state
+                .pack_locations
+                .insert((domain.clone(), id), (key, raw.len() as u64));
+        }
+        pack_cache.insert((domain, id), Bytes::from(raw));
     }
     for (domain, writer, id, nonce, index) in delta.new_wal_indexes {
         let shelf = shelves.entry(domain).or_default();
@@ -633,7 +660,7 @@ pub(super) fn merge_store_delta(
     }
 
     state.store_refresh_epoch = state.store_refresh_epoch.saturating_add(1);
-    hydrate_all_surfaces(state, config, now);
+    hydrate_all_surfaces(state, pack_cache, config, now);
 }
 
 impl TerranedService {
@@ -651,7 +678,7 @@ impl TerranedService {
         let known = {
             let state = self.inner.state.read().await;
             let mut known = KnownStoreKeys {
-                packs: state.packs.keys().cloned().collect(),
+                packs: state.pack_locations.keys().cloned().collect(),
                 start_write_epoch: state.local_write_epoch,
                 ..KnownStoreKeys::default()
             };
@@ -694,8 +721,14 @@ impl TerranedService {
 
         let now = self.inner.clock.realtime_secs();
         let mut state_guard = self.inner.state.write().await;
+        let mut pack_cache = self
+            .inner
+            .pack_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         merge_store_delta(
             &mut state_guard,
+            &mut pack_cache,
             &self.inner.config,
             delta,
             known.start_write_epoch,

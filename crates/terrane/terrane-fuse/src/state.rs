@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 
 use terrane_core::base::Digest;
 use terrane_index::IndexView;
-use terrane_mount::mount::{FileKind, MountAttr, MountConn, ROOT_INO, UNKNOWN_INO};
+use terrane_mount::mount::{
+    FIRST_INO, FileKind, MountAttr, MountConn, ROOT_INO, UNKNOWN_INO, next_ino,
+};
 use terrane_mount::surface::ReaderMode;
 use terrane_wire::Errno;
 
@@ -164,6 +166,12 @@ pub struct FuseState {
     conn: MountConn,
     ino_to_path: BTreeMap<u64, Vec<Vec<u8>>>,
     counts: BTreeMap<u64, u64>,
+    next_entry_ino: u64,
+    entry_to_ino: BTreeMap<usize, u64>,
+    /// Slot-indexed `(entry_index, nlookup_count)` for non-root inodes assigned
+    /// via [`Self::enter_entry`], giving $O(1)$ lookup without cloning paths.
+    ino_entries: Vec<(usize, u64)>,
+    root_count: u64,
     handles: BTreeMap<u64, Handle>,
     next_handle: u64,
     backings: BTreeMap<u64, Backing>,
@@ -178,6 +186,18 @@ impl Default for FuseState {
     }
 }
 
+fn entry_slot(ino: u64) -> Option<usize> {
+    if ino < FIRST_INO || ino == UNKNOWN_INO {
+        return None;
+    }
+    let raw = if ino < UNKNOWN_INO {
+        ino - FIRST_INO
+    } else {
+        ino - FIRST_INO - 1
+    };
+    usize::try_from(raw).ok()
+}
+
 impl FuseState {
     /// Creates a fresh FUSE connection state (`Terrane.Fuse.State.start`).
     #[must_use]
@@ -186,6 +206,10 @@ impl FuseState {
             conn: MountConn::open(),
             ino_to_path: BTreeMap::new(),
             counts: BTreeMap::new(),
+            next_entry_ino: FIRST_INO,
+            entry_to_ino: BTreeMap::new(),
+            ino_entries: Vec::new(),
+            root_count: 0,
             handles: BTreeMap::new(),
             next_handle: 1,
             backings: BTreeMap::new(),
@@ -204,7 +228,57 @@ impl FuseState {
     /// Returns the lookup count currently held by the kernel for `ino`.
     #[must_use]
     pub fn lookup_count(&self, ino: u64) -> u64 {
+        if ino == ROOT_INO {
+            return self
+                .root_count
+                .max(self.counts.get(&ino).copied().unwrap_or(0));
+        }
+        if let Some(slot) = entry_slot(ino)
+            && let Some(&(_, count)) = self.ino_entries.get(slot)
+        {
+            return count;
+        }
         self.counts.get(&ino).copied().unwrap_or(0)
+    }
+
+    /// Returns the `IndexView` entry index currently named by `ino`, or `None`
+    /// if `ino` is forgotten or was never issued.
+    ///
+    /// Root inode (`1`) is never forgotten and always maps to entry `0`.
+    #[must_use]
+    pub fn entry(&self, ino: u64) -> Option<usize> {
+        if ino == ROOT_INO {
+            return Some(0);
+        }
+        let slot = entry_slot(ino)?;
+        let &(entry_idx, count) = self.ino_entries.get(slot)?;
+        (count > 0).then_some(entry_idx)
+    }
+
+    /// Assigns or retrieves `entry`'s inode number and increments its `nlookup`
+    /// count by 1 in $O(1)$ / $O(\log n)$ without allocating path vectors.
+    pub fn enter_entry(&mut self, entry: usize) -> u64 {
+        if entry == 0 {
+            self.root_count = self.root_count.saturating_add(1);
+            return ROOT_INO;
+        }
+        if let Some(&ino) = self.entry_to_ino.get(&entry) {
+            if let Some(slot) = entry_slot(ino)
+                && let Some((_, count)) = self.ino_entries.get_mut(slot)
+            {
+                *count = count.saturating_add(1);
+            }
+            return ino;
+        }
+        let ino = if self.next_entry_ino == UNKNOWN_INO {
+            self.next_entry_ino + 1
+        } else {
+            self.next_entry_ino
+        };
+        self.next_entry_ino = next_ino(ino);
+        self.entry_to_ino.insert(entry, ino);
+        self.ino_entries.push((entry, 1));
+        ino
     }
 
     /// Returns the path currently named by `ino`, or `None` if `ino` is
@@ -269,6 +343,13 @@ impl FuseState {
 
     /// Subtracts `count` from `ino`'s lookup count with saturation at zero.
     pub fn forget(&mut self, ino: u64, count: u64) {
+        if ino == ROOT_INO {
+            self.root_count = self.root_count.saturating_sub(count);
+        } else if let Some(slot) = entry_slot(ino)
+            && let Some((_, current)) = self.ino_entries.get_mut(slot)
+        {
+            *current = current.saturating_sub(count);
+        }
         if let Some(current) = self.counts.get_mut(&ino) {
             *current = current.saturating_sub(count);
         }
@@ -444,24 +525,6 @@ pub fn dirent_cost(name: &[u8]) -> usize {
 #[must_use]
 pub fn dirent_plus_cost(name: &[u8]) -> usize {
     128 + dirent_cost(name)
-}
-
-fn fill_page<F>(cost: F, budget: usize, items: &[(&[u8], FileKind)]) -> Vec<(Vec<u8>, FileKind)>
-where
-    F: Fn(&[u8]) -> usize,
-{
-    let mut remaining = budget;
-    let mut out = Vec::new();
-    for &(name, kind) in items {
-        let needed = cost(name);
-        if needed <= remaining {
-            remaining -= needed;
-            out.push((name.to_vec(), kind));
-        } else {
-            break;
-        }
-    }
-    out
 }
 
 /// Write-class FUSE opcodes unconditionally refused with `EROFS`
@@ -667,32 +730,38 @@ pub enum Reply {
     Ok,
 }
 
-fn attr_at(index: &IndexView<'_>, path: &[Vec<u8>]) -> Option<MountAttr> {
-    let entry = index.locate(path)?;
-    index.attr_of(entry)
+fn attr_for_entry(config: &FuseConfig, index: &IndexView<'_>, entry: usize) -> Option<MountAttr> {
+    index
+        .attr_of(entry)
+        .map(|attr| apply_config_attr(config, attr))
 }
 
-fn attr_at_for(config: &FuseConfig, index: &IndexView<'_>, path: &[Vec<u8>]) -> Option<MountAttr> {
-    attr_at(index, path).map(|attr| apply_config_attr(config, attr))
+fn is_dir_entry(index: &IndexView<'_>, entry: usize) -> bool {
+    index
+        .attr_of(entry)
+        .is_some_and(|attr| attr.kind == FileKind::Directory)
 }
 
-fn is_dir_at(index: &IndexView<'_>, path: &[Vec<u8>]) -> bool {
-    attr_at(index, path).is_some_and(|attr| attr.kind == FileKind::Directory)
-}
-
-fn link_at<'a>(index: &IndexView<'a>, path: &[Vec<u8>]) -> Option<&'a [u8]> {
-    let entry = index.locate(path)?;
-    index.readlink(entry)
-}
-
-fn list_at<'a>(index: &IndexView<'a>, path: &[Vec<u8>]) -> Option<Vec<(&'a [u8], FileKind)>> {
-    let entry = index.locate(path)?;
-    index.readdir(entry)
-}
-
-fn sealed_at(index: &IndexView<'_>, path: &[Vec<u8>]) -> Option<Digest> {
-    let entry = index.locate(path)?;
-    index.sealed_of(entry)
+/// Returns the `(optional_child_entry, name, kind)` at listing position `pos`
+/// inside a directory whose children span `children` (`0 => "."`, `1 => ".."`,
+/// `2 + i => children.start + i`).
+fn dir_listing_item<'a>(
+    index: &IndexView<'a>,
+    children: &std::ops::Range<usize>,
+    pos: usize,
+) -> Option<(Option<usize>, &'a [u8], FileKind)> {
+    match pos {
+        0 => Some((None, b".".as_slice(), FileKind::Directory)),
+        1 => Some((None, b"..".as_slice(), FileKind::Directory)),
+        n => {
+            let child_idx = children.start.checked_add(n - 2)?;
+            if child_idx >= children.end {
+                return None;
+            }
+            let (name, kind) = index.entry_name_and_kind(child_idx)?;
+            Some((Some(child_idx), name, kind))
+        }
+    }
 }
 
 /// Executes one pure FUSE state transition matching `Terrane.Fuse.step`.
@@ -735,18 +804,19 @@ fn step_live(
 ) -> Reply {
     match request {
         Request::Lookup { parent, name } => {
-            let Some(parent_path) = state.path(parent) else {
+            let Some(parent_entry) = state.entry(parent) else {
                 return Reply::Error(Errno::Stale);
             };
-            if !is_dir_at(index, &parent_path) {
+            if !is_dir_entry(index, parent_entry) {
                 return Reply::Error(Errno::NotDirectory);
             }
-            let mut child_path = parent_path;
-            child_path.push(name);
-            let Some(attr) = attr_at_for(config, index, &child_path) else {
+            let Some(child_entry) = index.lookup_child(parent_entry, &name) else {
                 return Reply::Error(Errno::Absent);
             };
-            let ino = state.enter(&child_path);
+            let Some(attr) = attr_for_entry(config, index, child_entry) else {
+                return Reply::Error(Errno::Absent);
+            };
+            let ino = state.enter_entry(child_entry);
             Reply::Entry {
                 ino,
                 attr,
@@ -755,10 +825,10 @@ fn step_live(
         }
 
         Request::Getattr { ino } => {
-            let Some(path) = state.path(ino) else {
+            let Some(entry) = state.entry(ino) else {
                 return Reply::Error(Errno::Stale);
             };
-            let Some(attr) = attr_at_for(config, index, &path) else {
+            let Some(attr) = attr_for_entry(config, index, entry) else {
                 return Reply::Error(Errno::Io);
             };
             Reply::Attr {
@@ -769,20 +839,20 @@ fn step_live(
         }
 
         Request::Readlink { ino } => {
-            let Some(path) = state.path(ino) else {
+            let Some(entry) = state.entry(ino) else {
                 return Reply::Error(Errno::Stale);
             };
-            let Some(target) = link_at(index, &path) else {
+            let Some(target) = index.readlink(entry) else {
                 return Reply::Error(Errno::Invalid);
             };
             Reply::Link(target.to_vec())
         }
 
         Request::Opendir { ino } => {
-            let Some(path) = state.path(ino) else {
+            let Some(entry) = state.entry(ino) else {
                 return Reply::Error(Errno::Stale);
             };
-            if !is_dir_at(index, &path) {
+            if !is_dir_entry(index, entry) {
                 return Reply::Error(Errno::NotDirectory);
             }
             let handle = state.allocate(Handle::Dir { ino });
@@ -798,31 +868,41 @@ fn step_live(
             offset,
             size,
         } => {
-            let Some(path) = state.path(ino) else {
+            let Some(dir_entry) = state.entry(ino) else {
                 return Reply::Error(Errno::Stale);
             };
             if state.handle(handle) != Some(Handle::Dir { ino }) {
                 return Reply::Error(Errno::BadHandle);
             }
-            let Some(listing) = list_at(index, &path) else {
+            let Some(children) = index.dir_children(dir_entry) else {
                 return Reply::Error(Errno::NotDirectory);
             };
+            let total = children.len().saturating_add(2);
             let offset_usize = usize::try_from(offset).unwrap_or(usize::MAX);
-            let slice = listing.get(offset_usize..).unwrap_or(&[]);
-            let page = fill_page(dirent_cost, size, slice);
-            if page.is_empty() && offset_usize < listing.len() {
-                return Reply::Error(Errno::Invalid);
-            }
-            let entries = page
-                .into_iter()
-                .enumerate()
-                .map(|(idx, (name, kind))| Dirent {
+            let mut remaining = size;
+            let mut entries = Vec::new();
+            let mut pos = offset_usize;
+            while pos < total {
+                let Some((_, name, kind)) = dir_listing_item(index, &children, pos) else {
+                    return Reply::Error(Errno::NotDirectory);
+                };
+                let needed = dirent_cost(name);
+                if needed > remaining {
+                    break;
+                }
+                remaining -= needed;
+                let idx = pos - offset_usize;
+                entries.push(Dirent {
                     ino: UNKNOWN_INO,
                     next: offset.saturating_add(idx as u64).saturating_add(1),
                     kind,
-                    name,
-                })
-                .collect();
+                    name: name.to_vec(),
+                });
+                pos += 1;
+            }
+            if entries.is_empty() && offset_usize < total {
+                return Reply::Error(Errno::Invalid);
+            }
             Reply::Entries(entries)
         }
 
@@ -832,35 +912,42 @@ fn step_live(
             offset,
             size,
         } => {
-            let Some(path) = state.path(ino) else {
+            let Some(dir_entry) = state.entry(ino) else {
                 return Reply::Error(Errno::Stale);
             };
             if state.handle(handle) != Some(Handle::Dir { ino }) {
                 return Reply::Error(Errno::BadHandle);
             }
-            let Some(listing) = list_at(index, &path) else {
+            let Some(children) = index.dir_children(dir_entry) else {
                 return Reply::Error(Errno::NotDirectory);
             };
+            let total = children.len().saturating_add(2);
             let offset_usize = usize::try_from(offset).unwrap_or(usize::MAX);
-            let slice = listing.get(offset_usize..).unwrap_or(&[]);
-            let page = fill_page(dirent_plus_cost, size, slice);
-            if page.is_empty() && offset_usize < listing.len() {
-                return Reply::Error(Errno::Invalid);
-            }
-
-            let mut entries = Vec::with_capacity(page.len());
-            for (idx, (name, kind)) in page.into_iter().enumerate() {
+            let mut remaining = size;
+            let mut entries = Vec::new();
+            let mut pos = offset_usize;
+            while pos < total {
+                let Some((child_entry_opt, name, kind)) = dir_listing_item(index, &children, pos)
+                else {
+                    return Reply::Error(Errno::NotDirectory);
+                };
+                let needed = dirent_plus_cost(name);
+                if needed > remaining {
+                    break;
+                }
+                remaining -= needed;
+                let idx = pos - offset_usize;
                 let next = offset.saturating_add(idx as u64).saturating_add(1);
-                let mut child_path = path.clone();
-                child_path.push(name.clone());
-                if let Some(attr) = attr_at_for(config, index, &child_path) {
-                    let child_ino = state.enter(&child_path);
+                if let Some(child_entry) = child_entry_opt
+                    && let Some(attr) = attr_for_entry(config, index, child_entry)
+                {
+                    let child_ino = state.enter_entry(child_entry);
                     entries.push((
                         Dirent {
                             ino: child_ino,
                             next,
                             kind,
-                            name,
+                            name: name.to_vec(),
                         },
                         Some(attr),
                     ));
@@ -870,11 +957,15 @@ fn step_live(
                             ino: UNKNOWN_INO,
                             next,
                             kind,
-                            name,
+                            name: name.to_vec(),
                         },
                         None,
                     ));
                 }
+                pos += 1;
+            }
+            if entries.is_empty() && offset_usize < total {
+                return Reply::Error(Errno::Invalid);
             }
 
             Reply::EntriesPlus {
@@ -893,13 +984,13 @@ fn step_live(
         }
 
         Request::OpenFile { ino, writing } => {
-            let Some(path) = state.path(ino) else {
+            let Some(entry) = state.entry(ino) else {
                 return Reply::Error(Errno::Stale);
             };
             if writing {
                 return Reply::Error(Errno::ReadOnly);
             }
-            match (attr_at(index, &path), sealed_at(index, &path)) {
+            match (index.attr_of(entry), index.sealed_of(entry)) {
                 (Some(attr), Some(sealed_id)) => {
                     if attr.size == 0 {
                         let handle = state.allocate(Handle::EmptyFile { ino });
@@ -950,7 +1041,7 @@ fn step_live(
                     }
                 }
                 _ => {
-                    if is_dir_at(index, &path) {
+                    if is_dir_entry(index, entry) {
                         Reply::Error(Errno::IsDirectory)
                     } else {
                         Reply::Error(Errno::Loop)
@@ -965,7 +1056,7 @@ fn step_live(
             offset,
             size,
         } => {
-            if state.path(ino).is_none() {
+            if state.entry(ino).is_none() {
                 return Reply::Error(Errno::Stale);
             }
             match state.handle(handle) {

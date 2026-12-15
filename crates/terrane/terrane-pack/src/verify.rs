@@ -5,7 +5,7 @@ use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::object_id;
 use thiserror::Error;
 
-use crate::index::{PackIndex, encode_index, index_for};
+use crate::index::{PackIndex, encode_index, index_for_pack_id};
 #[cfg(feature = "zstd")]
 use crate::pack::MAX_ZSTD_WINDOW_LOG;
 use crate::pack::{PackBody, PackCodec, PackRefusal, PackScanner, max_decompressed};
@@ -137,7 +137,9 @@ impl HardenedZstdCodec {
     /// Inspects the RFC 8878 frame header directly, validating magic,
     /// descriptor flags, dictionary absence, window size `<= 8 MiB`, and
     /// declared frame content size `<= max_size`.
-    fn inspect_frame_header(input: &[u8], max_size: usize) -> Result<(), ZstdError> {
+    ///
+    /// Returns the parsed `Frame_Content_Size`, if declared in the header.
+    fn inspect_frame_header(input: &[u8], max_size: usize) -> Result<Option<u64>, ZstdError> {
         if input.len() < 5 {
             return Err(ZstdError::TruncatedFrame);
         }
@@ -237,31 +239,60 @@ impl HardenedZstdCodec {
             }
         }
 
-        Ok(())
+        Ok(fcs)
     }
+}
+
+#[cfg(feature = "zstd")]
+thread_local! {
+    static ZSTD_CCTX: std::cell::RefCell<Option<zstd::zstd_safe::CCtx<'static>>> =
+        const { std::cell::RefCell::new(None) };
+    static ZSTD_DECODER: std::cell::RefCell<Option<zstd::stream::raw::Decoder<'static>>> =
+        const { std::cell::RefCell::new(None) };
+    static ZSTD_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(feature = "zstd")]
 impl ZstdCodec for HardenedZstdCodec {
     fn compress(&self, input: &[u8]) -> Result<Vec<u8>, ZstdError> {
-        use std::io::Write;
+        use zstd::zstd_safe::{CParameter, ResetDirective, compress_bound};
 
-        let mut encoder =
-            zstd::stream::write::Encoder::new(Vec::new(), self.level).map_err(|err| {
-                ZstdError::Codec {
-                    detail: err.to_string(),
+        let level = self.level;
+        ZSTD_CCTX.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let cctx = match slot.as_mut() {
+                Some(existing) => {
+                    existing
+                        .reset(ResetDirective::SessionOnly)
+                        .map_err(|code| ZstdError::Codec {
+                            detail: zstd::zstd_safe::get_error_name(code).to_owned(),
+                        })?;
+                    existing
                 }
-            })?;
-        encoder
-            .window_log(u32::from(MAX_ZSTD_WINDOW_LOG))
-            .map_err(|err| ZstdError::Codec {
-                detail: err.to_string(),
-            })?;
-        encoder.write_all(input).map_err(|err| ZstdError::Codec {
-            detail: err.to_string(),
-        })?;
-        encoder.finish().map_err(|err| ZstdError::Codec {
-            detail: err.to_string(),
+                None => {
+                    let created =
+                        zstd::zstd_safe::CCtx::try_create().ok_or_else(|| ZstdError::Codec {
+                            detail: "failed to allocate ZSTD_CCtx".to_owned(),
+                        })?;
+                    slot.insert(created)
+                }
+            };
+            cctx.set_parameter(CParameter::CompressionLevel(level))
+                .map_err(|code| ZstdError::Codec {
+                    detail: zstd::zstd_safe::get_error_name(code).to_owned(),
+                })?;
+            cctx.set_parameter(CParameter::WindowLog(u32::from(MAX_ZSTD_WINDOW_LOG)))
+                .map_err(|code| ZstdError::Codec {
+                    detail: zstd::zstd_safe::get_error_name(code).to_owned(),
+                })?;
+
+            let mut out = Vec::with_capacity(compress_bound(input.len()));
+            cctx.compress2(&mut out, input)
+                .map_err(|code| ZstdError::Codec {
+                    detail: zstd::zstd_safe::get_error_name(code).to_owned(),
+                })?;
+            Ok(out)
         })
     }
 
@@ -269,54 +300,77 @@ impl ZstdCodec for HardenedZstdCodec {
         use zstd::stream::raw::{Decoder, InBuffer, Operation, OutBuffer};
         use zstd::zstd_safe::DParameter;
 
-        Self::inspect_frame_header(input, max_size)?;
+        let fcs = Self::inspect_frame_header(input, max_size)?;
+        let initial_cap = fcs
+            .and_then(|s| usize::try_from(s).ok())
+            .map_or(0, |s| s.min(max_size));
 
-        let mut decoder = Decoder::new().map_err(|err| ZstdError::Codec {
-            detail: err.to_string(),
-        })?;
-        decoder
-            .set_parameter(DParameter::WindowLogMax(u32::from(MAX_ZSTD_WINDOW_LOG)))
-            .map_err(|err| ZstdError::Codec {
-                detail: err.to_string(),
-            })?;
-
-        let mut output = Vec::new();
-        let mut scratch = vec![0u8; 16 * 1024];
-        let mut in_buf = InBuffer::around(input);
-
-        loop {
-            let prev_in_pos = in_buf.pos;
-            let mut out_buf = OutBuffer::around(&mut scratch);
-
-            let status =
+        ZSTD_DECODER.with(|dec_cell| {
+            ZSTD_SCRATCH.with(|scratch_cell| {
+                let mut dec_slot = dec_cell.borrow_mut();
+                let decoder = match dec_slot.as_mut() {
+                    Some(existing) => {
+                        existing.reinit().map_err(|err| ZstdError::Codec {
+                            detail: err.to_string(),
+                        })?;
+                        existing
+                    }
+                    None => {
+                        let created = Decoder::new().map_err(|err| ZstdError::Codec {
+                            detail: err.to_string(),
+                        })?;
+                        dec_slot.insert(created)
+                    }
+                };
                 decoder
-                    .run(&mut in_buf, &mut out_buf)
+                    .set_parameter(DParameter::WindowLogMax(u32::from(MAX_ZSTD_WINDOW_LOG)))
                     .map_err(|err| ZstdError::Codec {
                         detail: err.to_string(),
                     })?;
 
-            let produced = out_buf.as_slice();
-            let Some(new_len) = output.len().checked_add(produced.len()) else {
-                return Err(ZstdError::DecompressedLimitExceeded { max_size });
-            };
-            if new_len > max_size {
-                return Err(ZstdError::DecompressedLimitExceeded { max_size });
-            }
-            output.extend_from_slice(produced);
-
-            if status == 0 {
-                // First standard frame finished completely; reject any trailing bytes
-                // or concatenated second frame.
-                if in_buf.pos != input.len() {
-                    return Err(ZstdError::TrailingBytes);
+                let mut scratch = scratch_cell.borrow_mut();
+                if scratch.len() < 64 * 1024 {
+                    scratch.resize(64 * 1024, 0u8);
                 }
-                return Ok(output);
-            }
 
-            if in_buf.pos == prev_in_pos && produced.is_empty() {
-                return Err(ZstdError::TruncatedFrame);
-            }
-        }
+                let mut output = Vec::with_capacity(initial_cap);
+                let mut in_buf = InBuffer::around(input);
+
+                loop {
+                    let prev_in_pos = in_buf.pos;
+                    let mut out_buf = OutBuffer::around(&mut scratch[..]);
+
+                    let status =
+                        decoder
+                            .run(&mut in_buf, &mut out_buf)
+                            .map_err(|err| ZstdError::Codec {
+                                detail: err.to_string(),
+                            })?;
+
+                    let produced = out_buf.as_slice();
+                    let Some(new_len) = output.len().checked_add(produced.len()) else {
+                        return Err(ZstdError::DecompressedLimitExceeded { max_size });
+                    };
+                    if new_len > max_size {
+                        return Err(ZstdError::DecompressedLimitExceeded { max_size });
+                    }
+                    output.extend_from_slice(produced);
+
+                    if status == 0 {
+                        // First standard frame finished completely; reject any trailing bytes
+                        // or concatenated second frame.
+                        if in_buf.pos != input.len() {
+                            return Err(ZstdError::TrailingBytes);
+                        }
+                        return Ok(output);
+                    }
+
+                    if in_buf.pos == prev_in_pos && produced.is_empty() {
+                        return Err(ZstdError::TruncatedFrame);
+                    }
+                }
+            })
+        })
     }
 }
 
@@ -327,6 +381,34 @@ impl ZstdCodec for HardenedZstdCodec {
 /// individually valid compressed frames that each stay below their per-kind
 /// [`max_decompressed`] cap.
 pub const DEFAULT_MAX_PACK_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Verifies a single [`PackBody`] against its per-kind decoded size cap,
+/// remaining aggregate budget, and domain-separated BLAKE3 identifier,
+/// returning the verified decoded byte length without cloning `Raw` payloads.
+fn verify_body_within_budget<C: ZstdCodec>(
+    body: &PackBody,
+    codec: &C,
+    remaining_budget: usize,
+) -> Result<usize, PackRefusal> {
+    let limit = max_decompressed(body.kind).min(remaining_budget);
+    match body.codec {
+        PackCodec::Raw => {
+            if body.stored.len() > limit || object_id(body.kind, &body.stored) != body.id {
+                return Err(PackRefusal::WrongBody);
+            }
+            Ok(body.stored.len())
+        }
+        PackCodec::Zstd => {
+            let decoded = codec
+                .decompress_bounded(&body.stored, limit)
+                .map_err(|_| PackRefusal::WrongBody)?;
+            if decoded.len() > limit || object_id(body.kind, &decoded) != body.id {
+                return Err(PackRefusal::WrongBody);
+            }
+            Ok(decoded.len())
+        }
+    }
+}
 
 /// Decodes and verifies a single [`PackBody`] against its per-kind decoded
 /// size cap, a caller-supplied remaining aggregate budget, and its
@@ -471,7 +553,7 @@ impl PackVerifier {
             return Err(PackRefusal::WrongPackId);
         }
 
-        index_for(pack_bytes, &bodies)
+        index_for_pack_id(claimed_id, &bodies)
     }
 
     /// Verifies both `pack_bytes` and uploaded `index_bytes` against `claimed_id`
@@ -495,7 +577,7 @@ impl PackVerifier {
             return Err(PackRefusal::WrongPackId);
         }
 
-        let expected_index = index_for(pack_bytes, &bodies)?;
+        let expected_index = index_for_pack_id(claimed_id, &bodies)?;
         let expected_bytes = encode_index(&expected_index)?;
         if index_bytes != expected_bytes {
             return Err(PackRefusal::WrongIndex);
@@ -511,9 +593,9 @@ impl PackVerifier {
     ) -> Result<(), PackRefusal> {
         let mut remaining_budget = self.max_decompressed_total;
         for body in bodies {
-            let decoded = decode_and_verify_body_within_budget(body, codec, remaining_budget)?;
+            let decoded_len = verify_body_within_budget(body, codec, remaining_budget)?;
             remaining_budget = remaining_budget
-                .checked_sub(decoded.len())
+                .checked_sub(decoded_len)
                 .ok_or(PackRefusal::WrongBody)?;
         }
         Ok(())

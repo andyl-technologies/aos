@@ -234,6 +234,16 @@ where
         backend.get(key).await
     }
 
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let (_, backend) = self.resolve_for(key, StoreOp::Get)?;
+        backend.get_range(key, offset, len).await
+    }
+
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
         let (_, backend) = self.resolve_for(key, StoreOp::Get)?;
         backend.head(key).await

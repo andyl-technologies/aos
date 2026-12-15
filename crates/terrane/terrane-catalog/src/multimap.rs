@@ -352,12 +352,16 @@ impl Record {
         Self::from_cbor(&value)
     }
 
-    /// Returns whether this record round-trips validly through `recordLayout`
-    /// (`Terrane.Multimap.recordValid`).
+    /// Returns whether this record satisfies all `recordLayout` invariants
+    /// (`Terrane.Multimap.recordValid`) without allocating a CBOR round-trip.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        let val = self.to_cbor();
-        val.is_well_formed() && Self::from_cbor(&val).ok().as_ref() == Some(self)
+        self.rkey.is_valid()
+            && self
+                .val
+                .origin_claims
+                .iter()
+                .all(|(k, v)| !k.contains(&0x00) && !v.contains(&0x00))
     }
 }
 
@@ -468,6 +472,9 @@ pub fn normalize_records(records: &[Record]) -> Vec<Record> {
 /// (`Terrane.Multimap.lookup`).
 #[must_use]
 pub fn lookup_records(records: &[Record], ns: &[u8], key: &[u8]) -> Vec<Record> {
+    if is_canonical(records) {
+        return lookup_records_sorted(records, ns, key);
+    }
     records
         .iter()
         .filter(|r| r.rkey.ns == ns && r.rkey.key == key)
@@ -475,15 +482,66 @@ pub fn lookup_records(records: &[Record], ns: &[u8], key: &[u8]) -> Vec<Record> 
         .collect()
 }
 
+/// Binary-searches a canonical (sorted by [`RecordKey`]) slice for all records
+/// matching `(ns, key)` in `O(log N + K)` time, falling back to linear scan if
+/// `records` is not monotonically sorted so callers still observe exact
+/// `is_canonical` failure semantics on malformed shards.
+#[must_use]
+pub fn lookup_records_sorted(records: &[Record], ns: &[u8], key: &[u8]) -> Vec<Record> {
+    if !records.windows(2).all(|w| w[0].rkey <= w[1].rkey) {
+        return records
+            .iter()
+            .filter(|r| r.rkey.ns == ns && r.rkey.key == key)
+            .cloned()
+            .collect();
+    }
+    let start =
+        records.partition_point(|r| (r.rkey.ns.as_slice(), r.rkey.key.as_slice()) < (ns, key));
+    let mut out = Vec::new();
+    for rec in &records[start..] {
+        if rec.rkey.ns.as_slice() != ns || rec.rkey.key.as_slice() != key {
+            break;
+        }
+        out.push(rec.clone());
+    }
+    out
+}
+
 /// Scans all records in `records` matching `ns` whose `key` starts with
 /// `key_prefix`, preserving canonical order (`Terrane.Multimap.prefixScan`).
 #[must_use]
 pub fn prefix_scan(records: &[Record], ns: &[u8], key_prefix: &[u8]) -> Vec<Record> {
+    if is_canonical(records) {
+        return prefix_scan_sorted(records, ns, key_prefix);
+    }
     records
         .iter()
         .filter(|r| r.rkey.ns == ns && r.rkey.key.starts_with(key_prefix))
         .cloned()
         .collect()
+}
+
+/// Binary-searches a sorted slice for all records matching `ns` whose `key`
+/// starts with `key_prefix` in `O(log N + K)` time.
+#[must_use]
+pub fn prefix_scan_sorted(records: &[Record], ns: &[u8], key_prefix: &[u8]) -> Vec<Record> {
+    if !records.windows(2).all(|w| w[0].rkey <= w[1].rkey) {
+        return records
+            .iter()
+            .filter(|r| r.rkey.ns == ns && r.rkey.key.starts_with(key_prefix))
+            .cloned()
+            .collect();
+    }
+    let start = records
+        .partition_point(|r| (r.rkey.ns.as_slice(), r.rkey.key.as_slice()) < (ns, key_prefix));
+    let mut out = Vec::new();
+    for rec in &records[start..] {
+        if rec.rkey.ns.as_slice() != ns || !rec.rkey.key.starts_with(key_prefix) {
+            break;
+        }
+        out.push(rec.clone());
+    }
+    out
 }
 
 /// Prolly chunk boundary predicate (`Terrane.Prolly.boundary` / `multimapProfile.ends`):
