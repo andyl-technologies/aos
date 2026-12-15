@@ -155,11 +155,13 @@ Crucible evaluates all assertions on the host from deterministic observations
   console (`console=ttyS0` on `x86_64`, `console=ttyAMA0` on `aarch64`) and
   assert on them with `console_match`, or assert on modeled network, storage,
   and node-lifecycle facts.
-- **White-box (optional `crucible-guest`):** call `crucible-guest
-  setup-complete` after boot setup so Crucible can take fast post-boot
-  savepoints and branch cleanly, and emit typed doorbell markers with
-  `crucible-guest` (or its thin library) matched by `guest_marker` at exact
-  retired-instruction counts.
+- **White-box (optional `crucible-guest` and Guest Decision SDKs):** call
+  `crucible-guest setup-complete` after boot setup so Crucible can take fast
+  post-boot savepoints and branch cleanly, and use the zero-dependency Rust,
+  Python, Go, C, or POSIX `sh` SDKs in [Guest Decision SDKs](guest-sdks.md) to
+  register typed selectables, emit `guest_marker` events/assertions at exact
+  retired-instruction counts, and draw seeded randomness with automatic
+  fallback outside Crucible.
 
 ## Fast local edit-run-verify-debug loop
 

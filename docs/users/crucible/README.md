@@ -196,6 +196,9 @@ pages by task.
 - [Run your own binary or library](custom-workloads.md) covers staging local
   files or directories with `--stage` / `--stage-cmd`, custom guest images and
   kernels, and open `WorldNode::cmdline` workloads.
+- [Guest Decision SDKs](guest-sdks.md) provides zero-dependency Rust, Python,
+  Go, C, and Bash/POSIX `sh` SDKs for typed selectables, observational markers,
+  and seeded randomness with automatic outside-Crucible fallback.
 - [Formal verification and `diff-run`](formal-verification.md) explains
   `crucible-model` offline checks (`diff-run`, `diff-campaign`, `check-trace`),
   attached formal oracles, and `checks.formal.crucible`.
