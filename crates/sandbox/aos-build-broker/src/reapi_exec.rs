@@ -103,7 +103,19 @@ use crate::drv::{
     DEFAULT_BUILD_TASKS, sanitize_sandbox_name,
 };
 use crate::promote::parse_expected_digest;
-use crate::scope::{BuildScope, ScopeError, domain_leq};
+use crate::scope::{BoundedMap, BuildScope, ScopeError, domain_join, domain_leq};
+
+/// Maximum entries retained in [`ReapiExecutionBroker`]'s in-memory ActionCache.
+const MAX_ACTION_CACHE_ENTRIES: usize = 512;
+
+/// Maximum cumulative bytes retained in [`ReapiExecutionBroker`]'s ActionCache (`64 MiB`).
+const MAX_ACTION_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum entries retained in [`ReapiExecutionBroker`]'s Operations table.
+const MAX_OPERATIONS_ENTRIES: usize = 512;
+
+/// Maximum cumulative bytes retained in [`ReapiExecutionBroker`]'s Operations table (`64 MiB`).
+const MAX_OPERATIONS_BYTES: usize = 64 * 1024 * 1024;
 
 /// One entry inside a `**/closure.json` manifest embedded in an action's input
 /// directory tree.
@@ -321,7 +333,10 @@ pub fn extract_and_validate_closure(
     }
 
     let c_action: Vec<String> = closure_set.into_iter().collect();
-    let d_action = scope.compute_output_taint(&c_action)?;
+    let inputs_taint = scope.compute_output_taint(&c_action)?;
+    // Always join `scope.domain` because `input_files`, `command_argv`, and
+    // `env` all originate from the requesting sandbox (M8: no taint downgrade).
+    let d_action = domain_join(&scope.domain, &inputs_taint)?;
     Ok((c_action, d_action))
 }
 
@@ -403,13 +418,39 @@ pub fn plan_action_spec(
     }
 }
 
+fn action_result_weight(res: &ReapiActionResult) -> usize {
+    let out_bytes: usize = res
+        .output_files
+        .iter()
+        .map(|(k, v)| k.len().saturating_add(v.len()))
+        .sum();
+    res.stdout
+        .len()
+        .saturating_add(res.stderr.len())
+        .saturating_add(res.output_domain.len())
+        .saturating_add(out_bytes)
+        .saturating_add(128)
+}
+
+fn operation_record_weight(rec: &OperationRecord) -> usize {
+    let state_bytes = match &rec.state {
+        OperationState::Queued | OperationState::Executing => 64,
+        OperationState::Completed(res) => action_result_weight(res),
+        OperationState::Failed(msg) => msg.len().saturating_add(64),
+    };
+    rec.name
+        .len()
+        .saturating_add(rec.action_digest.hash_hex.len())
+        .saturating_add(state_bytes)
+}
+
 /// REAPI v2 `Execution` and `Operations` dispatcher bound to one immutable
 /// [`BuildScope`].
 pub struct ReapiExecutionBroker {
     scope: Arc<RwLock<BuildScope>>,
     base_image: String,
-    action_cache: RwLock<BTreeMap<(String, BlobDigest), ReapiActionResult>>,
-    operations: RwLock<BTreeMap<String, OperationRecord>>,
+    action_cache: RwLock<BoundedMap<(String, BlobDigest), ReapiActionResult>>,
+    operations: RwLock<BoundedMap<String, OperationRecord>>,
     next_op_id: AtomicU64,
     runner: Arc<dyn ActionRunner>,
 }
@@ -426,8 +467,14 @@ impl ReapiExecutionBroker {
         Self {
             scope,
             base_image,
-            action_cache: RwLock::new(BTreeMap::new()),
-            operations: RwLock::new(BTreeMap::new()),
+            action_cache: RwLock::new(BoundedMap::new(
+                MAX_ACTION_CACHE_ENTRIES,
+                MAX_ACTION_CACHE_BYTES,
+            )),
+            operations: RwLock::new(BoundedMap::new(
+                MAX_OPERATIONS_ENTRIES,
+                MAX_OPERATIONS_BYTES,
+            )),
             next_op_id: AtomicU64::new(1),
             runner,
         }
@@ -460,6 +507,23 @@ impl ReapiExecutionBroker {
         &self,
         action: ReapiAction,
     ) -> Result<ReapiActionResult, ReapiExecError> {
+        self.execute_action_with_options(action, false).await
+    }
+
+    /// Executes `action` with explicit `skip_cache_lookup` control.
+    ///
+    /// When `skip_cache_lookup` is `true`, bypasses any cached entry in the
+    /// in-memory Action Cache and runs the action freshly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReapiExecError`] if `closure.json` verification fails, taint
+    /// rules reject the inputs, or the runner fails.
+    pub async fn execute_action_with_options(
+        &self,
+        action: ReapiAction,
+        skip_cache_lookup: bool,
+    ) -> Result<ReapiActionResult, ReapiExecError> {
         let (c_action, d_action, parent_id) = {
             let scope = self.scope.read().await;
             let (c_action, d_action) = extract_and_validate_closure(&scope, &action.input_files)?;
@@ -467,7 +531,9 @@ impl ReapiExecutionBroker {
         };
 
         let cache_key = (d_action.clone(), action.action_digest.clone());
-        if let Some(mut hit) = self.action_cache.read().await.get(&cache_key).cloned() {
+        if !skip_cache_lookup
+            && let Some(mut hit) = self.action_cache.read().await.get(&cache_key).cloned()
+        {
             hit.cached = true;
             return Ok(hit);
         }
@@ -501,30 +567,46 @@ impl ReapiExecutionBroker {
         // contaminate `"public"` or another private domain.
         result.output_domain = d_action;
         result.cached = false;
+        let weight = action_result_weight(&result);
         self.action_cache
             .write()
             .await
-            .insert(cache_key, result.clone());
+            .insert(cache_key, result.clone(), weight);
         Ok(result)
     }
 
     /// Submits an action as a tracked REAPI `Operation`, executing it and
     /// recording the resulting [`OperationRecord`].
     pub async fn submit_operation(&self, action: ReapiAction) -> OperationRecord {
+        self.submit_operation_with_options(action, false).await
+    }
+
+    /// Submits an action as a tracked REAPI `Operation` with explicit
+    /// `skip_cache_lookup` control.
+    pub async fn submit_operation_with_options(
+        &self,
+        action: ReapiAction,
+        skip_cache_lookup: bool,
+    ) -> OperationRecord {
         let id = self.next_op_id.fetch_add(1, Ordering::SeqCst);
         let name = format!("operations/{id}");
         let digest = action.action_digest.clone();
 
-        self.operations.write().await.insert(
-            name.clone(),
-            OperationRecord {
-                name: name.clone(),
-                action_digest: digest.clone(),
-                state: OperationState::Executing,
-            },
-        );
+        let pending = OperationRecord {
+            name: name.clone(),
+            action_digest: digest.clone(),
+            state: OperationState::Executing,
+        };
+        let pending_weight = operation_record_weight(&pending);
+        self.operations
+            .write()
+            .await
+            .insert(name.clone(), pending, pending_weight);
 
-        let state = match self.execute_action(action).await {
+        let state = match self
+            .execute_action_with_options(action, skip_cache_lookup)
+            .await
+        {
             Ok(result) => OperationState::Completed(result),
             Err(err) => OperationState::Failed(err.to_string()),
         };
@@ -534,7 +616,11 @@ impl ReapiExecutionBroker {
             action_digest: digest,
             state,
         };
-        self.operations.write().await.insert(name, record.clone());
+        let record_weight = operation_record_weight(&record);
+        self.operations
+            .write()
+            .await
+            .insert(name, record.clone(), record_weight);
         record
     }
 
@@ -722,20 +808,47 @@ mod tests {
             Err(ReapiExecError::ClosureNarHashMismatch { .. })
         ));
 
-        // Operations API tracks completed and failed executions.
-        let ok_op = broker
-            .submit_operation(ReapiAction {
-                action_digest: digest_of(DigestAlg::Sha256, b"op-public-action"),
-                command_argv: vec!["true".to_string()],
-                env: BTreeMap::new(),
-                input_files: BTreeMap::new(),
-                workdir: "/work".to_string(),
-            })
-            .await;
-        assert!(matches!(ok_op.state, OperationState::Completed(_)));
+        // Operations API tracks completed and failed executions, AND a private
+        // sandbox with empty/public-only closure MUST stay tainted to `scope.domain` (M8).
+        let empty_digest = digest_of(DigestAlg::Sha256, b"op-private-empty-action");
+        let empty_action = ReapiAction {
+            action_digest: empty_digest.clone(),
+            command_argv: vec!["true".to_string()],
+            env: BTreeMap::new(),
+            input_files: BTreeMap::new(),
+            workdir: "/work".to_string(),
+        };
+        let ok_op = broker.submit_operation(empty_action.clone()).await;
+        match &ok_op.state {
+            OperationState::Completed(res) => {
+                assert_eq!(res.output_domain, "private/team-a");
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
         let op_json = serde_json::to_vec(&ok_op).unwrap();
         let op_roundtrip: OperationRecord = serde_json::from_slice(&op_json).unwrap();
         assert_eq!(op_roundtrip, ok_op);
+        assert!(
+            broker
+                .get_cached_result("public", &empty_digest)
+                .await
+                .is_none()
+        );
+        assert!(
+            broker
+                .get_cached_result("private/team-a", &empty_digest)
+                .await
+                .is_some()
+        );
         assert_eq!(broker.get_operation(&ok_op.name).await, Some(ok_op));
+
+        // `skip_cache_lookup = true` bypasses the Action Cache and invokes the runner freshly (M10).
+        let calls_before = runner.calls.load(Ordering::SeqCst);
+        let fresh = broker
+            .execute_action_with_options(empty_action, true)
+            .await
+            .unwrap();
+        assert!(!fresh.cached);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), calls_before + 1);
     }
 }

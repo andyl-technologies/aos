@@ -27,6 +27,7 @@ use aos_sandbox_core::nesting::NestingSpec;
 use aos_sandbox_core::net_proxy::{attenuate_proxy_network, offline_network};
 use aos_sandbox_core::spec::{
     InitMode, Limits, MAX_ENV, MAX_ROOTS, Network, Spec, valid_env_name, valid_env_value,
+    valid_store_path,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -84,6 +85,44 @@ pub enum DrvError {
         /// Byte offset where trailing bytes began.
         offset: usize,
     },
+
+    /// Derivation declared an unsafe or malformed output name.
+    #[error("invalid derivation output name `{name}`")]
+    InvalidOutputName {
+        /// Offending output name.
+        name: String,
+    },
+}
+
+/// Maximum permitted length of a Nix derivation output name.
+pub const MAX_OUTPUT_NAME_LEN: usize = 128;
+
+/// Returns `true` when `name` is a safe Nix derivation output name:
+/// non-empty, length `<= 128`, not `"."` or `".."`, no leading `'-'`,
+/// and strictly ASCII `[A-Za-z0-9_.-]+` (excluding `/` and NUL).
+#[must_use]
+pub fn valid_output_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > MAX_OUTPUT_NAME_LEN
+        || name == "."
+        || name == ".."
+        || name.starts_with('-')
+    {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Extracts the root `/nix/store/<32-nixbase32>-<name>` prefix from a store
+/// path or subpath (for example `/nix/store/<hash>-bash/bin/bash`), returning
+/// `None` if `path` does not begin with a valid Nix store path.
+#[must_use]
+pub fn extract_store_path_root(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/nix/store/")?;
+    let first = rest.split('/').next()?;
+    let candidate = format!("/nix/store/{first}");
+    valid_store_path(&candidate).then_some(candidate)
 }
 
 /// One declared derivation output (`(name, path, hashAlgo, hash)`).
@@ -408,6 +447,9 @@ impl<'a> Parser<'a> {
         })?;
         let mut outputs = BTreeMap::new();
         for (name, output) in output_tuples {
+            if !valid_output_name(&name) {
+                return Err(DrvError::InvalidOutputName { name });
+            }
             if outputs.insert(name.clone(), output).is_some() {
                 return Err(DrvError::DuplicateKey {
                     kind: "output",
@@ -428,6 +470,13 @@ impl<'a> Parser<'a> {
         })?;
         let mut input_drvs = BTreeMap::new();
         for (drv_path, outs) in input_drv_tuples {
+            for out_name in &outs {
+                if !valid_output_name(out_name) {
+                    return Err(DrvError::InvalidOutputName {
+                        name: out_name.clone(),
+                    });
+                }
+            }
             if input_drvs.insert(drv_path.clone(), outs).is_some() {
                 return Err(DrvError::DuplicateKey {
                     kind: "inputDrv",
@@ -773,5 +822,38 @@ mod tests {
         assert!(online.network.publish.is_empty());
         assert!(child_host_authority_free(&online));
         assert_eq!(online.problems(), Vec::new());
+    }
+
+    #[test]
+    fn valid_output_name_and_parser_reject_traversal_and_unsafe_names() {
+        assert!(valid_output_name("out"));
+        assert!(valid_output_name("dev_1.2-rc"));
+        assert!(valid_output_name(&"a".repeat(MAX_OUTPUT_NAME_LEN)));
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "-out",
+            "../etc/passwd",
+            "/etc/shadow",
+            "out/sub",
+            "out name",
+            "out\0bad",
+            &"a".repeat(MAX_OUTPUT_NAME_LEN + 1),
+        ] {
+            assert!(!valid_output_name(bad), "expected `{bad}` to be rejected");
+            let aterm = format!(
+                "Derive([(\"{}\",\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x\",\"\",\"\")],[],[],\"x86_64-linux\",\"/bin/sh\",[],[])",
+                bad.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            assert!(
+                matches!(
+                    Derivation::parse(&aterm),
+                    Err(DrvError::InvalidOutputName { .. })
+                ),
+                "expected Derivation::parse to reject out_name `{bad}`"
+            );
+        }
     }
 }

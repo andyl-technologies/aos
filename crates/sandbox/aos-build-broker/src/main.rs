@@ -20,7 +20,7 @@ use aos_build_broker::sandbox_exec::{
     HostBrokerStorePublisher, NoopCatalogPublisher, SandboxDaemonBuildExecutor,
     TerraneCatalogPublisher, TerraneWalCatalogPublisher, default_broker_store_dir,
 };
-use aos_build_broker::scope::{BuildScope, SessionStoreEntry};
+use aos_build_broker::scope::{BuildScope, SessionStoreEntry, UidRange};
 use aos_build_broker::{BrokerConfig, BrokerError, BrokerMode, DEFAULT_EPHEMERAL_BASE};
 use clap::{Parser, ValueEnum};
 use tokio::net::UnixListener;
@@ -121,6 +121,16 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     allow_tainted_explicit_cidr: bool,
 
+    /// Optional host UID range `<first>:<span` enforced via `SO_PEERCRED` on
+    /// incoming `build.sock` and `reapi.sock` connections.
+    #[arg(long, value_parser = UidRange::parse)]
+    allowed_uid_range: Option<UidRange>,
+
+    /// Permit direct guest `ActionCache/UpdateActionResult` writes under a
+    /// guest-namespaced key (disabled by default; use `Execution/Execute`).
+    #[arg(long, default_value_t = false)]
+    allow_guest_action_cache_write: bool,
+
     /// Run the built-in latency benchmark suite and exit.
     #[arg(long, default_value_t = false)]
     bench: bool,
@@ -193,6 +203,8 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
         fetch_proxy_socket: cli.fetch_proxy_socket,
         network_policy_path: cli.network_policy,
         wal_dir: cli.wal_dir,
+        allowed_uid_range: cli.allowed_uid_range,
+        allow_guest_action_cache_write: cli.allow_guest_action_cache_write,
         ..BrokerConfig::default()
     };
 
@@ -285,7 +297,8 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
             aos_sandbox_core::net_proxy::offline_network(),
             cfg.network_policy_path.clone(),
             cli.allow_tainted_explicit_cidr,
-        );
+        )
+        .with_allowed_uid_range(cfg.allowed_uid_range);
         if let Some(fp) = &fetch_proxy {
             worker_state = worker_state.with_fetch_proxy(Arc::clone(fp));
         }
@@ -328,7 +341,9 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
         .with_parent_network(
             aos_sandbox_core::net_proxy::offline_network(),
             cfg.network_policy_path.clone(),
-        );
+        )
+        .with_allowed_uid_range(cfg.allowed_uid_range)
+        .with_allow_guest_action_cache_write(cfg.allow_guest_action_cache_write);
         if let Some(fp) = &fetch_proxy {
             reapi_state = reapi_state.with_fetch_proxy(Arc::clone(fp));
         }

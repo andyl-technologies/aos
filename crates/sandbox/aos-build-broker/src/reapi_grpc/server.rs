@@ -22,12 +22,13 @@ use bytes::Bytes;
 use h2::server::SendResponse;
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
 use prost::Message as _;
+use sha2::{Digest as _, Sha256};
 use terrane_surfaces::reapi::{BlobDigest, DigestAlg};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{RwLock, Semaphore, watch};
 
 use crate::reapi_exec::{ActionRunner, OperationState, ReapiAction, ReapiExecutionBroker};
-use crate::scope::BuildScope;
+use crate::scope::{BoundedMap, BuildScope, UidRange};
 
 use super::proto::{
     Action, ActionResult, BatchReadBlobsRequest, BatchReadBlobsResponse,
@@ -35,15 +36,40 @@ use super::proto::{
     BatchUpdateBlobsResponseEntry, COMPRESSOR_IDENTITY, Command, DIGEST_FUNCTION_SHA256, Directory,
     ExecuteRequest, ExecuteResponse, FetchBlobRequest, FetchBlobResponse, FindMissingBlobsRequest,
     FindMissingBlobsResponse, GRPC_FAILED_PRECONDITION, GRPC_INTERNAL, GRPC_INVALID_ARGUMENT,
-    GRPC_NOT_FOUND, GRPC_UNIMPLEMENTED, GetActionResultRequest, GetCapabilitiesRequest,
-    GetOperationRequest, MAX_GRPC_BODY_BYTES, Operation, OutputFile, ProtoAny, ProtoDigest,
-    ProtoStatus, RawUpdateActionResultRequest, ReadRequest, ReadResponse, WaitExecutionRequest,
-    WriteRequest, WriteResponse, decode_grpc_frames, encode_grpc_frame, encode_raw_grpc_frame,
+    GRPC_NOT_FOUND, GRPC_PERMISSION_DENIED, GRPC_UNIMPLEMENTED, GetActionResultRequest,
+    GetCapabilitiesRequest, GetOperationRequest, MAX_GRPC_BODY_BYTES, Operation, OutputFile,
+    ProtoAny, ProtoDigest, ProtoStatus, RawUpdateActionResultRequest, ReadRequest, ReadResponse,
+    WaitExecutionRequest, WriteRequest, WriteResponse, decode_grpc_frames, encode_grpc_frame,
+    encode_raw_grpc_frame,
 };
 use super::upstream::{ReapiUpstreamClient, ReapiUpstreamError, sha256_proto_digest};
 
 /// Maximum recursive directory depth walked when materializing `Action.input_root_digest`.
 const MAX_INPUT_TREE_DEPTH: usize = 32;
+
+/// Maximum total files materialized across a single REAPI `Action.input_root_digest` tree.
+const MAX_INPUT_FILES: usize = 16_384;
+
+/// Maximum total directories visited across a single REAPI `Action.input_root_digest` tree.
+const MAX_INPUT_DIRS: usize = 4_096;
+
+/// Maximum cumulative input file bytes materialized per REAPI `Execute` request (`128 MiB`).
+const MAX_INPUT_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum cumulative response payload bytes returned by `BatchReadBlobs` (`64 MiB`).
+const MAX_BATCH_READ_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum concurrent client connections accepted on `reapi.sock`.
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+
+/// Maximum concurrent HTTP/2 streams permitted per `reapi.sock` connection.
+const MAX_H2_CONCURRENT_STREAMS: u32 = 64;
+
+/// Maximum cached gRPC `Operation` entries retained in memory.
+const MAX_CACHED_OPERATIONS: usize = 512;
+
+/// Maximum cumulative encoded bytes retained in the gRPC `Operation` map (`64 MiB`).
+const MAX_CACHED_OPERATIONS_BYTES: usize = 64 * 1024 * 1024;
 
 /// Live HTTP/2 gRPC server state shared across accepted connections on a
 /// per-sandbox or host REAPI v2 Unix socket.
@@ -61,8 +87,15 @@ pub struct ReapiGrpcState {
     pub parent_network: Network,
     /// Optional live `broker-network.json` path synced by `aos-sandboxd`.
     pub network_policy_path: Option<PathBuf>,
-    /// Cached gRPC `Operation` responses keyed by operation name.
-    operations: RwLock<BTreeMap<String, Operation>>,
+    /// Optional host UID range enforced via `SO_PEERCRED` on accepted Unix peers.
+    pub allowed_uid_range: Option<UidRange>,
+    /// Whether direct guest `ActionCache/UpdateActionResult` writes are allowed
+    /// (default `false`; when `true`, keys are isolated under a domain-separated
+    /// guest namespace so broker-verified results and `aos-nix-binding:v1:*`
+    /// records can never be overwritten).
+    pub allow_guest_action_cache_write: bool,
+    /// Bounded cache of gRPC `Operation` responses keyed by operation name.
+    operations: RwLock<BoundedMap<String, Operation>>,
 }
 
 impl ReapiGrpcState {
@@ -87,7 +120,12 @@ impl ReapiGrpcState {
             fetch_proxy: None,
             parent_network: offline_network(),
             network_policy_path: None,
-            operations: RwLock::new(BTreeMap::new()),
+            allowed_uid_range: None,
+            allow_guest_action_cache_write: false,
+            operations: RwLock::new(BoundedMap::new(
+                MAX_CACHED_OPERATIONS,
+                MAX_CACHED_OPERATIONS_BYTES,
+            )),
         }
     }
 
@@ -108,6 +146,22 @@ impl ReapiGrpcState {
     ) -> Self {
         self.parent_network = network;
         self.network_policy_path = network_policy_path;
+        self
+    }
+
+    /// Enforces a host UID range via `SO_PEERCRED` on accepted Unix peers.
+    #[must_use]
+    pub const fn with_allowed_uid_range(mut self, range: Option<UidRange>) -> Self {
+        self.allowed_uid_range = range;
+        self
+    }
+
+    /// Enables or disables direct guest `ActionCache/UpdateActionResult` writes
+    /// (disabled by default; even when enabled, keys are domain-separated from
+    /// broker-verified results and `aos-nix-binding:v1:*` records).
+    #[must_use]
+    pub const fn with_allow_guest_action_cache_write(mut self, allow: bool) -> Self {
+        self.allow_guest_action_cache_write = allow;
         self
     }
 
@@ -132,6 +186,9 @@ impl ReapiGrpcState {
 /// Serves REAPI v2 + ByteStream + RemoteAsset HTTP/2 gRPC connections on
 /// `listener` until `shutdown_rx` becomes `true`.
 ///
+/// Enforces `SO_PEERCRED` UID range filtering when `state.allowed_uid_range` is
+/// configured and bounds concurrent connections to [`MAX_CONCURRENT_CONNECTIONS`].
+///
 /// # Errors
 /// Returns an I/O error if accepting from `listener` fails fatally.
 pub async fn serve_reapi_grpc_socket(
@@ -139,17 +196,51 @@ pub async fn serve_reapi_grpc_socket(
     state: Arc<ReapiGrpcState>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), std::io::Error> {
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     loop {
+        let permit = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return Ok(());
+                }
+                continue;
+            }
+            permit = Arc::clone(&conn_sem).acquire_owned() => {
+                match permit {
+                    Ok(p) => p,
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+
         tokio::select! {
             changed = shutdown_rx.changed() => {
+                drop(permit);
                 if changed.is_err() || *shutdown_rx.borrow() {
                     return Ok(());
                 }
             }
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
+                if let Some(range) = state.allowed_uid_range {
+                    let allowed = stream
+                        .peer_cred()
+                        .ok()
+                        .is_some_and(|cred| range.contains(cred.uid()));
+                    if !allowed {
+                        tracing::warn!(
+                            first = range.first,
+                            span = range.span,
+                            "rejected reapi.sock peer outside allowed UID range"
+                        );
+                        drop(stream);
+                        drop(permit);
+                        continue;
+                    }
+                }
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = serve_reapi_grpc_connection(stream, st).await;
                 });
             }
@@ -161,12 +252,26 @@ pub async fn serve_reapi_grpc_socket(
 /// callable over `UnixStream::pair()` in deterministic unit tests).
 ///
 /// # Errors
-/// Returns an error string if the HTTP/2 handshake fails.
+/// Returns an error string if peer credential verification or the HTTP/2
+/// handshake fails.
 pub async fn serve_reapi_grpc_connection(
     stream: UnixStream,
     state: Arc<ReapiGrpcState>,
 ) -> Result<(), String> {
-    let mut conn = h2::server::handshake(stream)
+    if let Some(range) = state.allowed_uid_range {
+        let allowed = stream
+            .peer_cred()
+            .ok()
+            .is_some_and(|cred| range.contains(cred.uid()));
+        if !allowed {
+            return Err("peer UID outside allowed_uid_range".to_string());
+        }
+    }
+
+    let mut builder = h2::server::Builder::new();
+    builder.max_concurrent_streams(MAX_H2_CONCURRENT_STREAMS);
+    let mut conn = builder
+        .handshake(stream)
         .await
         .map_err(|e| format!("h2 server handshake: {e}"))?;
 
@@ -281,7 +386,15 @@ async fn handle_get_capabilities(
     }
     let dom = state.authoritative_domain().await;
     match state.upstream.get_capabilities(&dom).await {
-        Ok(caps) => send_grpc_ok_frames(respond, vec![encode_grpc_frame(&caps)]),
+        Ok(mut caps) => {
+            if !state.allow_guest_action_cache_write
+                && let Some(cache_caps) = caps.cache_capabilities.as_mut()
+                && let Some(ac_caps) = cache_caps.action_cache_update_capabilities.as_mut()
+            {
+                ac_caps.update_enabled = false;
+            }
+            send_grpc_ok_frames(respond, vec![encode_grpc_frame(&caps)]);
+        }
         Err(err) => send_upstream_err(respond, err),
     }
 }
@@ -372,15 +485,47 @@ async fn handle_batch_read_blobs(
         return;
     };
     let dom = state.authoritative_domain().await;
-    let mut responses = Vec::with_capacity(req.digests.len());
+    let mut responses = Vec::with_capacity(req.digests.len().min(1024));
+    let mut total_declared_bytes = 0usize;
+    let mut total_response_bytes = 0usize;
     for digest in req.digests {
+        let Ok(declared_size) = usize::try_from(digest.size_bytes) else {
+            send_grpc_error(
+                respond,
+                GRPC_INVALID_ARGUMENT,
+                "negative digest size in BatchReadBlobsRequest",
+            );
+            return;
+        };
+        total_declared_bytes = total_declared_bytes.saturating_add(declared_size);
+        if total_declared_bytes > MAX_BATCH_READ_RESPONSE_BYTES
+            || total_response_bytes.saturating_add(declared_size) > MAX_BATCH_READ_RESPONSE_BYTES
+        {
+            send_grpc_error(
+                respond,
+                GRPC_INVALID_ARGUMENT,
+                "BatchReadBlobs cumulative response exceeds 64 MiB limit",
+            );
+            return;
+        }
         match state.upstream.get_blob(&dom, digest.clone()).await {
-            Ok(Some(bytes)) => responses.push(BatchReadBlobsResponseEntry {
-                digest: Some(digest),
-                data: bytes.to_vec(),
-                compressor: COMPRESSOR_IDENTITY,
-                status: Some(ProtoStatus::ok()),
-            }),
+            Ok(Some(bytes)) => {
+                total_response_bytes = total_response_bytes.saturating_add(bytes.len());
+                if total_response_bytes > MAX_BATCH_READ_RESPONSE_BYTES {
+                    send_grpc_error(
+                        respond,
+                        GRPC_INVALID_ARGUMENT,
+                        "BatchReadBlobs cumulative response exceeds 64 MiB limit",
+                    );
+                    return;
+                }
+                responses.push(BatchReadBlobsResponseEntry {
+                    digest: Some(digest),
+                    data: bytes.to_vec(),
+                    compressor: COMPRESSOR_IDENTITY,
+                    status: Some(ProtoStatus::ok()),
+                });
+            }
             Ok(None) => responses.push(BatchReadBlobsResponseEntry {
                 digest: Some(digest),
                 data: Vec::new(),
@@ -411,6 +556,19 @@ async fn handle_batch_read_blobs(
     );
 }
 
+fn guest_action_cache_digest(sandbox_id: Option<u64>, digest: &ProtoDigest) -> ProtoDigest {
+    let sbx = sandbox_id.map_or_else(|| "host".to_string(), |id| id.to_string());
+    let key = format!(
+        "aos-guest-ac:v1:{sbx}:{}:{}",
+        digest.hash.to_ascii_lowercase(),
+        digest.size_bytes
+    );
+    ProtoDigest {
+        hash: hex::encode(Sha256::digest(key.as_bytes())),
+        size_bytes: digest.size_bytes,
+    }
+}
+
 async fn handle_get_action_result(
     state: &ReapiGrpcState,
     frame: &[u8],
@@ -428,9 +586,24 @@ async fn handle_get_action_result(
         send_grpc_error(respond, GRPC_INVALID_ARGUMENT, "missing action_digest");
         return;
     };
-    let dom = state.authoritative_domain().await;
-    match state.upstream.get_action_result_raw(&dom, digest).await {
+    let (dom, sandbox_id) = {
+        let scope = state.scope.read().await;
+        (scope.domain.clone(), scope.parent_sandbox_id)
+    };
+    match state
+        .upstream
+        .get_action_result_raw(&dom, digest.clone())
+        .await
+    {
         Ok(Some(raw)) => send_grpc_ok_frames(respond, vec![encode_raw_grpc_frame(&raw)]),
+        Ok(None) if state.allow_guest_action_cache_write => {
+            let namespaced = guest_action_cache_digest(sandbox_id, &digest);
+            match state.upstream.get_action_result_raw(&dom, namespaced).await {
+                Ok(Some(raw)) => send_grpc_ok_frames(respond, vec![encode_raw_grpc_frame(&raw)]),
+                Ok(None) => send_grpc_error(respond, GRPC_NOT_FOUND, "action result not found"),
+                Err(err) => send_upstream_err(respond, err),
+            }
+        }
         Ok(None) => send_grpc_error(respond, GRPC_NOT_FOUND, "action result not found"),
         Err(err) => send_upstream_err(respond, err),
     }
@@ -441,6 +614,14 @@ async fn handle_update_action_result(
     frame: &[u8],
     respond: &mut SendResponse<Bytes>,
 ) {
+    if !state.allow_guest_action_cache_write {
+        send_grpc_error(
+            respond,
+            GRPC_PERMISSION_DENIED,
+            "direct guest ActionCache writes are disabled; use Execution/Execute",
+        );
+        return;
+    }
     let Ok(req) = RawUpdateActionResultRequest::decode(frame) else {
         send_grpc_error(
             respond,
@@ -453,10 +634,17 @@ async fn handle_update_action_result(
         send_grpc_error(respond, GRPC_INVALID_ARGUMENT, "missing action_digest");
         return;
     };
-    let dom = state.authoritative_domain().await;
+    let (dom, sandbox_id) = {
+        let scope = state.scope.read().await;
+        (scope.domain.clone(), scope.parent_sandbox_id)
+    };
+    // Namespace guest-written digests so they can never collide with
+    // broker-verified `Execution/Execute` results or `aos-nix-binding:v1:*`
+    // provenance records (H7).
+    let namespaced = guest_action_cache_digest(sandbox_id, &digest);
     match state
         .upstream
-        .update_action_result_raw(&dom, digest, req.action_result)
+        .update_action_result_raw(&dom, namespaced, req.action_result)
         .await
     {
         Ok(raw) => send_grpc_ok_frames(respond, vec![encode_raw_grpc_frame(&raw)]),
@@ -477,6 +665,14 @@ async fn handle_bytestream_read(
         );
         return;
     };
+    if req.read_offset < 0 || req.read_limit < 0 {
+        send_grpc_error(
+            respond,
+            GRPC_INVALID_ARGUMENT,
+            "ByteStream ReadRequest read_offset and read_limit must be non-negative",
+        );
+        return;
+    }
     let Some(digest) = parse_bytestream_blob_resource(&req.resource_name) else {
         send_grpc_error(
             respond,
@@ -489,7 +685,7 @@ async fn handle_bytestream_read(
     match state.upstream.get_blob(&dom, digest).await {
         Ok(Some(bytes)) => {
             let start = usize::try_from(req.read_offset)
-                .unwrap_or(0)
+                .unwrap_or(bytes.len())
                 .min(bytes.len());
             let end = if req.read_limit > 0 {
                 start
@@ -520,9 +716,20 @@ async fn handle_bytestream_write(
     frames: &[&[u8]],
     respond: &mut SendResponse<Bytes>,
 ) {
-    let mut resource_name = String::new();
+    let mut resource_name: Option<String> = None;
     let mut data = Vec::new();
+    let mut expected_offset: i64 = 0;
+    let mut finished = false;
+
     for f in frames {
+        if finished {
+            send_grpc_error(
+                respond,
+                GRPC_INVALID_ARGUMENT,
+                "ByteStream Write frame received after finish_write=true",
+            );
+            return;
+        }
         let Ok(req) = WriteRequest::decode(*f) else {
             send_grpc_error(
                 respond,
@@ -531,12 +738,77 @@ async fn handle_bytestream_write(
             );
             return;
         };
-        if resource_name.is_empty() && !req.resource_name.is_empty() {
-            resource_name = req.resource_name;
+        match (&resource_name, req.resource_name.is_empty()) {
+            (None, true) => {
+                send_grpc_error(
+                    respond,
+                    GRPC_INVALID_ARGUMENT,
+                    "first ByteStream WriteRequest must set resource_name",
+                );
+                return;
+            }
+            (None, false) => {
+                resource_name = Some(req.resource_name);
+            }
+            (Some(existing), false) if existing != &req.resource_name => {
+                send_grpc_error(
+                    respond,
+                    GRPC_INVALID_ARGUMENT,
+                    "ByteStream WriteRequest resource_name changed mid-stream",
+                );
+                return;
+            }
+            (Some(_), _) => {}
         }
+        if req.write_offset != expected_offset {
+            send_grpc_error(
+                respond,
+                GRPC_INVALID_ARGUMENT,
+                "ByteStream WriteRequest write_offset is non-monotonic or out of sequence",
+            );
+            return;
+        }
+        if data.len().saturating_add(req.data.len()) > MAX_GRPC_BODY_BYTES {
+            send_grpc_error(
+                respond,
+                GRPC_INVALID_ARGUMENT,
+                "ByteStream Write payload exceeds 64 MiB limit",
+            );
+            return;
+        }
+        let Some(chunk_len_i64) = i64::try_from(req.data.len()).ok() else {
+            send_grpc_error(respond, GRPC_INVALID_ARGUMENT, "chunk length overflow");
+            return;
+        };
+        let Some(next_offset) = expected_offset.checked_add(chunk_len_i64) else {
+            send_grpc_error(respond, GRPC_INVALID_ARGUMENT, "write_offset overflow");
+            return;
+        };
+        expected_offset = next_offset;
         data.extend_from_slice(&req.data);
+        if req.finish_write {
+            finished = true;
+        }
     }
-    let Some(digest) = parse_bytestream_blob_resource(&resource_name) else {
+
+    if !finished {
+        send_grpc_error(
+            respond,
+            GRPC_INVALID_ARGUMENT,
+            "ByteStream Write stream ended without finish_write=true",
+        );
+        return;
+    }
+
+    let Some(res_name) = resource_name else {
+        send_grpc_error(
+            respond,
+            GRPC_INVALID_ARGUMENT,
+            "missing ByteStream upload resource_name",
+        );
+        return;
+    };
+    let Some(digest) = parse_bytestream_blob_resource(&res_name) else {
         send_grpc_error(
             respond,
             GRPC_INVALID_ARGUMENT,
@@ -545,6 +817,14 @@ async fn handle_bytestream_write(
         return;
     };
     let committed_size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+    if digest.size_bytes != committed_size {
+        send_grpc_error(
+            respond,
+            GRPC_INVALID_ARGUMENT,
+            "ByteStream Write committed size does not match resource_name digest size",
+        );
+        return;
+    }
     let dom = state.authoritative_domain().await;
     match state
         .upstream
@@ -620,6 +900,7 @@ async fn handle_execute(state: &ReapiGrpcState, frame: &[u8], respond: &mut Send
     };
 
     let mut input_files = BTreeMap::new();
+    let mut budget = InputTreeBudget::default();
     if let Some(root_digest) = action_proto.input_root_digest
         && let Err((code, msg)) = load_directory_tree(
             state.upstream.as_ref(),
@@ -627,6 +908,7 @@ async fn handle_execute(state: &ReapiGrpcState, frame: &[u8], respond: &mut Send
             root_digest,
             "",
             0,
+            &mut budget,
             &mut input_files,
         )
         .await
@@ -661,7 +943,11 @@ async fn handle_execute(state: &ReapiGrpcState, frame: &[u8], respond: &mut Send
 
     // 2. Dispatch through `ReapiExecutionBroker` (verifies every `**/closure.json`
     //    against shared `BuildScope`, enforces taint, plans offline ephemeral child).
-    let op_rec = state.exec_broker.submit_operation(reapi_action).await;
+    let skip_cache = req.skip_cache_lookup || action_proto.do_not_cache;
+    let op_rec = state
+        .exec_broker
+        .submit_operation_with_options(reapi_action, skip_cache)
+        .await;
 
     let proto_op = match op_rec.state {
         OperationState::Completed(res) => {
@@ -755,11 +1041,15 @@ async fn handle_execute(state: &ReapiGrpcState, frame: &[u8], respond: &mut Send
         },
     };
 
+    let op_weight = proto_op
+        .encoded_len()
+        .saturating_add(op_rec.name.len())
+        .saturating_add(64);
     state
         .operations
         .write()
         .await
-        .insert(op_rec.name, proto_op.clone());
+        .insert(op_rec.name, proto_op.clone(), op_weight);
     send_grpc_ok_frames(respond, vec![encode_grpc_frame(&proto_op)]);
 }
 
@@ -861,11 +1151,13 @@ async fn handle_fetch_blob(
             scope.allow_fod_network,
         )
     };
+    let parent_network = state.effective_parent_network();
+    let effective_allow_fod = allow_fod_network && !parent_network.is_offline();
     let ctx = FetchRequestContext {
         sandbox_id,
         disclosure_domain: domain.clone(),
-        network: state.effective_parent_network(),
-        allow_fetch_network: allow_fod_network,
+        network: parent_network,
+        allow_fetch_network: effective_allow_fod,
     };
 
     let reply = match proxy
@@ -924,19 +1216,41 @@ async fn handle_fetch_blob(
     send_grpc_ok_frames(respond, vec![encode_grpc_frame(&resp)]);
 }
 
+#[derive(Default)]
+struct InputTreeBudget {
+    files: usize,
+    dirs: usize,
+    total_bytes: usize,
+}
+
+fn valid_dir_entry_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
+type LoadTreeFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), (i32, String)>> + Send + 'a>>;
+
 fn load_directory_tree<'a>(
     upstream: &'a dyn ReapiUpstreamClient,
     domain: &'a str,
     digest: ProtoDigest,
     prefix: &'a str,
     depth: usize,
+    budget: &'a mut InputTreeBudget,
     out: &'a mut BTreeMap<String, Vec<u8>>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), (i32, String)>> + Send + 'a>> {
+) -> LoadTreeFuture<'a> {
     Box::pin(async move {
         if depth > MAX_INPUT_TREE_DEPTH {
             return Err((
                 GRPC_INVALID_ARGUMENT,
                 "input directory tree exceeds depth limit".to_string(),
+            ));
+        }
+        budget.dirs = budget.dirs.saturating_add(1);
+        if budget.dirs > MAX_INPUT_DIRS {
+            return Err((
+                GRPC_INVALID_ARGUMENT,
+                format!("input directory tree exceeds maximum directory count ({MAX_INPUT_DIRS})"),
             ));
         }
         let Some(raw) = upstream
@@ -956,6 +1270,19 @@ fn load_directory_tree<'a>(
             .map_err(|e| (GRPC_INVALID_ARGUMENT, format!("decode Directory: {e}")))?;
 
         for f in dir.files {
+            if !valid_dir_entry_name(&f.name) {
+                return Err((
+                    GRPC_INVALID_ARGUMENT,
+                    format!("invalid file name `{}` in input Directory", f.name),
+                ));
+            }
+            budget.files = budget.files.saturating_add(1);
+            if budget.files > MAX_INPUT_FILES {
+                return Err((
+                    GRPC_INVALID_ARGUMENT,
+                    format!("input directory tree exceeds maximum file count ({MAX_INPUT_FILES})"),
+                ));
+            }
             let rel = if prefix.is_empty() {
                 f.name
             } else {
@@ -967,6 +1294,18 @@ fn load_directory_tree<'a>(
                     format!("file `{rel}` missing digest"),
                 ));
             };
+            let Ok(declared_len) = usize::try_from(fd.size_bytes) else {
+                return Err((
+                    GRPC_INVALID_ARGUMENT,
+                    format!("file `{rel}` has negative size"),
+                ));
+            };
+            if budget.total_bytes.saturating_add(declared_len) > MAX_INPUT_TOTAL_BYTES {
+                return Err((
+                    GRPC_INVALID_ARGUMENT,
+                    "input directory tree exceeds 128 MiB cumulative byte budget".to_string(),
+                ));
+            }
             let Some(bytes) = upstream.get_blob(domain, fd).await.map_err(|e| match e {
                 ReapiUpstreamError::Grpc { code, message } => (code, message),
                 ReapiUpstreamError::Transport(m) => (GRPC_INTERNAL, m),
@@ -977,10 +1316,26 @@ fn load_directory_tree<'a>(
                     format!("input file `{rel}` missing from CAS"),
                 ));
             };
+            budget.total_bytes = budget.total_bytes.saturating_add(bytes.len());
+            if budget.total_bytes > MAX_INPUT_TOTAL_BYTES {
+                return Err((
+                    GRPC_INVALID_ARGUMENT,
+                    "input directory tree exceeds 128 MiB cumulative byte budget".to_string(),
+                ));
+            }
             out.insert(rel, bytes.to_vec());
         }
 
         for sub in dir.directories {
+            if !valid_dir_entry_name(&sub.name) {
+                return Err((
+                    GRPC_INVALID_ARGUMENT,
+                    format!(
+                        "invalid subdirectory name `{}` in input Directory",
+                        sub.name
+                    ),
+                ));
+            }
             let rel = if prefix.is_empty() {
                 sub.name
             } else {
@@ -992,7 +1347,7 @@ fn load_directory_tree<'a>(
                     format!("subdir `{rel}` missing digest"),
                 ));
             };
-            load_directory_tree(upstream, domain, dd, &rel, depth + 1, out).await?;
+            load_directory_tree(upstream, domain, dd, &rel, depth + 1, budget, out).await?;
         }
         Ok(())
     })

@@ -27,7 +27,8 @@
 //!   inputs, and a build reading `private/<name>` inputs can never produce a
 //!   `public` output.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use aos_sandbox_core::spec::{valid_store_path, valid_terrane_domain};
 use serde::{Deserialize, Serialize};
@@ -138,6 +139,169 @@ pub fn domain_join(lhs: &str, rhs: &str) -> Result<String, ScopeError> {
         left: lhs.to_string(),
         right: rhs.to_string(),
     })
+}
+
+/// Returns the deterministic, collision-free on-disk directory slug under
+/// `/var/lib/aos-sandbox/.broker-store/` for `domain`.
+///
+/// - `"public"` maps to `"public"`.
+/// - `"private/<name>"` maps to `"private-<64-hex-blake3>"` computed over the
+///   canonical domain string so distinct private names (such as `private/a-b`
+///   and `private/a_b`) can never collide on disk.
+///
+/// # Errors
+///
+/// Returns [`ScopeError::InvalidDomain`] if `domain` fails [`validate_domain`].
+pub fn domain_store_slug(domain: &str) -> Result<String, ScopeError> {
+    validate_domain(domain)?;
+    if domain == "public" {
+        return Ok("public".to_string());
+    }
+    let digest = blake3::hash(domain.as_bytes());
+    Ok(format!("private-{}", hex::encode(digest.as_bytes())))
+}
+
+/// Inclusive-start host UID range `[first, first + span)` authorized to connect
+/// to a per-sandbox `aos-build-broker` Unix domain socket via `SO_PEERCRED`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UidRange {
+    /// First mapped host UID (`uid_base + slot * 65536`).
+    pub first: u32,
+    /// Number of consecutive UIDs owned by the sandbox user namespace.
+    pub span: u32,
+}
+
+impl UidRange {
+    /// Parses a `<first>:<span` CLI specification into a validated [`UidRange`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the syntax is invalid, `span == 0`, or
+    /// `first + span` overflows `u32::MAX` beyond the valid UID space.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let Some((first_s, span_s)) = raw.split_once(':') else {
+            return Err(format!(
+                "invalid UID range `{raw}`: expected `<first>:<span` (e.g. `100000:65536`)"
+            ));
+        };
+        let first = first_s
+            .parse::<u32>()
+            .map_err(|e| format!("invalid UID range start `{first_s}`: {e}"))?;
+        let span = span_s
+            .parse::<u32>()
+            .map_err(|e| format!("invalid UID range span `{span_s}`: {e}"))?;
+        if span == 0 {
+            return Err("UID range span must be > 0".to_string());
+        }
+        if u64::from(first) + u64::from(span) > u64::from(u32::MAX) + 1 {
+            return Err(format!("UID range `{raw}` overflows 32-bit UID space"));
+        }
+        Ok(Self { first, span })
+    }
+
+    /// Returns `true` when `uid` lies within `[self.first, self.first + self.span)`.
+    #[must_use]
+    pub const fn contains(&self, uid: u32) -> bool {
+        let u = uid as u64;
+        let lo = self.first as u64;
+        let hi = lo + (self.span as u64);
+        u >= lo && u < hi
+    }
+}
+
+/// Bounded in-memory FIFO map enforcing both maximum entry count and maximum
+/// cumulative byte weight to prevent swapless-host OOM under adversarial load.
+#[derive(Debug, Clone)]
+pub struct BoundedMap<K, V> {
+    entries: BTreeMap<K, (V, usize)>,
+    order: VecDeque<K>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<K: Ord + Clone, V> BoundedMap<K, V> {
+    /// Creates an empty [`BoundedMap`] capped at `max_entries` items and
+    /// `max_bytes` total weighted bytes.
+    #[must_use]
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+        }
+    }
+
+    /// Looks up a reference to the value stored under `key`.
+    #[must_use]
+    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.entries.get(key).map(|(v, _)| v)
+    }
+
+    /// Returns `true` when `key` is currently present in the map.
+    #[must_use]
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        self.entries.contains_key(key)
+    }
+
+    /// Returns the current number of stored entries.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when the map holds zero entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the current tracked byte weight of all stored entries.
+    #[must_use]
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Inserts `(key, value)` with byte `weight`, evicting oldest entries in
+    /// FIFO order until both entry count and byte weight budgets hold.
+    ///
+    /// If `weight` alone exceeds `max_bytes`, the entry is not stored (and any
+    /// previous value for `key` is removed) so the map never breaches its cap.
+    pub fn insert(&mut self, key: K, value: V, weight: usize) {
+        if let Some((_, old_weight)) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_weight);
+            self.order.retain(|existing| existing != &key);
+        }
+
+        if weight > self.max_bytes {
+            return;
+        }
+
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(weight) > self.max_bytes
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, evicted_weight)) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted_weight);
+            }
+        }
+
+        self.total_bytes = self.total_bytes.saturating_add(weight);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (value, weight));
+    }
 }
 
 /// Metadata for a store path produced or uploaded inside the current broker
@@ -529,5 +693,59 @@ mod tests {
             pub_scope.compute_output_taint(&[PATH_PRIV_A.to_string()]),
             Err(ScopeError::DomainEscalation { .. })
         ));
+    }
+
+    #[test]
+    fn domain_store_slug_is_deterministic_and_collision_free() {
+        assert_eq!(domain_store_slug("public").unwrap(), "public");
+        let slug_dash = domain_store_slug("private/a-b").unwrap();
+        let slug_under = domain_store_slug("private/a_b").unwrap();
+        assert!(slug_dash.starts_with("private-"));
+        assert!(slug_under.starts_with("private-"));
+        assert_ne!(slug_dash, slug_under);
+        assert_eq!(slug_dash, domain_store_slug("private/a-b").unwrap());
+        assert!(domain_store_slug("private/public").is_err());
+        assert!(domain_store_slug("../escape").is_err());
+    }
+
+    #[test]
+    fn uid_range_parses_and_checks_boundaries() {
+        let range = UidRange::parse("100000:65536").unwrap();
+        assert!(!range.contains(0));
+        assert!(!range.contains(99_999));
+        assert!(range.contains(100_000));
+        assert!(range.contains(165_535));
+        assert!(!range.contains(165_536));
+
+        assert!(UidRange::parse("100000:0").is_err());
+        assert!(UidRange::parse("100000").is_err());
+        assert!(UidRange::parse("4294967290:100").is_err());
+    }
+
+    #[test]
+    fn bounded_map_evicts_by_count_and_bytes() {
+        let mut map = BoundedMap::new(2, 100);
+        map.insert("a".to_string(), 1usize, 40);
+        map.insert("b".to_string(), 2usize, 40);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.total_bytes(), 80);
+
+        // Inserting a third entry evicts oldest ("a").
+        map.insert("c".to_string(), 3usize, 40);
+        assert_eq!(map.len(), 2);
+        assert!(map.get(&"a".to_string()).is_none());
+        assert_eq!(map.get(&"b".to_string()), Some(&2));
+        assert_eq!(map.get(&"c".to_string()), Some(&3));
+
+        // Byte budget eviction: inserting 70 bytes evicts "b" (40) leaving 40+70>100 -> evicts "c" too.
+        map.insert("d".to_string(), 4usize, 70);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&"d".to_string()), Some(&4));
+        assert_eq!(map.total_bytes(), 70);
+
+        // Single entry larger than max_bytes is dropped rather than breaching the cap.
+        map.insert("huge".to_string(), 5usize, 101);
+        assert!(map.get(&"huge".to_string()).is_none());
+        assert_eq!(map.total_bytes(), 70);
     }
 }

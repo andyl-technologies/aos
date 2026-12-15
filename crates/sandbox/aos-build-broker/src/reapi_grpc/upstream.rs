@@ -236,6 +236,112 @@ impl H2UnixReapiClient {
         }
     }
 
+    async fn call_stream_bytestream_write(
+        &self,
+        resource: &str,
+        data: &Bytes,
+    ) -> Result<(i32, String, Vec<u8>), ReapiUpstreamError> {
+        const CHUNK_SIZE: usize = 256 * 1024;
+
+        let stream = UnixStream::connect(&self.socket_path).await.map_err(|e| {
+            ReapiUpstreamError::Transport(format!("connect {}: {e}", self.socket_path.display()))
+        })?;
+        let (mut send_req, conn) = h2::client::handshake(stream)
+            .await
+            .map_err(|e| ReapiUpstreamError::Transport(format!("h2 handshake: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri("http://localhost/google.bytestream.ByteStream/Write")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .map_err(|e| ReapiUpstreamError::Transport(format!("build h2 request: {e}")))?;
+
+        let (resp_fut, mut send_stream) = send_req
+            .send_request(req, false)
+            .map_err(|e| ReapiUpstreamError::Transport(format!("send h2 headers: {e}")))?;
+
+        // Stream one 256 KiB WriteRequest gRPC frame at a time under `h2`
+        // flow control (`poll_capacity`) without pre-allocating all frames.
+        let mut offset = 0usize;
+        loop {
+            let end = (offset + CHUNK_SIZE).min(data.len());
+            let finish = end == data.len();
+            let msg = WriteRequest {
+                resource_name: if offset == 0 {
+                    resource.to_string()
+                } else {
+                    String::new()
+                },
+                write_offset: i64::try_from(offset).unwrap_or(i64::MAX),
+                finish_write: finish,
+                data: data[offset..end].to_vec(),
+            };
+            let mut frame = Bytes::from(encode_grpc_frame(&msg));
+            while !frame.is_empty() {
+                send_stream.reserve_capacity(frame.len());
+                let cap = std::future::poll_fn(|cx| send_stream.poll_capacity(cx))
+                    .await
+                    .ok_or_else(|| {
+                        ReapiUpstreamError::Transport("h2 send stream closed".to_string())
+                    })?
+                    .map_err(|e| ReapiUpstreamError::Transport(format!("h2 poll_capacity: {e}")))?;
+                let piece = frame.split_to(cap.min(frame.len()));
+                let is_eos = finish && frame.is_empty();
+                send_stream
+                    .send_data(piece, is_eos)
+                    .map_err(|e| ReapiUpstreamError::Transport(format!("send h2 chunk: {e}")))?;
+            }
+            if finish {
+                break;
+            }
+            offset = end;
+        }
+
+        let resp = resp_fut
+            .await
+            .map_err(|e| ReapiUpstreamError::Transport(format!("await h2 response: {e}")))?;
+
+        let mut grpc_status = resp
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<i32>().ok());
+        let mut grpc_message = resp
+            .headers()
+            .get("grpc-message")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+
+        let mut body = resp.into_body();
+        let mut raw = Vec::new();
+        while let Some(chunk_res) = body.data().await {
+            let chunk = chunk_res
+                .map_err(|e| ReapiUpstreamError::Transport(format!("read h2 body: {e}")))?;
+            let _ = body.flow_control().release_capacity(chunk.len());
+            raw.extend_from_slice(&chunk);
+        }
+        if let Ok(Some(trailers)) = body.trailers().await {
+            if let Some(st) = trailers
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<i32>().ok())
+            {
+                grpc_status = Some(st);
+            }
+            if let Some(msg) = trailers.get("grpc-message").and_then(|v| v.to_str().ok()) {
+                grpc_message = msg.to_string();
+            }
+        }
+
+        Ok((grpc_status.unwrap_or(GRPC_OK), grpc_message, raw))
+    }
+
     async fn call_unary(
         &self,
         path: &str,
@@ -413,7 +519,8 @@ impl ReapiUpstreamClient for H2UnixReapiClient {
                 return Ok(());
             }
 
-            // Large blobs stream via ByteStream/Write.
+            // Large blobs stream chunk-by-chunk via ByteStream/Write under `h2`
+            // flow control without pre-allocating all gRPC frames in memory (H8).
             let resource = if inst.is_empty() {
                 format!(
                     "uploads/aos-broker/blobs/{}/{}",
@@ -425,28 +532,7 @@ impl ReapiUpstreamClient for H2UnixReapiClient {
                     digest.hash, digest.size_bytes
                 )
             };
-            let mut framed = Vec::new();
-            let chunk_size = 256 * 1024;
-            let mut offset = 0usize;
-            while offset < data.len() {
-                let end = (offset + chunk_size).min(data.len());
-                let finish = end == data.len();
-                let msg = WriteRequest {
-                    resource_name: if offset == 0 {
-                        resource.clone()
-                    } else {
-                        String::new()
-                    },
-                    write_offset: offset as i64,
-                    finish_write: finish,
-                    data: data[offset..end].to_vec(),
-                };
-                framed.extend_from_slice(&encode_grpc_frame(&msg));
-                offset = end;
-            }
-            let (code, msg, raw) = self
-                .call_unary("/google.bytestream.ByteStream/Write", framed)
-                .await?;
+            let (code, msg, raw) = self.call_stream_bytestream_write(&resource, &data).await?;
             if code != GRPC_OK {
                 return Err(ReapiUpstreamError::Grpc { code, message: msg });
             }
