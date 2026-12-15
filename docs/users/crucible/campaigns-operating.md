@@ -266,7 +266,12 @@ the active exhaustive policy and takes no `--command` or `--proposals`.
 `choices` pages the discovered choice opportunities of a snapshot,
 `choice-object --kind declaration|domain` inspects what one opportunity
 names, and `request-attempts` reads the execution bases admitted for one
-branch request.
+branch request. When a matching post-boot (`setup-complete`) template or
+promoted decision-point (`NextChoice`) anchor is retained, the executor
+realizes new branch attempts via copy-on-write hot-forking instead of cold
+boot, falling back transparently to exact restore or cold replay with
+bit-identical results; see
+[Hot-fork acceleration](campaigns.md#hot-fork-acceleration).
 
 ### Capture and continue a completed attempt
 

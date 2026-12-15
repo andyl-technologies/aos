@@ -187,6 +187,7 @@ schema tests.
 | Exact checkpoint | Whole-world QEMU state, adapter state, scheduler state, signal state, and authenticated dependencies. | Packaged save/resume and public API. |
 | Reproduction artifact | Scenario, schedule, evidence, backend identity, critical payloads, and optional effect/signal material. | Packaged replay and triage. |
 | Search frontier | Stable alternate choices reachable from an execution prefix. | Packaged bounded search and public API. |
+| Hot-fork acceleration | Post-boot (`setup-complete`) template worlds and promoted decision-point (`NextChoice`) anchors in `HotForkAnchorCatalog` with transparent fallback to cold replay. | Packaged non-root local `search` and campaign daemon deployments; bit-identical to cold replay. See [Hot-fork acceleration](campaigns.md#hot-fork-acceleration). |
 | Scenario family/corpus | Deterministic campaign inputs, coverage, findings, and lineage. | Packaged local fuzzing; fleet orchestration is API/certification-only. |
 | Debug branch | Read-only canonical inspection or explicit non-canonical mutable descendant. | Packaged locally via ephemeral QEMU + gateway (`debug <ARTIFACT\|SAVEPOINT>`) and over daemon (`debug --session`). |
 | Semantic deduplication (`--abstract-dedup`) | `soft` (deprioritize revisited abstract keys without pruning concrete states) or `hard` (prune revisited abstract keys). | Packaged via `--abstract-dedup <soft\|hard>` with guidance-capable formal oracles. See [Exploration](exploration.md#semantic-deduplication-and-formal-oracles). |
@@ -195,7 +196,7 @@ schema tests.
 
 | Surface | Authority | Status | Documentation |
 |---|---|---|---|
-| Built-in Lean 4 live models (`--formal-model`) | `bin/crucible-model` (15 stateful models) | Packaged on local `run`, `replay`, `debug`, `campaign replay`, `campaign debug` (rejected with `--daemon`). | [Formal verification](formal-verification.md#built-in-lean-4-models), [Reference](reference-cli.md#formal-oracle-options) |
+| Built-in Lean 4 live models (`--formal-model`) | `bin/crucible-model` (15 stateful models) | Packaged on local `run`, `search`, `replay`, `debug`, `campaign replay`, `campaign debug` (rejected with `--daemon`). | [Formal verification](formal-verification.md#built-in-lean-4-models), [Reference](reference-cli.md#formal-oracle-options) |
 | External workload oracles (`--workload-oracle`) | `crucible.formal-oracle.v1`, `bin/spatial-pacing-oracle`, `share/crucible/formal` (`Crucible.Workload`) | Packaged Lean 4 SDK and language-agnostic stdin/stdout protocol (`ndjson` and `binary-v1`). | [Formal verification](formal-verification.md#writing-a-custom-workload-oracle) |
 | Formal trace bus & enforcement | `--trace-profile`, `--trace-enable`, `--trace-disable`, `--oracle-mode`, `--oracle-encoding` | Packaged; pure observer bus (14 channels, fail-closed capability validation). | [Formal verification](formal-verification.md#attaching-live-oracles) |
 | Offline differential verifiers | `crucible-model diff-run`, `diff-campaign`, `check-trace`, `replay` | Packaged; runs in userspace with zero host cgroup/quota/root provisioning. | [Formal verification](formal-verification.md#offline-verification-with-crucible-model) |

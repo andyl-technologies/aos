@@ -25,16 +25,18 @@ Use Crucible's formal tooling in three situations:
 
 1. **Live invariant checking** — attach built-in engine models
    (`--formal-model`) or application oracles (`--workload-oracle`) to local
-   `run`, `replay`, `debug`, `campaign replay`, and `campaign debug`
+   `run`, `search`, `replay`, `debug`, `campaign replay`, and `campaign debug`
    invocations to catch protocol, scheduler, storage, or workload violations at
    the exact violating quantum.
 2. **Zero-provisioning offline auditing** — run `crucible-model diff-run`,
    `diff-campaign`, `check-trace`, and `replay` on recorded tapes, traces, and
    campaign stores with no root privileges, cgroup/quota provisioning, or
    campaign-executor deployment.
-3. **Guided exploration and semantic deduplication** — pair a guidance-capable
-   oracle with `--abstract-dedup` (`soft` or `hard`) to prioritize invariant
-   cliffs and deduplicate equivalent abstract states.
+3. **Guided exploration and semantic deduplication** — attach a Lean 4 model of
+   your workload's **intended behavior** (`Crucible.Workload.Guidance`) to
+   `crucible search` with `--abstract-dedup` (`soft` or `hard`) to steer
+   exploration straight toward invariant cliffs, identify high-value hot-fork
+   anchors, and deduplicate equivalent abstract states.
 
 ## Built-in Lean 4 models
 
@@ -66,7 +68,7 @@ machine whose safety theorems are checked by the formal build.
 
 ## Attaching live oracles
 
-Formal oracle flags are accepted on `run`, `replay`, `debug`,
+Formal oracle flags are accepted on `run`, `search`, `replay`, `debug`,
 `campaign replay`, and `campaign debug`. Because `--formal-model` and
 `--workload-oracle` spawn local sidecar processes, combining them with a remote
 `--daemon` target fails closed before execution begins.
@@ -128,6 +130,40 @@ simulation state or consumes RNG entropy.
   exploration reacts to revisited `abstract_state_key` values from a
   guidance-capable oracle; see
   [Semantic deduplication and formal oracles](exploration.md#semantic-deduplication-and-formal-oracles).
+
+### Guiding `search` with a Lean 4 workload model
+
+Instead of exploring schedule branches blindly, a user-provided Lean 4 model of
+**intended behavior** implementing `Crucible.Workload.Guidance` turns
+`crucible search --strategy guided` into directed invariant hunting:
+
+- `abstract_state_key` collapses concretely different traces that represent the
+  same intended workload state so `--abstract-dedup soft` can deprioritize
+  (or `hard` can prune) redundant revisits;
+- signed `margins` measure headroom to each proven invariant boundary so the
+  frontier prioritizes shrinking headroom straight toward invariant cliffs;
+- `fork_interest.recommended_anchor` flags high-value decision points where
+  promoting a [hot-fork anchor](exploration.md#hot-forking-during-search) lets
+  sibling branches fan out directly at the cliff; and
+- `adversarial_seeds` expose deterministic observation prefixes that drive the
+  workload directly onto those high-interest boundaries.
+
+```sh
+./result/bin/crucible \
+  --seed 0x2a \
+  search scenario.toml \
+  --strategy guided \
+  --max-depth 64 \
+  --max-states 256 \
+  --on-violation collect \
+  --workload-oracle ./result/bin/spatial-pacing-oracle \
+  --oracle-mode fail-closed \
+  --abstract-dedup soft
+```
+
+Use `--abstract-dedup hard` instead of `soft` when a tight `--max-states`
+budget makes maximizing distinct abstract states more valuable than exploring
+multiple concrete paths per abstract key.
 
 ## Offline verification with `crucible-model`
 
@@ -199,12 +235,21 @@ def main (args : List String) : IO UInt32 :=
     (guidance? := some MyWorkload.guidance)
 ```
 
-Attach the compiled executable to any local run, replay, or debug session:
+Attach the compiled executable to any local `run`, `search`, `replay`, or
+`debug` session:
 
 ```sh
 ./result/bin/crucible run scenario.toml \
   --workload-oracle ./build/my-workload-oracle \
   --oracle-mode break
+
+./result/bin/crucible search scenario.toml \
+  --strategy guided \
+  --max-depth 64 \
+  --max-states 256 \
+  --workload-oracle ./build/my-workload-oracle \
+  --oracle-mode fail-closed \
+  --abstract-dedup soft
 ```
 
 ### Other languages (`crucible.formal-oracle.v1`)
