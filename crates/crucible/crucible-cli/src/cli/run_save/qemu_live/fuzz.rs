@@ -12,6 +12,18 @@ use crucible_daemon::qemu_campaign_lifecycle::{
 mod corpus;
 use corpus::{load_qemu_fuzz_corpus, persist_qemu_fuzz_corpus};
 
+fn resolved_fuzz_run_ceiling_ticks(
+    plan: &FuzzDriverPlan,
+    scenario: &crucible_engine::ScenarioDefForm,
+) -> u64 {
+    plan.max_virtual_time_ticks
+        .unwrap_or_else(|| scenario_run_ceiling_ticks(scenario))
+}
+
+fn resolved_fuzz_quantum_limit(plan: &FuzzDriverPlan) -> u64 {
+    plan.max_quanta.unwrap_or(PRODUCTION_CLI_QUANTUM_BUDGET)
+}
+
 pub(crate) fn run_local_qemu_fuzz_workflow(
     thin_plan: &CliThinWrapperPlan,
     backend_plan: &BackendSelectionPlan,
@@ -27,20 +39,19 @@ pub(crate) fn run_local_qemu_fuzz_workflow(
         std::sync::Arc::new(crucible_engine::LocalDagStore::new(plan.store_root.clone()));
     let deployment =
         resolve_cli_attempt_deployment(plan.campaign_deployment.as_deref(), &plan.artifact_dir)?;
+    let quantum_limit = resolved_fuzz_quantum_limit(plan);
     let config = crucible_daemon::with_production_qemu_coverage(
         production_qemu_lifecycle_config(backend, &plan.guest_assets, &deployment.run_state_root)?,
         true,
     )
-    .with_run_ceiling_ticks(LIVE_FUZZ_RUN_CEILING_TICKS)
-    .with_quantum_budget(LIVE_FUZZ_QUANTUM_LIMIT)
+    .with_quantum_budget(quantum_limit)
     .with_world_artifacts(lifecycle_artifacts.clone())
     .with_signal_artifacts(lifecycle_artifacts);
     let verify_determinism_findings = deployment.verify_determinism_findings;
-    if deployment.resources.maximum_execution_quanta() < LIVE_FUZZ_QUANTUM_LIMIT {
+    if deployment.resources.maximum_execution_quanta() < quantum_limit {
         return Err(backend_error(format!(
-            "campaign deployment admits {} execution quanta, below the fuzz requirement of {}",
+            "campaign deployment admits {} execution quanta, below the fuzz requirement of {quantum_limit}",
             deployment.resources.maximum_execution_quanta(),
-            LIVE_FUZZ_QUANTUM_LIMIT,
         )));
     }
     let execution_context = QemuFuzzExecutionContext {
@@ -81,26 +92,22 @@ pub(crate) fn run_local_qemu_fuzz_workflow(
         store_puts,
         property_findings: 0,
         timeout_findings: 0,
+        crash_findings: 0,
     };
     report.property_findings = execution
-        .findings
+        .retained_findings
         .iter()
-        .filter(|finding| {
-            matches!(
-                finding.failure,
-                crucible_model::FailureClusterReportFailure::Property(_)
-            )
-        })
+        .filter(|retained| retained.status == BackendCommandStatus::Failed)
         .count();
     report.timeout_findings = execution
-        .findings
+        .retained_findings
         .iter()
-        .filter(|finding| {
-            matches!(
-                finding.failure,
-                crucible_model::FailureClusterReportFailure::Timeout(_)
-            )
-        })
+        .filter(|retained| retained.status == BackendCommandStatus::Timeout)
+        .count();
+    report.crash_findings = execution
+        .retained_findings
+        .iter()
+        .filter(|retained| retained.status == BackendCommandStatus::Crashed)
         .count();
     let mut outcome = backend_command_outcome(thin_plan, backend_plan, ergonomics_plan);
     apply_fuzz_execution_report(&mut outcome, plan, &report);
@@ -141,13 +148,21 @@ pub(crate) fn run_local_qemu_fuzz_workflow(
             ),
         });
     }
+    let mut findings = Vec::with_capacity(execution.retained_findings.len());
+    let mut reproduction_artifacts = Vec::with_capacity(execution.retained_findings.len());
+    for retained in execution.retained_findings {
+        if let Some(evidence) = retained.evidence {
+            findings.push(evidence);
+        }
+        reproduction_artifacts.push(retained.reproduction);
+    }
     attach_qemu_findings_outputs(
         &mut outcome,
         &plan.store_root,
         &plan.artifact_dir,
         plan.findings_out.as_deref(),
-        execution.findings,
-        execution.reproduction_artifacts,
+        findings,
+        reproduction_artifacts,
     )?;
     append_qemu_control_plane_execution_proof(&mut outcome, backend, "fuzz-live-campaign");
     Ok(outcome)
@@ -161,8 +176,15 @@ struct QemuFuzzExecution {
     replay_oracle_validations: u64,
     new_coverage: usize,
     campaigns: Vec<QemuFuzzCampaignRecord>,
-    findings: Vec<TriageFindingEvidence>,
-    reproduction_artifacts: Vec<Vec<u8>>,
+    retained_findings: Vec<QemuFuzzRetainedFinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct QemuFuzzRetainedFinding {
+    finding: crucible_engine::FindingReproductionArtifact,
+    status: BackendCommandStatus,
+    evidence: Option<TriageFindingEvidence>,
+    reproduction: Vec<u8>,
 }
 
 struct LiveFuzzCorpusCandidate {
@@ -211,16 +233,21 @@ fn qemu_build_id(backend_plan: &BackendSelectionPlan) -> Result<String, CliError
 
 fn qemu_fuzz_campaign_status(
     campaign: &GuardedDefaultCampaignRun,
+    configured_quantum_limit: u64,
 ) -> Result<(BackendCommandStatus, OutcomeKind, bool), CliError> {
-    qemu_fuzz_stop_status(campaign.terminal().observation().stop())
+    qemu_fuzz_stop_status(
+        campaign.terminal().observation().stop(),
+        configured_quantum_limit,
+    )
 }
 
 fn qemu_fuzz_stop_status(
     stop: &StopOutcome,
+    configured_quantum_limit: u64,
 ) -> Result<(BackendCommandStatus, OutcomeKind, bool), CliError> {
     match stop {
         StopOutcome::Reached(StopCondition::NextChoiceOrExecutionQuanta { execution_quanta })
-            if *execution_quanta == LIVE_FUZZ_QUANTUM_LIMIT =>
+            if *execution_quanta == configured_quantum_limit =>
         {
             Ok((BackendCommandStatus::Passed, OutcomeKind::Passed, true))
         }
@@ -461,12 +488,25 @@ fn execute_qemu_fuzz_iterations(
         corpus_candidates: previous_corpus,
         ..QemuFuzzExecution::default()
     };
+    let quantum_limit = resolved_fuzz_quantum_limit(context.plan);
     for sequence in 0..context.plan.config.iterations {
         let (sample_index, pinned, energy) = family
             .sample_coverage_guided(context.plan.config, sequence, &guidance)
             .map_err(|error| backend_error(format!("sample QEMU fuzz family: {error}")))?;
         let form = pinned.into_form();
-        let run_plan = qemu_fuzz_iteration_plan(sequence, form.clone());
+        let run_ceiling_ticks = resolved_fuzz_run_ceiling_ticks(context.plan, &form);
+        let iteration_config = context
+            .config
+            .clone()
+            .with_run_ceiling_ticks(run_ceiling_ticks)
+            .with_quantum_budget(quantum_limit);
+        let run_plan = qemu_fuzz_iteration_plan(
+            sequence,
+            form.clone(),
+            context.plan.max_virtual_time.clone(),
+            context.plan.max_virtual_time_ticks,
+            quantum_limit,
+        );
         let parent = select_qemu_fuzz_parent(
             &execution.corpus_candidates,
             &form,
@@ -480,14 +520,14 @@ fn execute_qemu_fuzz_iterations(
             true,
             GuardedCampaignExplorationStrategy::CoverageGuided,
         )
-        .and_then(|exploration| exploration.with_execution_quanta_timeout(LIVE_FUZZ_QUANTUM_LIMIT))
+        .and_then(|exploration| exploration.with_execution_quanta_timeout(quantum_limit))
         .map_err(|error| backend_error(format!("build QEMU fuzz exploration: {error}")))?;
         let request = GuardedDefaultCampaignRunRequest::new(
             form.clone(),
             form.scenario_def().seed(),
             env!("CARGO_PKG_VERSION"),
             qemu_build_id(context.backend_plan)?,
-            context.config.clone(),
+            iteration_config,
             context.host.clone(),
             context.resources,
         );
@@ -509,7 +549,8 @@ fn execute_qemu_fuzz_iterations(
         })?;
         let (override_observations, candidates) =
             authenticate_qemu_fuzz_campaign(&form, &campaign, parent_id, sample_index, energy)?;
-        let (status, terminal_outcome, campaign_completion) = qemu_fuzz_campaign_status(&campaign)?;
+        let (status, terminal_outcome, campaign_completion) =
+            qemu_fuzz_campaign_status(&campaign, quantum_limit)?;
         let report = crate::cli_verify_serve::campaign_run::campaign_run_report(
             &run_plan,
             &campaign,
@@ -533,30 +574,23 @@ fn execute_qemu_fuzz_iterations(
             frontier: campaign.evidence().frontier(),
             quanta: campaign.evidence().quanta(),
         });
-        if report.status == BackendCommandStatus::Crashed {
-            let last_event = report.streamed_events.last().map_or("none", String::as_str);
-            return Err(backend_error(format!(
-                "QEMU fuzz iteration {sequence} crashed before producing campaign evidence: \
-                 outcome={:?} final_state={} frontier_ticks={} quanta={} last_event={last_event}",
-                report.outcome,
-                report.final_state,
-                report.final_frontier_ticks,
-                report.final_quanta,
-            )));
-        }
-        if report.coverage_feedback.projection().is_empty() {
+        if report.status != BackendCommandStatus::Crashed
+            && report.coverage_feedback.projection().is_empty()
+        {
             return Err(backend_error(format!(
                 "QEMU fuzz iteration {sequence} produced no basic-block coverage",
             )));
         }
-        let finding = qemu_fuzz_finding_evidence(
-            &form,
-            &report,
-            terminal.observation().stop(),
+        let finding = qemu_fuzz_finding_evidence(QemuFuzzFindingInput {
+            form: &form,
+            report: &report,
+            run_plan: &run_plan,
+            stop: terminal.observation().stop(),
             sequence,
-            context.backend_plan,
+            backend_plan: context.backend_plan,
             campaign_completion,
-        )?;
+            configured_quantum_limit: quantum_limit,
+        })?;
         execution.feedback.extend(
             candidates
                 .iter()
@@ -571,18 +605,18 @@ fn execute_qemu_fuzz_iterations(
             candidates,
         );
         execution.new_coverage += usize::from(admitted > 0);
-        if let Some((evidence, reproduction)) = finding {
+        if let Some(retained) = finding {
             let store = crucible_engine::LocalDagStore::new(context.plan.store_root.clone());
-            let stored = evidence
+            let stored = retained
                 .finding
                 .store_artifact(&store)
                 .map_err(CliError::Store)?;
-            if stored != evidence.finding.artifact.id() {
+            if stored != retained.finding.artifact.id() {
                 return Err(artifact_error(
                     "stored fuzz finding artifact did not match its content identity",
                 ));
             }
-            push_qemu_fuzz_finding(&mut execution, evidence, reproduction)?;
+            push_qemu_fuzz_finding(&mut execution, retained)?;
             if context.plan.on_violation == SearchOnViolationArg::Stop {
                 break;
             }
@@ -591,14 +625,30 @@ fn execute_qemu_fuzz_iterations(
     Ok(execution)
 }
 
-fn qemu_fuzz_finding_evidence(
-    form: &crucible_engine::ScenarioDefForm,
-    report: &RunWorkflowReport,
-    stop: &StopOutcome,
+struct QemuFuzzFindingInput<'a> {
+    form: &'a crucible_engine::ScenarioDefForm,
+    report: &'a RunWorkflowReport,
+    run_plan: &'a RunInvocationPlan,
+    stop: &'a StopOutcome,
     sequence: u64,
-    backend_plan: &BackendSelectionPlan,
+    backend_plan: &'a BackendSelectionPlan,
     campaign_completion: bool,
-) -> Result<Option<(crate::cli_report::TriageFindingEvidence, Vec<u8>)>, CliError> {
+    configured_quantum_limit: u64,
+}
+
+fn qemu_fuzz_finding_evidence(
+    input: QemuFuzzFindingInput<'_>,
+) -> Result<Option<QemuFuzzRetainedFinding>, CliError> {
+    let QemuFuzzFindingInput {
+        form,
+        report,
+        run_plan,
+        stop,
+        sequence,
+        backend_plan,
+        campaign_completion,
+        configured_quantum_limit,
+    } = input;
     if campaign_completion || report.status == BackendCommandStatus::Passed {
         return Ok(None);
     }
@@ -607,10 +657,14 @@ fn qemu_fuzz_finding_evidence(
             "QEMU fuzz iteration {sequence} did not retain a terminal configuration"
         ))
     })?;
+    let crash_suffix = match stop {
+        StopOutcome::GuestCrash(reason) => format!("\nreason={reason}"),
+        _ => String::new(),
+    };
     let finding_fingerprint = crucible_engine::ContentHash::from_canonical_material(
         "crucible.live-qemu-fuzz-finding.v2",
         &format!(
-            "configuration={}\noutcome={}",
+            "configuration={}\noutcome={}{crash_suffix}",
             terminal.id().to_hex(),
             report.status.label()
         ),
@@ -629,15 +683,21 @@ fn qemu_fuzz_finding_evidence(
                 &report.streamed_event_frames,
                 finding.artifact.id(),
             )?;
-            crate::cli_triage_debug::triage_property_evidence_for_violation_with_recording(
-                finding,
-                violation,
-                report.coverage_feedback.fingerprint(),
-                report.streamed_event_frames.clone(),
+            Some(
+                crate::cli_triage_debug::triage_property_evidence_for_violation_with_recording(
+                    finding.clone(),
+                    violation,
+                    report.coverage_feedback.fingerprint(),
+                    report.streamed_event_frames.clone(),
+                )
+                .map_err(|error| {
+                    backend_error(format!("build QEMU fuzz finding evidence: {error}"))
+                })?,
             )
         }
         BackendCommandStatus::Timeout => {
-            let (budget_kind, configured_limit) = qemu_fuzz_timeout_budget(stop)?;
+            let (budget_kind, configured_limit) =
+                qemu_fuzz_timeout_budget(stop, configured_quantum_limit)?;
             let timeout = crucible_model::FailureTimeoutRecord::new(
                 budget_kind,
                 configured_limit,
@@ -649,34 +709,40 @@ fn qemu_fuzz_finding_evidence(
                 None,
                 finding.artifact.id(),
             );
-            crate::cli_triage_debug::triage_timeout_evidence(
-                finding,
-                timeout,
-                report.coverage_feedback.fingerprint(),
-                report.streamed_event_frames.clone(),
+            Some(
+                crate::cli_triage_debug::triage_timeout_evidence(
+                    finding.clone(),
+                    timeout,
+                    report.coverage_feedback.fingerprint(),
+                    report.streamed_event_frames.clone(),
+                )
+                .map_err(|error| {
+                    backend_error(format!("build QEMU fuzz finding evidence: {error}"))
+                })?,
             )
         }
-        BackendCommandStatus::Crashed => {
-            return Err(backend_error(format!(
-                "QEMU fuzz iteration {sequence} crashed before producing campaign evidence"
-            )));
-        }
+        BackendCommandStatus::Crashed => None,
         BackendCommandStatus::Passed => return Ok(None),
-    }
-    .map_err(|error| backend_error(format!("build QEMU fuzz finding evidence: {error}")))?;
+    };
     let reproduction = live_finding_reproduction_artifact_bytes(
         backend_plan.resolved_backend.as_ref(),
-        &evidence.finding,
-        "fuzz",
-        &qemu_fuzz_iteration_plan(sequence, form.clone()),
+        &finding,
+        "campaign-run",
+        run_plan,
         report,
         LiveQemuReplayBranch::None,
     )?;
-    Ok(Some((evidence, reproduction)))
+    Ok(Some(QemuFuzzRetainedFinding {
+        finding,
+        status: report.status,
+        evidence,
+        reproduction,
+    }))
 }
 
 fn qemu_fuzz_timeout_budget(
     stop: &StopOutcome,
+    configured_quantum_limit: u64,
 ) -> Result<(crucible_model::FailureTimeoutBudgetKind, Option<u64>), CliError> {
     use crucible_campaign::PolicyTimeoutKind;
     use crucible_model::FailureTimeoutBudgetKind;
@@ -684,7 +750,7 @@ fn qemu_fuzz_timeout_budget(
     match stop {
         StopOutcome::ModeledTimeout(name) if name == "execution-quanta" => Ok((
             FailureTimeoutBudgetKind::ExecutionQuanta,
-            Some(LIVE_FUZZ_QUANTUM_LIMIT),
+            Some(configured_quantum_limit),
         )),
         StopOutcome::ModeledTimeout(name) if name == "virtual-time" => {
             Ok((FailureTimeoutBudgetKind::VirtualTime, None))
@@ -725,32 +791,31 @@ fn qemu_fuzz_timeout_budget(
 
 fn push_qemu_fuzz_finding(
     execution: &mut QemuFuzzExecution,
-    evidence: TriageFindingEvidence,
-    reproduction: Vec<u8>,
+    retained: QemuFuzzRetainedFinding,
 ) -> Result<(), CliError> {
-    let artifact = evidence.finding.artifact.id();
-    if let Some(index) = execution
-        .findings
+    let artifact = retained.finding.artifact.id();
+    if let Some(existing) = execution
+        .retained_findings
         .iter()
-        .position(|existing| existing.finding.artifact.id() == artifact)
+        .find(|existing| existing.finding.artifact.id() == artifact)
     {
-        if execution.findings[index] != evidence
-            || execution.reproduction_artifacts.get(index) != Some(&reproduction)
-        {
+        if existing != &retained {
             return Err(artifact_error(
                 "repeated fuzz reproduction produced conflicting deterministic evidence",
             ));
         }
         return Ok(());
     }
-    execution.findings.push(evidence);
-    execution.reproduction_artifacts.push(reproduction);
+    execution.retained_findings.push(retained);
     Ok(())
 }
 
 fn qemu_fuzz_iteration_plan(
     sequence: u64,
     form: crucible_engine::ScenarioDefForm,
+    max_virtual_time: Option<String>,
+    max_virtual_time_ticks: Option<u64>,
+    configured_quantum_limit: u64,
 ) -> RunInvocationPlan {
     let scenario = form.scenario_def();
     RunInvocationPlan {
@@ -764,9 +829,9 @@ fn qemu_fuzz_iteration_plan(
             scenario,
         },
         terminal_condition: RunTerminalCondition::Quiescence,
-        max_virtual_time: None,
-        max_virtual_time_ticks: None,
-        max_quanta: Some(LIVE_FUZZ_QUANTUM_LIMIT),
+        max_virtual_time,
+        max_virtual_time_ticks,
+        max_quanta: Some(configured_quantum_limit),
         execution_mode: RunExecutionMode::ToCompletion,
         save_policy: RunSavePolicy::Never,
         watch_streams_live_status: false,
@@ -854,9 +919,10 @@ mod finding_tests {
 
     #[test]
     fn policy_virtual_timeout_keeps_its_budget_domain() -> Result<(), Box<dyn std::error::Error>> {
+        let configured_quantum_limit = 512;
         let stop = StopCondition::bounded(
             StopCondition::NextChoiceOrExecutionQuanta {
-                execution_quanta: LIVE_FUZZ_QUANTUM_LIMIT,
+                execution_quanta: configured_quantum_limit,
             },
             Some(80),
             Some(300),
@@ -874,17 +940,27 @@ mod finding_tests {
         };
 
         assert_eq!(
-            qemu_fuzz_timeout_budget(&virtual_timeout)?,
+            qemu_fuzz_timeout_budget(&virtual_timeout, configured_quantum_limit)?,
             (
                 crucible_model::FailureTimeoutBudgetKind::VirtualTime,
                 Some(80)
             ),
         );
         assert_eq!(
-            qemu_fuzz_timeout_budget(&quantum_timeout)?,
+            qemu_fuzz_timeout_budget(&quantum_timeout, configured_quantum_limit)?,
             (
                 crucible_model::FailureTimeoutBudgetKind::ExecutionQuanta,
                 Some(300)
+            ),
+        );
+        assert_eq!(
+            qemu_fuzz_timeout_budget(
+                &StopOutcome::ModeledTimeout(String::from("execution-quanta")),
+                configured_quantum_limit,
+            )?,
+            (
+                crucible_model::FailureTimeoutBudgetKind::ExecutionQuanta,
+                Some(configured_quantum_limit)
             ),
         );
         Ok(())
@@ -930,17 +1006,28 @@ mod finding_tests {
             finding.artifact.id(),
         );
         let evidence = crate::cli_triage_debug::triage_timeout_evidence(
-            finding,
+            finding.clone(),
             timeout,
             crucible_engine::ContentHash::from_bytes(b"repeated-fuzz-coverage"),
             Vec::new(),
         )?;
+        let retained = QemuFuzzRetainedFinding {
+            finding: finding.clone(),
+            status: BackendCommandStatus::Timeout,
+            evidence: Some(evidence.clone()),
+            reproduction: vec![1, 2, 3],
+        };
+        let conflicting = QemuFuzzRetainedFinding {
+            finding,
+            status: BackendCommandStatus::Timeout,
+            evidence: Some(evidence),
+            reproduction: vec![4, 5, 6],
+        };
         let mut execution = QemuFuzzExecution::default();
-        push_qemu_fuzz_finding(&mut execution, evidence.clone(), vec![1, 2, 3])?;
-        push_qemu_fuzz_finding(&mut execution, evidence.clone(), vec![1, 2, 3])?;
-        assert_eq!(execution.findings.len(), 1);
-        assert_eq!(execution.reproduction_artifacts.len(), 1);
-        assert!(push_qemu_fuzz_finding(&mut execution, evidence, vec![4, 5, 6]).is_err());
+        push_qemu_fuzz_finding(&mut execution, retained.clone())?;
+        push_qemu_fuzz_finding(&mut execution, retained)?;
+        assert_eq!(execution.retained_findings.len(), 1);
+        assert!(push_qemu_fuzz_finding(&mut execution, conflicting).is_err());
         Ok(())
     }
 
@@ -948,34 +1035,190 @@ mod finding_tests {
     fn cli_search_fuzz_live_qemu_iterations_bound_the_campaign()
     -> Result<(), Box<dyn std::error::Error>> {
         let scenario = crucible_engine::happy_path_scenario()?.scenario;
-        let plan = qemu_fuzz_iteration_plan(0, scenario);
-
-        assert_eq!(plan.max_quanta, Some(LIVE_FUZZ_QUANTUM_LIMIT));
-        assert_eq!(LIVE_FUZZ_RUN_CEILING_TICKS, 51_000_000);
-        assert_eq!(
-            LIVE_EXPLORATION_RUN_CEILING_TICKS / ::crucible_engine::SIM_TICKS_PER_NS,
-            1_500_000_000,
+        let configured_quanta = 321;
+        let configured_ticks = parse_run_duration_budget_ticks("250ms")
+            .ok_or_else(|| std::io::Error::other("parse 250ms"))?;
+        let plan = qemu_fuzz_iteration_plan(
+            0,
+            scenario.clone(),
+            Some(String::from("250ms")),
+            Some(configured_ticks),
+            configured_quanta,
         );
+
+        assert_eq!(plan.max_quanta, Some(configured_quanta));
+        assert_eq!(plan.max_virtual_time_ticks, Some(configured_ticks));
         assert_eq!(
             PRODUCTION_CLI_RUN_CEILING_TICKS / ::crucible_engine::SIM_TICKS_PER_NS,
             5_000_000_000,
         );
+        assert_eq!(PRODUCTION_CLI_QUANTUM_BUDGET, 10_000);
         assert_eq!(plan.execution_mode, RunExecutionMode::ToCompletion);
         assert_eq!(
-            qemu_fuzz_stop_status(&StopOutcome::Reached(
-                StopCondition::NextChoiceOrExecutionQuanta {
-                    execution_quanta: LIVE_FUZZ_QUANTUM_LIMIT,
-                },
-            ))?,
+            qemu_fuzz_stop_status(
+                &StopOutcome::Reached(StopCondition::NextChoiceOrExecutionQuanta {
+                    execution_quanta: configured_quanta,
+                }),
+                configured_quanta,
+            )?,
             (BackendCommandStatus::Passed, OutcomeKind::Passed, true),
         );
+        assert!(
+            qemu_fuzz_stop_status(
+                &StopOutcome::Reached(StopCondition::NextChoiceOrExecutionQuanta {
+                    execution_quanta: configured_quanta + 1,
+                }),
+                configured_quanta,
+            )
+            .is_err()
+        );
         assert_eq!(
-            qemu_fuzz_stop_status(&StopOutcome::ModeledTimeout(String::from(
-                "execution-quanta"
-            )))?,
+            qemu_fuzz_stop_status(
+                &StopOutcome::ModeledTimeout(String::from("execution-quanta")),
+                configured_quanta,
+            )?,
             (BackendCommandStatus::Timeout, OutcomeKind::Timeout, true),
         );
-        assert!(qemu_fuzz_stop_status(&StopOutcome::Reached(StopCondition::NextChoice)).is_err());
+        assert_eq!(
+            qemu_fuzz_stop_status(
+                &StopOutcome::GuestCrash(String::from("kernel-panic")),
+                configured_quanta,
+            )?,
+            (BackendCommandStatus::Crashed, OutcomeKind::Crashed, false),
+        );
+        assert!(
+            qemu_fuzz_stop_status(
+                &StopOutcome::Reached(StopCondition::NextChoice),
+                configured_quanta,
+            )
+            .is_err()
+        );
+
+        let default_fuzz_plan = FuzzDriverPlan {
+            campaign_deployment: None,
+            family: FuzzFamilyRef::BuiltInFaultCampaign,
+            runs: 1,
+            max_virtual_time: None,
+            max_virtual_time_ticks: None,
+            max_quanta: None,
+            coverage: FuzzCoverageArg::BasicBlock,
+            corpus: None,
+            store_root: PathBuf::from("./.crucible/store"),
+            artifact_dir: PathBuf::from("./.crucible"),
+            findings_out: None,
+            on_violation: SearchOnViolationArg::Stop,
+            config: crucible_engine::CoverageGuidedFuzzConfig::new(
+                crucible_engine::Seed::from_u64(1),
+                1,
+            ),
+            delegates_policy_to_advanced_engine: true,
+            pins_one_scenario_def_per_iteration: true,
+            counterexamples_are_self_contained: true,
+            guest_assets: GuestAssetOverrides::default(),
+        };
+        assert_eq!(
+            resolved_fuzz_quantum_limit(&default_fuzz_plan),
+            PRODUCTION_CLI_QUANTUM_BUDGET,
+        );
+        assert_eq!(
+            resolved_fuzz_run_ceiling_ticks(&default_fuzz_plan, &scenario),
+            scenario_run_ceiling_ticks(&scenario),
+        );
+
+        let mut bounded_fuzz_plan = default_fuzz_plan;
+        bounded_fuzz_plan.max_virtual_time = Some(String::from("250ms"));
+        bounded_fuzz_plan.max_virtual_time_ticks = Some(configured_ticks);
+        bounded_fuzz_plan.max_quanta = Some(configured_quanta);
+        assert_eq!(
+            resolved_fuzz_quantum_limit(&bounded_fuzz_plan),
+            configured_quanta
+        );
+        assert_eq!(
+            resolved_fuzz_run_ceiling_ticks(&bounded_fuzz_plan, &scenario),
+            configured_ticks
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn guest_crash_produces_retained_fuzz_finding_instead_of_backend_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scenario = crucible_engine::happy_path_scenario()?.scenario;
+        let terminal = crucible_engine::Configuration::genesis(scenario.scenario_def());
+        let run_plan = qemu_fuzz_iteration_plan(0, scenario.clone(), None, None, 256);
+        let execution_fingerprints = scenario
+            .world()
+            .vm_nodes()
+            .iter()
+            .map(|node| crucible_engine::FingerprintSample {
+                node: node.id.clone(),
+                at: crucible_engine::VirtualTime { ticks: 10 },
+                fingerprint: crucible_engine::ExecutionFingerprint {
+                    hash: crucible_engine::ContentHash::from_bytes(node.id.name.as_bytes()),
+                },
+            })
+            .collect();
+        let report = RunWorkflowReport {
+            status: BackendCommandStatus::Crashed,
+            execution_owner: RunExecutionOwner::Campaign,
+            campaign_replay_closure: Some(b"authenticated-campaign-closure".to_vec()),
+            created_state: String::from("created"),
+            final_state: String::from("crashed"),
+            outcome: Some(OutcomeKind::Crashed),
+            terminal_savepoint: None,
+            terminal_configuration: Some(terminal),
+            final_snapshot: None,
+            final_frontier_ticks: 10,
+            final_quanta: 3,
+            budget_timed_out: false,
+            state_updates: vec![String::from("completed")],
+            streamed_events: Vec::new(),
+            streamed_event_frames: Vec::new(),
+            coverage_feedback: crucible_engine::EventLogCoverageFeedback::from_event_log(&[]),
+            execution_fingerprints,
+            resolved_effect_trace: None,
+            acknowledged_commands: Vec::new(),
+            reproduction_commands: Vec::new(),
+            watch_statuses: Vec::new(),
+        };
+        let backend_plan = BackendSelectionPlan {
+            subcommand: CliSubcommand::Fuzz,
+            target: BackendExecutionTarget::Local,
+            requested_backend: Backend::Qemu,
+            resolved_backend: Some(ResolvedLocalBackend::Qemu {
+                qemu: PathBuf::from("/nix/store/test-qemu/bin/qemu-system-x86_64"),
+                plugin: PathBuf::from("/nix/store/test-plugin/lib/libcrucible_qemu_plugin.so"),
+                qemu_build_id: content_address_bytes(b"test-qemu-build"),
+                qemu_atomic_patch_hash: content_address_bytes(b"test-patch-hash"),
+                plugin_abi: String::from("crucible-plugin-v1"),
+                shmem_abi_version: String::from("crucible-shmem-v1"),
+                qemu_source: QemuDiscoverySource::Flag,
+                plugin_source: QemuDiscoverySource::Flag,
+            }),
+            reason: BackendSelectionReason::ExplicitQemu,
+            daemon: None,
+            daemon_security: None,
+            remote_uses_control_api: false,
+            local_uses_simulation_backend: true,
+            local_remote_equivalence_contract: true,
+        };
+        let stop = StopOutcome::GuestCrash(String::from("kernel-panic"));
+
+        let retained = qemu_fuzz_finding_evidence(QemuFuzzFindingInput {
+            form: &scenario,
+            report: &report,
+            run_plan: &run_plan,
+            stop: &stop,
+            sequence: 0,
+            backend_plan: &backend_plan,
+            campaign_completion: false,
+            configured_quantum_limit: 256,
+        })?
+        .ok_or_else(|| std::io::Error::other("guest crash must produce a retained finding"))?;
+
+        assert_eq!(retained.status, BackendCommandStatus::Crashed);
+        assert!(retained.evidence.is_none());
+        assert!(!retained.reproduction.is_empty());
         Ok(())
     }
 }

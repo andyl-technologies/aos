@@ -29,8 +29,18 @@ pub(crate) fn plan_search_invocation_with_artifact_dir(
 ) -> Result<SearchDriverPlan, CliError> {
     let guest_assets = args.guest_assets.to_overrides()?;
     let scenario = resolve_search_scenario(args.scenario.as_deref(), store_root)?;
+    let scenario = apply_stage_to_scenario(&scenario, &args.stage, store_root)?;
     validate_positive_optional_budget("--max-depth", args.max_depth)?;
     validate_positive_budget("--max-states", args.max_states)?;
+    validate_positive_optional_budget("--max-quanta", args.max_quanta)?;
+    let max_virtual_time_ticks = match &args.max_virtual_time {
+        Some(duration) => Some(parse_run_duration_budget_ticks(duration).ok_or_else(|| {
+            usage_error(
+                "--max-virtual-time must be a non-empty duration like 10ms, 5s, or 100ticks",
+            )
+        })?),
+        None => None,
+    };
     let engine_strategy = args.strategy.engine_strategy();
     let budget = crucible_engine::SearchBudget::new(args.max_states);
     let explicit_on_violation = args.on_violation.is_some();
@@ -61,6 +71,9 @@ pub(crate) fn plan_search_invocation_with_artifact_dir(
         engine_strategy,
         max_depth: args.max_depth,
         max_states: args.max_states,
+        max_virtual_time: args.max_virtual_time.clone(),
+        max_virtual_time_ticks,
+        max_quanta: args.max_quanta,
         budget,
         on_violation,
         explicit_on_violation,

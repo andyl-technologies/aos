@@ -32,6 +32,15 @@ pub(crate) fn plan_fuzz_invocation_with_artifact_dir(
     let guest_assets = args.guest_assets.to_overrides()?;
     let family = resolve_fuzz_family_ref(args.family.as_deref(), args.family_flag.as_deref())?;
     validate_positive_budget("--runs", args.runs)?;
+    validate_positive_optional_budget("--max-quanta", args.max_quanta)?;
+    let max_virtual_time_ticks = match &args.max_virtual_time {
+        Some(duration) => Some(parse_run_duration_budget_ticks(duration).ok_or_else(|| {
+            usage_error(
+                "--max-virtual-time must be a non-empty duration like 10ms, 5s, or 100ticks",
+            )
+        })?),
+        None => None,
+    };
     if let Some(corpus) = &args.corpus {
         validate_exploration_path_arg("--corpus", corpus)?;
         if corpus.exists() && !corpus.is_dir() {
@@ -53,6 +62,9 @@ pub(crate) fn plan_fuzz_invocation_with_artifact_dir(
         campaign_deployment: None,
         family,
         runs: args.runs,
+        max_virtual_time: args.max_virtual_time.clone(),
+        max_virtual_time_ticks,
+        max_quanta: args.max_quanta,
         coverage: args.coverage,
         corpus: args.corpus.clone(),
         store_root: store_root.to_path_buf(),

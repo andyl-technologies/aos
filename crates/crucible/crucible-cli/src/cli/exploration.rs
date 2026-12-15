@@ -100,6 +100,7 @@ pub(super) fn fuzz_execution_report_from_run(
         store_puts: 0,
         property_findings: 0,
         timeout_findings: 0,
+        crash_findings: 0,
     }
 }
 
@@ -127,6 +128,7 @@ pub(super) fn fuzz_execution_report_from_corpus_run(
         store_puts: run.throughput.store_puts,
         property_findings: 0,
         timeout_findings: 0,
+        crash_findings: 0,
     }
 }
 
@@ -135,7 +137,9 @@ pub(super) fn apply_fuzz_execution_report(
     plan: &FuzzDriverPlan,
     report: &FuzzExecutionReport,
 ) {
-    let status = if report.property_findings > 0 {
+    let status = if report.crash_findings > 0 {
+        BackendCommandStatus::Crashed
+    } else if report.property_findings > 0 {
         BackendCommandStatus::Failed
     } else if report.timeout_findings > 0 {
         BackendCommandStatus::Timeout
@@ -150,7 +154,7 @@ pub(super) fn apply_fuzz_execution_report(
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| String::from("none"));
     outcome.stdout.push(format!(
-        "fuzz-run\tfamily={}\truns={}\tcoverage={}\tcorpus={}\ton_violation={}\titerations={}\tcoverage_order={}\tnew_coverage={}\tadmissions={}\tretained_entries={}\treplay_oracle_validations={}\tgenerated_mutants={}\tstore_puts={}\tproperty_findings={}\ttimeout_findings={}\tstatus={}",
+        "fuzz-run\tfamily={}\truns={}\tcoverage={}\tcorpus={}\ton_violation={}\titerations={}\tcoverage_order={}\tnew_coverage={}\tadmissions={}\tretained_entries={}\treplay_oracle_validations={}\tgenerated_mutants={}\tstore_puts={}\tproperty_findings={}\ttimeout_findings={}\tcrash_findings={}\tstatus={}",
         report.family,
         plan.runs,
         plan.coverage.label(),
@@ -166,6 +170,7 @@ pub(super) fn apply_fuzz_execution_report(
         report.store_puts,
         report.property_findings,
         report.timeout_findings,
+        report.crash_findings,
         status.label()
     ));
     outcome.canonical_log.push(CanonicalLogEntry {
@@ -174,7 +179,7 @@ pub(super) fn apply_fuzz_execution_report(
         node: String::from("fuzz"),
         kind: String::from("coverage_guided_fuzz_run"),
         summary: format!(
-            "family={} runs={} coverage={} corpus={} on_violation={} iterations={} coverage_order={} new_coverage={} admissions={} retained_entries={} replay_oracle_validations={} generated_mutants={} store_puts={} property_findings={} timeout_findings={} status={}",
+            "family={} runs={} coverage={} corpus={} on_violation={} iterations={} coverage_order={} new_coverage={} admissions={} retained_entries={} replay_oracle_validations={} generated_mutants={} store_puts={} property_findings={} timeout_findings={} crash_findings={} status={}",
             report.family,
             plan.runs,
             plan.coverage.label(),
@@ -190,6 +195,7 @@ pub(super) fn apply_fuzz_execution_report(
             report.store_puts,
             report.property_findings,
             report.timeout_findings,
+            report.crash_findings,
             status.label()
         ),
     });

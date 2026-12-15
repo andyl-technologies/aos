@@ -495,6 +495,7 @@ where
             crucible_campaign::StopOutcome::AssertionFailure(_)
                 | crucible_campaign::StopOutcome::ScenarioFailure(_)
                 | crucible_campaign::StopOutcome::ModeledTimeout(_)
+                | crucible_campaign::StopOutcome::GuestCrash(_)
         ))
 }
 
@@ -534,6 +535,105 @@ mod tests {
         assert_eq!(
             LocalCampaignPlannerKind::from(None),
             LocalCampaignPlannerKind::Beam
+        );
+    }
+
+    #[test]
+    fn observation_has_finding_treats_guest_crash_as_a_finding() {
+        let repository = CampaignRepository::new(
+            std::sync::Arc::new(crucible_store::content_store::MemoryBlobBackend::new(
+                "exploration-guest-crash-test",
+                1024 * 1024,
+            )),
+            std::sync::Arc::new(crucible_store::content_store::MemoryRefBackend::new()),
+        );
+        let properties = crucible_campaign::PropertyVerdictSet::new(BTreeMap::new())
+            .expect("empty property verdicts");
+        let properties_id = repository
+            .publish_property_verdict_set(&properties)
+            .expect("publish empty property verdicts");
+        let scenario_id = crucible_campaign::ScenarioDefId::from_hash(CampaignHash::derive(
+            "crucible.test.exploration-scenario.v1",
+            b"scenario",
+        ));
+        let scenario_content =
+            crucible_campaign::ScenarioArtifact::new(scenario_id, 1, b"scenario".to_vec())
+                .expect("scenario artifact")
+                .id()
+                .expect("scenario artifact id");
+        let configuration_id = crucible_campaign::ConfigurationId::from_hash(CampaignHash::derive(
+            "crucible.test.exploration-config.v1",
+            b"config",
+        ));
+        let child_id = crucible_campaign::ConfigurationArtifact::new(
+            scenario_id,
+            scenario_content,
+            configuration_id,
+            1,
+            b"config".to_vec(),
+        )
+        .expect("configuration artifact")
+        .id()
+        .expect("configuration artifact id");
+        let path_id = crucible_campaign::BranchPath::new(Vec::new())
+            .expect("branch path")
+            .id()
+            .expect("branch path id");
+        let attempt_id = crucible_campaign::Attempt::new(
+            crucible_campaign::AttemptStart::Discover {
+                configuration: child_id,
+            },
+            path_id,
+            StopCondition::NextChoice,
+        )
+        .expect("attempt")
+        .id()
+        .expect("attempt id");
+        let measurements_id = crucible_campaign::MeasurementSet::from_evaluation(
+            CampaignHash::derive("crucible.test.exploration-measurement-defs.v1", b"defs"),
+            1,
+            CampaignHash::derive("crucible.test.exploration-measurement-eval.v1", b"eval"),
+            b"eval".to_vec(),
+            BTreeSet::new(),
+        )
+        .expect("measurement set")
+        .id()
+        .expect("measurement set id");
+        let coverage_id =
+            crucible_campaign::CoverageProjection::new(BTreeSet::new(), BTreeSet::new())
+                .expect("coverage projection")
+                .id()
+                .expect("coverage projection id");
+
+        let make_observation = |stop: crucible_campaign::StopOutcome| {
+            Observation::new(
+                attempt_id,
+                Observation::outcome(
+                    configuration_id,
+                    child_id,
+                    path_id,
+                    stop,
+                    measurements_id,
+                    properties_id,
+                    coverage_id,
+                ),
+                BTreeSet::new(),
+            )
+            .expect("build observation")
+        };
+
+        let crash_obs = make_observation(crucible_campaign::StopOutcome::GuestCrash(String::from(
+            "kernel-panic",
+        )));
+        let success_obs = make_observation(crucible_campaign::StopOutcome::TerminalSuccess);
+
+        assert!(
+            observation_has_finding::<std::io::Error>(&repository, &crash_obs)
+                .expect("evaluate guest crash observation")
+        );
+        assert!(
+            !observation_has_finding::<std::io::Error>(&repository, &success_obs)
+                .expect("evaluate terminal success observation")
         );
     }
 }

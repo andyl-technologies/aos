@@ -6,9 +6,9 @@
 //! environment variables, which in turn override packaged `CRUCIBLE_AOS_*`
 //! defaults.
 //!
-//! [`StageArgs`] is flattened into `run` and `verify` to pack host binaries or
-//! directories into canonical `FsTree` blobs in `--store`, attach one
-//! deterministic `WorldIoNode::ninep` per targeted VM node, and append
+//! [`StageArgs`] is flattened into `run`, `verify`, and `search` to pack host
+//! binaries or directories into canonical `FsTree` blobs in `--store`, attach
+//! one deterministic `WorldIoNode::ninep` per targeted VM node, and append
 //! `crucible.stage=9p` (plus optional `crucible.stage_exec=<CMD>`) to the
 //! node's kernel command line before freezing `ScenarioDef`.
 

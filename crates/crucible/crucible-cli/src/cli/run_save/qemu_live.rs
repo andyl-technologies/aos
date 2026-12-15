@@ -8,33 +8,6 @@ use std::sync::Arc;
 mod finding_frames;
 use finding_frames::property_violation_from_frames;
 
-/// Maximum scheduler quanta for one live exploration realization.
-///
-/// Exact local events and conservative link horizons may split a realization;
-/// the bound leaves room for both VM nodes and terminal scheduler settling.
-pub(crate) const LIVE_EXPLORATION_QUANTUM_LIMIT: u64 = 16;
-
-/// Maximum scheduler quanta for one live fuzz realization.
-///
-/// Reaching this exact bound after producing coverage is normal campaign
-/// completion. An earlier timeout remains a finding, while a realization with
-/// no coverage fails closed before it can influence the corpus.
-pub(crate) const LIVE_FUZZ_QUANTUM_LIMIT: u64 = 1_024;
-
-/// Terminal timeline-tick ceiling for one live fuzz realization.
-///
-/// Production node construction authenticates the guest at the one-million
-/// instruction boot boundary. At 50 ps per retired instruction, that boundary
-/// is 50 million logical ticks. One additional million ticks exposes retained
-/// setup coverage while keeping each iteration below the general run ceiling.
-pub(crate) const LIVE_FUZZ_RUN_CEILING_TICKS: u64 = 51_000_000;
-
-/// Terminal timeline-tick ceiling for one live exploration realization.
-///
-/// The certified stock-kernel network workload and scheduler settling fit
-/// within 1.5 seconds of virtual time at 1000 logical ticks per nanosecond.
-pub(crate) const LIVE_EXPLORATION_RUN_CEILING_TICKS: u64 = 1_500_000_000_000;
-
 /// Five-second virtual-time ceiling for a production CLI lifecycle session.
 pub(crate) const PRODUCTION_CLI_RUN_CEILING_TICKS: u64 = 5_000_000_000_000;
 
@@ -214,40 +187,45 @@ fn attach_qemu_findings_outputs(
     findings: Vec<crate::cli_report::TriageFindingEvidence>,
     reproduction_artifacts: Vec<Vec<u8>>,
 ) -> Result<(), CliError> {
-    if findings.is_empty() && findings_out.is_none() {
-        return Ok(());
-    }
-    let (path, digest, ledger_bytes) = crate::cli_triage_debug::write_reproduction_findings_ledger(
-        artifact_dir,
-        findings_out,
-        &findings,
-    )?;
-    let store = crucible_engine::LocalDagStore::new(store_root.to_path_buf());
-    let stored = store.put(&ledger_bytes).map_err(CliError::Store)?;
-    if stored != digest {
-        return Err(artifact_error(
-            "stored findings ledger did not match its content identity",
-        ));
-    }
-    outcome.stdout.push(format!(
-        "findings-ledger\tpath={}\tdigest={}\tfindings={}",
-        path.display(),
-        format_content_hash_ref(digest),
-        findings.len()
-    ));
-    outcome.canonical_log.push(CanonicalLogEntry {
-        sequence: outcome.canonical_log.len() as u64,
-        virtual_time_ticks: outcome.canonical_log.len() as u64,
-        node: String::from("crucible"),
-        kind: String::from("signed_findings_ledger"),
-        summary: format!(
-            "digest={} findings={}",
+    if !findings.is_empty() || findings_out.is_some() {
+        let (path, digest, ledger_bytes) =
+            crate::cli_triage_debug::write_reproduction_findings_ledger(
+                artifact_dir,
+                findings_out,
+                &findings,
+            )?;
+        let store = crucible_engine::LocalDagStore::new(store_root.to_path_buf());
+        let stored = store.put(&ledger_bytes).map_err(CliError::Store)?;
+        if stored != digest {
+            return Err(artifact_error(
+                "stored findings ledger did not match its content identity",
+            ));
+        }
+        outcome.stdout.push(format!(
+            "findings-ledger\tpath={}\tdigest={}\tfindings={}",
+            path.display(),
             format_content_hash_ref(digest),
             findings.len()
-        ),
-    });
+        ));
+        outcome.canonical_log.push(CanonicalLogEntry {
+            sequence: outcome.canonical_log.len() as u64,
+            virtual_time_ticks: outcome.canonical_log.len() as u64,
+            node: String::from("crucible"),
+            kind: String::from("signed_findings_ledger"),
+            summary: format!(
+                "digest={} findings={}",
+                format_content_hash_ref(digest),
+                findings.len()
+            ),
+        });
+        outcome.canonical_log_digest = canonical_log_digest(&outcome.canonical_log);
+    }
     match reproduction_artifacts.as_slice() {
-        [artifact] => outcome.reproduction_artifact = Some(artifact.clone()),
+        [] => {}
+        [artifact] => {
+            outcome.artifact_digest = content_address_bytes(artifact);
+            outcome.reproduction_artifact = Some(artifact.clone());
+        }
         artifacts => {
             outcome.side_reproduction_artifacts = artifacts
                 .iter()
@@ -256,7 +234,6 @@ fn attach_qemu_findings_outputs(
                 .collect();
         }
     }
-    outcome.canonical_log_digest = canonical_log_digest(&outcome.canonical_log);
     Ok(())
 }
 

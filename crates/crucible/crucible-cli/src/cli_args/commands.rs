@@ -244,6 +244,12 @@ pub(crate) struct SearchArgs {
     /// Budget on materialized states.
     #[arg(long, value_name = "n", default_value_t = 1)]
     pub(crate) max_states: u64,
+    /// Virtual-time ceiling per explored attempt.
+    #[arg(long, value_name = "dur")]
+    pub(crate) max_virtual_time: Option<String>,
+    /// Scheduler-quantum ceiling per explored attempt.
+    #[arg(long, value_name = "n")]
+    pub(crate) max_quanta: Option<u64>,
     /// Stop at the first finding, or collect findings within the search bound.
     #[arg(long, value_enum, value_name = "stop|collect")]
     pub(crate) on_violation: Option<SearchOnViolationArg>,
@@ -258,6 +264,8 @@ pub(crate) struct SearchArgs {
     pub(crate) retained_evidence: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
+    #[command(flatten)]
+    pub(crate) stage: StageArgs,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -277,6 +285,12 @@ pub(crate) struct FuzzArgs {
     /// Number of family instances to run.
     #[arg(long, value_name = "n", default_value_t = 1)]
     pub(crate) runs: u64,
+    /// Virtual-time ceiling per fuzzed attempt.
+    #[arg(long, value_name = "dur")]
+    pub(crate) max_virtual_time: Option<String>,
+    /// Scheduler-quantum ceiling per fuzzed attempt.
+    #[arg(long, value_name = "n")]
+    pub(crate) max_quanta: Option<u64>,
     /// Coverage signal guiding sampling.
     #[arg(
         long,

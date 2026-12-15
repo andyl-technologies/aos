@@ -14,8 +14,12 @@ pub(super) fn cli_search_fuzz_help_surface_lists_wip_flags() {
                 "--strategy <bfs|dfs|guided>",
                 "--max-depth <n>",
                 "--max-states <n>",
+                "--max-virtual-time <dur>",
+                "--max-quanta <n>",
                 "--on-violation <stop|collect>",
                 "--schedule-named-truths <path>",
+                "--stage <[NODE=]PATH>",
+                "--stage-cmd <CMD>",
             ][..],
         ),
         (
@@ -24,6 +28,8 @@ pub(super) fn cli_search_fuzz_help_surface_lists_wip_flags() {
                 "FAMILY",
                 "--family <path|hash>",
                 "--runs <n>",
+                "--max-virtual-time <dur>",
+                "--max-quanta <n>",
                 "--coverage <basic-block>",
                 "--corpus <path>",
             ][..],
@@ -80,6 +86,98 @@ pub(super) fn cli_search_fuzz_workflow_plans_drivers_and_rejects_bad_inputs()
     assert_eq!(search_plan.budget, crucible_engine::SearchBudget::new(7));
     assert_eq!(search_plan.on_violation, SearchOnViolationArg::Collect);
     assert!(search_plan.explicit_on_violation);
+    assert_eq!(search_plan.max_virtual_time, None);
+    assert_eq!(search_plan.max_virtual_time_ticks, None);
+    assert_eq!(search_plan.max_quanta, None);
+
+    let stage_dir = temp.path().join("staged-workload");
+    fs::create_dir_all(&stage_dir)?;
+    fs::write(stage_dir.join("probe.sh"), b"#!/bin/sh\nexit 0\n")?;
+    let staged_store = temp.path().join("staged-search-store");
+    let bounded_search_cli = Cli::parse_from([
+        String::from("crucible"),
+        String::from("search"),
+        scenario.display().to_string(),
+        String::from("--max-virtual-time"),
+        String::from("250ms"),
+        String::from("--max-quanta"),
+        String::from("48"),
+        String::from("--stage"),
+        stage_dir.display().to_string(),
+        String::from("--stage-cmd"),
+        String::from("probe.sh"),
+    ]);
+    let Commands::Search(bounded_search_args) = &bounded_search_cli.command else {
+        panic!("expected search command");
+    };
+    let bounded_search_plan = plan_search_invocation(bounded_search_args, &staged_store)?;
+    assert_eq!(
+        bounded_search_plan.max_virtual_time.as_deref(),
+        Some("250ms")
+    );
+    assert_eq!(
+        bounded_search_plan.max_virtual_time_ticks,
+        parse_run_duration_budget_ticks("250ms")
+    );
+    assert_eq!(bounded_search_plan.max_quanta, Some(48));
+    assert!(
+        bounded_search_plan
+            .scenario
+            .scenario_form()
+            .world()
+            .io_nodes()
+            .any(|node| matches!(node.kind, crucible_engine::WorldIoNodeKind::NineP { .. })),
+        "search --stage must attach a deterministic 9p device to the scenario world"
+    );
+    assert!(
+        bounded_search_plan
+            .scenario
+            .scenario_form()
+            .world()
+            .vm_nodes()
+            .iter()
+            .all(|node| {
+                node.cmdline.contains("crucible.stage=9p")
+                    && node.cmdline.contains("crucible.stage_exec=probe.sh")
+            }),
+        "search --stage/--stage-cmd must wire staging parameters into VM node cmdlines"
+    );
+
+    let zero_quanta_search = SearchArgs {
+        scenario: Some(scenario.display().to_string()),
+        max_states: 1,
+        max_quanta: Some(0),
+        ..SearchArgs::default()
+    };
+    assert!(matches!(
+        plan_search_invocation(&zero_quanta_search, temp.path()),
+        Err(CliError::Usage(message)) if message.contains("--max-quanta")
+    ));
+
+    let bad_duration_search = SearchArgs {
+        scenario: Some(scenario.display().to_string()),
+        max_states: 1,
+        max_virtual_time: Some(String::from("0ms")),
+        ..SearchArgs::default()
+    };
+    assert!(matches!(
+        plan_search_invocation(&bad_duration_search, temp.path()),
+        Err(CliError::Usage(message)) if message.contains("--max-virtual-time")
+    ));
+
+    let dangling_stage_cmd_search = SearchArgs {
+        scenario: Some(scenario.display().to_string()),
+        max_states: 1,
+        stage: StageArgs {
+            stage: Vec::new(),
+            stage_cmd: Some(String::from("probe.sh")),
+        },
+        ..SearchArgs::default()
+    };
+    assert!(matches!(
+        plan_search_invocation(&dangling_stage_cmd_search, temp.path()),
+        Err(CliError::Usage(message)) if message.contains("--stage-cmd")
+    ));
     let search_truths = search_plan
         .schedule_named_truths
         .as_ref()
@@ -469,6 +567,50 @@ quiescent = false
         panic!("expected fuzz command");
     };
     let fuzz_plan = plan_fuzz_invocation(args, &seed_plan, temp.path())?;
+    assert_eq!(fuzz_plan.max_virtual_time, None);
+    assert_eq!(fuzz_plan.max_virtual_time_ticks, None);
+    assert_eq!(fuzz_plan.max_quanta, None);
+
+    let bounded_fuzz_cli = Cli::parse_from([
+        String::from("crucible"),
+        String::from("fuzz"),
+        family_path.display().to_string(),
+        String::from("--runs"),
+        String::from("2"),
+        String::from("--max-virtual-time"),
+        String::from("51us"),
+        String::from("--max-quanta"),
+        String::from("1024"),
+    ]);
+    let Commands::Fuzz(bounded_fuzz_args) = &bounded_fuzz_cli.command else {
+        panic!("expected fuzz command");
+    };
+    let bounded_fuzz_plan = plan_fuzz_invocation(bounded_fuzz_args, &seed_plan, temp.path())?;
+    assert_eq!(bounded_fuzz_plan.max_virtual_time.as_deref(), Some("51us"));
+    assert_eq!(bounded_fuzz_plan.max_virtual_time_ticks, Some(51_000_000));
+    assert_eq!(bounded_fuzz_plan.max_quanta, Some(1024));
+
+    let zero_quanta_fuzz = FuzzArgs {
+        family: Some(family_path.display().to_string()),
+        runs: 1,
+        max_quanta: Some(0),
+        ..FuzzArgs::default()
+    };
+    assert!(matches!(
+        plan_fuzz_invocation(&zero_quanta_fuzz, &seed_plan, temp.path()),
+        Err(CliError::Usage(message)) if message.contains("--max-quanta")
+    ));
+
+    let bad_duration_fuzz = FuzzArgs {
+        family: Some(family_path.display().to_string()),
+        runs: 1,
+        max_virtual_time: Some(String::from("invalid")),
+        ..FuzzArgs::default()
+    };
+    assert!(matches!(
+        plan_fuzz_invocation(&bad_duration_fuzz, &seed_plan, temp.path()),
+        Err(CliError::Usage(message)) if message.contains("--max-virtual-time")
+    ));
 
     assert_eq!(fuzz_plan.family, FuzzFamilyRef::File(family_path.clone()));
     assert_eq!(fuzz_plan.runs, 5);
