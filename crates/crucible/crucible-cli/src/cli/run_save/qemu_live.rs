@@ -14,6 +14,16 @@ pub(crate) const PRODUCTION_CLI_RUN_CEILING_TICKS: u64 = 5_000_000_000_000;
 /// Scheduler-quantum ceiling for a production CLI lifecycle session.
 pub(crate) const PRODUCTION_CLI_QUANTUM_BUDGET: u64 = 10_000;
 
+/// Default deterministic per-RUN virtual-time step cap (500 ms in picosecond
+/// ticks) for live CLI QEMU lifecycles.
+///
+/// Slicing multi-second virtual-time horizons into 500 ms RUN steps allows
+/// single-VM and linkless scenarios to return to the host scheduler regularly
+/// to drain UART observations and evaluate `console_match`, `guest_marker`,
+/// and assertion stop conditions as soon as the workload completes, without
+/// perturbing multi-node scenarios already bounded by tighter link lookahead.
+pub(crate) const PRODUCTION_CLI_MAX_QUANTUM_TICKS: u64 = 500_000_000_000;
+
 /// Per-node wall-clock timeout for a production CLI lifecycle step.
 const PRODUCTION_CLI_COMPLETION_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -777,6 +787,7 @@ pub(crate) fn production_qemu_lifecycle_config(
     .with_root_image_format(root_image_format)
     .with_run_ceiling_ticks(PRODUCTION_CLI_RUN_CEILING_TICKS)
     .with_quantum_budget(PRODUCTION_CLI_QUANTUM_BUDGET)
+    .with_max_quantum_ticks(PRODUCTION_CLI_MAX_QUANTUM_TICKS)
     .with_completion_timeout(PRODUCTION_CLI_COMPLETION_TIMEOUT);
     if let Some(kernel_cmdline) = live_qemu_kernel_cmdline(overrides.kernel_cmdline.as_deref()) {
         config = config.with_kernel_cmdline_prefix(kernel_cmdline);

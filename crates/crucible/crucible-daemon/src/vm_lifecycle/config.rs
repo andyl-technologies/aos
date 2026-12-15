@@ -68,6 +68,12 @@ impl ProductionVmLifecycleConfig {
         self.rendezvous_interval_ticks
     }
 
+    /// Returns the configured deterministic per-RUN virtual-time step cap.
+    #[must_use]
+    pub const fn max_quantum_ticks(&self) -> Option<u64> {
+        self.max_quantum_ticks
+    }
+
     /// Returns the observation-only coverage switch.
     #[must_use]
     pub const fn coverage(&self) -> QemuLaunchPluginSwitch {
@@ -165,6 +171,7 @@ impl ProductionVmLifecycleConfig {
             quantum_budget: DEFAULT_QUANTUM_BUDGET,
             maximum_host_workers: quantum_loop::MAX_PRODUCTION_QEMU_HOST_WORKERS,
             rendezvous_interval_ticks: None,
+            max_quantum_ticks: None,
             completion_timeout: Duration::from_secs(240),
             unbounded_advance_completion: false,
             coverage: QemuLaunchPluginSwitch::Off,
@@ -442,6 +449,27 @@ impl ProductionVmLifecycleConfig {
     #[must_use]
     pub const fn with_rendezvous_interval_ticks(mut self, interval: u64) -> Self {
         self.rendezvous_interval_ticks = Some(interval);
+        self
+    }
+
+    /// Returns this configuration with a deterministic per-RUN virtual-time step cap.
+    ///
+    /// The cap is expressed in exact simulation ticks and bounds each
+    /// individual node RUN without lowering the terminal run ceiling or forcing
+    /// a global zero-skew rendezvous across nodes.
+    #[must_use]
+    pub const fn with_max_quantum_ticks(mut self, max_quantum_ticks: u64) -> Self {
+        self.max_quantum_ticks = Some(max_quantum_ticks);
+        self
+    }
+
+    /// Returns this configuration with an optional per-RUN virtual-time step cap.
+    ///
+    /// Pass `None` to clear any previously configured cap, for example when
+    /// replaying an artifact captured without a step cap.
+    #[must_use]
+    pub const fn with_max_quantum_ticks_opt(mut self, max_quantum_ticks: Option<u64>) -> Self {
+        self.max_quantum_ticks = max_quantum_ticks;
         self
     }
 
@@ -807,5 +835,18 @@ mod tests {
         assert!(debug.all_nodes);
         assert!(debug.allow_requested_loopback_listen);
         assert_eq!(debug.operator_listen, "127.0.0.1:0");
+    }
+
+    #[test]
+    fn max_quantum_ticks_defaults_to_none_and_supports_set_and_clear() {
+        let base =
+            ProductionVmLifecycleConfig::new("qemu", "plugin", "kernel", "root", "run-state");
+        assert_eq!(base.max_quantum_ticks(), None);
+
+        let capped = base.with_max_quantum_ticks(500_000_000_000);
+        assert_eq!(capped.max_quantum_ticks(), Some(500_000_000_000));
+
+        let cleared = capped.with_max_quantum_ticks_opt(None);
+        assert_eq!(cleared.max_quantum_ticks(), None);
     }
 }

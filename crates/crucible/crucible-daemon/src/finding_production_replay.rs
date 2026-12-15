@@ -181,6 +181,9 @@ pub struct FindingProductionReplayRecipe {
     pub coverage: bool,
     /// Optional fixed scheduler rendezvous interval in exact simulation ticks.
     pub rendezvous_interval_ticks: Option<u64>,
+    /// Optional deterministic per-RUN virtual-time step cap in ticks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_quantum_ticks: Option<u64>,
 }
 
 impl FindingProductionReplayRecipe {
@@ -200,6 +203,9 @@ impl FindingProductionReplayRecipe {
         )?;
         if let Some(interval) = config.rendezvous_interval_ticks() {
             recipe = recipe.with_rendezvous_interval_ticks(interval)?;
+        }
+        if let Some(step) = config.max_quantum_ticks() {
+            recipe = recipe.with_max_quantum_ticks(step)?;
         }
         Ok(recipe)
     }
@@ -223,6 +229,7 @@ impl FindingProductionReplayRecipe {
             lifecycle_quantum_budget,
             coverage,
             rendezvous_interval_ticks: None,
+            max_quantum_ticks: None,
         })
     }
 
@@ -240,6 +247,23 @@ impl FindingProductionReplayRecipe {
             return Err(FindingProductionReplayCaptureError::InvalidRecipe);
         }
         self.rendezvous_interval_ticks = Some(interval);
+        Ok(self)
+    }
+
+    /// Returns this recipe with the producer's deterministic per-RUN step cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FindingProductionReplayCaptureError::InvalidRecipe`] when
+    /// `max_quantum_ticks` is zero.
+    pub fn with_max_quantum_ticks(
+        mut self,
+        max_quantum_ticks: u64,
+    ) -> Result<Self, FindingProductionReplayCaptureError> {
+        if max_quantum_ticks == 0 {
+            return Err(FindingProductionReplayCaptureError::InvalidRecipe);
+        }
+        self.max_quantum_ticks = Some(max_quantum_ticks);
         Ok(self)
     }
 }

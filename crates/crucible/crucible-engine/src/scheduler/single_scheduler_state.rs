@@ -168,6 +168,7 @@ impl SingleScheduler {
             timeline,
             quantum_budget: scenario.quantum_budget,
             time_limit: scenario.time_limit,
+            max_quantum_ticks: None,
             branch_frontier_cap: None,
             attempt_stop_frontier_cap: None,
             rendezvous: scenario.rendezvous,
@@ -421,6 +422,30 @@ impl SingleScheduler {
     #[must_use]
     pub fn configuration(&self) -> &Configuration {
         &self.configuration
+    }
+
+    /// Sets or clears the deterministic per-RUN virtual-time step cap.
+    ///
+    /// When `Some(step)` with `step > 0`, each individual node RUN is capped at
+    /// `current_time + step` without lowering `time_limit` or prematurely
+    /// parking the node `Idle`. `None` or `Some(0)` disables the cap.
+    #[must_use]
+    pub fn with_max_quantum_ticks(mut self, max_quantum_ticks: Option<u64>) -> Self {
+        self.set_max_quantum_ticks(max_quantum_ticks);
+        self
+    }
+
+    /// Replaces or clears the deterministic per-RUN virtual-time step cap.
+    ///
+    /// `None` or `Some(0)` disables the cap.
+    pub fn set_max_quantum_ticks(&mut self, max_quantum_ticks: Option<u64>) {
+        self.max_quantum_ticks = max_quantum_ticks.filter(|step| *step > 0);
+    }
+
+    /// Returns the active deterministic per-RUN virtual-time step cap, if set.
+    #[must_use]
+    pub const fn max_quantum_ticks(&self) -> Option<u64> {
+        self.max_quantum_ticks
     }
 
     /// Replaces the exact global wakeup requested by signal-driven bindings.

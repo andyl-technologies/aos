@@ -2591,6 +2591,7 @@ pub(super) async fn cli_interactive_terminal_sampling_precedes_shutdown_without_
             terminal_condition: plan.terminal_condition,
             max_virtual_time_ticks: plan.max_virtual_time_ticks,
             max_quanta: plan.max_quanta,
+            max_quantum_ticks: Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS),
             coverage: false,
             execution_mode: plan.execution_mode,
             startup_commands: &plan.startup_commands,

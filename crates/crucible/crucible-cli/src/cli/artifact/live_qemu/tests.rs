@@ -29,6 +29,7 @@ fn campaign_branch_contract() -> LiveQemuReplayContract {
         max_quanta: Some(8),
         run_ceiling_ticks: Some(12),
         lifecycle_quantum_budget: Some(16),
+        max_quantum_ticks: Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS),
         coverage: true,
         fingerprint_scope: LiveQemuFingerprintScope::TerminalAllNodes,
         branch: LiveQemuReplayBranch::Reseed {
@@ -300,4 +301,31 @@ fn live_qemu_replay_contract_rejects_noncontiguous_initial_controls() {
         "initial controls must preserve their exact order",
     );
     assert!(error.to_string().contains("contiguous from zero"));
+}
+
+#[test]
+fn live_qemu_replay_contract_preserves_and_validates_max_quantum_ticks() -> Result<(), CliError> {
+    let mut none_contract = campaign_branch_contract();
+    none_contract.max_quantum_ticks = None;
+    let none_encoded = none_contract.encode();
+    assert!(
+        !String::from_utf8_lossy(&none_encoded).contains("max-quantum-ticks"),
+        "unset max_quantum_ticks must omit the optional line for canonical v5 compatibility"
+    );
+    assert_eq!(
+        LiveQemuReplayContract::decode(&none_encoded)?,
+        none_contract
+    );
+
+    let mut capped = campaign_branch_contract();
+    capped.max_quantum_ticks = Some(250_000_000_000);
+    let capped_encoded = capped.encode();
+    assert!(String::from_utf8_lossy(&capped_encoded).contains("max-quantum-ticks\t250000000000\n"));
+    assert_eq!(LiveQemuReplayContract::decode(&capped_encoded)?, capped);
+
+    let mut zero = campaign_branch_contract();
+    zero.max_quantum_ticks = Some(0);
+    let error = rejected_contract(&zero, "zero max-quantum-ticks must fail closed");
+    assert!(error.to_string().contains("max-quantum-ticks"));
+    Ok(())
 }

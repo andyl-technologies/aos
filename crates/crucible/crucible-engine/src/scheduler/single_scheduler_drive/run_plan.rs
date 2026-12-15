@@ -267,6 +267,17 @@ impl SingleScheduler {
         }
     }
 
+    pub(in crate::scheduler) fn quantum_step_cap(
+        &self,
+        current_time: SimInstant,
+    ) -> Option<SimInstant> {
+        self.max_quantum_ticks
+            .filter(|step| *step > 0)
+            .map(|step| SimInstant {
+                ticks: current_time.ticks.saturating_add(step),
+            })
+    }
+
     pub(in crate::scheduler) fn idle_advance_candidate(
         &self,
         node: &RuntimeSchedulerNode,
@@ -277,7 +288,10 @@ impl SingleScheduler {
         if projection.source != SchedulerEffectiveClockSource::IdleWake {
             if let Some(activation_time) = topology_activation_cap {
                 let requested_target = rendezvous_cap.unwrap_or(activation_time);
-                let target_time = min_instant(requested_target, self.time_limit);
+                let mut target_time = min_instant(requested_target, self.time_limit);
+                if let Some(quantum_cap) = self.quantum_step_cap(projection.current_time) {
+                    target_time = min_instant(target_time, quantum_cap);
+                }
                 if projection.current_time < target_time {
                     return Ok(EffectiveHorizonProjection::Finite {
                         target_time,
@@ -304,6 +318,14 @@ impl SingleScheduler {
             }
             wake_time = min_instant(wake_time, cap);
         }
+        let mut quantum_bounded = false;
+        if let Some(quantum_cap) = self.quantum_step_cap(projection.current_time)
+            && quantum_cap < wake_time
+        {
+            wake_time = quantum_cap;
+            icount_rounding = SchedulerIcountRounding::ConservativeFloor;
+            quantum_bounded = true;
+        }
 
         let native_bounded = self
             .imported_native_boundary(&node.id.node)
@@ -312,7 +334,7 @@ impl SingleScheduler {
             .is_some_and(|deadline| deadline == wake_time);
         Ok(EffectiveHorizonProjection::Finite {
             target_time: wake_time,
-            quiescent_horizon: (!native_bounded).then_some(wake_time),
+            quiescent_horizon: (!native_bounded && !quantum_bounded).then_some(wake_time),
             conservative_dependency: None,
             icount_rounding,
         })
@@ -543,6 +565,18 @@ impl SingleScheduler {
             }
         }
 
+        // Per-RUN step slicing is an authored control bound: it caps both the
+        // dispatched window and its semantic RUN ownership without lowering
+        // `time_limit` or prematurely parking the node `Idle` at the slice.
+        let mut quantum_bounded = false;
+        if let Some(quantum_cap) = self.quantum_step_cap(current_time)
+            && quantum_cap < target_time
+        {
+            target_time = quantum_cap;
+            icount_rounding = SchedulerIcountRounding::ConservativeFloor;
+            quantum_bounded = true;
+        }
+
         // A moving topology lookahead limits this physical wave. It does not
         // replace the original RUN authorization. Every factual local/input
         // deadline and authored control bound still limits semantic ownership.
@@ -600,6 +634,12 @@ impl SingleScheduler {
                 semantic_icount_rounding = SchedulerIcountRounding::ConservativeFloor;
             }
         }
+        if let Some(quantum_cap) = self.quantum_step_cap(current_time)
+            && quantum_cap < semantic_target_time
+        {
+            semantic_target_time = quantum_cap;
+            semantic_icount_rounding = SchedulerIcountRounding::ConservativeFloor;
+        }
 
         let mut quiescent_horizon = horizon.virtual_time();
         // A node bound by the conservative network-lookahead term *derived from a
@@ -624,7 +664,7 @@ impl SingleScheduler {
         // retained.
         let network_bounded = !self.effective_topology.edges().is_empty()
             && horizon.source == SchedulerHorizonSource::NetworkLookahead;
-        if network_bounded || pipeline_bounded || native_bounded {
+        if network_bounded || pipeline_bounded || native_bounded || quantum_bounded {
             quiescent_horizon = None;
         }
         if let (Some(horizon_time), Some(activation_time)) =

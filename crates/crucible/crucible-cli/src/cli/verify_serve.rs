@@ -292,6 +292,7 @@ pub(super) fn verify_witness_from_run_report(
                     terminal_condition: run_plan.terminal_condition,
                     max_virtual_time_ticks: run_plan.max_virtual_time_ticks,
                     max_quanta: run_plan.max_quanta,
+                    max_quantum_ticks: Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS),
                     coverage: false,
                     execution_mode: run_plan.execution_mode,
                     startup_commands: &run_plan.startup_commands,

@@ -127,7 +127,9 @@ pub(crate) fn run_live_qemu_artifact_replay(
         },
         None => resolved_quantum_budget(contract.max_quanta),
     };
-    config = config.with_quantum_budget(quantum_budget);
+    config = config
+        .with_quantum_budget(quantum_budget)
+        .with_max_quantum_ticks_opt(contract.max_quantum_ticks);
     if let Some(lifecycle_artifacts) = resources.lifecycle_artifacts {
         config = config
             .with_world_artifacts(lifecycle_artifacts.clone())
@@ -585,6 +587,7 @@ mod tests {
             max_quanta: None,
             run_ceiling_ticks: Some(PRODUCTION_CLI_RUN_CEILING_TICKS),
             lifecycle_quantum_budget: Some(PRODUCTION_CLI_QUANTUM_BUDGET),
+            max_quantum_ticks: Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS),
             coverage: false,
             fingerprint_scope: LiveQemuFingerprintScope::FullExecution,
             branch: LiveQemuReplayBranch::None,

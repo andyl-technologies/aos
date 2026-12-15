@@ -972,6 +972,10 @@ mod tests {
             &overrides,
             &temp.path().join("default-run-state"),
         )?;
+        assert_eq!(
+            config.max_quantum_ticks(),
+            Some(crate::cli_run_save::PRODUCTION_CLI_MAX_QUANTUM_TICKS)
+        );
         let alpha = config
             .node_guest_assets()
             .get(&crucible_engine::NodeId {

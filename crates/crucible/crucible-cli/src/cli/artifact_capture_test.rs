@@ -53,6 +53,7 @@ fn live_qemu_capture_rejects_missing_authoritative_final_snapshot()
             terminal_condition: RunTerminalCondition::Stopped,
             max_virtual_time_ticks: None,
             max_quanta: None,
+            max_quantum_ticks: Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS),
             coverage: false,
             execution_mode: RunExecutionMode::Interactive,
             startup_commands: &[],
@@ -101,6 +102,7 @@ fn batch_campaign_capture_uses_its_distinct_terminal_boundary()
             terminal_condition: RunTerminalCondition::Quiescence,
             max_virtual_time_ticks: None,
             max_quanta: None,
+            max_quantum_ticks: Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS),
             coverage: false,
             execution_mode: RunExecutionMode::ToCompletion,
             startup_commands: &[],
@@ -118,6 +120,10 @@ fn batch_campaign_capture_uses_its_distinct_terminal_boundary()
     assert_eq!(
         evidence.contract.execution_mode,
         RunExecutionMode::ToCompletion
+    );
+    assert_eq!(
+        evidence.contract.max_quantum_ticks,
+        Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS)
     );
     assert!(evidence.contract.terminal_savepoint.is_none());
     Ok(())

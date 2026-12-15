@@ -192,6 +192,7 @@ fn search_finding_reproduction_artifact_bytes(
                 max_quanta: None,
                 run_ceiling_ticks: Some(resolved_search_run_ceiling_ticks(plan, scenario)),
                 lifecycle_quantum_budget: Some(resolved_search_quantum_limit(plan)),
+                max_quantum_ticks: Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS),
                 coverage: plan.engine_strategy == crucible_engine::SearchStrategy::CoverageGuided,
                 fingerprint_scope: LiveQemuFingerprintScope::TerminalAllNodes,
                 branch: LiveQemuReplayBranch::None,

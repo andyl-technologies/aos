@@ -427,6 +427,12 @@ pub struct SingleScheduler {
     pub(super) timeline: SharedTimeline,
     pub(super) quantum_budget: u64,
     pub(super) time_limit: SimInstant,
+    /// Optional deterministic per-RUN virtual-time step cap in ticks.
+    ///
+    /// When `Some(step)` with `step > 0`, any single node RUN horizon is
+    /// capped at `current_time + step` without lowering `time_limit` or
+    /// prematurely parking the node `Idle`.
+    pub(super) max_quantum_ticks: Option<u64>,
     /// Runtime-only common-time cap for an exact production branch boundary.
     pub(super) branch_frontier_cap: Option<SimInstant>,
     /// Runtime-only common-time cap for the caller's current modeled stop.

@@ -516,6 +516,10 @@ fn campaign_run_save_on_fail_emits_byte_identical_artifact_and_trace_logs() {
     let contract = LiveQemuReplayContract::decode(&contract_payload.bytes)
         .or_panic("decode live QEMU replay contract");
     assert_eq!(contract.producer, "campaign-run");
+    assert_eq!(
+        contract.max_quantum_ticks,
+        Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS)
+    );
     assert!(contract.terminal_savepoint.is_none());
     let replayed = canonical_log_entries_from_artifact(&artifact)
         .or_panic("extract canonical log from artifact");

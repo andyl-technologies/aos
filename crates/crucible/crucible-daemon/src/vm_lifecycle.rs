@@ -175,6 +175,7 @@ pub struct ProductionVmLifecycleConfig {
     quantum_budget: u64,
     maximum_host_workers: usize,
     rendezvous_interval_ticks: Option<u64>,
+    max_quantum_ticks: Option<u64>,
     completion_timeout: Duration,
     unbounded_advance_completion: bool,
     coverage: QemuLaunchPluginSwitch,
@@ -253,6 +254,7 @@ impl std::fmt::Debug for ProductionVmLifecycleConfig {
             .field("run_ceiling_ticks", &self.run_ceiling_ticks)
             .field("quantum_budget", &self.quantum_budget)
             .field("maximum_host_workers", &self.maximum_host_workers)
+            .field("max_quantum_ticks", &self.max_quantum_ticks)
             .field("completion_timeout", &self.completion_timeout)
             .field("coverage", &self.coverage)
             .field("rr_control_boundary_trace", &self.rr_control_boundary_trace)

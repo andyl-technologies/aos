@@ -31,6 +31,7 @@ pub(crate) struct LiveQemuReplayContract {
     pub(crate) max_quanta: Option<u64>,
     pub(crate) run_ceiling_ticks: Option<u64>,
     pub(crate) lifecycle_quantum_budget: Option<u64>,
+    pub(crate) max_quantum_ticks: Option<u64>,
     pub(crate) coverage: bool,
     pub(crate) fingerprint_scope: LiveQemuFingerprintScope,
     pub(crate) branch: LiveQemuReplayBranch,
@@ -138,6 +139,9 @@ impl LiveQemuReplayContract {
                 &optional_u64_label(self.lifecycle_quantum_budget),
             ],
         );
+        if let Some(step) = self.max_quantum_ticks {
+            artifact_line(&mut text, &["max-quantum-ticks", &step.to_string()]);
+        }
         artifact_line(
             &mut text,
             &[
@@ -228,6 +232,7 @@ impl LiveQemuReplayContract {
         let mut snapshot = None;
         let mut bounds = None;
         let mut lifecycle = None;
+        let mut max_quantum_ticks = None;
         let mut fingerprint_scope = None;
         let mut branch = None;
         let mut network_choice_indices = Vec::new();
@@ -349,6 +354,15 @@ impl LiveQemuReplayContract {
                         ),
                     )?;
                 }
+                "max-quantum-ticks" => {
+                    require_field_count(line_index, tag, &fields, 2)?;
+                    set_once(
+                        &mut max_quantum_ticks,
+                        line_index,
+                        tag,
+                        parse_u64(line_index, tag, &fields[1])?,
+                    )?;
+                }
                 "fingerprints" => {
                     require_field_count(line_index, tag, &fields, 2)?;
                     let parsed = match fields[1].as_str() {
@@ -465,6 +479,7 @@ impl LiveQemuReplayContract {
             max_quanta,
             run_ceiling_ticks,
             lifecycle_quantum_budget,
+            max_quantum_ticks,
             coverage,
             fingerprint_scope: fingerprint_scope.ok_or_else(|| {
                 artifact_error("live-QEMU replay contract has no fingerprint scope")
@@ -583,6 +598,11 @@ impl LiveQemuReplayContract {
         if requires_terminal_scope != terminal_scope {
             return Err(artifact_error(
                 "live-QEMU replay fingerprint scope is incompatible with its producer",
+            ));
+        }
+        if self.max_quantum_ticks == Some(0) {
+            return Err(artifact_error(
+                "live-QEMU replay contract max-quantum-ticks must be nonzero",
             ));
         }
         if matches!(self.producer.as_str(), "search" | "campaign-search")

@@ -387,6 +387,7 @@ fn validate_world_and_runtime_bounds(
         || config.maximum_host_workers == 0
         || config.maximum_host_workers > quantum_loop::MAX_PRODUCTION_QEMU_HOST_WORKERS
         || config.rendezvous_interval_ticks == Some(0)
+        || config.max_quantum_ticks == Some(0)
     {
         return Err(loop_factory_error(
             "production QEMU lifecycle bounds must be nonzero",

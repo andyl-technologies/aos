@@ -19,6 +19,7 @@ pub(super) struct LocalDebugTarget {
     pub(super) seed: crucible_engine::Seed,
     pub(super) replay_quanta: u64,
     pub(super) replay_frontier_ticks: u64,
+    pub(super) max_quantum_ticks: Option<Option<u64>>,
     pub(super) failure_context: Option<ArtifactFailureContext>,
 }
 
@@ -86,6 +87,7 @@ pub(super) fn load_local_debug_target(
             seed,
             replay_quanta,
             replay_frontier_ticks,
+            max_quantum_ticks: live_contract.as_ref().map(|c| c.max_quantum_ticks),
             failure_context,
         });
     }
@@ -121,6 +123,7 @@ pub(super) fn load_local_debug_target(
             seed,
             replay_quanta,
             replay_frontier_ticks,
+            max_quantum_ticks: None,
             failure_context: None,
         });
     }
@@ -188,6 +191,9 @@ pub(super) fn run_ephemeral_local_qemu_debug(
     let mut lifecycle =
         production_qemu_lifecycle_config(backend, &plan.guest_assets, &deployment.run_state_root)?
             .with_run_ceiling_ticks(scenario_run_ceiling_ticks(&target.scenario_form));
+    if let Some(max_quantum_ticks) = target.max_quantum_ticks {
+        lifecycle = lifecycle.with_max_quantum_ticks_opt(max_quantum_ticks);
+    }
     lifecycle = production_session_lifecycle_config(lifecycle, &debug_authorization);
     if let Some(stride) = plan.checkpoint_stride {
         lifecycle = lifecycle.with_checkpoint_stride(stride);
