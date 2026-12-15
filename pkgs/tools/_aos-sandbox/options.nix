@@ -378,8 +378,26 @@ in {
 
       reapiSocketPath = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
-        default = "/run/aos-reapi.sock";
-        description = "Optional Unix domain socket path for the local Terrane REAPI v2 sidecar.";
+        default = "/run/terraned/reapi/reapi.sock";
+        description = "Optional Unix domain socket path for the local Terrane REAPI v2 sidecar (must reside in a dedicated subdirectory, e.g. `/run/terraned/reapi/reapi.sock`).";
+      };
+
+      reapiListenSocketPath = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "/run/aos-sandbox/host-reapi.sock";
+        description = "Optional Unix domain socket path where the host `aos-build-broker` serves HTTP/2 gRPC REAPI v2.";
+      };
+
+      walDir = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "/var/lib/aos-sandbox/.wal";
+        description = "Optional host directory receiving domain-partitioned canonical CBOR Terrane WAL provenance records from `aos-build-broker`.";
+      };
+
+      networkPolicyPath = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional `0600` JSON file containing the live `Network` policy for the host `aos-build-broker`.";
       };
 
       domain = lib.mkOption {
@@ -495,7 +513,19 @@ in {
       terraneReapiSocket = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional Unix domain socket path for `terraned`'s domain-partitioned REAPI v2 CAS backing `TerraneFetchBlobStore`.";
+        description = "Optional Unix domain socket path in a dedicated subdirectory (e.g. `/run/terraned/reapi/reapi.sock`) for `terraned`'s domain-partitioned REAPI v2 CAS backing `TerraneFetchBlobStore`.";
+      };
+
+      memoryMaxBytes = lib.mkOption {
+        type = lib.types.int;
+        default = 536870912;
+        description = "Cgroup `MemoryMax` limit in bytes for `aos-net-proxy.service` (default 512 MiB).";
+      };
+
+      openFiles = lib.mkOption {
+        type = lib.types.int;
+        default = 4096;
+        description = "`LimitNOFILE` open-file descriptor ceiling for `aos-net-proxy.service` (default 4096).";
       };
 
       user = lib.mkOption {

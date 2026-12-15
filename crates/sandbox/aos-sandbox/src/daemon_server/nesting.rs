@@ -36,9 +36,11 @@ use super::context::RequestCtx;
 ///
 /// Exhaustive over [`Request`] so any newly added daemon verb fails to compile
 /// until explicitly classified. Explicitly denies `Share`, `ExportView`,
-/// `Limits`, `SnapshotPublish`, `Restore` (and any `from_terrane`), `Export`
-/// with a Terrane target, and every other host-privileged verb not required for
-/// nested child lifecycle management.
+/// `SnapshotPublish`, `Restore` (and any `from_terrane`), `Export` with a
+/// Terrane target, and every other host-privileged verb not required for
+/// nested child lifecycle management. `Request::Limits` is permitted because
+/// `aos-sandbox create` queries it, and `handle_limits` returns a strictly
+/// attenuated parent-only envelope with zero host policy internals.
 #[must_use]
 pub(crate) fn sandbox_verb_allowed(request: &Request, raw_req: &Value) -> bool {
     if raw_req.get("from_terrane").is_some() {
@@ -55,6 +57,7 @@ pub(crate) fn sandbox_verb_allowed(request: &Request, raw_req: &Value) -> bool {
         | Request::Sessions(_)
         | Request::Status(_)
         | Request::List
+        | Request::Limits
         | Request::Configure { .. }
         | Request::Attach { .. }
         | Request::Detach { .. }
@@ -69,7 +72,6 @@ pub(crate) fn sandbox_verb_allowed(request: &Request, raw_req: &Value) -> bool {
         Request::Export { .. } => raw_req.get("terrane").is_none(),
         Request::Share { .. }
         | Request::ExportView { .. }
-        | Request::Limits
         | Request::SnapshotPublish { .. }
         | Request::Restore { .. }
         | Request::ConfigSync(_)
@@ -506,7 +508,7 @@ mod tests {
             },
             &empty
         ));
-        assert!(!sandbox_verb_allowed(&Request::Limits, &empty));
+        assert!(sandbox_verb_allowed(&Request::Limits, &empty));
         assert!(!sandbox_verb_allowed(
             &Request::SnapshotPublish {
                 id: 1,

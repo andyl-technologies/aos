@@ -36,7 +36,7 @@ use super::persist::{
     MAX_SURFACE_WAL_RETRIES, apply_effects_to_state, build_access_touch_effect,
     build_surface_wal_effects, persist_effects,
 };
-use super::reapi_unix::LocalUnixReapiPeer;
+use super::reapi_unix::{LocalUnixReapiPeer, SANDBOX_UID_BASE_MIN};
 use super::state::{DirtySurfaces, WireAdapter, hydrate_all_surfaces, hydrate_dirty_surfaces};
 use super::{TerranedService, TerranedState};
 
@@ -175,6 +175,7 @@ async fn handle_surface_request(
     let unix_preverified_writer = if surface_hint == SurfaceId::Reapi
         && !headers.contains_key(header::AUTHORIZATION)
         && let Some(peer) = local_unix_peer
+        && peer.uid < SANDBOX_UID_BASE_MIN
     {
         let tag = format!("terraned-local-unix-uid:{}", peer.uid);
         Some(SurfaceWriter {

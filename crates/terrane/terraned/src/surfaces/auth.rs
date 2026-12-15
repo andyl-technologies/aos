@@ -73,7 +73,11 @@ pub(super) fn check_auth(
     }
 
     let has_auth_header = headers.contains_key(header::AUTHORIZATION);
-    if verb == Verb::Read && policy.public_read && !has_auth_header {
+    if verb == Verb::Read
+        && policy.public_read
+        && policy.domain == Domain::Public
+        && !has_auth_header
+    {
         return Ok(());
     }
 

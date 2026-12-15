@@ -351,12 +351,14 @@
       "g terrane-seal 423"
       "g terrane-fuse 424"
       "g terrane-compact 425"
+      "g terrane-reapi 426"
       ''u terraned 420:420 "Terrane HTTP gateway daemon" / /sbin/nologin''
       ''u terrane-gc 421:421 "Terrane garbage collector daemon" / /sbin/nologin''
       ''u terrane-cache 422:422 "Terrane host cache daemon" / /sbin/nologin''
       ''u terrane-seal 423:423 "Terrane fs-verity sealer daemon" / /sbin/nologin''
       ''u terrane-fuse 424:424 "Terrane read-only FUSE server" / /sbin/nologin''
       ''u terrane-compact 425:425 "Terrane L0 WAL to L1 catalog compactor" / /sbin/nologin''
+      "m terraned terrane-reapi"
       "m terrane-seal terrane-cache"
       "m terrane-fuse terrane-cache"
     ]
@@ -365,6 +367,13 @@
       "m terrane-cache terraned"
       "m terrane-compact terraned"
     ];
+
+  reapiUnixArgs = lib.optionalString (cfg.gateway.reapiUnixSocket != null) (
+    " --reapi-unix-socket ${lib.escapeShellArg cfg.gateway.reapiUnixSocket}"
+    + " --reapi-unix-mode ${lib.escapeShellArg cfg.gateway.reapiUnixMode}"
+    + lib.concatMapStrings (uid: " --reapi-unix-allowed-uid ${toString uid}") cfg.gateway.reapiUnixAllowedUids
+    + lib.concatMapStrings (gid: " --reapi-unix-allowed-gid ${toString gid}") cfg.gateway.reapiUnixAllowedGids
+  );
 
   domainCacheNames = builtins.attrNames cfg.cache.domains;
 
@@ -524,9 +533,16 @@
     ++ lib.optionals (cfg.storeKind == "directory") [
       "d ${localStorePath} 2770 terraned terraned - -"
     ]
-    ++ lib.optionals (cfg.gateway.reapiUnixSocket != null && builtins.dirOf cfg.gateway.reapiUnixSocket != "/run") [
-      "d ${builtins.dirOf cfg.gateway.reapiUnixSocket} 0755 terraned terraned - -"
-    ]
+    ++ lib.optionals (cfg.gateway.reapiUnixSocket != null && builtins.dirOf cfg.gateway.reapiUnixSocket != "/run") (
+      let
+        reapiDir = builtins.dirOf cfg.gateway.reapiUnixSocket;
+        reapiParent = builtins.dirOf reapiDir;
+      in
+        lib.optional (reapiParent != "/run" && reapiParent != "/") "d ${reapiParent} 0755 terraned terraned - -"
+        # Setgid (`2750`) ensures the bound Unix socket inherits `reapiUnixGroup`
+        # while blocking all world traversal.
+        ++ ["d ${reapiDir} 2750 terraned ${cfg.gateway.reapiUnixGroup} - -"]
+    )
     ++ lib.optionals cfg.cache.enable [
       # Keep the domain cache root empty until `terrane-cache-setup.service`
       # runs `terrane-cached --setup-root`, which requires an empty root on
@@ -747,7 +763,40 @@ in {
       reapiUnixSocket = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional clean absolute Unix-domain socket path (e.g. `/run/aos-reapi.sock`) where `terraned` exposes HTTP/2 gRPC REAPI v2 with Bazel `:authority` normalization.";
+        description = "Optional clean absolute Unix-domain socket path in a dedicated subdirectory (e.g. `/run/terraned/reapi/reapi.sock`) where `terraned` exposes HTTP/2 gRPC REAPI v2 with Bazel `:authority` normalization.";
+      };
+
+      reapiUnixMode = lib.mkOption {
+        type = lib.types.str;
+        default = "0660";
+        description = "Octal permission mode applied to `reapiUnixSocket` (world permission bits are forbidden; defaults to `0660`).";
+      };
+
+      reapiUnixGroup = lib.mkOption {
+        type = lib.types.str;
+        default = "terrane-reapi";
+        description = "Host group owning the dedicated `reapiUnixSocket` parent directory (`2750`) and socket (defaults to `terrane-reapi`, GID 426).";
+      };
+
+      reapiUnixAllowedUids = lib.mkOption {
+        type = lib.types.listOf lib.types.int;
+        default =
+          [0]
+          ++ lib.optional (
+            (options.aos ? sandbox)
+            && config.aos.sandbox.enable
+            && config.aos.sandbox.netProxy.enable
+            && config.aos.sandbox.netProxy.terraneReapiSocket != null
+          )
+          config.aos.sandbox.netProxy.uid;
+        defaultText = lib.literalExpression "[0] (plus `aos.sandbox.netProxy.uid` when `aos-net-proxy` targets the Terrane REAPI socket)";
+        description = "Host UIDs authorized via `SO_PEERCRED` to connect to `reapiUnixSocket`.";
+      };
+
+      reapiUnixAllowedGids = lib.mkOption {
+        type = lib.types.listOf lib.types.int;
+        default = [];
+        description = "Optional host GIDs authorized via `SO_PEERCRED` to connect to `reapiUnixSocket`.";
       };
     };
 
@@ -1081,6 +1130,35 @@ in {
       {
         assertion = cfg.gateway.maxPack > 0;
         message = "aos.terrane.gateway.maxPack must be positive";
+      }
+      {
+        assertion =
+          cfg.gateway.reapiUnixSocket
+          == null
+          || (
+            isCleanAbsolutePath cfg.gateway.reapiUnixSocket
+            && builtins.dirOf cfg.gateway.reapiUnixSocket != "/run"
+          );
+        message = "aos.terrane.gateway.reapiUnixSocket must be a clean absolute path in a dedicated subdirectory (e.g. /run/terraned/reapi/reapi.sock), not directly under /run";
+      }
+      {
+        assertion =
+          cfg.gateway.reapiUnixSocket
+          == null
+          || builtins.match "0?[0-7]{2}0" cfg.gateway.reapiUnixMode != null;
+        message = "aos.terrane.gateway.reapiUnixMode must be an octal mode with zero world permission bits (e.g. \"0660\" or \"0600\")";
+      }
+      {
+        assertion = cfg.gateway.reapiUnixSocket == null || cfg.gateway.reapiUnixGroup != "";
+        message = "aos.terrane.gateway.reapiUnixGroup must be non-empty when reapiUnixSocket is set";
+      }
+      {
+        assertion = builtins.all (uid: uid >= 0) cfg.gateway.reapiUnixAllowedUids;
+        message = "every entry in aos.terrane.gateway.reapiUnixAllowedUids must be a non-negative UID";
+      }
+      {
+        assertion = builtins.all (gid: gid >= 0) cfg.gateway.reapiUnixAllowedGids;
+        message = "every entry in aos.terrane.gateway.reapiUnixAllowedGids must be a non-negative GID";
       }
       {
         assertion = !cfg.collector.enable || effectiveGcSweepSeconds > 0;
@@ -1430,6 +1508,10 @@ in {
         gid = 425;
         members = [];
       };
+      terrane-reapi = {
+        gid = 426;
+        members = ["terraned"];
+      };
     };
 
     aos.users.users = {
@@ -1439,7 +1521,7 @@ in {
         home = "/";
         shell = "/sbin/nologin";
         description = "Terrane HTTP gateway daemon";
-        extraGroups = [];
+        extraGroups = ["terrane-reapi"];
       };
       terrane-gc = {
         uid = 421;
@@ -1531,9 +1613,12 @@ in {
               ReadWritePaths =
                 lib.optional (cfg.storeKind == "directory") localStorePath
                 ++ lib.optional (cfg.gateway.reapiUnixSocket != null) (builtins.dirOf cfg.gateway.reapiUnixSocket);
+            }
+            // lib.optionalAttrs (cfg.gateway.reapiUnixSocket != null && cfg.gateway.reapiUnixGroup != "terraned") {
+              SupplementaryGroups = [cfg.gateway.reapiUnixGroup];
             };
           script = ''
-            exec ${pkgs.terrane}/bin/terraned --config /etc/terrane/config.toml${lib.optionalString (cfg.gateway.reapiUnixSocket != null) " --reapi-unix-socket ${lib.escapeShellArg cfg.gateway.reapiUnixSocket}"}
+            exec ${pkgs.terrane}/bin/terraned --config /etc/terrane/config.toml${reapiUnixArgs}
           '';
         };
       })

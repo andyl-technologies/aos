@@ -143,7 +143,17 @@
       inherit (cfg.terrane) enable storeLocation ipcDir domains issuers;
     };
     buildBroker = {
-      inherit (cfg.buildBroker) enable socketPath reapiSocketPath domain retireHostNixDaemon;
+      inherit
+        (cfg.buildBroker)
+        enable
+        socketPath
+        reapiSocketPath
+        reapiListenSocketPath
+        walDir
+        networkPolicyPath
+        domain
+        retireHostNixDaemon
+        ;
     };
     netProxy = {
       inherit
@@ -163,6 +173,8 @@
         maxRedirects
         extraCaBundle
         terraneReapiSocket
+        memoryMaxBytes
+        openFiles
         user
         uid
         group
