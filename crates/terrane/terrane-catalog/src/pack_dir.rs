@@ -20,7 +20,7 @@ use terrane_format::keys::{NONCE_BYTES, valid_writer_name};
 use crate::error::CatalogError;
 use crate::multimap::{MULTIMAP_SHARD_LIMIT, prolly_boundary, prolly_cut};
 use crate::wal::{
-    digest_from_cbor, domain_hash, map_cbor_err, read_digest_cbor, read_domain_cbor,
+    CborHashWriter, digest_from_cbor, map_cbor_err, read_digest_cbor, read_domain_cbor,
     write_domain_cbor,
 };
 
@@ -567,14 +567,54 @@ pub fn decode_pack_dir_shard(bytes: &[u8]) -> Result<Vec<(Digest, PackDirEntry)>
     Ok(out)
 }
 
-/// Computes the content-addressed BLAKE3 digest of a `pack-dir` leaf shard.
+fn hash_pack_hint_cbor(hw: &mut CborHashWriter, hint: &PackHint) -> Result<(), CatalogError> {
+    hw.write_array_header(3);
+    match &hint.location {
+        PackLocation::Main {
+            domain,
+            pack_id,
+            nonce,
+        } => {
+            hw.write_array_header(4);
+            hw.write_uint(0);
+            hw.write_domain(domain)?;
+            hw.write_bytes(pack_id.as_bytes());
+            hw.write_bytes(nonce);
+        }
+        PackLocation::WalDelta {
+            domain,
+            writer,
+            pack_id,
+            nonce,
+        } => {
+            hw.write_array_header(5);
+            hw.write_uint(1);
+            hw.write_domain(domain)?;
+            hw.write_bytes(writer);
+            hw.write_bytes(pack_id.as_bytes());
+            hw.write_bytes(nonce);
+        }
+    }
+    hw.write_uint(hint.offset);
+    hw.write_uint(hint.len);
+    Ok(())
+}
+
+/// Computes the content-addressed BLAKE3 digest of a `pack-dir` leaf shard by
+/// streaming CBOR directly into BLAKE3 with zero heap allocations.
 ///
 /// # Errors
 ///
 /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
 pub fn pack_dir_shard_digest(rows: &[(Digest, PackDirEntry)]) -> Result<Digest, CatalogError> {
-    let encoded = encode_pack_dir_shard(rows)?;
-    Ok(domain_hash(PACK_DIR_SHARD_DOMAIN, &encoded))
+    let mut hw = CborHashWriter::new(PACK_DIR_SHARD_DOMAIN);
+    hw.write_array_header(rows.len() as u64);
+    for (id, entry) in rows {
+        hw.write_array_header(2);
+        hw.write_bytes(id.as_bytes());
+        hash_pack_hint_cbor(&mut hw, entry)?;
+    }
+    Ok(hw.finalize())
 }
 
 /// Canonical `pack-dir` leaf shard entries sorted by object digest.
@@ -632,8 +672,16 @@ pub fn prolly_pack_dir_shards(
 ///
 /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
 pub fn pack_dir_tree_root(shards: &[PackDirShardMeta]) -> Result<Digest, CatalogError> {
-    let encoded = encode_pack_dir_index(shards)?;
-    Ok(domain_hash(PACK_DIR_ROOT_DOMAIN, &encoded))
+    let mut hw = CborHashWriter::new(PACK_DIR_ROOT_DOMAIN);
+    hw.write_array_header(shards.len() as u64);
+    for meta in shards {
+        hw.write_array_header(4);
+        hw.write_bytes(meta.min_id.as_bytes());
+        hw.write_bytes(meta.max_id.as_bytes());
+        hw.write_bytes(meta.node_id.as_bytes());
+        hw.write_uint(meta.row_count);
+    }
+    Ok(hw.finalize())
 }
 
 /// Authenticates a `pack-dir` shard against `expected_root` and looks up

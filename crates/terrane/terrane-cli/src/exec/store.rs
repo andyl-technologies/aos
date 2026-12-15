@@ -2,6 +2,7 @@
 //! object/tree/commit/history helpers shared across Terrane CLI commands.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -31,7 +32,9 @@ use terrane_catalog::wal::{
     EntryKind, GENESIS_HASH, PulledSegment, SegmentHeader, WalEntry, WalSegment, attribute_segment,
     merkle_root, segment_hash, segment_preimage,
 };
+use terrane_checkout::{CheckoutError, CheckoutOp, execute_checkout_streaming};
 use terrane_core::base::{ContentRef, Digest, Kind};
+use terrane_core::chunker::ChunkerProfile;
 use terrane_core::history::{Commit, History};
 use terrane_core::ident::{format_digest, object_id};
 use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace, decode_ref_op, encode_ref_op};
@@ -51,8 +54,9 @@ use terrane_jobs::pack_cache::GatewayPackCache;
 use terrane_jobs::runner::JobCredentials;
 use terrane_pack::verify::decode_and_verify_body;
 use terrane_pack::{
-    FRAME_HEADER_SIZE, HardenedZstdCodec, IndexRow, PackBody, PackCodec, PackScanner, ZstdCodec,
-    close_pack, decode_index, encode_index, extract_frame, index_of, max_decompressed,
+    FRAME_HEADER_SIZE, HardenedZstdCodec, IndexRow, PACK_HEADER_SIZE, PackBody, PackCodec,
+    PackScanner, SEAL_AT, ZstdCodec, close_pack, decode_index, encode_index, extract_frame,
+    index_of, max_decompressed,
 };
 use terrane_store::backend::ObjectStore;
 use terrane_store::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
@@ -1270,25 +1274,123 @@ impl StoreHandle {
         domain: &Domain,
         bodies: Vec<PackBody>,
     ) -> Result<(), CliError> {
-        let mut data_bodies = Vec::new();
-        let mut meta_bodies = Vec::new();
+        let mut batcher = StreamingPackBatcher::new();
         for body in bodies {
-            match body.kind {
-                Kind::Chunk | Kind::Manifest => data_bodies.push(body),
-                Kind::Node | Kind::Commit | Kind::Pack | Kind::Token => meta_bodies.push(body),
+            if let Some(sealed) = batcher.push(body)? {
+                let _ = self.put_raw_pack(domain, sealed).await?;
             }
         }
-        if !data_bodies.is_empty() {
-            let pack = close_pack(data_bodies)
-                .ok_or_else(|| CliError::new(Failure::Corrupt, "failed to seal data pack"))?;
-            let _ = self.put_raw_pack(domain, pack).await?;
-        }
-        if !meta_bodies.is_empty() {
-            let pack = close_pack(meta_bodies)
-                .ok_or_else(|| CliError::new(Failure::Corrupt, "failed to seal metadata pack"))?;
-            let _ = self.put_raw_pack(domain, pack).await?;
+        for sealed in batcher.finish()? {
+            let _ = self.put_raw_pack(domain, sealed).await?;
         }
         Ok(())
+    }
+}
+
+/// Bounded-memory pack batcher separating `PackFlag::Data` (`Kind::Chunk`) from
+/// `PackFlag::Metadata` (`Kind::Manifest | Kind::Node | Kind::Commit | Kind::Pack | Kind::Token`),
+/// deduplicating repeated object digests within a stream, and sealing packs as
+/// soon as accumulated frame bytes reach [`SEAL_AT`] (32 MiB).
+#[derive(Debug, Default)]
+pub struct StreamingPackBatcher {
+    seen: BTreeSet<Digest>,
+    data_bodies: Vec<PackBody>,
+    data_bytes: usize,
+    meta_bodies: Vec<PackBody>,
+    meta_bytes: usize,
+    seal_at: usize,
+}
+
+impl StreamingPackBatcher {
+    /// Creates a new batcher sealing packs at the canonical [`SEAL_AT`] (32 MiB)
+    /// boundary.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_seal_at(usize::try_from(SEAL_AT).unwrap_or(usize::MAX))
+    }
+
+    /// Creates a new batcher with an explicit sealing byte threshold (clamped
+    /// to at least [`PACK_HEADER_SIZE`] + [`FRAME_HEADER_SIZE`] + 1).
+    #[must_use]
+    pub fn with_seal_at(seal_at: usize) -> Self {
+        Self {
+            seen: BTreeSet::new(),
+            data_bodies: Vec::new(),
+            data_bytes: PACK_HEADER_SIZE,
+            meta_bodies: Vec::new(),
+            meta_bytes: PACK_HEADER_SIZE,
+            seal_at: seal_at.max(PACK_HEADER_SIZE + FRAME_HEADER_SIZE + 1),
+        }
+    }
+
+    /// Pushes one [`PackBody`] into the matching data or metadata batch.
+    ///
+    /// Returns `Ok(Some(sealed_pack_bytes))` whenever adding `body` would push
+    /// the current batch over the sealing threshold, sealing the prior batch
+    /// immediately so buffered chunk RAM stays bounded to `O(SEAL_AT)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if sealing a completed batch fails.
+    pub fn push(&mut self, body: PackBody) -> Result<Option<Vec<u8>>, CliError> {
+        if !self.seen.insert(body.id) {
+            return Ok(None);
+        }
+        let frame_len = FRAME_HEADER_SIZE.saturating_add(body.stored.len());
+        let (slot, bytes_slot, label) = match body.kind {
+            Kind::Chunk => (&mut self.data_bodies, &mut self.data_bytes, "data"),
+            Kind::Manifest | Kind::Node | Kind::Commit | Kind::Pack | Kind::Token => {
+                (&mut self.meta_bodies, &mut self.meta_bytes, "metadata")
+            }
+        };
+
+        let mut sealed = None;
+        if !slot.is_empty() && bytes_slot.saturating_add(frame_len) > self.seal_at {
+            let batch = std::mem::take(slot);
+            *bytes_slot = PACK_HEADER_SIZE;
+            sealed = Some(close_pack(batch).ok_or_else(|| {
+                CliError::new(Failure::Corrupt, format!("failed to seal {label} pack"))
+            })?);
+        }
+
+        *bytes_slot = bytes_slot.saturating_add(frame_len);
+        slot.push(body);
+        Ok(sealed)
+    }
+
+    /// Consumes the batcher and seals any remaining non-empty data and metadata
+    /// tail batches (data packs first, then metadata packs).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if sealing a tail batch fails.
+    pub fn finish(mut self) -> Result<Vec<Vec<u8>>, CliError> {
+        let mut packs = Vec::new();
+        if !self.data_bodies.is_empty() {
+            let batch = std::mem::take(&mut self.data_bodies);
+            packs.push(
+                close_pack(batch)
+                    .ok_or_else(|| CliError::new(Failure::Corrupt, "failed to seal data pack"))?,
+            );
+        }
+        if !self.meta_bodies.is_empty() {
+            let batch = std::mem::take(&mut self.meta_bodies);
+            packs.push(
+                close_pack(batch).ok_or_else(|| {
+                    CliError::new(Failure::Corrupt, "failed to seal metadata pack")
+                })?,
+            );
+        }
+        Ok(packs)
+    }
+
+    /// Extracts any remaining buffered data and metadata bodies without sealing
+    /// them (used by `cmd_commit` to merge tail bodies with tree/commit metadata).
+    #[must_use]
+    pub fn into_remaining_bodies(self) -> Vec<PackBody> {
+        let mut out = self.data_bodies;
+        out.extend(self.meta_bodies);
+        out
     }
 }
 
@@ -2093,6 +2195,41 @@ impl DirectObjectLoader {
         read_file(|id| objs.get(id).cloned(), cref)
             .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))
     }
+
+    /// Checks out `tree` into `target_path` by streaming each file's chunks
+    /// directly into the destination file descriptor via
+    /// [`execute_checkout_streaming`], keeping peak checkout RAM bounded to one
+    /// chunk plus the loader's LRU cap instead of materializing full files or
+    /// the entire tree in heap memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if checkout preconditions fail, any manifest or
+    /// chunk is missing/corrupt/misshapen, or filesystem writes fail.
+    pub async fn checkout_tree_streaming(
+        &mut self,
+        target_path: &Path,
+        tree: &Node,
+    ) -> Result<Vec<CheckoutOp>, CliError> {
+        let mut wrapper = ObjectLoader::Direct(std::mem::replace(
+            self,
+            Self {
+                store: Arc::clone(&self.store),
+                locations: BTreeMap::new(),
+                codec: HardenedZstdCodec::default(),
+                cache: BTreeMap::new(),
+                lru_order: BTreeMap::new(),
+                cached_bytes: 0,
+                max_cache_bytes: self.max_cache_bytes,
+                tick: 0,
+            },
+        ));
+        let res = wrapper.checkout_tree_streaming(target_path, tree).await;
+        if let ObjectLoader::Direct(restored) = wrapper {
+            *self = restored;
+        }
+        res
+    }
 }
 
 /// Demand-driven object loader over either a direct [`DirectObjectLoader`] or
@@ -2324,55 +2461,142 @@ impl ObjectLoader {
         Ok(closure)
     }
 
-    /// Fetches ONLY the chunk and manifest objects referenced by regular files
-    /// in `tree`, returning a map ready for `read_file`.
-    pub(super) async fn load_tree_file_objects(
+    /// Checks out `tree` into `target_path` by streaming each file's verified
+    /// chunks directly into its destination file descriptor without buffering
+    /// the entire tree or full multi-chunk files in RAM.
+    pub(super) async fn checkout_tree_streaming(
         &mut self,
+        target_path: &Path,
         tree: &Node,
-    ) -> Result<BTreeMap<Digest, Vec<u8>>, CliError> {
-        let mut crefs = Vec::new();
-        collect_tree_content_refs(tree, &mut crefs);
-        let mut objs = BTreeMap::new();
-        for cref in crefs {
-            match cref {
-                ContentRef::Inline(id) => {
-                    if !objs.contains_key(&id)
-                        && let Some((_, raw)) = self.get(&id).await?
-                    {
-                        objs.insert(id, raw);
+    ) -> Result<Vec<CheckoutOp>, CliError> {
+        type FetchReply = std::sync::mpsc::SyncSender<Result<Option<(Kind, Vec<u8>)>, CliError>>;
+
+        let (req_tx, mut req_rx) = tokio::sync::mpsc::channel::<(Digest, FetchReply)>(1);
+        let target_owned = target_path.to_path_buf();
+        let tree_owned = tree.clone();
+
+        let join = tokio::task::spawn_blocking(move || {
+            let fetch_object = |id: Digest| -> Result<Option<(Kind, Vec<u8>)>, CheckoutError> {
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                req_tx.blocking_send((id, reply_tx)).map_err(|_| {
+                    CheckoutError::Content("object loader channel closed".to_owned())
+                })?;
+                let res = reply_rx.recv().map_err(|_| {
+                    CheckoutError::Content("object loader dropped reply channel".to_owned())
+                })?;
+                res.map_err(|err| CheckoutError::Content(err.message))
+            };
+
+            execute_checkout_streaming(&target_owned, &tree_owned, |cref, file| match *cref {
+                ContentRef::Inline(chunk_id) => {
+                    let Some((kind, raw)) = fetch_object(chunk_id)? else {
+                        return Err(CheckoutError::Content(format!(
+                            "missing inline chunk {}",
+                            format_digest(&chunk_id)
+                        )));
+                    };
+                    if kind != Kind::Chunk {
+                        return Err(CheckoutError::Content(format!(
+                            "expected Chunk for {}, got {kind:?}",
+                            format_digest(&chunk_id)
+                        )));
                     }
+                    if object_id(Kind::Chunk, &raw) != chunk_id {
+                        return Err(CheckoutError::Content(format!(
+                            "inline chunk digest mismatch for {}",
+                            format_digest(&chunk_id)
+                        )));
+                    }
+                    file.write_all(&raw).map_err(|source| CheckoutError::Io {
+                        path: target_owned.clone(),
+                        source,
+                    })?;
+                    Ok(raw.len() as u64)
                 }
                 ContentRef::Chunked(manifest_id) => {
-                    if !objs.contains_key(&manifest_id)
-                        && let Some((_, raw)) = self.get(&manifest_id).await?
-                    {
-                        if let Ok(m) = decode_manifest(&raw) {
-                            for (chunk_id, _) in m.chunks {
-                                if !objs.contains_key(&chunk_id)
-                                    && let Some((_, chunk_raw)) = self.get(&chunk_id).await?
-                                {
-                                    objs.insert(chunk_id, chunk_raw);
-                                }
-                            }
-                        }
-                        objs.insert(manifest_id, raw);
+                    let Some((kind, raw)) = fetch_object(manifest_id)? else {
+                        return Err(CheckoutError::Content(format!(
+                            "missing manifest {}",
+                            format_digest(&manifest_id)
+                        )));
+                    };
+                    if kind != Kind::Manifest {
+                        return Err(CheckoutError::Content(format!(
+                            "expected Manifest for {}, got {kind:?}",
+                            format_digest(&manifest_id)
+                        )));
                     }
+                    if object_id(Kind::Manifest, &raw) != manifest_id {
+                        return Err(CheckoutError::Content(format!(
+                            "manifest digest mismatch for {}",
+                            format_digest(&manifest_id)
+                        )));
+                    }
+                    let manifest = decode_manifest(&raw)
+                        .map_err(|err| CheckoutError::Content(err.to_string()))?;
+                    if !manifest.shaped(&ChunkerProfile::production()) {
+                        return Err(CheckoutError::Content(format!(
+                            "manifest {} failed production chunker shape check",
+                            format_digest(&manifest_id)
+                        )));
+                    }
+                    let mut written = 0u64;
+                    for (chunk_id, expected_len) in manifest.chunks {
+                        let Some((ckind, chunk_raw)) = fetch_object(chunk_id)? else {
+                            return Err(CheckoutError::Content(format!(
+                                "missing chunk {}",
+                                format_digest(&chunk_id)
+                            )));
+                        };
+                        if ckind != Kind::Chunk {
+                            return Err(CheckoutError::Content(format!(
+                                "expected Chunk for {}, got {ckind:?}",
+                                format_digest(&chunk_id)
+                            )));
+                        }
+                        if chunk_raw.len() as u64 != expected_len {
+                            return Err(CheckoutError::Content(format!(
+                                "chunk {} length {} did not match manifest entry {expected_len}",
+                                format_digest(&chunk_id),
+                                chunk_raw.len()
+                            )));
+                        }
+                        if object_id(Kind::Chunk, &chunk_raw) != chunk_id {
+                            return Err(CheckoutError::Content(format!(
+                                "chunk digest mismatch for {}",
+                                format_digest(&chunk_id)
+                            )));
+                        }
+                        file.write_all(&chunk_raw)
+                            .map_err(|source| CheckoutError::Io {
+                                path: target_owned.clone(),
+                                source,
+                            })?;
+                        written = written.saturating_add(chunk_raw.len() as u64);
+                    }
+                    if written != manifest.size {
+                        return Err(CheckoutError::SizeMismatch {
+                            expected: manifest.size,
+                            actual: written,
+                        });
+                    }
+                    Ok(written)
                 }
-            }
-        }
-        Ok(objs)
-    }
-}
+            })
+        });
 
-fn collect_tree_content_refs(node: &Node, out: &mut Vec<ContentRef>) {
-    match node {
-        Node::Dir(entries) => {
-            for (_, child) in entries {
-                collect_tree_content_refs(child, out);
-            }
+        while let Some((id, reply_tx)) = req_rx.recv().await {
+            let res = self.get(&id).await;
+            let _ = reply_tx.send(res);
         }
-        Node::File { content, .. } => out.push(*content),
-        Node::Symlink(_) => {}
+
+        let ops = join
+            .await
+            .map_err(|err| {
+                CliError::new(Failure::Unavailable, format!("checkout task failed: {err}"))
+            })?
+            .map_err(|err| CliError::new(Failure::Refused, err.to_string()))?;
+        Ok(ops)
     }
 }
 

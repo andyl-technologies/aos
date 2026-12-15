@@ -9,6 +9,7 @@
 mod codec;
 mod serve;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -743,6 +744,49 @@ impl GatewayStore {
         out
     }
 
+    /// Returns a zero-copy borrowed view of `domain`'s resolved write shelf
+    /// whenever the cached shelf is fresh or `backing` is absent, falling back
+    /// to an owned read-through merge only on a stale cache with `backing`.
+    ///
+    /// Preserves the exact route-masking visibility of [`Self::masked_for_route`]
+    /// and [`Self::resolve_shelves`] without deep-cloning unrelated domains or
+    /// L1/Hotcache state on every write request.
+    #[must_use]
+    pub(crate) fn effective_write_shelf<'a>(
+        &'a self,
+        backing: Option<&'a Self>,
+        readable: &[Domain],
+        domain: &Domain,
+        wal_writer: Option<&[u8]>,
+    ) -> Cow<'a, GatewayShelf> {
+        let can_read = readable.contains(domain);
+        if !can_read && wal_writer.is_none() {
+            return Cow::Owned(GatewayShelf::empty());
+        }
+        let cached = self.shelves.get(domain);
+        let back = backing.and_then(|b| b.shelves.get(domain));
+        match (cached, back) {
+            (Some(c), None) => Cow::Borrowed(c),
+            (Some(c), Some(_)) if c.catalog.cache_fresh => Cow::Borrowed(c),
+            (None, None) => Cow::Owned(GatewayShelf::empty()),
+            (cached_opt, Some(b)) => {
+                if let Some(w) = wal_writer
+                    && !can_read
+                {
+                    let c_proj = cached_opt
+                        .map(|c| c.wal_writer_projection(w))
+                        .unwrap_or_else(GatewayShelf::empty);
+                    let b_proj = b.wal_writer_projection(w);
+                    Cow::Owned(read_through_on_miss(&c_proj, &b_proj))
+                } else {
+                    let empty = GatewayShelf::empty();
+                    let c = cached_opt.unwrap_or(&empty);
+                    Cow::Owned(read_through_on_miss(c, b))
+                }
+            }
+        }
+    }
+
     /// Projects all domains into a `terrane_trust::domains::DomainStore`
     /// (`Terrane.Wire.Gateway.view`).
     #[must_use]
@@ -1202,42 +1246,15 @@ fn handle_with_replay_mut<C: GatewayConfig>(
     let readable = token.readable_domains();
 
     let (response, effects) = match &route {
-        Route::PackPut(domain, pack) => {
-            let visible = store.masked_for_route(&readable, &route);
-            let visible_backing = backing.map(|b| b.masked_for_route(&readable, &route));
-            let write_shelves = visible.resolve_shelves(visible_backing.as_ref());
-            serve::serve_pack_put(config, &write_shelves, now, request, domain, *pack)
-        }
-        Route::WalAppend(domain, writer) => {
-            let visible = store.masked_for_route(&readable, &route);
-            let visible_backing = backing.map(|b| b.masked_for_route(&readable, &route));
-            let write_shelves = visible.resolve_shelves(visible_backing.as_ref());
-            serve::serve_wal_append(
-                config,
-                &write_shelves,
-                now,
-                &token,
-                &proof,
-                request,
-                domain,
-                writer,
-            )
-        }
-        Route::WalPackPut(domain, writer, pack) => {
-            let visible = store.masked_for_route(&readable, &route);
-            let visible_backing = backing.map(|b| b.masked_for_route(&readable, &route));
-            let write_shelves = visible.resolve_shelves(visible_backing.as_ref());
-            serve::serve_wal_pack_put(
-                config,
-                &write_shelves,
-                now,
-                &token,
-                request,
-                domain,
-                writer,
-                *pack,
-            )
-        }
+        Route::PackPut(domain, pack) => serve::serve_pack_put(
+            config, &readable, store, backing, now, request, domain, *pack,
+        ),
+        Route::WalAppend(domain, writer) => serve::serve_wal_append(
+            config, &readable, store, backing, now, &token, &proof, request, &route, domain, writer,
+        ),
+        Route::WalPackPut(domain, writer, pack) => serve::serve_wal_pack_put(
+            config, &readable, store, backing, now, &token, request, domain, writer, *pack,
+        ),
         Route::Endorse(domain) => serve::serve_endorse(config, now, request, domain),
         Route::Recall(domain) => serve::serve_recall(config, now, &proof, request, domain),
         Route::GlobalRecall => serve::serve_global_recall(config, now, &proof, request),

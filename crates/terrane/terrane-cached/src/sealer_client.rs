@@ -27,6 +27,10 @@ const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// below the 1 MiB IPC limit).
 const RECOVER_PAGE_LIMIT: u32 = 2048;
 
+/// Maximum number of idle `AF_UNIX` streams retained in [`SealerClient`]'s
+/// connection pool for parallel `terrane-seal` RPCs.
+const MAX_IDLE_SEALER_STREAMS: usize = 8;
+
 /// Result returned by [`SealerClient::seal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SealedResult {
@@ -37,24 +41,25 @@ pub struct SealedResult {
 }
 
 #[derive(Debug, Clone)]
-enum SealerEndpoint {
-    UnixPath {
+enum SealerTransport {
+    Pooled {
         socket_path: PathBuf,
         expected_sealer_uid: Option<u32>,
+        idle: Arc<Mutex<Vec<UnixStream>>>,
     },
-    FixedStream,
+    FixedStream(Arc<Mutex<Option<UnixStream>>>),
 }
 
-/// Asynchronous client for the synchronous `terrane-seal` Unix-domain socket.
+/// Asynchronous client for the `terrane-seal` Unix-domain socket.
 ///
-/// Serializes RPCs over a persistent `AF_UNIX` `SOCK_STREAM` (automatically
-/// reconnecting on transport error when configured with a socket path) and
-/// executes blocking socket I/O on Tokio's blocking pool so async worker
-/// threads are never stalled while `terrane-seal` hashes and fsyncs files.
+/// Pools up to 8 persistent `AF_UNIX` `SOCK_STREAM` connections when configured
+/// with a socket path (automatically reconnecting on transport error) so
+/// concurrent file seals run in parallel across `terrane-seal`'s worker pool
+/// without head-of-line blocking, while executing blocking socket I/O on
+/// Tokio's blocking pool so async worker threads are never stalled.
 #[derive(Debug, Clone)]
 pub struct SealerClient {
-    endpoint: SealerEndpoint,
-    stream: Arc<Mutex<Option<UnixStream>>>,
+    transport: SealerTransport,
 }
 
 fn connect_once(
@@ -124,11 +129,11 @@ impl SealerClient {
     ) -> Result<Self, CacheDaemonError> {
         let stream = connect_once(socket_path, expected_sealer_uid)?;
         Ok(Self {
-            endpoint: SealerEndpoint::UnixPath {
+            transport: SealerTransport::Pooled {
                 socket_path: socket_path.to_path_buf(),
                 expected_sealer_uid,
+                idle: Arc::new(Mutex::new(vec![stream])),
             },
-            stream: Arc::new(Mutex::new(Some(stream))),
         })
     }
 
@@ -161,11 +166,11 @@ impl SealerClient {
             match attempt {
                 Ok(stream) => {
                     return Ok(Self {
-                        endpoint: SealerEndpoint::UnixPath {
+                        transport: SealerTransport::Pooled {
                             socket_path: socket_path.to_path_buf(),
                             expected_sealer_uid,
+                            idle: Arc::new(Mutex::new(vec![stream])),
                         },
-                        stream: Arc::new(Mutex::new(Some(stream))),
                     });
                 }
                 Err(err) if is_retryable_connect_err(&err) && boottime_now() < deadline => {
@@ -185,8 +190,7 @@ impl SealerClient {
         let _ = stream.set_read_timeout(Some(DEFAULT_READ_TIMEOUT));
         let _ = stream.set_write_timeout(Some(DEFAULT_WRITE_TIMEOUT));
         Self {
-            endpoint: SealerEndpoint::FixedStream,
-            stream: Arc::new(Mutex::new(Some(stream))),
+            transport: SealerTransport::FixedStream(Arc::new(Mutex::new(Some(stream)))),
         }
     }
 
@@ -195,73 +199,80 @@ impl SealerClient {
         req: SealerRequest,
         attached_fd: Option<OwnedFd>,
     ) -> Result<SealerResponse, CacheDaemonError> {
-        let endpoint = self.endpoint.clone();
-        let stream_lock = Arc::clone(&self.stream);
-        tokio::task::spawn_blocking(move || {
-            let mut guard = stream_lock.lock().map_err(|_| CacheDaemonError::Io {
-                operation: "lock sealer client stream",
-                source: io::Error::other("sealer client mutex poisoned"),
-            })?;
-
-            let max_attempts = match endpoint {
-                SealerEndpoint::UnixPath { .. } => 2,
-                SealerEndpoint::FixedStream => 1,
-            };
-
-            let mut last_err: Option<CacheDaemonError> = None;
-            for attempt in 0..max_attempts {
-                if guard.is_none() {
-                    match &endpoint {
-                        SealerEndpoint::UnixPath {
-                            socket_path,
-                            expected_sealer_uid,
-                        } => {
-                            *guard = Some(connect_once(socket_path, *expected_sealer_uid)?);
+        let transport = self.transport.clone();
+        tokio::task::spawn_blocking(move || match transport {
+            SealerTransport::Pooled {
+                socket_path,
+                expected_sealer_uid,
+                idle,
+            } => {
+                let mut last_err: Option<CacheDaemonError> = None;
+                for attempt in 0..2 {
+                    let stream = {
+                        let mut pool = idle.lock().map_err(|_| CacheDaemonError::Io {
+                            operation: "lock sealer client pool",
+                            source: io::Error::other("sealer client pool mutex poisoned"),
+                        })?;
+                        pool.pop()
+                    };
+                    let stream = match stream {
+                        Some(s) => s,
+                        None => connect_once(&socket_path, expected_sealer_uid)?,
+                    };
+                    let fd_ref = attached_fd.as_ref().map(AsFd::as_fd);
+                    match send_sealer_request(stream.as_fd(), &req, fd_ref)
+                        .and_then(|()| recv_sealer_response(stream.as_fd()))
+                    {
+                        Ok(resp) => {
+                            if let Ok(mut pool) = idle.lock()
+                                && pool.len() < MAX_IDLE_SEALER_STREAMS
+                            {
+                                pool.push(stream);
+                            }
+                            return Ok(resp);
                         }
-                        SealerEndpoint::FixedStream => {
-                            return Err(CacheDaemonError::Io {
-                                operation: "sealer fixed stream disconnected",
-                                source: io::Error::new(
-                                    io::ErrorKind::BrokenPipe,
-                                    "fixed sealer stream closed",
-                                ),
-                            });
+                        Err(err) if is_transport_error(&err) => {
+                            last_err = Some(CacheDaemonError::Ipc(err));
+                            if attempt == 0 {
+                                tracing::warn!(
+                                    "terrane-seal connection broken; reconnecting and retrying RPC"
+                                );
+                                continue;
+                            }
                         }
+                        Err(err) => return Err(CacheDaemonError::Ipc(err)),
                     }
                 }
-
+                Err(last_err.unwrap_or_else(|| CacheDaemonError::Io {
+                    operation: "terrane-seal RPC",
+                    source: io::Error::other("terrane-seal RPC failed"),
+                }))
+            }
+            SealerTransport::FixedStream(stream_lock) => {
+                let mut guard = stream_lock.lock().map_err(|_| CacheDaemonError::Io {
+                    operation: "lock sealer client stream",
+                    source: io::Error::other("sealer client mutex poisoned"),
+                })?;
                 let Some(stream) = guard.as_ref() else {
                     return Err(CacheDaemonError::Io {
-                        operation: "acquire sealer client stream",
-                        source: io::Error::other("missing sealer stream"),
+                        operation: "sealer fixed stream disconnected",
+                        source: io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "fixed sealer stream closed",
+                        ),
                     });
                 };
                 let fd_ref = attached_fd.as_ref().map(AsFd::as_fd);
                 match send_sealer_request(stream.as_fd(), &req, fd_ref)
                     .and_then(|()| recv_sealer_response(stream.as_fd()))
                 {
-                    Ok(resp) => return Ok(resp),
-                    Err(err) if is_transport_error(&err) => {
-                        *guard = None;
-                        last_err = Some(CacheDaemonError::Ipc(err));
-                        if attempt + 1 < max_attempts {
-                            tracing::warn!(
-                                "terrane-seal connection broken; reconnecting and retrying RPC"
-                            );
-                            continue;
-                        }
-                    }
+                    Ok(resp) => Ok(resp),
                     Err(err) => {
                         *guard = None;
-                        return Err(CacheDaemonError::Ipc(err));
+                        Err(CacheDaemonError::Ipc(err))
                     }
                 }
             }
-
-            Err(last_err.unwrap_or_else(|| CacheDaemonError::Io {
-                operation: "terrane-seal RPC",
-                source: io::Error::other("terrane-seal RPC failed"),
-            }))
         })
         .await
         .map_err(|err| CacheDaemonError::Io {

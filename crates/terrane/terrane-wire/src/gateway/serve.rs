@@ -876,9 +876,12 @@ pub fn serve_read<R: GatewayReader>(
 // Write handlers (all 6 strictly create-if-absent / append-only)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn serve_pack_put<C: GatewayConfig>(
     config: &C,
-    shelves: &GatewayStore,
+    readable: &[Domain],
+    store: &GatewayStore,
+    backing: Option<&GatewayStore>,
     _now: u64,
     request: &GatewayRequest,
     domain: &Domain,
@@ -912,7 +915,7 @@ pub(super) fn serve_pack_put<C: GatewayConfig>(
         );
     };
 
-    let shelf = shelves.shelf(domain);
+    let shelf = store.effective_write_shelf(backing, readable, domain, None);
     if shelf.find_live_pack(&pack).is_some() {
         return (
             GatewayResponse {
@@ -959,15 +962,18 @@ pub(super) fn serve_pack_put<C: GatewayConfig>(
 #[allow(clippy::too_many_arguments)]
 fn wal_append_checks_ok<C: GatewayConfig>(
     config: &C,
-    shelves: &GatewayStore,
-    now: u64,
+    readable: &[Domain],
+    store: &GatewayStore,
+    backing: Option<&GatewayStore>,
+    shelf: &GatewayShelf,
     proof: &Proof,
     request: &GatewayRequest,
+    route: &Route,
     domain: &Domain,
     writer: &[u8],
-    seg: &WalSegment,
+    pulled: &PulledSegment,
 ) -> bool {
-    let shelf = shelves.shelf(domain);
+    let seg = &pulled.segment;
     let chain_ok = match shelf.catalog.wal_next_expected(writer) {
         Some((exp_seq, exp_prev)) => {
             seg.header.seq == exp_seq && seg.header.prev_wal_hash == exp_prev
@@ -994,30 +1000,32 @@ fn wal_append_checks_ok<C: GatewayConfig>(
 
     let envelope = request.envelope(proof);
     let auth_scheme = WireScheme::new(|k, m, s| config.verify_signature(k, m, s), &envelope);
-    let pulled = PulledSegment {
-        segment: seg.clone(),
-        key_seq: seg.header.seq,
-        server_created_at: now,
-    };
-    let live_store = shelves.to_domain_store(true);
-    let readable = [domain.clone(), Domain::Public];
-    for ae in attribute_segment(&pulled) {
+    let mut live_store = None;
+    let publish_readable = [domain.clone(), Domain::Public];
+    for ae in attribute_segment(pulled) {
         if ae.entry.kind == EntryKind::Live {
             let Ok(rec) = record_of_attributed(&auth_scheme, &ae) else {
                 return false;
             };
-            if let Some(root) = config.closure_of(&rec)
-                && observe(
+            if let Some(root) = config.closure_of(&rec) {
+                let ds = live_store.get_or_insert_with(|| {
+                    let visible = store.masked_for_route(readable, route);
+                    let visible_backing = backing.map(|b| b.masked_for_route(readable, route));
+                    let resolved = visible.resolve_shelves(visible_backing.as_ref());
+                    resolved.to_domain_store(true)
+                });
+                if observe(
                     |id| config.children(id),
-                    &readable,
-                    &live_store,
+                    &publish_readable,
+                    ds,
                     &Query::Publish {
                         domain: domain.clone(),
                         target: root,
                     },
                 ) != Answer::Accepted(true)
-            {
-                return false;
+                {
+                    return false;
+                }
             }
         }
     }
@@ -1027,11 +1035,14 @@ fn wal_append_checks_ok<C: GatewayConfig>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve_wal_append<C: GatewayConfig>(
     config: &C,
-    shelves: &GatewayStore,
+    readable: &[Domain],
+    store: &GatewayStore,
+    backing: Option<&GatewayStore>,
     now: u64,
     token: &Token,
     proof: &Proof,
     request: &GatewayRequest,
+    route: &Route,
     domain: &Domain,
     writer: &[u8],
 ) -> (GatewayResponse, Vec<Effect>) {
@@ -1084,16 +1095,17 @@ pub(super) fn serve_wal_append<C: GatewayConfig>(
     let envelope = request.envelope(proof);
     let auth_scheme = WireScheme::new(|k, m, s| config.verify_signature(k, m, s), &envelope);
     let sig_scheme = ReaderSigScheme(config);
+    let seq = seg.header.seq;
     let pulled = PulledSegment {
-        segment: seg.clone(),
-        key_seq: seg.header.seq,
+        segment: seg,
+        key_seq: seq,
         server_created_at: now,
     };
 
-    if &seg.header.domain != domain
-        || seg.header.writer_id.as_slice() != writer
-        || &seg.header.token != token
-        || seg.header.signer.as_slice() != token.holder()
+    if &pulled.segment.header.domain != domain
+        || pulled.segment.header.writer_id.as_slice() != writer
+        || &pulled.segment.header.token != token
+        || pulled.segment.header.signer.as_slice() != token.holder()
         || !validate_segment(
             &sig_scheme,
             &auth_scheme,
@@ -1113,8 +1125,8 @@ pub(super) fn serve_wal_append<C: GatewayConfig>(
         );
     }
 
-    let shelf = shelves.shelf(domain);
-    if shelf.catalog.wal_slot_occupied(writer, seg.header.seq) {
+    let shelf = store.effective_write_shelf(backing, readable, domain, Some(writer));
+    if shelf.catalog.wal_slot_occupied(writer, seq) {
         return (
             GatewayResponse {
                 outcome: Outcome::Conflict,
@@ -1123,7 +1135,9 @@ pub(super) fn serve_wal_append<C: GatewayConfig>(
             Vec::new(),
         );
     }
-    if !wal_append_checks_ok(config, shelves, now, proof, request, domain, writer, &seg) {
+    if !wal_append_checks_ok(
+        config, readable, store, backing, &shelf, proof, request, route, domain, writer, &pulled,
+    ) {
         return (
             GatewayResponse {
                 outcome: Outcome::Invalid,
@@ -1142,7 +1156,6 @@ pub(super) fn serve_wal_append<C: GatewayConfig>(
         );
     }
 
-    let seq = seg.header.seq;
     (
         GatewayResponse {
             outcome: Outcome::Created,
@@ -1153,7 +1166,7 @@ pub(super) fn serve_wal_append<C: GatewayConfig>(
             writer: writer.to_vec(),
             seq,
             bytes: request.body.clone(),
-            segment: seg,
+            segment: pulled.segment,
         }],
     )
 }
@@ -1161,7 +1174,9 @@ pub(super) fn serve_wal_append<C: GatewayConfig>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn serve_wal_pack_put<C: GatewayConfig>(
     config: &C,
-    shelves: &GatewayStore,
+    readable: &[Domain],
+    store: &GatewayStore,
+    backing: Option<&GatewayStore>,
     _now: u64,
     token: &Token,
     request: &GatewayRequest,
@@ -1211,7 +1226,7 @@ pub(super) fn serve_wal_pack_put<C: GatewayConfig>(
         );
     };
 
-    let shelf = shelves.shelf(domain);
+    let shelf = store.effective_write_shelf(backing, readable, domain, Some(writer));
     if let Some((existing_nonce, _)) = shelf.find_live_wal_pack(writer, &pack) {
         return (
             GatewayResponse {

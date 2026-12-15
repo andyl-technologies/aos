@@ -70,6 +70,123 @@ pub fn domain_hash(domain: &[u8], payload: &[u8]) -> Digest {
     Digest::new(*hasher.finalize().as_bytes())
 }
 
+/// Stack-buffered, zero-allocation streaming canonical RFC 8949 CBOR writer
+/// feeding into a domain-separated `blake3::Hasher` (`domain || 0x00 || CBOR(...)`).
+///
+/// Buffering into an 8 KiB stack slice coalesces tiny 1-9 byte CBOR headers
+/// and fields into full 8-chunk AVX2/SIMD `blake3::Hasher::update` calls with
+/// zero heap allocations.
+pub(crate) struct CborHashWriter {
+    hasher: blake3::Hasher,
+    buf: [u8; 8192],
+    pos: usize,
+}
+
+impl CborHashWriter {
+    pub(crate) fn new(domain: &[u8]) -> Self {
+        let mut writer = Self {
+            hasher: blake3::Hasher::new(),
+            buf: [0u8; 8192],
+            pos: 0,
+        };
+        writer.write_raw(domain);
+        writer.write_raw(&[0x00]);
+        writer
+    }
+
+    #[inline]
+    fn write_raw(&mut self, data: &[u8]) {
+        let len = data.len();
+        if len <= self.buf.len() - self.pos {
+            self.buf[self.pos..self.pos + len].copy_from_slice(data);
+            self.pos += len;
+            return;
+        }
+        if self.pos > 0 {
+            self.hasher.update(&self.buf[..self.pos]);
+            self.pos = 0;
+        }
+        if len >= self.buf.len() {
+            self.hasher.update(data);
+        } else {
+            self.buf[..len].copy_from_slice(data);
+            self.pos = len;
+        }
+    }
+
+    #[inline]
+    fn write_head(&mut self, major: u8, n: u64) {
+        let hi = major << 5;
+        if n <= 23 {
+            self.write_raw(&[hi | (n as u8)]);
+        } else if n <= u64::from(u8::MAX) {
+            self.write_raw(&[hi | 24, n as u8]);
+        } else if n <= u64::from(u16::MAX) {
+            let b = (n as u16).to_be_bytes();
+            self.write_raw(&[hi | 25, b[0], b[1]]);
+        } else if n <= u64::from(u32::MAX) {
+            let b = (n as u32).to_be_bytes();
+            self.write_raw(&[hi | 26, b[0], b[1], b[2], b[3]]);
+        } else {
+            let b = n.to_be_bytes();
+            self.write_raw(&[hi | 27, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_uint(&mut self, n: u64) {
+        self.write_head(0, n);
+    }
+
+    #[inline]
+    pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_head(2, bytes.len() as u64);
+        self.write_raw(bytes);
+    }
+
+    #[inline]
+    pub(crate) fn write_text_bytes(&mut self, bytes: &[u8]) -> Result<(), CatalogError> {
+        if std::str::from_utf8(bytes).is_err() {
+            return Err(CatalogError::Cbor(CborError::InvalidUtf8));
+        }
+        self.write_head(3, bytes.len() as u64);
+        self.write_raw(bytes);
+        Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn write_array_header(&mut self, len: u64) {
+        self.write_head(4, len);
+    }
+
+    pub(crate) fn write_domain(&mut self, domain: &Domain) -> Result<(), CatalogError> {
+        match domain {
+            Domain::Public => {
+                self.write_uint(0);
+                Ok(())
+            }
+            Domain::Private(name) => self.write_text_bytes(name),
+        }
+    }
+
+    pub(crate) fn write_wal_entry(&mut self, entry: &WalEntry) {
+        self.write_array_header(6);
+        self.write_bytes(&entry.ns);
+        self.write_bytes(&entry.key);
+        self.write_bytes(entry.content_id.as_bytes());
+        self.write_bytes(&entry.metadata);
+        self.write_uint(entry.attested_at);
+        self.write_uint(entry.kind.tag());
+    }
+
+    pub(crate) fn finalize(mut self) -> Digest {
+        if self.pos > 0 {
+            self.hasher.update(&self.buf[..self.pos]);
+        }
+        Digest::new(*self.hasher.finalize().as_bytes())
+    }
+}
+
 /// Decodes a 32-byte [`Digest`] from a CBOR byte string.
 pub(crate) fn digest_from_cbor(
     value: &CborValue,
@@ -343,16 +460,15 @@ pub fn compute_unsigned_payload_hash(
     domain: &Domain,
     entry: &WalEntry,
 ) -> Result<Digest, CatalogError> {
-    let mut enc =
-        Encoder::with_capacity(64 + entry.ns.len() + entry.key.len() + entry.metadata.len());
-    enc.write_array_header(6);
-    write_domain_cbor(&mut enc, domain)?;
-    enc.write_bytes(&entry.ns);
-    enc.write_bytes(&entry.key);
-    enc.write_bytes(entry.content_id.as_bytes());
-    enc.write_bytes(&entry.metadata);
-    enc.write_uint(entry.kind.tag());
-    Ok(domain_hash(ENTRY_UNSIGNED_DOMAIN, enc.as_bytes()))
+    let mut hw = CborHashWriter::new(ENTRY_UNSIGNED_DOMAIN);
+    hw.write_array_header(6);
+    hw.write_domain(domain)?;
+    hw.write_bytes(&entry.ns);
+    hw.write_bytes(&entry.key);
+    hw.write_bytes(entry.content_id.as_bytes());
+    hw.write_bytes(&entry.metadata);
+    hw.write_uint(entry.kind.tag());
+    Ok(hw.finalize())
 }
 
 /// Computes the deterministic variant identifier for `(domain, writer_token_id, entry)`
@@ -366,13 +482,12 @@ pub fn compute_variant_id(
     writer_token_id: Digest,
     entry: &WalEntry,
 ) -> Result<Digest, CatalogError> {
-    let mut enc =
-        Encoder::with_capacity(112 + entry.ns.len() + entry.key.len() + entry.metadata.len());
-    enc.write_array_header(3);
-    write_domain_cbor(&mut enc, domain)?;
-    enc.write_bytes(writer_token_id.as_bytes());
-    write_wal_entry_cbor(&mut enc, entry);
-    Ok(domain_hash(VARIANT_ID_DOMAIN, enc.as_bytes()))
+    let mut hw = CborHashWriter::new(VARIANT_ID_DOMAIN);
+    hw.write_array_header(3);
+    hw.write_domain(domain)?;
+    hw.write_bytes(writer_token_id.as_bytes());
+    hw.write_wal_entry(entry);
+    Ok(hw.finalize())
 }
 
 /// Clamps `entry.attested_at` symmetrically to

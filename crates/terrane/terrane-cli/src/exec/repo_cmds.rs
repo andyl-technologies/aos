@@ -13,9 +13,9 @@ use ed25519_dalek::SigningKey;
 use serde_json::json;
 use terrane_catalog::provenance::{DigestTarget, Endorsement};
 use terrane_catalog::recall::{RecallEntry, RecallTarget};
-use terrane_checkout::{execute_checkout, ingest_root, scan_directory};
+use terrane_checkout::{ingest_root, scan_directory};
 use terrane_core::algebra::{MergePolicy, merge as merge_trees};
-use terrane_core::base::{ContentRef, Kind};
+use terrane_core::base::Kind;
 use terrane_core::history::MergeBaseResult;
 use terrane_core::ident::{format_digest, hex_encode};
 use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace};
@@ -23,7 +23,7 @@ use terrane_core::tree::Node;
 use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, StoreKey};
-use terrane_format::manifest::{read_file, store_file};
+use terrane_format::manifest::store_file;
 use terrane_format::records::{
     RawRestoreRequest, RestoreTargets, StoreRecord, restore_raw_plan_from,
 };
@@ -39,8 +39,9 @@ use super::mount::{
     writable_mount_state_dir, write_writable_mount_state,
 };
 use super::store::{
-    AuthCreds, DynObjectStore, StoreHandle, build_commit_history_digests, build_signed_commit,
-    load_commit_obj, load_tree_for_commit, resolve_rev_commit, resolve_rev_commit_with_loader,
+    AuthCreds, DynObjectStore, StoreHandle, StreamingPackBatcher, build_commit_history_digests,
+    build_signed_commit, load_commit_obj, load_tree_for_commit, resolve_rev_commit,
+    resolve_rev_commit_with_loader,
 };
 use super::{
     CliError, render_path_bytes, require_store_raw, selected_domain, selected_ref,
@@ -268,20 +269,59 @@ pub(super) async fn cmd_commit(
         cached_objects = Some(objects);
         (merged_tree, Some(base_commit))
     } else {
-        let found = scan_directory(dir_path, |bytes| {
-            let (cref, objs) = store_file(bytes)
-                .map_err(|err| terrane_checkout::CheckoutError::Content(err.to_string()))?;
-            for obj in objs {
-                content_bodies.push(PackBody {
-                    kind: obj.kind,
-                    id: obj.id,
-                    codec: PackCodec::Raw,
-                    stored: obj.body,
-                });
+        // Stream directory scanning on a blocking thread and flush completed
+        // `SEAL_AT` (32 MiB) packs concurrently so peak ingest RAM stays
+        // bounded to O(SEAL_AT) rather than the full directory tree size.
+        let (pack_tx, mut pack_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        let dir_owned = dir_path.to_path_buf();
+        let scan_join = tokio::task::spawn_blocking(move || {
+            let mut batcher = StreamingPackBatcher::new();
+            let found = scan_directory(&dir_owned, |bytes| {
+                let (cref, objs) = store_file(bytes)
+                    .map_err(|err| terrane_checkout::CheckoutError::Content(err.to_string()))?;
+                for obj in objs {
+                    let sealed = batcher
+                        .push(PackBody {
+                            kind: obj.kind,
+                            id: obj.id,
+                            codec: PackCodec::Raw,
+                            stored: obj.body,
+                        })
+                        .map_err(|err| terrane_checkout::CheckoutError::Content(err.message))?;
+                    if let Some(pack_bytes) = sealed {
+                        pack_tx.blocking_send(pack_bytes).map_err(|_| {
+                            terrane_checkout::CheckoutError::Content(
+                                "pack upload channel closed during ingest".to_owned(),
+                            )
+                        })?;
+                    }
+                }
+                Ok(cref)
+            })?;
+            Ok::<_, terrane_checkout::CheckoutError>((found, batcher.into_remaining_bodies()))
+        });
+
+        let mut upload_err: Option<CliError> = None;
+        while let Some(pack_bytes) = pack_rx.recv().await {
+            if upload_err.is_none()
+                && let Err(err) = store.put_raw_pack(&domain, pack_bytes).await
+            {
+                upload_err = Some(err);
             }
-            Ok(cref)
-        })
-        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+        }
+        let (found, remaining_bodies) = scan_join
+            .await
+            .map_err(|err| {
+                CliError::new(
+                    Failure::Unavailable,
+                    format!("ingest scan task failed: {err}"),
+                )
+            })?
+            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+        if let Some(err) = upload_err {
+            return Err(err);
+        }
+        content_bodies = remaining_bodies;
 
         let tree = ingest_root(&found).map_err(|bad_path| {
             CliError::new(
@@ -389,13 +429,9 @@ pub(super) async fn cmd_checkout(
     let (cid, tree) = loader
         .resolve_view_tree(&store, &domain, &view, selector.as_ref())
         .await?;
-    let file_objects = loader.load_tree_file_objects(&tree).await?;
-
-    let ops = execute_checkout(Path::new(dir_raw), &tree, |cref: &ContentRef| {
-        read_file(|id| file_objects.get(id).cloned(), cref)
-            .map_err(|err| terrane_checkout::CheckoutError::Content(err.to_string()))
-    })
-    .map_err(|err| CliError::new(Failure::Refused, err.to_string()))?;
+    let ops = loader
+        .checkout_tree_streaming(Path::new(dir_raw), &tree)
+        .await?;
 
     if inv.has_flag("json") {
         Ok(json!({

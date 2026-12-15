@@ -20,7 +20,7 @@ use crate::multimap::{
     read_zone_shard_meta_cbor, shard_digest, shard_tree_root, shards_ordered,
     write_zone_shard_meta_cbor,
 };
-use crate::wal::{digest_from_cbor, domain_hash, map_cbor_err, read_digest_cbor};
+use crate::wal::{CborHashWriter, digest_from_cbor, domain_hash, map_cbor_err, read_digest_cbor};
 
 /// Domain-separation prefix for `Hotcache` digests committed in `Manifest.hotcache_hash`.
 pub const HOTCACHE_DOMAIN: &[u8] = b"terrane-hotcache-v1";
@@ -377,14 +377,32 @@ impl Hotcache {
 }
 
 /// Computes the canonical digest of `hc` committed in `Manifest.hotcache_hash`
-/// (`Terrane.Multimap.hotcacheDigest`).
+/// (`Terrane.Multimap.hotcacheDigest`) by streaming CBOR directly into BLAKE3
+/// with zero heap allocations.
 ///
 /// # Errors
 ///
 /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
 pub fn hotcache_digest(hc: &Hotcache) -> Result<Digest, CatalogError> {
-    let encoded = hc.encode()?;
-    Ok(domain_hash(HOTCACHE_DOMAIN, &encoded))
+    let mut hw = CborHashWriter::new(HOTCACHE_DOMAIN);
+    hw.write_array_header(5);
+    hw.write_bytes(hc.root.as_bytes());
+    hw.write_array_header(hc.top_levels.len() as u64);
+    for (k, nid) in &hc.top_levels {
+        hw.write_array_header(2);
+        hw.write_bytes(k);
+        hw.write_bytes(nid.as_bytes());
+    }
+    hw.write_array_header(hc.shards.len() as u64);
+    for shard in &hc.shards {
+        hw.write_array_header(3);
+        hw.write_bytes(&shard.min_key);
+        hw.write_bytes(&shard.max_key);
+        hw.write_bytes(shard.node_id.as_bytes());
+    }
+    hw.write_uint(hc.bloom_bits as u64);
+    hw.write_bytes(&hc.bloom);
+    Ok(hw.finalize())
 }
 
 /// Content-addressed external shard pair `(shard_digest, records)`.
@@ -411,8 +429,13 @@ pub fn build_hotcache_with_shards(
     let shard_blobs: Vec<(Digest, Vec<Record>)> =
         pairs.into_iter().map(|(m, rs)| (m.node_id, rs)).collect();
     let root = shard_tree_root(&metas)?;
-    let keys: Vec<RecordKey> = records.iter().map(|r| r.rkey.clone()).collect();
-    let bloom = build_bloom(bloom_bits, &keys);
+    let mut bloom = vec![0u8; bloom_bits.div_ceil(8)];
+    for rec in records {
+        let i0 = bloom_bit_index(bloom_bits, 0, &rec.rkey.ns, &rec.rkey.key);
+        let i1 = bloom_bit_index(bloom_bits, 1, &rec.rkey.ns, &rec.rkey.key);
+        bloom[i0 >> 3] |= 1u8 << (i0 & 7);
+        bloom[i1 >> 3] |= 1u8 << (i1 & 7);
+    }
     let top_levels: Vec<(Vec<u8>, Digest)> = metas
         .iter()
         .map(|s| (s.max_key.clone(), s.node_id))

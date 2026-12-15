@@ -43,6 +43,57 @@ pub const MAX_LEASE_KEYS: usize = 65_536;
 /// Maximum number of simultaneously active (live or in-grace) leases.
 pub const MAX_ACTIVE_LEASES: usize = 4_096;
 
+/// Bounded concurrency for parallel upstream/local chunk fetches in
+/// `read_range` and `seal_from_content_ref`.
+const CHUNK_FETCH_CONCURRENCY: usize = 8;
+
+/// Polls up to `limit` fallible futures concurrently and returns their outputs
+/// in exact input order, cancelling remaining in-flight futures on first error.
+async fn run_bounded<T, E, F>(futures: Vec<F>, limit: usize) -> Result<Vec<T>, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let cap = limit.max(1);
+    let total = futures.len();
+    let mut pending: Vec<(usize, std::pin::Pin<Box<F>>)> = futures
+        .into_iter()
+        .enumerate()
+        .map(|(idx, f)| (idx, Box::pin(f)))
+        .collect();
+    pending.reverse();
+
+    let mut in_flight: Vec<(usize, std::pin::Pin<Box<F>>)> = Vec::with_capacity(cap.min(total));
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+
+    while !pending.is_empty() || !in_flight.is_empty() {
+        while in_flight.len() < cap {
+            if let Some(next) = pending.pop() {
+                in_flight.push(next);
+            } else {
+                break;
+            }
+        }
+        let completed = std::future::poll_fn(|cx| {
+            for i in 0..in_flight.len() {
+                if let std::task::Poll::Ready(res) = in_flight[i].1.as_mut().poll(cx) {
+                    let (idx, _) = in_flight.swap_remove(i);
+                    return std::task::Poll::Ready((idx, res));
+                }
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        match completed {
+            (idx, Ok(val)) => results[idx] = Some(val),
+            (_, Err(err)) => return Err(err),
+        }
+    }
+
+    let mut out = Vec::with_capacity(total);
+    out.extend(results.into_iter().flatten());
+    Ok(out)
+}
+
 /// Explicit monotonic clock abstraction (zero `Instant::now` / `SystemTime::now`).
 pub trait HostClock: Send + Sync {
     /// Returns the current monotonic timestamp in whole seconds.
@@ -1150,29 +1201,53 @@ impl HostCacheDaemon {
 
                 let mut rem_offset = offset;
                 let mut rem_len = len;
-                let mut out = Vec::new();
-                for (chunk_id, chunk_len) in &manifest.chunks {
+                let mut spans: Vec<(Digest, u64, usize, usize)> = Vec::new();
+                let mut total_take = 0usize;
+                for &(chunk_id, chunk_len) in &manifest.chunks {
                     if rem_len == 0 {
                         break;
                     }
-                    if *chunk_len <= rem_offset {
-                        rem_offset -= *chunk_len;
+                    if chunk_len <= rem_offset {
+                        rem_offset -= chunk_len;
                         continue;
                     }
-                    let chunk = self.fetch_or_load_object(Kind::Chunk, *chunk_id).await?;
-                    if chunk.len() as u64 != *chunk_len {
+                    let chunk_len_usize = usize::try_from(chunk_len).unwrap_or(usize::MAX);
+                    let start = usize::try_from(rem_offset)
+                        .unwrap_or(chunk_len_usize)
+                        .min(chunk_len_usize);
+                    let avail = chunk_len_usize.saturating_sub(start);
+                    let take = usize::try_from(rem_len).unwrap_or(avail).min(avail);
+                    spans.push((chunk_id, chunk_len, start, take));
+                    total_take = total_take.saturating_add(take);
+                    rem_len -= take as u64;
+                    rem_offset = 0;
+                }
+
+                let fetched = if spans.len() <= 1 {
+                    let mut single = Vec::with_capacity(spans.len());
+                    for &(chunk_id, _, _, _) in &spans {
+                        single.push(self.fetch_or_load_object(Kind::Chunk, chunk_id).await?);
+                    }
+                    single
+                } else {
+                    let futs = spans
+                        .iter()
+                        .map(|&(chunk_id, _, _, _)| {
+                            self.fetch_or_load_object(Kind::Chunk, chunk_id)
+                        })
+                        .collect();
+                    run_bounded(futs, CHUNK_FETCH_CONCURRENCY).await?
+                };
+
+                let mut out = Vec::with_capacity(total_take);
+                for ((chunk_id, chunk_len, start, take), chunk) in spans.into_iter().zip(fetched) {
+                    if chunk.len() as u64 != chunk_len {
                         return Err(CacheDaemonError::IntegrityFailed {
                             detail: format!("chunk {chunk_id} length mismatch"),
                         });
                     }
-                    let start = usize::try_from(rem_offset)
-                        .unwrap_or(chunk.len())
-                        .min(chunk.len());
-                    let avail = chunk.len() - start;
-                    let take = usize::try_from(rem_len).unwrap_or(avail).min(avail);
-                    out.extend_from_slice(&chunk[start..start + take]);
-                    rem_len -= take as u64;
-                    rem_offset = 0;
+                    let end = start.saturating_add(take).min(chunk.len());
+                    out.extend_from_slice(&chunk[start..end]);
                 }
                 Ok(out)
             }
@@ -1345,17 +1420,33 @@ impl HostCacheDaemon {
                     logical_len: expected_total,
                 } => {
                     covered_chunks.reserve(chunks.len());
-                    for (chunk_id, chunk_len) in chunks {
-                        let chunk = self.fetch_or_load_object(Kind::Chunk, chunk_id).await?;
-                        if chunk.len() as u64 != chunk_len {
-                            return Err(CacheDaemonError::IntegrityFailed {
-                                detail: format!("chunk {chunk_id} length mismatch"),
-                            });
+                    // Fetch chunks in bounded concurrent windows so multi-chunk
+                    // files overlap upstream/local I/O while keeping staging
+                    // memory strictly bounded and output order deterministic.
+                    for window in chunks.chunks(CHUNK_FETCH_CONCURRENCY) {
+                        let fetched = if window.len() == 1 {
+                            vec![self.fetch_or_load_object(Kind::Chunk, window[0].0).await?]
+                        } else {
+                            let futs = window
+                                .iter()
+                                .map(|&(chunk_id, _)| {
+                                    self.fetch_or_load_object(Kind::Chunk, chunk_id)
+                                })
+                                .collect();
+                            run_bounded(futs, CHUNK_FETCH_CONCURRENCY).await?
+                        };
+
+                        for (&(chunk_id, chunk_len), chunk) in window.iter().zip(fetched) {
+                            if chunk.len() as u64 != chunk_len {
+                                return Err(CacheDaemonError::IntegrityFailed {
+                                    detail: format!("chunk {chunk_id} length mismatch"),
+                                });
+                            }
+                            hasher.update(&chunk);
+                            written_total = written_total.saturating_add(chunk_len);
+                            file = write_staging_chunk(file, chunk).await?;
+                            covered_chunks.push(chunk_id);
                         }
-                        hasher.update(&chunk);
-                        written_total = written_total.saturating_add(chunk_len);
-                        file = write_staging_chunk(file, chunk).await?;
-                        covered_chunks.push(chunk_id);
                     }
                     if written_total != expected_total {
                         return Err(CacheDaemonError::IntegrityFailed {

@@ -20,7 +20,9 @@ pub mod exec;
 pub mod parser;
 pub mod token_bundle;
 
-pub use exec::{CliError, DEFAULT_LOADER_CACHE_BYTES, DirectObjectLoader, execute};
+pub use exec::{
+    CliError, DEFAULT_LOADER_CACHE_BYTES, DirectObjectLoader, StreamingPackBatcher, execute,
+};
 
 pub use parser::{
     ArgSpec, Arity, COMMANDS, CommandSpec, Failure, FlagSpec, GLOBAL_FLAGS, Invocation, Kind,

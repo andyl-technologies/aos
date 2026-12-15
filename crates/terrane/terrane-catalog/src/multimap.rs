@@ -18,8 +18,8 @@
 //! compact_lease = [bytes(store(16B)), text(holder), uint(epoch), uint(expiresAt), uint(margin)]
 //! ```
 
-use terrane_authz::TokenSignatureScheme;
 use terrane_authz::token::{domain_from_cbor, domain_to_cbor};
+use terrane_authz::{RootBlock, TokenSignatureScheme};
 use terrane_cbor::{CborValue, Decoder, Encoder, decode as cbor_decode, encode as cbor_encode};
 use terrane_core::base::{Digest, valid_utf8};
 use terrane_format::domain::Domain;
@@ -28,9 +28,9 @@ use terrane_format::records::STORE_UUID_LEN;
 
 use crate::error::CatalogError;
 use crate::wal::{
-    AttributedEntry, EntryKind, GENESIS_HASH, Watermark, compute_unsigned_payload_hash,
-    compute_variant_id, digest_from_cbor, domain_hash, map_cbor_err, read_digest_cbor,
-    read_domain_cbor, write_domain_cbor,
+    AttributedEntry, CborHashWriter, EntryKind, GENESIS_HASH, Watermark,
+    compute_unsigned_payload_hash, compute_variant_id, digest_from_cbor, domain_hash, map_cbor_err,
+    read_digest_cbor, read_domain_cbor, write_domain_cbor,
 };
 
 /// Domain-separation prefix for external multimap shard digests.
@@ -534,15 +534,40 @@ pub fn decode_shard(bytes: &[u8]) -> Result<Vec<Record>, CatalogError> {
     Ok(records)
 }
 
+fn hash_record_cbor(hw: &mut CborHashWriter, rec: &Record) {
+    hw.write_array_header(4);
+    hw.write_bytes(&rec.rkey.ns);
+    hw.write_bytes(&rec.rkey.key);
+    hw.write_bytes(rec.rkey.variant_id.as_bytes());
+    hw.write_array_header(7);
+    hw.write_bytes(rec.val.content_id.as_bytes());
+    hw.write_bytes(rec.val.unsigned_payload_hash.as_bytes());
+    hw.write_bytes(rec.val.writer_token_id.as_bytes());
+    hw.write_bytes(&rec.val.metadata);
+    hw.write_array_header(rec.val.origin_claims.len() as u64);
+    for (k, v) in &rec.val.origin_claims {
+        hw.write_array_header(2);
+        hw.write_bytes(k);
+        hw.write_bytes(v);
+    }
+    hw.write_uint(rec.val.attested_at);
+    hw.write_uint(rec.val.kind.tag());
+}
+
 /// Computes the content-addressed BLAKE3 digest of an external multimap shard
-/// (`Terrane.Multimap.shardDigest`).
+/// (`Terrane.Multimap.shardDigest`) by streaming CBOR directly into BLAKE3
+/// with zero heap allocations.
 ///
 /// # Errors
 ///
 /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
 pub fn shard_digest(records: &[Record]) -> Result<Digest, CatalogError> {
-    let encoded = encode_shard(records)?;
-    Ok(domain_hash(SHARD_DOMAIN, &encoded))
+    let mut hw = CborHashWriter::new(SHARD_DOMAIN);
+    hw.write_array_header(records.len() as u64);
+    for rec in records {
+        hash_record_cbor(&mut hw, rec);
+    }
+    Ok(hw.finalize())
 }
 
 /// Returns whether every record in `records` satisfies [`Record::is_valid`]
@@ -921,18 +946,17 @@ pub fn prolly_leaf_shards(
 }
 
 fn hash_shard_level1(domain: &[u8], shards: &[ZoneShardMeta]) -> Result<Digest, CatalogError> {
-    let estimated: usize = 8 + shards
-        .iter()
-        .map(|s| 40 + s.min_key.len() + s.max_key.len())
-        .sum::<usize>();
-    let mut enc = Encoder::with_capacity(estimated);
-    enc.write_array_header(2);
-    enc.write_uint(1);
-    enc.write_array_header(shards.len() as u64);
+    let mut hw = CborHashWriter::new(domain);
+    hw.write_array_header(2);
+    hw.write_uint(1);
+    hw.write_array_header(shards.len() as u64);
     for shard in shards {
-        write_zone_shard_meta_cbor(&mut enc, shard);
+        hw.write_array_header(3);
+        hw.write_bytes(&shard.min_key);
+        hw.write_bytes(&shard.max_key);
+        hw.write_bytes(shard.node_id.as_bytes());
     }
-    Ok(domain_hash(domain, enc.as_bytes()))
+    Ok(hw.finalize())
 }
 
 fn hash_shard_inner(
@@ -940,17 +964,38 @@ fn hash_shard_inner(
     level: u64,
     children: &[(Vec<u8>, Digest)],
 ) -> Result<Digest, CatalogError> {
-    let estimated: usize = 16 + children.iter().map(|(k, _)| 40 + k.len()).sum::<usize>();
-    let mut enc = Encoder::with_capacity(estimated);
-    enc.write_array_header(2);
-    enc.write_uint(level);
-    enc.write_array_header(children.len() as u64);
+    let mut hw = CborHashWriter::new(domain);
+    hw.write_array_header(2);
+    hw.write_uint(level);
+    hw.write_array_header(children.len() as u64);
     for (k, d) in children {
-        enc.write_array_header(2);
-        enc.write_bytes(k);
-        enc.write_bytes(d.as_bytes());
+        hw.write_array_header(2);
+        hw.write_bytes(k);
+        hw.write_bytes(d.as_bytes());
     }
-    Ok(domain_hash(domain, enc.as_bytes()))
+    Ok(hw.finalize())
+}
+
+fn prolly_cut_ranges<T, F>(limit: usize, mut ends: F, items: &[T]) -> Vec<(usize, usize)>
+where
+    F: FnMut(&T) -> bool,
+{
+    let cap = limit.max(1);
+    let mut ranges = Vec::with_capacity((items.len() / 32).max(1));
+    let mut start = 0usize;
+    while start < items.len() {
+        let mut end = start;
+        while end < items.len() {
+            let should_cut = ends(&items[end]);
+            end += 1;
+            if should_cut || (end - start) >= cap {
+                break;
+            }
+        }
+        ranges.push((start, end));
+        start = end;
+    }
+    ranges
 }
 
 /// Computes the canonical Prolly Merkle root over a list of [`ZoneShardMeta`]
@@ -961,26 +1006,28 @@ fn hash_shard_inner(
 /// Returns [`CatalogError::Cbor`] if CBOR encoding fails.
 pub fn shard_tree_root(shards: &[ZoneShardMeta]) -> Result<Digest, CatalogError> {
     if shards.is_empty() {
-        let encoded = cbor_encode(&CborValue::Array(vec![
-            CborValue::Uint(0),
-            CborValue::Array(Vec::new()),
-        ]))?;
-        return Ok(domain_hash(MULTIMAP_ROOT_DOMAIN, &encoded));
+        let mut hw = CborHashWriter::new(MULTIMAP_ROOT_DOMAIN);
+        hw.write_array_header(2);
+        hw.write_uint(0);
+        hw.write_array_header(0);
+        return Ok(hw.finalize());
     }
 
-    // Level 1: group leaf shards into level-1 summary nodes authenticating each
-    // full `ZoneShardMeta` (`[min_key, max_key, node_id]`).
-    let leaf_chunks = prolly_cut(
+    // Level 1: group leaf shards into level-1 summary nodes without cloning
+    // `ZoneShardMeta` items.
+    let leaf_ranges = prolly_cut_ranges(
         MULTIMAP_SHARD_LIMIT,
         |z: &ZoneShardMeta| prolly_boundary(1, &z.max_key),
         shards,
     );
-    if leaf_chunks.len() == 1 {
-        return hash_shard_level1(MULTIMAP_ROOT_DOMAIN, &leaf_chunks[0]);
+    if leaf_ranges.len() == 1 {
+        let (s, e) = leaf_ranges[0];
+        return hash_shard_level1(MULTIMAP_ROOT_DOMAIN, &shards[s..e]);
     }
 
-    let mut cur_nodes: Vec<(Vec<u8>, Digest)> = Vec::with_capacity(leaf_chunks.len());
-    for chunk in &leaf_chunks {
+    let mut cur_nodes: Vec<(Vec<u8>, Digest)> = Vec::with_capacity(leaf_ranges.len());
+    for &(s, e) in &leaf_ranges {
+        let chunk = &shards[s..e];
         if let Some(last) = chunk.last() {
             let digest = hash_shard_level1(MULTIMAP_INNER_DOMAIN, chunk)?;
             cur_nodes.push((last.max_key.clone(), digest));
@@ -994,7 +1041,7 @@ pub fn shard_tree_root(shards: &[ZoneShardMeta]) -> Result<Digest, CatalogError>
             break;
         }
         let level_u8 = u8::try_from(level).unwrap_or(u8::MAX);
-        let chunks = prolly_cut(
+        let ranges = prolly_cut_ranges(
             MULTIMAP_SHARD_LIMIT,
             |node: &(Vec<u8>, Digest)| {
                 if level < u64::from(MULTIMAP_NATURAL_LEVELS) {
@@ -1005,11 +1052,13 @@ pub fn shard_tree_root(shards: &[ZoneShardMeta]) -> Result<Digest, CatalogError>
             },
             &cur_nodes,
         );
-        if chunks.len() == 1 {
-            return hash_shard_inner(MULTIMAP_ROOT_DOMAIN, level, &chunks[0]);
+        if ranges.len() == 1 {
+            let (s, e) = ranges[0];
+            return hash_shard_inner(MULTIMAP_ROOT_DOMAIN, level, &cur_nodes[s..e]);
         }
-        let mut next_nodes = Vec::with_capacity(chunks.len());
-        for chunk in &chunks {
+        let mut next_nodes = Vec::with_capacity(ranges.len());
+        for &(s, e) in &ranges {
+            let chunk = &cur_nodes[s..e];
             if let Some(last) = chunk.last() {
                 let digest = hash_shard_inner(MULTIMAP_INNER_DOMAIN, level, chunk)?;
                 next_nodes.push((last.0.clone(), digest));
@@ -1780,6 +1829,55 @@ pub fn record_of_attributed<A: TokenSignatureScheme>(
     })
 }
 
+fn normalize_records_owned(mut records: Vec<Record>) -> Vec<Record> {
+    records.sort_by(|a, b| a.rkey.cmp(&b.rkey));
+    let mut out: Vec<Record> = Vec::with_capacity(records.len());
+    for rec in records {
+        if let Some(last) = out.last_mut()
+            && last.rkey == rec.rkey
+        {
+            last.val = merge_value(&last.val, &rec.val);
+            continue;
+        }
+        out.push(rec);
+    }
+    out
+}
+
+fn merge_records_owned_right(a: &[Record], b: Vec<Record>) -> Vec<Record> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut i = 0usize;
+    let mut b_iter = b.into_iter().peekable();
+    while i < a.len() {
+        let Some(b_rec) = b_iter.peek() else {
+            break;
+        };
+        match a[i].rkey.cmp(&b_rec.rkey) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i].clone());
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                if let Some(owned_b) = b_iter.next() {
+                    out.push(owned_b);
+                }
+            }
+            std::cmp::Ordering::Equal => {
+                if let Some(owned_b) = b_iter.next() {
+                    out.push(Record {
+                        rkey: owned_b.rkey,
+                        val: merge_value(&a[i].val, &owned_b.val),
+                    });
+                }
+                i += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend(b_iter);
+    out
+}
+
 /// Overlays validated L0 [`AttributedEntry`] values onto a canonical L1
 /// multimap (`Terrane.Multimap.overlayAttributed`).
 ///
@@ -1791,12 +1889,52 @@ pub fn overlay_attributed<A: TokenSignatureScheme>(
     l1: &[Record],
     l0_entries: &[AttributedEntry],
 ) -> Result<Vec<Record>, CatalogError> {
-    let mut l0_records = Vec::with_capacity(l0_entries.len());
-    for ae in l0_entries {
-        l0_records.push(record_of_attributed(auth_scheme, ae)?);
+    struct CachedRootAttribution<'a> {
+        root: &'a RootBlock,
+        token_id: Digest,
+        claims: Vec<(Vec<u8>, Vec<u8>)>,
     }
-    let normalized_l0 = normalize_records(&l0_records);
-    Ok(merge_records(l1, &normalized_l0))
+
+    if l0_entries.is_empty() {
+        return Ok(l1.to_vec());
+    }
+    let mut l0_records = Vec::with_capacity(l0_entries.len());
+    let mut cached_root: Option<CachedRootAttribution<'_>> = None;
+    for ae in l0_entries {
+        let (token_id, origin_claims) = match cached_root.as_ref() {
+            Some(prev) if prev.root == &ae.token.root => (prev.token_id, prev.claims.clone()),
+            _ => {
+                let tid = crate::recall::root_token_id(auth_scheme, &ae.token.root);
+                let claims = sort_labels(&ae.token.root.claims);
+                cached_root = Some(CachedRootAttribution {
+                    root: &ae.token.root,
+                    token_id: tid,
+                    claims: claims.clone(),
+                });
+                (tid, claims)
+            }
+        };
+        let variant_id = compute_variant_id(&ae.domain, token_id, &ae.entry)?;
+        let unsigned_payload_hash = compute_unsigned_payload_hash(&ae.domain, &ae.entry)?;
+        l0_records.push(Record {
+            rkey: RecordKey {
+                ns: ae.entry.ns.clone(),
+                key: ae.entry.key.clone(),
+                variant_id,
+            },
+            val: EntryValue {
+                content_id: ae.entry.content_id,
+                unsigned_payload_hash,
+                writer_token_id: token_id,
+                metadata: ae.entry.metadata.clone(),
+                origin_claims,
+                attested_at: ae.effective_attested_at,
+                kind: ae.entry.kind,
+            },
+        });
+    }
+    let normalized_l0 = normalize_records_owned(l0_records);
+    Ok(merge_records_owned_right(l1, normalized_l0))
 }
 
 /// Returns whether a raw store key is cleared during catalog disaster-recovery

@@ -15,9 +15,11 @@
 
 use std::collections::BTreeMap;
 use std::hint::black_box;
+use std::os::unix::net::UnixListener;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Method as HttpMethod, Request, StatusCode, header};
 use bytes::Bytes;
@@ -27,6 +29,10 @@ use terrane_authz::{
     AUTHORIZATION_HEADER, AuthzRequest, Envelope, Grant, PROOF_HEADER, Pattern, Proof, RootBlock,
     Token, TokenBundle, Verb, WRITER_ID_CLAIM_KEY, encode_authorization_header,
     issue_token_ed25519, sign_proof_ed25519,
+};
+use terrane_cached::{
+    CacheDaemonError, HostCacheConfig, HostCacheDaemon, ManualHostClock, SealerClient,
+    UpstreamFetcher, prepare_cache_directory_layout,
 };
 use terrane_catalog::hotcache::{build_hotcache_with_shards, hotcache_digest};
 use terrane_catalog::multimap::{
@@ -45,20 +51,22 @@ use terrane_catalog::wal::{
     EntryKind, GENESIS_HASH, SegmentHeader, WalEntry, WalSegment, Watermark, merkle_root,
     segment_hash, segment_preimage,
 };
-use terrane_cli::DirectObjectLoader;
+use terrane_checkout::{ingest_root, scan_directory};
+use terrane_cli::{DirectObjectLoader, StreamingPackBatcher};
 use terrane_compact::{Compactor, CompactorConfig, CompactorKeys};
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::content::Manifest as FileManifest;
-use terrane_core::ident::{format_digest, object_id};
+use terrane_core::ident::{file_id, format_digest, object_id};
 use terrane_core::tree::Node;
 use terrane_edge::sigv4::SigV4Config;
 use terrane_edge::{EdgeHttpRequest, EdgeRuntime, EdgeRuntimeConfig};
 use terrane_format::commit::{Ed25519StrictScheme, StoredCommit, encode_commit, sign_commit};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, NONCE_BYTES, StoreKey};
-use terrane_format::manifest::encode_manifest;
+use terrane_format::manifest::{encode_manifest, store_file};
 use terrane_format::node::{StoredEntry, StoredNode, encode_node};
 use terrane_format::records::StoreRecord;
+use terrane_format::tree_id::{root_id, written_nodes};
 use terrane_format::wal_keys::WalKey;
 use terrane_fuse::state::{
     FuseConfig, FuseEnv, FuseState, Reply as FuseReply, Request as FuseRequest, step as fuse_step,
@@ -67,9 +75,12 @@ use terrane_gc::{CatalogTiming, Collector, GcConfig};
 use terrane_index::{IndexBuilder, IndexView};
 use terrane_mount::mount::ROOT_INO;
 use terrane_mount::surface::ReaderMode;
-use terrane_pack::{PackBody, PackBuilder, PackScanner, encode_index, index_for, index_of};
+use terrane_pack::{
+    PackBody, PackBuilder, PackCodec, PackScanner, encode_index, index_for, index_of,
+};
+use terrane_seal::{Sealer, serve_listener_until};
 use terrane_store::{
-    CounterNonceSource, ManualClock, MemoryBucket, ObjectStore, OpenMode, TypedStore,
+    CounterNonceSource, FsStore, ManualClock, MemoryBucket, ObjectStore, OpenMode, TypedStore,
 };
 use terrane_wire::route::{Method as WireMethod, Route, cut_target};
 use terraned::{DynStore, TerranedConfig, TerranedService, build_router};
@@ -96,6 +107,9 @@ pub async fn run_macro_suites(
     run_edge_rtt(quick, filter, tracker, out).await?;
     run_host_stack(quick, filter, tracker, out)?;
     run_cli_demand(quick, filter, tracker, out).await?;
+    run_host_cache_seal_pipeline(quick, filter, tracker, out).await?;
+    run_cli_ingest_checkout_stream(quick, filter, tracker, out).await?;
+    run_fs_store_create_burst(quick, filter, tracker, out).await?;
     Ok(())
 }
 
@@ -2415,6 +2429,353 @@ async fn run_cli_demand(
                         .map_err(|e| fixture_err(BENCH, e.message))?;
                     black_box((tree, bytes.len()));
                     Ok(c.snapshot())
+                }
+            },
+        )
+        .await?,
+    );
+
+    Ok(())
+}
+
+/// In-memory [`UpstreamFetcher`] used by `host_cache_seal_pipeline` so
+/// parallel chunk fetching and multi-worker sealing are benchmarked cleanly.
+struct MapUpstreamFetcher {
+    objects: BTreeMap<(Kind, Digest), Bytes>,
+}
+
+#[async_trait]
+impl UpstreamFetcher for MapUpstreamFetcher {
+    async fn fetch_blob(&self, kind: Kind, id: &Digest) -> Result<Option<Bytes>, CacheDaemonError> {
+        Ok(self.objects.get(&(kind, *id)).cloned())
+    }
+}
+
+async fn run_host_cache_seal_pipeline(
+    quick: bool,
+    filter: Option<&str>,
+    tracker: &dyn AllocTracker,
+    out: &mut Vec<BenchMeasurement>,
+) -> Result<(), BenchError> {
+    const SUITE: &str = "host_cache_seal_pipeline";
+    let want_chunked = BenchConfig::matches_str(filter, SUITE, "host_cache_seal_16chunks");
+    let want_concurrent = BenchConfig::matches_str(filter, SUITE, "host_seal_concurrent_8files");
+    if !want_chunked && !want_concurrent {
+        return Ok(());
+    }
+
+    let root = tempfile::tempdir()?;
+    prepare_cache_directory_layout(root.path()).map_err(|e| fixture_err(SUITE, e))?;
+    let sock_dir = tempfile::tempdir()?;
+    let sock_path = sock_dir.path().join("seal.sock");
+    let listener = UnixListener::bind(&sock_path)?;
+
+    let sealer = Arc::new(
+        Sealer::open_for_tests_without_kernel_verity(root.path())
+            .map_err(|e| fixture_err(SUITE, e))?,
+    );
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_srv = Arc::clone(&shutdown);
+    let sealer_srv = Arc::clone(&sealer);
+    let srv_thread = std::thread::spawn(move || {
+        serve_listener_until(&listener, None, &sealer_srv, &shutdown_srv)
+    });
+
+    let file_len: usize = if quick { 1024 * 1024 } else { 4 * 1024 * 1024 };
+    let iters_chunked: usize = if quick { 2 } else { 5 };
+    let warmup_chunked: usize = 1;
+    let total_chunked_files = warmup_chunked + iters_chunked;
+
+    let conc_files: usize = 8;
+    let conc_file_len: usize = if quick { 32 * 1024 } else { 128 * 1024 };
+    let iters_conc: usize = if quick { 2 } else { 5 };
+    let warmup_conc: usize = 1;
+    let total_conc_rounds = warmup_conc + iters_conc;
+
+    let mut objects: BTreeMap<(Kind, Digest), Bytes> = BTreeMap::new();
+    let mut chunked_targets: Vec<(ContentRef, Digest)> = Vec::with_capacity(total_chunked_files);
+    for fidx in 0..total_chunked_files {
+        let seed = 0xAA00_0000 + (fidx as u64) * 1024;
+        let full = deterministic_bytes(seed, file_len);
+        let (cref, objs) = store_file(&full).map_err(|e| fixture_err(SUITE, e))?;
+        for obj in objs {
+            objects.insert((obj.kind, obj.id), Bytes::from(obj.body));
+        }
+        chunked_targets.push((cref, file_id(&full)));
+    }
+
+    let mut conc_rounds: Vec<Vec<(ContentRef, Digest)>> = Vec::with_capacity(total_conc_rounds);
+    for ridx in 0..total_conc_rounds {
+        let mut round = Vec::with_capacity(conc_files);
+        for cidx in 0..conc_files {
+            let seed = 0xBB00_0000 + (ridx as u64) * 64 + (cidx as u64);
+            let bytes = deterministic_bytes(seed, conc_file_len);
+            let cid = object_id(Kind::Chunk, &bytes);
+            let fid = file_id(&bytes);
+            objects.insert((Kind::Chunk, cid), Bytes::from(bytes));
+            round.push((ContentRef::Inline(cid), fid));
+        }
+        conc_rounds.push(round);
+    }
+
+    let upstream: Arc<dyn UpstreamFetcher> = Arc::new(MapUpstreamFetcher { objects });
+    let client = SealerClient::connect(&sock_path, None).map_err(|e| fixture_err(SUITE, e))?;
+    let clock = Arc::new(ManualHostClock::new(1_000));
+    let daemon = Arc::new(
+        HostCacheDaemon::open(
+            HostCacheConfig::new(root.path().to_path_buf(), 512 * 1024 * 1024, 60),
+            client,
+            upstream,
+            clock,
+        )
+        .map_err(|e| fixture_err(SUITE, e))?,
+    );
+    daemon
+        .startup_recover(false)
+        .await
+        .map_err(|e| fixture_err(SUITE, e))?;
+
+    if want_chunked {
+        let cursor = Arc::new(AtomicU64::new(0));
+        let targets = Arc::new(chunked_targets);
+        out.push(
+            measure_async(
+                SUITE,
+                "host_cache_seal_16chunks",
+                warmup_chunked,
+                iters_chunked,
+                file_len as u64,
+                tracker,
+                || {
+                    let daemon = Arc::clone(&daemon);
+                    let targets = Arc::clone(&targets);
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed) as usize;
+                    async move {
+                        let (cref, fid) = targets[idx % targets.len()];
+                        let info = daemon
+                            .seal_from_content_ref(cref, fid)
+                            .await
+                            .map_err(|e| fixture_err("host_cache_seal_16chunks", e))?;
+                        black_box(info);
+                        Ok(crate::metrics::IoCountersSnapshot::default())
+                    }
+                },
+            )
+            .await?,
+        );
+    }
+
+    if want_concurrent {
+        let cursor = Arc::new(AtomicU64::new(0));
+        let rounds = Arc::new(conc_rounds);
+        out.push(
+            measure_async(
+                SUITE,
+                "host_seal_concurrent_8files",
+                warmup_conc,
+                iters_conc,
+                (conc_files * conc_file_len) as u64,
+                tracker,
+                || {
+                    let daemon = Arc::clone(&daemon);
+                    let rounds = Arc::clone(&rounds);
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed) as usize;
+                    async move {
+                        let round = &rounds[idx % rounds.len()];
+                        let mut set = JoinSet::new();
+                        for &(cref, fid) in round {
+                            let d = Arc::clone(&daemon);
+                            set.spawn(async move { d.seal_from_content_ref(cref, fid).await });
+                        }
+                        while let Some(joined) = set.join_next().await {
+                            let info = joined
+                                .map_err(|e| fixture_err("host_seal_concurrent_8files", e))?
+                                .map_err(|e| fixture_err("host_seal_concurrent_8files", e))?;
+                            black_box(info);
+                        }
+                        Ok(crate::metrics::IoCountersSnapshot::default())
+                    }
+                },
+            )
+            .await?,
+        );
+    }
+
+    drop(daemon);
+    shutdown.store(true, Ordering::Release);
+    let _ = srv_thread.join();
+    Ok(())
+}
+
+async fn run_cli_ingest_checkout_stream(
+    quick: bool,
+    filter: Option<&str>,
+    tracker: &dyn AllocTracker,
+    out: &mut Vec<BenchMeasurement>,
+) -> Result<(), BenchError> {
+    const SUITE: &str = "cli_ingest_checkout_stream";
+    const BENCH: &str = "cli_ingest_checkout_stream";
+    if !BenchConfig::matches_str(filter, SUITE, BENCH) {
+        return Ok(());
+    }
+
+    let file_count: usize = if quick { 2 } else { 4 };
+    let file_len: usize = if quick { 256 * 1024 } else { 512 * 1024 };
+    let total_bytes = (file_count * file_len) as u64;
+
+    let src_dir = tempfile::tempdir()?;
+    for i in 0..file_count {
+        let data = deterministic_bytes(0xCC00_0000 + i as u64, file_len);
+        std::fs::write(src_dir.path().join(format!("blob_{i:02}.bin")), &data)?;
+    }
+
+    let iters = if quick { 2 } else { 5 };
+    let warmup = 1usize;
+
+    out.push(
+        measure_async(SUITE, BENCH, warmup, iters, total_bytes, tracker, || {
+            let src_path = src_dir.path().to_path_buf();
+            async move {
+                let bucket = MemoryBucket::with_clock(1_700_000_000, 0);
+                let counting = CountingStore::new(bucket);
+                let store_arc: Arc<dyn ObjectStore> = Arc::new(counting.clone());
+
+                // 1. Streaming `PackFlag`-separated, `SEAL_AT`-bounded ingest.
+                let mut batcher = StreamingPackBatcher::with_seal_at(1024 * 1024);
+                let mut sealed_packs: Vec<Vec<u8>> = Vec::new();
+                let found = scan_directory(&src_path, |bytes| {
+                    let (cref, objs) = store_file(bytes)
+                        .map_err(|err| terrane_checkout::CheckoutError::Content(err.to_string()))?;
+                    for obj in objs {
+                        if let Some(pack_bytes) = batcher
+                            .push(PackBody {
+                                kind: obj.kind,
+                                id: obj.id,
+                                codec: PackCodec::Raw,
+                                stored: obj.body,
+                            })
+                            .map_err(|err| terrane_checkout::CheckoutError::Content(err.message))?
+                        {
+                            sealed_packs.push(pack_bytes);
+                        }
+                    }
+                    Ok(cref)
+                })
+                .map_err(|e| fixture_err(BENCH, e))?;
+
+                let tree = ingest_root(&found).map_err(|_| fixture_err(BENCH, "ingest_root"))?;
+                let tree_id = root_id(&tree).map_err(|e| fixture_err(BENCH, e))?;
+                for obj in written_nodes(&tree).map_err(|e| fixture_err(BENCH, e))? {
+                    if let Some(pack_bytes) = batcher
+                        .push(PackBody {
+                            kind: obj.kind,
+                            id: obj.id,
+                            codec: PackCodec::Raw,
+                            stored: obj.body,
+                        })
+                        .map_err(|e| fixture_err(BENCH, e.message))?
+                    {
+                        sealed_packs.push(pack_bytes);
+                    }
+                }
+                sealed_packs.extend(
+                    batcher
+                        .finish()
+                        .map_err(|e| fixture_err(BENCH, e.message))?,
+                );
+
+                for (pidx, pack_bytes) in sealed_packs.into_iter().enumerate() {
+                    let pack_id = object_id(Kind::Pack, &pack_bytes);
+                    let index = index_of(&pack_bytes).map_err(|e| fixture_err(BENCH, e))?;
+                    let idx_bytes = encode_index(&index).map_err(|e| fixture_err(BENCH, e))?;
+                    let mut nonce = [0u8; NONCE_BYTES];
+                    nonce[0..8].copy_from_slice(&(pidx as u64 + 1).to_le_bytes());
+                    let pkey = StoreKey::Pack {
+                        domain: Domain::Public,
+                        id: pack_id,
+                        nonce,
+                    }
+                    .render()
+                    .map_err(|e| fixture_err(BENCH, e))?;
+                    let ikey = StoreKey::Index {
+                        domain: Domain::Public,
+                        id: pack_id,
+                        nonce,
+                    }
+                    .render()
+                    .map_err(|e| fixture_err(BENCH, e))?;
+                    let _ = store_arc
+                        .create(&pkey, Bytes::from(pack_bytes))
+                        .await
+                        .map_err(|e| fixture_err(BENCH, e))?;
+                    let _ = store_arc
+                        .create(&ikey, Bytes::from(idx_bytes))
+                        .await
+                        .map_err(|e| fixture_err(BENCH, e))?;
+                }
+
+                // 2. Demand-driven chunk-by-chunk streaming checkout.
+                let dst_dir = tempfile::tempdir()?;
+                let mut loader = DirectObjectLoader::open(store_arc, &Domain::Public)
+                    .await
+                    .map_err(|e| fixture_err(BENCH, e.message))?;
+                let loaded_tree = loader
+                    .load_tree(&tree_id)
+                    .await
+                    .map_err(|e| fixture_err(BENCH, e.message))?;
+                let ops = loader
+                    .checkout_tree_streaming(dst_dir.path(), &loaded_tree)
+                    .await
+                    .map_err(|e| fixture_err(BENCH, e.message))?;
+                black_box(ops.len());
+                Ok(counting.snapshot())
+            }
+        })
+        .await?,
+    );
+
+    Ok(())
+}
+
+async fn run_fs_store_create_burst(
+    quick: bool,
+    filter: Option<&str>,
+    tracker: &dyn AllocTracker,
+    out: &mut Vec<BenchMeasurement>,
+) -> Result<(), BenchError> {
+    const SUITE: &str = "fs_store";
+    const BENCH: &str = "fs_store_create_burst";
+    if !BenchConfig::matches_str(filter, SUITE, BENCH) {
+        return Ok(());
+    }
+
+    let obj_count: usize = if quick { 40 } else { 200 };
+    let payload = Bytes::from(deterministic_bytes(0xDD00_0001, 4096));
+    let iters = if quick { 2 } else { 5 };
+    let warmup = 1usize;
+
+    out.push(
+        measure_async(
+            SUITE,
+            BENCH,
+            warmup,
+            iters,
+            (obj_count * payload.len()) as u64,
+            tracker,
+            || {
+                let payload = payload.clone();
+                async move {
+                    let dir = tempfile::tempdir()?;
+                    let store = FsStore::open(dir.path()).map_err(|e| fixture_err(BENCH, e))?;
+                    let counting = CountingStore::new(store);
+                    for i in 0..obj_count {
+                        let key = format!("public/packs/00/obj-{i:04}.idx");
+                        let _ = counting
+                            .create(&key, payload.clone())
+                            .await
+                            .map_err(|e| fixture_err(BENCH, e))?;
+                    }
+                    Ok(counting.snapshot())
                 }
             },
         )
