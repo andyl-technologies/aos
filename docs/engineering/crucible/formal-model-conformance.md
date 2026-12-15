@@ -54,8 +54,8 @@ oracle or differential CLI drivers that verify its runtime traces and artifacts.
 | SHA-256, `CRUC*` Codecs & QEMU Fault Engine | `crucible-qemu-shmem`, `crucible-qemu-host`, `qemu-crucible`, `crucible-qemu-plugin` | `Crucible.Crypto.Sha256`, `Crucible.Protocol.NodeFaultCodec`, `Crucible.Vm.FaultEngine` | `crypto-sha256.json` (9), `node-fault-codec.json` (32), `fault-engine.json` (7) | `fault-engine` live oracle (`fault_signal`) and bit-exact SHA-256 / `CRUC*` / 6-manifest Rust differential tests |
 | Multi-vCPU RR, Preemption, IPIs & Virtual Clocks | `crucible-qemu-protocol`, `crucible-qemu-shmem`, `crucible-qemu-host`, `qemu-crucible`, `crucible-qemu-plugin` | `Crucible.Vm.RrMachine`, `Crucible.Vm.ClockModel` | `rr-machine.json` (6), `clock-model.json` (4) | `rr-clock` live oracle (`shmem_rr`, `fault_signal`) and IPI / mailbox / clock-transform Rust conformance tests |
 | Fault-Interacting CPU & Memory Slices | `crucible-qemu-shmem`, `crucible-qemu-host`, `qemu-crucible`, `crucible-qemu-plugin`, `crucible-engine` | `Crucible.Cpu.MemoryFaultBus`, `Crucible.Cpu.RegisterFile`, `Crucible.Cpu.InterruptModel`, `Crucible.Cpu.InstructionBoundary` | `memory-fault-bus.json` (5), `register-file.json` (6), `interrupt-model.json` (7), `instruction-boundary.json` (11) | `cpu-fault-slices` live oracle (`fault_signal`, `shmem_rr`) and bit-exact `CRUCREG1`/`CRUCEEV1`/`CRUCIEV1`/`CRUCIOP1`/Merkle Rust conformance tests |
-| Co-Simulated Accelerator & Closed-World Composition | `crucible-qemu-shmem`, `crucible-qemu-host`, `crucible-engine`, `crucible-daemon`, `crucible-cli` | `Crucible.Device.AcceleratorExec`, `Crucible.Engine.ClosedWorld` | `accelerator-exec.json` (12), `closed-world.json` (8) | `accelerator` live oracle (`fault_signal`), `crucible-model diff-run --resolution\|--formal-resolution event\|fault-boundary`, and `crucible --formal-resolution event\|fault-boundary` |
-| Autonomous Closed-World Host+Device Execution | `crucible-engine`, `crucible-daemon` (standalone scheduler + internal fault feedback loop above guest ISA) | `Crucible.Engine.AutonomousWorld` | `autonomous-world.json` (8) | Direct CLI `crucible-model run-autonomous <SCENARIO_FILE \| -> [--resolution\|--formal-resolution event\|fault-boundary] [--verify-replay]` with bit-exact `diffClosedWorld` replay equivalence |
+| Co-Simulated Accelerator & Closed-World Composition | `crucible-qemu-shmem`, `crucible-qemu-host`, `crucible-engine`, `crucible-daemon`, `crucible-cli` | `Crucible.Device.AcceleratorExec`, `Crucible.Engine.ClosedWorld` | `accelerator-exec.json` (12), `closed-world.json` (8) | `accelerator` live oracle (`fault_signal`), live `crucible.closed-world-tape.v1` sealing (`seal_live_closed_world_tape`, `project_formal_trace_events_for_step`, 4 KiB `PageDigest` Merkle verification), `crucible-model diff-run --resolution\|--formal-resolution event\|fault-boundary`, and `crucible --formal-resolution event\|fault-boundary` |
+| Autonomous Closed-World Host+Device Execution | `crucible-engine`, `crucible-daemon` (standalone scheduler + internal fault feedback loop above guest ISA) | `Crucible.Engine.AutonomousWorld` | `autonomous-world.json` (8) | Rust scenario exporter (`export_autonomous_world_scenario`) piping typed `World` / `SignalProgram` / `EffectKind` / `AutomatonGuest` scenarios directly into `crucible-model run-autonomous <SCENARIO_FILE \| -> [--resolution\|--formal-resolution event\|fault-boundary] [--verify-replay]` with bit-exact `diffClosedWorld` replay equivalence |
 
 `crucible-test-support` is test-only harness infrastructure that consumes the
 vector suites and live oracle protocol rather than owning production invariants.
@@ -148,6 +148,42 @@ vectors:
 | `CONF-M11-01` | M11 | `crucible-engine` (`scheduler/event_codec/segment.rs`) | P0 | Closed-world `CRUCIBLE-ELOGSEG` v6 conformance testing in `formal_world_reducer_conformance.rs` uncovered that `decode_scheduler_event_log_segment` accepted arbitrary non-catalog `EventKind` strings and mismatched causal/observational event-class tags during binary segment decoding. Fixed by hardening `decode_scheduler_event_log_segment` against the closed 56-kind `EVENT_KIND_CATALOG` v8 to fail closed on any unknown `EventKind` or class mismatch. | **Closed** |
 | `CONF-FAULT-TERMINAL-01` | SHA-256, `CRUC*` Codecs & QEMU Fault Engine | `crucible-qemu-shmem` (`shmem/fault_terminal_evidence.rs`) | P0 | Differential codec conformance against `Crucible.Protocol.NodeFaultCodec` (`node-fault-codec.json`) uncovered that `FaultTerminalEvidenceV1::decode` did not reject invalid 8-byte magic headers (neither `CRUCQFL1` nor `CRUCLIM1`), failing open on corrupted terminal evidence records. Fixed by checking `Self::has_magic(bytes)` inside `FaultTerminalEvidenceV1::decode` and returning `Err(FaultAbiError::CapabilityInvariant)` on mismatch. | **Closed** |
 | `CONF-CLOSED-WORLD` | Full stack above guest instruction execution | All Crucible crates (`crucible-determinism` through `crucible-campaign`, `crucible-store`, `crucible-daemon`, `crucible-qemu-shmem`, `crucible-qemu-protocol`, `crucible-qemu-host`, `crucible-cli`, and `crucible-qemu-debug-gateway`) | — | All 94 Lean modules compile with `autoImplicit = false`, `warningAsError = true`, zero `sorry`, `#audit_crucible_axioms` passing (48,711 declarations, 1,071 public theorems), `Crucible.Programs` tree check 100% matching (94 modules / 49 commands), 451/451 conformance vectors passing, all 19 `crucible.formal-oracle.v1` live oracles verified, and both `diff-run` (`--resolution\|--formal-resolution event\|fault-boundary`) and `diff-campaign` differential CLI checkers passing. | **Verified (0 open P0 gaps)** |
+
+## Runtime closed-world differential bridges
+
+Production Rust crates connect directly to the Lean 4 `ClosedWorld` and
+`AutonomousWorld` executables through three fail-closed runtime bridges:
+
+- **Live `crucible.closed-world-tape.v1` sealing and `FormalTraceEvent` projection**
+  ([`closed_world.rs`](../../../crates/crucible/crucible-engine/src/guest_tape/closed_world.rs),
+  [`vm_lifecycle.rs`](../../../crates/crucible/crucible-daemon/src/vm_lifecycle.rs)):
+  `ClosedWorldTape` and `ClosedWorldTapeStep` mirror `Reference/Accelerator.lean`'s
+  `parseClosedWorldTape` and `parseClosedWorldStep` schema. `project_formal_trace_events_for_step`
+  (and stateful `ClosedWorldTraceProjector`) deterministically projects captured
+  production `FormalTraceEvent`s (`FaultEngine*`, `RrMachineTransition`,
+  `ClockModelTransition`, `CpuFaultSliceTransition`, and `AcceleratorTransition`)
+  into the per-quantum submachine arrays while skipping sibling channels cleanly
+  and failing closed on unknown states, operations, slices, or malformed `detail`
+  JSON. `seal_live_closed_world_tape` composes `seal_live_guest_tape` (canonical
+  `EventLog`, `RunJournal`, and 10-part `StateRootV0` digests) with projected
+  submachine events to emit ready-to-verify `crucible.closed-world-tape.v1` tapes
+  for `crucible-model diff-run --resolution fault-boundary`.
+- **Live 4 KiB RAM Merkle `PageDigest` verification**
+  ([`vm_lifecycle.rs`](../../../crates/crucible/crucible-daemon/src/vm_lifecycle.rs)):
+  `compute_ram_merkle_page_digests` hashes exact 4,096-byte guest RAM pages via
+  `crucible_ram::PageDigest::hash` into `expected_ram_merkle_digests` entries
+  checked by Lean's `MemoryFaultBus.ram.toMerklePageDigests`, failing closed with
+  `subsystem = "memory_fault_bus"` on any 1-nibble mismatch.
+- **Rust scenario to `crucible-model run-autonomous` exporter**
+  ([`autonomous_export.rs`](../../../crates/crucible/crucible-engine/src/autonomous_export.rs)):
+  `export_autonomous_world_scenario` compiles typed Rust `World` topologies
+  (VM nodes, `LinkDef`s, and block/9P I/O sub-nodes), validated `SignalProgram`
+  DAGs with `SignalBoundarySnapshot` telemetry, closed 71-effect `EffectKind`
+  network/storage/hardware fault bindings, and `AutomatonGuest` node programs
+  directly into the JSON accepted by `crucible-model run-autonomous --verify-replay`.
+  The exporter fails closed on `"instruction"` resolution, empty or duplicate
+  nodes, invalid link endpoints, unknown `EffectKind` keys, and adapter/subsystem
+  routing mismatches.
 
 ## Verification commands
 

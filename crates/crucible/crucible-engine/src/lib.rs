@@ -15,8 +15,11 @@
 //! [`example_corpus`] owns the built-in worked-example scenario corpus,
 //! [`formal_trace`] owns pure formal-trace channels, capability negotiation,
 //! and zero-perturbation observer sinks,
-//! [`guest_tape`] owns pure, panic-isolated `crucible.guest-tape.v1`
-//! recording for differential formal verification,
+//! [`guest_tape`] owns pure, panic-isolated `crucible.guest-tape.v1` and
+//! `crucible.closed-world-tape.v1` recording and trace projection for
+//! differential formal verification,
+//! [`autonomous_export`] owns the typed Rust scenario to
+//! `crucible-model run-autonomous` JSON exporter,
 //! [`node_time`] owns backend-counter to scheduler-time rebasing,
 //! [`backend`] owns the VM backend boundary, [`event_catalog`] owns the versioned
 //! event-kind catalog, [`scheduler`] owns the quantum-loop boundary, [`trigger`]
@@ -29,6 +32,7 @@
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
+pub mod autonomous_export;
 pub mod backend;
 pub(crate) mod chunked_vec;
 pub mod decision;
@@ -52,6 +56,12 @@ pub mod trigger;
 /// Portable canonical campaign vocabulary owned by `crucible-campaign`.
 pub use crucible_campaign as campaign;
 
+pub use autonomous_export::{
+    AutonomousBindingTrigger, AutonomousEffectSubsystem, AutonomousExportError,
+    AutonomousFaultBindingAction, AutonomousFaultBindingExport, AutonomousGuestProgramExport,
+    AutonomousGuestRuleExport, AutonomousGuestTrigger, AutonomousScenarioExport,
+    export_autonomous_world_scenario, route_effect_kind_subsystem,
+};
 pub use backend::{
     AdvanceOutcome, Backend, BackendDispatchContract, BackendEffect, BackendError, BackendInput,
     BackendIoComputedReply, BackendIoInventory, BackendIoInventoryAuthority, BackendIoNativeCap,
@@ -111,6 +121,9 @@ pub use formal_trace::{
     TraceChannelMask, TraceConfig, TraceProfile, VecFormalEventSink,
 };
 pub use guest_tape::{
+    CLOSED_WORLD_TAPE_SCHEMA, ClosedWorldRamMerkleDigest, ClosedWorldSignalInput,
+    ClosedWorldStepSubmachineEvents, ClosedWorldSubmachinesConfig, ClosedWorldTape,
+    ClosedWorldTapeStep, ClosedWorldTraceProjector, DEFAULT_CLOSED_WORLD_RESOLUTION,
     GUEST_TAPE_SCHEMA_VERSION, GuestTape, GuestTapeBlockInit, GuestTapeBlockOp, GuestTapeEdgeInit,
     GuestTapeError, GuestTapeEventRecord, GuestTapeExpectedCheckpoint, GuestTapeFailedHostIo,
     GuestTapeFaultEffect, GuestTapeHeader, GuestTapeLinkInit, GuestTapeNinepInit, GuestTapeNinepOp,
@@ -119,7 +132,7 @@ pub use guest_tape::{
     GuestTapeRecorder, GuestTapeSelectableCatalogPlan, GuestTapeSink, GuestTapeSlot,
     GuestTapeStateRootConfig, GuestTapeStepRecord, GuestTapeTerminalCause,
     GuestTapeTerminalVerdict, GuestTapeTxFrame, NoopGuestTapeSink, VecGuestTapeSink,
-    canonical_world_scheduler_bytes_for_tape,
+    canonical_world_scheduler_bytes_for_tape, project_formal_trace_events_for_step,
 };
 pub use local_backend::{SimBackend, SimBackendState};
 pub use model::FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION;

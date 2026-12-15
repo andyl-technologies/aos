@@ -86,7 +86,8 @@ fn is_zero_u64(value: &u64) -> bool {
 /// Stable schema identifier for serialized guest-boundary differential tapes.
 pub const GUEST_TAPE_SCHEMA_VERSION: &str = "crucible.guest-tape.v1";
 
-/// Error returned when serializing or writing a [`GuestTape`].
+/// Error returned when serializing, projecting, or writing a [`GuestTape`] or
+/// [`ClosedWorldTape`].
 #[derive(Debug, thiserror::Error)]
 pub enum GuestTapeError {
     /// JSON serialization of the guest tape failed.
@@ -95,7 +96,20 @@ pub enum GuestTapeError {
     /// Writing the serialized guest tape to disk failed.
     #[error("failed to write guest tape: {0}")]
     Io(#[from] std::io::Error),
+    /// Projecting a formal trace event into a closed-world tape step failed.
+    #[error("closed-world tape projection error: {0}")]
+    Projection(String),
 }
+
+#[path = "guest_tape/closed_world.rs"]
+mod closed_world;
+
+pub use closed_world::{
+    CLOSED_WORLD_TAPE_SCHEMA, ClosedWorldRamMerkleDigest, ClosedWorldSignalInput,
+    ClosedWorldStepSubmachineEvents, ClosedWorldSubmachinesConfig, ClosedWorldTape,
+    ClosedWorldTapeStep, ClosedWorldTraceProjector, DEFAULT_CLOSED_WORLD_RESOLUTION,
+    project_formal_trace_events_for_step,
+};
 
 /// Authenticated physical reason a recorded guest RUN returned control.
 #[derive(

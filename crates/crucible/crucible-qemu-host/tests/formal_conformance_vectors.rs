@@ -24,8 +24,10 @@ use crucible_engine::formal_trace::{
 use crucible_engine::model::FaultResourceLimits;
 use crucible_qemu_host::{
     HOST_PAGE_SIZE, MemoryBudget, PagedRamRegion, QMP_HOT_FORK_TEMPLATE_REQUIRED_PROOFS,
-    QemuDeviceIoFreezeObservation, QemuDeviceIoFreezeReport, QemuFaultActionSink, QemuNodeSet,
-    QmpCheckpointIdentity, QmpHotForkTemplateOutcome, QmpRunStateKind, RamPagingError,
+    QemuDeviceIoFreezeObservation, QemuDeviceIoFreezeReport, QemuFaultActionSink,
+    QemuNodeRrTraceObserver, QemuNodeSet, QmpCheckpointIdentity, QmpHotForkTemplateOutcome,
+    QmpRunStateKind, RamPagingError, build_scheduler_preemption_command,
+    scheduler_preemption_rr_clock_fields,
 };
 use crucible_qemu_protocol::{
     ControlLifecycle, ControlLifecycleEvent, WHITEBOX_MARKER_BODY_MAX_BYTES,
@@ -152,6 +154,64 @@ fn run_check_trace(
         )
     })?;
     Ok((output.status.success(), verdict))
+}
+
+fn run_serve_batch(
+    model_bin: &Path,
+    model_name: &str,
+    events: &[Value],
+) -> Result<(Value, Value), Box<dyn Error>> {
+    let mut child = Command::new(model_bin)
+        .args(["serve", model_name])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let requests = [
+            json!({
+                "op": "hello",
+                "protocol": "crucible.formal-oracle.v1",
+                "framing": "ndjson"
+            }),
+            json!({
+                "op": "step_batch",
+                "events": events
+            }),
+            json!({
+                "op": "query"
+            }),
+        ];
+        for request in requests {
+            writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
+        }
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "serve {model_name} exited with {:?}: stdout={} stderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        )
+        .into());
+    }
+    let stdout = String::from_utf8(output.stdout)?;
+    let responses: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    if responses.len() != 3 {
+        return Err(format!(
+            "serve {model_name} expected 3 responses (hello/step_batch/query), got {}",
+            responses.len()
+        )
+        .into());
+    }
+    assert_eq!(responses[0]["ok"], Value::Bool(true));
+    assert_eq!(responses[0]["model"], Value::String(model_name.to_owned()));
+    Ok((responses[1].clone(), responses[2].clone()))
 }
 
 fn is_weakened_vm_lifecycle_vector(input: &Value) -> bool {
@@ -2044,6 +2104,243 @@ fn live_rr_clock_ndjson_validates_against_crucible_model() -> TestResult {
         "read_clock on failed_read_error source must fail closed"
     );
     assert_eq!(read_err_verdict["ok"], Value::Bool(false));
+
+    Ok(())
+}
+
+#[test]
+fn live_qemu_node_rr_preemption_and_retirement_trace_conforms_to_rr_clock_model() -> TestResult {
+    use crucible_engine::{
+        BackendError, IrqVector, NodeId, PreemptionDecision, PreemptionKind, SimInstant, VcpuId,
+    };
+
+    let sink = Arc::new(VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask()));
+    let mut observer = QemuNodeRrTraceObserver::new();
+    observer.set_switch_quantum(64);
+    observer.set_formal_sink(
+        "vm-rr-0",
+        Some(Arc::clone(&sink) as Arc<dyn FormalEventSink>),
+    );
+
+    let slot = NodeSlot::new(KIND_VM);
+
+    // 1. Positive retirement delta emits `retire`; zero-delta pause emits nothing.
+    observer.emit_retire(0, 23);
+    observer.emit_retire(23, 23);
+    assert_eq!(sink.snapshot().len(), 1);
+
+    // 2. InterruptAt preemption published into live `NodeSlot` mailbox, retired, acknowledged.
+    let irq_decision = PreemptionDecision {
+        node: NodeId {
+            name: String::from("vm-rr-0"),
+        },
+        at: SimInstant { ticks: 27 },
+        kind: PreemptionKind::InterruptAt {
+            target_vcpu: VcpuId { index: 1 },
+            irq: IrqVector { vector: 48 },
+        },
+    };
+    let irq_cmd = build_scheduler_preemption_command(&irq_decision, 23, 29)?;
+    let irq_seq = slot.publish_preemption_command(irq_cmd)?;
+    observer.emit_publish_preemption(&irq_cmd, &irq_decision.node.name, irq_seq);
+    observer.emit_retire(23, 29);
+    slot.acknowledge_preemption_command(irq_seq)?;
+    assert_eq!(slot.consumed_preemption_sequence(), irq_seq);
+    observer.emit_consume_preemption(&irq_decision, irq_seq, 29);
+
+    // 3. VcpuSwitch preemption published into live `NodeSlot` mailbox, retired, acknowledged.
+    let switch_decision = PreemptionDecision {
+        node: NodeId {
+            name: String::from("vm-rr-0"),
+        },
+        at: SimInstant { ticks: 70 },
+        kind: PreemptionKind::VcpuSwitch {
+            from_vcpu: VcpuId { index: 0 },
+            to_vcpu: VcpuId { index: 1 },
+        },
+    };
+    let switch_cmd = build_scheduler_preemption_command(&switch_decision, 29, 80)?;
+    let switch_seq = slot.publish_preemption_command(switch_cmd)?;
+    observer.emit_publish_preemption(&switch_cmd, &switch_decision.node.name, switch_seq);
+    observer.emit_retire(29, 80);
+    slot.acknowledge_preemption_command(switch_seq)?;
+    assert_eq!(slot.consumed_preemption_sequence(), switch_seq);
+    observer.emit_consume_preemption(&switch_decision, switch_seq, 80);
+
+    // 4. Subsequent retirement after vCPU switch carries switched vCPU and wrapped cursor.
+    observer.emit_retire(80, 96);
+
+    let emitted = sink.snapshot();
+    assert_eq!(emitted.len(), 8);
+    for event in &emitted {
+        assert_eq!(event.channel(), TraceChannel::SHMEM_RR);
+        assert_eq!(event.kind_name(), "rr_machine_transition");
+        if let FormalTraceEvent::RrMachineTransition {
+            cursor_position,
+            switch_quantum,
+            ..
+        } = event
+        {
+            assert!(*switch_quantum > 0);
+            assert!(cursor_position <= switch_quantum);
+        }
+    }
+
+    // Negative control at the Rust production helper boundary: out-of-window
+    // preemptions fail closed before publication.
+    let above_ceiling = PreemptionDecision {
+        at: SimInstant { ticks: 120 },
+        ..irq_decision.clone()
+    };
+    assert!(matches!(
+        build_scheduler_preemption_command(&above_ceiling, 96, 110),
+        Err(BackendError::Rejected { .. })
+    ));
+    let below_deadline = PreemptionDecision {
+        at: SimInstant { ticks: 90 },
+        ..switch_decision.clone()
+    };
+    assert!(matches!(
+        build_scheduler_preemption_command(&below_deadline, 96, 110),
+        Err(BackendError::Rejected { .. })
+    ));
+
+    let ndjson = sink.to_ndjson()?;
+    let emitted_values: Vec<Value> = emitted
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()?;
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    // Positive control 1: exact emitted `FormalTraceEvent::RrMachineTransition`
+    // sequence validates cleanly against BOTH `check-trace rr-clock` AND `serve rr-clock`.
+    let (ok, verdict) = run_check_trace(&model_bin, "rr-clock", &ndjson)?;
+    assert!(
+        ok,
+        "production QemuNode RR trace rejected by check-trace rr-clock: {verdict}"
+    );
+    assert_eq!(verdict["ok"], Value::Bool(true));
+
+    let (serve_batch, serve_query) = run_serve_batch(&model_bin, "rr-clock", &emitted_values)?;
+    assert_eq!(
+        serve_batch["ok"],
+        Value::Bool(true),
+        "production QemuNode RR trace rejected by serve rr-clock: {serve_batch}"
+    );
+    assert_eq!(serve_batch["applied"], json!(emitted_values.len()));
+    assert_eq!(serve_query["ok"], Value::Bool(true));
+    assert_eq!(serve_query["state"]["rr_machine"]["raw_retired"], json!(96));
+    assert_eq!(
+        serve_query["state"]["rr_machine"]["mailbox"]["published_seq"],
+        json!(2)
+    );
+    assert_eq!(
+        serve_query["state"]["rr_machine"]["mailbox"]["consumed_seq"],
+        json!(2)
+    );
+
+    // Positive control 2: augmenting `publish_preemption` events with the
+    // production `scheduler_preemption_rr_clock_fields` JSON (`preemption_kind`,
+    // `at_tick`, `deadline_tick`, `ceiling_tick`, vCPU/IRQ) validates cleanly
+    // against both `check-trace rr-clock` and `serve rr-clock`.
+    let mut enriched_values = emitted_values.clone();
+    let publish_commands = [irq_cmd, switch_cmd];
+    let mut cmd_iter = publish_commands.iter();
+    for value in &mut enriched_values {
+        if value["op"] == "publish_preemption"
+            && let (Some(obj), Some(cmd)) = (value.as_object_mut(), cmd_iter.next())
+        {
+            for (k, v) in scheduler_preemption_rr_clock_fields(cmd) {
+                obj.insert(k, v);
+            }
+        }
+    }
+    let enriched_ndjson = enriched_values
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n")
+        + "\n";
+    let (enriched_ok, enriched_verdict) =
+        run_check_trace(&model_bin, "rr-clock", &enriched_ndjson)?;
+    assert!(
+        enriched_ok,
+        "enriched publish_preemption trace failed check-trace: {enriched_verdict}"
+    );
+    assert_eq!(enriched_verdict["ok"], Value::Bool(true));
+    let (enriched_serve, _) = run_serve_batch(&model_bin, "rr-clock", &enriched_values)?;
+    assert_eq!(
+        enriched_serve["ok"],
+        Value::Bool(true),
+        "enriched publish_preemption trace failed serve: {enriched_serve}"
+    );
+
+    // Negative control (a): mutating the `publish_preemption` sequence MUST fail closed
+    // under both `check-trace rr-clock` and `serve rr-clock`.
+    let mut bad_publish_seq = emitted_values.clone();
+    if let Some(obj) = bad_publish_seq[1].as_object_mut() {
+        obj.insert(String::from("sequence"), json!(99));
+    }
+    let bad_publish_seq_ndjson = bad_publish_seq
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n")
+        + "\n";
+    let (ok, verdict) = run_check_trace(&model_bin, "rr-clock", &bad_publish_seq_ndjson)?;
+    assert!(!ok, "mutated publish_preemption sequence must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+    let (serve_bad_pub, _) = run_serve_batch(&model_bin, "rr-clock", &bad_publish_seq)?;
+    assert_eq!(serve_bad_pub["ok"], Value::Bool(false));
+
+    // Negative control (b): mutating the `consume_preemption` sequence MUST fail closed
+    // under both `check-trace rr-clock` and `serve rr-clock`.
+    let mut bad_consume_seq = emitted_values.clone();
+    if let Some(obj) = bad_consume_seq[3].as_object_mut() {
+        obj.insert(String::from("sequence"), json!(2));
+    }
+    let bad_consume_seq_ndjson = bad_consume_seq
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n")
+        + "\n";
+    let (ok, verdict) = run_check_trace(&model_bin, "rr-clock", &bad_consume_seq_ndjson)?;
+    assert!(!ok, "mutated consume_preemption sequence must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+    let (serve_bad_con, _) = run_serve_batch(&model_bin, "rr-clock", &bad_consume_seq)?;
+    assert_eq!(serve_bad_con["ok"], Value::Bool(false));
+
+    // Negative control (c): publishing a preemption with `at_tick` outside
+    // `[deadline_tick, ceiling_tick]` MUST fail closed under both
+    // `check-trace rr-clock` and `serve rr-clock`.
+    let mut out_of_window_events = enriched_values.clone();
+    if let Some(obj) = out_of_window_events[1].as_object_mut() {
+        obj.insert(String::from("at_tick"), json!(35));
+        obj.insert(String::from("deadline_tick"), json!(23));
+        obj.insert(String::from("ceiling_tick"), json!(29));
+    }
+    let out_of_window_ndjson = out_of_window_events
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n")
+        + "\n";
+    let (ok, verdict) = run_check_trace(&model_bin, "rr-clock", &out_of_window_ndjson)?;
+    assert!(
+        !ok,
+        "publish_preemption outside [deadline_tick, ceiling_tick] must fail closed"
+    );
+    assert_eq!(verdict["ok"], Value::Bool(false));
+    let (serve_bad_win, _) = run_serve_batch(&model_bin, "rr-clock", &out_of_window_events)?;
+    assert_eq!(serve_bad_win["ok"], Value::Bool(false));
+    assert_eq!(
+        serve_bad_win["results"][1]["reason"],
+        json!("preemption_outside_window")
+    );
 
     Ok(())
 }

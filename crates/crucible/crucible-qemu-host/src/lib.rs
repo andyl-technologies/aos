@@ -182,6 +182,15 @@ pub use live_plugin_gate::{
 #[cfg(unix)]
 pub use mapped_quantum::{QemuMappedQuantumShmemHotPath, QemuMappedQuantumShmemHotPathError};
 pub(crate) use node::QemuQmpMachineControlChannel;
+pub use node::{
+    DEFAULT_NODE_RR_SWITCH_QUANTUM, QemuBoundedSchedulerPreemptionTargetError,
+    QemuLogicalTimeCalibration, QemuNode, QemuNodeChannelError, QemuNodeChannelPlane,
+    QemuNodeChannels, QemuNodeChild, QemuNodeEmittedFrame, QemuNodeError,
+    QemuNodeExternalProcessControl, QemuNodeIdleState, QemuNodeLifecycleState,
+    QemuNodePendingQuantum, QemuNodeRrTraceObserver, QemuPluginIpcControlChannel,
+    QemuShmemHotPathChannel, build_scheduler_preemption_command,
+    scheduler_preemption_rr_clock_fields,
+};
 #[cfg(target_os = "linux")]
 pub use node::{
     MAX_QEMU_HOT_FORK_CHILD_DIAGNOSTIC_BYTES, QemuExactCheckpointCaptureAdmission,
@@ -205,13 +214,6 @@ pub use node::{
     QemuHotForkPrivateRingStageProof, QemuHotForkPrivateRingStageState,
     QemuHotForkSchedulerNodeAssemblyError, QemuHotForkSchedulerNodeContinuation,
     QemuHotForkSchedulerNodeInstallError, QemuHotForkSourceRearmError,
-};
-pub use node::{
-    QemuBoundedSchedulerPreemptionTargetError, QemuLogicalTimeCalibration, QemuNode,
-    QemuNodeChannelError, QemuNodeChannelPlane, QemuNodeChannels, QemuNodeChild,
-    QemuNodeEmittedFrame, QemuNodeError, QemuNodeExternalProcessControl, QemuNodeIdleState,
-    QemuNodeLifecycleState, QemuNodePendingQuantum, QemuPluginIpcControlChannel,
-    QemuShmemHotPathChannel,
 };
 #[cfg(target_os = "linux")]
 #[cfg(unix)]

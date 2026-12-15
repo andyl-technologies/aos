@@ -1405,3 +1405,156 @@ pub fn seal_live_guest_tape(
             .with_state_root_config(base_state_root_config),
     )
 }
+
+/// Computes canonical 4 KiB BLAKE3-256 RAM Merkle page digests via
+/// [`crucible_ram::PageDigest::hash`] for attachment to a
+/// [`crucible_engine::ClosedWorldTapeStep`].
+///
+/// Each entry in `pages` pairs a zero-based logical 4 KiB page index with its
+/// exact 4,096-byte page slice. Returns digests sorted in input order with
+/// 64-character lowercase hexadecimal commitments matching Lean's
+/// `Crucible.Ram.MerkleExec.PageDigest`.
+///
+/// # Errors
+///
+/// Returns [`SchedulerError::BoundaryViolation`] if any page slice is not
+/// exactly [`crucible_ram::LOGICAL_PAGE_SIZE`] (`4096`) bytes, if duplicate
+/// page indices are supplied, or if [`crucible_ram::PageDigest::hash`] rejects
+/// the page length.
+pub fn compute_ram_merkle_page_digests(
+    pages: &[(u64, &[u8])],
+) -> Result<Vec<crucible_engine::ClosedWorldRamMerkleDigest>, SchedulerError> {
+    let expected_len = crucible_ram::LOGICAL_PAGE_SIZE as usize;
+    let mut seen_pages = BTreeSet::new();
+    let mut digests = Vec::with_capacity(pages.len());
+
+    for &(page, bytes) in pages {
+        if !seen_pages.insert(page) {
+            return Err(SchedulerError::BoundaryViolation {
+                message: format!("duplicate RAM Merkle page index {page}"),
+            });
+        }
+        if bytes.len() != expected_len {
+            return Err(SchedulerError::BoundaryViolation {
+                message: format!(
+                    "RAM Merkle page {page} must be exactly {expected_len} bytes, got {}",
+                    bytes.len()
+                ),
+            });
+        }
+        let digest = crucible_ram::PageDigest::hash(bytes).map_err(|err| {
+            SchedulerError::BoundaryViolation {
+                message: format!("failed to compute PageDigest for RAM page {page}: {err}"),
+            }
+        })?;
+        digests.push(crucible_engine::ClosedWorldRamMerkleDigest {
+            page,
+            digest_hex: digest.to_string(),
+        });
+    }
+
+    Ok(digests)
+}
+
+/// Seals a contiguous prefix of live [`crucible_engine::GuestTapeStepRecord`]s,
+/// per-quantum captured [`crucible_engine::FormalTraceEvent`] slices, and
+/// optional per-quantum 4 KiB RAM page slices into a ready-to-verify
+/// `crucible.closed-world-tape.v1` [`crucible_engine::ClosedWorldTape`].
+///
+/// Delegates base quantum replay, `EventLog`, `RunJournal`, and 10-part
+/// `StateRootV0` digest sealing to [`seal_live_guest_tape`], projects each
+/// quantum's captured formal trace events deterministically across all
+/// submachines via [`crucible_engine::ClosedWorldTraceProjector`], and
+/// attaches 4 KiB [`crucible_ram::PageDigest`] Merkle commitments whenever
+/// `per_step_ram_pages` provides page slices for that quantum.
+///
+/// Either `per_step_formal_events` or `per_step_ram_pages` may be empty
+/// (`&[]`) to omit formal events or RAM Merkle checks for all steps; when
+/// non-empty, each slice must provide at least as many entries as the sealed
+/// prefix length.
+///
+/// # Errors
+///
+/// Returns [`SchedulerError::BoundaryViolation`] if [`seal_live_guest_tape`]
+/// fails, `submachines.vcpu_count == 0` or `submachines.rr_switch_quantum == 0`,
+/// a non-empty per-step auxiliary slice is shorter than the sealed prefix,
+/// projecting any [`crucible_engine::FormalTraceEvent`] fails closed, or
+/// [`compute_ram_merkle_page_digests`] rejects a RAM page slice.
+pub fn seal_live_closed_world_tape(
+    header: crucible_engine::GuestTapeHeader,
+    recorded_steps: &[crucible_engine::GuestTapeStepRecord],
+    max_steps: usize,
+    submachines: crucible_engine::ClosedWorldSubmachinesConfig,
+    per_step_formal_events: &[&[crucible_engine::FormalTraceEvent]],
+    per_step_ram_pages: &[&[(u64, &[u8])]],
+) -> Result<crucible_engine::ClosedWorldTape, SchedulerError> {
+    if submachines.vcpu_count == 0 {
+        return Err(SchedulerError::BoundaryViolation {
+            message: String::from("closed-world tape submachines.vcpu_count must be > 0"),
+        });
+    }
+    if submachines.rr_switch_quantum == 0 {
+        return Err(SchedulerError::BoundaryViolation {
+            message: String::from("closed-world tape submachines.rr_switch_quantum must be > 0"),
+        });
+    }
+
+    let base_tape = seal_live_guest_tape(header, recorded_steps, max_steps)?;
+    let step_count = base_tape.steps.len();
+
+    if !per_step_formal_events.is_empty() && per_step_formal_events.len() < step_count {
+        return Err(SchedulerError::BoundaryViolation {
+            message: format!(
+                "per_step_formal_events has {} slices for {step_count} sealed steps",
+                per_step_formal_events.len()
+            ),
+        });
+    }
+    if !per_step_ram_pages.is_empty() && per_step_ram_pages.len() < step_count {
+        return Err(SchedulerError::BoundaryViolation {
+            message: format!(
+                "per_step_ram_pages has {} slices for {step_count} sealed steps",
+                per_step_ram_pages.len()
+            ),
+        });
+    }
+
+    let mut projector = crucible_engine::ClosedWorldTraceProjector::default();
+    let mut closed_steps = Vec::with_capacity(step_count);
+
+    for (idx, base_step) in base_tape.steps.into_iter().enumerate() {
+        let step_events = per_step_formal_events.get(idx).copied().unwrap_or(&[]);
+        let projected = projector
+            .project_step(step_events, &base_step.node_id)
+            .map_err(|err| SchedulerError::BoundaryViolation {
+                message: format!(
+                    "failed to project formal trace events for closed-world step {idx} (`{}`): {err}",
+                    base_step.node_id
+                ),
+            })?;
+
+        let step_ram_pages = per_step_ram_pages.get(idx).copied().unwrap_or(&[]);
+        let expected_ram_merkle_digests = if step_ram_pages.is_empty() {
+            None
+        } else {
+            Some(compute_ram_merkle_page_digests(step_ram_pages)?)
+        };
+
+        closed_steps.push(crucible_engine::ClosedWorldTapeStep::from_parts(
+            base_step,
+            projected,
+            expected_ram_merkle_digests,
+        ));
+    }
+
+    let mut tape = crucible_engine::ClosedWorldTape::new(
+        base_tape.header,
+        submachines,
+        closed_steps,
+        base_tape.expected_final,
+    );
+    if let Some(cfg) = base_tape.state_root_config {
+        tape = tape.with_state_root_config(cfg);
+    }
+    Ok(tape)
+}

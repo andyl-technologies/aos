@@ -671,7 +671,8 @@ pub use vm_lifecycle::{
     StateRootV0NodeServiceState, StateRootV0OpenTailEntry, StateRootV0RecordedControl,
     StateRootV0SealedSegment, authenticate_production_vm_exact_hot_fork_source_boundary,
     build_production_vm_lifecycle_loop_from_hot_fork_with_launcher,
-    compute_state_root_v0_from_encoded, state_root_v0_preimage_from_encoded,
+    compute_ram_merkle_page_digests, compute_state_root_v0_from_encoded,
+    seal_live_closed_world_tape, seal_live_guest_tape, state_root_v0_preimage_from_encoded,
 };
 
 /// Interactive replay construction, evidence, and terminal actor cleanup.

@@ -892,3 +892,523 @@ fn bounded_scheduler_preemption_rejects_reaped_direct_child() -> Result<(), Box<
     assert!(evidence.claim().is_err());
     Ok(())
 }
+
+struct PanickingRrFormalSink;
+
+impl crucible_engine::formal_trace::FormalEventSink for PanickingRrFormalSink {
+    fn channel_mask(&self) -> crucible_engine::formal_trace::TraceChannelMask {
+        crucible_engine::formal_trace::TraceChannel::SHMEM_RR.mask()
+    }
+
+    fn record(&self, _event: crucible_engine::formal_trace::FormalTraceEvent) {
+        panic!("formal observer panic must never perturb QemuNode stepping");
+    }
+}
+
+#[test]
+fn qemu_node_formal_sink_emits_ordinary_rr_retire_publish_and_consume_transitions()
+-> Result<(), Box<dyn Error>> {
+    use crucible_engine::formal_trace::{
+        FormalEventSink, FormalTraceEvent, TraceChannel, VecFormalEventSink,
+    };
+
+    let log = shared_log();
+    let trace = Arc::new(VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask()));
+    let mut node = scripted_node_with_runtime(
+        Arc::clone(&log),
+        false,
+        false,
+        false,
+        [
+            QemuAsyncWaitOutcome::Completed,
+            QemuAsyncWaitOutcome::Completed,
+            QemuAsyncWaitOutcome::Completed,
+            QemuAsyncWaitOutcome::Completed,
+            QemuAsyncWaitOutcome::Completed,
+        ],
+    )?
+    .with_rr_switch_quantum(64);
+    node.set_formal_sink("vm-a", Some(Arc::clone(&trace) as Arc<dyn FormalEventSink>));
+
+    // Step 1: positive retirement delta emits `retire`.
+    SimulationBackend::step_to(&mut node, VirtualTime { ticks: 23 })?;
+
+    // Step 2: zero-delta step must emit nothing (RrMachine.Allowed .retire requires delta > 0).
+    SimulationBackend::step_to(&mut node, VirtualTime { ticks: 23 })?;
+
+    // Step 3: InterruptAt preemption -> publish_preemption, retire, consume_preemption.
+    let irq_decision = crucible_engine::PreemptionDecision {
+        node: node_id("vm-a"),
+        at: crucible_engine::SimInstant { ticks: 27 },
+        kind: crucible_engine::PreemptionKind::InterruptAt {
+            target_vcpu: crucible_engine::VcpuId { index: 1 },
+            irq: crucible_engine::IrqVector { vector: 48 },
+        },
+    };
+    SimulationBackend::apply(
+        &mut node,
+        &BackendEffect::Preemption(irq_decision.clone()),
+        VirtualTime { ticks: 23 },
+    )?;
+    let obs_irq = SimulationBackend::step_to(&mut node, VirtualTime { ticks: 29 })?;
+    assert_eq!(obs_irq.applied_preemptions, vec![irq_decision]);
+
+    // Step 4: VcpuSwitch preemption -> publish_preemption, retire, consume_preemption.
+    let switch_decision = crucible_engine::PreemptionDecision {
+        node: node_id("vm-a"),
+        at: crucible_engine::SimInstant { ticks: 70 },
+        kind: crucible_engine::PreemptionKind::VcpuSwitch {
+            from_vcpu: crucible_engine::VcpuId { index: 0 },
+            to_vcpu: crucible_engine::VcpuId { index: 1 },
+        },
+    };
+    SimulationBackend::apply(
+        &mut node,
+        &BackendEffect::Preemption(switch_decision.clone()),
+        VirtualTime { ticks: 29 },
+    )?;
+    let obs_switch = SimulationBackend::step_to(&mut node, VirtualTime { ticks: 80 })?;
+    assert_eq!(obs_switch.applied_preemptions, vec![switch_decision]);
+
+    // Step 5: subsequent retirement observes switched vCPU 1 and cursor wrapped within quantum.
+    SimulationBackend::step_to(&mut node, VirtualTime { ticks: 90 })?;
+
+    let events = trace.snapshot();
+    assert_eq!(
+        events,
+        vec![
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("vm-a"),
+                op: String::from("retire"),
+                current_vcpu: 0,
+                cursor_position: 23,
+                switch_quantum: 64,
+                raw_retired: 23,
+                idle_bias: 0,
+                sequence: None,
+            },
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("vm-a"),
+                op: String::from("publish_preemption"),
+                current_vcpu: 1,
+                cursor_position: 23,
+                switch_quantum: 64,
+                raw_retired: 23,
+                idle_bias: 0,
+                sequence: Some(1),
+            },
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("vm-a"),
+                op: String::from("retire"),
+                current_vcpu: 0,
+                cursor_position: 29,
+                switch_quantum: 64,
+                raw_retired: 29,
+                idle_bias: 0,
+                sequence: None,
+            },
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("vm-a"),
+                op: String::from("consume_preemption"),
+                current_vcpu: 1,
+                cursor_position: 29,
+                switch_quantum: 64,
+                raw_retired: 29,
+                idle_bias: 0,
+                sequence: Some(1),
+            },
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("vm-a"),
+                op: String::from("publish_preemption"),
+                current_vcpu: 1,
+                cursor_position: 29,
+                switch_quantum: 64,
+                raw_retired: 29,
+                idle_bias: 0,
+                sequence: Some(2),
+            },
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("vm-a"),
+                op: String::from("retire"),
+                current_vcpu: 0,
+                cursor_position: 16,
+                switch_quantum: 64,
+                raw_retired: 80,
+                idle_bias: 0,
+                sequence: None,
+            },
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("vm-a"),
+                op: String::from("consume_preemption"),
+                current_vcpu: 1,
+                cursor_position: 16,
+                switch_quantum: 64,
+                raw_retired: 80,
+                idle_bias: 0,
+                sequence: Some(2),
+            },
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("vm-a"),
+                op: String::from("retire"),
+                current_vcpu: 1,
+                cursor_position: 26,
+                switch_quantum: 64,
+                raw_retired: 90,
+                idle_bias: 0,
+                sequence: None,
+            },
+        ]
+    );
+
+    SimulationBackend::shutdown(&mut node)?;
+    Ok(())
+}
+
+#[test]
+fn qemu_node_formal_sink_is_zero_perturbation_and_fail_closed_on_invalid_or_unconsumed_preemption()
+-> Result<(), Box<dyn Error>> {
+    use crucible_engine::formal_trace::{
+        FormalEventSink, FormalTraceEvent, TraceChannel, VecFormalEventSink,
+    };
+
+    let run_scenario = |sink: Option<Arc<dyn FormalEventSink>>| -> Result<
+        (StepObservation, Vec<ChannelCall>),
+        Box<dyn Error>,
+    > {
+        let log = shared_log();
+        let mut node = scripted_node_with_runtime(
+            Arc::clone(&log),
+            false,
+            false,
+            false,
+            [
+                QemuAsyncWaitOutcome::Completed,
+                QemuAsyncWaitOutcome::Completed,
+            ],
+        )?;
+        node.set_formal_sink("vm-a", sink);
+        SimulationBackend::step_to(&mut node, VirtualTime { ticks: 10 })?;
+        let decision = crucible_engine::PreemptionDecision {
+            node: node_id("vm-a"),
+            at: crucible_engine::SimInstant { ticks: 18 },
+            kind: crucible_engine::PreemptionKind::VcpuSwitch {
+                from_vcpu: crucible_engine::VcpuId { index: 0 },
+                to_vcpu: crucible_engine::VcpuId { index: 1 },
+            },
+        };
+        SimulationBackend::apply(
+            &mut node,
+            &BackendEffect::Preemption(decision),
+            VirtualTime { ticks: 10 },
+        )?;
+        let obs = SimulationBackend::step_to(&mut node, VirtualTime { ticks: 25 })?;
+        SimulationBackend::shutdown(&mut node)?;
+        Ok((obs, recorded(&log)))
+    };
+
+    let (baseline_obs, baseline_calls) = run_scenario(None)?;
+    let unrelated = Arc::new(VecFormalEventSink::new(TraceChannel::BARRIER.mask()));
+    let (unrelated_obs, unrelated_calls) =
+        run_scenario(Some(Arc::clone(&unrelated) as Arc<dyn FormalEventSink>))?;
+    let (panicking_obs, panicking_calls) = run_scenario(Some(Arc::new(PanickingRrFormalSink)))?;
+
+    assert_eq!(unrelated_obs, baseline_obs);
+    assert_eq!(unrelated_calls, baseline_calls);
+    assert!(unrelated.snapshot().is_empty());
+    assert_eq!(panicking_obs, baseline_obs);
+    assert_eq!(panicking_calls, baseline_calls);
+
+    // Out-of-window preemption must be rejected without emitting `publish_preemption`.
+    let log = shared_log();
+    let trace = Arc::new(VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask()));
+    let mut node = scripted_node_with_runtime(
+        Arc::clone(&log),
+        false,
+        false,
+        false,
+        [QemuAsyncWaitOutcome::Completed],
+    )?;
+    node.set_formal_sink("vm-a", Some(Arc::clone(&trace) as Arc<dyn FormalEventSink>));
+    SimulationBackend::step_to(&mut node, VirtualTime { ticks: 20 })?;
+    let out_of_window = crucible_engine::PreemptionDecision {
+        node: node_id("vm-a"),
+        at: crucible_engine::SimInstant { ticks: 50 },
+        kind: crucible_engine::PreemptionKind::InterruptAt {
+            target_vcpu: crucible_engine::VcpuId { index: 0 },
+            irq: crucible_engine::IrqVector { vector: 33 },
+        },
+    };
+    SimulationBackend::apply(
+        &mut node,
+        &BackendEffect::Preemption(out_of_window),
+        VirtualTime { ticks: 20 },
+    )?;
+    let err = SimulationBackend::step_to(&mut node, VirtualTime { ticks: 40 })
+        .expect_err("out-of-window preemption must fail closed");
+    assert!(matches!(err, BackendError::Rejected { .. }));
+    assert!(
+        trace.snapshot().iter().all(|event| {
+            !matches!(
+                event,
+                FormalTraceEvent::RrMachineTransition { op, .. } if op == "publish_preemption"
+            )
+        }),
+        "rejected out-of-window preemption must not emit publish_preemption"
+    );
+    SimulationBackend::shutdown(&mut node)?;
+
+    // Unconsumed preemption emits `publish_preemption` and `retire`, but not `consume_preemption`.
+    let unconsumed_log = shared_log();
+    let unconsumed_trace = Arc::new(VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask()));
+    let mut unconsumed_node = scripted_node_with_options(
+        Arc::clone(&unconsumed_log),
+        ScriptedNodeOptions {
+            leave_preemptions_unconsumed: true,
+            ..ScriptedNodeOptions::default()
+        },
+        [QemuAsyncWaitOutcome::Completed],
+    )?;
+    unconsumed_node.set_formal_sink(
+        "vm-a",
+        Some(Arc::clone(&unconsumed_trace) as Arc<dyn FormalEventSink>),
+    );
+    let pending_decision = crucible_engine::PreemptionDecision {
+        node: node_id("vm-a"),
+        at: crucible_engine::SimInstant { ticks: 12 },
+        kind: crucible_engine::PreemptionKind::InterruptAt {
+            target_vcpu: crucible_engine::VcpuId { index: 0 },
+            irq: crucible_engine::IrqVector { vector: 33 },
+        },
+    };
+    SimulationBackend::apply(
+        &mut unconsumed_node,
+        &BackendEffect::Preemption(pending_decision),
+        VirtualTime { ticks: 0 },
+    )?;
+    let obs = SimulationBackend::step_to(&mut unconsumed_node, VirtualTime { ticks: 20 })?;
+    assert!(obs.applied_preemptions.is_empty());
+    let ops = unconsumed_trace
+        .snapshot()
+        .into_iter()
+        .filter_map(|event| match event {
+            FormalTraceEvent::RrMachineTransition { op, .. } => Some(op),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ops, vec!["publish_preemption", "retire"]);
+    SimulationBackend::shutdown(&mut unconsumed_node)?;
+    Ok(())
+}
+
+#[test]
+fn qemu_node_set_formal_sink_emits_rr_transitions_across_reissues_and_concurrent_runs()
+-> Result<(), Box<dyn Error>> {
+    use crucible_engine::formal_trace::{
+        FormalEventSink, FormalTraceEvent, TraceChannel, VecFormalEventSink,
+    };
+    use crucible_engine::{ConcurrentBackendRun, ConcurrentSimulationBackend};
+
+    // 1. Reissue across an inbound-capped early pause must publish once and consume once.
+    let reissue_log = shared_log();
+    let reissue_trace = Arc::new(VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask()));
+    let node = scripted_node_with_options(
+        Arc::clone(&reissue_log),
+        ScriptedNodeOptions {
+            network_output: Some(ScriptedNetworkOutput {
+                emit_tick: 0,
+                stopped_tick: 15,
+                outcome: AdvanceOutcome::Paused {
+                    at: Icount { retired: 15 },
+                },
+                next_deadline: None,
+                frames: 0,
+            }),
+            cap_quanta_at_staged_inbound: true,
+            ..ScriptedNodeOptions::default()
+        },
+        [
+            QemuAsyncWaitOutcome::Completed,
+            QemuAsyncWaitOutcome::Completed,
+        ],
+    )?;
+    let vm_a = node_id("vm-a");
+    let mut nodes =
+        QemuNodeSet::new().with_formal_sink(Arc::clone(&reissue_trace) as Arc<dyn FormalEventSink>);
+    nodes.insert(vm_a.clone(), node);
+
+    SimulationBackend::apply(
+        &mut nodes,
+        &BackendEffect::DeliverInput(BackendInput {
+            node: vm_a.clone(),
+            payload: vec![1, 2, 3],
+        }),
+        VirtualTime { ticks: 15 },
+    )?;
+    let decision = crucible_engine::PreemptionDecision {
+        node: vm_a.clone(),
+        at: crucible_engine::SimInstant { ticks: 27 },
+        kind: crucible_engine::PreemptionKind::VcpuSwitch {
+            from_vcpu: crucible_engine::VcpuId { index: 0 },
+            to_vcpu: crucible_engine::VcpuId { index: 1 },
+        },
+    };
+    let obs = nodes.step_node_to_with_preemptions(
+        &vm_a,
+        VirtualTime { ticks: 29 },
+        std::slice::from_ref(&decision),
+    )?;
+    assert_eq!(obs.applied_preemptions, vec![decision]);
+
+    let reissue_ops = reissue_trace
+        .snapshot()
+        .into_iter()
+        .filter_map(|event| match event {
+            FormalTraceEvent::RrMachineTransition {
+                node,
+                op,
+                raw_retired,
+                sequence,
+                ..
+            } => Some((node, op, raw_retired, sequence)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reissue_ops,
+        vec![
+            (
+                String::from("vm-a"),
+                String::from("publish_preemption"),
+                0,
+                Some(1)
+            ),
+            (String::from("vm-a"), String::from("retire"), 15, None),
+            (String::from("vm-a"), String::from("retire"), 29, None),
+            (
+                String::from("vm-a"),
+                String::from("consume_preemption"),
+                29,
+                Some(1)
+            ),
+        ]
+    );
+    SimulationBackend::shutdown(&mut nodes)?;
+
+    // 2. Concurrent worker runs preserve per-node formal_sink ownership.
+    let admissions = two_node_concurrent_admissions()?;
+    let admission_a = admissions
+        .iter()
+        .find(|admission| admission.node() == &node_id("vm-a"))
+        .cloned()
+        .ok_or("missing vm-a admission")?;
+    let admission_b = admissions
+        .iter()
+        .find(|admission| admission.node() == &node_id("vm-b"))
+        .cloned()
+        .ok_or("missing vm-b admission")?;
+    let ceiling_a = admission_a.dispatch_horizon().icount.retired;
+    let ceiling_b = admission_b.dispatch_horizon().icount.retired;
+
+    let concurrent_trace = Arc::new(VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask()));
+    let mut concurrent_nodes = QemuNodeSet::new()
+        .with_formal_sink(Arc::clone(&concurrent_trace) as Arc<dyn FormalEventSink>);
+    concurrent_nodes.insert(
+        node_id("vm-a"),
+        scripted_node_with_options(
+            shared_log(),
+            ScriptedNodeOptions {
+                network_output: Some(ScriptedNetworkOutput {
+                    emit_tick: 0,
+                    stopped_tick: ceiling_a,
+                    outcome: AdvanceOutcome::ReachedHorizon,
+                    next_deadline: None,
+                    frames: 0,
+                }),
+                ..ScriptedNodeOptions::default()
+            },
+            [QemuAsyncWaitOutcome::Completed],
+        )?,
+    );
+    concurrent_nodes.insert(
+        node_id("vm-b"),
+        scripted_node_with_options(
+            shared_log(),
+            ScriptedNodeOptions {
+                network_output: Some(ScriptedNetworkOutput {
+                    emit_tick: 0,
+                    stopped_tick: ceiling_b,
+                    outcome: AdvanceOutcome::ReachedHorizon,
+                    next_deadline: None,
+                    frames: 0,
+                }),
+                ..ScriptedNodeOptions::default()
+            },
+            [QemuAsyncWaitOutcome::Completed],
+        )?,
+    );
+
+    let switch_decision = crucible_engine::PreemptionDecision {
+        node: node_id("vm-a"),
+        at: crucible_engine::SimInstant {
+            ticks: ceiling_a / 2,
+        },
+        kind: crucible_engine::PreemptionKind::VcpuSwitch {
+            from_vcpu: crucible_engine::VcpuId { index: 0 },
+            to_vcpu: crucible_engine::VcpuId { index: 1 },
+        },
+    };
+    let irq_decision = crucible_engine::PreemptionDecision {
+        node: node_id("vm-b"),
+        at: crucible_engine::SimInstant {
+            ticks: ceiling_b / 2,
+        },
+        kind: crucible_engine::PreemptionKind::InterruptAt {
+            target_vcpu: crucible_engine::VcpuId { index: 1 },
+            irq: crucible_engine::IrqVector { vector: 52 },
+        },
+    };
+    concurrent_nodes.execute_concurrent_runs(
+        vec![
+            ConcurrentBackendRun {
+                admission: admission_a,
+                preemptions: vec![switch_decision],
+            },
+            ConcurrentBackendRun {
+                admission: admission_b,
+                preemptions: vec![irq_decision],
+            },
+        ],
+        2,
+    )?;
+
+    let per_node = |target: &str| {
+        concurrent_trace
+            .snapshot()
+            .into_iter()
+            .filter_map(|event| match event {
+                FormalTraceEvent::RrMachineTransition {
+                    node, op, sequence, ..
+                } if node == target => Some((op, sequence)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        per_node("vm-a"),
+        vec![
+            (String::from("publish_preemption"), Some(1)),
+            (String::from("retire"), None),
+            (String::from("consume_preemption"), Some(1)),
+        ]
+    );
+    assert_eq!(
+        per_node("vm-b"),
+        vec![
+            (String::from("publish_preemption"), Some(1)),
+            (String::from("retire"), None),
+            (String::from("consume_preemption"), Some(1)),
+        ]
+    );
+    SimulationBackend::shutdown(&mut concurrent_nodes)?;
+    Ok(())
+}

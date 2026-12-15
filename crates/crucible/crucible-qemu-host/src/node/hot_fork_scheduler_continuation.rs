@@ -332,6 +332,7 @@ impl QemuHotForkSchedulerNodeContinuation {
             next_fault_event_sequence: state.next_fault_event_sequence,
             fault_event_terminal_failure: None,
             fault_coordinator_installed: false,
+            rr_trace: QemuNodeRrTraceObserver::new(),
         })
     }
 }

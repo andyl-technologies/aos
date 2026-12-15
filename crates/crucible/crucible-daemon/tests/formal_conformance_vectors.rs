@@ -1846,4 +1846,335 @@ mod state_root_v0_conformance {
         );
         Ok(())
     }
+
+    #[test]
+    fn seal_live_closed_world_tape_verifies_submachines_and_ram_merkle_digests_against_lean()
+    -> Result<(), Box<dyn Error>> {
+        use crucible_daemon::vm_lifecycle::{
+            compute_ram_merkle_page_digests, seal_live_closed_world_tape,
+        };
+        use crucible_engine::scheduler::{
+            ExactLocalEvent, NetworkLookahead, QuantumLoop, QuantumRequest,
+            SchedulerLivenessScenario, SchedulerLookaheadEdge, SchedulerNodeActivity,
+            SchedulerScenarioNode, SingleScheduler,
+        };
+        use crucible_engine::{
+            CLOSED_WORLD_TAPE_SCHEMA, ClosedWorldSubmachinesConfig, FormalTraceEvent,
+            GuestTapeSink, NodeCounter, NodeId, SchedulerNodeId, SchedulingNodeKind, SimDuration,
+            SimInstant, VecGuestTapeSink,
+        };
+
+        fn is_valid_hex_64(value: &Value) -> bool {
+            value
+                .as_str()
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        }
+
+        // 1. Run a live `SingleScheduler` multi-quantum session across two nodes
+        //    linked by conservative lookahead edges and record its base
+        //    `GuestTapeStepRecord`s via `VecGuestTapeSink`.
+        let node_0 = SchedulerNodeId {
+            node: NodeId {
+                name: String::from("node-0"),
+            },
+            kind: SchedulingNodeKind::Vm,
+        };
+        let node_1 = SchedulerNodeId {
+            node: NodeId {
+                name: String::from("node-1"),
+            },
+            kind: SchedulingNodeKind::Vm,
+        };
+        let scenario = SchedulerLivenessScenario::from_canonical_material(
+            "live-closed-world-seal-diff-run",
+            16,
+            SimInstant { ticks: 500 },
+            vec![
+                SchedulerScenarioNode {
+                    id: node_0.clone(),
+                    counter: NodeCounter { ticks: 0 },
+                    activity: SchedulerNodeActivity::Runnable,
+                    network_lookahead: NetworkLookahead::Infinite,
+                    exact_local_event: ExactLocalEvent::NoArmedTimer,
+                },
+                SchedulerScenarioNode {
+                    id: node_1.clone(),
+                    counter: NodeCounter { ticks: 0 },
+                    activity: SchedulerNodeActivity::Runnable,
+                    network_lookahead: NetworkLookahead::Infinite,
+                    exact_local_event: ExactLocalEvent::NoArmedTimer,
+                },
+            ],
+            Vec::new(),
+        )
+        .with_effective_topology_edges(vec![
+            SchedulerLookaheadEdge::new(node_0.clone(), node_1.clone(), SimDuration { ticks: 100 }),
+            SchedulerLookaheadEdge::new(node_1, node_0, SimDuration { ticks: 100 }),
+        ]);
+        let mut scheduler = SingleScheduler::new(scenario)?;
+        let header = scheduler.guest_tape_header("live-closed-world-seal-diff-run");
+        let sink = Arc::new(VecGuestTapeSink::new(header.clone()));
+        scheduler = scheduler.with_guest_tape_sink(Arc::clone(&sink) as Arc<dyn GuestTapeSink>);
+
+        while !scheduler.quiescence()?.is_quiescent()
+            && !scheduler.reached_time_limit()?
+            && scheduler.quanta() < 4
+        {
+            let _ = scheduler.drive_quantum(QuantumRequest {
+                configuration: scheduler.configuration().clone(),
+                control: Vec::new(),
+            })?;
+        }
+
+        let recorded_steps = sink.snapshot_steps();
+        assert!(
+            recorded_steps.len() >= 2,
+            "expected multi-quantum SingleScheduler run, got {}",
+            recorded_steps.len()
+        );
+        assert_eq!(recorded_steps[0].node_id, "node-0");
+
+        // 2. Capture real production `FormalTraceEvent`s for quantum 0 covering
+        //    FaultEngine lifecycle, RrMachine retirement, ClockModel reading,
+        //    MemoryFaultBus 4 KiB RAM bit-flip + Merkle sync, plus a sibling
+        //    scheduler event that must be skipped cleanly.
+        let q0_events = vec![
+            FormalTraceEvent::SchedulerPick {
+                quantum_index: 0,
+                floor_ticks: 0,
+                horizon_ticks: 5_000,
+                node_count: 1,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("node-0"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("reached"),
+                to_state: String::from("applying"),
+                status: None,
+                target_icount: 50,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("node-0"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("applying"),
+                to_state: String::from("applied"),
+                status: Some(String::from("applied")),
+                target_icount: 50,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("node-0"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("applied"),
+                to_state: String::from("acknowledged"),
+                status: Some(String::from("applied")),
+                target_icount: 50,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineBoundaryBatch {
+                node: String::from("node-0"),
+                boundary_icount: 50,
+                command_count: 1,
+                canonical_sequences: vec![1],
+                committed: true,
+            },
+            FormalTraceEvent::FaultEngineVmStateEvent {
+                node: String::from("node-0"),
+                op: String::from("save"),
+                active_applying_count: 0,
+                rule_count: 1,
+            },
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("node-0"),
+                op: String::from("retire"),
+                current_vcpu: 0,
+                cursor_position: 16,
+                switch_quantum: 16,
+                raw_retired: 16,
+                idle_bias: 0,
+                sequence: None,
+            },
+            FormalTraceEvent::ClockModelTransition {
+                node: String::from("node-0"),
+                source: String::from("x86_tsc"),
+                op: String::from("read_clock"),
+                base_ticks: 1_000,
+                observed_nanos: 1_000,
+                monotonicity: String::from("clamp_monotonic"),
+                source_state: String::from("healthy"),
+            },
+            FormalTraceEvent::CpuFaultSliceTransition {
+                node: String::from("node-0"),
+                slice: String::from("memory"),
+                op: String::from("commit_batch"),
+                vcpu: 0,
+                icount: 50,
+                detail: json!({
+                    "actions": [{
+                        "address": 0,
+                        "length": 4,
+                        "writable": true,
+                        "transform": { "kind": "bit_flip", "mask_hex": "deadbeef" }
+                    }]
+                })
+                .to_string(),
+            },
+            FormalTraceEvent::CpuFaultSliceTransition {
+                node: String::from("node-0"),
+                slice: String::from("memory"),
+                op: String::from("sync_merkle"),
+                vcpu: 0,
+                icount: 50,
+                detail: String::from("{}"),
+            },
+        ];
+
+        // 3. Build the live post-mutation 4 KiB RAM page 0 and verify
+        //    `compute_ram_merkle_page_digests` matches `crucible_ram::PageDigest::hash`.
+        let mut live_page_0 = [0_u8; 4096];
+        live_page_0[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let direct_digest = crucible_ram::PageDigest::hash(&live_page_0)?.to_string();
+        let helper_digests = compute_ram_merkle_page_digests(&[(0, &live_page_0[..])])?;
+        assert_eq!(helper_digests.len(), 1);
+        assert_eq!(helper_digests[0].digest_hex, direct_digest);
+
+        let submachines = ClosedWorldSubmachinesConfig {
+            architecture: String::from("x86_64"),
+            vcpu_count: 2,
+            rr_switch_quantum: 16,
+            memory_pages: 2,
+            accelerator_devices: Vec::new(),
+            signal_program: None,
+            start_pc: Some(0x1000),
+        };
+        let q0_ram: &[(u64, &[u8])] = &[(0, &live_page_0[..])];
+        let mut per_step_events: Vec<&[FormalTraceEvent]> = vec![&[]; recorded_steps.len()];
+        per_step_events[0] = &q0_events[..];
+        let mut per_step_ram: Vec<&[(u64, &[u8])]> = vec![&[]; recorded_steps.len()];
+        per_step_ram[0] = q0_ram;
+
+        let tape = seal_live_closed_world_tape(
+            header,
+            &recorded_steps,
+            recorded_steps.len(),
+            submachines,
+            &per_step_events,
+            &per_step_ram,
+        )?;
+        assert_eq!(tape.schema, CLOSED_WORLD_TAPE_SCHEMA);
+        assert_eq!(tape.steps.len(), recorded_steps.len());
+        assert_eq!(
+            tape.steps[0]
+                .expected_ram_merkle_digests
+                .as_ref()
+                .map(|d| d[0].digest_hex.as_str()),
+            Some(direct_digest.as_str())
+        );
+
+        let final_ckpt = tape
+            .expected_final
+            .as_ref()
+            .ok_or("sealed closed-world tape missing expected_final")?;
+
+        let Some(model_bin) = find_crucible_model_bin() else {
+            return Ok(());
+        };
+
+        let run_closed_world_diff = |tape_json: &str| -> Result<(bool, Value), Box<dyn Error>> {
+            let mut child = Command::new(&model_bin)
+                .args([
+                    "diff-run",
+                    "--resolution",
+                    "fault-boundary",
+                    "--verify-every-quantum",
+                    "--bisect",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(tape_json.as_bytes())?;
+            }
+            let output = child.wait_with_output()?;
+            let verdict: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+                format!(
+                    "diff-run invalid JSON ({err}): stdout={} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })?;
+            Ok((output.status.success(), verdict))
+        };
+
+        // 4. Positive control: sealed live `crucible.closed-world-tape.v1`
+        //    passes `crucible-model diff-run` with zero divergence.
+        let (ok, verdict) = run_closed_world_diff(&tape.to_json_string()?)?;
+        assert!(
+            ok,
+            "crucible-model diff-run rejected sealed closed-world tape: {verdict}"
+        );
+        assert_eq!(verdict["ok"], json!(true));
+        assert_eq!(verdict["schema"], json!(CLOSED_WORLD_TAPE_SCHEMA));
+        assert_eq!(verdict["resolution"], json!("fault_boundary"));
+        assert!(
+            is_valid_hex_64(&verdict["final"]["state_root_v0_hex"]),
+            "invalid state_root_v0_hex: {verdict}"
+        );
+        assert_eq!(
+            verdict["final"]["state_root_v0_hex"],
+            json!(final_ckpt.state_root_v0_hex)
+        );
+        assert!(
+            is_valid_hex_64(&verdict["final"]["submachine_digest_hex"]),
+            "invalid submachine_digest_hex: {verdict}"
+        );
+
+        // 5. Negative control: flip 1 nibble of `expected_ram_merkle_digests`
+        //    and assert Lean fails closed on `memory_fault_bus`.
+        let mut tampered_tape = tape;
+        let digests = tampered_tape.steps[0]
+            .expected_ram_merkle_digests
+            .as_mut()
+            .ok_or("missing expected_ram_merkle_digests on step 0")?;
+        let first_char = digests[0]
+            .digest_hex
+            .chars()
+            .next()
+            .ok_or("empty digest_hex")?;
+        let flipped = if first_char == '0' { '1' } else { '0' };
+        digests[0]
+            .digest_hex
+            .replace_range(..1, &flipped.to_string());
+
+        let (bad_ok, bad_verdict) = run_closed_world_diff(&tampered_tape.to_json_string()?)?;
+        assert!(
+            !bad_ok,
+            "tampered RAM Merkle digest must fail closed: {bad_verdict}"
+        );
+        assert_eq!(bad_verdict["ok"], json!(false));
+        assert_eq!(
+            bad_verdict["divergence"]["subsystem"],
+            json!("memory_fault_bus")
+        );
+        assert_eq!(
+            bad_verdict["divergence"]["field"],
+            json!("ram_merkle_page_0")
+        );
+        assert_eq!(bad_verdict["divergence"]["quantum_index"], json!(0));
+        assert_eq!(bad_verdict["divergence"]["bisected"], json!(true));
+
+        Ok(())
+    }
 }
