@@ -92,7 +92,7 @@ Additional host prerequisites for the cache and mount stack:
 Terrane refuses the following operations unconditionally rather than silently
 degrading:
 
-- **Non-NAR filesystem entries**: FIFOs, Unix sockets, block/character device
+- **Unsupported filesystem entries**: FIFOs, Unix sockets, block/character device
   nodes (other than overlayfs `0:0` whiteouts in writable upperdirs), files
   larger than `MAX_SCAN_FILE_BYTES` (256 MiB during directory scan), symlinks
   longer than `4095` bytes, and invalid entry names (`.`, `..`, NUL, `/`,

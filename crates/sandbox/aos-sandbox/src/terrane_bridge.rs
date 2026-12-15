@@ -14,7 +14,7 @@
 //! - **Commit issuer trust & WAL provenance**: verifies Ed25519 commit
 //!   signatures against configured `aos.terrane.issuers` (fail-closed) and
 //!   appends signed L0 WAL `ns = "refs"` segments on publication.
-//! - **NAR-sanitized sandbox exports (`publish_dir_to_terrane`)**: ingests a
+//! - **Sanitized sandbox exports (`publish_dir_to_terrane`)**: ingests a
 //!   sandbox directory via `terrane-checkout` (stripping setuid/setgid, device
 //!   nodes, FIFOs, ownership, and timestamps by construction), chunks files
 //!   with FastCDC + BLAKE3, builds a canonical Prolly tree, signs an Ed25519
@@ -287,10 +287,10 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Scans `source_dir` through `terrane-checkout` (enforcing the NAR tree model),
-/// builds chunks/manifests/Prolly nodes, signs an Ed25519 commit, writes
-/// content-addressed data and metadata packs + indexes through `FsStore`, and
-/// appends a signed L0 WAL `RefOp::Advance` entry for `ref_name`.
+/// Scans `source_dir` through `terrane-checkout` (enforcing Terrane's filesystem
+/// tree model), builds chunks/manifests/Prolly nodes, signs an Ed25519 commit,
+/// writes content-addressed data and metadata packs + indexes through `FsStore`,
+/// and appends a signed L0 WAL `RefOp::Advance` entry for `ref_name`.
 ///
 /// # Errors
 /// Returns a descriptive error string if ingestion, packing, signing, or WAL
@@ -355,7 +355,7 @@ pub fn publish_dir_to_terrane(
             .map(|seg| String::from_utf8_lossy(seg))
             .collect::<Vec<_>>()
             .join("/");
-        format!("directory contains unsupported entry `{joined}` for Terrane NAR tree")
+        format!("directory contains unsupported entry `{joined}` for Terrane tree")
     })?;
 
     let tree_digest = root_id(&tree).map_err(|e| format!("compute Prolly root id: {e}"))?;

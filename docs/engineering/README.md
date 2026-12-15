@@ -88,7 +88,7 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 - [Formal model](sandbox/formal-model.md) covers the Lean specification, its
   theorems and platform assumptions, and the conformance vectors.
 - [Terrane integration](sandbox/terrane-integration.md) covers native Terrane
-  tree attachments, NAR-sanitized sandbox publication, atomic live refresh, and
+  tree attachments, sanitized sandbox publication, atomic live refresh, and
   workspace seeding.
 
 ## Terrane

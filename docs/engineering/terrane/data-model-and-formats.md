@@ -59,8 +59,8 @@ characters (`ID_TEXT_LENGTH = 71`).
 
 ### History-independent Prolly trees (`terrane-core/src/prolly.rs`, `terrane-format/src/tree_load.rs`)
 
-- Each directory is its own Prolly tree of NAR entries (regular file + exec
-  bit, symlink `<= 4095` bytes, or nested directory).
+- Each directory is its own Prolly tree of canonical filesystem entries (regular
+  file + exec bit, symlink `<= 4095` bytes, or nested directory).
 - Boundary predicate: `u32le(BLAKE3("terrane-boundary-v1\0" || [level as u8] ||
   name)[0..4]) < 2^26` (`67_108_864`), with `limit = 1024` entries per node,
   `natural_levels = 8`, and `MAX_PROLLY_LEVEL = 16`.
