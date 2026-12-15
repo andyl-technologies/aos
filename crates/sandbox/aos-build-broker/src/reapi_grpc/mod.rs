@@ -370,4 +370,362 @@ mod tests {
         assert!(op.done);
         assert_eq!(op.error.unwrap().code, GRPC_FAILED_PRECONDITION);
     }
+
+    #[tokio::test]
+    async fn h7_h8_m10_c5_reapi_hardening_guards() {
+        use super::proto::{
+            BatchReadBlobsRequest, DirectoryNode, GRPC_PERMISSION_DENIED, GetActionResultRequest,
+            ProtoDigest, RawUpdateActionResultRequest, ReadRequest, WriteRequest,
+        };
+        use super::upstream::H2UnixReapiClient;
+        use crate::scope::UidRange;
+        use tokio::net::UnixListener;
+        use tokio::sync::watch;
+
+        let scope = BuildScope::new(Some(42), "public", "ci-main").unwrap();
+        let upstream = Arc::new(MemoryReapiUpstream::new());
+        let state = Arc::new(ReapiGrpcState::new(
+            Arc::new(RwLock::new(scope)),
+            crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+            Arc::new(EchoRunner),
+            upstream.clone(),
+        ));
+
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_reapi_grpc_connection(server_sock, state).await;
+        });
+        let (mut send_req, conn) = h2::client::handshake(client_sock).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // 1. H7 default: direct guest ActionCache/UpdateActionResult MUST fail with PERMISSION_DENIED.
+        let binding_key = "aos-nix-binding:v1:/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-glibc";
+        let binding_dig = ProtoDigest {
+            hash: hex::encode(Sha256::digest(binding_key.as_bytes())),
+            size_bytes: binding_key.len() as i64,
+        };
+        let (code, _) = h2_rpc(
+            &mut send_req,
+            "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult",
+            &RawUpdateActionResultRequest {
+                instance_name: "public".to_string(),
+                action_digest: Some(binding_dig.clone()),
+                action_result: b"poison".to_vec(),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_PERMISSION_DENIED);
+
+        // 2. M10: ByteStream/Read rejects negative read_offset and read_limit.
+        let blob = b"bytestream-sample-data".to_vec();
+        let blob_dig = sha256_proto_digest(&blob);
+        upstream
+            .put_blob("public", blob_dig.clone(), Bytes::from(blob.clone()))
+            .await
+            .unwrap();
+        let (code, _) = h2_rpc(
+            &mut send_req,
+            "/google.bytestream.ByteStream/Read",
+            &ReadRequest {
+                resource_name: format!("public/blobs/{}/{}", blob_dig.hash, blob_dig.size_bytes),
+                read_offset: -1,
+                read_limit: 0,
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_INVALID_ARGUMENT);
+        let (code, _) = h2_rpc(
+            &mut send_req,
+            "/google.bytestream.ByteStream/Read",
+            &ReadRequest {
+                resource_name: format!("public/blobs/{}/{}", blob_dig.hash, blob_dig.size_bytes),
+                read_offset: 0,
+                read_limit: -5,
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_INVALID_ARGUMENT);
+
+        // 3. M10: ByteStream/Write rejects missing finish_write=true and non-monotonic write_offset.
+        let upload_res = format!(
+            "public/uploads/test/blobs/{}/{}",
+            blob_dig.hash, blob_dig.size_bytes
+        );
+        let (code, _) = h2_rpc(
+            &mut send_req,
+            "/google.bytestream.ByteStream/Write",
+            &WriteRequest {
+                resource_name: upload_res.clone(),
+                write_offset: 0,
+                finish_write: false,
+                data: blob.clone(),
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_INVALID_ARGUMENT);
+
+        let (code, _) = h2_rpc(
+            &mut send_req,
+            "/google.bytestream.ByteStream/Write",
+            &WriteRequest {
+                resource_name: upload_res,
+                write_offset: 5,
+                finish_write: true,
+                data: blob.clone(),
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_INVALID_ARGUMENT);
+
+        // 4. H8: BatchReadBlobs rejects cumulative responses exceeding 64 MiB.
+        let huge_dig = ProtoDigest {
+            hash: "a".repeat(64),
+            size_bytes: 40 * 1024 * 1024,
+        };
+        let (code, _) = h2_rpc(
+            &mut send_req,
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+            &BatchReadBlobsRequest {
+                instance_name: "public".to_string(),
+                digests: vec![huge_dig.clone(), huge_dig],
+                acceptable_compressors: Vec::new(),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_INVALID_ARGUMENT);
+
+        // 5. H8: Merkle DAG bomb (reusing one Directory node exponentially across levels) fails closed!
+        let leaf_file = vec![0x55u8; 1024];
+        let leaf_dig = sha256_proto_digest(&leaf_file);
+        upstream
+            .put_blob("public", leaf_dig.clone(), Bytes::from(leaf_file))
+            .await
+            .unwrap();
+        let mut cur_dir_bytes = Directory {
+            files: (0..32)
+                .map(|i| FileNode {
+                    name: format!("f{i}"),
+                    digest: Some(leaf_dig.clone()),
+                    is_executable: false,
+                })
+                .collect(),
+            directories: Vec::new(),
+            symlinks: Vec::new(),
+        }
+        .encode_to_vec();
+        let mut cur_dir_dig = sha256_proto_digest(&cur_dir_bytes);
+        upstream
+            .put_blob("public", cur_dir_dig.clone(), Bytes::from(cur_dir_bytes))
+            .await
+            .unwrap();
+        // 4 levels of 8-way fan-out = 8^4 * 32 = 131,072 files (> MAX_INPUT_FILES = 16,384).
+        for level in 0..4 {
+            cur_dir_bytes = Directory {
+                files: Vec::new(),
+                directories: (0..8)
+                    .map(|i| DirectoryNode {
+                        name: format!("d{level}_{i}"),
+                        digest: Some(cur_dir_dig.clone()),
+                    })
+                    .collect(),
+                symlinks: Vec::new(),
+            }
+            .encode_to_vec();
+            cur_dir_dig = sha256_proto_digest(&cur_dir_bytes);
+            upstream
+                .put_blob("public", cur_dir_dig.clone(), Bytes::from(cur_dir_bytes))
+                .await
+                .unwrap();
+        }
+        let cmd_bytes = Command {
+            arguments: vec!["/bin/true".to_string()],
+            environment_variables: Vec::new(),
+            output_files: Vec::new(),
+            output_directories: Vec::new(),
+            working_directory: String::new(),
+            output_paths: Vec::new(),
+        }
+        .encode_to_vec();
+        let cmd_dig = sha256_proto_digest(&cmd_bytes);
+        upstream
+            .put_blob("public", cmd_dig.clone(), Bytes::from(cmd_bytes))
+            .await
+            .unwrap();
+        let bomb_act = Action {
+            command_digest: Some(cmd_dig),
+            input_root_digest: Some(cur_dir_dig),
+            do_not_cache: true,
+        }
+        .encode_to_vec();
+        let bomb_act_dig = sha256_proto_digest(&bomb_act);
+        upstream
+            .put_blob("public", bomb_act_dig.clone(), Bytes::from(bomb_act))
+            .await
+            .unwrap();
+        let (code, _) = h2_rpc(
+            &mut send_req,
+            "/build.bazel.remote.execution.v2.Execution/Execute",
+            &ExecuteRequest {
+                instance_name: "public".to_string(),
+                skip_cache_lookup: true,
+                action_digest: Some(bomb_act_dig),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_INVALID_ARGUMENT);
+
+        // 6. H7 opt-in: when allow_guest_action_cache_write=true, guest writes are
+        //    domain-separated and CANNOT overwrite broker-verified `aos-nix-binding:v1:*`!
+        let opt_upstream = Arc::new(MemoryReapiUpstream::new());
+        let real_binding_bytes = b"broker-verified-binding".to_vec();
+        opt_upstream
+            .update_action_result_raw("public", binding_dig.clone(), real_binding_bytes.clone())
+            .await
+            .unwrap();
+        let opt_scope = BuildScope::new(Some(42), "public", "ci-main").unwrap();
+        let opt_state = Arc::new(
+            ReapiGrpcState::new(
+                Arc::new(RwLock::new(opt_scope)),
+                crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+                Arc::new(EchoRunner),
+                opt_upstream.clone(),
+            )
+            .with_allow_guest_action_cache_write(true),
+        );
+        let (c2, s2) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_reapi_grpc_connection(s2, opt_state).await;
+        });
+        let (mut sr2, conn2) = h2::client::handshake(c2).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn2.await;
+        });
+        let (code, _) = h2_rpc(
+            &mut sr2,
+            "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult",
+            &RawUpdateActionResultRequest {
+                instance_name: "public".to_string(),
+                action_digest: Some(binding_dig.clone()),
+                action_result: b"guest-poison-attempt".to_vec(),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_OK);
+        // Broker-verified binding MUST remain untouched!
+        assert_eq!(
+            opt_upstream
+                .get_action_result_raw("public", binding_dig.clone())
+                .await
+                .unwrap(),
+            Some(real_binding_bytes.clone())
+        );
+        // And a fresh guest-only key round-trips cleanly through the guest namespace.
+        let guest_key = sha256_proto_digest(b"guest-only-action");
+        let guest_val = b"guest-cached-result".to_vec();
+        let (code, _) = h2_rpc(
+            &mut sr2,
+            "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult",
+            &RawUpdateActionResultRequest {
+                instance_name: "public".to_string(),
+                action_digest: Some(guest_key.clone()),
+                action_result: guest_val.clone(),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_OK);
+        let (code, raw) = h2_rpc(
+            &mut sr2,
+            "/build.bazel.remote.execution.v2.ActionCache/GetActionResult",
+            &GetActionResultRequest {
+                instance_name: "public".to_string(),
+                action_digest: Some(guest_key),
+                inline_stdout: false,
+                inline_stderr: false,
+                inline_output_files: Vec::new(),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_OK);
+        assert_eq!(decode_grpc_frames(&raw).unwrap()[0], guest_val.as_slice());
+
+        // 7. H8 streaming ByteStream/Write (> 1 MiB) via H2UnixReapiClient works end-to-end.
+        let tmp = tempfile::tempdir().unwrap();
+        let stream_sock = tmp.path().join("reapi-stream.sock");
+        let stream_upstream = Arc::new(MemoryReapiUpstream::new());
+        let stream_state = Arc::new(ReapiGrpcState::new(
+            Arc::new(RwLock::new(
+                BuildScope::new(Some(7), "public", "dev").unwrap(),
+            )),
+            crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+            Arc::new(EchoRunner),
+            stream_upstream.clone(),
+        ));
+        let listener = UnixListener::bind(&stream_sock).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let srv = tokio::spawn(async move {
+            let _ = super::serve_reapi_grpc_socket(listener, stream_state, rx).await;
+        });
+        let big_blob = vec![0xABu8; 1_500_000];
+        let big_dig = sha256_proto_digest(&big_blob);
+        let client = H2UnixReapiClient::new(&stream_sock);
+        client
+            .put_blob("public", big_dig.clone(), Bytes::from(big_blob.clone()))
+            .await
+            .unwrap();
+        assert_eq!(
+            stream_upstream
+                .get_blob("public", big_dig)
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            big_blob.as_slice()
+        );
+        let _ = tx.send(true);
+        let _ = srv.await;
+
+        // 8. C5: SO_PEERCRED UID range rejects out-of-range peer on reapi.sock.
+        let uid_sock = tmp.path().join("reapi-uid.sock");
+        // SAFETY: `geteuid` is always safe.
+        let my_uid = unsafe { libc::geteuid() };
+        let disallowed_first = if my_uid < 1_000_000 {
+            2_000_000
+        } else {
+            100_000
+        };
+        let uid_state = Arc::new(
+            ReapiGrpcState::new(
+                Arc::new(RwLock::new(
+                    BuildScope::new(Some(8), "public", "dev").unwrap(),
+                )),
+                crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+                Arc::new(EchoRunner),
+                Arc::new(MemoryReapiUpstream::new()),
+            )
+            .with_allowed_uid_range(Some(UidRange {
+                first: disallowed_first,
+                span: 65_536,
+            })),
+        );
+        let uid_listener = UnixListener::bind(&uid_sock).unwrap();
+        let (utx, urx) = watch::channel(false);
+        let uid_srv = tokio::spawn(async move {
+            let _ = super::serve_reapi_grpc_socket(uid_listener, uid_state, urx).await;
+        });
+        let uid_client = H2UnixReapiClient::new(&uid_sock);
+        assert!(
+            uid_client.get_capabilities("public").await.is_err(),
+            "peer outside allowed_uid_range must be rejected on reapi.sock"
+        );
+        let _ = utx.send(true);
+        let _ = uid_srv.await;
+    }
 }

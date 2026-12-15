@@ -157,6 +157,13 @@ pub struct BrokerConfig {
     /// Optional host directory receiving domain-partitioned canonical CBOR
     /// Terrane [`terrane_catalog::wal::WalEntry`] provenance records for promoted outputs.
     pub wal_dir: Option<PathBuf>,
+    /// Optional host UID range `[first, first + span)` enforced via `SO_PEERCRED`
+    /// on incoming `build.sock` and `reapi.sock` Unix socket connections.
+    pub allowed_uid_range: Option<scope::UidRange>,
+    /// Whether direct guest `ActionCache/UpdateActionResult` RPCs are permitted
+    /// (default `false`; even when `true`, guest keys are domain-separated from
+    /// broker-verified results).
+    pub allow_guest_action_cache_write: bool,
 }
 
 impl Default for BrokerConfig {
@@ -180,6 +187,8 @@ impl Default for BrokerConfig {
             fetch_proxy_socket: None,
             network_policy_path: None,
             wal_dir: None,
+            allowed_uid_range: None,
+            allow_guest_action_cache_write: false,
         }
     }
 }

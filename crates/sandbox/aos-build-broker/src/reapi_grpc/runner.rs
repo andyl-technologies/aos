@@ -7,6 +7,7 @@
 //! `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::Path;
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::{Value, json};
 use terrane_nar::Lit;
 
-use crate::promote::{DEFAULT_MAX_PROMOTE_BYTES, scan_output_tree};
+use crate::promote::{DEFAULT_MAX_PROMOTE_BYTES, scan_output_tree_under_anchor};
 use crate::reapi_exec::{
     ActionExecutionRequest, ActionRunFuture, ActionRunner, ReapiActionResult, ReapiExecError,
 };
@@ -70,13 +71,18 @@ impl SandboxDaemonActionRunner {
             .and_then(Value::as_u64)
             .ok_or_else(|| ReapiExecError::Runner("missing child id from create".to_string()))?;
 
-        let outcome = self.start_exec_and_harvest(child_id, &req).await;
+        let mut worker_stopped = false;
+        let outcome = self
+            .start_exec_and_harvest(child_id, &req, &mut worker_stopped)
+            .await;
 
-        let _ = self.transport.rpc(&json!({
-            "version": 1,
-            "do": "stop",
-            "sandbox": child_id,
-        }));
+        if !worker_stopped {
+            let _ = self.transport.rpc(&json!({
+                "version": 1,
+                "do": "stop",
+                "sandbox": child_id,
+            }));
+        }
         let _ = self.transport.rpc(&json!({
             "version": 1,
             "do": "remove",
@@ -90,6 +96,7 @@ impl SandboxDaemonActionRunner {
         &self,
         child_id: u64,
         req: &ActionExecutionRequest,
+        worker_stopped: &mut bool,
     ) -> Result<ReapiActionResult, ReapiExecError> {
         let start_reply = self
             .transport
@@ -106,8 +113,22 @@ impl SandboxDaemonActionRunner {
         }
 
         let host_work = self.transport.work_dir(child_id);
-        let work_meta = fs::metadata(&host_work)
+        let anchor_dir = self.transport.sandbox_anchor_dir(child_id);
+        let work_name = host_work
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| {
+                ReapiExecError::Runner("invalid REAPI worker work dir name".to_string())
+            })?
+            .to_string();
+        let work_meta = fs::symlink_metadata(&host_work)
             .map_err(|e| ReapiExecError::Runner(format!("stat {}: {e}", host_work.display())))?;
+        if !work_meta.is_dir() {
+            return Err(ReapiExecError::Runner(format!(
+                "REAPI worker work dir {} is not a directory",
+                host_work.display()
+            )));
+        }
         let uid = work_meta.uid();
         let gid = work_meta.gid();
 
@@ -136,12 +157,31 @@ impl SandboxDaemonActionRunner {
                 .map_err(|e| ReapiExecError::Runner(format!("join REAPI worker exec: {e}")))?
                 .map_err(ReapiExecError::Runner)?;
 
-        // Harvest files produced inside `/work` strictly via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+        // Stop the ephemeral worker (tearing down its cgroup so zero background
+        // processes remain alive) BEFORE harvesting `/work` (C2).
+        let stop_reply = self
+            .transport
+            .rpc(&json!({
+                "version": 1,
+                "do": "stop",
+                "sandbox": child_id,
+            }))
+            .map_err(ReapiExecError::Runner)?;
+        if stop_reply.get("result").and_then(Value::as_str) != Some("ok") {
+            return Err(ReapiExecError::Runner(format!(
+                "stop REAPI worker {child_id} failed before harvest: {stop_reply}"
+            )));
+        }
+        *worker_stopped = true;
+
+        // Harvest files produced inside `/work` anchored at root-owned
+        // `sandboxes/<child_id>` strictly via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
         let allowed_refs: BTreeSet<String> = req.closure_roots.iter().cloned().collect();
         let mut output_files = BTreeMap::new();
         if exec_res.exit_code == 0 {
-            let tree = scan_output_tree(
-                &host_work,
+            let tree = scan_output_tree_under_anchor(
+                &anchor_dir,
+                &[work_name.as_str()],
                 &allowed_refs,
                 "/nix/store/00000000000000000000000000000000-reapi-work",
                 DEFAULT_MAX_PROMOTE_BYTES,
@@ -210,5 +250,110 @@ fn collect_lit_files(lit: &Lit, prefix: &str, out: &mut BTreeMap<String, Vec<u8>
             }
         }
         Lit::Symlink(_) => {}
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use terrane_catalog::reapi_catalog::{BlobDigest, DigestAlg};
+
+    use super::*;
+    use crate::reapi_exec::{ReapiAction, plan_action_spec};
+    use crate::sandbox_exec::WorkerExecOutput;
+
+    struct MockReapiTransport {
+        base: PathBuf,
+        events: Arc<Mutex<Vec<String>>>,
+        write_output_on_stop: bool,
+    }
+
+    impl SandboxDaemonTransport for MockReapiTransport {
+        fn rpc(&self, request: &Value) -> Result<Value, String> {
+            let op = request
+                .get("do")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            self.events.lock().unwrap().push(op.to_string());
+            match op {
+                "create" => {
+                    fs::create_dir_all(self.work_dir(91)).unwrap();
+                    Ok(json!({"result": "ok", "sandbox": 91}))
+                }
+                "stop" => {
+                    if self.write_output_on_stop {
+                        fs::write(self.work_dir(91).join("produced.txt"), b"after-stop").unwrap();
+                    }
+                    Ok(json!({"result": "ok"}))
+                }
+                "start" | "remove" => Ok(json!({"result": "ok"})),
+                other => Err(format!("unexpected op {other}")),
+            }
+        }
+
+        fn exec_worker(
+            &self,
+            _child_id: u64,
+            _argv: &[String],
+            _env_pairs: &BTreeMap<String, String>,
+        ) -> Result<WorkerExecOutput, String> {
+            self.events.lock().unwrap().push("exec".to_string());
+            Ok(WorkerExecOutput {
+                exit_code: 0,
+                stdout: b"ok".to_vec(),
+                stderr: Vec::new(),
+            })
+        }
+
+        fn work_dir(&self, child_id: u64) -> PathBuf {
+            self.base.join(format!("sandboxes/{child_id}/work"))
+        }
+    }
+
+    #[tokio::test]
+    async fn runner_stops_worker_before_harvesting_work_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let transport = Arc::new(MockReapiTransport {
+            base: dir.path().to_path_buf(),
+            events: Arc::clone(&events),
+            write_output_on_stop: true,
+        });
+        let runner = SandboxDaemonActionRunner::new(transport);
+        let action = ReapiAction {
+            action_digest: BlobDigest::of(DigestAlg::Sha256, b"reapi-stop-test"),
+            command_argv: vec!["/bin/true".to_string()],
+            env: BTreeMap::new(),
+            input_files: BTreeMap::from([("in.txt".to_string(), b"input".to_vec())]),
+            workdir: "/work".to_string(),
+        };
+        let spec = plan_action_spec(
+            Some(1),
+            &action,
+            Vec::new(),
+            crate::DEFAULT_EPHEMERAL_BASE,
+            "public",
+        );
+        let res = runner
+            .run(ActionExecutionRequest {
+                action,
+                planned_spec: spec,
+                closure_roots: Vec::new(),
+                output_domain: "public".to_string(),
+            })
+            .await
+            .unwrap();
+        // Output written right when `stop` runs MUST be harvested -> proves harvest runs AFTER `stop`!
+        assert_eq!(
+            res.output_files.get("produced.txt").map(Vec::as_slice),
+            Some(b"after-stop".as_slice())
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["create", "start", "exec", "stop", "remove"]
+        );
     }
 }

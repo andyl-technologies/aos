@@ -9,19 +9,68 @@
 //! `/nix/store`.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use aos_sandbox_core::alloc::{UID_SPAN, host_uid};
 use aos_sandbox_core::host_policy::HostPolicy;
 use aos_sandbox_core::layout::{Runtime, STATE_ROOT, daemon_socket, run_dir};
 use aos_sandbox_core::nesting::effective_disclosure_domain;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_atomic_mode(path: &Path, body: &[u8], mode: u32) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+
+    let mut last_err = None;
+    for _ in 0..16 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                // Enforce exact mode regardless of process umask before any bytes are exposed.
+                let res = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
+                    .and_then(|()| f.write_all(body))
+                    .and_then(|()| {
+                        drop(f);
+                        fs::rename(&tmp, path)
+                    });
+                if let Err(err) = res {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to create unique temp file",
+        )
+    }))
+}
 
 use crate::state::LoadedSandbox;
 
@@ -78,11 +127,7 @@ fn compute_or_load_nar_sha256_hex(store_stage: &Path, name: &str) -> Option<Stri
     let hex_digest = hex::encode(hasher.finalize());
 
     let _ = fs::create_dir_all(&cache_dir);
-    let tmp = cache_dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    if fs::write(&tmp, format!("{hex_digest}\n")).is_ok() {
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
-        let _ = fs::rename(&tmp, &cache_file);
-    }
+    let _ = write_atomic_mode(&cache_file, format!("{hex_digest}\n").as_bytes(), 0o644);
     Some(hex_digest)
 }
 
@@ -199,9 +244,8 @@ fn write_closure_manifest(id: u64, init_path: &str) -> Result<PathBuf, String> {
     }
     let body = serde_json::to_vec(&json!({ "entries": entries }))
         .map_err(|e| format!("serialize broker-closure.json: {e}"))?;
-    fs::write(&manifest_path, body)
+    write_atomic_mode(&manifest_path, &body, 0o600)
         .map_err(|e| format!("write {}: {e}", manifest_path.display()))?;
-    let _ = fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600));
     Ok(manifest_path)
 }
 
@@ -217,12 +261,9 @@ pub(crate) fn update_broker_network_policy(sbx: &LoadedSandbox) -> Result<PathBu
         fs::create_dir_all(parent)
             .map_err(|e| format!("create dir for broker-network.json: {e}"))?;
     }
-    let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_vec(&sbx.spec.network.to_json())
         .map_err(|e| format!("serialize broker-network.json: {e}"))?;
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    write_atomic_mode(&path, &body, 0o600).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -258,6 +299,8 @@ pub(crate) fn start_build_broker(
         .map_err(|e| format!("compute sandbox {id} disclosure domain for build broker: {e}"))?;
     let broker_store = PathBuf::from(STATE_ROOT).join(".broker-store");
     let store_stage = Runtime::Store.path(id);
+    let uid_first = host_uid(policy.uid_base, sbx.meta.slot, 0);
+    let allowed_uid_range = format!("{uid_first}:{UID_SPAN}");
 
     let mut cmd = Command::new(&bin);
     cmd.args([
@@ -283,8 +326,10 @@ pub(crate) fn start_build_broker(
         &store_stage,
         "--network-policy",
         &network_policy_path.to_string_lossy(),
+        "--allowed-uid-range",
+        &allowed_uid_range,
     ]);
-    if config.net_proxy_allow_fod_network && !sbx.spec.network.is_offline() {
+    if config.net_proxy_allow_fod_network {
         cmd.arg("--allow-fod-network");
     }
     if let Some(fetch_sock) = &config.net_proxy_fetch_socket {
@@ -372,5 +417,28 @@ pub(crate) fn stop_build_broker(id: u64) {
     let net_pol = broker_network_policy_path(id);
     if net_pol.exists() {
         let _ = fs::remove_file(net_pol);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::write_atomic_mode;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn write_atomic_mode_creates_0600_file_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("broker-network.json");
+        write_atomic_mode(&target, b"{\"dns\":false}", 0o600).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"dns\":false}");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
     }
 }

@@ -65,6 +65,15 @@ const MAX_SYMLINK_TARGET_BYTES: usize = 4096;
 /// Default maximum total file payload scanned per promoted output (`256 MiB`).
 pub const DEFAULT_MAX_PROMOTE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Default maximum total filesystem entries (files + directories + symlinks)
+/// scanned per promoted output.
+pub const DEFAULT_MAX_PROMOTE_ENTRIES: usize = 65_536;
+
+/// Fixed per-entry metadata overhead charged against `remaining_bytes` during
+/// output scanning so metadata-only trees (millions of empty files/symlinks)
+/// cannot exhaust swapless host memory.
+const ENTRY_METADATA_OVERHEAD_BYTES: u64 = 128;
+
 /// Kernel ABI structure passed to Linux `openat2(2)`.
 #[repr(C)]
 struct OpenHow {
@@ -195,6 +204,9 @@ pub struct PromotedOutput {
     pub store_path: String,
     /// Provenance disclosure domain taint `D_drv`.
     pub domain: String,
+    /// Verified in-memory canonical filesystem tree scanned under `openat2`
+    /// (used to materialize `.broker-store` without re-reading worker `/work`).
+    pub tree: Lit,
     /// Deterministic canonical uncompressed NAR bytes.
     pub nar_bytes: Vec<u8>,
     /// Independently computed SHA-256 digest of `nar_bytes`.
@@ -317,11 +329,11 @@ fn readlinkat_bytes(dir_fd: BorrowedFd<'_>, c_name: &CStr) -> io::Result<Vec<u8>
 fn open_dir_anchor(path: &Path) -> io::Result<OwnedFd> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in anchor path"))?;
-    // SAFETY: `c_path` is a valid NUL-terminated path string; flags require a directory.
+    // SAFETY: `c_path` is a valid NUL-terminated path string; flags require a non-symlink directory.
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -415,9 +427,36 @@ struct ScanState<'a> {
     allowed_refs: &'a BTreeSet<String>,
     self_store_path: &'a str,
     remaining_bytes: u64,
+    remaining_entries: usize,
 }
 
 impl ScanState<'_> {
+    fn charge_entry(
+        &mut self,
+        name_len: usize,
+        extra_bytes: u64,
+        rel_path: &str,
+    ) -> Result<(), PromoteError> {
+        if self.remaining_entries == 0 {
+            return Err(PromoteError::LimitExceeded {
+                reason: format!("output tree exceeded maximum entry count at `{rel_path}`"),
+            });
+        }
+        self.remaining_entries -= 1;
+
+        let name_u64 = u64::try_from(name_len).unwrap_or(u64::MAX);
+        let cost = ENTRY_METADATA_OVERHEAD_BYTES
+            .saturating_add(name_u64)
+            .saturating_add(extra_bytes);
+        if cost > self.remaining_bytes {
+            return Err(PromoteError::LimitExceeded {
+                reason: format!("entry `{rel_path}` exceeds remaining output byte budget"),
+            });
+        }
+        self.remaining_bytes -= cost;
+        Ok(())
+    }
+
     fn read_regular_file(
         &mut self,
         dir_fd: BorrowedFd<'_>,
@@ -566,6 +605,7 @@ impl ScanState<'_> {
                     let ftype = st.st_mode & libc::S_IFMT;
                     match ftype {
                         libc::S_IFREG => {
+                            self.charge_entry(name.len(), 0, &child_rel)?;
                             let lit = self.read_regular_file(
                                 dir_borrowed,
                                 &c_name,
@@ -576,6 +616,7 @@ impl ScanState<'_> {
                             children.push((name, lit));
                         }
                         libc::S_IFDIR => {
+                            self.charge_entry(name.len(), 0, &child_rel)?;
                             let child_dir = openat2_strict(
                                 dir_borrowed,
                                 &c_name,
@@ -602,6 +643,11 @@ impl ScanState<'_> {
                                         source,
                                     }
                                 })?;
+                            self.charge_entry(
+                                name.len(),
+                                u64::try_from(target.len()).unwrap_or(u64::MAX),
+                                &child_rel,
+                            )?;
                             validate_symlink_target(
                                 &child_rel,
                                 &target,
@@ -640,6 +686,11 @@ impl ScanState<'_> {
                             source,
                         }
                     })?;
+                    self.charge_entry(
+                        name.len(),
+                        u64::try_from(target.len()).unwrap_or(u64::MAX),
+                        &child_rel,
+                    )?;
                     validate_symlink_target(
                         &child_rel,
                         &target,
@@ -662,11 +713,201 @@ impl ScanState<'_> {
     }
 }
 
+fn validate_single_component(comp: &str, display_path: &str) -> Result<CString, PromoteError> {
+    if comp.is_empty() || comp == "." || comp == ".." || comp.contains('/') || comp.contains('\0') {
+        return Err(PromoteError::SymlinkEscape {
+            path: display_path.to_string(),
+            reason: format!("invalid traversal component `{comp}`"),
+        });
+    }
+    CString::new(comp.as_bytes()).map_err(|_| PromoteError::SymlinkEscape {
+        path: display_path.to_string(),
+        reason: "NUL byte in traversal component".to_string(),
+    })
+}
+
+/// Scans an output rooted beneath a non-guest root-owned `anchor_dir` (for
+/// example `/var/lib/aos-sandbox/sandboxes/<child_id>`) by traversing every
+/// component in `rel_components` (such as `["work", ".aos-out", out_name]`)
+/// exclusively with Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+/// RESOLVE_NO_MAGICLINKS)`.
+///
+/// Rejects symlinks on `anchor_dir`, on every intermediate component, on the
+/// output root itself, and on any escaping symlink inside the output tree.
+///
+/// # Errors
+///
+/// Returns [`PromoteError`] on confinement violations, symlink escapes,
+/// unsupported file types, entry/byte/depth limit exhaustion, or OS I/O errors.
+pub fn scan_output_tree_under_anchor(
+    anchor_dir: &Path,
+    rel_components: &[&str],
+    allowed_refs: &BTreeSet<String>,
+    self_store_path: &str,
+    max_bytes: u64,
+) -> Result<Lit, PromoteError> {
+    scan_output_tree_under_anchor_with_limits(
+        anchor_dir,
+        rel_components,
+        allowed_refs,
+        self_store_path,
+        max_bytes,
+        DEFAULT_MAX_PROMOTE_ENTRIES,
+    )
+}
+
+fn scan_output_tree_under_anchor_with_limits(
+    anchor_dir: &Path,
+    rel_components: &[&str],
+    allowed_refs: &BTreeSet<String>,
+    self_store_path: &str,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<Lit, PromoteError> {
+    let display_full = if rel_components.is_empty() {
+        anchor_dir.display().to_string()
+    } else {
+        format!("{}/{}", anchor_dir.display(), rel_components.join("/"))
+    };
+
+    let mut current_fd = match open_dir_anchor(anchor_dir) {
+        Ok(fd) => fd,
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(PromoteError::SymlinkEscape {
+                path: anchor_dir.display().to_string(),
+                reason: "anchor directory is a symlink".to_string(),
+            });
+        }
+        Err(source) => {
+            return Err(PromoteError::Io {
+                path: anchor_dir.display().to_string(),
+                source,
+            });
+        }
+    };
+
+    if rel_components.is_empty() {
+        let mut state = ScanState {
+            allowed_refs,
+            self_store_path,
+            remaining_bytes: max_bytes,
+            remaining_entries: max_entries,
+        };
+        return state.scan_dir(current_fd, "", 0);
+    }
+
+    let (&last_comp, intermediate) =
+        rel_components
+            .split_last()
+            .ok_or_else(|| PromoteError::Io {
+                path: display_full.clone(),
+                source: io::Error::new(io::ErrorKind::InvalidInput, "empty rel_components"),
+            })?;
+
+    let mut traversed = anchor_dir.display().to_string();
+    for &comp in intermediate {
+        traversed.push('/');
+        traversed.push_str(comp);
+        let c_comp = validate_single_component(comp, &traversed)?;
+        current_fd = match openat2_strict(
+            current_fd.as_fd(),
+            &c_comp,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        ) {
+            Ok(fd) => fd,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(PromoteError::SymlinkEscape {
+                    path: traversed,
+                    reason: format!("intermediate component `{comp}` is a symlink"),
+                });
+            }
+            Err(err)
+                if err.raw_os_error() == Some(libc::ENOTDIR)
+                    && fstatat_nofollow(current_fd.as_fd(), &c_comp)
+                        .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFLNK) =>
+            {
+                return Err(PromoteError::SymlinkEscape {
+                    path: traversed,
+                    reason: format!("intermediate component `{comp}` is a symlink"),
+                });
+            }
+            Err(source) => {
+                return Err(PromoteError::Io {
+                    path: traversed,
+                    source,
+                });
+            }
+        };
+    }
+
+    let c_last = validate_single_component(last_comp, &display_full)?;
+    let probe_fd = match openat2_strict(
+        current_fd.as_fd(),
+        &c_last,
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    ) {
+        Ok(fd) => fd,
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(PromoteError::SymlinkEscape {
+                path: display_full,
+                reason: "output root itself is a symlink".to_string(),
+            });
+        }
+        Err(source) => {
+            return Err(PromoteError::Io {
+                path: display_full,
+                source,
+            });
+        }
+    };
+
+    let st = fstat_fd(probe_fd.as_fd()).map_err(|source| PromoteError::Io {
+        path: display_full.clone(),
+        source,
+    })?;
+
+    let mut state = ScanState {
+        allowed_refs,
+        self_store_path,
+        remaining_bytes: max_bytes,
+        remaining_entries: max_entries,
+    };
+
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG => {
+            state.charge_entry(last_comp.len(), 0, &display_full)?;
+            state.read_regular_file(current_fd.as_fd(), &c_last, "", st.st_dev, st.st_ino)
+        }
+        libc::S_IFDIR => {
+            let dir_fd = openat2_strict(
+                current_fd.as_fd(),
+                &c_last,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+            .map_err(|source| PromoteError::Io {
+                path: display_full,
+                source,
+            })?;
+            state.scan_dir(dir_fd, "", 0)
+        }
+        libc::S_IFLNK => Err(PromoteError::SymlinkEscape {
+            path: display_full,
+            reason: "output root itself is a symlink".to_string(),
+        }),
+        other => Err(PromoteError::UnsupportedFileType {
+            path: display_full,
+            mode: other,
+        }),
+    }
+}
+
 /// Scans `output_root` strictly using Linux `openat2(RESOLVE_BENEATH |
 /// RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` into a canonical
 /// [`terrane_nar::Lit`] tree.
 ///
 /// Rejects symlink escapes, `..` traversal, FIFOs, device nodes, and sockets.
+/// Production callers scanning guest-writable worker trees should prefer
+/// [`scan_output_tree_under_anchor`] anchored on the root-owned sandbox dir.
 ///
 /// # Errors
 ///
@@ -686,72 +927,17 @@ pub fn scan_output_tree(
         path: output_root.display().to_string(),
         source: io::Error::new(io::ErrorKind::InvalidInput, "output_root has no file name"),
     })?;
-    let c_name = CString::new(name.as_bytes()).map_err(|_| PromoteError::SymlinkEscape {
+    let name_str = name.to_str().ok_or_else(|| PromoteError::SymlinkEscape {
         path: output_root.display().to_string(),
-        reason: "NUL byte in output root name".to_string(),
+        reason: "non-UTF-8 output root name".to_string(),
     })?;
-
-    let parent_fd = open_dir_anchor(parent).map_err(|source| PromoteError::Io {
-        path: parent.display().to_string(),
-        source,
-    })?;
-
-    let probe_fd = match openat2_strict(
-        parent_fd.as_fd(),
-        &c_name,
-        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-    ) {
-        Ok(fd) => fd,
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(PromoteError::SymlinkEscape {
-                path: output_root.display().to_string(),
-                reason: "output root itself is a symlink".to_string(),
-            });
-        }
-        Err(source) => {
-            return Err(PromoteError::Io {
-                path: output_root.display().to_string(),
-                source,
-            });
-        }
-    };
-
-    let st = fstat_fd(probe_fd.as_fd()).map_err(|source| PromoteError::Io {
-        path: output_root.display().to_string(),
-        source,
-    })?;
-
-    let mut state = ScanState {
+    scan_output_tree_under_anchor(
+        parent,
+        &[name_str],
         allowed_refs,
         self_store_path,
-        remaining_bytes: max_bytes,
-    };
-
-    match st.st_mode & libc::S_IFMT {
-        libc::S_IFREG => {
-            state.read_regular_file(parent_fd.as_fd(), &c_name, "", st.st_dev, st.st_ino)
-        }
-        libc::S_IFDIR => {
-            let dir_fd = openat2_strict(
-                parent_fd.as_fd(),
-                &c_name,
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-            .map_err(|source| PromoteError::Io {
-                path: output_root.display().to_string(),
-                source,
-            })?;
-            state.scan_dir(dir_fd, "", 0)
-        }
-        libc::S_IFLNK => Err(PromoteError::SymlinkEscape {
-            path: output_root.display().to_string(),
-            reason: "output root itself is a symlink".to_string(),
-        }),
-        other => Err(PromoteError::UnsupportedFileType {
-            path: output_root.display().to_string(),
-            mode: other,
-        }),
-    }
+        max_bytes,
+    )
 }
 
 /// Deterministically serializes `tree` into canonical `nix-archive-1` NAR bytes.
@@ -873,17 +1059,20 @@ pub fn parse_expected_digest(expected_alg: &str, raw: &str) -> Result<[u8; 32], 
     })
 }
 
-/// Verifies a fixed-output derivation hash (`sha256`, `r:sha256`, `blake3`, or
-/// `r:blake3`) in hex, Nix base-32, or SRI (`<alg>-<base64>`) encoding.
+/// Verifies a fixed-output derivation hash (`sha256`, `r:sha256`, `sha512`,
+/// `r:sha512`, `blake3`, or `r:blake3`) in hex, Nix base-32, or SRI
+/// (`<alg>-<base64>`) encoding.
 ///
-/// For flat hashes (`sha256` / `blake3`), hashes `flat_bytes` when provided
-/// (for a single regular file output) and otherwise falls back to `nar_bytes`.
-/// For recursive hashes (`r:sha256` / `r:blake3`), hashes `nar_bytes`.
+/// For flat hashes (`sha256` / `sha512` / `blake3`), strictly requires a single
+/// regular file (`flat_bytes = Some(...)`) and rejects directories or symlinks
+/// fail-closed (never falling back to `nar_bytes`).
+/// For recursive hashes (`r:sha256` / `r:sha512` / `r:blake3`), hashes `nar_bytes`.
 ///
 /// # Errors
 ///
 /// Returns [`PromoteError::InvalidFodHash`] for unsupported algorithms or
-/// malformed digests, or [`PromoteError::FodHashMismatch`] on mismatch.
+/// malformed digests, or [`PromoteError::FodHashMismatch`] on digest mismatch
+/// or when a flat hash is verified against a non-regular-file output.
 pub fn verify_fod_hash(
     nar_bytes: &[u8],
     flat_bytes: Option<&[u8]>,
@@ -914,7 +1103,11 @@ pub fn verify_fod_hash(
     let target = if recursive {
         nar_bytes
     } else {
-        flat_bytes.unwrap_or(nar_bytes)
+        flat_bytes.ok_or_else(|| PromoteError::FodHashMismatch {
+            algo: hash_algo.to_string(),
+            expected: expected.to_hex(),
+            actual: "non-regular-file (flat FOD hash requires a single regular file)".to_string(),
+        })?
     };
 
     let actual = match alg {
@@ -939,7 +1132,9 @@ pub fn verify_fod_hash(
     Ok(())
 }
 
-/// Scans `<worker>/output`, verifies confinement and optional FOD digest,
+/// Scans an output rooted beneath root-owned `anchor_dir` along `rel_components`
+/// strictly using `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+/// RESOLVE_NO_MAGICLINKS)`, verifies confinement and optional FOD digest,
 /// serializes canonical NAR bytes, scans allowed store references, enforces
 /// Terrane disclosure lattice monotonicity, and emits a validated
 /// [`NixBinding`] and [`WalEntry`].
@@ -948,7 +1143,48 @@ pub fn verify_fod_hash(
 ///
 /// Returns [`PromoteError`] if domain lattice rules, path confinement, FOD
 /// hash verification, or catalog binding validation fail.
+pub fn promote_output_under_anchor(
+    anchor_dir: &Path,
+    rel_components: &[&str],
+    req: PromoteRequest<'_>,
+) -> Result<PromotedOutput, PromoteError> {
+    promote_output_inner(req, |allowed_refs, store_path, max_bytes| {
+        scan_output_tree_under_anchor(
+            anchor_dir,
+            rel_components,
+            allowed_refs,
+            store_path,
+            max_bytes,
+        )
+    })
+}
+
+/// Scans `<worker>/output`, verifies confinement and optional FOD digest,
+/// serializes canonical NAR bytes, scans allowed store references, enforces
+/// Terrane disclosure lattice monotonicity, and emits a validated
+/// [`NixBinding`] and [`WalEntry`].
+///
+/// Production callers scanning guest-writable worker trees should prefer
+/// [`promote_output_under_anchor`] anchored on the root-owned sandbox directory.
+///
+/// # Errors
+///
+/// Returns [`PromoteError`] if domain lattice rules, path confinement, FOD
+/// hash verification, or catalog binding validation fail.
 pub fn promote_output(req: PromoteRequest<'_>) -> Result<PromotedOutput, PromoteError> {
+    let output_dir = req.output_dir;
+    promote_output_inner(req, |allowed_refs, store_path, max_bytes| {
+        scan_output_tree(output_dir, allowed_refs, store_path, max_bytes)
+    })
+}
+
+fn promote_output_inner<F>(
+    req: PromoteRequest<'_>,
+    scan_tree: F,
+) -> Result<PromotedOutput, PromoteError>
+where
+    F: FnOnce(&BTreeSet<String>, &str, u64) -> Result<Lit, PromoteError>,
+{
     validate_domain(req.output_domain).map_err(|_| PromoteError::InvalidDomain {
         domain: req.output_domain.to_string(),
     })?;
@@ -967,12 +1203,7 @@ pub fn promote_output(req: PromoteRequest<'_>) -> Result<PromotedOutput, Promote
             path: req.store_path.to_string(),
         })?;
 
-    let tree = scan_output_tree(
-        req.output_dir,
-        req.allowed_refs,
-        req.store_path,
-        req.max_bytes,
-    )?;
+    let tree = scan_tree(req.allowed_refs, req.store_path, req.max_bytes)?;
     let flat_bytes = match &tree {
         Lit::File { contents, .. } => Some(contents.as_slice()),
         _ => None,
@@ -1094,6 +1325,7 @@ pub fn promote_output(req: PromoteRequest<'_>) -> Result<PromotedOutput, Promote
     Ok(PromotedOutput {
         store_path: req.store_path.to_string(),
         domain: req.output_domain.to_string(),
+        tree,
         nar_bytes,
         nar_hash_sha256,
         content_digest,
@@ -1289,5 +1521,100 @@ mod tests {
             &NixCatalogConfig::default(),
             &promoted.nix_binding
         ));
+    }
+
+    #[test]
+    fn root_anchored_scan_rejects_intermediate_symlink_escape() {
+        let tmp = TempDir::new().unwrap();
+        let anchor = tmp.path().join("sandbox-42");
+        let work = anchor.join("work");
+        let outside = tmp.path().join("host-secret-dir");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("out"), b"secret-host-data").unwrap();
+
+        // Guest replaces `/work/.aos-out` with a symlink pointing outside `/work`.
+        symlink(&outside, work.join(".aos-out")).unwrap();
+
+        let err = scan_output_tree_under_anchor(
+            &anchor,
+            &["work", ".aos-out", "out"],
+            &BTreeSet::new(),
+            OUT_PATH,
+            DEFAULT_MAX_PROMOTE_BYTES,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PromoteError::SymlinkEscape { .. }));
+
+        // Also reject traversal components (`..`, `/`).
+        let err = scan_output_tree_under_anchor(
+            &anchor,
+            &["work", "..", "host-secret-dir", "out"],
+            &BTreeSet::new(),
+            OUT_PATH,
+            DEFAULT_MAX_PROMOTE_BYTES,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PromoteError::SymlinkEscape { .. }));
+    }
+
+    #[test]
+    fn flat_fod_hash_rejects_directory_output() {
+        let tmp = TempDir::new().unwrap();
+        let dir_out = tmp.path().join("dir-out");
+        fs::create_dir(&dir_out).unwrap();
+        fs::write(dir_out.join("file.txt"), b"hello").unwrap();
+
+        let tree = scan_output_tree(
+            &dir_out,
+            &BTreeSet::new(),
+            OUT_PATH,
+            DEFAULT_MAX_PROMOTE_BYTES,
+        )
+        .unwrap();
+        let nar = serialize_canonical_nar(&tree).unwrap();
+        let nar_sha_hex = hex::encode(Sha256::digest(&nar));
+
+        // Even if the expected flat hash happens to equal sha256(nar), flat FOD
+        // MUST fail closed on a directory output (L4).
+        let err = verify_fod_hash(&nar, None, "sha256", &nar_sha_hex).unwrap_err();
+        assert!(matches!(err, PromoteError::FodHashMismatch { .. }));
+
+        // Recursive `r:sha256` still succeeds on a directory output.
+        verify_fod_hash(&nar, None, "r:sha256", &nar_sha_hex).unwrap();
+    }
+
+    #[test]
+    fn promotion_accounts_for_entry_count_and_symlink_metadata_budget() {
+        let tmp = TempDir::new().unwrap();
+        let out_dir = tmp.path().join("output");
+        fs::create_dir(&out_dir).unwrap();
+        for i in 0..8 {
+            symlink("target-name", out_dir.join(format!("link-{i}"))).unwrap();
+        }
+
+        // Entry cap enforced (H8).
+        let err = scan_output_tree_under_anchor_with_limits(
+            tmp.path(),
+            &["output"],
+            &BTreeSet::new(),
+            OUT_PATH,
+            DEFAULT_MAX_PROMOTE_BYTES,
+            4,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PromoteError::LimitExceeded { .. }));
+
+        // Metadata overhead + symlink target length enforced against byte budget (H8).
+        let err = scan_output_tree_under_anchor_with_limits(
+            tmp.path(),
+            &["output"],
+            &BTreeSet::new(),
+            OUT_PATH,
+            256,
+            DEFAULT_MAX_PROMOTE_ENTRIES,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PromoteError::LimitExceeded { .. }));
     }
 }

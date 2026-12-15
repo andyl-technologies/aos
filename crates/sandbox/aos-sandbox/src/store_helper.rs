@@ -22,11 +22,15 @@ use std::process::{Command, Stdio};
 
 use aos_sandbox_core::alloc::host_uid;
 use aos_sandbox_core::layout::{Item, Runtime, STATE_ROOT, run_dir, sandbox_dir};
-use aos_sandbox_core::spec::{valid_store_path, valid_terrane_base};
+use aos_sandbox_core::nesting::{domain_allowed, effective_disclosure_domain};
+use aos_sandbox_core::spec::{
+    InitMode, valid_store_path, valid_terrane_base, valid_terrane_domain,
+};
 use aos_sandbox_core::store_plan::{StoreAction, StoreGraph, closure, procedure};
 use serde_json::Value;
 
 use crate::rootfs::{is_mountpoint, parse_helper_args, read_stdin_json, with_idmap_fsuid};
+use crate::state::load_sandbox;
 use crate::sys::{make_mount_shared, mount_idmapped_bind, openat2_beneath_no_symlinks};
 
 /// Store staging strategy used by `aos-sbx-store`.
@@ -61,6 +65,11 @@ pub struct StoreSyncJob {
     /// roots (`/etc/aos-sandbox-roots`) so ephemeral build workers mount only
     /// their derivation's minimal input closure.
     pub ephemeral: bool,
+    /// Optional explicit Terrane disclosure domain (`"public"` or
+    /// `"private/<name>"`) used to partition `.broker-store` lookups. When
+    /// omitted, `cmd_sync` loads the sandbox's authoritative domain from
+    /// root-owned state on disk and defaults fail-closed to `"public"`.
+    pub domain: Option<String>,
 }
 
 /// Runs the `aos-sbx-store` CLI helper.
@@ -121,6 +130,20 @@ pub fn parse_store_sync_job(job: &Value) -> Result<StoreSyncJob, (i32, String)> 
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let domain = match job.get("domain") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            if !is_canonical_disclosure_domain(raw) {
+                return Err((
+                    2,
+                    format!("invalid disclosure domain `{raw}` in job.domain"),
+                ));
+            }
+            Some(raw.clone())
+        }
+        Some(_) => return Err((2, "job.domain must be a string".to_string())),
+    };
+
     Ok(StoreSyncJob {
         desired,
         init,
@@ -129,7 +152,91 @@ pub fn parse_store_sync_job(job: &Value) -> Result<StoreSyncJob, (i32, String)> 
         uid_base,
         store_mode,
         ephemeral,
+        domain,
     })
+}
+
+fn is_canonical_disclosure_domain(domain: &str) -> bool {
+    if domain == "public" {
+        return true;
+    }
+    valid_terrane_domain(domain)
+        && domain
+            .strip_prefix("private/")
+            .is_some_and(|rest| rest != "public")
+}
+
+/// Returns the deterministic, collision-free directory slug beneath
+/// `/var/lib/aos-sandbox/.broker-store/` for `domain`.
+///
+/// Mirrors `aos_build_broker::scope::domain_store_slug` identically:
+/// - `"public"` -> `"public"`
+/// - `"private/<name>"` -> `"private-<64-hex-blake3>"`
+///
+/// # Errors
+/// Returns an error string if `domain` is not a valid disclosure domain.
+pub fn domain_store_slug(domain: &str) -> Result<String, String> {
+    if !is_canonical_disclosure_domain(domain) {
+        return Err(format!("invalid disclosure domain `{domain}`"));
+    }
+    if domain == "public" {
+        return Ok("public".to_string());
+    }
+    let digest = blake3::hash(domain.as_bytes());
+    Ok(format!("private-{}", hex::encode(digest.as_bytes())))
+}
+
+fn resolve_sandbox_domain(id: u64, explicit: Option<&str>) -> Result<String, (i32, String)> {
+    if let Some(dom) = explicit {
+        if !is_canonical_disclosure_domain(dom) {
+            return Err((2, format!("invalid disclosure domain `{dom}`")));
+        }
+        return Ok(dom.to_string());
+    }
+    let Ok(Some(sbx)) = load_sandbox(id) else {
+        // Callers without an explicit domain or on-disk sandbox record fail closed to `"public"`.
+        return Ok("public".to_string());
+    };
+    let mut dom = effective_disclosure_domain(&sbx.spec, sbx.meta.disclosure_taint.as_deref())
+        .map_err(|e| (1, format!("sandbox {id} disclosure domain: {e}")))?;
+
+    // Ephemeral build workers spawned by `aos-build-broker` for a `private/*`
+    // parent carry `TERRANE_DOMAIN=<domain>` in `spec.env`. Only honor it when
+    // strictly bounded by the root-owned parent sandbox's own disclosure domain.
+    if dom == "public"
+        && sbx.spec.init_mode == InitMode::Ephemeral
+        && let Some(env_dom) = sbx
+            .spec
+            .env
+            .iter()
+            .find(|(k, _)| k == "TERRANE_DOMAIN")
+            .map(|(_, v)| v.as_str())
+        && env_dom != "public"
+        && is_canonical_disclosure_domain(env_dom)
+    {
+        let mut cursor = sbx.spec.nesting.parent;
+        for _ in 0..16 {
+            let Some(pid) = cursor else {
+                break;
+            };
+            let Ok(Some(parent)) = load_sandbox(pid) else {
+                break;
+            };
+            if let Ok(parent_dom) =
+                effective_disclosure_domain(&parent.spec, parent.meta.disclosure_taint.as_deref())
+                && domain_allowed(&parent_dom, env_dom)
+            {
+                dom = env_dom.to_string();
+                break;
+            }
+            cursor = parent.spec.nesting.parent;
+        }
+    }
+
+    if !is_canonical_disclosure_domain(&dom) {
+        return Ok("public".to_string());
+    }
+    Ok(dom)
 }
 
 /// Derives the deterministic GC-root symlink filename for a `/nix/store/<name>` path.
@@ -255,6 +362,7 @@ pub fn read_base_roots(lower_dir: &Path) -> Vec<String> {
 }
 
 fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
+    let domain = resolve_sandbox_domain(id, job.domain.as_deref())?;
     let roots_dir = PathBuf::from(Item::GcRoots.path(id));
     fs::create_dir_all(&roots_dir).map_err(|e| (1, format!("mkdir roots dir: {e}")))?;
     let _ = fs::set_permissions(&roots_dir, fs::Permissions::from_mode(0o700));
@@ -266,7 +374,7 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
             .ok()
             .is_some_and(|target| target == Path::new(base));
         if !already_ok {
-            let _ = register_gc_root(&base_link, base, false);
+            let _ = register_gc_root(&base_link, base, &domain, false);
         }
     }
 
@@ -307,13 +415,13 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
     for root in &effective_desired {
         if !current_roots.iter().any(|existing| existing == root) {
             let link = roots_dir.join(root_link_name(root)?);
-            register_gc_root(&link, root, true)?;
+            register_gc_root(&link, root, &domain, true)?;
             newly_added.insert(root.clone());
         }
     }
 
     // Step 2: build the reference graph over all desired + currently mounted paths.
-    let graph = build_store_graph(&effective_desired, &mounted)?;
+    let graph = build_store_graph(&effective_desired, &mounted, &domain)?;
 
     let target = if effective_desired.is_empty() {
         Vec::new()
@@ -353,14 +461,14 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
             StoreAction::AddRoot(path) => {
                 if !newly_added.contains(&path) {
                     let link = roots_dir.join(root_link_name(&path)?);
-                    register_gc_root(&link, &path, true)?;
+                    register_gc_root(&link, &path, &domain, true)?;
                 }
             }
             StoreAction::Mount(path) => {
                 if let Some(uid_first) = local_uid_first {
-                    mount_local_store_entry(&store_dir, &path, uid_first)?;
+                    mount_local_store_entry(&store_dir, &path, &domain, uid_first)?;
                 } else {
-                    mount_store_entry(&store_dir, &path)?;
+                    mount_store_entry(&store_dir, &path, &domain)?;
                 }
             }
             StoreAction::Unmount(path) => {
@@ -530,31 +638,54 @@ fn discover_roots(roots_dir: &Path) -> Result<Vec<String>, (i32, String)> {
     Ok(out)
 }
 
-fn broker_store_entry(store_path: &str) -> Option<PathBuf> {
-    let name = Path::new(store_path).file_name()?;
-    let candidate = PathBuf::from(STATE_ROOT).join(".broker-store").join(name);
-    if fs::symlink_metadata(&candidate).is_ok() {
-        Some(candidate)
-    } else {
-        None
+fn broker_store_candidate_dirs(broker_root: &Path, domain: &str) -> Vec<PathBuf> {
+    if !is_canonical_disclosure_domain(domain) {
+        return Vec::new();
+    }
+    if domain == "public" {
+        return vec![broker_root.join("public")];
+    }
+    match domain_store_slug(domain) {
+        Ok(slug) => vec![broker_root.join(slug), broker_root.join("public")],
+        Err(_) => Vec::new(),
     }
 }
 
-fn resolve_store_source(store_path: &str) -> PathBuf {
+fn broker_store_entry_in(broker_root: &Path, domain: &str, store_path: &str) -> Option<PathBuf> {
+    let name = Path::new(store_path).file_name()?;
+    for dir in broker_store_candidate_dirs(broker_root, domain) {
+        let candidate = dir.join(name);
+        if fs::symlink_metadata(&candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn broker_store_entry(domain: &str, store_path: &str) -> Option<PathBuf> {
+    let broker_root = PathBuf::from(STATE_ROOT).join(".broker-store");
+    broker_store_entry_in(&broker_root, domain, store_path)
+}
+
+fn resolve_store_source(domain: &str, store_path: &str) -> PathBuf {
     let host_path = PathBuf::from(store_path);
     if fs::symlink_metadata(&host_path).is_ok() {
         return host_path;
     }
-    broker_store_entry(store_path).unwrap_or(host_path)
+    broker_store_entry(domain, store_path).unwrap_or(host_path)
 }
 
-fn read_broker_refs(store_path: &str) -> Vec<String> {
+fn read_broker_refs_in(broker_root: &Path, domain: &str, store_path: &str) -> Vec<String> {
     let Some(name) = Path::new(store_path).file_name().and_then(|s| s.to_str()) else {
         return Vec::new();
     };
-    let refs_path = PathBuf::from(STATE_ROOT)
-        .join(".broker-store")
-        .join(format!(".{name}.refs"));
+    let Some(entry_path) = broker_store_entry_in(broker_root, domain, store_path) else {
+        return Vec::new();
+    };
+    let Some(parent) = entry_path.parent() else {
+        return Vec::new();
+    };
+    let refs_path = parent.join(format!(".{name}.refs"));
     let Ok(raw) = fs::read_to_string(refs_path) else {
         return Vec::new();
     };
@@ -565,11 +696,21 @@ fn read_broker_refs(store_path: &str) -> Vec<String> {
         .collect()
 }
 
-fn register_gc_root(link: &Path, store_path: &str, required: bool) -> Result<(), (i32, String)> {
-    // Broker-promoted store outputs live under `/var/lib/aos-sandbox/.broker-store`
+fn read_broker_refs(domain: &str, store_path: &str) -> Vec<String> {
+    let broker_root = PathBuf::from(STATE_ROOT).join(".broker-store");
+    read_broker_refs_in(&broker_root, domain, store_path)
+}
+
+fn register_gc_root(
+    link: &Path,
+    store_path: &str,
+    domain: &str,
+    required: bool,
+) -> Result<(), (i32, String)> {
+    // Broker-promoted store outputs live under `/var/lib/aos-sandbox/.broker-store/<domain-slug>/`
     // and never touch the host Nix DB or host `nix-daemon`.
     if fs::symlink_metadata(store_path).is_err()
-        && let Some(broker_src) = broker_store_entry(store_path)
+        && let Some(broker_src) = broker_store_entry(domain, store_path)
     {
         let _ = fs::remove_file(link);
         let _ = std::os::unix::fs::symlink(broker_src, link);
@@ -618,7 +759,11 @@ fn register_gc_root(link: &Path, store_path: &str, required: bool) -> Result<(),
     }
 }
 
-fn build_store_graph(desired: &[String], mounted: &[String]) -> Result<StoreGraph, (i32, String)> {
+fn build_store_graph(
+    desired: &[String],
+    mounted: &[String],
+    domain: &str,
+) -> Result<StoreGraph, (i32, String)> {
     let mut seeds = BTreeSet::new();
     for p in desired.iter().chain(mounted.iter()) {
         seeds.insert(p.clone());
@@ -634,7 +779,7 @@ fn build_store_graph(desired: &[String], mounted: &[String]) -> Result<StoreGrap
         if !all_paths.insert(seed.clone()) {
             continue;
         }
-        for req in query_nix_paths("--requisites", &seed)? {
+        for req in query_nix_paths("--requisites", &seed, domain)? {
             if !all_paths.contains(&req) {
                 worklist.push(req);
             }
@@ -644,16 +789,21 @@ fn build_store_graph(desired: &[String], mounted: &[String]) -> Result<StoreGrap
     // Query direct references for every node in the subgraph.
     let mut entries: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for path in &all_paths {
-        let refs = query_nix_paths("--references", path)?;
+        let refs = query_nix_paths("--references", path, domain)?;
         entries.insert(path.clone(), refs);
     }
 
     Ok(StoreGraph::from_entries(entries))
 }
 
-fn query_nix_paths(query_flag: &str, store_path: &str) -> Result<Vec<String>, (i32, String)> {
-    if fs::symlink_metadata(store_path).is_err() && broker_store_entry(store_path).is_some() {
-        return Ok(read_broker_refs(store_path));
+fn query_nix_paths(
+    query_flag: &str,
+    store_path: &str,
+    domain: &str,
+) -> Result<Vec<String>, (i32, String)> {
+    if fs::symlink_metadata(store_path).is_err() && broker_store_entry(domain, store_path).is_some()
+    {
+        return Ok(read_broker_refs(domain, store_path));
     }
 
     let output = Command::new("nix-store")
@@ -664,8 +814,8 @@ fn query_nix_paths(query_flag: &str, store_path: &str) -> Result<Vec<String>, (i
         .map_err(|e| (1, format!("spawn nix-store --query {query_flag}: {e}")))?;
 
     if !output.status.success() {
-        if broker_store_entry(store_path).is_some() {
-            return Ok(read_broker_refs(store_path));
+        if broker_store_entry(domain, store_path).is_some() {
+            return Ok(read_broker_refs(domain, store_path));
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err((
@@ -688,8 +838,12 @@ fn query_nix_paths(query_flag: &str, store_path: &str) -> Result<Vec<String>, (i
     Ok(out)
 }
 
-fn mount_store_entry(store_dir: &Path, store_path: &str) -> Result<(), (i32, String)> {
-    let src = resolve_store_source(store_path);
+fn mount_store_entry(
+    store_dir: &Path,
+    store_path: &str,
+    domain: &str,
+) -> Result<(), (i32, String)> {
+    let src = resolve_store_source(domain, store_path);
     let meta = fs::symlink_metadata(&src)
         .map_err(|e| (1, format!("stat store path `{store_path}`: {e}")))?;
     let name = Path::new(store_path)
@@ -944,9 +1098,10 @@ fn prepare_local_store_mounts(
 fn mount_local_store_entry(
     store_dir: &Path,
     store_path: &str,
+    domain: &str,
     uid_first: u64,
 ) -> Result<(), (i32, String)> {
-    let src = resolve_store_source(store_path);
+    let src = resolve_store_source(domain, store_path);
     let meta = fs::symlink_metadata(&src)
         .map_err(|e| (1, format!("stat store path `{store_path}`: {e}")))?;
     let name = Path::new(store_path)
@@ -1032,7 +1187,10 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{StoreMode, parse_store_sync_job, read_base_roots};
+    use super::{
+        StoreMode, broker_store_entry_in, domain_store_slug, parse_store_sync_job, read_base_roots,
+        read_broker_refs_in,
+    };
 
     #[test]
     fn parse_store_sync_job_recognizes_broker_and_rejects_unknown_mode() {
@@ -1094,5 +1252,82 @@ mod tests {
         fs::create_dir_all(&symlink_etc).expect("mkdir symlink-etc");
         symlink(upper.join("etc"), symlink_etc.join("etc")).expect("create etc symlink");
         assert!(read_base_roots(&symlink_etc).is_empty());
+    }
+
+    #[test]
+    fn broker_store_lookup_enforces_domain_partitioning_and_slug_isolation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+
+        let slug_a = domain_store_slug("private/team-a").expect("slug a");
+        let slug_b = domain_store_slug("private/team-b").expect("slug b");
+        let slug_dash = domain_store_slug("private/a-b").expect("slug a-b");
+        let slug_under = domain_store_slug("private/a_b").expect("slug a_b");
+        assert_ne!(slug_dash, slug_under);
+        assert!(domain_store_slug("private/public").is_err());
+
+        let pub_dir = root.join("public");
+        let priv_a_dir = root.join(&slug_a);
+        let priv_b_dir = root.join(&slug_b);
+        fs::create_dir_all(&pub_dir).expect("mkdir public");
+        fs::create_dir_all(&priv_a_dir).expect("mkdir priv a");
+        fs::create_dir_all(&priv_b_dir).expect("mkdir priv b");
+
+        let pub_pkg = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pub-pkg";
+        let priv_a_pkg = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-priv-a";
+        let priv_b_pkg = "/nix/store/cccccccccccccccccccccccccccccccc-priv-b";
+        let dep = "/nix/store/dddddddddddddddddddddddddddddddd-dep";
+
+        fs::write(
+            pub_dir.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pub-pkg"),
+            b"pub",
+        )
+        .unwrap();
+        fs::write(
+            priv_a_dir.join("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-priv-a"),
+            b"a",
+        )
+        .unwrap();
+        fs::write(
+            priv_a_dir.join(".bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-priv-a.refs"),
+            format!("{dep}\n"),
+        )
+        .unwrap();
+        fs::write(
+            priv_b_dir.join("cccccccccccccccccccccccccccccccc-priv-b"),
+            b"b",
+        )
+        .unwrap();
+
+        // Public sandbox sees ONLY public/.
+        assert!(broker_store_entry_in(root, "public", pub_pkg).is_some());
+        assert!(broker_store_entry_in(root, "public", priv_a_pkg).is_none());
+        assert!(broker_store_entry_in(root, "public", priv_b_pkg).is_none());
+        assert!(read_broker_refs_in(root, "public", priv_a_pkg).is_empty());
+
+        // private/team-a sees private/team-a AND public, NEVER private/team-b.
+        assert!(broker_store_entry_in(root, "private/team-a", pub_pkg).is_some());
+        assert!(broker_store_entry_in(root, "private/team-a", priv_a_pkg).is_some());
+        assert!(broker_store_entry_in(root, "private/team-a", priv_b_pkg).is_none());
+        assert_eq!(
+            read_broker_refs_in(root, "private/team-a", priv_a_pkg),
+            vec![dep.to_string()]
+        );
+
+        // Malformed domains fail closed.
+        assert!(broker_store_entry_in(root, "private/public", pub_pkg).is_none());
+        assert!(
+            parse_store_sync_job(&json!({
+                "desired": [],
+                "domain": "private/public"
+            }))
+            .is_err()
+        );
+        let valid_dom = parse_store_sync_job(&json!({
+            "desired": [],
+            "domain": "private/team-a"
+        }))
+        .expect("valid domain");
+        assert_eq!(valid_dom.domain.as_deref(), Some("private/team-a"));
     }
 }

@@ -10,13 +10,13 @@
 //! without mutating host `/nix/store` or running any `nix-daemon`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::CString;
-use std::fs::{self, File};
+use std::ffi::{CString, OsStr};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -26,22 +26,32 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aos_sandbox_core::init_proto::{DEFAULT_LIMIT, Reply, exit_status};
-use aos_sandbox_core::layout::{Item, STATE_ROOT};
+use aos_sandbox_core::layout::{Item, STATE_ROOT, sandbox_dir};
 use aos_sandbox_core::spec::valid_store_path;
 use aos_sandbox_core::wire::MAX_FRAME;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use terrane_nar::Lit;
 
+use crate::drv::{extract_store_path_root, valid_output_name};
 use crate::nix_wire::{
     BuildExecuteFuture, BuildExecutionOutcome, BuildExecutionRequest, BuildExecutor, BuildStatus,
     NixWireError, StorePublisher,
 };
-use crate::promote::{DEFAULT_MAX_PROMOTE_BYTES, PromoteRequest, PromotedOutput, promote_output};
+use crate::promote::{
+    DEFAULT_MAX_PROMOTE_BYTES, PromoteError, PromoteRequest, PromotedOutput,
+    promote_output_under_anchor, scan_output_tree_under_anchor, serialize_canonical_nar,
+};
 use crate::reapi_grpc::upstream::{ReapiUpstreamClient, sha256_proto_digest};
-use crate::scope::SessionStoreEntry;
+use crate::scope::{SessionStoreEntry, domain_store_slug};
 
 static WORKER_SEQ: AtomicU64 = AtomicU64::new(1);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Maximum bytes retained per worker stdout/stderr pipe (`8 MiB`) to prevent
+/// swapless-host OOM when a malicious builder emits unbounded log output.
+pub const MAX_WORKER_LOG_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Publishes verified broker-built outputs and uploaded text/NAR store items
 /// into the host's isolated broker store directory (`.broker-store/`) and
@@ -68,89 +78,110 @@ impl HostBrokerStorePublisher {
         }
     }
 
+    fn prepare_domain_dir(&self, domain: &str) -> Result<PathBuf, String> {
+        let slug = domain_store_slug(domain).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&self.broker_store_dir)
+            .map_err(|e| format!("mkdir {}: {e}", self.broker_store_dir.display()))?;
+        let _ = fs::set_permissions(&self.broker_store_dir, fs::Permissions::from_mode(0o700));
+        let domain_dir = self.broker_store_dir.join(slug);
+        fs::create_dir_all(&domain_dir)
+            .map_err(|e| format!("mkdir {}: {e}", domain_dir.display()))?;
+        let _ = fs::set_permissions(&domain_dir, fs::Permissions::from_mode(0o700));
+        Ok(domain_dir)
+    }
+
     /// Writes raw file bytes (such as a `.drv` or source file uploaded via
-    /// `AddTextToStore`) into `.broker-store/<name>` read-only and propagates
-    /// it into the parent sandbox's `/nix/store` stage.
+    /// `AddTextToStore`) into `.broker-store/<domain-slug>/<name>` read-only
+    /// and propagates it into the parent sandbox's `/nix/store` stage.
+    ///
+    /// If `<name>` already exists in the domain store, its canonical NAR digest
+    /// is verified against `bytes`; any mismatch fails closed. Existing
+    /// `.<name>.refs` sidecars are never overwritten.
     ///
     /// # Errors
-    /// Returns an error string if the store path is invalid or filesystem
-    /// publication fails.
+    /// Returns an error string if the store path or domain is invalid, an
+    /// existing entry has conflicting content, or filesystem publication fails.
     pub fn publish_file_bytes(
         &self,
+        domain: &str,
         store_path: &str,
         bytes: &[u8],
         refs: &[String],
     ) -> Result<(), String> {
-        if !valid_store_path(store_path) {
-            return Err(format!("invalid store path `{store_path}`"));
-        }
-        let name = store_basename(store_path)?;
-        fs::create_dir_all(&self.broker_store_dir)
-            .map_err(|e| format!("mkdir {}: {e}", self.broker_store_dir.display()))?;
-        let _ = fs::set_permissions(&self.broker_store_dir, fs::Permissions::from_mode(0o755));
-
-        let final_path = self.broker_store_dir.join(name);
-        if fs::symlink_metadata(&final_path).is_err() {
-            let tmp_path = self
-                .broker_store_dir
-                .join(format!(".tmp-{name}-{}", std::process::id()));
-            let _ = fs::remove_file(&tmp_path);
-            fs::write(&tmp_path, bytes)
-                .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o444));
-            if let Err(err) = fs::rename(&tmp_path, &final_path) {
-                let _ = fs::remove_file(&tmp_path);
-                if fs::symlink_metadata(&final_path).is_err() {
-                    return Err(format!("rename {}: {err}", final_path.display()));
-                }
-            }
-        }
-        self.write_refs_sidecar(name, refs)?;
-        self.propagate_to_parent_stage(name, &final_path)?;
-        Ok(())
+        let tree = Lit::File {
+            executable: false,
+            contents: bytes.to_vec(),
+        };
+        let nar = serialize_canonical_nar(&tree).map_err(|e| e.to_string())?;
+        let expected_nar_sha256: [u8; 32] = Sha256::digest(&nar).into();
+        self.publish_verified_output(domain, store_path, &tree, expected_nar_sha256, refs)
     }
 
-    /// Copies a verified worker output (`file`, `symlink`, or directory tree)
-    /// into `.broker-store/<name>` with read-only permissions and propagates
-    /// it into the parent sandbox's `/nix/store` stage.
+    /// Materializes a verified in-memory [`Lit`] output tree directly into
+    /// `.broker-store/<domain-slug>/<name>` with read-only permissions
+    /// (`0o444`/`0o555`) using unique atomic staging paths and propagates it
+    /// into the parent sandbox's `/nix/store` stage.
+    ///
+    /// Never re-reads guest-writable `/work` from disk, fails closed if an
+    /// existing entry at `<name>` has a disagreeing canonical NAR SHA-256, and
+    /// never overwrites an existing `.<name>.refs` sidecar.
     ///
     /// # Errors
-    /// Returns an error string if copying or bind-mounting fails.
+    /// Returns an error string if validation, materialization, hash
+    /// verification, or bind-mounting fails.
     pub fn publish_verified_output(
         &self,
+        domain: &str,
         store_path: &str,
-        src_path: &Path,
+        tree: &Lit,
+        expected_nar_sha256: [u8; 32],
         refs: &[String],
     ) -> Result<(), String> {
         if !valid_store_path(store_path) {
             return Err(format!("invalid store path `{store_path}`"));
         }
         let name = store_basename(store_path)?;
-        fs::create_dir_all(&self.broker_store_dir)
-            .map_err(|e| format!("mkdir {}: {e}", self.broker_store_dir.display()))?;
-        let _ = fs::set_permissions(&self.broker_store_dir, fs::Permissions::from_mode(0o755));
+        let domain_dir = self.prepare_domain_dir(domain)?;
+        let final_path = domain_dir.join(name);
 
-        let final_path = self.broker_store_dir.join(name);
-        if fs::symlink_metadata(&final_path).is_err() {
-            let tmp_path = self
-                .broker_store_dir
-                .join(format!(".tmp-{name}-{}", std::process::id()));
-            let _ = remove_path_any(&tmp_path);
-            copy_readonly_tree(src_path, &tmp_path)?;
+        if fs::symlink_metadata(&final_path).is_ok() {
+            verify_existing_entry_nar_hash(&domain_dir, name, store_path, expected_nar_sha256)?;
+        } else {
+            let tmp_path = unique_temp_path(&domain_dir, &format!("stage-{name}"));
+            if let Err(err) = materialize_lit_readonly(tree, &tmp_path) {
+                let _ = remove_path_any(&tmp_path);
+                return Err(err);
+            }
             if let Err(err) = fs::rename(&tmp_path, &final_path) {
                 let _ = remove_path_any(&tmp_path);
-                if fs::symlink_metadata(&final_path).is_err() {
+                if fs::symlink_metadata(&final_path).is_ok() {
+                    verify_existing_entry_nar_hash(
+                        &domain_dir,
+                        name,
+                        store_path,
+                        expected_nar_sha256,
+                    )?;
+                } else {
                     return Err(format!("rename {}: {err}", final_path.display()));
                 }
             }
         }
-        self.write_refs_sidecar(name, refs)?;
+
+        self.write_refs_sidecar_if_absent(&domain_dir, name, refs)?;
         self.propagate_to_parent_stage(name, &final_path)?;
         Ok(())
     }
 
-    fn write_refs_sidecar(&self, name: &str, refs: &[String]) -> Result<(), String> {
-        let sidecar = self.broker_store_dir.join(format!(".{name}.refs"));
+    fn write_refs_sidecar_if_absent(
+        &self,
+        domain_dir: &Path,
+        name: &str,
+        refs: &[String],
+    ) -> Result<(), String> {
+        let sidecar = domain_dir.join(format!(".{name}.refs"));
+        if fs::symlink_metadata(&sidecar).is_ok() {
+            return Ok(());
+        }
         let mut unique: Vec<&str> = refs.iter().map(String::as_str).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -159,9 +190,22 @@ impl HostBrokerStorePublisher {
             body.push_str(r);
             body.push('\n');
         }
-        fs::write(&sidecar, body).map_err(|e| format!("write {}: {e}", sidecar.display()))?;
-        let _ = fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o644));
-        Ok(())
+        let (tmp_path, mut tmp_file) = create_unique_temp_file(domain_dir, "refs", 0o644)
+            .map_err(|e| format!("create temp refs sidecar in {}: {e}", domain_dir.display()))?;
+        let write_res = tmp_file.write_all(body.as_bytes());
+        drop(tmp_file);
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("write {}: {err}", tmp_path.display()));
+        }
+        // Atomic create-only link: never overwrites an existing `.refs` sidecar.
+        let link_res = fs::hard_link(&tmp_path, &sidecar);
+        let _ = fs::remove_file(&tmp_path);
+        match link_res {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(format!("link {}: {err}", sidecar.display())),
+        }
     }
 
     fn propagate_to_parent_stage(&self, name: &str, src: &Path) -> Result<(), String> {
@@ -190,8 +234,14 @@ impl HostBrokerStorePublisher {
 }
 
 impl StorePublisher for HostBrokerStorePublisher {
-    fn publish_file(&self, store_path: &str, bytes: &[u8], refs: &[String]) -> Result<(), String> {
-        self.publish_file_bytes(store_path, bytes, refs)
+    fn publish_file(
+        &self,
+        domain: &str,
+        store_path: &str,
+        bytes: &[u8],
+        refs: &[String],
+    ) -> Result<(), String> {
+        self.publish_file_bytes(domain, store_path, bytes, refs)
     }
 }
 
@@ -232,6 +282,14 @@ pub trait SandboxDaemonTransport: Send + Sync {
     /// Returns the host-side `/work` directory path for `child_id`.
     fn work_dir(&self, child_id: u64) -> PathBuf {
         PathBuf::from(Item::Work.path(child_id))
+    }
+
+    /// Returns the root-owned host sandbox anchor directory
+    /// (`/var/lib/aos-sandbox/sandboxes/<child_id>`) containing `work/`.
+    fn sandbox_anchor_dir(&self, child_id: u64) -> PathBuf {
+        self.work_dir(child_id)
+            .parent()
+            .map_or_else(|| PathBuf::from(sandbox_dir(child_id)), Path::to_path_buf)
     }
 }
 
@@ -338,11 +396,17 @@ impl TerraneCatalogPublisher for TerraneWalCatalogPublisher {
 
                 let nar_path = dom_dir.join(format!("{store_hash}.nar"));
                 if fs::symlink_metadata(&nar_path).is_err() {
-                    let tmp_nar =
-                        dom_dir.join(format!(".{store_hash}.{}.nar.tmp", std::process::id()));
-                    fs::write(&tmp_nar, &promoted.nar_bytes)
-                        .map_err(|e| format!("write {}: {e}", tmp_nar.display()))?;
-                    let _ = fs::set_permissions(&tmp_nar, fs::Permissions::from_mode(0o444));
+                    let (tmp_nar, mut f) =
+                        create_unique_temp_file(&dom_dir, &format!("{store_hash}.nar"), 0o444)
+                            .map_err(|e| {
+                                format!("create temp NAR in {}: {e}", dom_dir.display())
+                            })?;
+                    let write_res = f.write_all(&promoted.nar_bytes);
+                    drop(f);
+                    if let Err(err) = write_res {
+                        let _ = fs::remove_file(&tmp_nar);
+                        return Err(format!("write {}: {err}", tmp_nar.display()));
+                    }
                     if let Err(err) = fs::rename(&tmp_nar, &nar_path) {
                         let _ = fs::remove_file(&tmp_nar);
                         if fs::symlink_metadata(&nar_path).is_err() {
@@ -353,16 +417,22 @@ impl TerraneCatalogPublisher for TerraneWalCatalogPublisher {
 
                 let wal_path =
                     dom_dir.join(format!("{store_hash}-{}.wal.cbor", &variant_hex[..16]));
-                let tmp_wal = dom_dir.join(format!(
-                    ".{store_hash}-{}.{}.wal.tmp",
-                    &variant_hex[..16],
-                    std::process::id()
-                ));
-                fs::write(&tmp_wal, &wal_bytes)
-                    .map_err(|e| format!("write {}: {e}", tmp_wal.display()))?;
-                let _ = fs::set_permissions(&tmp_wal, fs::Permissions::from_mode(0o444));
-                fs::rename(&tmp_wal, &wal_path)
-                    .map_err(|e| format!("rename {}: {e}", wal_path.display()))?;
+                let (tmp_wal, mut f) = create_unique_temp_file(
+                    &dom_dir,
+                    &format!("{store_hash}-{}.wal", &variant_hex[..16]),
+                    0o444,
+                )
+                .map_err(|e| format!("create temp WAL in {}: {e}", dom_dir.display()))?;
+                let write_res = f.write_all(&wal_bytes);
+                drop(f);
+                if let Err(err) = write_res {
+                    let _ = fs::remove_file(&tmp_wal);
+                    return Err(format!("write {}: {err}", tmp_wal.display()));
+                }
+                if let Err(err) = fs::rename(&tmp_wal, &wal_path) {
+                    let _ = fs::remove_file(&tmp_wal);
+                    return Err(format!("rename {}: {err}", wal_path.display()));
+                }
             }
 
             if let Some(reapi) = &self.reapi {
@@ -517,14 +587,20 @@ impl SandboxDaemonBuildExecutor {
             .and_then(Value::as_u64)
             .ok_or_else(|| NixWireError::Build("missing child id from create reply".to_string()))?;
 
-        let result = self.run_worker_and_promote(child_id, &req).await;
+        let mut worker_stopped = false;
+        let result = self
+            .run_worker_and_promote(child_id, &req, &mut worker_stopped)
+            .await;
 
-        // Always stop and remove the ephemeral build worker regardless of outcome.
-        let _ = self.transport.rpc(&json!({
-            "version": 1,
-            "do": "stop",
-            "sandbox": child_id,
-        }));
+        // Always stop (if not already stopped before promotion) and remove the
+        // ephemeral build worker regardless of outcome.
+        if !worker_stopped {
+            let _ = self.transport.rpc(&json!({
+                "version": 1,
+                "do": "stop",
+                "sandbox": child_id,
+            }));
+        }
         let _ = self.transport.rpc(&json!({
             "version": 1,
             "do": "remove",
@@ -538,7 +614,18 @@ impl SandboxDaemonBuildExecutor {
         &self,
         child_id: u64,
         req: &BuildExecutionRequest,
+        worker_stopped: &mut bool,
     ) -> Result<BuildExecutionOutcome, NixWireError> {
+        for out_name in req.drv.outputs.keys() {
+            if !valid_output_name(out_name) {
+                return Ok(BuildExecutionOutcome {
+                    status: BuildStatus::InputRejected,
+                    error_msg: format!("invalid derivation output name `{out_name}`"),
+                    built_outputs: BTreeMap::new(),
+                });
+            }
+        }
+
         let start_reply = self
             .transport
             .rpc(&json!({
@@ -559,8 +646,20 @@ impl SandboxDaemonBuildExecutor {
         // shifted UID/GID ownership (`--private-users-ownership=off`) so guest UID 0
         // can create `$out` inside `/work/.aos-out`.
         let host_work = self.transport.work_dir(child_id);
-        let work_meta = fs::metadata(&host_work)
+        let anchor_dir = self.transport.sandbox_anchor_dir(child_id);
+        let work_name = host_work
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| NixWireError::Build("invalid worker work directory name".to_string()))?
+            .to_string();
+        let work_meta = fs::symlink_metadata(&host_work)
             .map_err(|e| NixWireError::Build(format!("stat {}: {e}", host_work.display())))?;
+        if !work_meta.is_dir() {
+            return Err(NixWireError::Build(format!(
+                "worker work dir {} is not a directory",
+                host_work.display()
+            )));
+        }
         let host_out_dir = host_work.join(".aos-out");
         fs::create_dir_all(&host_out_dir)
             .map_err(|e| NixWireError::Build(format!("mkdir {}: {e}", host_out_dir.display())))?;
@@ -586,26 +685,36 @@ impl SandboxDaemonBuildExecutor {
             let _ = fs::set_permissions(&input_path, fs::Permissions::from_mode(0o444));
         }
 
-        let mut env_pairs: BTreeMap<String, String> = req.drv.env.clone();
-        env_pairs
-            .entry("PATH".to_string())
-            .or_insert_with(|| "/path-not-set".to_string());
-        env_pairs.insert("NIX_BUILD_TOP".to_string(), "/tmp".to_string());
-        env_pairs.insert("TMPDIR".to_string(), "/tmp".to_string());
-        env_pairs.insert("TEMPDIR".to_string(), "/tmp".to_string());
-        env_pairs.insert("TMP".to_string(), "/tmp".to_string());
-        env_pairs.insert("TEMP".to_string(), "/tmp".to_string());
-        env_pairs.insert("HOME".to_string(), "/homeless-shelter".to_string());
-        for out_name in req.drv.outputs.keys() {
-            env_pairs.insert(out_name.clone(), format!("/work/.aos-out/{out_name}"));
-        }
+        // Stage 2 unpack uses a strictly minimal hardcoded environment so guest
+        // `drv.env` variables (e.g. `LD_PRELOAD`, `TAR_OPTIONS`) cannot alter tar.
+        let env_pairs: BTreeMap<String, String> = if is_raw_unpack {
+            BTreeMap::from([
+                ("PATH".to_string(), "/bin:/usr/bin".to_string()),
+                ("HOME".to_string(), "/work".to_string()),
+                ("TMPDIR".to_string(), "/work".to_string()),
+            ])
+        } else {
+            let mut env = req.drv.env.clone();
+            env.entry("PATH".to_string())
+                .or_insert_with(|| "/path-not-set".to_string());
+            env.insert("NIX_BUILD_TOP".to_string(), "/tmp".to_string());
+            env.insert("TMPDIR".to_string(), "/tmp".to_string());
+            env.insert("TEMPDIR".to_string(), "/tmp".to_string());
+            env.insert("TMP".to_string(), "/tmp".to_string());
+            env.insert("TEMP".to_string(), "/tmp".to_string());
+            env.insert("HOME".to_string(), "/homeless-shelter".to_string());
+            for out_name in req.drv.outputs.keys() {
+                env.insert(out_name.clone(), format!("/work/.aos-out/{out_name}"));
+            }
+            env
+        };
 
         let argv = if is_raw_unpack {
             vec![
                 "/bin/sh".to_string(),
                 "-e".to_string(),
                 "-c".to_string(),
-                "mkdir -p /work/.aos-out/out && tar -xf /work/.aos-fetch-input -C /work/.aos-out/out --strip-components=1 2>/dev/null || tar -xf /work/.aos-fetch-input -C /work/.aos-out/out".to_string(),
+                "rm -rf /work/.aos-out/out && mkdir -p /work/.aos-out/out && (tar --no-same-owner --no-same-permissions -xf /work/.aos-fetch-input -C /work/.aos-out/out --strip-components=1 2>/dev/null || (rm -rf /work/.aos-out/out && mkdir -p /work/.aos-out/out && tar --no-same-owner --no-same-permissions -xf /work/.aos-fetch-input -C /work/.aos-out/out))".to_string(),
             ]
         } else {
             let mut v = Vec::with_capacity(1 + req.drv.args.len());
@@ -620,6 +729,27 @@ impl SandboxDaemonBuildExecutor {
                 .await
                 .map_err(|e| NixWireError::Build(format!("join worker exec task: {e}")))?
                 .map_err(NixWireError::Build)?;
+
+        // Stop the ephemeral worker (tearing down its cgroup so zero background
+        // grandchildren remain alive) BEFORE promoting any outputs from `/work`.
+        let stop_reply = self
+            .transport
+            .rpc(&json!({
+                "version": 1,
+                "do": "stop",
+                "sandbox": child_id,
+            }))
+            .map_err(NixWireError::Build)?;
+        if stop_reply.get("result").and_then(Value::as_str) != Some("ok") {
+            return Ok(BuildExecutionOutcome {
+                status: BuildStatus::PermanentFailure,
+                error_msg: format!(
+                    "aos-sandboxd stop worker {child_id} failed before promotion: {stop_reply}"
+                ),
+                built_outputs: BTreeMap::new(),
+            });
+        }
+        *worker_stopped = true;
 
         if exec_res.exit_code != 0 {
             let stderr = String::from_utf8_lossy(&exec_res.stderr);
@@ -637,7 +767,9 @@ impl SandboxDaemonBuildExecutor {
             });
         }
 
-        // Host-side output promotion strictly under `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+        // Host-side output promotion anchored at root-owned `sandboxes/<child_id>`
+        // traversing `work -> .aos-out -> <out_name>` exclusively under
+        // `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`.
         let mut allowed_refs: BTreeSet<String> = req.planned_spec.roots.iter().cloned().collect();
         if let Some(builder_root) = extract_store_path_root(&req.drv.builder) {
             allowed_refs.insert(builder_root);
@@ -651,17 +783,6 @@ impl SandboxDaemonBuildExecutor {
         let mut built_outputs = BTreeMap::new();
         for (out_name, out_def) in &req.drv.outputs {
             let out_host_path = host_out_dir.join(out_name);
-            if fs::symlink_metadata(&out_host_path).is_err() {
-                return Ok(BuildExecutionOutcome {
-                    status: BuildStatus::PermanentFailure,
-                    error_msg: format!(
-                        "builder failed to produce output `{out_name}` at {}",
-                        out_host_path.display()
-                    ),
-                    built_outputs: BTreeMap::new(),
-                });
-            }
-
             let attested_at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
@@ -672,19 +793,41 @@ impl SandboxDaemonBuildExecutor {
             };
             let fod_hash = (!out_def.hash_algo.is_empty() && !out_def.hash.is_empty())
                 .then_some((out_def.hash_algo.as_str(), out_def.hash.as_str()));
-            let promoted = promote_output(PromoteRequest {
-                output_dir: &out_host_path,
-                store_path: &out_def.path,
-                output_domain: &req.output_domain,
-                target_domain: &req.output_domain,
-                selector_tier,
-                allowed_refs: &allowed_refs,
-                ref_nar_hashes: &req.ref_nar_hashes,
-                fod_hash,
-                attested_at,
-                max_bytes: DEFAULT_MAX_PROMOTE_BYTES,
-            })
-            .map_err(|e| NixWireError::Build(format!("promote output `{out_name}`: {e}")))?;
+            let promoted = match promote_output_under_anchor(
+                &anchor_dir,
+                &[work_name.as_str(), ".aos-out", out_name.as_str()],
+                PromoteRequest {
+                    output_dir: &out_host_path,
+                    store_path: &out_def.path,
+                    output_domain: &req.output_domain,
+                    target_domain: &req.output_domain,
+                    selector_tier,
+                    allowed_refs: &allowed_refs,
+                    ref_nar_hashes: &req.ref_nar_hashes,
+                    fod_hash,
+                    attested_at,
+                    max_bytes: DEFAULT_MAX_PROMOTE_BYTES,
+                },
+            ) {
+                Ok(p) => p,
+                Err(PromoteError::Io { source, .. })
+                    if source.kind() == io::ErrorKind::NotFound =>
+                {
+                    return Ok(BuildExecutionOutcome {
+                        status: BuildStatus::PermanentFailure,
+                        error_msg: format!(
+                            "builder failed to produce output `{out_name}` at {}",
+                            out_host_path.display()
+                        ),
+                        built_outputs: BTreeMap::new(),
+                    });
+                }
+                Err(e) => {
+                    return Err(NixWireError::Build(format!(
+                        "promote output `{out_name}`: {e}"
+                    )));
+                }
+            };
 
             self.catalog_publisher
                 .publish_promoted(&promoted)
@@ -704,7 +847,13 @@ impl SandboxDaemonBuildExecutor {
             };
 
             self.publisher
-                .publish_verified_output(&out_def.path, &out_host_path, &promoted.references)
+                .publish_verified_output(
+                    &req.output_domain,
+                    &out_def.path,
+                    &promoted.tree,
+                    promoted.nar_hash_sha256,
+                    &promoted.references,
+                )
                 .map_err(NixWireError::Build)?;
 
             built_outputs.insert(out_name.clone(), entry);
@@ -775,18 +924,8 @@ fn daemon_exec_worker(
     };
     drop(in_w);
 
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut r = File::from(out_r);
-        let _ = r.read_to_end(&mut buf);
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut r = File::from(err_r);
-        let _ = r.read_to_end(&mut buf);
-        buf
-    });
+    let out_handle = thread::spawn(move || read_bounded_stream(File::from(out_r)));
+    let err_handle = thread::spawn(move || read_bounded_stream(File::from(err_r)));
 
     let mut reply_buf = [0u8; 16];
     let last_reply = match recv_msg_with_fds(ctrl_sock.as_fd(), &mut reply_buf, 0) {
@@ -801,6 +940,17 @@ fn daemon_exec_worker(
         stdout,
         stderr,
     })
+}
+
+fn read_bounded_stream(mut reader: impl Read) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let _ = (&mut reader)
+        .take(MAX_WORKER_LOG_BYTES)
+        .read_to_end(&mut buf);
+    // Drain excess output into sink without allocating so a verbose worker
+    // never stalls on a full pipe buffer before exiting.
+    let _ = io::copy(&mut reader, &mut io::sink());
+    buf
 }
 
 fn daemon_rpc(socket_path: &Path, request: &Value) -> Result<Value, String> {
@@ -923,11 +1073,29 @@ fn store_basename(store_path: &str) -> Result<&str, String> {
         .ok_or_else(|| format!("invalid store path `{store_path}`"))
 }
 
-fn extract_store_path_root(path: &str) -> Option<String> {
-    let rest = path.strip_prefix("/nix/store/")?;
-    let first = rest.split('/').next()?;
-    let candidate = format!("/nix/store/{first}");
-    valid_store_path(&candidate).then_some(candidate)
+fn unique_temp_path(dir: &Path, prefix: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".tmp-{prefix}-{}-{seq}", std::process::id()))
+}
+
+fn create_unique_temp_file(dir: &Path, prefix: &str, mode: u32) -> io::Result<(PathBuf, File)> {
+    for _ in 0..16 {
+        let path = unique_temp_path(dir, prefix);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique temp filename after 16 attempts",
+    ))
 }
 
 fn remove_path_any(path: &Path) -> std::io::Result<()> {
@@ -952,35 +1120,105 @@ fn make_writable_recursive(dir: &Path) {
     }
 }
 
-fn copy_readonly_tree(src: &Path, dst: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(src).map_err(|e| format!("stat {}: {e}", src.display()))?;
-    let ft = meta.file_type();
-    if ft.is_symlink() {
-        let target = fs::read_link(src).map_err(|e| format!("readlink {}: {e}", src.display()))?;
-        std::os::unix::fs::symlink(target, dst)
-            .map_err(|e| format!("symlink {}: {e}", dst.display()))?;
-        return Ok(());
-    }
-    if ft.is_file() {
-        fs::copy(src, dst)
-            .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
-        let exec = (meta.permissions().mode() & 0o111) != 0;
-        let mode = if exec { 0o555 } else { 0o444 };
-        fs::set_permissions(dst, fs::Permissions::from_mode(mode))
-            .map_err(|e| format!("chmod {}: {e}", dst.display()))?;
-        return Ok(());
-    }
-    if ft.is_dir() {
-        fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
-        for entry in fs::read_dir(src).map_err(|e| format!("readdir {}: {e}", src.display()))? {
-            let entry = entry.map_err(|e| format!("readdir entry: {e}"))?;
-            copy_readonly_tree(&entry.path(), &dst.join(entry.file_name()))?;
+/// Verifies that an already-present `.broker-store/<domain-slug>/<name>` entry
+/// matches `expected_nar_sha256` fail-closed (preventing same-domain path
+/// aliasing or silent reuse of conflicting content).
+fn verify_existing_entry_nar_hash(
+    domain_dir: &Path,
+    name: &str,
+    store_path: &str,
+    expected_nar_sha256: [u8; 32],
+) -> Result<(), String> {
+    // Allow any store path referenced in symlinks within an already-published
+    // host-owned `.broker-store` entry by collecting refs from its sidecar.
+    let mut allowed = BTreeSet::new();
+    let sidecar = domain_dir.join(format!(".{name}.refs"));
+    if let Ok(raw) = fs::read_to_string(&sidecar) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && valid_store_path(trimmed) {
+                allowed.insert(trimmed.to_string());
+            }
         }
-        fs::set_permissions(dst, fs::Permissions::from_mode(0o555))
-            .map_err(|e| format!("chmod dir {}: {e}", dst.display()))?;
-        return Ok(());
     }
-    Err(format!("unsupported file type at {}", src.display()))
+    let existing_tree = scan_output_tree_under_anchor(
+        domain_dir,
+        &[name],
+        &allowed,
+        store_path,
+        DEFAULT_MAX_PROMOTE_BYTES,
+    )
+    .map_err(|e| format!("verify existing broker-store entry `{name}`: {e}"))?;
+    let existing_nar = serialize_canonical_nar(&existing_tree)
+        .map_err(|e| format!("serialize existing broker-store entry `{name}`: {e}"))?;
+    let actual_sha: [u8; 32] = Sha256::digest(&existing_nar).into();
+    if actual_sha != expected_nar_sha256 {
+        return Err(format!(
+            "broker-store content conflict for `{store_path}`: existing NAR hash {} != expected {}",
+            hex::encode(actual_sha),
+            hex::encode(expected_nar_sha256),
+        ));
+    }
+    Ok(())
+}
+
+/// Materializes an already-verified in-memory [`Lit`] tree directly to `dst`
+/// with strict create-new (`O_EXCL`) files (`0o444`/`0o555`), validated
+/// symlinks, and read-only directories (`0o555`) without ever re-reading
+/// guest-writable `/work` from disk.
+fn materialize_lit_readonly(tree: &Lit, dst: &Path) -> Result<(), String> {
+    match tree {
+        Lit::File {
+            executable,
+            contents,
+        } => {
+            let mode = if *executable { 0o555 } else { 0o444 };
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(dst)
+                .map_err(|e| format!("create {}: {e}", dst.display()))?;
+            file.write_all(contents)
+                .map_err(|e| format!("write {}: {e}", dst.display()))?;
+            drop(file);
+            fs::set_permissions(dst, fs::Permissions::from_mode(mode))
+                .map_err(|e| format!("chmod {}: {e}", dst.display()))?;
+            Ok(())
+        }
+        Lit::Symlink(target) => {
+            if target.is_empty() || target.contains(&0) {
+                return Err(format!("invalid symlink target at {}", dst.display()));
+            }
+            std::os::unix::fs::symlink(OsStr::from_bytes(target), dst)
+                .map_err(|e| format!("symlink {}: {e}", dst.display()))?;
+            Ok(())
+        }
+        Lit::Dir(entries) => {
+            DirBuilder::new()
+                .mode(0o700)
+                .create(dst)
+                .map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+            for (name_bytes, child) in entries {
+                if name_bytes.is_empty()
+                    || name_bytes == b"."
+                    || name_bytes == b".."
+                    || name_bytes.contains(&b'/')
+                    || name_bytes.contains(&0)
+                {
+                    return Err(format!(
+                        "invalid directory entry name under {}",
+                        dst.display()
+                    ));
+                }
+                let child_path = dst.join(OsStr::from_bytes(name_bytes));
+                materialize_lit_readonly(child, &child_path)?;
+            }
+            fs::set_permissions(dst, fs::Permissions::from_mode(0o555))
+                .map_err(|e| format!("chmod dir {}: {e}", dst.display()))?;
+            Ok(())
+        }
+    }
 }
 
 fn bind_mount_readonly(src: &Path, dst: &Path) -> Result<(), String> {
@@ -1033,8 +1271,13 @@ pub fn default_broker_store_dir() -> PathBuf {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+    use crate::drv::{Derivation, DrvOutput, plan_ephemeral_build_spec};
+    use crate::promote::promote_output;
     use crate::reapi_grpc::upstream::MemoryReapiUpstream;
     use terrane_catalog::wal::WalEntry;
 
@@ -1108,5 +1351,323 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn broker_store_partitions_domains_verifies_nar_and_preserves_existing_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("broker-store");
+        let publisher = HostBrokerStorePublisher::new(store_root.clone(), None);
+
+        let path_a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-1.0";
+        let dep_1 = "/nix/store/11111111111111111111111111111111-dep-1".to_string();
+        let dep_2 = "/nix/store/22222222222222222222222222222222-dep-2".to_string();
+
+        let tree = Lit::Dir(vec![
+            (
+                b"bin".to_vec(),
+                Lit::Dir(vec![
+                    (
+                        b"run".to_vec(),
+                        Lit::File {
+                            executable: true,
+                            contents: b"#!/bin/sh\necho ok\n".to_vec(),
+                        },
+                    ),
+                    (b"run-link".to_vec(), Lit::Symlink(b"run".to_vec())),
+                ]),
+            ),
+            (
+                b"data.txt".to_vec(),
+                Lit::File {
+                    executable: false,
+                    contents: b"hello".to_vec(),
+                },
+            ),
+        ]);
+        let nar = serialize_canonical_nar(&tree).unwrap();
+        let nar_sha: [u8; 32] = Sha256::digest(&nar).into();
+
+        // Publish into private/acme.
+        publisher
+            .publish_verified_output(
+                "private/acme",
+                path_a,
+                &tree,
+                nar_sha,
+                std::slice::from_ref(&dep_1),
+            )
+            .unwrap();
+
+        let acme_slug = domain_store_slug("private/acme").unwrap();
+        let acme_dir = store_root.join(&acme_slug);
+        assert_eq!(fs::metadata(&acme_dir).unwrap().mode() & 0o777, 0o700);
+        let entry_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo-1.0";
+        let entry = acme_dir.join(entry_name);
+        assert!(entry.is_dir());
+        assert_eq!(
+            fs::metadata(entry.join("bin/run")).unwrap().mode() & 0o777,
+            0o555
+        );
+        assert_eq!(
+            fs::metadata(entry.join("data.txt")).unwrap().mode() & 0o777,
+            0o444
+        );
+        assert_eq!(
+            fs::read_link(entry.join("bin/run-link")).unwrap(),
+            PathBuf::from("run")
+        );
+        // Not visible in public partition.
+        assert!(!store_root.join("public").join(entry_name).exists());
+
+        // Re-publishing identical content succeeds and NEVER overwrites existing `.refs` sidecar.
+        publisher
+            .publish_verified_output("private/acme", path_a, &tree, nar_sha, &[dep_2])
+            .unwrap();
+        let refs_content =
+            fs::read_to_string(acme_dir.join(format!(".{entry_name}.refs"))).unwrap();
+        assert_eq!(refs_content.trim(), dep_1);
+
+        // Publishing DIFFERENT content under the same store path in the same domain MUST fail closed!
+        let evil_tree = Lit::File {
+            executable: false,
+            contents: b"poisoned".to_vec(),
+        };
+        let evil_nar = serialize_canonical_nar(&evil_tree).unwrap();
+        let evil_sha: [u8; 32] = Sha256::digest(&evil_nar).into();
+        let err = publisher
+            .publish_verified_output("private/acme", path_a, &evil_tree, evil_sha, &[])
+            .unwrap_err();
+        assert!(err.contains("content conflict"), "unexpected error: {err}");
+
+        // Cleanup read-only dirs before TempDir drop.
+        let _ = remove_path_any(&store_root);
+    }
+
+    struct RecordingTransport {
+        base_dir: PathBuf,
+        events: Arc<Mutex<Vec<String>>>,
+        last_argv: Mutex<Vec<String>>,
+        last_env: Mutex<BTreeMap<String, String>>,
+        create_symlink_escape: bool,
+    }
+
+    impl SandboxDaemonTransport for RecordingTransport {
+        fn rpc(&self, request: &Value) -> Result<Value, String> {
+            let op = request
+                .get("do")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            self.events.lock().unwrap().push(op.to_string());
+            match op {
+                "create" => {
+                    fs::create_dir_all(self.work_dir(77)).unwrap();
+                    Ok(json!({"result": "ok", "sandbox": 77}))
+                }
+                "start" | "stop" | "remove" => Ok(json!({"result": "ok"})),
+                other => Err(format!("unexpected rpc {other}")),
+            }
+        }
+
+        fn exec_worker(
+            &self,
+            child_id: u64,
+            argv: &[String],
+            env_pairs: &BTreeMap<String, String>,
+        ) -> Result<WorkerExecOutput, String> {
+            self.events.lock().unwrap().push("exec".to_string());
+            *self.last_argv.lock().unwrap() = argv.to_vec();
+            *self.last_env.lock().unwrap() = env_pairs.clone();
+            let work = self.work_dir(child_id);
+            if self.create_symlink_escape {
+                let _ = fs::remove_dir_all(work.join(".aos-out"));
+                let outside = self.base_dir.join("outside-host");
+                fs::create_dir_all(&outside).unwrap();
+                fs::write(outside.join("out"), b"host-secret").unwrap();
+                std::os::unix::fs::symlink(&outside, work.join(".aos-out")).unwrap();
+            } else {
+                fs::write(work.join(".aos-out/out"), b"worker-built-bytes").unwrap();
+            }
+            Ok(WorkerExecOutput {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+            })
+        }
+
+        fn work_dir(&self, child_id: u64) -> PathBuf {
+            self.base_dir.join(format!("sandboxes/{child_id}/work"))
+        }
+    }
+
+    struct RecordingCatalog {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TerraneCatalogPublisher for RecordingCatalog {
+        fn publish_promoted<'a>(
+            &'a self,
+            _promoted: &'a PromotedOutput,
+        ) -> CatalogPublishFuture<'a> {
+            Box::pin(async move {
+                self.events.lock().unwrap().push("promote".to_string());
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn executor_stops_worker_before_promoting_and_cleans_stage2_unpack_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("broker-store");
+        let shared_events = Arc::new(Mutex::new(Vec::new()));
+        let transport = Arc::new(RecordingTransport {
+            base_dir: dir.path().to_path_buf(),
+            events: Arc::clone(&shared_events),
+            last_argv: Mutex::new(Vec::new()),
+            last_env: Mutex::new(BTreeMap::new()),
+            create_symlink_escape: false,
+        });
+        let publisher = Arc::new(HostBrokerStorePublisher::new(store_root.clone(), None));
+        let executor = SandboxDaemonBuildExecutor::with_transport(
+            Arc::clone(&transport) as Arc<dyn SandboxDaemonTransport>,
+            publisher,
+        )
+        .with_catalog_publisher(Arc::new(RecordingCatalog {
+            events: Arc::clone(&shared_events),
+        }));
+
+        let out_path = "/nix/store/cccccccccccccccccccccccccccccccc-demo-1.0";
+        let drv = Derivation {
+            outputs: BTreeMap::from([(
+                "out".to_string(),
+                DrvOutput {
+                    path: out_path.to_string(),
+                    hash_algo: String::new(),
+                    hash: String::new(),
+                },
+            )]),
+            input_drvs: BTreeMap::new(),
+            input_srcs: Vec::new(),
+            platform: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "true".to_string()],
+            env: BTreeMap::from([
+                ("LD_PRELOAD".to_string(), "/evil.so".to_string()),
+                ("TAR_OPTIONS".to_string(), "--to-command=evil".to_string()),
+            ]),
+        };
+        let planned_spec = plan_ephemeral_build_spec(
+            Some(1),
+            &drv,
+            Vec::new(),
+            crate::DEFAULT_EPHEMERAL_BASE,
+            "public",
+            false,
+        );
+
+        let mut raw_tmp = tempfile::tempfile().unwrap();
+        raw_tmp.write_all(b"archive-bytes").unwrap();
+        std::io::Seek::seek(&mut raw_tmp, io::SeekFrom::Start(0)).unwrap();
+
+        let outcome = executor
+            .execute(BuildExecutionRequest {
+                drv_path: "/nix/store/dddddddddddddddddddddddddddddddd-demo.drv".to_string(),
+                drv,
+                planned_spec,
+                output_domain: "public".to_string(),
+                selector_tier: "dev".to_string(),
+                ref_nar_hashes: BTreeMap::new(),
+                raw_unpack_fd: Some(OwnedFd::from(raw_tmp)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, BuildStatus::Built);
+
+        // Verify strict lifecycle ordering: create -> start -> exec -> stop -> promote -> remove.
+        let events = shared_events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec!["create", "start", "exec", "stop", "promote", "remove"]
+        );
+
+        // Verify Stage 2 unpack used clean minimal hardcoded env and safe tar flags (M9).
+        let env = transport.last_env.lock().unwrap().clone();
+        assert!(!env.contains_key("LD_PRELOAD"));
+        assert!(!env.contains_key("TAR_OPTIONS"));
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/bin:/usr/bin"));
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/work"));
+        assert_eq!(env.get("TMPDIR").map(String::as_str), Some("/work"));
+
+        let argv = transport.last_argv.lock().unwrap().clone();
+        let script = argv.last().unwrap();
+        assert!(script.contains("--no-same-owner"));
+        assert!(script.contains("--no-same-permissions"));
+        assert!(script.contains("rm -rf /work/.aos-out/out"));
+
+        let _ = remove_path_any(&store_root);
+    }
+
+    #[tokio::test]
+    async fn executor_rejects_aos_out_symlink_replacement_under_root_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("broker-store");
+        let transport = Arc::new(RecordingTransport {
+            base_dir: dir.path().to_path_buf(),
+            events: Arc::new(Mutex::new(Vec::new())),
+            last_argv: Mutex::new(Vec::new()),
+            last_env: Mutex::new(BTreeMap::new()),
+            create_symlink_escape: true,
+        });
+        let publisher = Arc::new(HostBrokerStorePublisher::new(store_root.clone(), None));
+        let executor = SandboxDaemonBuildExecutor::with_transport(
+            Arc::clone(&transport) as Arc<dyn SandboxDaemonTransport>,
+            publisher,
+        );
+
+        let drv = Derivation {
+            outputs: BTreeMap::from([(
+                "out".to_string(),
+                DrvOutput {
+                    path: "/nix/store/11111111111111111111111111111111-escape-1.0".to_string(),
+                    hash_algo: String::new(),
+                    hash: String::new(),
+                },
+            )]),
+            input_drvs: BTreeMap::new(),
+            input_srcs: Vec::new(),
+            platform: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        let planned_spec = plan_ephemeral_build_spec(
+            Some(1),
+            &drv,
+            Vec::new(),
+            crate::DEFAULT_EPHEMERAL_BASE,
+            "public",
+            false,
+        );
+
+        let err = executor
+            .execute(BuildExecutionRequest {
+                drv_path: "/nix/store/22222222222222222222222222222222-escape.drv".to_string(),
+                drv,
+                planned_spec,
+                output_domain: "public".to_string(),
+                selector_tier: "dev".to_string(),
+                ref_nar_hashes: BTreeMap::new(),
+                raw_unpack_fd: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("symlink escape"),
+            "expected symlink escape error, got: {err}"
+        );
+        // Cleanup still stopped and removed the worker.
+        let events = transport.events.lock().unwrap().clone();
+        assert_eq!(events, vec!["create", "start", "exec", "stop", "remove"]);
     }
 }
