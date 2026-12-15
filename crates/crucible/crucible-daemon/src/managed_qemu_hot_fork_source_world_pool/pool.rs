@@ -146,6 +146,48 @@ where
             .map_err(ManagedQemuHotForkAuthenticatedAdmissionFailure::Admission)
     }
 
+    /// Admits one campaign-scoped live-captured exact source world with an
+    /// explicit authenticated fallback (for example a thin configuration artifact).
+    pub(crate) fn admit_live_exact_source(
+        &mut self,
+        key: QemuHotForkSourceWorldKey,
+        source: ProductionVmHotForkSourceWorld,
+        signals: HotCheckpointHotnessSignals,
+        fallback: HotCheckpointFallback,
+    ) -> Result<
+        HotCheckpointAdmissionCommit,
+        ManagedQemuHotForkAuthenticatedAdmissionFailure<D::Error>,
+    > {
+        let world = ManagedQemuHotForkSourceWorld::bind_authenticated_exact(key, source)
+            .map_err(ManagedQemuHotForkAuthenticatedAdmissionFailure::Binding)?;
+
+        self.admit_source(world, signals, fallback)
+            .map_err(ManagedQemuHotForkAuthenticatedAdmissionFailure::Admission)
+    }
+
+    /// Returns whether an exact complete key has an idle reusable source.
+    #[must_use]
+    pub(crate) fn is_source_available(&self, key: &QemuHotForkSourceWorldKey) -> bool {
+        self.worlds
+            .get(&manager_source_key(key))
+            .is_some_and(|world| world.key() == key && world.available())
+    }
+
+    /// Returns the number of currently retained live source worlds.
+    #[must_use]
+    pub(crate) fn retained_world_count(&self) -> usize {
+        self.worlds.len()
+    }
+
+    /// Demotes one idle retained source identified by its full reuse key.
+    pub(crate) fn demote_exact_source(
+        &mut self,
+        key: &QemuHotForkSourceWorldKey,
+        reason: HotCheckpointDemotionReason,
+    ) -> Result<HotCheckpointDemotion, ManagedQemuHotForkSourceWorldDemotionError<D::Error>> {
+        self.demote_manager_source(manager_source_key(key), reason)
+    }
+
     /// Admits one complete source after durably retaining its exact fallback.
     ///
     /// Colder victims are reauthenticated and reaped before the new source is

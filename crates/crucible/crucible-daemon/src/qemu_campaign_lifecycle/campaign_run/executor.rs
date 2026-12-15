@@ -16,27 +16,28 @@ use crate::executor_worker::{
 use crate::{
     AttemptAdmissionValidator, AttemptExecutionContext, AttemptExecutionDisposition,
     AttemptExecutionKey, AttemptExecutionModel, AttemptExecutionProduct,
-    AttemptExecutionReconciliationStep, AttemptResultPreparationError,
-    AttemptResultPreparationFailure, AttemptResultPublicationFailure, AttemptWorkerFailure,
-    CapturedAttemptCheckpoint, CheckpointCompletionOutcome, CheckpointHandoffFailure,
-    CheckpointPublicationOutcome, CheckpointResultAbortError, CheckpointResultAbortToken,
-    CheckpointResultStageOutcome, CompletionValidationFailure, ExactCheckpointStore,
-    ExactCheckpointStoreError, ExecutionCancellation, ExecutionCheckpointRequest, ExecutorCapacity,
-    ExecutorCapacityError, LocalExecutorError, LocalExecutorSupervisor, MemoryAssignmentLedger,
-    PreparedAttemptCheckpoint, PreparedAttemptWorkResult, RepositoryAttemptAdmission,
-    RepositoryAttemptWorker, RepositoryAttemptWorkerError, abort_checkpoint_result,
-    prepare_attempt_result, publish_staged_checkpoint_result,
-    reconcile_published_checkpoint_result, stage_prepared_checkpoint_result,
+    AttemptExecutionReconciliationStep, AttemptExecutionRuntimeBasis,
+    AttemptResultPreparationError, AttemptResultPreparationFailure,
+    AttemptResultPublicationFailure, AttemptWorkerFailure, CapturedAttemptCheckpoint,
+    CheckpointCompletionOutcome, CheckpointHandoffFailure, CheckpointPublicationOutcome,
+    CheckpointResultAbortError, CheckpointResultAbortToken, CheckpointResultStageOutcome,
+    CompletionValidationFailure, ExactCheckpointStore, ExactCheckpointStoreError,
+    ExecutionCancellation, ExecutionCheckpointRequest, ExecutorCapacity, ExecutorCapacityError,
+    LocalExecutorError, LocalExecutorSupervisor, MemoryAssignmentLedger, PreparedAttemptCheckpoint,
+    PreparedAttemptWorkResult, RepositoryAttemptAdmission, RepositoryAttemptWorker,
+    RepositoryAttemptWorkerError, abort_checkpoint_result, prepare_attempt_result,
+    publish_staged_checkpoint_result, reconcile_published_checkpoint_result,
+    stage_prepared_checkpoint_result,
 };
 use crucible_campaign::{
     AssignmentId, AttemptExecutionScope, AttemptResourceLimits, CampaignCodecError,
     CampaignExecutorStore, CampaignHash, CancelAttemptExecutionDisposition,
     CancelAttemptExecutionRequest, CancelAttemptExecutionResponse,
     CheckpointAttemptExecutionDisposition, CheckpointAttemptExecutionRequest,
-    CheckpointAttemptExecutionResponse, DaemonEpoch, ExecutorControlService, ExecutorRejection,
-    ExecutorResumeService, ExecutorService, ExecutorStatusService, GetAttemptExecutionDisposition,
-    GetAttemptExecutionRequest, GetAttemptExecutionResponse, ObservationId,
-    PlannerExecutionSupervisor, PlannerRequest, PurePlannerEngine,
+    CheckpointAttemptExecutionResponse, DaemonEpoch, ExecutionId, ExecutorControlService,
+    ExecutorRejection, ExecutorResumeService, ExecutorService, ExecutorStatusService,
+    GetAttemptExecutionDisposition, GetAttemptExecutionRequest, GetAttemptExecutionResponse,
+    ObservationId, PlannerExecutionSupervisor, PlannerRequest, PurePlannerEngine,
     ResumeAttemptExecutionDisposition, ResumeAttemptExecutionRequest,
     ResumeAttemptExecutionResponse, SubmitAttemptDisposition, SubmitAttemptRequest,
     SubmitAttemptResponse, SupervisedPlannerExecution,
@@ -213,6 +214,7 @@ pub(super) struct SynchronousCampaignExecutor<M> {
     assignments: BTreeMap<AssignmentId, CampaignHash>,
     completed: BTreeMap<AttemptExecutionKey, ObservationId>,
     checkpoint_capture: Option<SynchronousCheckpointCapture>,
+    next_execution_ordinal: u64,
 }
 
 type CheckpointCaptureSupervisor =
@@ -296,6 +298,7 @@ impl<M> SynchronousCampaignExecutor<M> {
             assignments: BTreeMap::new(),
             completed: BTreeMap::new(),
             checkpoint_capture: None,
+            next_execution_ordinal: 1,
         }
     }
 
@@ -512,13 +515,25 @@ where
             request.resources(),
         )
         .map_err(SynchronousCampaignExecutorError::Repository)?;
+        let ordinal = self.next_execution_ordinal;
+        self.next_execution_ordinal = self.next_execution_ordinal.saturating_add(1);
+        let derived = CampaignHash::derive(
+            "crucible.daemon.guarded-campaign-run-execution.v1",
+            &ordinal.to_be_bytes(),
+        );
+        let mut execution_bytes = [0u8; 16];
+        execution_bytes[..8].copy_from_slice(&ordinal.to_be_bytes());
+        execution_bytes[8..].copy_from_slice(&derived.as_bytes()[..8]);
+        let execution_id = ExecutionId::from_bytes(execution_bytes)
+            .map_err(SynchronousCampaignExecutorError::Protocol)?;
         let context = AttemptExecutionContext::new(
             request.resources(),
             request.retention(),
             self.cancellation.clone(),
             ExecutionCheckpointRequest::default(),
             request.retention_policy(),
-        );
+        )
+        .with_runtime_basis(AttemptExecutionRuntimeBasis::new(key, execution_id));
         let product = match self.worker.model_mut().execute(&input, &context) {
             Ok(product) => product,
             Err(failure) => {

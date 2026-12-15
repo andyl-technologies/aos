@@ -27,11 +27,9 @@ pub(crate) use source_provider::{
     QemuHotForkSourceWorldProvider, source_world_provider_sealed,
 };
 pub use traits::QemuHotForkWorldLifecycleFactory;
-#[cfg(test)]
-use traits::QemuProductionHotForkWorldLifecycleFactoryError;
 pub(crate) use traits::{
     QemuHotForkWorldLifecycleOwner, QemuHotForkWorldLifecycleStart,
-    QemuProductionHotForkWorldLifecycleFactory,
+    QemuProductionHotForkWorldLifecycleFactory, QemuProductionHotForkWorldLifecycleFactoryError,
 };
 
 #[cfg(test)]

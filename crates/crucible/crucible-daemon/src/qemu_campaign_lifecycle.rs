@@ -61,7 +61,7 @@ use crate::{
 };
 
 mod app_random_branch_replay;
-use app_random_branch_replay::app_random_branch_replay;
+pub(crate) use app_random_branch_replay::app_random_branch_replay;
 
 mod checkpoint_refusal;
 pub use checkpoint_refusal::QemuExactCheckpointRefusal;
@@ -105,10 +105,10 @@ pub use interactive_session::{
 };
 
 mod owner;
-pub(crate) use owner::QemuFreshAttemptLifecycleFactory;
 pub use owner::{
     QemuAttemptContinuation, QemuFreshAttemptLifecycle, QemuFreshAttemptLifecycleOwner,
 };
+pub(crate) use owner::{QemuDecisionPointPromotion, QemuFreshAttemptLifecycleFactory};
 
 mod remote_observation_resume;
 pub use remote_observation_resume::RemoteObservationResumeFactory;

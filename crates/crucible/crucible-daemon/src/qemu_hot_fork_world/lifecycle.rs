@@ -361,9 +361,40 @@ where
     /// Returns a lifecycle error when shutdown, reconciliation, resource
     /// release, process-loan release, or parent-source recovery fails.
     pub fn retire_source_world(
-        mut self,
+        self,
         source: ProductionVmHotForkSourceWorld,
     ) -> Result<(), LifecycleApiError> {
+        let ancestor = self.ancestor;
+        let without_ancestor = Self {
+            ancestor: None,
+            ..self
+        };
+        let parent_lease = without_ancestor.retire_descendant_and_recover_parent_lease(source)?;
+        let parent = parent_lease.into_exclusive_source().map_err(|lease| {
+            poison_source_world(&lease.source_owner());
+            drop(lease);
+            lifecycle_error("recover exclusive parent template after descendant retirement")
+        })?;
+        match ancestor {
+            Some(ancestor) => ancestor.retire_source_world(parent),
+            None => parent.retire(),
+        }
+    }
+
+    /// Retires one prepared descendant and returns its parent source lease.
+    ///
+    /// Unlike [`Self::retire_source_world`], this leaves the parent template
+    /// intact so a shared managed pool can restore the lease outside its pool
+    /// mutex without deadlocking or retiring a shared ancestor.
+    ///
+    /// # Errors
+    ///
+    /// Returns a lifecycle error when shutdown, reconciliation, resource
+    /// release, or process-loan release fails.
+    pub(crate) fn retire_descendant_and_recover_parent_lease(
+        mut self,
+        source: ProductionVmHotForkSourceWorld,
+    ) -> Result<QemuHotForkSourceWorldLease, LifecycleApiError> {
         let mut lifecycle = source
             .recover()
             .map_err(|failure| lifecycle_error(failure.to_string()))?;
@@ -405,15 +436,7 @@ where
         drop(lifecycle);
 
         drop(self.source_world);
-        let parent = self.source_lease.into_exclusive_source().map_err(|lease| {
-            poison_source_world(&lease.source_owner());
-            drop(lease);
-            lifecycle_error("recover exclusive parent template after descendant retirement")
-        })?;
-        match self.ancestor {
-            Some(ancestor) => ancestor.retire_source_world(parent),
-            None => parent.retire(),
-        }
+        Ok(self.source_lease)
     }
 
     fn quarantine(&mut self) {

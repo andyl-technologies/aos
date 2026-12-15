@@ -40,6 +40,16 @@ pub trait QemuFreshAttemptDriver {
         Ok(false)
     }
 
+    /// Returns the reached configuration when `pending` stopped at a settled
+    /// `NextChoice` decision point whose live lifecycle may be promoted as a
+    /// hot-fork anchor for sibling branches.
+    fn promotable_decision_point<'a>(
+        &self,
+        _pending: &'a Self::Pending,
+    ) -> Option<&'a Configuration> {
+        None
+    }
+
     /// Drives the lifecycle to a modeled stop without returning an accepted product.
     ///
     /// `materialization` contains the bounded event history, terminal state,
@@ -166,6 +176,7 @@ pub(crate) struct QemuFreshExecutionRunner<F, D> {
         Option<crate::automatic_finding_runner::QemuFindingReplayCaptureProducer>,
     pub(super) terminal_exact_retention:
         Option<Arc<dyn crate::automatic_finding_runner::FindingExactRetentionSource>>,
+    pub(super) pending_promotion: bool,
 }
 
 /// Stable reasons an exact finding candidate cannot be reconstructed.
@@ -198,6 +209,7 @@ impl<F, D> QemuFreshExecutionRunner<F, D> {
             driver,
             finding_replay_capture: None,
             terminal_exact_retention: None,
+            pending_promotion: false,
         }
     }
 

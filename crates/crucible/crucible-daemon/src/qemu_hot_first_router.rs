@@ -68,6 +68,7 @@ where
     }
 
     /// Selects the deepest retained hot-fork anchor matching `input`'s start configuration.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn select_deepest_anchor(
         &self,
@@ -83,29 +84,26 @@ where
         anchors.select_deepest_ancestor(lineage, target)
     }
 
-    /// Selects the retained anchor matching the exact source configuration that
-    /// `hot_fork.try_execute` checks out (`configuration` for `Discover`, `parent`
-    /// for `Branch`).
+    /// Selects the deepest retained anchor that is a prefix of the source
+    /// configuration checked out by `hot_fork.try_execute` (`configuration`
+    /// for `Discover`, `parent` for `Branch`).
+    ///
+    /// Exact matches require zero prefix replay; strict ancestors (such as a
+    /// shallower decision point or a retained post-boot template) let the
+    /// hot-fork runner replay only the remaining deterministic suffix instead
+    /// of cold-booting from genesis.
     fn select_source_anchor(
         &self,
         input: &CrucibleAttemptExecution,
         context: &AttemptExecutionContext,
     ) -> Option<HotForkAnchorSelection> {
-        let selection = self.select_deepest_anchor(input, context)?;
-        let source_config = hot_fork_source_configuration(input);
-        if selection.anchor().configuration() == source_config {
-            return Some(selection);
-        }
-        // For `Discover`, `source_config` equals `input.start().configuration()`;
-        // a strict ancestor cannot satisfy the exact source key. For `Branch`,
-        // `select_deepest_anchor` inspects `selected`, so look up `parent`.
-        if source_config == input.start().configuration() {
+        if !Self::hot_fork_eligible(input, context) {
             return None;
         }
+        let source_config = hot_fork_source_configuration(input);
         let lineage = input.lineage().id().ok()?;
         let anchors = self.anchors.as_ref()?.lock().ok()?;
-        let parent_selection = anchors.select_deepest_ancestor(lineage, source_config)?;
-        (parent_selection.anchor().configuration() == source_config).then_some(parent_selection)
+        anchors.select_deepest_ancestor(lineage, source_config)
     }
 
     /// Prunes a declined speculative anchor matching its exact retained boundary.
@@ -119,6 +117,58 @@ where
                 anchor.configuration_id(),
                 anchor.boundary(),
             );
+        }
+    }
+
+    fn try_execute_selected_anchor(
+        &mut self,
+        input: &CrucibleAttemptExecution,
+        context: &AttemptExecutionContext,
+        selected_anchor: &HotForkAnchorSelection,
+    ) -> Result<
+        Option<CrucibleExecutionOutcome>,
+        AttemptWorkerFailure<
+            QemuHotFirstExecutionRouterError<
+                QemuHotForkWorldExecutionRunnerError<F::Error, D::Error>,
+                R::Error,
+            >,
+        >,
+    >
+    where
+        D: QemuFreshAttemptDriver,
+        R: CrucibleExecutionRunner,
+    {
+        let source_config = hot_fork_source_configuration(input);
+        let is_strict_ancestor = selected_anchor.anchor().configuration() != source_config;
+        let probe_context = match selected_anchor.anchor().boundary() {
+            crate::QemuHotForkSourceWorldBoundary::ExactCheckpoint(checkpoint) => Some(
+                context
+                    .clone()
+                    .with_resume_checkpoint(Some(checkpoint))
+                    .with_hot_fork_source_configuration(
+                        is_strict_ancestor.then(|| selected_anchor.anchor().configuration_id()),
+                    ),
+            ),
+            crate::QemuHotForkSourceWorldBoundary::CanonicalGenesis if is_strict_ancestor => {
+                Some(context.clone().with_hot_fork_source_configuration(Some(
+                    selected_anchor.anchor().configuration_id(),
+                )))
+            }
+            crate::QemuHotForkSourceWorldBoundary::CanonicalGenesis => None,
+        };
+        let Some(anchor_context) = probe_context else {
+            return Ok(None);
+        };
+        match self
+            .hot_fork
+            .try_execute(input, &anchor_context)
+            .map_err(|failure| failure.map(QemuHotFirstExecutionRouterError::HotFork))?
+        {
+            QemuHotForkWorldExecutionAttempt::Declined => {
+                self.prune_stale_anchor(selected_anchor.anchor());
+                Ok(None)
+            }
+            QemuHotForkWorldExecutionAttempt::Executed(outcome) => Ok(Some(outcome)),
         }
     }
 
@@ -193,24 +243,16 @@ where
         if Self::hot_fork_eligible(input, context) {
             // Preserve explicitly demanded exact checkpoints untouched; only bind
             // a retained catalog anchor when the attempt did not pin one.
+            let mut initial_anchor_selected = false;
             if context.resume_checkpoint().is_none()
                 && let Some(selected_anchor) = self.select_source_anchor(input, context)
-                && let crate::QemuHotForkSourceWorldBoundary::ExactCheckpoint(checkpoint) =
-                    selected_anchor.anchor().boundary()
             {
-                let anchor_context = context.clone().with_resume_checkpoint(Some(checkpoint));
-                match self
-                    .hot_fork
-                    .try_execute(input, &anchor_context)
-                    .map_err(|failure| failure.map(QemuHotFirstExecutionRouterError::HotFork))?
+                initial_anchor_selected = true;
+                if let Some(outcome) =
+                    self.try_execute_selected_anchor(input, context, &selected_anchor)?
                 {
-                    QemuHotForkWorldExecutionAttempt::Declined => {
-                        self.prune_stale_anchor(selected_anchor.anchor());
-                    }
-                    QemuHotForkWorldExecutionAttempt::Executed(outcome) => {
-                        self.pending = Some(QemuHotFirstPendingRoute::HotFork);
-                        return Ok(outcome);
-                    }
+                    self.pending = Some(QemuHotFirstPendingRoute::HotFork);
+                    return Ok(outcome);
                 }
             }
 
@@ -219,7 +261,21 @@ where
                 .try_execute(input, context)
                 .map_err(|failure| failure.map(QemuHotFirstExecutionRouterError::HotFork))?
             {
-                QemuHotForkWorldExecutionAttempt::Declined => {}
+                QemuHotForkWorldExecutionAttempt::Declined => {
+                    // A demand-side provider (such as campaign-scoped post-boot
+                    // template capture) may have just registered a strict-ancestor
+                    // anchor while declining the exact key; re-probe once so this
+                    // attempt immediately uses the newly retained template.
+                    if !initial_anchor_selected
+                        && context.resume_checkpoint().is_none()
+                        && let Some(selected_anchor) = self.select_source_anchor(input, context)
+                        && let Some(outcome) =
+                            self.try_execute_selected_anchor(input, context, &selected_anchor)?
+                    {
+                        self.pending = Some(QemuHotFirstPendingRoute::HotFork);
+                        return Ok(outcome);
+                    }
+                }
                 QemuHotForkWorldExecutionAttempt::Executed(outcome) => {
                     self.pending = Some(QemuHotFirstPendingRoute::HotFork);
                     return Ok(outcome);

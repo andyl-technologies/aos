@@ -1482,4 +1482,75 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn standalone_search_unprivileged_deployment_handles_exploration_fallback_without_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::TempDir::new()?;
+        let artifact_dir = temp.path().join("artifacts");
+        std::fs::create_dir_all(&artifact_dir)?;
+
+        let deployment = resolve_cli_attempt_deployment(None, &artifact_dir)?;
+        assert!(matches!(
+            deployment.host,
+            crucible_daemon::QemuAttemptHostConfig::Unprivileged(_)
+        ));
+
+        let node = crucible_engine::WorldNode {
+            id: crucible_engine::NodeId {
+                name: String::from("node-0"),
+            },
+            arch: crucible_engine::VmArchitecture::X86_64,
+            memory_mib: 256,
+            cmdline: String::from("console=ttyS0"),
+            kernel: None,
+            initrd: None,
+            root_image: None,
+            smp_vcpus: crucible_engine::NodeTemplate::DEFAULT_SMP_VCPUS,
+            ready_point: crucible_engine::ReadyPoint::AgentSignal,
+            white_box: crucible_engine::WhiteBoxPolicy::Enabled,
+        };
+        let world = crucible_engine::World::from_nodes(vec![node])?;
+        let scenario = crucible_engine::ScenarioDefForm::from_components(
+            &world,
+            &crucible_engine::Plan::empty(),
+            &crucible_engine::Properties::empty(),
+            crucible_engine::Seed::from_u64(0x5ea1_c401),
+        )?;
+        let lifecycle = crucible_daemon::ProductionVmLifecycleConfig::new(
+            temp.path().join("missing-qemu-system-x86_64"),
+            temp.path().join("missing-libcrucible_plugin.so"),
+            temp.path().join("missing-kernel"),
+            temp.path().join("missing-root.ext4"),
+            deployment.run_state_root.clone(),
+        )
+        .with_run_ceiling_ticks(1_000_000)
+        .with_quantum_budget(8);
+        let exploration = GuardedCampaignExploration::new(
+            4,
+            Some(2),
+            true,
+            GuardedCampaignExplorationStrategy::BreadthFirst,
+        )?;
+        let request = GuardedDefaultCampaignRunRequest::new(
+            scenario.clone(),
+            scenario.scenario_def().seed(),
+            env!("CARGO_PKG_VERSION"),
+            content_address_bytes(b"test-unprivileged-search-qemu"),
+            lifecycle,
+            deployment.host,
+            deployment.resources,
+        )
+        .with_exploration(exploration);
+
+        // Unauthenticated dummy QEMU paths fall back cleanly to the fresh runner
+        // (never panicking or requiring root/cgroups) and surface the missing binary error.
+        let error = run_guarded_default_campaign(request)
+            .expect_err("missing dummy QEMU binary must fail cleanly");
+        assert!(matches!(
+            error,
+            crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunError::Supervisor(_)
+        ));
+        Ok(())
+    }
 }

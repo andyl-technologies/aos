@@ -259,6 +259,16 @@ impl QemuFreshPendingObservation {
         ))
     }
 
+    pub(super) fn promotable_decision_point(&self) -> Option<&crucible_engine::Configuration> {
+        let reached_choice = matches!(
+            &self.stop,
+            ModeledStop::Reached(stop) | ModeledStop::BoundedPrimaryReached { stop, .. }
+                if stop.accepts_next_choice()
+        );
+        (reached_choice && !self.discoveries.is_empty() && self.preselection.is_none())
+            .then_some(&self.configuration)
+    }
+
     pub(super) fn has_terminal_assertion_failure(
         &self,
     ) -> Result<bool, QemuFreshModeledDriverError> {

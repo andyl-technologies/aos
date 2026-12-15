@@ -324,6 +324,23 @@ impl HotForkAnchorCatalog {
         self.anchors.is_empty()
     }
 
+    /// Returns the registered anchor root for `(lineage, scenario, configuration)`, if any.
+    #[must_use]
+    pub fn get(
+        &self,
+        lineage: CampaignLineageId,
+        scenario: ContentHash,
+        configuration: ContentHash,
+    ) -> Option<&HotForkAnchorRoot> {
+        self.anchors
+            .get(&HotForkAnchorKey::new(lineage, scenario, configuration))
+    }
+
+    /// Removes every registered anchor root from the catalog.
+    pub fn clear(&mut self) {
+        self.anchors.clear();
+    }
+
     /// Selects the deepest retained ancestor anchor whose schedule is a prefix of `target`.
     ///
     /// Walks prefix lengths from `target.schedule.len()` down to `0` (genesis),

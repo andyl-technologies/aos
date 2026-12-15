@@ -957,3 +957,352 @@ fn router_selects_parent_anchor_for_branch_even_when_selected_anchor_exists() {
         .expect("branch probes parent anchor checkpoint");
     assert_eq!(*seen.lock().expect("seen"), vec![Some(cp_parent), None]);
 }
+
+#[test]
+fn router_selects_strict_ancestor_anchor_and_passes_source_configuration_override() {
+    let (base_input, result) = test_execution_input();
+    let lineage = base_input.lineage().id().expect("lineage id");
+    let node_ids = base_input
+        .scenario()
+        .world()
+        .vm_nodes()
+        .iter()
+        .map(|vm| vm.id.clone())
+        .collect::<Vec<_>>();
+    let post_boot_ancestor = base_input.start().configuration().clone();
+    let first_decision = crucible_engine::Decision::RngDraw(crucible_engine::RngDecision::ordinal(
+        crucible_engine::RngStreamId::from_name("router-strict-ancestor"),
+        0,
+        1,
+    ));
+    let second_decision =
+        crucible_engine::Decision::RngDraw(crucible_engine::RngDecision::ordinal(
+            crucible_engine::RngStreamId::from_name("router-strict-ancestor"),
+            1,
+            2,
+        ));
+    let parent = crucible_engine::Configuration {
+        def: post_boot_ancestor.def.clone(),
+        schedule: crucible_engine::Schedule::from_decisions(vec![first_decision.clone()]),
+    };
+    let selected = crucible_engine::Configuration {
+        def: post_boot_ancestor.def.clone(),
+        schedule: crucible_engine::Schedule::from_decisions(vec![first_decision, second_decision]),
+    };
+
+    let domain = crucible_campaign::ChoiceDomain::Boolean(
+        crucible_campaign::BooleanDomain::new(1).expect("boolean domain"),
+    );
+    let declaration = crucible_campaign::SelectableDeclaration::new(
+        "router-strict-ancestor",
+        crucible_campaign::ChoiceSource::Scheduler {
+            producer: String::from("router-test"),
+        },
+        domain.clone(),
+        crucible_campaign::ChoiceValue::Boolean(false),
+        crucible_campaign::ChoiceClassContext::new(std::collections::BTreeSet::new())
+            .expect("choice class"),
+        std::collections::BTreeSet::new(),
+        true,
+    )
+    .expect("declaration");
+    let repository = crucible_campaign::CampaignRepository::new(
+        Arc::new(crucible_store::content_store::MemoryBlobBackend::new(
+            "router-strict-ancestor-test",
+            4 * 1024 * 1024,
+        )),
+        Arc::new(crucible_store::content_store::MemoryRefBackend::new()),
+    );
+    repository
+        .publish_choice_domain(&domain)
+        .expect("publish domain");
+    repository
+        .publish_selectable(&declaration)
+        .expect("publish selectable");
+    let opportunity = crucible_campaign::ChoiceOpportunity::new(
+        base_input.lineage().scenario(),
+        &declaration,
+        &domain,
+        crucible_campaign::ChoiceCoordinate {
+            scheduler: crucible_campaign::CampaignHash::derive("router-sched", b"s"),
+            producer: crucible_campaign::CampaignHash::derive("router-prod", b"s"),
+        },
+        "router-strict-ancestor",
+        None,
+    )
+    .expect("opportunity");
+    repository
+        .publish_choice_opportunity(&opportunity)
+        .expect("publish opportunity");
+    let parent_id = crucible_campaign::ConfigurationId::from_hash(
+        crucible_campaign::CampaignHash::from_bytes(parent.id().bytes),
+    );
+    let selection = crucible_campaign::Selection::new_campaign_branch(
+        &opportunity,
+        &domain,
+        crucible_campaign::ChoiceValue::Boolean(true),
+        opportunity.branch_point_id(parent_id),
+    )
+    .expect("selection");
+    repository
+        .publish_selection(&selection)
+        .expect("publish selection");
+    let resolved = repository
+        .resolve_selection(selection.id().expect("selection id"))
+        .expect("resolved selection");
+    let branch_input = CrucibleAttemptExecution::from_test_parts(
+        base_input.lineage().clone(),
+        base_input.scenario().clone(),
+        base_input.attempt().clone(),
+        base_input.path().clone(),
+        CrucibleResolvedAttemptStart::Branch {
+            parent: parent.clone(),
+            selection: Box::new(resolved),
+            selected: selected.clone(),
+        },
+    );
+
+    // Register ONLY the strict ancestor (e.g. post-boot template), not `parent`.
+    let cp_ancestor = test_checkpoint(0x95);
+    let catalog = Arc::new(Mutex::new(HotForkAnchorCatalog::new()));
+    catalog.lock().expect("catalog").register(
+        crate::qemu_hot_fork_world::HotForkAnchorRoot::new(
+            lineage,
+            post_boot_ancestor.clone(),
+            crate::qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary::ExactCheckpoint(
+                cp_ancestor,
+            ),
+            crate::vm_lifecycle::StateRootV0::from_hash(ContentHash::from_bytes(b"post-boot")),
+            node_ids,
+        )
+        .expect("ancestor anchor"),
+    );
+
+    struct RecordingStrictAncestorFactory {
+        expected_cp: ExactCheckpointId,
+        expected_source: ContentHash,
+        started_config: crucible_engine::Configuration,
+        seen: Arc<Mutex<Vec<(Option<ExactCheckpointId>, Option<ContentHash>)>>>,
+        reconciliations: Arc<AtomicUsize>,
+    }
+
+    impl QemuHotForkWorldLifecycleFactory for RecordingStrictAncestorFactory {
+        type Lifecycle = StubHotForkLifecycle;
+        type Error = Infallible;
+
+        fn try_start(
+            &mut self,
+            _input: &CrucibleAttemptExecution,
+            context: &AttemptExecutionContext,
+        ) -> Result<
+            QemuHotForkWorldLifecycleStart<Self::Lifecycle>,
+            AttemptWorkerFailure<Self::Error>,
+        > {
+            self.seen.lock().expect("seen").push((
+                context.resume_checkpoint(),
+                context.hot_fork_source_configuration(),
+            ));
+            if context.resume_checkpoint() == Some(self.expected_cp)
+                && context.hot_fork_source_configuration() == Some(self.expected_source)
+            {
+                Ok(QemuHotForkWorldLifecycleStart::Started(
+                    StubHotForkLifecycle {
+                        runtime_basis: context.runtime_basis().expect("runtime basis"),
+                        configuration: self.started_config.clone(),
+                        reconciliations: Arc::clone(&self.reconciliations),
+                    },
+                ))
+            } else {
+                Ok(QemuHotForkWorldLifecycleStart::Declined)
+            }
+        }
+
+        fn recover(&mut self, _lifecycle: Self::Lifecycle) -> Result<(), Self::Lifecycle> {
+            Ok(())
+        }
+
+        fn quarantine(&mut self, _lifecycle: Self::Lifecycle) {}
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let mut router = QemuHotFirstExecutionRouter::new(
+        QemuHotForkWorldExecutionRunner::new(
+            RecordingStrictAncestorFactory {
+                expected_cp: cp_ancestor,
+                expected_source: post_boot_ancestor.id(),
+                started_config: selected,
+                seen: Arc::clone(&seen),
+                reconciliations: Arc::new(AtomicUsize::new(0)),
+            },
+            StubDriver {
+                result: result.clone(),
+            },
+        ),
+        StubFallbackRunner {
+            result,
+            calls: Arc::clone(&fallback_calls),
+            reconciliations: Arc::new(AtomicUsize::new(0)),
+        },
+    )
+    .with_anchor_catalog(Arc::clone(&catalog));
+
+    let ctx = test_context(&branch_input, 0x96);
+    let outcome = router
+        .execute(&branch_input, &ctx)
+        .expect("branch hot-forks from strict ancestor");
+    assert_eq!(
+        outcome.materialization(),
+        CrucibleMaterializationTier::HotFork
+    );
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        vec![(Some(cp_ancestor), Some(post_boot_ancestor.id()))]
+    );
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn router_reprobes_catalog_when_demand_provider_registers_strict_ancestor_anchor() {
+    let (base_input, result) = test_execution_input();
+    let lineage = base_input.lineage().id().expect("lineage id");
+    let node_ids = base_input
+        .scenario()
+        .world()
+        .vm_nodes()
+        .iter()
+        .map(|vm| vm.id.clone())
+        .collect::<Vec<_>>();
+    let post_boot_ancestor = base_input.start().configuration().clone();
+    let parent_decision =
+        crucible_engine::Decision::RngDraw(crucible_engine::RngDecision::ordinal(
+            crucible_engine::RngStreamId::from_name("router-demand-reprobe"),
+            0,
+            1,
+        ));
+    let parent = crucible_engine::Configuration {
+        def: post_boot_ancestor.def.clone(),
+        schedule: crucible_engine::Schedule::from_decisions(vec![parent_decision]),
+    };
+    let discover_input = CrucibleAttemptExecution::from_test_parts(
+        base_input.lineage().clone(),
+        base_input.scenario().clone(),
+        base_input.attempt().clone(),
+        base_input.path().clone(),
+        CrucibleResolvedAttemptStart::Discover {
+            configuration: parent.clone(),
+        },
+    );
+
+    let cp_post_boot = test_checkpoint(0x97);
+    let catalog = Arc::new(Mutex::new(HotForkAnchorCatalog::new()));
+
+    struct DemandPostBootFactory {
+        lineage: crucible_campaign::CampaignLineageId,
+        post_boot_config: crucible_engine::Configuration,
+        post_boot_cp: ExactCheckpointId,
+        started_config: crucible_engine::Configuration,
+        node_ids: Vec<crucible_engine::NodeId>,
+        catalog: Arc<Mutex<HotForkAnchorCatalog>>,
+        seen: Arc<Mutex<Vec<(Option<ExactCheckpointId>, Option<ContentHash>)>>>,
+        reconciliations: Arc<AtomicUsize>,
+    }
+
+    impl QemuHotForkWorldLifecycleFactory for DemandPostBootFactory {
+        type Lifecycle = StubHotForkLifecycle;
+        type Error = Infallible;
+
+        fn try_start(
+            &mut self,
+            _input: &CrucibleAttemptExecution,
+            context: &AttemptExecutionContext,
+        ) -> Result<
+            QemuHotForkWorldLifecycleStart<Self::Lifecycle>,
+            AttemptWorkerFailure<Self::Error>,
+        > {
+            self.seen.lock().expect("seen").push((
+                context.resume_checkpoint(),
+                context.hot_fork_source_configuration(),
+            ));
+            if context.resume_checkpoint().is_none() {
+                // Simulate one-shot post-boot capture registering a strict-ancestor anchor.
+                self.catalog.lock().expect("catalog").register(
+                    crate::qemu_hot_fork_world::HotForkAnchorRoot::new(
+                        self.lineage,
+                        self.post_boot_config.clone(),
+                        crate::qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary::ExactCheckpoint(
+                            self.post_boot_cp,
+                        ),
+                        crate::vm_lifecycle::StateRootV0::from_hash(ContentHash::from_bytes(
+                            b"demand-post-boot",
+                        )),
+                        self.node_ids.clone(),
+                    )
+                    .expect("post-boot anchor"),
+                );
+                return Ok(QemuHotForkWorldLifecycleStart::Declined);
+            }
+            if context.resume_checkpoint() == Some(self.post_boot_cp)
+                && context.hot_fork_source_configuration() == Some(self.post_boot_config.id())
+            {
+                return Ok(QemuHotForkWorldLifecycleStart::Started(
+                    StubHotForkLifecycle {
+                        runtime_basis: context.runtime_basis().expect("runtime basis"),
+                        configuration: self.started_config.clone(),
+                        reconciliations: Arc::clone(&self.reconciliations),
+                    },
+                ));
+            }
+            Ok(QemuHotForkWorldLifecycleStart::Declined)
+        }
+
+        fn recover(&mut self, _lifecycle: Self::Lifecycle) -> Result<(), Self::Lifecycle> {
+            Ok(())
+        }
+
+        fn quarantine(&mut self, _lifecycle: Self::Lifecycle) {}
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let mut router = QemuHotFirstExecutionRouter::new(
+        QemuHotForkWorldExecutionRunner::new(
+            DemandPostBootFactory {
+                lineage,
+                post_boot_config: post_boot_ancestor.clone(),
+                post_boot_cp: cp_post_boot,
+                started_config: parent,
+                node_ids,
+                catalog: Arc::clone(&catalog),
+                seen: Arc::clone(&seen),
+                reconciliations: Arc::new(AtomicUsize::new(0)),
+            },
+            StubDriver {
+                result: result.clone(),
+            },
+        ),
+        StubFallbackRunner {
+            result,
+            calls: Arc::clone(&fallback_calls),
+            reconciliations: Arc::new(AtomicUsize::new(0)),
+        },
+    )
+    .with_anchor_catalog(Arc::clone(&catalog));
+
+    let ctx = test_context(&discover_input, 0x98);
+    let outcome = router
+        .execute(&discover_input, &ctx)
+        .expect("reprobe hits freshly registered post-boot anchor");
+    assert_eq!(
+        outcome.materialization(),
+        CrucibleMaterializationTier::HotFork
+    );
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        vec![
+            (None, None),
+            (Some(cp_post_boot), Some(post_boot_ancestor.id())),
+        ]
+    );
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+}

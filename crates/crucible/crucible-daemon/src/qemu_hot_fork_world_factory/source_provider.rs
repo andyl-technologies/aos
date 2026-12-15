@@ -113,13 +113,16 @@ impl QemuHotForkSourceWorldKey {
         if runtime_basis.key().lineage() != lineage {
             return Err(QemuHotForkSourceWorldKeyError::RuntimeLineageMismatch);
         }
-        let configuration = match input.start() {
+        let default_configuration = match input.start() {
             crate::CrucibleResolvedAttemptStart::Discover { configuration } => configuration.id(),
             crate::CrucibleResolvedAttemptStart::Branch { parent, .. } => parent.id(),
             crate::CrucibleResolvedAttemptStart::AfterAttempt { .. } => {
                 input.start().configuration().id()
             }
         };
+        let configuration = context
+            .hot_fork_source_configuration()
+            .unwrap_or(default_configuration);
         let scenario = input.scenario().scenario_def().id();
         let profile = ExecutorCompatibilityProfile::from_lineage(input.lineage());
         Ok(match context.resume_checkpoint() {

@@ -76,6 +76,31 @@ impl<L> QemuObservedFreshAttemptLifecycle<L> {
     pub(crate) fn into_recovery_parts(self) -> (L, Vec<NodeId>, QemuAttemptExecutionEvidence) {
         (self.lifecycle, self.fingerprint_nodes, self.evidence)
     }
+
+    pub(crate) fn take_staged_terminal_fingerprints(&mut self) -> Option<Vec<FingerprintSample>> {
+        self.staged_terminal_fingerprints.take()
+    }
+
+    pub(crate) fn restore_staged_terminal_fingerprints(
+        &mut self,
+        samples: Option<Vec<FingerprintSample>>,
+    ) {
+        self.staged_terminal_fingerprints = samples;
+    }
+
+    /// Completes retained evidence when a settled lifecycle is promoted into a
+    /// hot-fork source world instead of calling [`QemuFreshAttemptLifecycleOwner::shutdown`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] if recording the completed evidence snapshot fails.
+    pub(crate) fn complete_evidence_for_promotion(
+        evidence: &QemuAttemptExecutionEvidence,
+        resolved_effect_trace: Option<Vec<u8>>,
+        terminal_fingerprints: Option<Vec<FingerprintSample>>,
+    ) -> Result<(), SchedulerError> {
+        evidence.complete(&[], resolved_effect_trace, terminal_fingerprints)
+    }
 }
 
 impl<L> QemuFreshAttemptLifecycleOwner for QemuObservedFreshAttemptLifecycle<L>
@@ -271,6 +296,11 @@ impl<F> QemuObservedFreshAttemptLifecycleFactory<F> {
     /// Returns the wrapped factory for tier-specific forwarding.
     pub(crate) fn inner_mut(&mut self) -> &mut F {
         &mut self.inner
+    }
+
+    /// Returns the shared process-local evidence owner for prefix seeding.
+    pub(crate) const fn evidence(&self) -> &QemuAttemptExecutionEvidence {
+        &self.evidence
     }
 
     /// Resets the worker evidence and derives the canonical VM-node sample set.
@@ -472,6 +502,45 @@ where
             .start_fresh_lifecycle(scenario, source, start, signal_fault_replay, context)
             .map_err(map_observed_inner_failure)?;
         Ok(self.observe(lifecycle, fingerprint_nodes))
+    }
+
+    fn try_promote_decision_point(
+        &mut self,
+        mut lifecycle: Self::Lifecycle,
+        input: &crate::CrucibleAttemptExecution,
+        context: &AttemptExecutionContext,
+        configuration: &Configuration,
+    ) -> Result<super::QemuDecisionPointPromotion<Self::Lifecycle>, SchedulerError> {
+        let resolved_effect_trace = lifecycle.lifecycle().resolved_effect_trace()?;
+        let terminal_fingerprints = lifecycle.take_staged_terminal_fingerprints();
+        let (inner, fingerprint_nodes, evidence) = lifecycle.into_recovery_parts();
+        match self
+            .inner
+            .try_promote_decision_point(inner, input, context, configuration)?
+        {
+            super::QemuDecisionPointPromotion::Promoted => {
+                QemuObservedFreshAttemptLifecycle::<F::Lifecycle>::complete_evidence_for_promotion(
+                    &evidence,
+                    resolved_effect_trace,
+                    terminal_fingerprints,
+                )?;
+                Ok(super::QemuDecisionPointPromotion::Promoted)
+            }
+            super::QemuDecisionPointPromotion::Declined(inner) => {
+                let mut observed =
+                    QemuObservedFreshAttemptLifecycle::new(inner, fingerprint_nodes, evidence);
+                observed.restore_staged_terminal_fingerprints(terminal_fingerprints);
+                Ok(super::QemuDecisionPointPromotion::Declined(observed))
+            }
+        }
+    }
+
+    fn reconcile_promoted_decision_point(&mut self, disposition: AttemptExecutionDisposition) {
+        self.inner.reconcile_promoted_decision_point(disposition);
+    }
+
+    fn quarantine_promoted_decision_point(&mut self) {
+        self.inner.quarantine_promoted_decision_point();
     }
 }
 

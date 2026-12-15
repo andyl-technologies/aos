@@ -14,7 +14,7 @@ type AppRandomBranchReplay = (
     BTreeMap<NodeId, AppRandomBranchPlan>,
 );
 
-pub(super) fn app_random_branch_replay(
+pub(crate) fn app_random_branch_replay(
     target: &Configuration,
 ) -> Result<AppRandomBranchReplay, String> {
     let decisions = target.schedule.decisions();

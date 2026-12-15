@@ -250,6 +250,27 @@ impl ManagedQemuHotForkSourceWorld {
             None => Err(Box::new(self)),
         }
     }
+
+    /// Returns the measured resource profile of this retained source world.
+    #[must_use]
+    pub(crate) const fn resources(&self) -> HotCheckpointResourceProfile {
+        self.resources
+    }
+
+    /// Constructs an invalidated placeholder after an irreversible descendant
+    /// retirement failure has already quarantined its source processes.
+    pub(crate) const fn empty_invalidated_for_demotion(
+        key: QemuHotForkSourceWorldKey,
+        resources: HotCheckpointResourceProfile,
+    ) -> Self {
+        Self {
+            key,
+            resources,
+            source: None,
+            leased_source: None,
+            invalidated: true,
+        }
+    }
 }
 
 /// Failed source-world key binding retaining the prepared source.
@@ -692,6 +713,52 @@ where
             .map_err(SharedManagedQemuHotForkExactAdmissionFailure::Admission)
     }
 
+    pub(crate) fn admit_live_exact_source(
+        &self,
+        key: QemuHotForkSourceWorldKey,
+        source: ProductionVmHotForkSourceWorld,
+        signals: HotCheckpointHotnessSignals,
+        fallback: HotCheckpointFallback,
+    ) -> Result<HotCheckpointAdmissionCommit, SharedManagedQemuHotForkExactAdmissionFailure<D::Error>>
+    {
+        let mut pool = match self.pool.lock() {
+            Ok(pool) => pool,
+            Err(_error) => {
+                let mut source_world = source;
+                source_world.poison();
+                drop(source_world);
+                return Err(SharedManagedQemuHotForkExactAdmissionFailure::Poisoned);
+            }
+        };
+        pool.admit_live_exact_source(key, source, signals, fallback)
+            .map_err(SharedManagedQemuHotForkExactAdmissionFailure::Admission)
+    }
+
+    pub(crate) fn is_source_available(&self, key: &QemuHotForkSourceWorldKey) -> bool {
+        self.pool
+            .lock()
+            .is_ok_and(|pool| pool.is_source_available(key))
+    }
+
+    pub(crate) fn retained_world_count(&self) -> usize {
+        self.pool
+            .lock()
+            .map_or(0, |pool| pool.retained_world_count())
+    }
+
+    pub(crate) fn demote_exact_source(
+        &self,
+        key: &QemuHotForkSourceWorldKey,
+        reason: crate::HotCheckpointDemotionReason,
+    ) -> Result<HotCheckpointDemotion, SharedManagedQemuHotForkSourceWorldDemotionError<D::Error>>
+    {
+        self.pool
+            .lock()
+            .map_err(|_error| SharedManagedQemuHotForkSourceWorldDemotionError::Poisoned)?
+            .demote_exact_source(key, reason)
+            .map_err(SharedManagedQemuHotForkSourceWorldDemotionError::Demotion)
+    }
+
     pub(crate) fn retain_cold_fallback(
         &self,
         key: HotCheckpointPoolKey,
@@ -753,6 +820,14 @@ where
 pub(crate) enum SharedManagedQemuHotForkExactAdmissionFailure<E> {
     Poisoned,
     Admission(ManagedQemuHotForkAuthenticatedAdmissionFailure<E>),
+}
+
+#[derive(Debug, Error)]
+pub(crate) enum SharedManagedQemuHotForkSourceWorldDemotionError<E> {
+    #[error("shared source-world pool lock is poisoned")]
+    Poisoned,
+    #[error("demote retained hot-fork source world")]
+    Demotion(#[source] ManagedQemuHotForkSourceWorldDemotionError<E>),
 }
 
 #[derive(Debug, Error)]

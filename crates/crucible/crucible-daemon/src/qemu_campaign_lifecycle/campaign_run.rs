@@ -68,6 +68,7 @@ mod executor;
 mod exploration;
 mod finding_export;
 mod formal_guidance;
+mod hot_fork;
 mod oracle;
 mod replay_closure;
 mod request;
@@ -158,10 +159,7 @@ type DefaultExecutorServiceError<E> =
 type DefaultSupervisorError<E> =
     CampaignSupervisorError<DefaultPlannerServiceError, DefaultExecutorServiceError<E>>;
 
-type GuardedDefaultCampaignMainRunnerError = QemuFreshExecutionRunnerError<
-    QemuObservedFreshAttemptLifecycleFactoryError<QemuAttemptProductionVmLifecycleError>,
-    QemuFreshModeledDriverError,
->;
+pub use hot_fork::GuardedDefaultCampaignMainRunnerError;
 type GuardedDefaultCampaignReplayRunnerError = QemuFreshExecutionRunnerError<
     QemuObservedFreshAttemptLifecycleFactoryError<QemuAttemptProductionVmLifecycleError>,
     QemuFreshModeledDriverError,

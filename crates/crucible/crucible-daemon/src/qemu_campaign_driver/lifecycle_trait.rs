@@ -433,6 +433,13 @@ impl QemuFreshAttemptDriver for QemuFreshModeledDriver {
         pending.has_terminal_assertion_failure()
     }
 
+    fn promotable_decision_point<'a>(
+        &self,
+        pending: &'a Self::Pending,
+    ) -> Option<&'a crucible_engine::Configuration> {
+        pending.promotable_decision_point()
+    }
+
     fn drive(
         &mut self,
         lifecycle: &mut QemuFreshAttemptLifecycle<'_>,
@@ -502,6 +509,13 @@ impl QemuFreshAttemptDriver for QemuFreshSupplementalModeledDriver {
 
     fn has_terminal_assertion_failure(&self, pending: &Self::Pending) -> Result<bool, Self::Error> {
         pending.has_terminal_assertion_failure()
+    }
+
+    fn promotable_decision_point<'a>(
+        &self,
+        pending: &'a Self::Pending,
+    ) -> Option<&'a crucible_engine::Configuration> {
+        pending.promotable_decision_point()
     }
 
     fn drive(
