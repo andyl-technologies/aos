@@ -51,7 +51,11 @@ The CLI validates the current evidence schema and its scenario, node,
 configuration, and white-box bindings before search. The packaged-QEMU route
 retains the exact source in the guarded campaign finding-oracle proof.
 
-Search is currently local. `--daemon` search is rejected.
+Search is currently local (`--daemon` search is rejected) and runs strictly
+non-root by default without a provisioned campaign deployment. Use the
+first-class guest asset flags (`--kernel`, `--root-image`, `--node-root-image`,
+etc.) to override boot images; see
+[Execution isolation](running.md#execution-isolation-non-root-default-vs-opt-in-guarded).
 
 ## Coverage-guided fuzzing
 
@@ -88,7 +92,56 @@ The built-in fault campaign also has a deterministic proof path used by the
 repository gates. It is useful as a workflow smoke test, not as evidence that a
 user family exercises every live-QEMU exploration path.
 
-Fuzzing is currently local. `--daemon` fuzz is rejected.
+Fuzzing is currently local (`--daemon` fuzz is rejected), runs strictly
+non-root by default, and accepts the first-class guest asset flags.
+
+## Semantic deduplication and formal oracles
+
+When a workload oracle speaking `crucible.formal-oracle.v1` advertises
+`"supports_guidance": true` (such as `bin/spatial-pacing-oracle` or a custom
+oracle built with the `Crucible.Workload` SDK), it emits deterministic
+exploration metadata on every accepted step:
+
+- **`abstract_state_key`** — a canonical summary of the workload's abstract
+  state (for example link state, inflight bucket, queue depths, and fault
+  status);
+- **`margins`** — signed headroom to each proven invariant boundary;
+- **`fork_interest`** — deterministic priority, tags, and recommended fork
+  anchors near invariant cliffs; and
+- **`adversarial_seeds`** — queryable observation prefixes that drive the
+  workload straight onto high-interest boundaries.
+
+Use `--abstract-dedup <soft|hard>` (default `soft`) to control how guided
+exploration reacts when a branch revisits a previously seen
+`abstract_state_key`:
+
+- **`soft` (default)** — deprioritizes branches whose abstract state key has
+  already been visited without pruning concrete states. Choose `soft` when
+  completeness matters, because two distinct concrete implementation bugs can
+  collapse onto the same abstract key.
+- **`hard`** — prunes branches whose abstract state key has already been
+  visited. Choose `hard` to maximize abstract state-space coverage within a
+  tight exploration budget, accepting that distinct concrete states sharing one
+  abstract key may be skipped.
+
+```sh
+./result/bin/crucible \
+  --seed 0x2a \
+  run scenario.toml \
+  --workload-oracle ./result/bin/spatial-pacing-oracle \
+  --oracle-mode observe \
+  --abstract-dedup soft
+```
+
+Live formal oracle flags (`--formal-model`, `--workload-oracle`,
+`--trace-profile`, `--trace-enable`, `--trace-disable`, `--oracle-mode`,
+`--oracle-encoding`, and `--abstract-dedup`) are accepted on local `run`,
+`replay`, `debug`, `campaign replay`, and `campaign debug` invocations. To
+audit a completed campaign DAG, `Fat == Thin` tape equivalence, and `CRUCOBJE`
+content-store closure offline with zero host provisioning, run
+`crucible-model diff-campaign <MANIFEST_OR_DIR | ->`. See
+[Formal verification](formal-verification.md) and
+[Formal oracle options](reference-cli.md#formal-oracle-options).
 
 ## Findings and triage
 

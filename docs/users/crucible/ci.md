@@ -21,10 +21,15 @@ Run these commands from the repository root in `nix develop` or its direnv
 environment. `--release` selects ordinary derivations and requests no shared
 compiler-cache mounts. Daemon-wide static mounts can remain visible; use a
 separate builder if qualification requires a cache-free sandbox.
-Provision the [guarded host resources](campaigns-host.md#start-the-single-host-owner)
-before running `selftest` or a scenario, and set `CRUCIBLE_CAMPAIGN_DEPLOYMENT` to the
-owner-only deployment file and `CRUCIBLE_RUN_STATE_ROOT` to a durable writable
-directory. The deployment must admit the example's 100,000 execution quanta.
+`selftest` and scenario runs execute strictly non-root by default with zero
+host provisioning (defaulting `run_state_root` to `<artifact-dir>/run-state`
+and auto-resolving a disk-backed attempt root; set `CRUCIBLE_LOCAL_ATTEMPT_ROOT`
+only if the runner workspace is on `tmpfs`). On shared or multi-tenant builders
+that require kernel-enforced cross-UID separation and ext4 project quotas, opt
+into [guarded host containment](campaigns-host.md#start-the-single-host-owner)
+by setting `CRUCIBLE_CAMPAIGN_DEPLOYMENT` to an owner-only deployment file
+whose `maximum_execution_quanta` covers the job's budget (100,000 quanta in
+the example below).
 
 ## Run a scenario
 

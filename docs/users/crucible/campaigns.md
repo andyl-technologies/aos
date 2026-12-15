@@ -56,21 +56,25 @@ Raw `NotRun` checkpoints remain ineligible until promotion succeeds. Do not
 interpret this single-host composition as multi-host readiness.
 
 Ordinary local QEMU `run` commands use the same campaign owner for the default
-to-completion path. The deployment capability is resolved in this order:
+to-completion path. Execution isolation is resolved in this order:
 
-1. the global `--campaign-deployment PATH` option;
-2. `CRUCIBLE_CAMPAIGN_DEPLOYMENT`; then
-3. `/etc/crucible/packaged-executor.toml`, when that file exists.
+1. the global `--campaign-deployment PATH` option (explicit opt-in; fails closed
+   if missing or invalid);
+2. `CRUCIBLE_CAMPAIGN_DEPLOYMENT` (explicit opt-in; fails closed if empty,
+   missing, or invalid);
+3. when neither is set, the **unprivileged non-root default** (Crucible does
+   not auto-read `/etc/crucible/packaged-executor.toml`).
 
-The selected packaged-executor file still passes the strict ownership, mode,
-cgroup, project-quota, and resource-limit checks described below. If no
-capability is available, the command fails before launching QEMU and names all
-three configuration methods. Standard local production-QEMU
-`save` commands use the same resolution order and campaign owner for
-virtual-time, marker, quiescence, and property boundaries. Standard unattended
-resume and unchanged forks targeting virtual time or stopped completion also
-use campaign ownership. Interactive control, quiescence/property continuations,
-and divergent recipes use their explicit current session owner.
+Any explicitly selected packaged-executor file passes strict ownership, mode,
+and isolation checks (`isolation = "unprivileged"` or `"guarded"`; guarded
+deployments also validate the cgroup, project-quota, and resource-limit contract
+described in [campaign host setup](campaigns-host.md#start-the-single-host-owner)).
+Standard local production-QEMU `save` commands use the same resolution order
+and campaign owner for virtual-time, marker, quiescence, and property
+boundaries. Standard unattended resume and unchanged forks targeting virtual
+time or stopped completion also use campaign ownership. Interactive control,
+quiescence/property continuations, and divergent recipes use their explicit
+current session owner.
 
 A campaign-backed virtual-time save executes the semantic attempt and then
 replays that attempt once to capture and authenticate the exact reached

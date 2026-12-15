@@ -11,7 +11,9 @@ lifecycle used by local execution. Production service requires the packaged
 kernel, root image, patched QEMU, plugin, and standalone debugger gateway.
 
 The same command hosts the local campaign service through its `--campaign-*`
-options; see
+options. When `--campaign-socket` is given, `--listen` is optional: `serve` can
+run in Unix-socket-only mode with zero TCP port and zero
+`--trusted-unauthenticated-bind`; see
 [Start the single-host owner](campaigns-host.md#start-the-single-host-owner).
 
 ## Start a daemon

@@ -11,6 +11,10 @@ or implicit host-tool lookup.
 The world declares VM nodes, logical links, deterministic link characteristics,
 and device sub-nodes. Node configuration includes architecture, memory, vCPU
 count, fixed 50-picosecond instruction clock, kernel command line, and ready-point policy.
+`WorldNode::cmdline` is open: `World` validation accepts arbitrary
+guest-interpreted kernel and application tokens, validates only `wcfg=`
+(read-only content-addressed config trees), and treats `crucible.workload=` as
+optional. Every byte of `cmdline` enters `World::id()` and `ScenarioDef::id()`.
 
 The topology's objects are declared before the run. Signal bindings may change
 route, association, availability, lifecycle, and isolation state during
@@ -121,33 +125,88 @@ accepts a family. Other spellings are rejected.
 
 ## Packaged guest assets
 
-The current local QEMU lifecycle launches nodes with one packaged kernel and
-one packaged root image. Override them process-wide with:
+The Apache-2.0 `crucible-controller` binary cannot embed QEMU, plugin, kernel,
+or fixture store paths across the Crucible/QEMU license boundary. Instead, the
+packaged `crucible` suite installs `$out/bin/crucible` as a runtime wrapper
+that exports default `CRUCIBLE_*` environment variables before invoking
+`crucible-controller`.
+
+Asset resolution follows strict precedence:
 
 ```text
-CRUCIBLE_KERNEL
-CRUCIBLE_ROOT_IMAGE
-CRUCIBLE_RUN_STATE_ROOT writable durable directory
-CRUCIBLE_INITRD          optional
-CRUCIBLE_KERNEL_CMDLINE
+CLI flag  >  CRUCIBLE_* environment variable  >  packaged wrapper default
 ```
 
-The package supplies compile-time defaults for the kernel, root image, and
-kernel command line. `CRUCIBLE_RUN_STATE_ROOT` has no ephemeral fallback: it
+### Guest asset and staging flags
+
+Execution and inspection commands (`run`, `verify`, `save`, `resume`, `replay`,
+`search`, `fuzz`, `debug`, and `serve`) accept first-class guest asset flags:
+
+- `--root-image PATH`, `--kernel PATH`, `--initrd PATH`, `--kernel-cmdline STR`,
+  and `--root-image-format raw|qcow2` override guest assets for the run.
+- `--node-root-image <NODE=PATH>`, `--node-kernel <NODE=PATH>`, and
+  `--node-initrd <NODE=PATH>` are repeatable per-node overrides for
+  heterogeneous multi-VM topologies.
+- `--stage <FILE_OR_DIR>` or repeatable `--stage <NODE>=<FILE_OR_DIR>` (with
+  optional `--stage-cmd <CMD>`) packs host binaries or directories
+  deterministically into `--store` and attaches them over read-only 9p on `run`
+  and `verify` without building a custom ext4 image.
+- `--run-state-root DIR` sets the writable durable run-state directory.
+
+When no host-path flag or environment override supplies a node's asset and
+`WorldNode::root_image`, `kernel`, or `initrd` carries a `blake3:<hash>`
+reference, `ProductionVmLifecycleConfig` resolves the immutable blob from
+`--store` and materializes it atomically as a `0o444` file under
+`<run_state_root>/blob-assets/<blake3>.bin`.
+
+### Environment variables
+
+The packaged wrapper exports defaults for, and the CLI honors, these
+environment variables:
+
+```text
+CRUCIBLE_KERNEL                  default guest kernel
+CRUCIBLE_ROOT_IMAGE              default guest root image
+CRUCIBLE_INITRD                  optional initrd
+CRUCIBLE_KERNEL_CMDLINE          default kernel command line
+CRUCIBLE_RUN_STATE_ROOT          writable durable run-state directory
+
+CRUCIBLE_KERNEL_X86_64           architecture-specific kernel override
+CRUCIBLE_ROOT_IMAGE_X86_64       architecture-specific root image override
+CRUCIBLE_KERNEL_CMDLINE_X86_64   architecture-specific cmdline override
+CRUCIBLE_KERNEL_AARCH64          architecture-specific kernel override
+CRUCIBLE_ROOT_IMAGE_AARCH64      architecture-specific root image override
+CRUCIBLE_KERNEL_CMDLINE_AARCH64  architecture-specific cmdline override
+
+CRUCIBLE_NATIVE_GUEST_ARCHITECTURE  host-native guest arch (x86_64 or aarch64)
+CRUCIBLE_DEBUG_GATEWAY              optional crucible-debug-gateway binary
+CRUCIBLE_MODEL                      optional crucible-model formal oracle binary
+```
+
+The wrapper also exports `CRUCIBLE_QEMU` and `CRUCIBLE_PLUGIN` for the matched
+QEMU/plugin pair. `CRUCIBLE_RUN_STATE_ROOT` (or `--run-state-root`) defaults to
+`<artifact-dir>/run-state` (or `<campaign-state>/run-state` in `serve`) and
 retains the per-run process manifest and lifecycle journal used to detect a
 concurrent owner, contain an interrupted QEMU generation, and fail closed on a
-corrupt recovery record. Per-node kernel and root-image references remain part of
-scenario identity, but current production launch configuration does not select
-different host files for different nodes. Do not document heterogeneous guest
-images as an operationally supported workflow yet.
+corrupt recovery record. Every core command runs strictly non-root by default
+without requiring host cgroup-v2 or ext4 project-quota setup.
 
 ## Workloads belong in the guest
 
 Put workload selection, request counts, rates, and workload-specific seeds in
-content-addressed guest configuration or the kernel command line. Crucible
-observes guest-originated network and I/O activity and applies modeled faults to
-it. Host-side traffic generation would sit outside the deterministic execution
-boundary.
+content-addressed guest configuration (`wcfg=`), staged 9p trees (`--stage`),
+or `WorldNode::cmdline`. `World` validation accepts arbitrary guest-interpreted
+cmdline tokens—only `wcfg=` is validated by `World`, and `crucible.workload=`
+is completely optional (`httpd`, `httpget`, and `bench` are only helper
+conventions for built-in example fixtures). Every byte of `cmdline` enters
+`World::id()` and `ScenarioDef::id()`, keeping parameters deterministic and
+content-addressed.
+
+Crucible observes guest-originated network and I/O activity and applies modeled
+faults to it. Host-side traffic generation would sit outside the deterministic
+execution boundary. See [Run your own binary or library](custom-workloads.md)
+for step-by-step instructions on 9p staging, custom ext4 root images,
+multi-node role dispatch, and the non-root edit-run-verify-debug loop.
 
 ## Validation
 

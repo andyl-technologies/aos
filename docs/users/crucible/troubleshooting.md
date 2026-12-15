@@ -134,24 +134,33 @@ packaged `$out/bin/crucible` wrapper or set:
 ```text
 CRUCIBLE_KERNEL
 CRUCIBLE_ROOT_IMAGE
-CRUCIBLE_RUN_STATE_ROOT
 ```
 
-`CRUCIBLE_RUN_STATE_ROOT` is never set by the wrapper and must always name a
-writable directory that persists across CLI restarts. Use `CRUCIBLE_INITRD` only
-when the guest requires one, and supply `CRUCIBLE_KERNEL_AARCH64`,
+`CRUCIBLE_RUN_STATE_ROOT` (or `--run-state-root`) is optional: when unset,
+Crucible defaults it to `<artifact-dir>/run-state` (or
+`<campaign-state>/run-state` in `serve`). Use `CRUCIBLE_INITRD` only when the
+guest requires one, and supply `CRUCIBLE_KERNEL_AARCH64`,
 `CRUCIBLE_ROOT_IMAGE_AARCH64`, and `CRUCIBLE_KERNEL_CMDLINE_AARCH64` together
 for cross-architecture AArch64 guests on `x86_64-linux`.
 
-### Campaign deployment or host-resource admission failed
+### Campaign deployment or attempt-root admission failed
 
-Local QEMU runs require a provisioned deployment selected by the global
-`--campaign-deployment PATH`, `CRUCIBLE_CAMPAIGN_DEPLOYMENT`, or
-`/etc/crucible/packaged-executor.toml`. The file must meet the exact ownership,
-mode, and version requirements in [campaign setup](campaigns-host.md#start-the-single-host-owner).
-The same setup describes the dedicated cgroup-v2 root, ext4 project quotas,
-reserved project IDs, and child credentials. Package installation does not
-create them, and an arbitrary temporary directory is not an alternative.
+Ordinary local QEMU runs default to strictly non-root execution without a
+deployment file (Crucible never auto-reads `/etc/crucible/packaged-executor.toml`).
+Host-resource admission fails with exit `4` in two cases:
+
+- **Attempt root on `tmpfs`/`ramfs`**: VM CoW overlays require a disk-backed
+  filesystem (`O_DIRECT` and RAM safety). If `CRUCIBLE_LOCAL_ATTEMPT_ROOT` is
+  empty or points to a `tmpfs`/`ramfs` mount, or if all default fallbacks
+  (`<artifact-dir>/attempts`, `$XDG_CACHE_HOME/crucible/attempts`,
+  `/var/tmp/crucible-attempts-<euid>`) are RAM-backed, set
+  `CRUCIBLE_LOCAL_ATTEMPT_ROOT` to a writable disk-backed directory.
+- **Explicit `--campaign-deployment` or `CRUCIBLE_CAMPAIGN_DEPLOYMENT` invalid**:
+  explicit deployment opt-in fails closed if the file is missing, mutable, or
+  malformed. Check the exact ownership, `0600` mode, version-2 schema, and
+  (for `isolation = "guarded"`) the dedicated cgroup-v2 root, ext4 project
+  quotas, reserved project IDs, and child credentials in
+  [campaign setup](campaigns-host.md#start-the-single-host-owner).
 
 ### Execution shape or capability is refused
 

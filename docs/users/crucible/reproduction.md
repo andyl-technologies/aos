@@ -174,7 +174,9 @@ Save at virtual time:
   --label before-election
 ```
 
-Local QEMU saves require the [provisioned deployment and durable run-state root](README.md#first-run).
+Local QEMU saves run strictly non-root by default (and also honor opt-in
+`--campaign-deployment` guarded containment; see
+[Execution isolation](running.md#execution-isolation-non-root-default-vs-opt-in-guarded)).
 The example coordinate is within the CLI's five-second lifecycle ceiling;
 choose a boundary within the admitted limits for your scenario.
 

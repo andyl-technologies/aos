@@ -31,10 +31,14 @@ Faults are authored in a scenario and executed by the matching adapter.
 | HTTP/2 daemon | Packaged, limited fidelity | The daemon exposes the documented lifecycle routes; it is not a distributed scheduler or a remote equivalent of every local CLI path. |
 | Distributed campaigns and fleet storage | Public/certification surfaces | Repository APIs and gates exist, but there is no general packaged fleet operator workflow. |
 
-Local `run` requires a provisioned campaign-executor deployment and durable
-run-state root; see [first-run prerequisites](README.md#first-run). Its
-unattended route currently accepts only `--save-on never`. Dedicated save and
-resume workflows have their own admitted boundaries and closure requirements.
+Local `run` executes strictly non-root by default (using `<artifact-dir>/run-state`
+and an auto-resolved disk-backed attempt root) and supports opt-in guarded
+containment via `--campaign-deployment`; see
+[first-run prerequisites](README.md#first-run) and
+[Execution isolation](running.md#execution-isolation-non-root-default-vs-opt-in-guarded).
+Its unattended route currently accepts only `--save-on never`. Dedicated save
+and resume workflows have their own admitted boundaries and closure
+requirements.
 
 ### Current execution refusals
 
