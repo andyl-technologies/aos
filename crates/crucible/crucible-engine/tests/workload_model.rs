@@ -8,8 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crucible_engine::{
-    APPLICATION_TRAFFIC_ORIGINATES_IN_GUEST, EngineError, GuestWorkloadBinary, GuestWorkloadSeed,
-    Icount, NodeTemplate, Plan, Properties, ReadyPoint, ScenarioBuilder, ScenarioDefForm, Seed,
+    APPLICATION_TRAFFIC_ORIGINATES_IN_GUEST, GuestWorkloadBinary, GuestWorkloadSeed, Icount,
+    NodeTemplate, Plan, Properties, ReadyPoint, ScenarioBuilder, ScenarioDefForm, Seed,
     WORKLOAD_ENGINE_ROLE, WORKLOAD_SCENARIO_PARAMETER, WORKLOAD_SEED_BLACK_BOX_CONFIG_SUFFICES,
     WORKLOAD_SEED_REQUIRES_WHITE_BOX, WORKLOAD_SEED_SCENARIO_PARAMETER, WhiteBoxPolicy,
     WorkloadEngineRole, World, WorldNode,
@@ -135,113 +135,74 @@ fn workload_seed_black_box_config_path_suffices_without_white_box() {
 }
 
 #[test]
-fn workload_reserved_parameter_rejects_unknown_and_duplicate_values() {
-    assert_unsupported_workload(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 })
-                    .cmdline("console=ttyS0 crucible.workload=badwork"),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-        "badwork",
+fn workload_helper_parsers_ignore_unrecognized_values() {
+    assert_eq!(
+        GuestWorkloadBinary::from_scenario_parameter_value("my-app"),
+        None
     );
-
-    assert_duplicate_workload(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 })
-                    .cmdline("console=ttyS0 crucible.workload=httpget crucible.workload=bench"),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
+    assert_eq!(GuestWorkloadSeed::from_scenario_parameter_value("42"), None);
+    assert_eq!(
+        GuestWorkloadSeed::from_scenario_parameter_value("0x1234"),
+        None
     );
 }
 
 #[test]
-fn workload_seed_rejects_malformed_and_duplicate_values() {
-    assert_invalid_workload_seed(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 })
-                    .cmdline("console=ttyS0 wseed=0x1234"),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-        "0x1234",
-    );
+fn arbitrary_workload_and_seed_cmdlines_validate_and_change_identity() {
+    let custom_workload = build_world_and_form("console=ttyS0 crucible.workload=my-app");
+    let other_workload = build_world_and_form("console=ttyS0 crucible.workload=my-other-app");
+    let duplicate_workload =
+        build_world_and_form("console=ttyS0 crucible.workload=httpget crucible.workload=bench");
+    let short_seed = build_world_and_form("console=ttyS0 crucible.workload=my-app wseed=42");
+    let duplicate_seed =
+        build_world_and_form("console=ttyS0 crucible.workload=my-app wseed=42 wseed=99");
 
-    assert_duplicate_workload_seed(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 }).cmdline(
-                    "console=ttyS0 wseed=0x3412000000000000000000000000000000000000000000000000000000000000 wseed=0x7856000000000000000000000000000000000000000000000000000000000000",
-                ),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
+    assert_ne!(custom_workload.world().id(), other_workload.world().id());
+    assert_ne!(custom_workload.id(), other_workload.id());
+    assert_ne!(
+        custom_workload.world().id(),
+        duplicate_workload.world().id()
     );
+    assert_ne!(custom_workload.id(), duplicate_workload.id());
+    assert_ne!(custom_workload.world().id(), short_seed.world().id());
+    assert_ne!(custom_workload.id(), short_seed.id());
+    assert_ne!(short_seed.world().id(), duplicate_seed.world().id());
+    assert_ne!(short_seed.id(), duplicate_seed.id());
+
+    for form in [
+        &custom_workload,
+        &other_workload,
+        &duplicate_workload,
+        &short_seed,
+        &duplicate_seed,
+    ] {
+        assert_round_trips_canonically(form);
+    }
 }
 
 #[test]
-fn workload_seed_rejects_malformed_toml_and_binary_forms() {
-    let form = valid_workload_seed_form("console=ttyS0");
-    let toml = replace_once(
-        form.to_canonical_toml()
-            .expect("scenario TOML should render"),
-        "0x3412000000000000000000000000000000000000000000000000000000000000",
-        "0xA412000000000000000000000000000000000000000000000000000000000000",
-    );
-    assert_invalid_workload_seed(
-        ScenarioDefForm::from_canonical_toml(&toml),
-        "0xA412000000000000000000000000000000000000000000000000000000000000",
-    );
+fn scenario_builder_accepts_arbitrary_guest_workload_cmdlines() {
+    let app_a = ScenarioBuilder::new()
+        .node(
+            "client",
+            NodeTemplate::fixed_icount(Icount { retired: 1 })
+                .cmdline("console=ttyS0 crucible.workload=custom-kv wseed=42 init=/sbin/my-init"),
+        )
+        .seed(Seed::from_u64(7))
+        .build()
+        .expect("arbitrary guest workload cmdline should validate");
+    let app_b = ScenarioBuilder::new()
+        .node(
+            "client",
+            NodeTemplate::fixed_icount(Icount { retired: 1 })
+                .cmdline("console=ttyS0 crucible.workload=custom-kv wseed=43 init=/sbin/my-init"),
+        )
+        .seed(Seed::from_u64(7))
+        .build()
+        .expect("arbitrary guest workload cmdline with different seed should validate");
 
-    let bytes = replace_ascii_once(
-        form.to_compact_binary(),
-        "0x3412000000000000000000000000000000000000000000000000000000000000",
-        "0xA412000000000000000000000000000000000000000000000000000000000000",
-    );
-    assert_invalid_workload_seed(
-        ScenarioDefForm::from_compact_binary(&bytes),
-        "0xA412000000000000000000000000000000000000000000000000000000000000",
-    );
-}
-
-#[test]
-fn workload_reserved_parameter_rejects_malformed_toml_and_binary_forms() {
-    let form = valid_workload_form("console=ttyS0");
-    let toml = replace_once(
-        form.to_canonical_toml()
-            .expect("scenario TOML should render"),
-        "httpget",
-        "badwork",
-    );
-    assert_unsupported_workload(ScenarioDefForm::from_canonical_toml(&toml), "badwork");
-
-    let bytes = replace_ascii_once(form.to_compact_binary(), "httpget", "badwork");
-    assert_unsupported_workload(ScenarioDefForm::from_compact_binary(&bytes), "badwork");
-
-    let duplicate_form = valid_workload_form("console=ttyS0 duplicate-workload-padx");
-    let duplicate_toml = replace_once(
-        duplicate_form
-            .to_canonical_toml()
-            .expect("scenario TOML should render"),
-        "duplicate-workload-padx",
-        "crucible.workload=bench",
-    );
-    assert_duplicate_workload(ScenarioDefForm::from_canonical_toml(&duplicate_toml));
-
-    let duplicate_bytes = replace_ascii_once(
-        duplicate_form.to_compact_binary(),
-        "duplicate-workload-padx",
-        "crucible.workload=bench",
-    );
-    assert_duplicate_workload(ScenarioDefForm::from_compact_binary(&duplicate_bytes));
+    assert_ne!(app_a.id(), app_b.id());
+    assert_eq!(app_a.seed(), app_b.seed());
 }
 
 #[test]
@@ -309,10 +270,9 @@ fn collect_rust_sources(root: &Path, sources: &mut Vec<PathBuf>) {
     sources.sort();
 }
 
-fn valid_workload_form(base_cmdline: &str) -> ScenarioDefForm {
-    let cmdline = GuestWorkloadBinary::ClientLoop.selected_cmdline(base_cmdline);
+fn build_world_and_form(cmdline: &str) -> ScenarioDefForm {
     let world = World::from_nodes(vec![world_node_with_cmdline(cmdline)])
-        .expect("valid workload world should validate");
+        .expect("arbitrary guest cmdline world should validate");
     ScenarioDefForm::from_components_with_app_random_draw_cap(
         &world,
         &Plan::empty(),
@@ -320,22 +280,32 @@ fn valid_workload_form(base_cmdline: &str) -> ScenarioDefForm {
         Seed::from_u64(7),
         10,
     )
-    .expect("valid workload form should validate")
+    .expect("arbitrary guest cmdline scenario form should validate")
 }
 
-fn valid_workload_seed_form(base_cmdline: &str) -> ScenarioDefForm {
-    let cmdline = GuestWorkloadSeed::from_u64(0x1234)
-        .selected_cmdline(&GuestWorkloadBinary::ClientLoop.selected_cmdline(base_cmdline));
-    let world = World::from_nodes(vec![world_node_with_cmdline(cmdline)])
-        .expect("valid workload seed world should validate");
-    ScenarioDefForm::from_components_with_app_random_draw_cap(
-        &world,
-        &Plan::empty(),
-        &Properties::empty(),
-        Seed::from_u64(7),
-        10,
-    )
-    .expect("valid workload seed form should validate")
+fn assert_round_trips_canonically(form: &ScenarioDefForm) {
+    let world_toml = form
+        .world()
+        .to_canonical_toml()
+        .expect("world TOML should render");
+    let decoded_world_toml =
+        World::from_canonical_toml(&world_toml).expect("world TOML should round-trip");
+    let decoded_world_bin = World::from_compact_binary(&form.world().to_compact_binary())
+        .expect("world compact binary should round-trip");
+    assert_eq!(decoded_world_toml.id(), form.world().id());
+    assert_eq!(decoded_world_bin.id(), form.world().id());
+
+    let form_toml = form
+        .to_canonical_toml()
+        .expect("scenario TOML should render");
+    let decoded_form_toml =
+        ScenarioDefForm::from_canonical_toml(&form_toml).expect("scenario TOML should round-trip");
+    let decoded_form_bin = ScenarioDefForm::from_compact_binary(&form.to_compact_binary())
+        .expect("scenario compact binary should round-trip");
+    assert_eq!(decoded_form_toml.id(), form.id());
+    assert_eq!(decoded_form_bin.id(), form.id());
+    assert_eq!(decoded_form_toml.canonical_bytes(), form.canonical_bytes());
+    assert_eq!(decoded_form_bin.canonical_bytes(), form.canonical_bytes());
 }
 
 fn world_node_with_cmdline(cmdline: impl Into<String>) -> WorldNode {
@@ -355,62 +325,6 @@ fn world_node_with_cmdline(cmdline: impl Into<String>) -> WorldNode {
         root_image: None,
         initrd: None,
     }
-}
-
-fn assert_unsupported_workload<T: std::fmt::Debug>(result: Result<T, EngineError>, expected: &str) {
-    match result {
-        Err(EngineError::WorldNodeUnsupportedWorkload { value, .. }) => {
-            assert_eq!(value, expected);
-        }
-        other => panic!("expected unsupported workload {expected}, got {other:?}"),
-    }
-}
-
-fn assert_duplicate_workload<T: std::fmt::Debug>(result: Result<T, EngineError>) {
-    match result {
-        Err(EngineError::WorldNodeDuplicateWorkload { .. }) => {}
-        other => panic!("expected duplicate workload rejection, got {other:?}"),
-    }
-}
-
-fn assert_invalid_workload_seed<T: std::fmt::Debug>(
-    result: Result<T, EngineError>,
-    expected: &str,
-) {
-    match result {
-        Err(EngineError::WorldNodeInvalidWorkloadSeed { value, .. }) => {
-            assert_eq!(value, expected);
-        }
-        other => panic!("expected invalid workload seed {expected}, got {other:?}"),
-    }
-}
-
-fn assert_duplicate_workload_seed<T: std::fmt::Debug>(result: Result<T, EngineError>) {
-    match result {
-        Err(EngineError::WorldNodeDuplicateWorkloadSeed { .. }) => {}
-        other => panic!("expected duplicate workload seed rejection, got {other:?}"),
-    }
-}
-
-fn replace_once(haystack: String, from: &str, to: &str) -> String {
-    assert_eq!(from.len(), to.len());
-    assert_eq!(haystack.matches(from).count(), 1);
-    haystack.replace(from, to)
-}
-
-fn replace_ascii_once(mut haystack: Vec<u8>, from: &str, to: &str) -> Vec<u8> {
-    assert_eq!(from.len(), to.len());
-    let from = from.as_bytes();
-    let to = to.as_bytes();
-    let matches = haystack
-        .windows(from.len())
-        .enumerate()
-        .filter_map(|(index, window)| (window == from).then_some(index))
-        .collect::<Vec<_>>();
-    assert_eq!(matches.len(), 1);
-    let start = matches[0];
-    haystack[start..start + to.len()].copy_from_slice(to);
-    haystack
 }
 
 fn scenario_with_workload(workload: Option<GuestWorkloadBinary>) -> crucible_engine::ScenarioDef {

@@ -88,11 +88,7 @@ pub(in super::super) fn is_recoverable_engine_rejection(error: &EngineError) -> 
             | EngineError::DebugTimeTravelCoordinateNotFound { .. }
             | EngineError::DebugTimeTravelUnknownNode { .. }
             | EngineError::DebugReverseContinueInvalidPrefix { .. }
-            | EngineError::WorldNodeUnsupportedWorkload { .. }
             | EngineError::WorldNodeUnsupportedWorkloadConfigTree { .. }
-            | EngineError::WorldNodeUnsupportedWorkloadPattern { .. }
-            | EngineError::WorldNodeUnsupportedWorkloadSpikeMode { .. }
-            | EngineError::WorldNodeUnsupportedWorkloadTimeSource { .. }
             | EngineError::DebugBreakpointRequiresAllowMutate { .. }
             | EngineError::EventLogReplayUnsupported { .. }
             | EngineError::SchedulePrefix(_)
