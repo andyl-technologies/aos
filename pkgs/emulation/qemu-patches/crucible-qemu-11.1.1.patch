@@ -1,4 +1,4 @@
-From 96dc688bdcbf2c88dc05a4f8c4727ca2b2d1335c Mon Sep 17 00:00:00 2001
+From b2e300744a948348b8a86c999c49e9dce6838d33 Mon Sep 17 00:00:00 2001
 From: Dylan Plecki <dylan@andyl.com>
 Date: Thu, 3 Dec 2026 18:25:00 -0800
 Subject: [PATCH] Integrate deterministic execution, slimmed targets, and
@@ -26,8 +26,9 @@ Crucible-quiesced pause preservation across system reset for paused-node Boot
 reactivation, zero-copy synchronous incremental 4 KiB BLAKE3 RAM
 fingerprinting, deterministic sim-mode SoftMMU TLB sizing, split x86
 iTLB/dTLB, observer-invariant dirty tracking, logical TLB VMState
-migration, and schema v4 optional cgroup placement in hot-fork child process
-contracts.
+migration, schema v4 optional cgroup placement in hot-fork child process
+contracts, and 4 KiB max_transfer limits with defensive transfer chunking in
+crucible-shmem.
 
 Signed-off-by: Dylan Plecki <dylan@andyl.com>
 
@@ -12550,10 +12551,10 @@ index 0000000000000000000000000000000000000000..9fd94deb66d7e8c432664e9f32766f56
 +}
 diff --git a/block/crucible-shmem.c b/block/crucible-shmem.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..35fefde050b5d8d110355a40651d0db9cbbafa26
+index 0000000000000000000000000000000000000000..c4904bb91de8c3f74c21c2445a88e79f15880a24
 --- /dev/null
 +++ b/block/crucible-shmem.c
-@@ -0,0 +1,1066 @@
+@@ -0,0 +1,1123 @@
 +/*
 + * Crucible shmem block driver
 + *
@@ -12585,6 +12586,12 @@ index 0000000000000000000000000000000000000000..35fefde050b5d8d110355a40651d0db9
 +
 +#define CRUCIBLE_SHMEM_OPT_SIZE BLOCK_OPT_SIZE
 +#define CRUCIBLE_SHMEM_DEFAULT_SIZE (1ULL << 30)
++/*
++ * Fits inside crucible-qemu-shmem MAX_FRAME_DATA (4608 bytes) after read/write
++ * framing overhead while aligning with 512-byte sectors and 4 KiB filesystem
++ * blocks.
++ */
++#define CRUCIBLE_SHMEM_MAX_TRANSFER_BYTES 4096
 +#define CRUCIBLE_BLOCK_EVENT_SIZE 52
 +#define CRUCIBLE_BLOCK_RESPONSE_HEADER_SIZE 20
 +#define CRUCIBLE_BLOCK_WIRE_VERSION 4
@@ -13229,25 +13236,45 @@ index 0000000000000000000000000000000000000000..35fefde050b5d8d110355a40651d0db9
 +                         BdrvRequestFlags flags)
 +{
 +    g_autofree uint8_t *buf = NULL;
++    size_t total;
++    size_t done;
++    size_t buf_len;
 +    int ret;
 +
 +    ret = crucible_shmem_check_range(bs, offset, bytes, false);
 +    if (ret < 0) {
 +        return ret;
 +    }
-+
-+    buf = g_malloc(bytes);
-+    ret = crucible_shmem_submit_and_wait(bs, QEMU_PLUGIN_BLK_OP_READ,
-+                                         offset, NULL, (size_t)bytes, buf,
-+                                         (size_t)bytes);
-+    if (ret < 0) {
-+        return ret;
-+    }
-+    if (ret != bytes) {
-+        return -EIO;
++    if (bytes == 0) {
++        return 0;
 +    }
 +
-+    qemu_iovec_from_buf(qiov, 0, buf, bytes);
++    total = (size_t)bytes;
++    buf_len = total < CRUCIBLE_SHMEM_MAX_TRANSFER_BYTES
++        ? total
++        : CRUCIBLE_SHMEM_MAX_TRANSFER_BYTES;
++    buf = g_malloc(buf_len);
++
++    for (done = 0; done < total; ) {
++        size_t chunk = total - done;
++        if (chunk > CRUCIBLE_SHMEM_MAX_TRANSFER_BYTES) {
++            chunk = CRUCIBLE_SHMEM_MAX_TRANSFER_BYTES;
++        }
++
++        ret = crucible_shmem_submit_and_wait(bs, QEMU_PLUGIN_BLK_OP_READ,
++                                             (uint64_t)offset + (uint64_t)done,
++                                             NULL, chunk, buf, chunk);
++        if (ret < 0) {
++            return ret;
++        }
++        if ((size_t)ret != chunk) {
++            return -EIO;
++        }
++
++        qemu_iovec_from_buf(qiov, done, buf, chunk);
++        done += chunk;
++    }
++
 +    return 0;
 +}
 +
@@ -13257,22 +13284,43 @@ index 0000000000000000000000000000000000000000..35fefde050b5d8d110355a40651d0db9
 +                          BdrvRequestFlags flags)
 +{
 +    g_autofree uint8_t *buf = NULL;
++    size_t total;
++    size_t done;
++    size_t buf_len;
 +    int ret;
 +
 +    ret = crucible_shmem_check_range(bs, offset, bytes, true);
 +    if (ret < 0) {
 +        return ret;
 +    }
-+
-+    buf = g_malloc(bytes);
-+    qemu_iovec_to_buf(qiov, 0, buf, bytes);
-+    ret = crucible_shmem_submit_and_wait(bs, QEMU_PLUGIN_BLK_OP_WRITE,
-+                                         offset, buf, (size_t)bytes, NULL, 0);
-+    if (ret < 0) {
-+        return ret;
++    if (bytes == 0) {
++        return 0;
 +    }
-+    if (ret != 0) {
-+        return -EIO;
++
++    total = (size_t)bytes;
++    buf_len = total < CRUCIBLE_SHMEM_MAX_TRANSFER_BYTES
++        ? total
++        : CRUCIBLE_SHMEM_MAX_TRANSFER_BYTES;
++    buf = g_malloc(buf_len);
++
++    for (done = 0; done < total; ) {
++        size_t chunk = total - done;
++        if (chunk > CRUCIBLE_SHMEM_MAX_TRANSFER_BYTES) {
++            chunk = CRUCIBLE_SHMEM_MAX_TRANSFER_BYTES;
++        }
++
++        qemu_iovec_to_buf(qiov, done, buf, chunk);
++        ret = crucible_shmem_submit_and_wait(bs, QEMU_PLUGIN_BLK_OP_WRITE,
++                                             (uint64_t)offset + (uint64_t)done,
++                                             buf, chunk, NULL, 0);
++        if (ret < 0) {
++            return ret;
++        }
++        if (ret != 0) {
++            return -EIO;
++        }
++
++        done += chunk;
 +    }
 +
 +    return 0;
@@ -13320,6 +13368,15 @@ index 0000000000000000000000000000000000000000..35fefde050b5d8d110355a40651d0db9
 +        return ret;
 +    }
 +    return ret == 0 ? 0 : -EIO;
++}
++
++static void crucible_shmem_refresh_limits(BlockDriverState *bs, Error **errp)
++{
++    (void)errp;
++
++    bs->bl.request_alignment = 512;
++    bs->bl.max_transfer = CRUCIBLE_SHMEM_MAX_TRANSFER_BYTES;
++    bs->bl.opt_transfer = CRUCIBLE_SHMEM_MAX_TRANSFER_BYTES;
 +}
 +
 +static void crucible_shmem_refresh_filename(BlockDriverState *bs)
@@ -13610,6 +13667,7 @@ index 0000000000000000000000000000000000000000..35fefde050b5d8d110355a40651d0db9
 +    .bdrv_co_pwritev        = crucible_shmem_co_pwritev,
 +    .bdrv_co_flush_to_disk  = crucible_shmem_co_flush,
 +    .bdrv_co_pdiscard       = crucible_shmem_co_pdiscard,
++    .bdrv_refresh_limits    = crucible_shmem_refresh_limits,
 +    .bdrv_refresh_filename  = crucible_shmem_refresh_filename,
 +    .bdrv_guest_completion_dropped =
 +        crucible_shmem_guest_completion_dropped,
