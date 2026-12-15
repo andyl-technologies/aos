@@ -34,7 +34,7 @@ COMPILE_DATA = [
 COMMON_DEPS = [
     "//crates/artifacts/aos-nar:aos_nar_core",
     "//crates/artifacts/aos-oci-types:aos_oci_types",
-    "//crates/core/aos-archive:aos_archive_codecs",
+    "//crates/core/aos-archive:aos_archive_flate2",
     "//crates/core/aos-core:aos_core",
     "//crates/core/aos-crypto:aos_crypto",
     "//crates/core/aos-fs:aos_fs_sqlite",
