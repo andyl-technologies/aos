@@ -341,6 +341,28 @@ fn hot_fork_command_carries_every_exact_generation() {
             },
         })
     );
+    let identity_without_cgroup =
+        QmpHotForkChildProcessContractIdentity::new_without_cgroup(13, 4096)
+            .expect("valid cgroup-less child process identity");
+    assert_eq!(
+        QmpCommand::HotForkChildProcessContract {
+            action: HotForkChildProcessContractAction::Stage,
+            cgroup_name: None,
+            cgroup_procs_name: None,
+            cancellation_name: Some(&cancellation),
+            identity: Some(identity_without_cgroup),
+        }
+        .request(),
+        json!({
+            "exec-oob": "crucible-hot-fork-child-process-contract",
+            "arguments": {
+                "action": "stage",
+                "cancellation-fdname": "target-cancellation",
+                "expected-cancellation-eventfd-id": 13,
+                "maximum-file-bytes": 4096,
+            },
+        })
+    );
     assert_eq!(
         QmpCommand::HotForkChildProcessContract {
             action: HotForkChildProcessContractAction::Query,
@@ -482,4 +504,96 @@ fn hot_fork_child_status_is_exact_releasable_and_poisoned_on_mismatch() {
         client.query_hot_fork_child_process(12),
         Err(QmpError::ConnectionPoisoned)
     );
+}
+
+#[test]
+fn hot_fork_child_process_contract_v4_supports_cgroup_less_and_rejects_mismatched_basis() {
+    let cgroup = QmpDescriptorName::new("target-cgroup").expect("valid cgroup name");
+    let cgroup_procs =
+        QmpDescriptorName::new("target-cgroup-procs").expect("valid cgroup.procs name");
+    let cancellation =
+        QmpDescriptorName::new("target-cancellation").expect("valid cancellation name");
+    let cgroup_names =
+        QmpHotForkChildProcessContractNames::new(cgroup, cgroup_procs, cancellation.clone())
+            .expect("valid cgroup names");
+    let no_cgroup_names = QmpHotForkChildProcessContractNames::new_without_cgroup(cancellation);
+    let cgroup_identity = QmpHotForkChildProcessContractIdentity::new(11, 12, 14, 13, 4096)
+        .expect("valid cgroup identity");
+    let no_cgroup_identity = QmpHotForkChildProcessContractIdentity::new_without_cgroup(13, 4096)
+        .expect("valid cgroup-less identity");
+
+    let staged_response = json!({
+        "return": {
+            "schema-version": 4,
+            "generation": 14,
+            "template-generation": 3,
+            "staged": true,
+            "consumed": false,
+            "cancellation-fdname": "target-cancellation",
+            "cgroup-device": 0,
+            "cgroup-inode": 0,
+            "cgroup-procs-inode": 0,
+            "cancellation-eventfd-id": 13,
+            "maximum-file-bytes": 4096,
+            "cgroup-placement-bound": false,
+        }
+    })
+    .to_string();
+    let released_response = json!({
+        "return": {
+            "schema-version": 4,
+            "generation": 14,
+            "template-generation": 0,
+            "staged": false,
+            "consumed": false,
+            "cgroup-device": 0,
+            "cgroup-inode": 0,
+            "cgroup-procs-inode": 0,
+            "cancellation-eventfd-id": 0,
+            "maximum-file-bytes": 0,
+            "cgroup-placement-bound": false,
+        }
+    })
+    .to_string();
+
+    let mut client = QmpClient::connect(ScriptedStream::new(&[
+        r#"{"QMP":{"version":{},"capabilities":[]}}"#,
+        r#"{"return":{}}"#,
+        &staged_response,
+        &released_response,
+    ]))
+    .expect("scripted QMP client should connect");
+
+    // Mismatched names/identity must fail closed before sending any QMP traffic.
+    assert_eq!(
+        client.stage_hot_fork_child_process_contract(&cgroup_names, no_cgroup_identity),
+        Err(QmpError::InvalidHotForkChildProcessContract)
+    );
+    assert_eq!(
+        client.stage_hot_fork_child_process_contract(&no_cgroup_names, cgroup_identity),
+        Err(QmpError::InvalidHotForkChildProcessContract)
+    );
+    assert_eq!(
+        client.release_hot_fork_child_process_contract(&cgroup_names, no_cgroup_identity),
+        Err(QmpError::InvalidHotForkChildProcessContract)
+    );
+    assert_eq!(
+        client.release_hot_fork_child_process_contract(&no_cgroup_names, cgroup_identity),
+        Err(QmpError::InvalidHotForkChildProcessContract)
+    );
+
+    // Matching cgroup-less stage and release succeed without poisoning.
+    let staged = client
+        .stage_hot_fork_child_process_contract(&no_cgroup_names, no_cgroup_identity)
+        .expect("cgroup-less stage should succeed");
+    assert!(staged.staged());
+    assert!(!staged.cgroup_placement_bound());
+    assert!(staged.names_match(&no_cgroup_names));
+    assert_eq!(staged.identity(), Some(no_cgroup_identity));
+
+    let released = client
+        .release_hot_fork_child_process_contract(&no_cgroup_names, no_cgroup_identity)
+        .expect("cgroup-less release should succeed");
+    assert!(!released.staged());
+    assert!(!released.cgroup_placement_bound());
 }

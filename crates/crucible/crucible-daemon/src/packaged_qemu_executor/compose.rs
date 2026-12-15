@@ -36,7 +36,6 @@ use crate::{
     LocalCheckpointPromotionWorker, LocalExecutorCapabilityService, LocalExecutorSupervisor,
     LocalExecutorWorkerPool, MAX_PREPARED_SEMANTIC_RESULT_BYTES, PreparedResultJournalNamespace,
     ProductionBakedGenesisCheckpoint, ProductionBakedGenesisReplayCatalogError,
-    ProductionBakedGenesisReplayCatalogFactory, ProductionCheckpointPromotionWorker,
     ProductionVmLifecycleConfig, QemuAttemptExecutionRouter, QemuAttemptHostResourceFactory,
     QemuAttemptHostResourceOwner, QemuAttemptProcessResourceGuard,
     QemuAttemptProductionVmLifecycleFactory, QemuFreshExecutionRunner, QemuFreshModeledDriver,
@@ -102,9 +101,6 @@ pub(crate) fn prepare_packaged_qemu_executor(
     hot_fork_retention: DirectoryHotCheckpointFallbackRetentionStore,
     config: PackagedQemuExecutorConfig,
 ) -> Result<PackagedQemuExecutor, PackagedQemuExecutorError> {
-    if matches!(config.host, QemuAttemptHostConfig::Unprivileged(_)) && config.hot_fork.is_some() {
-        return Err(PackagedQemuExecutorError::HotForkRequiresGuardedHost);
-    }
     let basis =
         authenticate_packaged_campaigns(&repository, &config.campaigns, config.hot_fork.is_some())?;
     if let Some(hot_fork) = config.hot_fork() {
@@ -125,7 +121,14 @@ pub(crate) fn prepare_packaged_qemu_executor(
                 UnprivilegedAttemptHostResourceFactory::open(unprivileged_config)?,
             );
             let baked = capture_packaged_baked_genesis_catalog(&config, &host, scenarios)?;
-            compose_packaged_qemu_executor_without_hot_fork(storage, basis, config, host, baked)
+            compose_packaged_qemu_executor_with_baked_genesis(
+                storage,
+                hot_fork_retention,
+                basis,
+                config,
+                host,
+                baked,
+            )
         }
         QemuAttemptHostConfig::Guarded(guarded_config) => {
             let host = SharedQemuAttemptHostResourceFactory::new(
@@ -185,87 +188,6 @@ where
         baked.insert(scenario_id, checkpoint);
     }
     Ok(baked)
-}
-
-fn compose_packaged_qemu_executor_without_hot_fork<H>(
-    storage: PackagedQemuExecutorStorage,
-    basis: PackagedCampaignBasis,
-    config: PackagedQemuExecutorConfig,
-    shared: SharedQemuAttemptHostResourceFactory<H>,
-    baked: BTreeMap<ScenarioArtifactId, ProductionBakedGenesisCheckpoint>,
-) -> Result<PackagedQemuExecutor, PackagedQemuExecutorError>
-where
-    H: QemuAttemptHostResourceFactory + QemuAttemptSelectedHostResourceFactory + Send + 'static,
-    H::Owner: QemuAttemptHostResourceOwner + Send + 'static,
-    crate::ComposedQemuAttemptResourceGuard<H::Owner>:
-        QemuAttemptProcessResourceGuard + Send + 'static,
-{
-    let promotion_catalog = ProductionBakedGenesisReplayCatalogFactory::new(
-        baked.into_values(),
-        ComposedQemuAttemptResourceGuardFactory::new(shared.clone()),
-    )?
-    .with_savepoint_replay_config(config.lifecycle.clone());
-
-    compose_packaged_qemu_executor_with_builders(
-        storage,
-        basis,
-        config,
-        shared,
-        move |store, checkpoints, _shared, run_state_root, worker_count| {
-            (0..worker_count)
-                .map(|slot| {
-                    ProductionCheckpointPromotionWorker::new(
-                        store.clone(),
-                        Arc::clone(checkpoints),
-                        run_state_root.join(format!("worker-{slot:03}")),
-                        promotion_catalog.clone(),
-                    )
-                })
-                .collect::<Vec<_>>()
-        },
-        move |_store,
-              checkpoints,
-              finding_exact_retention,
-              shared,
-              worker_state_root,
-              worker_count,
-              lifecycles,
-              _finding_replay_brokers,
-              lifecycle_config,
-              _resource_ceiling| {
-            Ok(PackagedQemuInitialRunnerBuild::fresh(
-                (0..worker_count)
-                    .map(|slot| {
-                        let lifecycle = lifecycle_config.clone().with_run_state_root(
-                            worker_state_root.join(format!("worker-{slot:03}")),
-                        );
-                        let lifecycle_factory = PackagedStatusLifecycleFactory {
-                            inner: QemuAttemptProductionVmLifecycleFactory::new(
-                                lifecycle,
-                                ComposedQemuAttemptResourceGuardFactory::new(shared.clone()),
-                            )
-                            .with_terminal_checkpoints(Arc::clone(checkpoints)),
-                            lifecycles: lifecycles.clone(),
-                        };
-                        let (lifecycle_factory, evidence) =
-                            QemuObservedFreshAttemptLifecycleFactory::with_evidence(
-                                lifecycle_factory,
-                            );
-                        (
-                            QemuFreshExecutionRunner::new(
-                                lifecycle_factory,
-                                QemuFreshModeledDriver,
-                            )
-                            .with_terminal_exact_retention_source(
-                                Arc::clone(finding_exact_retention),
-                            ),
-                            evidence,
-                        )
-                    })
-                    .collect(),
-            ))
-        },
-    )
 }
 
 pub(super) fn preflight_packaged_scenario_catalog(

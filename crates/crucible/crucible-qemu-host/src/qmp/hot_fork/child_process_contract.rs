@@ -1,11 +1,14 @@
 //! QEMU-owned one-shot containment contract for a hot-fork child.
 //!
-//! The contract carries the target cgroup-v2 directory, the writable
-//! `cgroup.procs` descriptor of that directory, and the sticky cancellation
-//! eventfd. The fork child writes itself into `cgroup.procs` as its first
-//! instruction; the kernel authorizes that write with the credentials of the
-//! supervisor that opened the descriptor, which `clone3(CLONE_INTO_CGROUP)`
-//! cannot do for an unprivileged source QEMU across a delegated root.
+//! The contract always carries the sticky cancellation eventfd and per-file
+//! `RLIMIT_FSIZE` ceiling, and optionally carries the target cgroup-v2
+//! directory plus its writable `cgroup.procs` descriptor. When cgroup
+//! placement is bound, the fork child writes itself into `cgroup.procs` as its
+//! first instruction; the kernel authorizes that write with the credentials of
+//! the supervisor that opened the descriptor, which `clone3(CLONE_INTO_CGROUP)`
+//! cannot do for an unprivileged source QEMU across a delegated root. When
+//! cgroup placement is omitted for an unprivileged contract, the child skips
+//! cgroup migration while still enforcing cancellation and `RLIMIT_FSIZE`.
 
 use serde_json::Value;
 
@@ -15,25 +18,68 @@ use crate::qmp::{QmpCommandKind, QmpDescriptorName, QmpError};
 pub const QMP_HOT_FORK_CHILD_PROCESS_CONTRACT_COMMAND: &str =
     "crucible-hot-fork-child-process-contract";
 /// Version of the child process contract status.
-pub const QMP_HOT_FORK_CHILD_PROCESS_CONTRACT_SCHEMA_VERSION: u32 = 3;
+pub const QMP_HOT_FORK_CHILD_PROCESS_CONTRACT_SCHEMA_VERSION: u32 = 4;
+
+/// Exact kernel identities for an optional cgroup-v2 placement target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QmpHotForkChildCgroupIdentity {
+    device: u64,
+    inode: u64,
+    procs_inode: u64,
+}
+
+impl QmpHotForkChildCgroupIdentity {
+    /// Builds one nonzero exact cgroup-v2 placement identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QmpError::InvalidHotForkChildProcessContract`] when any
+    /// cgroup identity field is zero.
+    pub fn new(device: u64, inode: u64, procs_inode: u64) -> Result<Self, QmpError> {
+        if device == 0 || inode == 0 || procs_inode == 0 {
+            return Err(QmpError::InvalidHotForkChildProcessContract);
+        }
+        Ok(Self {
+            device,
+            inode,
+            procs_inode,
+        })
+    }
+
+    /// Returns the cgroup directory device identity.
+    #[must_use]
+    pub const fn device(self) -> u64 {
+        self.device
+    }
+
+    /// Returns the cgroup directory inode identity.
+    #[must_use]
+    pub const fn inode(self) -> u64 {
+        self.inode
+    }
+
+    /// Returns the inode identity of the directory's `cgroup.procs` file.
+    #[must_use]
+    pub const fn procs_inode(self) -> u64 {
+        self.procs_inode
+    }
+}
 
 /// Exact kernel identities, one-based eventfd token, and file-size ceiling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QmpHotForkChildProcessContractIdentity {
-    cgroup_device: u64,
-    cgroup_inode: u64,
-    cgroup_procs_inode: u64,
+    cgroup: Option<QmpHotForkChildCgroupIdentity>,
     cancellation_eventfd_id: u64,
     maximum_file_bytes: u64,
 }
 
 impl QmpHotForkChildProcessContractIdentity {
-    /// Builds one nonzero exact process-contract identity.
+    /// Builds one exact process-contract identity with cgroup placement bound.
     ///
     /// # Errors
     ///
     /// Returns [`QmpError::InvalidHotForkChildProcessContract`] when any
-    /// identity field or the file-size ceiling is zero.
+    /// identity field is zero or the file-size ceiling is zero or unbounded.
     pub fn new(
         cgroup_device: u64,
         cgroup_inode: u64,
@@ -41,40 +87,81 @@ impl QmpHotForkChildProcessContractIdentity {
         cancellation_eventfd_id: u64,
         maximum_file_bytes: u64,
     ) -> Result<Self, QmpError> {
-        if cgroup_device == 0
-            || cgroup_inode == 0
-            || cgroup_procs_inode == 0
-            || cancellation_eventfd_id == 0
-            || maximum_file_bytes == 0
-            || maximum_file_bytes == u64::MAX
+        let cgroup =
+            QmpHotForkChildCgroupIdentity::new(cgroup_device, cgroup_inode, cgroup_procs_inode)?;
+        if cancellation_eventfd_id == 0 || maximum_file_bytes == 0 || maximum_file_bytes == u64::MAX
         {
             return Err(QmpError::InvalidHotForkChildProcessContract);
         }
         Ok(Self {
-            cgroup_device,
-            cgroup_inode,
-            cgroup_procs_inode,
+            cgroup: Some(cgroup),
             cancellation_eventfd_id,
             maximum_file_bytes,
         })
     }
 
-    /// Returns the cgroup directory device identity.
-    #[must_use]
-    pub const fn cgroup_device(self) -> u64 {
-        self.cgroup_device
+    /// Builds one exact process-contract identity without cgroup placement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QmpError::InvalidHotForkChildProcessContract`] when the
+    /// cancellation token is zero or the file-size ceiling is zero or
+    /// unbounded.
+    pub fn new_without_cgroup(
+        cancellation_eventfd_id: u64,
+        maximum_file_bytes: u64,
+    ) -> Result<Self, QmpError> {
+        if cancellation_eventfd_id == 0 || maximum_file_bytes == 0 || maximum_file_bytes == u64::MAX
+        {
+            return Err(QmpError::InvalidHotForkChildProcessContract);
+        }
+        Ok(Self {
+            cgroup: None,
+            cancellation_eventfd_id,
+            maximum_file_bytes,
+        })
     }
 
-    /// Returns the cgroup directory inode identity.
+    /// Returns the bound cgroup-v2 placement identity, if present.
     #[must_use]
-    pub const fn cgroup_inode(self) -> u64 {
-        self.cgroup_inode
+    pub const fn cgroup(self) -> Option<QmpHotForkChildCgroupIdentity> {
+        self.cgroup
     }
 
-    /// Returns the inode identity of the directory's `cgroup.procs` file.
+    /// Returns whether this identity binds cgroup-v2 placement.
     #[must_use]
-    pub const fn cgroup_procs_inode(self) -> u64 {
-        self.cgroup_procs_inode
+    pub const fn cgroup_placement_bound(self) -> bool {
+        self.cgroup.is_some()
+    }
+
+    /// Returns the cgroup directory device identity when cgroup placement is
+    /// bound.
+    #[must_use]
+    pub const fn cgroup_device(self) -> Option<u64> {
+        match self.cgroup {
+            Some(cgroup) => Some(cgroup.device),
+            None => None,
+        }
+    }
+
+    /// Returns the cgroup directory inode identity when cgroup placement is
+    /// bound.
+    #[must_use]
+    pub const fn cgroup_inode(self) -> Option<u64> {
+        match self.cgroup {
+            Some(cgroup) => Some(cgroup.inode),
+            None => None,
+        }
+    }
+
+    /// Returns the `cgroup.procs` inode identity when cgroup placement is
+    /// bound.
+    #[must_use]
+    pub const fn cgroup_procs_inode(self) -> Option<u64> {
+        match self.cgroup {
+            Some(cgroup) => Some(cgroup.procs_inode),
+            None => None,
+        }
     }
 
     /// Returns the Linux eventfd ID plus one for sticky cancellation.
@@ -92,17 +179,18 @@ impl QmpHotForkChildProcessContractIdentity {
 
 /// Standard-QMP descriptor names of one staged child process contract.
 ///
-/// The three names are distinct: the cgroup-v2 directory, its `cgroup.procs`
-/// write descriptor, and the sticky cancellation eventfd.
+/// The cancellation eventfd name is always present. When cgroup placement is
+/// bound, the cgroup-v2 directory and its `cgroup.procs` write descriptor are
+/// both present and all three names are distinct.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QmpHotForkChildProcessContractNames {
-    cgroup: QmpDescriptorName,
-    cgroup_procs: QmpDescriptorName,
+    cgroup: Option<QmpDescriptorName>,
+    cgroup_procs: Option<QmpDescriptorName>,
     cancellation: QmpDescriptorName,
 }
 
 impl QmpHotForkChildProcessContractNames {
-    /// Binds three distinct descriptor names.
+    /// Binds three distinct descriptor names for a cgroup-placed contract.
     ///
     /// # Errors
     ///
@@ -117,22 +205,39 @@ impl QmpHotForkChildProcessContractNames {
             return Err(QmpError::InvalidHotForkChildProcessContract);
         }
         Ok(Self {
-            cgroup,
-            cgroup_procs,
+            cgroup: Some(cgroup),
+            cgroup_procs: Some(cgroup_procs),
             cancellation,
         })
     }
 
-    /// Returns the cgroup directory name.
+    /// Binds only the cancellation descriptor name for a cgroup-less contract.
     #[must_use]
-    pub const fn cgroup(&self) -> &QmpDescriptorName {
-        &self.cgroup
+    pub const fn new_without_cgroup(cancellation: QmpDescriptorName) -> Self {
+        Self {
+            cgroup: None,
+            cgroup_procs: None,
+            cancellation,
+        }
     }
 
-    /// Returns the `cgroup.procs` descriptor name.
+    /// Returns whether cgroup descriptor names are bound.
     #[must_use]
-    pub const fn cgroup_procs(&self) -> &QmpDescriptorName {
-        &self.cgroup_procs
+    pub const fn cgroup_placement_bound(&self) -> bool {
+        self.cgroup.is_some() && self.cgroup_procs.is_some()
+    }
+
+    /// Returns the cgroup directory name when cgroup placement is bound.
+    #[must_use]
+    pub const fn cgroup(&self) -> Option<&QmpDescriptorName> {
+        self.cgroup.as_ref()
+    }
+
+    /// Returns the `cgroup.procs` descriptor name when cgroup placement is
+    /// bound.
+    #[must_use]
+    pub const fn cgroup_procs(&self) -> Option<&QmpDescriptorName> {
+        self.cgroup_procs.as_ref()
     }
 
     /// Returns the cancellation eventfd name.
@@ -165,8 +270,8 @@ impl QmpHotForkChildProcessContractState {
         Self {
             generation,
             template_generation,
-            cgroup_name: Some(names.cgroup().clone()),
-            cgroup_procs_name: Some(names.cgroup_procs().clone()),
+            cgroup_name: names.cgroup().cloned(),
+            cgroup_procs_name: names.cgroup_procs().cloned(),
             cancellation_name: Some(names.cancellation().clone()),
             identity: Some(identity),
             consumed: false,
@@ -204,19 +309,31 @@ impl QmpHotForkChildProcessContractState {
         self.identity.is_some()
     }
 
+    /// Returns whether QEMU has bound cgroup-v2 placement for the staged
+    /// contract.
+    #[must_use]
+    pub const fn cgroup_placement_bound(&self) -> bool {
+        match self.identity {
+            Some(identity) => identity.cgroup_placement_bound(),
+            None => false,
+        }
+    }
+
     /// Returns whether this one-shot contract has created a child.
     #[must_use]
     pub const fn consumed(&self) -> bool {
         self.consumed
     }
 
-    /// Returns the standard-QMP cgroup descriptor name while staged.
+    /// Returns the standard-QMP cgroup descriptor name while staged with
+    /// cgroup placement bound.
     #[must_use]
     pub const fn cgroup_name(&self) -> Option<&QmpDescriptorName> {
         self.cgroup_name.as_ref()
     }
 
-    /// Returns the standard-QMP `cgroup.procs` descriptor name while staged.
+    /// Returns the standard-QMP `cgroup.procs` descriptor name while staged
+    /// with cgroup placement bound.
     #[must_use]
     pub const fn cgroup_procs_name(&self) -> Option<&QmpDescriptorName> {
         self.cgroup_procs_name.as_ref()
@@ -237,8 +354,8 @@ impl QmpHotForkChildProcessContractState {
     /// Returns whether the staged names are exactly `names`.
     #[must_use]
     pub fn names_match(&self, names: &QmpHotForkChildProcessContractNames) -> bool {
-        self.cgroup_name.as_ref() == Some(names.cgroup())
-            && self.cgroup_procs_name.as_ref() == Some(names.cgroup_procs())
+        self.cgroup_name.as_ref() == names.cgroup()
+            && self.cgroup_procs_name.as_ref() == names.cgroup_procs()
             && self.cancellation_name.as_ref() == Some(names.cancellation())
     }
 }
@@ -333,41 +450,65 @@ pub(crate) fn parse_hot_fork_child_process_contract_state(
     let maximum_file_bytes = unsigned("maximum-file-bytes")?;
     let placement_bound = boolean("cgroup-placement-bound")?;
 
-    let identity = if staged {
-        Some(QmpHotForkChildProcessContractIdentity::new(
-            cgroup_device,
-            cgroup_inode,
-            cgroup_procs_inode,
-            cancellation_eventfd_id,
-            maximum_file_bytes,
-        )?)
-    } else {
-        None
+    if schema_version != u64::from(QMP_HOT_FORK_CHILD_PROCESS_CONTRACT_SCHEMA_VERSION) {
+        return Err(malformed());
+    }
+
+    // Schema v4 admits exactly three closed shapes: staged with cgroup
+    // placement, staged without cgroup placement, and absent. Any hybrid shape
+    // fails closed.
+    let (identity, valid_shape) = match (staged, placement_bound) {
+        (true, true) => {
+            let identity = QmpHotForkChildProcessContractIdentity::new(
+                cgroup_device,
+                cgroup_inode,
+                cgroup_procs_inode,
+                cancellation_eventfd_id,
+                maximum_file_bytes,
+            )
+            .map_err(|_error| malformed())?;
+            let valid = generation != 0
+                && template_generation != 0
+                && cgroup_name.is_some()
+                && cgroup_procs_name.is_some()
+                && cancellation_name.is_some()
+                && cgroup_name != cancellation_name
+                && cgroup_name != cgroup_procs_name
+                && cgroup_procs_name != cancellation_name;
+            (Some(identity), valid)
+        }
+        (true, false) => {
+            let identity = QmpHotForkChildProcessContractIdentity::new_without_cgroup(
+                cancellation_eventfd_id,
+                maximum_file_bytes,
+            )
+            .map_err(|_error| malformed())?;
+            let valid = generation != 0
+                && template_generation != 0
+                && cgroup_name.is_none()
+                && cgroup_procs_name.is_none()
+                && cancellation_name.is_some()
+                && cgroup_device == 0
+                && cgroup_inode == 0
+                && cgroup_procs_inode == 0;
+            (Some(identity), valid)
+        }
+        (false, false) => {
+            let valid = template_generation == 0
+                && cgroup_name.is_none()
+                && cgroup_procs_name.is_none()
+                && cancellation_name.is_none()
+                && cgroup_device == 0
+                && cgroup_inode == 0
+                && cgroup_procs_inode == 0
+                && cancellation_eventfd_id == 0
+                && maximum_file_bytes == 0
+                && !consumed;
+            (None, valid)
+        }
+        (false, true) => (None, false),
     };
-    let staged_shape = generation != 0
-        && template_generation != 0
-        && cgroup_name.is_some()
-        && cgroup_procs_name.is_some()
-        && cancellation_name.is_some()
-        && cgroup_name != cancellation_name
-        && cgroup_name != cgroup_procs_name
-        && cgroup_procs_name != cancellation_name
-        && placement_bound;
-    let absent_shape = template_generation == 0
-        && cgroup_name.is_none()
-        && cgroup_procs_name.is_none()
-        && cancellation_name.is_none()
-        && cgroup_device == 0
-        && cgroup_inode == 0
-        && cgroup_procs_inode == 0
-        && cancellation_eventfd_id == 0
-        && maximum_file_bytes == 0
-        && !placement_bound
-        && !consumed;
-    if schema_version != u64::from(QMP_HOT_FORK_CHILD_PROCESS_CONTRACT_SCHEMA_VERSION)
-        || staged != identity.is_some()
-        || if staged { !staged_shape } else { !absent_shape }
-    {
+    if !valid_shape {
         return Err(malformed());
     }
 
@@ -392,9 +533,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn process_contract_requires_exact_staged_or_absent_shape() {
-        let staged = json!({
-            "schema-version": 3,
+    fn process_contract_accepts_all_three_v4_shapes_and_rejects_hybrids() {
+        let staged_with_cgroup = json!({
+            "schema-version": 4,
             "generation": 7,
             "template-generation": 3,
             "staged": true,
@@ -409,33 +550,74 @@ mod tests {
             "maximum-file-bytes": 4096,
             "cgroup-placement-bound": true,
         });
-        let parsed = parse_hot_fork_child_process_contract_state(&staged)
-            .expect("exact staged process contract should parse");
+        let parsed = parse_hot_fork_child_process_contract_state(&staged_with_cgroup)
+            .expect("exact cgroup-bound staged process contract should parse");
         assert!(parsed.staged());
+        assert!(parsed.cgroup_placement_bound());
         assert!(!parsed.consumed());
         assert_eq!(
             parsed
                 .identity()
-                .map(|identity| identity.cgroup_procs_inode()),
+                .and_then(QmpHotForkChildProcessContractIdentity::cgroup_procs_inode),
             Some(14)
         );
 
-        let mut legacy = staged.clone();
-        legacy["schema-version"] = json!(2);
-        assert!(parse_hot_fork_child_process_contract_state(&legacy).is_err());
+        let staged_without_cgroup = json!({
+            "schema-version": 4,
+            "generation": 8,
+            "template-generation": 3,
+            "staged": true,
+            "consumed": false,
+            "cancellation-fdname": "crucible-hfork-cancel-v1-0000000000000001",
+            "cgroup-device": 0,
+            "cgroup-inode": 0,
+            "cgroup-procs-inode": 0,
+            "cancellation-eventfd-id": 13,
+            "maximum-file-bytes": 4096,
+            "cgroup-placement-bound": false,
+        });
+        let parsed_no_cgroup = parse_hot_fork_child_process_contract_state(&staged_without_cgroup)
+            .expect("exact cgroup-less staged process contract should parse");
+        assert!(parsed_no_cgroup.staged());
+        assert!(!parsed_no_cgroup.cgroup_placement_bound());
+        assert!(parsed_no_cgroup.cgroup_name().is_none());
+        assert!(parsed_no_cgroup.cgroup_procs_name().is_none());
+        assert_eq!(
+            parsed_no_cgroup
+                .identity()
+                .map(QmpHotForkChildProcessContractIdentity::cancellation_eventfd_id),
+            Some(13)
+        );
 
-        let mut invalid = staged.clone();
-        invalid["cgroup-placement-bound"] = json!(false);
-        assert!(parse_hot_fork_child_process_contract_state(&invalid).is_err());
-        let mut missing_procs = staged;
+        // Legacy schema versions fail closed.
+        for legacy_version in [2, 3] {
+            let mut legacy = staged_with_cgroup.clone();
+            legacy["schema-version"] = json!(legacy_version);
+            assert!(parse_hot_fork_child_process_contract_state(&legacy).is_err());
+        }
+
+        // Hybrid shapes fail closed.
+        let mut unbound_flag_with_cgroup = staged_with_cgroup.clone();
+        unbound_flag_with_cgroup["cgroup-placement-bound"] = json!(false);
+        assert!(parse_hot_fork_child_process_contract_state(&unbound_flag_with_cgroup).is_err());
+
+        let mut missing_procs = staged_with_cgroup;
         missing_procs
             .as_object_mut()
             .expect("staged fixture is an object")
             .remove("cgroup-procs-fdname");
         assert!(parse_hot_fork_child_process_contract_state(&missing_procs).is_err());
 
+        let mut no_cgroup_with_device = staged_without_cgroup.clone();
+        no_cgroup_with_device["cgroup-device"] = json!(11);
+        assert!(parse_hot_fork_child_process_contract_state(&no_cgroup_with_device).is_err());
+
+        let mut no_cgroup_with_name = staged_without_cgroup;
+        no_cgroup_with_name["cgroup-fdname"] = json!("crucible-hfork-cgroup-v1-0000000000000001");
+        assert!(parse_hot_fork_child_process_contract_state(&no_cgroup_with_name).is_err());
+
         let absent = json!({
-            "schema-version": 3,
+            "schema-version": 4,
             "generation": 7,
             "template-generation": 0,
             "staged": false,
@@ -447,10 +629,13 @@ mod tests {
             "maximum-file-bytes": 0,
             "cgroup-placement-bound": false,
         });
-        assert!(
-            !parse_hot_fork_child_process_contract_state(&absent)
-                .expect("exact released process contract should parse")
-                .staged()
-        );
+        let parsed_absent = parse_hot_fork_child_process_contract_state(&absent)
+            .expect("exact released process contract should parse");
+        assert!(!parsed_absent.staged());
+        assert!(!parsed_absent.cgroup_placement_bound());
+
+        let mut absent_bound = absent;
+        absent_bound["cgroup-placement-bound"] = json!(true);
+        assert!(parse_hot_fork_child_process_contract_state(&absent_bound).is_err());
     }
 }

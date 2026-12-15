@@ -104,6 +104,7 @@ pub(crate) fn spawn_prepared_qemu_child_with_fds_in_directory_guarded(
         command.args(),
         image_pins.overlay.is_some(),
         run_directory.path(),
+        image_launch::qemu_supports_sandbox(command.executable()),
     )?;
     let (mut resources, child_resources) = create_spawn_resources(region_len)?;
     resources.fault_node_hash = command.plugin_fault_node_hash();

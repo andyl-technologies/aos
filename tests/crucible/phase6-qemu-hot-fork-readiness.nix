@@ -203,7 +203,7 @@ in
             "$out/child-process-contract-initial.json"
           jq -e -s '
             [.[] | select(has("return"))][-1].return == {
-              "schema-version": 2,
+              "schema-version": 4,
               "generation": 0,
               "template-generation": 0,
               "staged": false,

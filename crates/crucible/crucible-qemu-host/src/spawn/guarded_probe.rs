@@ -65,9 +65,13 @@ pub(crate) fn run_guarded_qemu_setup_probe(
                 .transpose()
         })
         .map_err(fail)?;
-    let probe_args =
-        image_launch::guarded_probe_args(args, overlay.is_some(), run_directory.path())
-            .map_err(fail)?;
+    let probe_args = image_launch::guarded_probe_args(
+        args,
+        overlay.is_some(),
+        run_directory.path(),
+        image_launch::qemu_supports_sandbox(launch.executable()),
+    )
+    .map_err(fail)?;
     let setup = GuardedSetupProbeCommand {
         args: &probe_args,
         root_overlay: overlay.as_ref(),

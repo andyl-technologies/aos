@@ -337,28 +337,52 @@ where
     /// Imports and stages one exact target-attempt process contract.
     ///
     /// Standard-QMP names are closed after QEMU has retained authenticated
-    /// duplicates; the one-shot stage remains until explicit release.
+    /// duplicates; the one-shot stage remains until explicit release. Cgroup
+    /// names, descriptors, and identity are strictly all-or-nothing and
+    /// validated before any QMP traffic is sent.
     ///
     /// # Errors
     ///
-    /// Returns [`QemuNodeChannelError`] when either transfer, stage, or monitor
-    /// descriptor close fails.
+    /// Returns [`QemuNodeChannelError`] when the cgroup basis is inconsistent
+    /// or when descriptor transfer, stage, or monitor descriptor close fails.
     #[cfg(target_os = "linux")]
     pub fn install_hot_fork_child_process_contract(
         &mut self,
         names: &crate::QmpHotForkChildProcessContractNames,
-        cgroup: BorrowedFd<'_>,
-        cgroup_procs: BorrowedFd<'_>,
+        cgroup: Option<(BorrowedFd<'_>, BorrowedFd<'_>)>,
         cancellation: BorrowedFd<'_>,
         identity: crate::QmpHotForkChildProcessContractIdentity,
         template_generation: u64,
     ) -> Result<crate::QmpHotForkChildProcessContractState, QemuNodeChannelError> {
-        self.client
-            .install_descriptor(names.cgroup(), cgroup)
-            .map_err(QemuNodeChannelError::from)?;
-        self.client
-            .install_descriptor(names.cgroup_procs(), cgroup_procs)
-            .map_err(QemuNodeChannelError::from)?;
+        let cgroup_transfer = match (
+            names.cgroup(),
+            names.cgroup_procs(),
+            cgroup,
+            identity.cgroup(),
+        ) {
+            (
+                Some(cgroup_name),
+                Some(cgroup_procs_name),
+                Some((cgroup_fd, cgroup_procs_fd)),
+                Some(_),
+            ) => Some((cgroup_name, cgroup_fd, cgroup_procs_name, cgroup_procs_fd)),
+            (None, None, None, None) => None,
+            _ => {
+                return Err(QemuNodeChannelError::new(
+                    "install hot-fork child process contract",
+                    "cgroup names, descriptors, and identity must either all be present or all be absent",
+                ));
+            }
+        };
+        if let Some((cgroup_name, cgroup_fd, cgroup_procs_name, cgroup_procs_fd)) = cgroup_transfer
+        {
+            self.client
+                .install_descriptor(cgroup_name, cgroup_fd)
+                .map_err(QemuNodeChannelError::from)?;
+            self.client
+                .install_descriptor(cgroup_procs_name, cgroup_procs_fd)
+                .map_err(QemuNodeChannelError::from)?;
+        }
         self.client
             .install_descriptor(names.cancellation(), cancellation)
             .map_err(QemuNodeChannelError::from)?;
@@ -375,12 +399,14 @@ where
         self.client
             .close_descriptor(names.cancellation())
             .map_err(QemuNodeChannelError::from)?;
-        self.client
-            .close_descriptor(names.cgroup_procs())
-            .map_err(QemuNodeChannelError::from)?;
-        self.client
-            .close_descriptor(names.cgroup())
-            .map_err(QemuNodeChannelError::from)?;
+        if let Some((cgroup_name, _, cgroup_procs_name, _)) = cgroup_transfer {
+            self.client
+                .close_descriptor(cgroup_procs_name)
+                .map_err(QemuNodeChannelError::from)?;
+            self.client
+                .close_descriptor(cgroup_name)
+                .map_err(QemuNodeChannelError::from)?;
+        }
         Ok(state)
     }
 

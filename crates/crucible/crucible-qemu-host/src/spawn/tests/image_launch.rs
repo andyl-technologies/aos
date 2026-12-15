@@ -239,12 +239,13 @@ fn guarded_absolute_overlay_is_bound_to_its_exact_generation() -> Result<(), Box
         })
         .collect();
 
-    let launch = guarded_launch_args(&args, true, directory)?;
-    let probe = spawn_image_launch::guarded_probe_args(&args, true, directory)?;
+    let launch = guarded_launch_args(&args, true, directory, false)?;
+    let probe = spawn_image_launch::guarded_probe_args(&args, true, directory, false)?;
     assert!(launch.iter().any(|arg| arg.contains("file=/dev/fdset/2")));
     assert!(probe.iter().any(|arg| arg.contains("file=/dev/fdset/2")));
     assert_eq!(probe[1], "fd=7,set=2,opaque=crucible-root-overlay-read");
     assert!(!probe.iter().any(|arg| arg.contains("overlay-write")));
+    assert!(!launch.iter().chain(&probe).any(|arg| arg == "-sandbox"));
     assert!(
         !launch
             .iter()
@@ -252,13 +253,29 @@ fn guarded_absolute_overlay_is_bound_to_its_exact_generation() -> Result<(), Box
             .any(|arg| arg.contains("file=/pinned/"))
     );
 
+    let sandboxed_probe = spawn_image_launch::guarded_probe_args(&args, true, directory, true)?;
+    assert_eq!(
+        &sandboxed_probe[sandboxed_probe.len() - 2..],
+        &[
+            String::from("-sandbox"),
+            String::from("on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"),
+        ]
+    );
+    assert!(!spawn_image_launch::qemu_supports_sandbox(
+        env::current_exe()?
+            .to_str()
+            .ok_or("non-UTF8 test executable path")?
+    ));
+
     for foreign in ["/other/generation", "/pinned/generation/../generation"] {
-        assert!(guarded_launch_args(&args, true, Path::new(foreign)).is_err());
-        assert!(spawn_image_launch::guarded_probe_args(&args, true, Path::new(foreign)).is_err());
+        assert!(guarded_launch_args(&args, true, Path::new(foreign), false).is_err());
+        assert!(
+            spawn_image_launch::guarded_probe_args(&args, true, Path::new(foreign), false).is_err()
+        );
     }
     let duplicated: Vec<_> = args.iter().chain(args.iter()).cloned().collect();
-    assert!(guarded_launch_args(&duplicated, true, directory).is_err());
-    assert!(spawn_image_launch::guarded_probe_args(&duplicated, true, directory).is_err());
+    assert!(guarded_launch_args(&duplicated, true, directory, false).is_err());
+    assert!(spawn_image_launch::guarded_probe_args(&duplicated, true, directory, false).is_err());
     Ok(())
 }
 

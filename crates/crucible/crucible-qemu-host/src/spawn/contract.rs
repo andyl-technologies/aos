@@ -553,41 +553,63 @@ impl QemuChildProcessContract {
         }
     }
 
-    /// Duplicates the cgroup directory, its `cgroup.procs`, and the
-    /// cancellation eventfd for one hot-fork contract stage, in that order.
+    /// Duplicates the optional cgroup directory and `cgroup.procs` pair plus
+    /// the cancellation eventfd for one hot-fork contract stage.
+    ///
+    /// Guarded contracts always require both cgroup descriptors and return
+    /// `Some((cgroup_directory, cgroup_procs))`. Unprivileged contracts return
+    /// `Some((cgroup_directory, cgroup_procs))` when a delegated user cgroup is
+    /// bound, or `None` when both cgroup descriptors are absent, rejecting any
+    /// half-present pair.
     pub(crate) fn duplicate_hot_fork_descriptors(
         &self,
-    ) -> Result<(OwnedFd, OwnedFd, OwnedFd), QemuSpawnError> {
-        let cgroup_directory = self
-            .cgroup_directory
-            .as_ref()
-            .ok_or_else(|| QemuSpawnError::Io {
-                operation: "duplicate hot-fork cgroup directory",
-                source: io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "process contract has no cgroup directory",
-                ),
-            })?
-            .try_clone()
-            .map_err(|source| QemuSpawnError::Io {
-                operation: "duplicate hot-fork cgroup directory",
-                source,
-            })?;
-        let cgroup_procs = self
-            .cgroup_procs
-            .as_ref()
-            .ok_or_else(|| QemuSpawnError::Io {
-                operation: "duplicate hot-fork cgroup.procs descriptor",
-                source: io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "process contract has no cgroup.procs descriptor",
-                ),
-            })?
-            .try_clone()
-            .map_err(|source| QemuSpawnError::Io {
-                operation: "duplicate hot-fork cgroup.procs descriptor",
-                source,
-            })?;
+    ) -> Result<(Option<(OwnedFd, OwnedFd)>, OwnedFd), QemuSpawnError> {
+        let cgroup_pair = match (
+            self.isolation_mode,
+            self.cgroup_directory.as_ref(),
+            self.cgroup_procs.as_ref(),
+        ) {
+            (_, Some(directory), Some(procs)) => {
+                let cgroup_directory =
+                    directory.try_clone().map_err(|source| QemuSpawnError::Io {
+                        operation: "duplicate hot-fork cgroup directory",
+                        source,
+                    })?;
+                let cgroup_procs = procs.try_clone().map_err(|source| QemuSpawnError::Io {
+                    operation: "duplicate hot-fork cgroup.procs descriptor",
+                    source,
+                })?;
+                Some((cgroup_directory, cgroup_procs))
+            }
+            (crate::AttemptIsolationMode::Unprivileged, None, None) => None,
+            (crate::AttemptIsolationMode::Unprivileged, _, _) => {
+                return Err(QemuSpawnError::Io {
+                    operation: "duplicate hot-fork cgroup descriptors",
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "unprivileged process contract must carry both cgroup descriptors or neither",
+                    ),
+                });
+            }
+            (crate::AttemptIsolationMode::Guarded, None, _) => {
+                return Err(QemuSpawnError::Io {
+                    operation: "duplicate hot-fork cgroup directory",
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "process contract has no cgroup directory",
+                    ),
+                });
+            }
+            (crate::AttemptIsolationMode::Guarded, Some(_), None) => {
+                return Err(QemuSpawnError::Io {
+                    operation: "duplicate hot-fork cgroup.procs descriptor",
+                    source: io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "process contract has no cgroup.procs descriptor",
+                    ),
+                });
+            }
+        };
         let cancellation_event =
             self.cancellation_event
                 .try_clone()
@@ -595,7 +617,7 @@ impl QemuChildProcessContract {
                     operation: "duplicate hot-fork cancellation eventfd",
                     source,
                 })?;
-        Ok((cgroup_directory, cgroup_procs, cancellation_event))
+        Ok((cgroup_pair, cancellation_event))
     }
 
     pub(crate) const fn maximum_writable_bytes(&self) -> u64 {

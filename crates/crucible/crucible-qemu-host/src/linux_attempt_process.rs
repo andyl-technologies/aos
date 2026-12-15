@@ -410,6 +410,19 @@ pub struct LinuxQemuHotForkChildProcessAuthority {
 }
 
 impl LinuxQemuHotForkChildProcessAuthority {
+    /// Builds an authority from parts already authenticated by a process owner.
+    pub(crate) const fn from_authenticated_parts(
+        basis: QemuHotForkChildProcessBasis,
+        identity: QemuProcessIdentity,
+        pidfd: OwnedFd,
+    ) -> Self {
+        Self {
+            basis,
+            identity,
+            pidfd,
+        }
+    }
+
     /// Builds an unvalidated authority for cross-crate ownership tests.
     ///
     /// The descriptor is accepted without pidfd or cgroup authentication. Test
@@ -522,15 +535,11 @@ impl QemuHotForkChildProcessOwner for LinuxQemuAttemptProcessOwner {
                     "attempt hot-fork child accounting overflowed",
                 )
             })?;
-        Ok(LinuxQemuHotForkChildProcessAuthority {
-            basis,
-            identity,
-            pidfd,
-        })
+        Ok(LinuxQemuHotForkChildProcessAuthority::from_authenticated_parts(basis, identity, pidfd))
     }
 }
 
-fn verify_pidfd_process_id(
+pub(crate) fn verify_pidfd_process_id(
     pidfd: &OwnedFd,
     expected_process_id: u32,
 ) -> Result<(), QemuNodeChannelError> {

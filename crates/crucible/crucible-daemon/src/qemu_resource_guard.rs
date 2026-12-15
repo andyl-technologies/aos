@@ -640,6 +640,17 @@ impl QemuAttemptHostResourceOwner for UnprivilegedAttemptHostResourceOwner {
     }
 }
 
+impl QemuHotForkChildProcessOwner for UnprivilegedAttemptHostResourceOwner {
+    type Authority = crucible_qemu_host::LinuxQemuHotForkChildProcessAuthority;
+
+    fn retain_hot_fork_child(
+        &mut self,
+        basis: QemuHotForkChildProcessBasis,
+    ) -> Result<Self::Authority, QemuNodeChannelError> {
+        self.host.retain_hot_fork_child(basis)
+    }
+}
+
 /// Unified sticky cancellation signal across unprivileged and guarded hosts.
 #[derive(Debug)]
 pub enum AttemptCancellationSignal {
@@ -824,6 +835,20 @@ impl QemuAttemptHostResourceOwner for AttemptHostResourceOwner {
         match self {
             Self::Unprivileged(owner) => owner.quarantine(),
             Self::Guarded(owner) => owner.quarantine(),
+        }
+    }
+}
+
+impl QemuHotForkChildProcessOwner for AttemptHostResourceOwner {
+    type Authority = crucible_qemu_host::LinuxQemuHotForkChildProcessAuthority;
+
+    fn retain_hot_fork_child(
+        &mut self,
+        basis: QemuHotForkChildProcessBasis,
+    ) -> Result<Self::Authority, QemuNodeChannelError> {
+        match self {
+            Self::Unprivileged(owner) => owner.retain_hot_fork_child(basis),
+            Self::Guarded(owner) => owner.retain_hot_fork_child(basis),
         }
     }
 }

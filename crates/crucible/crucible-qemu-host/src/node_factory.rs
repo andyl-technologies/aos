@@ -226,8 +226,7 @@ where
     fn install_hot_fork_child_process_contract(
         &mut self,
         names: &crate::QmpHotForkChildProcessContractNames,
-        cgroup: std::os::fd::BorrowedFd<'_>,
-        cgroup_procs: std::os::fd::BorrowedFd<'_>,
+        cgroup: Option<(std::os::fd::BorrowedFd<'_>, std::os::fd::BorrowedFd<'_>)>,
         cancellation: std::os::fd::BorrowedFd<'_>,
         identity: crate::QmpHotForkChildProcessContractIdentity,
         template_generation: u64,
@@ -235,7 +234,6 @@ where
         self.vmstate.install_hot_fork_child_process_contract(
             names,
             cgroup,
-            cgroup_procs,
             cancellation,
             identity,
             template_generation,

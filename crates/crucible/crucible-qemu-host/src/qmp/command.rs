@@ -575,18 +575,20 @@ impl QmpCommand<'_> {
                     );
                 }
                 if let Some(identity) = identity {
-                    arguments.insert(
-                        String::from("expected-cgroup-device"),
-                        Value::from(identity.cgroup_device()),
-                    );
-                    arguments.insert(
-                        String::from("expected-cgroup-inode"),
-                        Value::from(identity.cgroup_inode()),
-                    );
-                    arguments.insert(
-                        String::from("expected-cgroup-procs-inode"),
-                        Value::from(identity.cgroup_procs_inode()),
-                    );
+                    if let Some(cgroup) = identity.cgroup() {
+                        arguments.insert(
+                            String::from("expected-cgroup-device"),
+                            Value::from(cgroup.device()),
+                        );
+                        arguments.insert(
+                            String::from("expected-cgroup-inode"),
+                            Value::from(cgroup.inode()),
+                        );
+                        arguments.insert(
+                            String::from("expected-cgroup-procs-inode"),
+                            Value::from(cgroup.procs_inode()),
+                        );
+                    }
                     arguments.insert(
                         String::from("expected-cancellation-eventfd-id"),
                         Value::from(identity.cancellation_eventfd_id()),

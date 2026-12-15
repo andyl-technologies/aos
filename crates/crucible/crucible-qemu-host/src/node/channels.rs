@@ -836,14 +836,14 @@ pub(crate) trait QemuQmpMachineControlChannel: Send {
     ///
     /// # Errors
     ///
-    /// Returns [`QemuNodeChannelError`] when descriptor transfer fails, QEMU
-    /// rejects either exact kernel identity, or the template generation differs.
+    /// Returns [`QemuNodeChannelError`] when cgroup placement arguments are
+    /// inconsistent, descriptor transfer fails, QEMU rejects any exact kernel
+    /// identity, or the template generation differs.
     #[cfg(target_os = "linux")]
     fn install_hot_fork_child_process_contract(
         &mut self,
         _names: &crate::QmpHotForkChildProcessContractNames,
-        _cgroup: BorrowedFd<'_>,
-        _cgroup_procs: BorrowedFd<'_>,
+        _cgroup: Option<(BorrowedFd<'_>, BorrowedFd<'_>)>,
         _cancellation: BorrowedFd<'_>,
         _identity: crate::QmpHotForkChildProcessContractIdentity,
         _template_generation: u64,

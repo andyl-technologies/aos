@@ -29,7 +29,8 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write as _};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,11 +45,14 @@ use rustix::process::{Pid, PidfdFlags, Signal, getegid, geteuid, pidfd_open, pid
 
 use crate::cancellation_fanout::QemuCancellationFanout;
 use crate::linux_attempt_process::{
-    MAX_LINUX_QEMU_PROCESS_FINISH_TIMEOUT, MIN_LINUX_QEMU_PROCESS_FINISH_TIMEOUT,
+    LinuxQemuHotForkChildProcessAuthority, MAX_LINUX_QEMU_PROCESS_FINISH_TIMEOUT,
+    MIN_LINUX_QEMU_PROCESS_FINISH_TIMEOUT, verify_pidfd_process_id,
 };
 use crate::spawn::{QemuChildProcessContract, validate_guarded_launch_requirements};
 use crate::{
-    QemuLaunchResourceRequirements, QemuNodeChild, QemuPreparedRunDirectory, QemuVmRealizationError,
+    QemuHotForkChildProcessBasis, QemuHotForkChildProcessOwner, QemuLaunchResourceRequirements,
+    QemuNodeChannelError, QemuNodeChild, QemuPreparedRunDirectory, QemuVmRealizationError,
+    linux_process_identity,
 };
 
 const ATTEMPT_COUNTER_HEX_BYTES: usize = 16;
@@ -382,6 +386,8 @@ impl UnprivilegedAttemptHostFactory {
             canceled: Arc::new(AtomicBool::new(false)),
             delegated_cgroup: retained_cgroup,
             tracked_children: Vec::new(),
+            hot_fork_children_retained: 0,
+            tracked_hot_fork_pidfds: Vec::new(),
             maximum_vcpus,
             maximum_resident_bytes,
             maximum_writable_bytes,
@@ -444,6 +450,8 @@ pub struct UnprivilegedAttemptHostOwner {
     canceled: Arc<AtomicBool>,
     delegated_cgroup: Option<DelegatedUserCgroup>,
     tracked_children: Vec<TrackedUnprivilegedChild>,
+    hot_fork_children_retained: u32,
+    tracked_hot_fork_pidfds: Vec<OwnedFd>,
     maximum_vcpus: u32,
     maximum_resident_bytes: u64,
     maximum_writable_bytes: u64,
@@ -813,6 +821,15 @@ impl UnprivilegedAttemptHostOwner {
         }
         self.tracked_children = remaining;
 
+        let mut remaining_hot_fork = Vec::new();
+        for pidfd in self.tracked_hot_fork_pidfds.drain(..) {
+            if let Err(error) = kill_and_wait_pidfd_exit(&pidfd, deadline) {
+                first_error.get_or_insert(error);
+                remaining_hot_fork.push(pidfd);
+            }
+        }
+        self.tracked_hot_fork_pidfds = remaining_hot_fork;
+
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -907,6 +924,222 @@ impl Drop for UnprivilegedAttemptHostOwner {
     fn drop(&mut self) {
         if !self.cleaned_up {
             let _ = self.finish();
+        }
+    }
+}
+
+impl QemuHotForkChildProcessOwner for UnprivilegedAttemptHostOwner {
+    type Authority = LinuxQemuHotForkChildProcessAuthority;
+
+    fn retain_hot_fork_child(
+        &mut self,
+        basis: QemuHotForkChildProcessBasis,
+    ) -> Result<Self::Authority, QemuNodeChannelError> {
+        if self.terminal || self.cleaned_up || self.canceled.load(Ordering::Acquire) {
+            return Err(QemuNodeChannelError::new(
+                "retain forked child process",
+                "unprivileged attempt host authority is terminal or canceled",
+            ));
+        }
+        if self.hot_fork_children_retained >= DEFAULT_UNPRIVILEGED_DELEGATED_PIDS_MAX {
+            return Err(QemuNodeChannelError::new(
+                "retain forked child process",
+                "unprivileged attempt host exhausted its bounded hot-fork child slots",
+            ));
+        }
+
+        let child_pid = basis.child_process_id();
+        let source_pid = basis.source_process_id();
+        let raw_process_id = i32::try_from(child_pid)
+            .ok()
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| {
+                QemuNodeChannelError::new(
+                    "retain forked child process",
+                    "hot-fork child PID is outside the supported Linux range",
+                )
+            })?;
+        let pidfd = pidfd_open(raw_process_id, PidfdFlags::empty()).map_err(|source| {
+            QemuNodeChannelError::new(
+                "retain forked child process",
+                format!("open pidfd for hot-fork child: {source}"),
+            )
+        })?;
+        verify_pidfd_process_id(&pidfd, child_pid)?;
+
+        let identity = linux_process_identity(child_pid)
+            .map_err(|source| {
+                QemuNodeChannelError::new(
+                    "retain forked child process",
+                    format!("inspect hot-fork child process identity: {source}"),
+                )
+            })?
+            .ok_or_else(|| {
+                QemuNodeChannelError::new(
+                    "retain forked child process",
+                    "hot-fork child exited before identity authentication",
+                )
+            })?;
+
+        verify_child_parent_and_executable(child_pid, source_pid)?;
+        if let Some(cgroup) = self.delegated_cgroup.as_ref() {
+            verify_pid_in_delegated_cgroup(cgroup, child_pid)?;
+        }
+        // Re-verify the pidfd after `/proc` and cgroup reads to close PID-reuse races.
+        verify_pidfd_process_id(&pidfd, child_pid)?;
+
+        let tracked_pidfd = pidfd.try_clone().map_err(|source| {
+            QemuNodeChannelError::new(
+                "retain forked child process",
+                format!("duplicate hot-fork child pidfd for teardown tracking: {source}"),
+            )
+        })?;
+        self.hot_fork_children_retained = self
+            .hot_fork_children_retained
+            .checked_add(1)
+            .ok_or_else(|| {
+                QemuNodeChannelError::new(
+                    "retain forked child process",
+                    "unprivileged hot-fork child accounting overflowed",
+                )
+            })?;
+        self.tracked_hot_fork_pidfds.push(tracked_pidfd);
+        Ok(LinuxQemuHotForkChildProcessAuthority::from_authenticated_parts(basis, identity, pidfd))
+    }
+}
+
+fn verify_child_parent_and_executable(
+    child_pid: u32,
+    source_pid: u32,
+) -> Result<(), QemuNodeChannelError> {
+    let stat = fs::read_to_string(format!("/proc/{child_pid}/stat")).map_err(|source| {
+        QemuNodeChannelError::new(
+            "retain forked child process",
+            format!("read /proc/{child_pid}/stat: {source}"),
+        )
+    })?;
+    let suffix = stat
+        .rsplit_once(") ")
+        .map(|(_, suffix)| suffix)
+        .ok_or_else(|| {
+            QemuNodeChannelError::new(
+                "retain forked child process",
+                format!("malformed /proc/{child_pid}/stat"),
+            )
+        })?;
+    let observed_ppid = suffix
+        .split_ascii_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or_else(|| {
+            QemuNodeChannelError::new(
+                "retain forked child process",
+                format!("missing parent PID in /proc/{child_pid}/stat"),
+            )
+        })?;
+    if observed_ppid != source_pid {
+        return Err(QemuNodeChannelError::new(
+            "retain forked child process",
+            format!(
+                "hot-fork child parent PID {observed_ppid} does not match source PID {source_pid}"
+            ),
+        ));
+    }
+
+    let child_exe = fs::metadata(format!("/proc/{child_pid}/exe")).map_err(|source| {
+        QemuNodeChannelError::new(
+            "retain forked child process",
+            format!("inspect /proc/{child_pid}/exe: {source}"),
+        )
+    })?;
+    let source_exe = fs::metadata(format!("/proc/{source_pid}/exe")).map_err(|source| {
+        QemuNodeChannelError::new(
+            "retain forked child process",
+            format!("inspect /proc/{source_pid}/exe: {source}"),
+        )
+    })?;
+    if child_exe.dev() != source_exe.dev() || child_exe.ino() != source_exe.ino() {
+        return Err(QemuNodeChannelError::new(
+            "retain forked child process",
+            "hot-fork child executable identity does not match source QEMU executable",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_pid_in_delegated_cgroup(
+    cgroup: &DelegatedUserCgroup,
+    child_pid: u32,
+) -> Result<(), QemuNodeChannelError> {
+    let procs = read_cgroup_control_at(&cgroup.directory, "cgroup.procs").map_err(|source| {
+        QemuNodeChannelError::new(
+            "retain forked child process",
+            format!("read delegated attempt cgroup.procs: {source}"),
+        )
+    })?;
+    let present = procs
+        .lines()
+        .any(|line| line.trim().parse::<u32>().ok() == Some(child_pid));
+    if !present {
+        return Err(QemuNodeChannelError::new(
+            "retain forked child process",
+            format!("hot-fork child PID {child_pid} is absent from delegated attempt cgroup"),
+        ));
+    }
+    Ok(())
+}
+
+fn kill_and_wait_pidfd_exit(
+    pidfd: &OwnedFd,
+    deadline: Instant,
+) -> Result<(), QemuVmRealizationError> {
+    match pidfd_send_signal(pidfd, Signal::KILL) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+        Err(source) => {
+            return Err(QemuVmRealizationError::ReapQuarantined {
+                operation: "signal unprivileged hot-fork child",
+                message: source.to_string(),
+            });
+        }
+    }
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        let mut descriptor = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `descriptor` points to a single valid `libc::pollfd` for the
+        // duration of the blocking `poll` syscall on the live owned `pidfd`.
+        let ready = unsafe { libc::poll(&mut descriptor, 1, timeout_ms) };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(QemuVmRealizationError::ReapQuarantined {
+                operation: "wait for unprivileged hot-fork child exit",
+                message: error.to_string(),
+            });
+        }
+        if ready > 0 {
+            if (descriptor.revents & libc::POLLNVAL) != 0 {
+                return Err(QemuVmRealizationError::ReapQuarantined {
+                    operation: "wait for unprivileged hot-fork child exit",
+                    message: String::from("tracked hot-fork pidfd became invalid"),
+                });
+            }
+            if (descriptor.revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                return Ok(());
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(QemuVmRealizationError::ReapQuarantined {
+                operation: "wait for unprivileged hot-fork child exit",
+                message: String::from("tracked hot-fork child did not exit within finish timeout"),
+            });
         }
     }
 }
@@ -1347,7 +1580,6 @@ fn io_unavailable(operation: &'static str, source: io::Error) -> QemuVmRealizati
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::os::unix::fs::MetadataExt as _;
     use std::process::{Command, Stdio};
 
     use super::*;
@@ -1455,9 +1687,16 @@ mod tests {
             AttemptIsolationMode::Unprivileged
         );
         if owner.delegated_cgroup.is_none() {
+            let (cgroup_pair, _cancel) = contract.duplicate_hot_fork_descriptors()?;
             assert!(
-                contract.duplicate_hot_fork_descriptors().is_err(),
-                "hot-fork descriptor duplication must fail closed without cgroup descriptors"
+                cgroup_pair.is_none(),
+                "unprivileged hot-fork descriptor duplication without delegated cgroup must return None"
+            );
+        } else {
+            let (cgroup_pair, _cancel) = contract.duplicate_hot_fork_descriptors()?;
+            assert!(
+                cgroup_pair.is_some(),
+                "unprivileged hot-fork descriptor duplication with delegated cgroup must return Some"
             );
         }
 
@@ -1610,5 +1849,125 @@ mod tests {
             strict_cgroup_v2_ancestors(&deep).len(),
             MAX_CGROUP_ANCESTOR_DEPTH
         );
+    }
+
+    fn test_hot_fork_request() -> crate::QmpHotForkRequest {
+        crate::QmpHotForkRequest::for_test(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+    }
+
+    #[test]
+    fn retain_hot_fork_child_helper_process() {
+        if std::env::var_os("CRUCIBLE_UNPRIV_HOT_FORK_CHILD_HELPER").is_none() {
+            return;
+        }
+        thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn retain_hot_fork_child_rejects_dead_mismatched_source_and_foreign_exe()
+    -> Result<(), Box<dyn Error>> {
+        let root = disk_backed_tempdir()?;
+        let attempt_root = root.path().join("unprivileged-attempts");
+        let config = UnprivilegedAttemptHostConfig::new(
+            &attempt_root,
+            "unpriv-hfork-reject",
+            DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT,
+        )?;
+        let mut factory = UnprivilegedAttemptHostFactory::open(config)?;
+        let mut owner = factory.begin(1, 64 * 1024 * 1024, 64 * 1024 * 1024)?;
+
+        let mut exited = Command::new("true").spawn()?;
+        let dead_pid = exited.id();
+        exited.wait()?;
+        let dead_basis = QemuHotForkChildProcessBasis::for_test(
+            std::process::id(),
+            dead_pid,
+            test_hot_fork_request(),
+        );
+        assert!(owner.retain_hot_fork_child(dead_basis).is_err());
+
+        let mut foreign = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let foreign_pid = foreign.id();
+
+        let wrong_source_basis =
+            QemuHotForkChildProcessBasis::for_test(1, foreign_pid, test_hot_fork_request());
+        assert!(owner.retain_hot_fork_child(wrong_source_basis).is_err());
+
+        let foreign_exe_basis = QemuHotForkChildProcessBasis::for_test(
+            std::process::id(),
+            foreign_pid,
+            test_hot_fork_request(),
+        );
+        assert!(owner.retain_hot_fork_child(foreign_exe_basis).is_err());
+
+        let _ = foreign.kill();
+        let _ = foreign.wait();
+        assert_eq!(owner.hot_fork_children_retained, 0);
+        assert!(owner.tracked_hot_fork_pidfds.is_empty());
+        owner.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn retain_hot_fork_child_accepts_matching_child_and_kills_via_pidfd_before_dir_removal()
+    -> Result<(), Box<dyn Error>> {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let root = disk_backed_tempdir()?;
+        let attempt_root = root.path().join("unprivileged-attempts");
+        let config = UnprivilegedAttemptHostConfig::new(
+            &attempt_root,
+            "unpriv-hfork-accept",
+            DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT,
+        )?;
+        let mut factory = UnprivilegedAttemptHostFactory::open(config)?;
+        let mut owner = factory.begin(1, 64 * 1024 * 1024, 64 * 1024 * 1024)?;
+        let attempt_path = owner.run_directory()?.to_path_buf();
+
+        let mut child = Command::new(std::env::current_exe()?)
+            .env("CRUCIBLE_UNPRIV_HOT_FORK_CHILD_HELPER", "1")
+            .args([
+                "--exact",
+                "unprivileged_attempt_host::tests::retain_hot_fork_child_helper_process",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let child_pid = child.id();
+
+        if let Some(cgroup) = owner.delegated_cgroup.as_ref() {
+            write_cgroup_control_at(
+                &cgroup.directory,
+                "cgroup.procs",
+                format!("{child_pid}\n").as_bytes(),
+            )?;
+        }
+
+        let basis = QemuHotForkChildProcessBasis::for_test(
+            std::process::id(),
+            child_pid,
+            test_hot_fork_request(),
+        );
+        let authority = owner.retain_hot_fork_child(basis)?;
+        assert_eq!(authority.basis(), basis);
+        assert_eq!(authority.identity().process_id, child_pid);
+        assert_eq!(owner.hot_fork_children_retained, 1);
+        assert_eq!(owner.tracked_hot_fork_pidfds.len(), 1);
+
+        assert!(attempt_path.exists());
+        owner.finish()?;
+        assert!(!attempt_path.exists());
+        assert!(owner.tracked_hot_fork_pidfds.is_empty());
+
+        let status = child.wait()?;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        drop(authority);
+        Ok(())
     }
 }
