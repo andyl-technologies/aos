@@ -10,7 +10,7 @@ use crate::model::{
     CreateOutcome, GetResult, HeadResult, ListEntry, OpenMode, StoreOp, SwapOutcome,
     key_class_permits,
 };
-use crate::probe::probe_store;
+use crate::probe::{probe_create_only, probe_create_swap, probe_store};
 
 /// Low-level object store interface providing read-after-write single-key
 /// primitives and eventually-consistent prefix listing (`Terrane.Store`).
@@ -18,6 +18,33 @@ use crate::probe::probe_store;
 pub trait ObjectStore: Send + Sync {
     /// Reads the value and metadata stored under `key`, or `None` if absent.
     async fn get(&self, key: &str) -> Result<Option<GetResult>, StoreError>;
+
+    /// Reads up to `len` bytes starting at byte `offset` of `key`, or `None`
+    /// if `key` is absent or `offset` lies at or past EOF.
+    ///
+    /// Backends that support positional reads (`FsStore`, `MemoryBucket`,
+    /// `S3Store`) override this method to transfer only `[offset, offset + len)`.
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let Some(res) = self.get(key).await? else {
+            return Ok(None);
+        };
+        if len == 0 {
+            return Ok(Some(Bytes::new()));
+        }
+        let total = res.value.len() as u64;
+        if offset >= total {
+            return Ok(None);
+        }
+        let start = usize::try_from(offset).unwrap_or(res.value.len());
+        let take = usize::try_from(len).unwrap_or(res.value.len());
+        let end = start.saturating_add(take).min(res.value.len());
+        Ok(Some(res.value.slice(start..end)))
+    }
 
     /// Reads metadata for `key` without transferring its body, or `None` if absent.
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError>;
@@ -55,7 +82,7 @@ pub struct TypedStore<B> {
 
 impl<B: ObjectStore> TypedStore<B> {
     /// Probes `backend` using a fresh per-invocation `PROBE/<nonce>` key and opens
-    /// it in [`OpenMode::ReadWrite`] only if all seven conditional-write checks pass.
+    /// it in [`OpenMode::ReadWrite`] only if all eleven conditional-write checks pass.
     ///
     /// # Errors
     ///
@@ -63,6 +90,41 @@ impl<B: ObjectStore> TypedStore<B> {
     pub async fn open(backend: B, nonces: &dyn NonceSource) -> Result<Self, StoreError> {
         let nonce = nonces.next_nonce()?;
         let mode = probe_store(&backend, nonce).await?;
+        Ok(Self { backend, mode })
+    }
+
+    /// Probes `backend` on `<prefix>PROBE/<nonce>` with the 9-step `createSwap`
+    /// probe (never issuing `DELETE`) and opens in [`OpenMode::CreateSwap`] only
+    /// if all nine checks pass, failing closed to [`OpenMode::ReadOnly`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if acquiring a probe nonce or executing probe I/O fails.
+    pub async fn open_create_swap(
+        backend: B,
+        prefix: &str,
+        nonces: &dyn NonceSource,
+    ) -> Result<Self, StoreError> {
+        let nonce = nonces.next_nonce()?;
+        let mode = probe_create_swap(&backend, prefix, nonce).await?;
+        Ok(Self { backend, mode })
+    }
+
+    /// Probes `backend` on `<prefix>PROBE/<nonce>` with the 3-step `createOnly`
+    /// probe (never issuing `SWAP` or `DELETE`) and opens in
+    /// [`OpenMode::CreateOnly`] only if all three checks pass, failing closed to
+    /// [`OpenMode::ReadOnly`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if acquiring a probe nonce or executing probe I/O fails.
+    pub async fn open_create_only(
+        backend: B,
+        prefix: &str,
+        nonces: &dyn NonceSource,
+    ) -> Result<Self, StoreError> {
+        let nonce = nonces.next_nonce()?;
+        let mode = probe_create_only(&backend, prefix, nonce).await?;
         Ok(Self { backend, mode })
     }
 
@@ -115,6 +177,23 @@ impl<B: ObjectStore> TypedStore<B> {
     pub async fn get(&self, key: &StoreKey) -> Result<Option<GetResult>, StoreError> {
         let rendered = self.authorize(key, StoreOp::Get)?;
         self.backend.get(&rendered).await
+    }
+
+    /// Reads up to `len` bytes starting at byte `offset` of `key`, enforcing
+    /// key-class rules without transferring the entire object when supported.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ProbeKeyForbidden`] for `StoreKey::Probe`,
+    /// [`StoreError::Format`] for invalid keys, or any backend I/O error.
+    pub async fn get_range(
+        &self,
+        key: &StoreKey,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let rendered = self.authorize(key, StoreOp::Get)?;
+        self.backend.get_range(&rendered, offset, len).await
     }
 
     /// Reads metadata for `key` without transferring its body.

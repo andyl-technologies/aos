@@ -9,7 +9,7 @@ use prost::Message as _;
 use serde::Deserialize;
 use serde_json::json;
 use terrane_authz::Verb;
-use terrane_format::domain::Domain;
+use terrane_catalog::GENESIS_HASH;
 use terrane_surfaces::actions;
 
 use super::auth::{
@@ -27,7 +27,7 @@ const MAX_ACTIONS_DOWNLOADS: usize = 4096;
 impl SurfaceRegistry {
     /// Handles one HTTP request routed to the GitHub Actions Cache surface.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_actions<F>(
+    pub(super) fn handle_actions(
         &mut self,
         method: &Method,
         raw_target: &str,
@@ -35,13 +35,10 @@ impl SurfaceRegistry {
         raw_query: &str,
         headers: &HeaderMap,
         body: &[u8],
-        auth: &mut SurfaceAuthContext<'_, F>,
+        auth: &mut SurfaceAuthContext<'_>,
         writer_out: &mut Option<SurfaceWriter>,
         restored_upload_out: &mut Option<(u64, ActionsUploadSession)>,
-    ) -> Response<Body>
-    where
-        F: Fn(&Domain, &[Vec<u8>]) -> u64,
-    {
+    ) -> Response<Body> {
         self.prune_expired(auth.now);
 
         let required_verb = match raw_path {
@@ -108,7 +105,18 @@ impl SurfaceRegistry {
                 self.handle_twirp_create(is_proto, body, auth.now)
             }
             "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload" => {
-                self.handle_twirp_finalize(is_proto, body, auth.now, restored_upload_out)
+                let writer_token_id = writer_out.as_ref().map_or(GENESIS_HASH, |w| w.token_id);
+                let origin_claims: Vec<(Vec<u8>, Vec<u8>)> = writer_out
+                    .as_ref()
+                    .map_or_else(Vec::new, |w| w.origin_claims.clone());
+                self.handle_twirp_finalize(
+                    is_proto,
+                    body,
+                    auth.now,
+                    writer_token_id,
+                    &origin_claims,
+                    restored_upload_out,
+                )
             }
             "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL" => {
                 self.handle_twirp_get_download_url(is_proto, body, auth.now)
@@ -146,22 +154,9 @@ impl SurfaceRegistry {
         let Some((first_key, restore_keys)) = stems.split_first() else {
             return status_response(StatusCode::BAD_REQUEST, "application/json", Vec::new());
         };
-        let times = &self.actions_entry_times;
         let version_bytes = version.as_bytes();
-        let matched = actions::match_key(
-            &self.actions_contents,
-            &self.actions_tree,
-            &|key| {
-                let norm = actions::normalize_key(key);
-                times
-                    .get(&(version_bytes.to_vec(), norm))
-                    .copied()
-                    .unwrap_or(0)
-            },
-            version_bytes,
-            first_key,
-            restore_keys,
-        );
+        let matched =
+            actions::match_key(&self.actions_state, version_bytes, first_key, restore_keys);
         match matched {
             Some(matched_key) => {
                 let dl_id = self.allocate_actions_download(
@@ -195,13 +190,8 @@ impl SurfaceRegistry {
         let Some(entry) = self.actions_downloads.get(&id) else {
             return status_response(StatusCode::NOT_FOUND, "application/json", Vec::new());
         };
-        match actions::project_entry(
-            &self.actions_contents,
-            &self.actions_tree,
-            &entry.version,
-            &entry.norm_key,
-        ) {
-            Some(bytes) => {
+        match actions::live_entry(&self.actions_state, &entry.version, &entry.norm_key) {
+            Some((bytes, _)) => {
                 let len = bytes.len();
                 let body = if *method == Method::HEAD {
                     Vec::new()
@@ -265,7 +255,7 @@ impl SurfaceRegistry {
                 if !session.staged_order.iter().any(|b| b == &block_id) {
                     session.staged_order.push(block_id.clone());
                 }
-                session.upload.stage_block(block_id, body.to_vec());
+                session.upload = session.upload.clone().stage_block(block_id, body.to_vec());
                 status_response(StatusCode::CREATED, "application/xml", Vec::new())
             }
             Some("blocklist") => {
@@ -292,7 +282,10 @@ impl SurfaceRegistry {
                 }
                 session.staged_bytes = next_total;
                 session.block_sizes.insert(block_id.clone(), body.len());
-                session.upload.stage_block(block_id.clone(), body.to_vec());
+                session.upload = session
+                    .upload
+                    .clone()
+                    .stage_block(block_id.clone(), body.to_vec());
                 session.block_list = Some(vec![block_id]);
                 status_response(StatusCode::CREATED, "application/xml", Vec::new())
             }
@@ -316,12 +309,7 @@ impl SurfaceRegistry {
             };
             (req.key, req.version)
         };
-        match actions::reserve(
-            &self.actions_contents,
-            &self.actions_tree,
-            version.as_bytes(),
-            key.as_bytes(),
-        ) {
+        match actions::reserve(&self.actions_state, version.as_bytes(), key.as_bytes()) {
             Ok(upload) => {
                 let norm_key = actions::normalize_key(key.as_bytes());
                 self.actions_uploads.retain(|_, s| {
@@ -393,6 +381,8 @@ impl SurfaceRegistry {
         is_proto: bool,
         body: &[u8],
         now: u64,
+        writer_token_id: terrane_core::base::Digest,
+        origin_claims: &[(Vec<u8>, Vec<u8>)],
         restored_upload_out: &mut Option<(u64, ActionsUploadSession)>,
     ) -> Response<Body> {
         let (key, version, size_bytes) = if is_proto {
@@ -422,7 +412,7 @@ impl SurfaceRegistry {
         let Some(upload_id) = found_id else {
             return twirp_error(StatusCode::NOT_FOUND, "not_found", "upload not found");
         };
-        let Some(session) = self.actions_uploads.remove(&upload_id) else {
+        let Some(session) = self.actions_uploads.get(&upload_id) else {
             return twirp_error(StatusCode::NOT_FOUND, "not_found", "upload not found");
         };
         let block_list = session
@@ -430,9 +420,9 @@ impl SurfaceRegistry {
             .clone()
             .unwrap_or_else(|| session.staged_order.clone());
         let op = match size_bytes {
-            Some(expected) if expected > 0 => {
-                session.upload.commit_blocks_sized(&block_list, expected)
-            }
+            Some(expected) if expected > 0 => session
+                .upload
+                .commit_blocks_sized(&block_list, expected as u64),
             _ => session.upload.commit_blocks(&block_list),
         };
         let Some(commit_op) = op else {
@@ -442,12 +432,18 @@ impl SurfaceRegistry {
                 "missing staged blocks or size mismatch",
             );
         };
-        match actions::apply(&mut self.actions_contents, &commit_op, &self.actions_tree) {
-            Ok(next_tree) => {
-                self.actions_tree = next_tree;
-                self.actions_entry_times
-                    .insert((version.into_bytes(), norm_key), now);
-                *restored_upload_out = Some((upload_id, session));
+        match actions::apply(
+            &commit_op,
+            now,
+            &self.actions_state,
+            writer_token_id,
+            origin_claims,
+        ) {
+            Ok(next_state) => {
+                self.actions_state = next_state;
+                if let Some(removed) = self.actions_uploads.remove(&upload_id) {
+                    *restored_upload_out = Some((upload_id, removed));
+                }
                 if is_proto {
                     let msg = TwirpFinalizeCacheEntryResponse {
                         ok: true,
@@ -497,18 +493,9 @@ impl SurfaceRegistry {
         };
         let restore_bytes: Vec<Vec<u8>> =
             restore_keys.into_iter().map(String::into_bytes).collect();
-        let times = &self.actions_entry_times;
         let version_bytes = version.as_bytes();
         let matched = actions::match_key(
-            &self.actions_contents,
-            &self.actions_tree,
-            &|k| {
-                let norm = actions::normalize_key(k);
-                times
-                    .get(&(version_bytes.to_vec(), norm))
-                    .copied()
-                    .unwrap_or(0)
-            },
+            &self.actions_state,
             version_bytes,
             key.as_bytes(),
             &restore_bytes,

@@ -7,10 +7,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
-use terrane_conformance::history_json::{
-    outcome_name, parse_commits, parse_ref_record, render_ref_record, split_slash_path,
+use terrane_authz::{AuthzError, Preimage, TokenSignatureScheme};
+use terrane_catalog::{
+    EntryKind, FreshnessMode, GENESIS_HASH, RecallEntry, RecallSet, RecallTarget, RefBinding,
+    RouterEnv, ScopedLabel, Selector, Snapshot, Tier, TrustScope, Variant, active_heads,
+    canonicalize_recalls, is_recalled, pick_best_variant, pick_earliest_variant,
+    resolve_branch_with_variants, resolve_tag_with_variants,
 };
+use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
+use terrane_conformance::history_json::{parse_commits, split_slash_path};
 use terrane_conformance::tree_json::{
     parse_bytes_spec, parse_chunker_profile, parse_digest_value, parse_name, parse_node,
     render_digest, render_name, render_node, render_path, render_word_hex,
@@ -20,7 +25,7 @@ use terrane_conformance::{
     vectors_root,
 };
 use terrane_core::algebra::{Change, MergePolicy, apply, diff, merge};
-use terrane_core::base::{ContentRef, Kind};
+use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::chunker::{ChunkerProfile, production_gear_table};
 use terrane_core::content::{
     ContentError, ContentObject, HashFn, Manifest, ManifestCodec, read as content_read,
@@ -31,10 +36,11 @@ use terrane_core::ident::{
     blake3_xof, format_digest, hex_decode, hex_encode, object_id, parse_digest, sha256_hash,
 };
 use terrane_core::prolly::ProllyProfile;
-use terrane_core::refs::{
-    DEFAULT_RETIRE_DELAY_SECS, RefName, RefOutcome, RefRecord, RefWrite, check,
-};
+use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace, decode_ref_op, encode_ref_op};
 use terrane_core::tree::Node;
+use terrane_format::FormatError;
+use terrane_format::commit::SignatureScheme;
+use terrane_format::domain::Domain;
 
 const PR3_SUITES: &[&str] = &[
     "blake3",
@@ -900,109 +906,443 @@ fn vectors_blame() {
 // 13. refs
 // ---------------------------------------------------------------------------
 
+struct AlwaysAcceptSigScheme(Vec<u8>);
+
+impl SignatureScheme for AlwaysAcceptSigScheme {
+    fn sign(&self, _key: &[u8], _msg: &[u8]) -> Result<Vec<u8>, FormatError> {
+        Ok(vec![0x01; 64])
+    }
+
+    fn verify(&self, _public_key: &[u8], _msg: &[u8], _sig: &[u8]) -> bool {
+        true
+    }
+
+    fn public_key(&self, _key: &[u8]) -> Result<Vec<u8>, FormatError> {
+        Ok(self.0.clone())
+    }
+}
+
+struct AlwaysAcceptAuthScheme;
+
+impl TokenSignatureScheme for AlwaysAcceptAuthScheme {
+    fn verify(&self, _pk: &[u8], _msg: &[u8], _sig: &[u8]) -> bool {
+        true
+    }
+
+    fn encode(&self, _preimage: Preimage<'_>) -> Result<Vec<u8>, AuthzError> {
+        Ok(Vec::new())
+    }
+}
+
+fn parse_ref_op_json(v: &Value) -> Result<RefOp, ConformanceError> {
+    let supersedes: Vec<Digest> = match v.get("supersedes").and_then(Value::as_array) {
+        Some(arr) => arr
+            .iter()
+            .map(parse_digest_value)
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
+    let kind = v
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_msg("refs.op.kind", "missing `kind`"))?;
+    match kind {
+        "advance" => {
+            let target = parse_digest_value(
+                v.get("target")
+                    .ok_or_else(|| err_msg("refs.op.target", "missing `target`"))?,
+            )?;
+            Ok(RefOp::Advance {
+                commit_id: target,
+                parents: supersedes,
+            })
+        }
+        "delete" => Ok(RefOp::Delete { supersedes }),
+        other => Err(err_msg(
+            "refs.op.kind",
+            format!("unknown RefOp kind: {other}"),
+        )),
+    }
+}
+
+fn render_ref_op_json(op: &RefOp) -> Value {
+    match op {
+        RefOp::Advance { commit_id, parents } => json!({
+            "kind": "advance",
+            "target": render_digest(commit_id),
+            "supersedes": parents.iter().map(render_digest).collect::<Vec<_>>(),
+        }),
+        RefOp::Delete { supersedes } => json!({
+            "kind": "delete",
+            "supersedes": supersedes.iter().map(render_digest).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+fn ref_space_str(space: RefSpace) -> &'static str {
+    match space {
+        RefSpace::Heads => "heads",
+        RefSpace::Tags => "tags",
+        RefSpace::Jobs => "jobs",
+    }
+}
+
+fn ref_op_target(op: &RefOp) -> Option<Digest> {
+    match op {
+        RefOp::Advance { commit_id, .. } => Some(*commit_id),
+        RefOp::Delete { .. } => None,
+    }
+}
+
+fn parse_origin_labels(v: &Value, field: &str) -> Result<Vec<ScopedLabel>, ConformanceError> {
+    let Some(arr) = v.get(field).and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let k = item
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err_msg(field, "missing label `key`"))?;
+        let val = item
+            .get("value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err_msg(field, "missing label `value`"))?;
+        out.push(ScopedLabel {
+            scope: TrustScope::Origin,
+            key: k.as_bytes().to_vec(),
+            value: val.as_bytes().to_vec(),
+        });
+    }
+    Ok(out)
+}
+
 #[test]
 fn vectors_refs() {
     let count = run_suite("refs", |pair| {
-        let delay = pair
-            .input
-            .get("delay")
-            .and_then(Value::as_u64)
-            .unwrap_or(DEFAULT_RETIRE_DELAY_SECS);
-        let raw_refs = pair
-            .input
-            .get("refs")
-            .and_then(Value::as_array)
-            .ok_or_else(|| err_msg("refs.refs", "missing `refs`"))?;
-        let raw_writes = pair
-            .input
-            .get("writes")
-            .and_then(Value::as_array)
-            .ok_or_else(|| err_msg("refs.writes", "missing `writes`"))?;
-
-        let mut store: BTreeMap<RefName, RefRecord> = BTreeMap::new();
-        let mut mention_order: Vec<RefName> = Vec::new();
-        let mut seen: BTreeSet<RefName> = BTreeSet::new();
-
-        for item in raw_refs {
-            let name_str = item
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| err_msg("refs.refs[].name", "missing `name`"))?;
-            let name = RefName::parse(name_str).map_err(|_| {
-                err_msg("refs.refs[].name", format!("invalid ref name: {name_str}"))
-            })?;
-            let record = parse_ref_record(
-                item.get("record")
-                    .ok_or_else(|| err_msg("refs.refs[].record", "missing `record`"))?,
-            )?;
-            if seen.insert(name.clone()) {
-                mention_order.push(name.clone());
-            }
-            store.entry(name).or_insert(record);
-        }
-
-        let mut outcomes = Vec::with_capacity(raw_writes.len());
-        for item in raw_writes {
-            let name_str = item
-                .get("name")
-                .and_then(Value::as_str)
-                .ok_or_else(|| err_msg("refs.writes[].name", "missing `name`"))?;
-            let expected = match item.get("expected") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(parse_ref_record(v)?),
+        if let Some(op_json) = pair.input.get("encodeOp") {
+            let op = parse_ref_op_json(op_json)?;
+            let encoded = encode_ref_op(&op).unwrap_or_default();
+            let hex_out = if decode_ref_op(&encoded).ok().as_ref() == Some(&op) {
+                Value::String(hex_encode(&encoded))
+            } else {
+                Value::Null
             };
-            let new = parse_ref_record(
-                item.get("new")
-                    .ok_or_else(|| err_msg("refs.writes[].new", "missing `new`"))?,
-            )?;
-            let fence = item.get("fence").and_then(Value::as_u64);
-            let descends = item
-                .get("descends")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let now = item.get("now").and_then(Value::as_u64).unwrap_or(0);
+            return Ok(json!({ "hex": hex_out }));
+        }
 
-            match RefName::parse(name_str) {
-                Err(_) => {
-                    outcomes.push(Value::String(outcome_name(RefOutcome::BadName).to_owned()))
-                }
-                Ok(name) => {
-                    if seen.insert(name.clone()) {
-                        mention_order.push(name.clone());
-                    }
-                    let write = RefWrite {
-                        name: name.clone(),
-                        expected,
-                        new: new.clone(),
-                        fence,
-                        descends,
-                        now,
+        if let Some(hex_str) = pair.input.get("decodeOp").and_then(Value::as_str) {
+            let bytes = hex_decode(hex_str)
+                .map_err(|_| err_msg("refs.decodeOp", format!("bad hex: {hex_str}")))?;
+            let out = match decode_ref_op(&bytes) {
+                Ok(op) => render_ref_op_json(&op),
+                Err(_) => Value::Null,
+            };
+            return Ok(json!({ "op": out }));
+        }
+
+        let name_str = pair
+            .input
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err_msg("refs.name", "missing `name`"))?;
+        let ops_json = pair
+            .input
+            .get("ops")
+            .and_then(Value::as_array)
+            .ok_or_else(|| err_msg("refs.ops", "missing `ops`"))?;
+
+        let mut anc_table: BTreeMap<Digest, Vec<Digest>> = BTreeMap::new();
+        if let Some(anc_arr) = pair.input.get("ancestors").and_then(Value::as_array) {
+            for item in anc_arr {
+                let commit = parse_digest_value(
+                    item.get("commit")
+                        .ok_or_else(|| err_msg("refs.ancestors.commit", "missing `commit`"))?,
+                )?;
+                let ancs = item
+                    .get("ancestors")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| err_msg("refs.ancestors.ancestors", "missing `ancestors`"))?
+                    .iter()
+                    .map(parse_digest_value)
+                    .collect::<Result<Vec<_>, _>>()?;
+                anc_table.insert(commit, ancs);
+            }
+        }
+        let ancestors_of = |d: &Digest| anc_table.get(d).cloned().unwrap_or_default();
+
+        let recalled_entries: Vec<RecallEntry> =
+            match pair.input.get("recalled").and_then(Value::as_array) {
+                Some(arr) => arr
+                    .iter()
+                    .map(|v| {
+                        let d = parse_digest_value(v)?;
+                        Ok(RecallEntry {
+                            target: RecallTarget::ContentDigest(d),
+                            reason: Vec::new(),
+                            recalled_at: 0,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, ConformanceError>>()?,
+                None => Vec::new(),
+            };
+        let recalls = RecallSet::new(canonicalize_recalls(&recalled_entries));
+
+        let parsed_name = RefName::parse(name_str).ok();
+        let dummy_name = match &parsed_name {
+            Some(name) => name.clone(),
+            None => RefName::parse("heads/invalid")
+                .map_err(|_| err_msg("refs.dummy", "invalid dummy ref"))?,
+        };
+
+        let mut bindings = Vec::with_capacity(ops_json.len());
+        for item in ops_json {
+            let op = parse_ref_op_json(item)?;
+            let attested_at = item.get("attestedAt").and_then(Value::as_u64).unwrap_or(0);
+            let variant_id = match item.get("variantId") {
+                Some(v) => parse_digest_value(v)?,
+                None => Digest::new([0u8; 32]),
+            };
+            let content_id = ref_op_target(&op).unwrap_or(Digest::new([0u8; 32]));
+            let labels = parse_origin_labels(item, "labels")?;
+            let metadata = encode_ref_op(&op).unwrap_or_default();
+            let variant = Variant {
+                ns: REFS_NAMESPACE.to_vec(),
+                key: dummy_name.render().into_bytes(),
+                variant_id,
+                content_id,
+                unsigned_payload_hash: variant_id,
+                metadata,
+                attested_at,
+                writer_token_id: Digest::new([0u8; 32]),
+                raw_signature: Vec::new(),
+                labels,
+                kind: EntryKind::Live,
+            };
+            bindings.push(RefBinding {
+                name: dummy_name.clone(),
+                op,
+                variant,
+            });
+        }
+
+        if let Some(tiers_json) = pair.input.get("tiers").and_then(Value::as_array) {
+            let mut tiers = Vec::with_capacity(tiers_json.len());
+            for tj in tiers_json {
+                let tname = tj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| err_msg("refs.tiers.name", "missing `name`"))?
+                    .as_bytes()
+                    .to_vec();
+                let priority = tj
+                    .get("priority")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| err_msg("refs.tiers.priority", "missing `priority`"))?;
+                let required_labels = parse_origin_labels(tj, "requiredLabels")?;
+                let allow_fallback_on_miss = tj
+                    .get("allowFallbackOnMiss")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let allow_fallback_on_recall = tj
+                    .get("allowFallbackOnRecall")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                tiers.push(Tier {
+                    name: tname,
+                    required_labels,
+                    priority,
+                    allow_fallback_on_miss,
+                    allow_fallback_on_recall,
+                });
+            }
+
+            let mut raw_tombs = Vec::new();
+            if let Some(tombs_json) = pair.input.get("rawTombstones").and_then(Value::as_array) {
+                for item in tombs_json {
+                    let attested_at = item.get("attestedAt").and_then(Value::as_u64).unwrap_or(0);
+                    let variant_id = match item.get("variantId") {
+                        Some(v) => parse_digest_value(v)?,
+                        None => Digest::new([0u8; 32]),
                     };
-                    let outcome = check(delay, store.get(&name), &write);
-                    if outcome == RefOutcome::Written {
-                        store.insert(name, new);
-                    }
-                    outcomes.push(Value::String(outcome_name(outcome).to_owned()));
+                    let labels = parse_origin_labels(item, "labels")?;
+                    raw_tombs.push(Variant {
+                        ns: REFS_NAMESPACE.to_vec(),
+                        key: dummy_name.render().into_bytes(),
+                        variant_id,
+                        content_id: GENESIS_HASH,
+                        unsigned_payload_hash: variant_id,
+                        metadata: Vec::new(),
+                        attested_at,
+                        writer_token_id: Digest::new([0u8; 32]),
+                        raw_signature: Vec::new(),
+                        labels,
+                        kind: EntryKind::Tombstone,
+                    });
                 }
             }
+
+            let mut all_vars: Vec<Variant> = bindings.iter().map(|b| b.variant.clone()).collect();
+            all_vars.extend(raw_tombs);
+
+            let cat_id = vec![0x42u8; 16];
+            let snap_key = vec![0x71u8; 32];
+            let sig_scheme = AlwaysAcceptSigScheme(snap_key.clone());
+            let auth_scheme = AlwaysAcceptAuthScheme;
+            let snap_keys = vec![snap_key.clone()];
+            let env = RouterEnv {
+                catalog_id: &cat_id,
+                domain: Domain::Public,
+                sig_scheme: &sig_scheme,
+                auth_scheme: &auth_scheme,
+                issuers: &[],
+                snapshot_keys: &snap_keys,
+                ts_keys: &[],
+                now: 1000,
+                min_freshness: None,
+            };
+            let snap = Snapshot {
+                catalog_id: cat_id.clone(),
+                domain: Domain::Public,
+                manifest_seq: 1,
+                catalog_root: Digest::new([0u8; 32]),
+                recalls: recalls.clone(),
+                recall_root: recalls.root(),
+                manifest_hash: Digest::new([0u8; 32]),
+                signer: snap_key,
+                signature: vec![0x01; 64],
+            };
+            let sel = Selector {
+                tiers,
+                required_local: Vec::new(),
+                freshness: FreshnessMode::Monotonic,
+                local_floor_seq: 0,
+            };
+            let empty_extra = RecallSet::empty();
+
+            return match parsed_name {
+                None => Ok(json!({
+                    "valid": false,
+                    "space": Value::Null,
+                    "key": Value::Null,
+                    "resolved": Value::Null,
+                })),
+                Some(name) => {
+                    let picked = match name.space() {
+                        RefSpace::Tags => resolve_tag_with_variants(
+                            &env,
+                            &snap,
+                            None,
+                            &all_vars,
+                            &bindings,
+                            &sel,
+                            &name,
+                            &empty_extra,
+                        ),
+                        RefSpace::Heads | RefSpace::Jobs => resolve_branch_with_variants(
+                            &env,
+                            &snap,
+                            None,
+                            &ancestors_of,
+                            &all_vars,
+                            &bindings,
+                            &sel,
+                            &name,
+                            &empty_extra,
+                        ),
+                    };
+                    Ok(json!({
+                        "valid": true,
+                        "space": ref_space_str(name.space()),
+                        "key": name.render(),
+                        "resolved": match picked {
+                            Some(v) => render_digest(&v.content_id),
+                            None => Value::Null,
+                        },
+                    }))
+                }
+            };
         }
 
-        let mut rendered_refs = Vec::new();
-        for name in mention_order {
-            if let Some(record) = store.get(&name) {
-                rendered_refs.push(json!({
-                    "name": name.render(),
-                    "record": render_ref_record(record),
-                }));
+        let tier_bindings: Vec<RefBinding> = match pair.input.get("requiredOrigin") {
+            Some(req_j) => {
+                let rk = req_j
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| err_msg("refs.requiredOrigin.key", "missing `key`"))?;
+                let rv = req_j
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| err_msg("refs.requiredOrigin.value", "missing `value`"))?;
+                let tier = Tier {
+                    name: b"trusted".to_vec(),
+                    required_labels: vec![ScopedLabel {
+                        scope: TrustScope::Origin,
+                        key: rk.as_bytes().to_vec(),
+                        value: rv.as_bytes().to_vec(),
+                    }],
+                    priority: 10,
+                    allow_fallback_on_miss: false,
+                    allow_fallback_on_recall: false,
+                };
+                bindings
+                    .into_iter()
+                    .filter(|b| b.variant.satisfies_tier(&[], &tier))
+                    .collect()
+            }
+            None => bindings,
+        };
+
+        let heads = active_heads(&ancestors_of, &recalls, &tier_bindings);
+        let head_digests: Vec<Digest> = heads.iter().filter_map(|b| ref_op_target(&b.op)).collect();
+
+        match parsed_name {
+            None => Ok(json!({
+                "valid": false,
+                "space": Value::Null,
+                "key": Value::Null,
+                "activeHeads": head_digests.iter().map(render_digest).collect::<Vec<_>>(),
+                "resolved": Value::Null,
+                "ambiguous": head_digests.len() > 1,
+            })),
+            Some(name) => {
+                let head_variants: Vec<Variant> = heads.iter().map(|b| b.variant.clone()).collect();
+                let best = pick_best_variant(&head_variants);
+                let (resolved, ambiguous) = match name.space() {
+                    RefSpace::Tags => {
+                        let non_rec: Vec<Variant> = tier_bindings
+                            .iter()
+                            .filter(|b| {
+                                !is_recalled(&recalls, &b.variant) && ref_op_target(&b.op).is_some()
+                            })
+                            .map(|b| b.variant.clone())
+                            .collect();
+                        let picked = pick_earliest_variant(&non_rec);
+                        (picked.map(|v| v.content_id), false)
+                    }
+                    RefSpace::Heads | RefSpace::Jobs => {
+                        if head_digests.len() == 1 {
+                            (head_digests.first().copied(), false)
+                        } else {
+                            (best.map(|v| v.content_id), head_digests.len() > 1)
+                        }
+                    }
+                };
+                Ok(json!({
+                    "valid": true,
+                    "space": ref_space_str(name.space()),
+                    "key": name.render(),
+                    "activeHeads": head_digests.iter().map(render_digest).collect::<Vec<_>>(),
+                    "resolved": match resolved {
+                        Some(d) => render_digest(&d),
+                        None => Value::Null,
+                    },
+                    "ambiguous": ambiguous,
+                }))
             }
         }
-
-        Ok(json!({
-            "outcomes": outcomes,
-            "refs": rendered_refs,
-        }))
     });
-    assert!(count >= 14);
+    assert!(count >= 15);
 }
 
 // ---------------------------------------------------------------------------

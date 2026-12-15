@@ -1,0 +1,21 @@
+{
+  "crossEpochHashFlipRejected": true,
+  "crossEpochSeqRollbackRejected": true,
+  "gc3EpAllowsEp1Zombie": true,
+  "gc3EpAllowsEp2": true,
+  "gc3EpHealthyAfterEp2Seq": 4,
+  "gc3EpHealthyAfterZombieSeq": 4,
+  "gcAllowsAcceptedNotStarvedByZombie": true,
+  "gcAllowsVacatedSeqZombieReclaim": true,
+  "gcPostVacatedZombieSeq": 4,
+  "mismatchedKeyEpochRejected": true,
+  "mismatchedKeySeqRejected": true,
+  "postHandoffZombieIgnoredSeq": 4,
+  "sameEpochEquivocationFailedClosed": true,
+  "sameEpochForkFailedClosed": true,
+  "sameSeqLowerEpochZombieIgnoredSeq": 4,
+  "snapshotFloorBlocksCrossEpochRollback": true,
+  "vacatedSeqZombieIgnoredSeq": 4,
+  "validCrossEpochHandoffSeq": 2,
+  "validKeyedResolutionSeq": 2
+}

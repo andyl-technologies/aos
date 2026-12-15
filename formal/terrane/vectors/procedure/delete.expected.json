@@ -1,9 +1,19 @@
-{"effects":
- [{"site": "home", "ref": "heads/pr/7", "do": "readRef"},
-  {"site": "home",
-   "ref": "heads/pr/7",
-   "new": null,
-   "expect": "c2",
-   "do": "swapRef",
-   "descends": false},
-  {"site": "home", "ref": "heads/pr/7", "do": "writeLog"}]}
+{
+  "effects": [
+    {
+      "do": "readRef",
+      "ref": "heads/pr/7",
+      "site": "home"
+    },
+    {
+      "do": "appendWal",
+      "op": {
+        "delete": [
+          "c2"
+        ]
+      },
+      "ref": "heads/pr/7",
+      "site": "home"
+    }
+  ]
+}

@@ -1,0 +1,68 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ]
+  },
+  "store": [
+    {
+      "domain": "public",
+      "catalog": {
+        "manifestSeq": 1,
+        "compactorEpoch": 1,
+        "revokedTokens": [
+          {
+            "subject": "svc",
+            "expiry": 1000,
+            "holder": "client-key",
+            "claims": [],
+            "grants": [
+              {
+                "domain": "public",
+                "pattern": "**",
+                "verbs": [
+                  "read"
+                ]
+              }
+            ],
+            "signature": {
+              "key": "issuer-1"
+            },
+            "blocks": []
+          }
+        ]
+      }
+    }
+  ],
+  "now": 100,
+  "request": {
+    "method": "GET",
+    "url": "/v1/public/catalog/_manifest",
+    "token": {
+      "subject": "svc",
+      "expiry": 1000,
+      "holder": "client-key",
+      "claims": [],
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "**",
+          "verbs": [
+            "read"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      },
+      "blocks": []
+    },
+    "proof": {
+      "timestamp": 100,
+      "nonce": "rev1",
+      "signature": {
+        "key": "client-key"
+      }
+    }
+  }
+}

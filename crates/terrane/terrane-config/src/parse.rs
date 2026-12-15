@@ -6,13 +6,18 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use terrane_catalog::CatalogTiming;
 use terrane_core::ident::hex_decode;
 use terrane_format::domain::Domain;
 use thiserror::Error;
 
 use crate::schema::{
-    CacheConfig, Config, DEFAULT_MAX_PACK, DEFAULT_STAGING_AGE, DomainCache, Exposure,
-    GatewayListen, ReaderMode, StoreKind, SurfaceKind, Tier, Timing, WriterMode,
+    CacheConfig, CatalogConfig, CompactorConfig, Config, DEFAULT_COMPACTOR_BLOOM_BITS,
+    DEFAULT_COMPACTOR_POLL_SECONDS, DEFAULT_COMPACTOR_TIMESTAMP_TTL, DEFAULT_GC_LEASE_MARGIN,
+    DEFAULT_GC_LEASE_TERM, DEFAULT_GC_SWEEP_SECONDS, DEFAULT_MAX_INODES, DEFAULT_MAX_PACK,
+    DEFAULT_MAX_SCAN_LIMIT, DEFAULT_STAGING_AGE, DomainCache, Exposure, GatewayListen, GcConfig,
+    QuorumRuleConfig, ReaderMode, StoreKind, StoreRouteConfig, StoreRouteMode, SurfaceKind, Tier,
+    WriterMode,
 };
 
 const CONFIG_ALLOWED_KEYS: &[&str] = &[
@@ -25,10 +30,21 @@ const CONFIG_ALLOWED_KEYS: &[&str] = &[
     "timing",
     "gateway",
     "ipcDir",
+    "catalog",
+    "compactor",
+    "gc",
 ];
 const TIER_ALLOWED_KEYS: &[&str] = &["kind", "location", "home"];
-const CACHE_ALLOWED_KEYS: &[&str] = &["directory", "limit", "grace"];
-const DOMAIN_CACHE_ALLOWED_KEYS: &[&str] = &["domain", "directory", "projectId", "limit", "grace"];
+const CACHE_ALLOWED_KEYS: &[&str] = &["directory", "limit", "grace", "tokenFile"];
+const DOMAIN_CACHE_ALLOWED_KEYS: &[&str] = &[
+    "domain",
+    "directory",
+    "projectId",
+    "limit",
+    "grace",
+    "maxInodes",
+    "tokenFile",
+];
 const EXPOSURE_ALLOWED_KEYS: &[&str] = &[
     "view",
     "domain",
@@ -38,9 +54,43 @@ const EXPOSURE_ALLOWED_KEYS: &[&str] = &[
     "writer",
     "tokenFile",
     "retention",
+    "selector",
+    "freshness",
+    "quotaBytes",
 ];
-const TIMING_ALLOWED_KEYS: &[&str] = &["window", "grace", "delay", "skew", "listLag"];
-const GATEWAY_ALLOWED_KEYS: &[&str] = &["address", "tlsCert", "tlsKey", "maxPack"];
+const TIMING_ALLOWED_KEYS: &[&str] = &["writerTtl", "readerTtl", "listLag", "grace", "variantTtl"];
+const GATEWAY_ALLOWED_KEYS: &[&str] = &[
+    "address",
+    "tlsCert",
+    "tlsKey",
+    "maxPack",
+    "defaultSelector",
+    "maxScanLimit",
+    "accessTouchTokenFile",
+];
+const CATALOG_ALLOWED_KEYS: &[&str] = &[
+    "catalogId",
+    "snapshotKeys",
+    "tsKeys",
+    "compactLeaseTerm",
+    "compactLeaseMargin",
+    "minFreshness",
+    "quorumRules",
+    "routes",
+];
+const QUORUM_RULE_ALLOWED_KEYS: &[&str] =
+    &["labelKey", "labelValue", "authorizedEndorsers", "threshold"];
+const ROUTE_ALLOWED_KEYS: &[&str] = &["prefix", "cred", "bucket", "mode"];
+const COMPACTOR_ALLOWED_KEYS: &[&str] = &[
+    "holder",
+    "snapshotKeyFile",
+    "tsKeyFile",
+    "pollSeconds",
+    "timestampTtl",
+    "bloomBits",
+    "trustedTouchWriters",
+];
+const GC_ALLOWED_KEYS: &[&str] = &["holder", "leaseTerm", "leaseMargin", "sweepSeconds"];
 
 /// Error returned while parsing a Terrane configuration from JSON or TOML.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -130,6 +180,39 @@ pub fn unknown_config_key(value: &Value) -> Result<Option<String>, ConfigParseEr
     {
         return Ok(Some(key));
     }
+    if let Some(cat) = value.get("catalog")
+        && !cat.is_null()
+    {
+        if let Some(key) = first_unknown_key(CATALOG_ALLOWED_KEYS, cat)? {
+            return Ok(Some(key));
+        }
+        if let Some(rules) = cat.get("quorumRules").and_then(Value::as_array) {
+            for rule in rules {
+                if let Some(key) = first_unknown_key(QUORUM_RULE_ALLOWED_KEYS, rule)? {
+                    return Ok(Some(key));
+                }
+            }
+        }
+        if let Some(routes) = cat.get("routes").and_then(Value::as_array) {
+            for route in routes {
+                if let Some(key) = first_unknown_key(ROUTE_ALLOWED_KEYS, route)? {
+                    return Ok(Some(key));
+                }
+            }
+        }
+    }
+    if let Some(comp) = value.get("compactor")
+        && !comp.is_null()
+        && let Some(key) = first_unknown_key(COMPACTOR_ALLOWED_KEYS, comp)?
+    {
+        return Ok(Some(key));
+    }
+    if let Some(gc) = value.get("gc")
+        && !gc.is_null()
+        && let Some(key) = first_unknown_key(GC_ALLOWED_KEYS, gc)?
+    {
+        return Ok(Some(key));
+    }
     Ok(None)
 }
 
@@ -157,6 +240,37 @@ fn req_bool(obj: &Value, field: &str) -> Result<bool, ConfigParseError> {
     obj.get(field)
         .and_then(Value::as_bool)
         .ok_or_else(|| invalid(field, "expected boolean"))
+}
+
+fn opt_str(obj: &Value, field: &str) -> Result<Option<String>, ConfigParseError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(invalid(field, "expected string or null")),
+    }
+}
+
+fn opt_u64_default(obj: &Value, field: &str, default: u64) -> Result<u64, ConfigParseError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| invalid(field, "expected unsigned integer")),
+    }
+}
+
+fn decode_hex_field(field: &str, digits: &str) -> Result<Vec<u8>, ConfigParseError> {
+    hex_decode(digits).map_err(|_| invalid(field, format!("not lowercase hexadecimal: {digits}")))
+}
+
+fn parse_route_mode(field: &str, mode: &str) -> Result<StoreRouteMode, ConfigParseError> {
+    match mode {
+        "readWrite" => Ok(StoreRouteMode::ReadWrite),
+        "createSwap" => Ok(StoreRouteMode::CreateSwap),
+        "createOnly" => Ok(StoreRouteMode::CreateOnly),
+        "readOnly" => Ok(StoreRouteMode::ReadOnly),
+        other => Err(invalid(field, format!("unknown route mode {other}"))),
+    }
 }
 
 fn parse_tier_json(value: &Value) -> Result<Tier, ConfigParseError> {
@@ -192,6 +306,8 @@ fn parse_domain_cache_json(value: &Value) -> Result<DomainCache, ConfigParseErro
         project_id: req_u64(value, "projectId")?,
         limit: req_u64(value, "limit")?,
         grace: req_u64(value, "grace")?,
+        max_inodes: opt_u64_default(value, "maxInodes", DEFAULT_MAX_INODES)?,
+        token_file: opt_str(value, "tokenFile")?,
     })
 }
 
@@ -199,13 +315,6 @@ fn parse_gateway_json(value: &Value) -> Result<GatewayListen, ConfigParseError> 
     if let Some(key) = first_unknown_key(GATEWAY_ALLOWED_KEYS, value)? {
         return Err(ConfigParseError::UnknownKey(key));
     }
-    let opt_str = |field: &str| -> Result<Option<String>, ConfigParseError> {
-        match value.get(field) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(s)) => Ok(Some(s.clone())),
-            Some(_) => Err(invalid(field, "expected string or null")),
-        }
-    };
     let max_pack = match value.get("maxPack") {
         None => DEFAULT_MAX_PACK,
         Some(v) => v
@@ -214,9 +323,12 @@ fn parse_gateway_json(value: &Value) -> Result<GatewayListen, ConfigParseError> 
     };
     Ok(GatewayListen {
         address: req_str(value, "address")?.to_owned(),
-        tls_cert: opt_str("tlsCert")?,
-        tls_key: opt_str("tlsKey")?,
+        tls_cert: opt_str(value, "tlsCert")?,
+        tls_key: opt_str(value, "tlsKey")?,
         max_pack,
+        default_selector: opt_str(value, "defaultSelector")?,
+        max_scan_limit: opt_u64_default(value, "maxScanLimit", DEFAULT_MAX_SCAN_LIMIT)?,
+        access_touch_token_file: opt_str(value, "accessTouchTokenFile")?,
     })
 }
 
@@ -271,6 +383,13 @@ fn parse_exposure_json(value: &Value) -> Result<Exposure, ConfigParseError> {
                 .ok_or_else(|| invalid("exposures[].retention", "expected unsigned integer"))?,
         ),
     };
+    let quota_bytes = match value.get("quotaBytes") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| invalid("exposures[].quotaBytes", "expected unsigned integer"))?,
+        ),
+    };
     Ok(Exposure {
         view: req_str(value, "view")?.to_owned(),
         surface,
@@ -280,6 +399,170 @@ fn parse_exposure_json(value: &Value) -> Result<Exposure, ConfigParseError> {
         token_file: req_str(value, "tokenFile")?.to_owned(),
         retention,
         domain,
+        selector: opt_str(value, "selector")?,
+        freshness: opt_str(value, "freshness")?,
+        quota_bytes,
+    })
+}
+
+fn parse_quorum_rule_json(value: &Value) -> Result<QuorumRuleConfig, ConfigParseError> {
+    if let Some(key) = first_unknown_key(QUORUM_RULE_ALLOWED_KEYS, value)? {
+        return Err(ConfigParseError::UnknownKey(key));
+    }
+    let raw_endorsers = value
+        .get("authorizedEndorsers")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            invalid(
+                "catalog.quorumRules[].authorizedEndorsers",
+                "expected array",
+            )
+        })?;
+    let mut authorized_endorsers = Vec::with_capacity(raw_endorsers.len());
+    for entry in raw_endorsers {
+        let digits = entry.as_str().ok_or_else(|| {
+            invalid(
+                "catalog.quorumRules[].authorizedEndorsers[]",
+                "expected hex string",
+            )
+        })?;
+        authorized_endorsers.push(decode_hex_field(
+            "catalog.quorumRules[].authorizedEndorsers[]",
+            digits,
+        )?);
+    }
+    let threshold = usize::try_from(req_u64(value, "threshold")?)
+        .map_err(|_| invalid("catalog.quorumRules[].threshold", "out of range"))?;
+    Ok(QuorumRuleConfig {
+        label_key: req_str(value, "labelKey")?.as_bytes().to_vec(),
+        label_value: req_str(value, "labelValue")?.as_bytes().to_vec(),
+        authorized_endorsers,
+        threshold,
+    })
+}
+
+fn parse_route_json(value: &Value) -> Result<StoreRouteConfig, ConfigParseError> {
+    if let Some(key) = first_unknown_key(ROUTE_ALLOWED_KEYS, value)? {
+        return Err(ConfigParseError::UnknownKey(key));
+    }
+    Ok(StoreRouteConfig {
+        prefix: req_str(value, "prefix")?.as_bytes().to_vec(),
+        cred: req_str(value, "cred")?.to_owned(),
+        bucket: req_str(value, "bucket")?.to_owned(),
+        mode: parse_route_mode("catalog.routes[].mode", req_str(value, "mode")?)?,
+    })
+}
+
+fn parse_catalog_json(value: &Value) -> Result<CatalogConfig, ConfigParseError> {
+    if let Some(key) = first_unknown_key(CATALOG_ALLOWED_KEYS, value)? {
+        return Err(ConfigParseError::UnknownKey(key));
+    }
+    let catalog_id = decode_hex_field("catalog.catalogId", req_str(value, "catalogId")?)?;
+
+    let raw_snaps = value
+        .get("snapshotKeys")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("catalog.snapshotKeys", "expected array"))?;
+    let mut snapshot_keys = Vec::with_capacity(raw_snaps.len());
+    for entry in raw_snaps {
+        let digits = entry
+            .as_str()
+            .ok_or_else(|| invalid("catalog.snapshotKeys[]", "expected hex string"))?;
+        snapshot_keys.push(decode_hex_field("catalog.snapshotKeys[]", digits)?);
+    }
+
+    let raw_ts = value
+        .get("tsKeys")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("catalog.tsKeys", "expected array"))?;
+    let mut ts_keys = Vec::with_capacity(raw_ts.len());
+    for entry in raw_ts {
+        let digits = entry
+            .as_str()
+            .ok_or_else(|| invalid("catalog.tsKeys[]", "expected hex string"))?;
+        ts_keys.push(decode_hex_field("catalog.tsKeys[]", digits)?);
+    }
+
+    let min_freshness = match value.get("minFreshness") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| invalid("catalog.minFreshness", "expected unsigned integer"))?,
+        ),
+    };
+
+    let quorum_rules = match value.get("quorumRules") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(arr) => arr
+            .as_array()
+            .ok_or_else(|| invalid("catalog.quorumRules", "expected array"))?
+            .iter()
+            .map(parse_quorum_rule_json)
+            .collect::<Result<_, _>>()?,
+    };
+
+    let routes = match value.get("routes") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(arr) => arr
+            .as_array()
+            .ok_or_else(|| invalid("catalog.routes", "expected array"))?
+            .iter()
+            .map(parse_route_json)
+            .collect::<Result<_, _>>()?,
+    };
+
+    Ok(CatalogConfig {
+        catalog_id,
+        snapshot_keys,
+        ts_keys,
+        compact_lease_term: req_u64(value, "compactLeaseTerm")?,
+        compact_lease_margin: req_u64(value, "compactLeaseMargin")?,
+        min_freshness,
+        quorum_rules,
+        routes,
+    })
+}
+
+fn parse_compactor_json(value: &Value) -> Result<CompactorConfig, ConfigParseError> {
+    if let Some(key) = first_unknown_key(COMPACTOR_ALLOWED_KEYS, value)? {
+        return Err(ConfigParseError::UnknownKey(key));
+    }
+    let trusted_touch_writers = match value.get("trustedTouchWriters") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(arr) => {
+            let items = arr
+                .as_array()
+                .ok_or_else(|| invalid("compactor.trustedTouchWriters", "expected array"))?;
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| invalid("compactor.trustedTouchWriters[]", "expected string"))?;
+                out.push(s.as_bytes().to_vec());
+            }
+            out
+        }
+    };
+    Ok(CompactorConfig {
+        holder: req_str(value, "holder")?.to_owned(),
+        snapshot_key_file: req_str(value, "snapshotKeyFile")?.to_owned(),
+        ts_key_file: req_str(value, "tsKeyFile")?.to_owned(),
+        poll_seconds: opt_u64_default(value, "pollSeconds", DEFAULT_COMPACTOR_POLL_SECONDS)?,
+        timestamp_ttl: opt_u64_default(value, "timestampTtl", DEFAULT_COMPACTOR_TIMESTAMP_TTL)?,
+        bloom_bits: opt_u64_default(value, "bloomBits", DEFAULT_COMPACTOR_BLOOM_BITS)?,
+        trusted_touch_writers,
+    })
+}
+
+fn parse_gc_json(value: &Value) -> Result<GcConfig, ConfigParseError> {
+    if let Some(key) = first_unknown_key(GC_ALLOWED_KEYS, value)? {
+        return Err(ConfigParseError::UnknownKey(key));
+    }
+    Ok(GcConfig {
+        holder: req_str(value, "holder")?.to_owned(),
+        lease_term: opt_u64_default(value, "leaseTerm", DEFAULT_GC_LEASE_TERM)?,
+        lease_margin: opt_u64_default(value, "leaseMargin", DEFAULT_GC_LEASE_MARGIN)?,
+        sweep_seconds: opt_u64_default(value, "sweepSeconds", DEFAULT_GC_SWEEP_SECONDS)?,
     })
 }
 
@@ -313,9 +596,7 @@ pub fn parse_config_json(value: &Value) -> Result<Config, ConfigParseError> {
         let digits = entry
             .as_str()
             .ok_or_else(|| invalid("issuers[]", "expected lowercase hex string"))?;
-        let bytes = hex_decode(digits)
-            .map_err(|_| invalid("issuers[]", format!("not lowercase hexadecimal: {digits}")))?;
-        issuers.push(bytes);
+        issuers.push(decode_hex_field("issuers[]", digits)?);
     }
 
     let cache = match value.get("cache") {
@@ -328,6 +609,7 @@ pub fn parse_config_json(value: &Value) -> Result<Config, ConfigParseError> {
                 directory: req_str(cache_val, "directory")?.to_owned(),
                 limit: req_u64(cache_val, "limit")?,
                 grace: req_u64(cache_val, "grace")?,
+                token_file: opt_str(cache_val, "tokenFile")?,
             })
         }
         None => return Err(invalid("cache", "missing field `cache`")),
@@ -356,17 +638,21 @@ pub fn parse_config_json(value: &Value) -> Result<Config, ConfigParseError> {
         .collect::<Result<_, _>>()?;
 
     let timing = match value.get("timing") {
-        None => Timing::standard(),
+        None | Some(Value::Null) => CatalogTiming::standard(),
         Some(timing_val) => {
             if let Some(key) = first_unknown_key(TIMING_ALLOWED_KEYS, timing_val)? {
                 return Err(ConfigParseError::UnknownKey(key));
             }
-            Timing {
-                window: req_u64(timing_val, "window")?,
-                grace: req_u64(timing_val, "grace")?,
-                delay: req_u64(timing_val, "delay")?,
-                skew: req_u64(timing_val, "skew")?,
+            CatalogTiming {
+                writer_ttl: req_u64(timing_val, "writerTtl")?,
+                reader_ttl: req_u64(timing_val, "readerTtl")?,
                 list_lag: req_u64(timing_val, "listLag")?,
+                grace: req_u64(timing_val, "grace")?,
+                variant_ttl: opt_u64_default(
+                    timing_val,
+                    "variantTtl",
+                    CatalogTiming::standard().variant_ttl,
+                )?,
             }
         }
     };
@@ -376,18 +662,24 @@ pub fn parse_config_json(value: &Value) -> Result<Config, ConfigParseError> {
         Some(gw_val) => Some(parse_gateway_json(gw_val)?),
     };
 
-    let ipc_dir = match value.get("ipcDir") {
+    let ipc_dir = opt_str(value, "ipcDir")?;
+
+    let catalog = match value.get("catalog") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        Some(_) => return Err(invalid("ipcDir", "expected string or null")),
+        Some(cat_val) => Some(parse_catalog_json(cat_val)?),
     };
 
-    let staging_age = match value.get("stagingAge") {
-        None => DEFAULT_STAGING_AGE,
-        Some(v) => v
-            .as_u64()
-            .ok_or_else(|| invalid("stagingAge", "expected unsigned integer"))?,
+    let compactor = match value.get("compactor") {
+        None | Some(Value::Null) => None,
+        Some(comp_val) => Some(parse_compactor_json(comp_val)?),
     };
+
+    let gc = match value.get("gc") {
+        None | Some(Value::Null) => None,
+        Some(gc_val) => Some(parse_gc_json(gc_val)?),
+    };
+
+    let staging_age = opt_u64_default(value, "stagingAge", DEFAULT_STAGING_AGE)?;
 
     Ok(Config {
         tiers,
@@ -399,8 +691,15 @@ pub fn parse_config_json(value: &Value) -> Result<Config, ConfigParseError> {
         caches,
         gateway,
         ipc_dir,
+        catalog,
+        compactor,
+        gc,
     })
 }
+
+// ---------------------------------------------------------------------------
+// Strict TOML parser (`#[serde(deny_unknown_fields)]`)
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -411,11 +710,12 @@ struct RawTierToml {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RawCacheToml {
     directory: String,
     limit: u64,
     grace: u64,
+    token_file: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -426,6 +726,13 @@ struct RawDomainCacheToml {
     project_id: u64,
     limit: u64,
     grace: u64,
+    #[serde(default = "default_max_inodes")]
+    max_inodes: u64,
+    token_file: Option<String>,
+}
+
+const fn default_max_inodes() -> u64 {
+    DEFAULT_MAX_INODES
 }
 
 #[derive(Debug, Deserialize)]
@@ -436,10 +743,18 @@ struct RawGatewayToml {
     tls_key: Option<String>,
     #[serde(default = "default_max_pack")]
     max_pack: u64,
+    default_selector: Option<String>,
+    #[serde(default = "default_max_scan_limit")]
+    max_scan_limit: u64,
+    access_touch_token_file: Option<String>,
 }
 
 const fn default_max_pack() -> u64 {
     DEFAULT_MAX_PACK
+}
+
+const fn default_max_scan_limit() -> u64 {
+    DEFAULT_MAX_SCAN_LIMIT
 }
 
 #[derive(Debug, Deserialize)]
@@ -453,16 +768,109 @@ struct RawExposureToml {
     writer: Option<String>,
     token_file: String,
     retention: Option<u64>,
+    selector: Option<String>,
+    freshness: Option<String>,
+    quota_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct RawTimingToml {
-    window: u64,
-    grace: u64,
-    delay: u64,
-    skew: u64,
+    writer_ttl: u64,
+    reader_ttl: u64,
     list_lag: u64,
+    grace: u64,
+    #[serde(default = "default_variant_ttl")]
+    variant_ttl: u64,
+}
+
+const fn default_variant_ttl() -> u64 {
+    CatalogTiming::standard().variant_ttl
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawQuorumRuleToml {
+    label_key: String,
+    label_value: String,
+    authorized_endorsers: Vec<String>,
+    threshold: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRouteToml {
+    prefix: String,
+    cred: String,
+    bucket: String,
+    mode: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawCatalogToml {
+    catalog_id: String,
+    snapshot_keys: Vec<String>,
+    ts_keys: Vec<String>,
+    compact_lease_term: u64,
+    compact_lease_margin: u64,
+    min_freshness: Option<u64>,
+    #[serde(default)]
+    quorum_rules: Vec<RawQuorumRuleToml>,
+    #[serde(default)]
+    routes: Vec<RawRouteToml>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawCompactorToml {
+    holder: String,
+    snapshot_key_file: String,
+    ts_key_file: String,
+    #[serde(default = "default_compactor_poll_seconds")]
+    poll_seconds: u64,
+    #[serde(default = "default_compactor_timestamp_ttl")]
+    timestamp_ttl: u64,
+    #[serde(default = "default_compactor_bloom_bits")]
+    bloom_bits: u64,
+    #[serde(default)]
+    trusted_touch_writers: Vec<String>,
+}
+
+const fn default_compactor_poll_seconds() -> u64 {
+    DEFAULT_COMPACTOR_POLL_SECONDS
+}
+
+const fn default_compactor_timestamp_ttl() -> u64 {
+    DEFAULT_COMPACTOR_TIMESTAMP_TTL
+}
+
+const fn default_compactor_bloom_bits() -> u64 {
+    DEFAULT_COMPACTOR_BLOOM_BITS
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawGcToml {
+    holder: String,
+    #[serde(default = "default_gc_lease_term")]
+    lease_term: u64,
+    #[serde(default = "default_gc_lease_margin")]
+    lease_margin: u64,
+    #[serde(default = "default_gc_sweep_seconds")]
+    sweep_seconds: u64,
+}
+
+const fn default_gc_lease_term() -> u64 {
+    DEFAULT_GC_LEASE_TERM
+}
+
+const fn default_gc_lease_margin() -> u64 {
+    DEFAULT_GC_LEASE_MARGIN
+}
+
+const fn default_gc_sweep_seconds() -> u64 {
+    DEFAULT_GC_SWEEP_SECONDS
 }
 
 #[derive(Debug, Deserialize)]
@@ -482,6 +890,9 @@ struct RawConfigToml {
     timing: Option<RawTimingToml>,
     gateway: Option<RawGatewayToml>,
     ipc_dir: Option<String>,
+    catalog: Option<RawCatalogToml>,
+    compactor: Option<RawCompactorToml>,
+    gc: Option<RawGcToml>,
 }
 
 const fn default_staging_age() -> u64 {
@@ -522,15 +933,14 @@ pub fn parse_config_toml(input: &str) -> Result<Config, ConfigParseError> {
 
     let mut issuers = Vec::with_capacity(raw.issuers.len());
     for digits in raw.issuers {
-        let bytes = hex_decode(&digits)
-            .map_err(|_| invalid("issuers[]", format!("not lowercase hexadecimal: {digits}")))?;
-        issuers.push(bytes);
+        issuers.push(decode_hex_field("issuers[]", &digits)?);
     }
 
     let cache = raw.cache.map(|c| CacheConfig {
         directory: c.directory,
         limit: c.limit,
         grace: c.grace,
+        token_file: c.token_file,
     });
 
     let caches = raw
@@ -542,6 +952,8 @@ pub fn parse_config_toml(input: &str) -> Result<Config, ConfigParseError> {
             project_id: c.project_id,
             limit: c.limit,
             grace: c.grace,
+            max_inodes: c.max_inodes,
+            token_file: c.token_file,
         })
         .collect();
 
@@ -595,22 +1007,101 @@ pub fn parse_config_toml(input: &str) -> Result<Config, ConfigParseError> {
             token_file: exp.token_file,
             retention: exp.retention,
             domain,
+            selector: exp.selector,
+            freshness: exp.freshness,
+            quota_bytes: exp.quota_bytes,
         });
     }
 
-    let timing = raw.timing.map_or_else(Timing::standard, |t| Timing {
-        window: t.window,
-        grace: t.grace,
-        delay: t.delay,
-        skew: t.skew,
-        list_lag: t.list_lag,
-    });
+    let timing = raw
+        .timing
+        .map_or_else(CatalogTiming::standard, |t| CatalogTiming {
+            writer_ttl: t.writer_ttl,
+            reader_ttl: t.reader_ttl,
+            list_lag: t.list_lag,
+            grace: t.grace,
+            variant_ttl: t.variant_ttl,
+        });
 
     let gateway = raw.gateway.map(|g| GatewayListen {
         address: g.address,
         tls_cert: g.tls_cert,
         tls_key: g.tls_key,
         max_pack: g.max_pack,
+        default_selector: g.default_selector,
+        max_scan_limit: g.max_scan_limit,
+        access_touch_token_file: g.access_touch_token_file,
+    });
+
+    let catalog = match raw.catalog {
+        None => None,
+        Some(c) => {
+            let catalog_id = decode_hex_field("catalog.catalogId", &c.catalog_id)?;
+            let mut snapshot_keys = Vec::with_capacity(c.snapshot_keys.len());
+            for k in c.snapshot_keys {
+                snapshot_keys.push(decode_hex_field("catalog.snapshotKeys[]", &k)?);
+            }
+            let mut ts_keys = Vec::with_capacity(c.ts_keys.len());
+            for k in c.ts_keys {
+                ts_keys.push(decode_hex_field("catalog.tsKeys[]", &k)?);
+            }
+            let mut quorum_rules = Vec::with_capacity(c.quorum_rules.len());
+            for r in c.quorum_rules {
+                let mut endorsers = Vec::with_capacity(r.authorized_endorsers.len());
+                for k in r.authorized_endorsers {
+                    endorsers.push(decode_hex_field(
+                        "catalog.quorumRules[].authorizedEndorsers[]",
+                        &k,
+                    )?);
+                }
+                quorum_rules.push(QuorumRuleConfig {
+                    label_key: r.label_key.into_bytes(),
+                    label_value: r.label_value.into_bytes(),
+                    authorized_endorsers: endorsers,
+                    threshold: r.threshold,
+                });
+            }
+            let mut routes = Vec::with_capacity(c.routes.len());
+            for rt in c.routes {
+                routes.push(StoreRouteConfig {
+                    prefix: rt.prefix.into_bytes(),
+                    cred: rt.cred,
+                    bucket: rt.bucket,
+                    mode: parse_route_mode("catalog.routes[].mode", &rt.mode)?,
+                });
+            }
+            Some(CatalogConfig {
+                catalog_id,
+                snapshot_keys,
+                ts_keys,
+                compact_lease_term: c.compact_lease_term,
+                compact_lease_margin: c.compact_lease_margin,
+                min_freshness: c.min_freshness,
+                quorum_rules,
+                routes,
+            })
+        }
+    };
+
+    let compactor = raw.compactor.map(|c| CompactorConfig {
+        holder: c.holder,
+        snapshot_key_file: c.snapshot_key_file,
+        ts_key_file: c.ts_key_file,
+        poll_seconds: c.poll_seconds,
+        timestamp_ttl: c.timestamp_ttl,
+        bloom_bits: c.bloom_bits,
+        trusted_touch_writers: c
+            .trusted_touch_writers
+            .into_iter()
+            .map(String::into_bytes)
+            .collect(),
+    });
+
+    let gc = raw.gc.map(|g| GcConfig {
+        holder: g.holder,
+        lease_term: g.lease_term,
+        lease_margin: g.lease_margin,
+        sweep_seconds: g.sweep_seconds,
     });
 
     Ok(Config {
@@ -623,6 +1114,9 @@ pub fn parse_config_toml(input: &str) -> Result<Config, ConfigParseError> {
         caches,
         gateway,
         ipc_dir: raw.ipc_dir,
+        catalog,
+        compactor,
+        gc,
     })
 }
 
@@ -647,11 +1141,30 @@ address = "127.0.0.1:8443"
 tlsCert = "/etc/terrane/tls.crt"
 tlsKey = "/etc/terrane/tls.key"
 maxPack = 134217728
+defaultSelector = "tier:10:origin.env=prod;fresh:strict:60"
+maxScanLimit = 500
+accessTouchTokenFile = "/etc/terrane/touch.token"
+
+[catalog]
+catalogId = "42424242424242424242424242424242"
+snapshotKeys = ["0202020202020202020202020202020202020202020202020202020202020202"]
+tsKeys = ["0303030303030303030303030303030303030303030303030303030303030303"]
+compactLeaseTerm = 300
+compactLeaseMargin = 30
+minFreshness = 120
+
+[compactor]
+holder = "compactor-1"
+snapshotKeyFile = "/etc/terrane/snap.key"
+tsKeyFile = "/etc/terrane/ts.key"
+
+[gc]
+holder = "gc-1"
 "#;
         let parsed = parse_config_toml(toml_text);
-        assert!(parsed.is_ok());
+        assert!(parsed.is_ok(), "unexpected parse error: {parsed:?}");
         if let Ok(cfg) = parsed {
-            assert!(problems(&cfg).is_empty());
+            assert_eq!(problems(&cfg), Vec::new());
         }
 
         let bad_toml = r#"

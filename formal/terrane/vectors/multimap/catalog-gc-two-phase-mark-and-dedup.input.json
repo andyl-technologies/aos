@@ -1,0 +1,58 @@
+{
+  "op": "catalogGc",
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300
+  },
+  "packDomains": [
+    {"pid": "pack-old", "domain": "public"}
+  ],
+  "events": [
+    {
+      "kind": "compact",
+      "domain": "public",
+      "seq": 1,
+      "compactorEpoch": 1,
+      "newPacks": [{"id": "pack-old", "members": ["obj-dedup"]}],
+      "objects": ["obj-dedup"]
+    },
+    {
+      "kind": "compact",
+      "domain": "public",
+      "seq": 2,
+      "compactorEpoch": 1,
+      "newPacks": [],
+      "objects": []
+    },
+    {"kind": "tick", "elapsed": 400},
+    {"kind": "mark"},
+    {"kind": "deleteManifest", "domain": "public", "seq": 1},
+    {"kind": "markStart"},
+    {
+      "kind": "writerStart",
+      "domain": "public",
+      "writer": "w-dedup",
+      "tokenId": "tok-dedup",
+      "baseL1Epoch": 2
+    },
+    {
+      "kind": "writerDedup",
+      "domain": "public",
+      "writer": "w-dedup",
+      "obj": "obj-dedup"
+    },
+    {
+      "kind": "writerAppendWal",
+      "domain": "public",
+      "writer": "w-dedup",
+      "seq": 1,
+      "deltaPacks": [],
+      "contentIds": ["obj-dedup"]
+    },
+    {"kind": "tick", "elapsed": 60},
+    {"kind": "markEnd"},
+    {"kind": "tombstonePack", "pid": "pack-old"}
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ]
+  },
+  "home": "https://home.example/",
+  "store": [],
+  "now": 100,
+  "request": {
+    "method": "POST",
+    "url": "/v1/public/wal/writer-1",
+    "ifNoneMatch": "*",
+    "body": {
+      "hex": "a0"
+    }
+  }
+}

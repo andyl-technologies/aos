@@ -1,0 +1,33 @@
+{
+  "op": "scopedStore",
+  "probePrefix": "public/",
+  "requests": [
+    {
+      "key": "public/manifests/lease",
+      "kind": "create",
+      "value": "epoch-1"
+    },
+    {
+      "key": "public/manifests/lease",
+      "kind": "swap",
+      "tag": 2,
+      "value": "epoch-2"
+    },
+    {
+      "key": "public/manifests/lease",
+      "kind": "get"
+    },
+    {
+      "key": "public/manifests/lease",
+      "kind": "delete"
+    }
+  ],
+  "routes": [
+    {
+      "bucket": "bucket-main",
+      "cred": "cred-compact",
+      "mode": "createSwap",
+      "prefix": "public/"
+    }
+  ]
+}

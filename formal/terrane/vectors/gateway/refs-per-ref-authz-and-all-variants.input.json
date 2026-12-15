@@ -1,0 +1,65 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ]
+  },
+  "store": [
+    {
+      "domain": "public",
+      "catalog": {
+        "manifestSeq": 4,
+        "timestampAt": 95,
+        "hotcache": [
+          {
+            "ns": "refs",
+            "key": "heads/main",
+            "contentId": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+            "variantId": "blake3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "metadata": "head-a",
+            "attestedAt": 90
+          },
+          {
+            "ns": "refs",
+            "key": "heads/main",
+            "contentId": "blake3:2222222222222222222222222222222222222222222222222222222222222222",
+            "variantId": "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "metadata": "head-b",
+            "attestedAt": 92
+          }
+        ]
+      }
+    }
+  ],
+  "now": 100,
+  "request": {
+    "method": "GET",
+    "url": "/v1/public/catalog/refs/heads/main?all=1",
+    "token": {
+      "subject": "ref-reader",
+      "expiry": 1000,
+      "holder": "client-key",
+      "claims": [],
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "heads/main",
+          "verbs": [
+            "read"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      },
+      "blocks": []
+    },
+    "proof": {
+      "timestamp": 100,
+      "nonce": "ra-1",
+      "signature": {
+        "key": "client-key"
+      }
+    }
+  }
+}

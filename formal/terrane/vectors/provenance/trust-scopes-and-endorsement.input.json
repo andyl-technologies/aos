@@ -1,0 +1,39 @@
+{
+  "authorizedEndorsers": [
+    "auditor-1",
+    "auditor-2",
+    "auditor-3"
+  ],
+  "content": "nar-hello",
+  "domain": "public",
+  "endorsements": [
+    {
+      "expiresAt": 2000,
+      "signer": "auditor-1"
+    },
+    {
+      "expiresAt": 2000,
+      "signer": "auditor-1"
+    },
+    {
+      "expiresAt": 500,
+      "signer": "auditor-2"
+    },
+    {
+      "expiresAt": 2000,
+      "signer": "auditor-3",
+      "wrongContent": true
+    },
+    {
+      "expiresAt": 2000,
+      "signer": "auditor-3"
+    }
+  ],
+  "key": "pkg-hello",
+  "labelKey": "release",
+  "labelValue": "prod",
+  "now": 1000,
+  "ns": "nix",
+  "op": "quorum",
+  "threshold": 2
+}

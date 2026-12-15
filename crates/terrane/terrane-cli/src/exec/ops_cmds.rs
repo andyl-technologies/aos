@@ -1,72 +1,37 @@
-//! Replication, token lifecycle, garbage collection, cache retention, and
-//! sharded job command implementations for `terrane`: `push`, `pull`,
-//! `token issue`, `token attenuate`, `token show`, `gc`, `retain`, `job run`,
-//! and `job status`.
+//! Replication, token lifecycle, L0->L1 compaction, unified catalog garbage
+//! collection, and sharded job command implementations for `terrane`: `push`,
+//! `pull`, `token issue`, `token attenuate`, `token show`, `compact`, `gc`,
+//! `job run`, and `job status`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use terrane_authz::{
-    Block, Caveat, Grant, Pattern, RootBlock, Verb, attenuate_token_ed25519, issue_token_ed25519,
+    Block, Caveat, Grant, RootBlock, Verb, attenuate_token_ed25519, issue_token_ed25519,
 };
-use terrane_cache_core::layout::StoredContents;
+use terrane_catalog::retention::NsRetention;
+use terrane_compact::{Compactor, CompactorConfig, CompactorKeys};
 use terrane_core::base::{Digest, Kind};
-use terrane_core::ident::{format_digest, hex_encode, object_id};
-use terrane_core::refs::{RefName, RefRecord, RefTarget};
-use terrane_format::commit::decode_commit;
+use terrane_core::ident::{format_digest, hex_encode};
+use terrane_core::refs::{RefName, RefOp};
 use terrane_gc::runner::{Collector, GcConfig};
 use terrane_jobs::pack_cache::GatewayPackCache;
 use terrane_jobs::runner::{RunnerError, ShardRunRequest, inspect_job_status, run_shard};
-use terrane_pack::{
-    HardenedZstdCodec, PackBody, PackCodec, PackScanner, ZstdCodec, index_of, max_decompressed,
-};
+use terrane_pack::index_of;
 use terrane_store::backend::TypedStore;
 use terrane_store::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
-use terrane_surfaces::{actions, oci, reapi};
 
 use super::keys::{HolderKeyInput, read_holder_key, read_key_seed};
-use super::store::{
-    AuthCreds, DynObjectStore, StoreHandle, build_signed_commit, load_commit_obj,
-    load_tree_for_commit, next_ref_record, resolve_rev_commit,
-};
-use super::{
-    CliError, DEFAULT_RETAIN_AGE, render_path_bytes, require_store_raw, selected_domain,
-    selected_ref,
-};
+use super::store::{AuthCreds, DynObjectStore, StoreHandle, resolve_rev_commit};
+use super::{CliError, require_store_raw, selected_domain, selected_selector};
 use crate::parser::{
-    Failure, Invocation, parse_epoch, parse_grant, parse_number, parse_ref, parse_rev,
+    Failure, Invocation, parse_claim, parse_grant, parse_number, parse_pattern, parse_provenance,
+    parse_ref, parse_rev,
 };
 use crate::token_bundle::{TokenBundle, read_token_bundle, write_token_bundle};
-
-fn commit_descends_in_map(
-    parents: &BTreeMap<Digest, Vec<Digest>>,
-    new_cid: &Digest,
-    old_cid: &Digest,
-) -> bool {
-    if new_cid == old_cid {
-        return true;
-    }
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(*new_cid);
-    queue.push_back(*new_cid);
-    while let Some(cur) = queue.pop_front() {
-        if let Some(ps) = parents.get(&cur) {
-            for &p in ps {
-                if p == *old_cid {
-                    return true;
-                }
-                if visited.insert(p) {
-                    queue.push_back(p);
-                }
-            }
-        }
-    }
-    false
-}
 
 async fn sync_stores(
     inv: &Invocation,
@@ -77,38 +42,12 @@ async fn sync_stores(
     pack_cache: &GatewayPackCache,
 ) -> Result<String, CliError> {
     let domain = selected_domain(inv)?;
+    let selector = selected_selector(inv)?;
     let creds = AuthCreds::from_invocation(inv)?;
     let src = StoreHandle::open(src_url, &creds, pack_cache).await?;
     let dst = StoreHandle::open(dst_url, &creds, pack_cache).await?;
 
     let src_packs = src.list_packs(&domain).await?;
-    let mut commit_parents: BTreeMap<Digest, Vec<Digest>> = BTreeMap::new();
-    let codec = HardenedZstdCodec::default();
-    for (_id, pack_bytes) in &src_packs {
-        if let Ok(frames) = PackScanner::scan(pack_bytes) {
-            for frame in frames {
-                if frame.kind != Kind::Commit {
-                    continue;
-                }
-                let raw = match frame.codec {
-                    PackCodec::Raw => frame.stored,
-                    PackCodec::Zstd => {
-                        let Ok(b) =
-                            codec.decompress_bounded(&frame.stored, max_decompressed(Kind::Commit))
-                        else {
-                            continue;
-                        };
-                        b
-                    }
-                };
-                if let Ok(c) = decode_commit(&raw) {
-                    let cid = object_id(Kind::Commit, &raw);
-                    commit_parents.insert(cid, c.parents);
-                }
-            }
-        }
-    }
-
     let dst_existing_packs: BTreeSet<Digest> = dst
         .list_packs(&domain)
         .await?
@@ -143,64 +82,47 @@ async fn sync_stores(
         packs_transferred += 1;
     }
 
-    let refs_to_sync: Vec<(RefName, RefRecord)> = if ref_args.is_empty() {
-        src.list_refs(&domain).await?
+    let refs_to_sync: Vec<(RefName, Digest)> = if ref_args.is_empty() {
+        src.list_refs(&domain, selector.as_ref()).await?
     } else {
         let mut selected = Vec::with_capacity(ref_args.len());
         for raw in ref_args {
             let name = parse_ref(raw)
                 .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid ref: {raw}")))?;
-            let (rec, _) = src.get_ref(&domain, &name).await?.ok_or_else(|| {
-                CliError::new(
-                    Failure::NotFound,
-                    format!("ref {} not found on source", name.render()),
-                )
-            })?;
-            selected.push((name, rec));
+            let cid = src
+                .resolve_ref(&domain, &name, None, selector.as_ref())
+                .await?
+                .ok_or_else(|| {
+                    CliError::new(
+                        Failure::NotFound,
+                        format!("ref {} not found on source", name.render()),
+                    )
+                })?;
+            selected.push((name, cid));
         }
         selected
     };
 
     let now = SystemClock.realtime_secs();
     let mut refs_updated = 0usize;
-    for (name, src_rec) in refs_to_sync {
-        let dst_existing = dst.get_ref(&domain, &name).await?;
-        if let Some((cur, _)) = &dst_existing
-            && cur.target == src_rec.target
-        {
+    for (name, src_cid) in refs_to_sync {
+        let dst_heads = dst
+            .resolve_ref_heads(&domain, &name, None, selector.as_ref())
+            .await?;
+        if dst_heads.contains(&src_cid) {
             continue;
         }
-        let next_seq = dst_existing
-            .as_ref()
-            .map_or(1, |(cur, _)| cur.seq.saturating_add(1));
-        let next_epoch = dst_existing
-            .as_ref()
-            .map_or(src_rec.epoch, |(cur, _)| cur.epoch);
-        let descends = match (
-            dst_existing.as_ref().map(|(c, _)| &c.target),
-            &src_rec.target,
-        ) {
-            (Some(RefTarget::Commit(old_cid)), RefTarget::Commit(new_cid)) => {
-                commit_descends_in_map(&commit_parents, new_cid, old_cid)
-            }
-            (Some(RefTarget::Deleted) | None, RefTarget::Commit(_)) => true,
-            (_, RefTarget::Deleted) => false,
-        };
-        let new_rec = next_ref_record(
-            &name,
-            dst_existing.as_ref().map(|(old_rec, _)| old_rec),
-            src_rec.target,
-            next_seq,
-            next_epoch,
-            descends,
-            now,
-        );
-        let stamp = match new_rec.target {
-            RefTarget::Commit(_) => Some((creds.token_id, now)),
-            RefTarget::Deleted => None,
-        };
         let _ = dst
-            .cas_ref(&domain, &name, dst_existing, new_rec, stamp)
+            .append_ref_wal(
+                &domain,
+                &creds,
+                &name,
+                RefOp::Advance {
+                    commit_id: src_cid,
+                    parents: dst_heads,
+                },
+                now,
+            )
             .await?;
         refs_updated += 1;
     }
@@ -310,11 +232,24 @@ pub(super) fn cmd_token_issue(inv: &Invocation) -> Result<String, CliError> {
         });
     }
 
+    let mut claims_map: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for raw_claim in inv.flag_values("claim") {
+        let Some((k, v)) = parse_claim(raw_claim) else {
+            return Err(CliError::new(
+                Failure::Usage,
+                format!("invalid claim: {raw_claim}"),
+            ));
+        };
+        claims_map.insert(k, v);
+    }
+    let claims: Vec<(Vec<u8>, Vec<u8>)> = claims_map.into_iter().collect();
+
     let root = RootBlock {
         subject: subject.as_bytes().to_vec(),
         grants,
         expiry: expires,
         holder: holder_input.public_bytes(),
+        claims,
     };
     let token = issue_token_ed25519(&issuer_key, root)
         .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
@@ -357,6 +292,12 @@ pub(super) fn cmd_token_attenuate(inv: &Invocation) -> Result<String, CliError> 
     let existing = read_token_bundle(Path::new(input_path))
         .map_err(|err| CliError::new(Failure::Refused, err.to_string()))?;
     let current_holder = SigningKey::from_bytes(&existing.holder_privkey);
+    if current_holder.verifying_key().to_bytes().as_slice() != existing.token.holder() {
+        return Err(CliError::new(
+            Failure::Refused,
+            "bundle holder private key does not match token's current holder public key",
+        ));
+    }
 
     let next_holder = match inv.flag_value("holder") {
         Some(path) => read_holder_key(path)?,
@@ -385,16 +326,23 @@ pub(super) fn cmd_token_attenuate(inv: &Invocation) -> Result<String, CliError> 
         caveats.push(Caveat::Before(ts));
     }
     if let Some(within_str) = inv.flag_value("within")
-        && let Some(pattern) = Pattern::parse(within_str.as_bytes())
+        && let Some(pattern) = parse_pattern(within_str)
     {
         caveats.push(Caveat::Ref(pattern));
     }
-    if let Some(epoch_str) = inv.flag_value("epoch")
-        && let Some((ref_name, epoch)) = parse_epoch(epoch_str)
-    {
-        let mut name = vec![ref_name.space().as_str().as_bytes().to_vec()];
-        name.extend(ref_name.path().iter().map(|c| c.as_bytes().to_vec()));
-        caveats.push(Caveat::Epoch { name, value: epoch });
+    let raw_prov = inv.flag_values("provenance");
+    if !raw_prov.is_empty() {
+        let mut labels: BTreeSet<(Vec<u8>, Vec<u8>)> = BTreeSet::new();
+        for raw in raw_prov {
+            let Some(kv) = parse_provenance(raw) else {
+                return Err(CliError::new(
+                    Failure::Usage,
+                    format!("invalid provenance caveat: {raw}"),
+                ));
+            };
+            labels.insert(kv);
+        }
+        caveats.push(Caveat::Provenance(labels.into_iter().collect()));
     }
 
     let block = Block {
@@ -454,10 +402,12 @@ fn render_caveat_json(c: &Caveat) -> Value {
             "kind": "within",
             "pattern": String::from_utf8_lossy(&pat.render()),
         }),
-        Caveat::Epoch { name, value } => json!({
-            "kind": "epoch",
-            "ref": render_path_bytes(name),
-            "value": value,
+        Caveat::Provenance(labels) => json!({
+            "kind": "provenance",
+            "labels": labels
+                .iter()
+                .map(|(k, v)| json!([String::from_utf8_lossy(k), String::from_utf8_lossy(v)]))
+                .collect::<Vec<_>>(),
         }),
     }
 }
@@ -478,6 +428,13 @@ pub(super) fn cmd_token_show(inv: &Invocation) -> Result<String, CliError> {
     let holder_hex = hex_encode(bundle.token.holder());
     let links = bundle.token.links.len();
 
+    let claims: Vec<Value> = bundle
+        .token
+        .root
+        .claims
+        .iter()
+        .map(|(k, v)| json!([String::from_utf8_lossy(k), String::from_utf8_lossy(v)]))
+        .collect();
     let mut all_grants: Vec<Value> = bundle
         .token
         .root
@@ -498,6 +455,7 @@ pub(super) fn cmd_token_show(inv: &Invocation) -> Result<String, CliError> {
             "expires": expires,
             "holder": holder_hex,
             "links": links,
+            "claims": claims,
             "grants": all_grants,
             "caveats": all_caveats,
         })
@@ -510,6 +468,10 @@ pub(super) fn cmd_token_show(inv: &Invocation) -> Result<String, CliError> {
             format!("holder: {holder_hex}"),
             format!("links: {links}"),
             format!(
+                "claims: {}",
+                serde_json::to_string(&claims).unwrap_or_default()
+            ),
+            format!(
                 "grants: {}",
                 serde_json::to_string(&all_grants).unwrap_or_default()
             ),
@@ -519,6 +481,144 @@ pub(super) fn cmd_token_show(inv: &Invocation) -> Result<String, CliError> {
             ),
         ];
         Ok(lines.join("\n"))
+    }
+}
+
+fn load_compactor_keys() -> Result<CompactorKeys, CliError> {
+    let snap_path = std::env::var_os("TERRANE_SNAPSHOT_KEY_FILE").ok_or_else(|| {
+        CliError::new(
+            Failure::Usage,
+            "TERRANE_SNAPSHOT_KEY_FILE must be set for `terrane compact`",
+        )
+    })?;
+    let ts_path = std::env::var_os("TERRANE_TS_KEY_FILE").ok_or_else(|| {
+        CliError::new(
+            Failure::Usage,
+            "TERRANE_TS_KEY_FILE must be set for `terrane compact`",
+        )
+    })?;
+    CompactorKeys::from_files(Path::new(&snap_path), Path::new(&ts_path))
+        .map_err(|err| CliError::new(Failure::Usage, err.to_string()))
+}
+
+fn load_compactor_issuer_keys() -> Result<Vec<Vec<u8>>, CliError> {
+    let raw = std::env::var("TERRANE_ISSUER_KEYS").map_err(|_| {
+        CliError::new(
+            Failure::Usage,
+            "TERRANE_ISSUER_KEYS (comma-separated 64-hex Ed25519 issuer public keys) must be set for `terrane compact`",
+        )
+    })?;
+    let mut keys = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let decoded = terrane_core::ident::hex_decode(trimmed).map_err(|err| {
+            CliError::new(
+                Failure::Usage,
+                format!("invalid hex in TERRANE_ISSUER_KEYS: {err}"),
+            )
+        })?;
+        if decoded.len() != 32 {
+            return Err(CliError::new(
+                Failure::Usage,
+                format!("TERRANE_ISSUER_KEYS entry `{trimmed}` must be 32 bytes (64 hex chars)"),
+            ));
+        }
+        keys.push(decoded);
+    }
+    if keys.is_empty() {
+        return Err(CliError::new(
+            Failure::Usage,
+            "TERRANE_ISSUER_KEYS must contain at least one 64-hex Ed25519 public key",
+        ));
+    }
+    Ok(keys)
+}
+
+pub(super) async fn cmd_compact(
+    inv: &Invocation,
+    pack_cache: &GatewayPackCache,
+) -> Result<String, CliError> {
+    let raw_url = require_store_raw(inv)?;
+    let domain = selected_domain(inv)?;
+    let creds = AuthCreds::from_invocation(inv)?;
+    let handle = StoreHandle::open(raw_url, &creds, pack_cache).await?;
+    let raw_store = handle.require_direct("compact")?;
+
+    let keys = load_compactor_keys()?;
+    let issuer_keys = load_compactor_issuer_keys()?;
+    let mut cfg = CompactorConfig::with_defaults("terrane-cli-compact", domain.clone(), keys);
+    cfg.issuer_keys = issuer_keys;
+    cfg.dry_run = inv.has_flag("dry-run");
+    if let Some(age_raw) = inv.flag_value("age") {
+        let age = parse_number(age_raw)
+            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --age: {age_raw}")))?;
+        for ns in [
+            b"nix".as_slice(),
+            b"reapi-ac".as_slice(),
+            b"reapi-cas".as_slice(),
+            b"oci".as_slice(),
+            b"actions".as_slice(),
+        ] {
+            cfg.retention_by_ns.insert(
+                ns.to_vec(),
+                NsRetention {
+                    idle_ttl: Some(age),
+                    quota_bytes: None,
+                },
+            );
+        }
+    }
+
+    let dom_str = domain
+        .render()
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let probe_prefix = format!("{dom_str}/");
+    let nonces = OsNonceSource;
+    let compactor = Compactor::open(
+        DynObjectStore(raw_store),
+        &probe_prefix,
+        &nonces,
+        Arc::new(SystemClock),
+        cfg,
+    )
+    .await
+    .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+
+    let report = compactor
+        .run_once()
+        .await
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+
+    let dry_run = inv.has_flag("dry-run");
+    if inv.has_flag("json") {
+        Ok(json!({
+            "dryRun": dry_run,
+            "domain": dom_str,
+            "leaseEpoch": report.lease_epoch,
+            "manifestSeq": report.manifest_seq,
+            "compacted": report.compacted,
+            "timestampRefreshed": report.timestamp_refreshed,
+            "walSegmentsFolded": report.wal_segments_folded,
+            "quarantinedWriters": report.quarantined_writers,
+            "recordsRetained": report.records_retained,
+            "variantsEvicted": report.variants_evicted,
+            "shardsUploaded": report.shards_uploaded,
+            "packDirShardsUploaded": report.pack_dir_shards_uploaded,
+            "activeRecalls": report.active_recalls,
+        })
+        .to_string())
+    } else {
+        Ok(format!(
+            "compact{} complete ({dom_str}): manifest_seq={} wal_folded={} records={} evicted={}",
+            if dry_run { " (dry-run)" } else { "" },
+            report.manifest_seq,
+            report.wal_segments_folded,
+            report.records_retained,
+            report.variants_evicted
+        ))
     }
 }
 
@@ -550,167 +650,36 @@ pub(super) async fn cmd_gc(
         Ok(json!({
             "dryRun": dry_run,
             "leaseEpoch": report.lease_epoch,
-            "refsScanned": report.refs_scanned,
+            "domainsScanned": report.domains_scanned,
+            "manifestsScanned": report.manifests_scanned,
+            "walsScanned": report.wals_scanned,
             "liveObjects": report.live_objects,
-            "packsCompacted": report.packs_compacted,
             "packsTombstoned": report.packs_tombstoned,
             "packsRestored": report.packs_restored,
             "packsDeleted": report.packs_deleted,
+            "metaTombstoned": report.meta_tombstoned,
+            "metaRestored": report.meta_restored,
+            "metaDeleted": report.meta_deleted,
+            "walsDeleted": report.wals_deleted,
+            "walsQuarantined": report.wals_quarantined,
+            "quarantinedWalsDeleted": report.quarantined_wals_deleted,
+            "manifestsDeleted": report.manifests_deleted,
+            "recallsPruned": report.recalls_pruned,
+            "probesDeleted": report.probes_deleted,
             "orphanTombstonesSwept": report.orphan_tombstones_swept,
             "orphanFilesReclaimed": report.orphan_files_reclaimed,
         })
         .to_string())
     } else {
         Ok(format!(
-            "gc{} complete: refs={} live_objects={} tombstoned={} deleted={} compacted={}",
+            "gc{} complete: domains={} manifests={} wals={} live_objects={} tombstoned={} deleted={}",
             if dry_run { " (dry-run)" } else { "" },
-            report.refs_scanned,
+            report.domains_scanned,
+            report.manifests_scanned,
+            report.wals_scanned,
             report.live_objects,
             report.packs_tombstoned,
-            report.packs_deleted,
-            report.packs_compacted
-        ))
-    }
-}
-
-pub(super) async fn cmd_retain(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
-    let raw_url = require_store_raw(inv)?;
-    let domain = selected_domain(inv)?;
-    let ref_name = selected_ref(inv)?;
-    let cache_kind = inv
-        .args
-        .first()
-        .map(String::as_str)
-        .ok_or_else(|| CliError::new(Failure::Usage, "missing cache surface kind"))?;
-    let age = match inv.flag_value("age") {
-        Some(raw) => parse_number(raw)
-            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --age: {raw}")))?,
-        None => DEFAULT_RETAIN_AGE,
-    };
-    let dry_run = inv.has_flag("dry-run");
-
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let objects = store.load_all_objects(&domain).await?;
-    let existing = store.get_ref(&domain, &ref_name).await?.ok_or_else(|| {
-        CliError::new(
-            Failure::NotFound,
-            format!("ref {} not found", ref_name.render()),
-        )
-    })?;
-    let RefTarget::Commit(head_cid) = existing.0.target else {
-        return Err(CliError::new(
-            Failure::NotFound,
-            format!("ref {} is deleted", ref_name.render()),
-        ));
-    };
-    let head_commit = load_commit_obj(&objects, &head_cid)?;
-    let tree = load_tree_for_commit(&objects, &head_commit)?;
-
-    let mut contents = StoredContents::new();
-    for (&id, (kind, raw)) in &objects {
-        if matches!(kind, Kind::Chunk | Kind::Manifest) {
-            contents.insert_object(id, raw.clone());
-        }
-    }
-
-    let now = SystemClock.realtime_secs();
-    let head_time = head_commit.time;
-    let added_fn = |_path: &[Vec<u8>]| Some(head_time);
-
-    let (removed_count, next_tree) = match cache_kind {
-        "reapi" => {
-            let (removed, published) =
-                reapi::reapi_commit(&mut contents, age, now, &added_fn, &tree)
-                    .ok_or_else(|| CliError::new(Failure::Corrupt, "corrupt .terrane/used"))?;
-            (removed.len(), published)
-        }
-        "oci" => {
-            let (removed, published) =
-                oci::oci_commit(&mut contents, age, now, &added_fn, &tree)
-                    .ok_or_else(|| CliError::new(Failure::Corrupt, "corrupt .terrane/used"))?;
-            (removed.len(), published)
-        }
-        "actions" => {
-            let (removed, published) =
-                actions::actions_commit(&mut contents, age, now, &added_fn, &tree)
-                    .ok_or_else(|| CliError::new(Failure::Corrupt, "corrupt .terrane/used"))?;
-            (removed.len(), published)
-        }
-        other => {
-            return Err(CliError::new(
-                Failure::Usage,
-                format!("unsupported cache surface: {other}"),
-            ));
-        }
-    };
-
-    let mut published_commit = None;
-    if !dry_run {
-        let mut extra_bodies = Vec::new();
-        for (&id, body) in contents.objects() {
-            if !objects.contains_key(&id) {
-                let kind = if object_id(Kind::Chunk, body) == id {
-                    Kind::Chunk
-                } else {
-                    Kind::Manifest
-                };
-                extra_bodies.push(PackBody {
-                    kind,
-                    id,
-                    codec: PackCodec::Raw,
-                    stored: body.clone(),
-                });
-            }
-        }
-        let (cid, bodies) = build_signed_commit(
-            &next_tree,
-            Vec::new(),
-            "terrane-retain",
-            &format!("retain {cache_kind} age={age} removed={removed_count}"),
-            &creds,
-            now,
-            extra_bodies,
-        )?;
-        store.write_bodies(&domain, bodies).await?;
-
-        let new_rec = next_ref_record(
-            &ref_name,
-            Some(&existing.0),
-            RefTarget::Commit(cid),
-            existing.0.seq.saturating_add(1),
-            existing.0.epoch,
-            false,
-            now,
-        );
-        let _ = store
-            .cas_ref(
-                &domain,
-                &ref_name,
-                Some(existing),
-                new_rec,
-                Some((creds.token_id, now)),
-            )
-            .await?;
-        published_commit = Some(cid);
-    }
-
-    if inv.has_flag("json") {
-        Ok(json!({
-            "surface": cache_kind,
-            "age": age,
-            "dryRun": dry_run,
-            "removed": removed_count,
-            "commit": published_commit.as_ref().map(format_digest),
-        })
-        .to_string())
-    } else {
-        Ok(format!(
-            "retain {cache_kind}{} removed={removed_count}",
-            if dry_run { " (dry-run)" } else { "" }
+            report.packs_deleted
         ))
     }
 }
@@ -733,6 +702,7 @@ pub(super) async fn cmd_job_run(
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
+    let selector = selected_selector(inv)?;
     let job_name = inv
         .args
         .first()
@@ -760,7 +730,8 @@ pub(super) async fn cmd_job_run(
 
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let base_commit = resolve_rev_commit(&store, &domain, &target_rev).await?;
+    let base_commit =
+        resolve_rev_commit(&store, &domain, &target_rev, None, selector.as_ref()).await?;
 
     let outcome = run_shard(
         ShardRunRequest {
@@ -815,13 +786,15 @@ pub(super) async fn cmd_job_status(inv: &Invocation) -> Result<String, CliError>
     if inv.has_flag("json") {
         let items: Vec<Value> = rows
             .iter()
-            .map(|(ref_str, cursor, rec)| {
+            .map(|row| {
                 json!({
-                    "ref": ref_str,
-                    "seq": rec.seq,
-                    "cursor": cursor.as_ref().map(|c| c.cursor),
-                    "totalShards": cursor.as_ref().map(|c| c.total_shards),
-                    "baseCommit": cursor.as_ref().map(|c| format_digest(&c.base_commit)),
+                    "key": row.key,
+                    "seq": row.seq,
+                    "commit": format_digest(&row.commit_id),
+                    "shard": row.cursor.shard,
+                    "cursor": row.cursor.cursor,
+                    "totalShards": row.cursor.total_shards,
+                    "baseCommit": format_digest(&row.cursor.base_commit),
                 })
             })
             .collect();
@@ -831,12 +804,11 @@ pub(super) async fn cmd_job_status(inv: &Invocation) -> Result<String, CliError>
     } else {
         let lines: Vec<String> = rows
             .iter()
-            .map(|(ref_str, cursor, rec)| match cursor {
-                Some(c) => format!(
-                    "{ref_str}: shard={}/{} cursor={} seq={}",
-                    c.shard, c.total_shards, c.cursor, rec.seq
-                ),
-                None => format!("{ref_str}: seq={}", rec.seq),
+            .map(|row| {
+                format!(
+                    "{}: shard={}/{} cursor={} seq={}",
+                    row.key, row.cursor.shard, row.cursor.total_shards, row.cursor.cursor, row.seq
+                )
             })
             .collect();
         Ok(lines.join("\n"))

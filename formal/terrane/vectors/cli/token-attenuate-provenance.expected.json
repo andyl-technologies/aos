@@ -1,0 +1,27 @@
+{
+  "args": [
+    "/etc/terrane/writer.tok"
+  ],
+  "flags": [
+    {
+      "name": "provenance",
+      "value": "origin.tier=prod"
+    },
+    {
+      "name": "provenance",
+      "value": "endorsed.reviewed=true"
+    },
+    {
+      "name": "holder",
+      "value": "/etc/terrane/sub.pub"
+    },
+    {
+      "name": "output",
+      "value": "/etc/terrane/sub.tok"
+    }
+  ],
+  "words": [
+    "token",
+    "attenuate"
+  ]
+}

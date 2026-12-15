@@ -1,4 +1,4 @@
-import Terrane.Surface
+import Terrane.Tree
 
 /-!
 # The writable mount's upper directory
@@ -102,7 +102,7 @@ A tree holds less than a filesystem does, and the walk reduces accordingly:
   or xwhiteout's name is absent from the result, and both have identical merge
   and commit semantics. The result is a `Node`, which has no form for a
   whiteout, an opaque marker, or an attribute, so none can be published.
-* `surface_lawful`: the writable mount is a lawful surface.
+* `commit_is_dir`: an accepted commit always produces a directory node.
 -/
 
 namespace Terrane.Overlay
@@ -664,36 +664,13 @@ theorem alter_remove (name : Bytes) : ∀ (dir : Path) (entries : List (Bytes ×
         | symlink target => cases rest <;> simp [Tree.remove] at stepped
     · simp at done
 
-/-! ## The writable mount as a surface -/
-
-/-- The writable mount as a surface. A reader sees the tree itself. A write
-is a whole upper directory, committed. The foreign rule is overlayfs's own:
-the reader then sees the upper directory merged over what it saw, unless the
-upper directory holds a node no tree can hold. -/
-def surface : Surface Node Layer (List Path) where
-  project := id
-  apply := fun upper lower => commit lower upper
-  WellFormed := fun tree => ∃ entries, tree = .dir entries
-  step := fun upper seen =>
-    match unsupported upper with
-    | [] => .ok (merged seen upper)
-    | first :: more => .error (first :: more)
-
-/-- The writable mount is a lawful surface: a commit leaves a directory, and
-a reader of the ref sees after it what the mount showed before it. -/
-theorem surface_lawful : Surface.Lawful surface where
-  preserves := by
-    intro upper tree tree' _ applied
-    simp only [surface, commit] at applied
-    split at applied
-    · simp only [Except.ok.injEq] at applied
-      exact ⟨_, applied.symm⟩
-    · simp at applied
-  simulates := by
-    intro upper tree _
-    simp only [surface]
-    cases supported : unsupported upper with
-    | nil => rw [commit_eq_merged tree upper supported]; rfl
-    | cons first more => simp [commit, supported, Except.map]
+/-- An accepted commit always produces a directory node. -/
+theorem commit_is_dir {lower tree' : Node} {upper : Layer}
+    (applied : commit lower upper = .ok tree') : ∃ entries, tree' = .dir entries := by
+  simp only [commit] at applied
+  split at applied
+  · simp only [Except.ok.injEq] at applied
+    exact ⟨_, applied.symm⟩
+  · simp at applied
 
 end Terrane.Overlay

@@ -1,0 +1,62 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ]
+  },
+  "store": [
+    {
+      "domain": "public",
+      "walPacks": [
+        {
+          "writer": "writer-1",
+          "id": "blake3:19994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b5",
+          "index": "54524e504b49445819994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b500c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c100080000000000000000d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1002e00000000000000"
+        }
+      ],
+      "walTombstones": [
+        {
+          "writer": "writer-1",
+          "pack": "blake3:19994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b5",
+          "modified": 90
+        }
+      ]
+    }
+  ],
+  "now": 100,
+  "request": {
+    "method": "POST",
+    "url": "/v1/public/has",
+    "body": {
+      "ids": [
+        "blake3:c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
+      ]
+    },
+    "token": {
+      "subject": "reader",
+      "expiry": 1000,
+      "holder": "client-key",
+      "claims": [],
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "**",
+          "verbs": [
+            "read"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      },
+      "blocks": []
+    },
+    "proof": {
+      "timestamp": 100,
+      "nonce": "has-twp-1",
+      "signature": {
+        "key": "client-key"
+      }
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "status": 428,
+  "remembered": [
+    {
+      "timestamp": 100,
+      "nonce": "n1"
+    }
+  ],
+  "outcome": "preconditionRequired",
+  "effects": [],
+  "detail": null,
+  "bytes": "8107",
+  "body": null
+}

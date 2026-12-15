@@ -229,7 +229,8 @@ def envOf (files : List FileSpec) (lease : Nat) : Fuse.Env :=
   let descriptorOf (id : Digest) : Option Nat := (held.find? fun entry => entry.1 = id).map (·.2.1)
   { fs :=
       { inode := fun inode =>
-          (held.find? fun entry => entry.2.1 = inode).map fun entry => ⟨entry.2.2, 0, true, Host.sealedMode, true⟩
+          (held.find? fun entry => entry.2.1 = inode).map fun entry =>
+            ⟨entry.2.2, 0, true, Host.sealedMode, true, true, some (Format.Index.fileId entry.2.2)⟩
         staging := fun _ => none
         sealed := descriptorOf
         durable := fun id => (descriptorOf id).isSome
@@ -279,7 +280,6 @@ def requestFromJson (j : Json) : Except String Fuse.Request := do
 /-- A timeout's name. -/
 def timeoutName : Fuse.Timeout → String
   | .unlimited => "unlimited"
-  | .zero => "zero"
 
 /-- The fields of a `DIRENT`. -/
 def direntFields (entry : Fuse.Dirent) : List (String × Json) :=

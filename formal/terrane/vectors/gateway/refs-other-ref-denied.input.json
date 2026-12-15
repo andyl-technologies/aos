@@ -1,0 +1,57 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ]
+  },
+  "store": [
+    {
+      "domain": "public",
+      "catalog": {
+        "manifestSeq": 4,
+        "timestampAt": 95,
+        "hotcache": [
+          {
+            "ns": "refs",
+            "key": "heads/secret",
+            "contentId": "blake3:3333333333333333333333333333333333333333333333333333333333333333",
+            "variantId": "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            "metadata": "head-secret",
+            "attestedAt": 90
+          }
+        ]
+      }
+    }
+  ],
+  "now": 100,
+  "request": {
+    "method": "GET",
+    "url": "/v1/public/catalog/refs/heads/secret?all=1",
+    "token": {
+      "subject": "ref-reader",
+      "expiry": 1000,
+      "holder": "client-key",
+      "claims": [],
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "heads/main",
+          "verbs": [
+            "read"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      },
+      "blocks": []
+    },
+    "proof": {
+      "timestamp": 100,
+      "nonce": "ra-2",
+      "signature": {
+        "key": "client-key"
+      }
+    }
+  }
+}

@@ -7,9 +7,14 @@ use terrane_format::keys::KeyClass;
 /// probe (`Terrane.Store.Mode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OpenMode {
-    /// Conditional create-if-absent and compare-and-swap passed the probe;
-    /// reads and writes are permitted.
+    /// Full conditional read/write/delete access (`get`, `create`, `swap`, `delete`).
     ReadWrite,
+    /// Conditional create-and-swap access (`get`, `create`, `swap`; forbids `delete`),
+    /// suitable for `terrane-compact` under `compactor_never_deletes`.
+    CreateSwap,
+    /// Append-only create-if-absent access (`get`, `create`; forbids `swap` and `delete`),
+    /// suitable for writer WAL inboxes `<domain>/wal/<writer>/`.
+    CreateOnly,
     /// The probe failed or the store was opened read-only; only reads (`GET`,
     /// `HEAD`, `LIST`) are ever issued.
     ReadOnly,
@@ -21,8 +26,13 @@ impl OpenMode {
     #[must_use]
     pub const fn allows(self, op: StoreOp) -> bool {
         match (self, op) {
-            (Self::ReadWrite, _) | (Self::ReadOnly, StoreOp::Get) => true,
-            (Self::ReadOnly, StoreOp::Create | StoreOp::Swap | StoreOp::Delete) => false,
+            (Self::ReadWrite, _)
+            | (Self::CreateSwap, StoreOp::Get | StoreOp::Create | StoreOp::Swap)
+            | (Self::CreateOnly, StoreOp::Get | StoreOp::Create)
+            | (Self::ReadOnly, StoreOp::Get) => true,
+            (Self::CreateSwap, StoreOp::Delete)
+            | (Self::CreateOnly, StoreOp::Swap | StoreOp::Delete)
+            | (Self::ReadOnly, StoreOp::Create | StoreOp::Swap | StoreOp::Delete) => false,
         }
     }
 }
@@ -164,6 +174,17 @@ mod tests {
         assert!(!OpenMode::ReadOnly.allows(StoreOp::Create));
         assert!(!OpenMode::ReadOnly.allows(StoreOp::Swap));
         assert!(!OpenMode::ReadOnly.allows(StoreOp::Delete));
+
+        assert!(OpenMode::CreateOnly.allows(StoreOp::Get));
+        assert!(OpenMode::CreateOnly.allows(StoreOp::Create));
+        assert!(!OpenMode::CreateOnly.allows(StoreOp::Swap));
+        assert!(!OpenMode::CreateOnly.allows(StoreOp::Delete));
+
+        assert!(OpenMode::CreateSwap.allows(StoreOp::Get));
+        assert!(OpenMode::CreateSwap.allows(StoreOp::Create));
+        assert!(OpenMode::CreateSwap.allows(StoreOp::Swap));
+        assert!(!OpenMode::CreateSwap.allows(StoreOp::Delete));
+
         assert!(OpenMode::ReadWrite.allows(StoreOp::Delete));
     }
 }

@@ -10,7 +10,7 @@ use std::path::{Path as FsPath, PathBuf};
 
 use rustix::fs::{
     AtFlags, CWD, Dir, FileType, Mode, OFlags, fchmod, fstat, mkdirat, openat, readlinkat, statat,
-    symlinkat,
+    symlinkat, unlinkat,
 };
 use terrane_core::base::ContentRef;
 use terrane_core::tree::Node;
@@ -233,27 +233,35 @@ fn resolve_parent_fd<'a>(
         })
 }
 
-/// Executes a checkout of canonical `tree` into `target_path` using strictly
-/// parent-descriptor-relative operations (`mkdirat`, `openat(O_CREAT | O_EXCL | O_NOFOLLOW)`,
-/// `symlinkat`, and `fchmod` after writing file bytes).
+/// Executes a canonical tree checkout under `target_path` using descriptor-relative
+/// `mkdirat`/`openat(O_CREAT | O_EXCL | O_NOFOLLOW)`/`symlinkat`/`fchmod`,
+/// streaming file bytes directly into each created file descriptor via
+/// `write_content` so multi-chunk files never need to be materialized in a
+/// single heap buffer.
 ///
 /// Keeps a bounded ancestor stack of open directory descriptors, popping
 /// completed directories immediately and closing older ancestor FDs on very
 /// deep trees so neither wide nor deeply nested trees exhaust `RLIMIT_NOFILE`.
 ///
+/// `write_content` receives the entry's [`ContentRef`] and the newly created
+/// writable [`File`] and must return the exact number of bytes written. If
+/// `write_content` fails or returns a byte count other than the tree entry's
+/// declared size, the partial file is unlinked before returning the error.
+///
 /// # Errors
 ///
 /// Returns [`CheckoutError::NotCanonical`] if `tree` is not canonical,
-/// [`CheckoutError::Refused`] if `target_path` is occupied or `tree` is not a
-/// directory, [`CheckoutError::SizeMismatch`] if `read_content` returns the
-/// wrong byte length, or [`CheckoutError::Io`] on the first failed syscall.
-pub fn execute_checkout<R>(
+/// [`CheckoutError::Refused`] if checkout preconditions fail,
+/// [`CheckoutError::SizeMismatch`] if the written byte count differs from the
+/// tree entry size, or [`CheckoutError::Content`] / [`CheckoutError::Io`] on
+/// content or filesystem failure.
+pub fn execute_checkout_streaming<W>(
     target_path: &FsPath,
     tree: &Node,
-    mut read_content: R,
+    mut write_content: W,
 ) -> Result<Vec<CheckoutOp>, CheckoutError>
 where
-    R: FnMut(&ContentRef) -> Result<Vec<u8>, CheckoutError>,
+    W: FnMut(&ContentRef, &mut File) -> Result<u64, CheckoutError>,
 {
     if !tree.is_canonical() {
         return Err(CheckoutError::NotCanonical);
@@ -319,20 +327,13 @@ where
                 size,
                 content,
             } => {
-                let bytes = read_content(content)?;
-                let actual = bytes.len() as u64;
-                if actual != *size {
-                    return Err(CheckoutError::SizeMismatch {
-                        expected: *size,
-                        actual,
-                    });
-                }
                 let (leaf, parent_path) = split_parent(path, target_path)?;
                 let parent_fd =
                     resolve_parent_fd(&root_fd, &mut dir_stack, parent_path, target_path, path)?;
+                let leaf_os = OsStr::from_bytes(leaf);
                 let fd = openat(
                     parent_fd,
-                    OsStr::from_bytes(leaf),
+                    leaf_os,
                     OFlags::WRONLY
                         | OFlags::CREATE
                         | OFlags::EXCL
@@ -342,10 +343,22 @@ where
                 )
                 .map_err(|err| errno_to_io(display_rel(target_path, path), err))?;
                 let mut file = File::from(fd);
-                file.write_all(&bytes).map_err(|source| CheckoutError::Io {
-                    path: display_rel(target_path, path),
-                    source,
-                })?;
+                let actual = match write_content(content, &mut file) {
+                    Ok(written) => written,
+                    Err(err) => {
+                        drop(file);
+                        let _ = unlinkat(parent_fd, leaf_os, AtFlags::empty());
+                        return Err(err);
+                    }
+                };
+                if actual != *size {
+                    drop(file);
+                    let _ = unlinkat(parent_fd, leaf_os, AtFlags::empty());
+                    return Err(CheckoutError::SizeMismatch {
+                        expected: *size,
+                        actual,
+                    });
+                }
                 fchmod(&file, Mode::from_raw_mode(*mode))
                     .map_err(|err| errno_to_io(display_rel(target_path, path), err))?;
             }
@@ -364,6 +377,37 @@ where
     }
 
     Ok(ops)
+}
+
+/// Executes a checkout of canonical `tree` into `target_path` using strictly
+/// parent-descriptor-relative operations (`mkdirat`, `openat(O_CREAT | O_EXCL | O_NOFOLLOW)`,
+/// `symlinkat`, and `fchmod` after writing file bytes).
+///
+/// Thin wrapper over [`execute_checkout_streaming`] for callers that supply
+/// complete file byte buffers.
+///
+/// # Errors
+///
+/// Returns [`CheckoutError::NotCanonical`] if `tree` is not canonical,
+/// [`CheckoutError::Refused`] if `target_path` is occupied or `tree` is not a
+/// directory, [`CheckoutError::SizeMismatch`] if `read_content` returns the
+/// wrong byte length, or [`CheckoutError::Io`] on the first failed syscall.
+pub fn execute_checkout<R>(
+    target_path: &FsPath,
+    tree: &Node,
+    mut read_content: R,
+) -> Result<Vec<CheckoutOp>, CheckoutError>
+where
+    R: FnMut(&ContentRef) -> Result<Vec<u8>, CheckoutError>,
+{
+    execute_checkout_streaming(target_path, tree, |content, file| {
+        let bytes = read_content(content)?;
+        file.write_all(&bytes).map_err(|source| CheckoutError::Io {
+            path: target_path.to_path_buf(),
+            source,
+        })?;
+        Ok(bytes.len() as u64)
+    })
 }
 
 fn split_parent<'a>(

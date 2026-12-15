@@ -1,0 +1,10 @@
+{
+  "args": [
+    "endorse",
+    "heads/main",
+    "--label",
+    "qa=passed",
+    "--expires",
+    "9999"
+  ]
+}

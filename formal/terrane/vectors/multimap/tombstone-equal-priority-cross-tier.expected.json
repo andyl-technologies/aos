@@ -1,0 +1,9 @@
+{"surviving":
+ ["main-expired-tomb-guards-newer-pr-live",
+  "pr-newer-live-kept",
+  "same-tier-newer-live-kept"],
+ "fixpointSurviving":
+ ["main-expired-tomb-guards-newer-pr-live",
+  "pr-newer-live-kept",
+  "same-tier-newer-live-kept"],
+ "evicted": ["same-tier-expired-tomb-evicted"]}

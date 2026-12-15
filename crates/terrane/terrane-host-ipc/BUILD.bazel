@@ -30,6 +30,7 @@ rust_library(
     deps = [
         "//crates/terrane/terrane-cbor:terrane_cbor",
         "//crates/terrane/terrane-core:terrane_core",
+        "//crates/terrane/terrane-format:terrane_format",
         "//crates/terrane/terrane-host-model:terrane_host_model",
     ] + aos_crates_deps([
         "rustix",

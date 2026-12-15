@@ -1,28 +1,17 @@
 import Terrane.Tree
 import Terrane.Relation
+import Terrane.Refs
 
 /-!
-# Surfaces and views
+# Views, confinement, and reader/writer modes
 
 A *view* is what a client is shown: one tree, optionally narrowed to a
-subdirectory. A *surface* exposes a view through a foreign interface (a
-mounted filesystem, a binary cache, a registry). A surface is two pure
-functions and a predicate:
-
-* `project` turns a tree into what a reader of the foreign interface sees;
-* `apply` turns one foreign write into a new tree, or refuses it;
-* `WellFormed` says which trees the surface can present at all.
-
-A surface is correct when it is `Lawful`: a write keeps the tree well formed,
-and what a reader sees after a write is what the foreign interface's own
-rules (`step`) say follows from what the reader saw before. A surface never
-keeps state of its own, so everything it shows can be recomputed from the
-tree, and everything it accepts becomes an ordinary commit.
+subdirectory (`View`).
 
 ## Confinement
 
 A view narrowed to a subdirectory reaches nothing outside it. Reads go
-through `resolve`, the only path resolver a surface may use. It starts at the
+through `resolve`, the only path resolver a view may use. It starts at the
 view's root, treats `..` at the root as the root, interprets a symbolic
 link's target as a path inside the view (an absolute target starts again at
 the view's root, not the tree's), and follows at most `maxLinks` links.
@@ -32,9 +21,9 @@ outside the subdirectory.
 ## Modes
 
 A reader is *pinned* to one commit or *following* a ref. A following reader
-moves only to a ref record with a higher sequence number than the one it
-shows, so a stale answer from a cache or a slow tier never moves it
-backwards. A writer publishes its working tree either on an explicit commit
+moves only to a snapshot/catalog sequence number higher than the one it shows,
+so a stale answer from a cache or a slow tier never moves it backwards. A writer
+publishes its working tree either on an explicit commit
 (*manual*) or also on every `fsync` (*on fsync*); nothing else publishes.
 
 Trees are read with `Tree.lookup` and written with `Tree.put`; this module
@@ -42,8 +31,6 @@ adds no tree operation of its own.
 
 ## Theorems
 
-* `run_simulates`, `run_preserves`: a lawful surface stays lawful over any
-  sequence of writes.
 * `resolve_inside`, `resolve_confined`: every node a resolution reaches lies
   in the view's subdirectory, whatever `..` components and links it meets.
 * `resolve_outside_irrelevant`: a resolution's answer does not depend on
@@ -148,88 +135,6 @@ theorem replace_canonical (view : View) {root : Node} (canonical : Tree.Canonica
   | none => exact canonical
   | some result => exact Tree.put_canonical canonical rootCanonical done
 
-/-! ## The surface abstraction -/
-
-/-- A surface: how one tree appears through a foreign interface, and what a
-write through that interface does to the tree. `Foreign` is what a reader of
-the interface sees, `Op` is one write, and `Error` is a refusal. -/
-structure _root_.Terrane.Surface (Foreign Op Error : Type) where
-  /-- What a reader sees of a tree. -/
-  project : Node → Foreign
-  /-- The tree after a write, or the refusal. A refused write changes
-  nothing. -/
-  apply : Op → Node → Except Error Node
-  /-- The trees the surface can present. -/
-  WellFormed : Node → Prop
-  /-- The foreign interface's own rule: what a reader sees after a write,
-  given what it saw before. This is the interface's documented behaviour and
-  mentions no tree. -/
-  step : Op → Foreign → Except Error Foreign
-
-variable {Foreign Op Error : Type}
-
-/-- The laws of a surface. -/
-structure Lawful (surface : Surface Foreign Op Error) : Prop where
-  /-- An accepted write leaves a tree the surface can present. -/
-  preserves : ∀ op tree tree', surface.WellFormed tree → surface.apply op tree = .ok tree' →
-    surface.WellFormed tree'
-  /-- A write is accepted exactly when the foreign interface accepts it, and
-  the new tree projects to what the interface says the reader now sees. -/
-  simulates : ∀ op tree, surface.WellFormed tree →
-    (surface.apply op tree).map surface.project = surface.step op (surface.project tree)
-
-/-- A sequence of writes, stopping at the first refusal. -/
-def run (surface : Surface Foreign Op Error) : List Op → Node → Except Error Node
-  | [], tree => .ok tree
-  | op :: ops, tree =>
-    match surface.apply op tree with
-    | .ok next => run surface ops next
-    | .error refusal => .error refusal
-
-/-- The same sequence of writes by the foreign interface's own rules. -/
-def stepAll (surface : Surface Foreign Op Error) : List Op → Foreign → Except Error Foreign
-  | [], seen => .ok seen
-  | op :: ops, seen =>
-    match surface.step op seen with
-    | .ok next => stepAll surface ops next
-    | .error refusal => .error refusal
-
-/-- Every accepted sequence of writes leaves a tree the surface can
-present. -/
-theorem run_preserves {surface : Surface Foreign Op Error} (lawful : Lawful surface) (ops : List Op)
-    {tree tree' : Node} (wellFormed : surface.WellFormed tree) (ran : run surface ops tree = .ok tree') :
-    surface.WellFormed tree' := by
-  induction ops generalizing tree with
-  | nil =>
-    simp only [run, Except.ok.injEq] at ran
-    exact ran ▸ wellFormed
-  | cons op ops ih =>
-    simp only [run] at ran
-    split at ran
-    · next next applied => exact ih (lawful.preserves op tree next wellFormed applied) ran
-    · simp at ran
-
-/-- Over any sequence of writes, a reader of a lawful surface sees exactly
-what the foreign interface's rules produce: the same refusal at the same
-write, or the same final state. -/
-theorem run_simulates {surface : Surface Foreign Op Error} (lawful : Lawful surface) (ops : List Op)
-    {tree : Node} (wellFormed : surface.WellFormed tree) :
-    (run surface ops tree).map surface.project = stepAll surface ops (surface.project tree) := by
-  induction ops generalizing tree with
-  | nil => rfl
-  | cons op ops ih =>
-    have one := lawful.simulates op tree wellFormed
-    simp only [run, stepAll]
-    cases applied : surface.apply op tree with
-    | error refusal =>
-      rw [applied] at one
-      rw [← one]
-      rfl
-    | ok next =>
-      rw [applied] at one
-      rw [← one]
-      exact ih (lawful.preserves op tree next wellFormed applied)
-
 /-! ## Path resolution -/
 
 /-- Why a path does not resolve. -/
@@ -269,56 +174,96 @@ def components (text : Bytes) : List Bytes :=
 def absolute (text : Bytes) : Bool :=
   text.head? = some 0x2F
 
+/-- Whether path text ends with `/` (requiring the resolved target to be a
+directory per POSIX `path_resolution(7)`). -/
+def trailingSlash (text : Bytes) : Bool :=
+  text.getLast? = some 0x2F
+
 /-- Resolves components against a view's root directory `root`.
 
 `here` is the directory reached so far, as names from `root`; `links` is how
-many more symbolic links may be followed. `.` stays, `..` goes to the parent
-and stays at `root` when already there. A name is looked up in `here`. A
-directory is entered. A file must be the last component. A symbolic link is
-followed wherever it stands, the last component included: its target's
-components are resolved in place of it, from `root` when the target is
-absolute and from `here` otherwise.
+many more symbolic links may be followed; `mustBeDir` tracks whether a trailing
+`/` requires the final target to be a directory (per POSIX `path_resolution(7)`).
+`.` stays, `..` goes to the parent and stays at `root` when already there. A
+name is looked up in `here`. A directory is entered. A file must be the last
+component AND must not have `mustBeDir = true` (trailing `/` on a regular file
+returns `.error .notDirectory`). A symbolic link with an empty target `[]`
+fails with `.error .notFound` (POSIX `ENOENT`); otherwise it is followed
+wherever it stands, the last component included, propagating `mustBeDir` from
+either the caller or a trailing `/` on the final symlink target.
 
 The answer is the place reached, as names from `root`, and the node there.
 Every lookup is made in `root`, so no input reaches a node outside it. -/
-def resolve (root : Node) : Nat → Path → List Bytes → Except ResolveError (Path × Node)
-  | _, here, [] =>
+def resolve (root : Node) : Nat → Bool → Path → List Bytes → Except ResolveError (Path × Node)
+  | _, mustBeDir, here, [] =>
     match Tree.lookup root here with
-    | some node => .ok (here, node)
+    | some (.dir entries) => .ok (here, .dir entries)
+    | some node => if mustBeDir then .error .notDirectory else .ok (here, node)
     | none => .error .notFound
-  | links, here, component :: rest =>
-    if component = dot then resolve root links here rest
-    else if component = dotDot then resolve root links here.dropLast rest
+  | links, mustBeDir, here, component :: rest =>
+    if component = dot then resolve root links mustBeDir here rest
+    else if component = dotDot then resolve root links mustBeDir here.dropLast rest
     else
       match Tree.lookup root (here ++ [component]) with
       | none => .error .notFound
-      | some (.dir _) => resolve root links (here ++ [component]) rest
+      | some (.dir _) => resolve root links mustBeDir (here ++ [component]) rest
       | some (.file executable size content) =>
-        if rest = [] then .ok (here ++ [component], .file executable size content)
+        if rest = [] && !mustBeDir then .ok (here ++ [component], .file executable size content)
         else .error .notDirectory
       | some (.symlink target) =>
-        if links = 0 then .error .tooManyLinks
+        if target.isEmpty then .error .notFound
+        else if links = 0 then .error .tooManyLinks
         else
-          resolve root (links - 1) (if absolute target then [] else here) (components target ++ rest)
-termination_by links _ todo => (links, todo.length)
+          let nextMustBeDir := mustBeDir || (rest.isEmpty && trailingSlash target)
+          resolve root (links - 1) nextMustBeDir (if absolute target then [] else here)
+            (components target ++ rest)
+termination_by links _ _ todo => (links, todo.length)
 
 /-- Whatever a resolution answers is a node of the root it was given, at the
 place it reports. -/
-theorem resolve_inside (root : Node) (links : Nat) (here : Path) (todo : List Bytes) {place : Path}
-    {node : Node} (resolved : resolve root links here todo = .ok (place, node)) :
+theorem resolve_inside (root : Node) (links : Nat) (mustBeDir : Bool) (here : Path)
+    (todo : List Bytes) {place : Path} {node : Node}
+    (resolved : resolve root links mustBeDir here todo = .ok (place, node)) :
     Tree.lookup root place = some node := by
-  fun_induction resolve root links here todo <;> simp_all
+  fun_induction resolve root links mustBeDir here todo <;> simp_all
 
 /-- Resolves path text through a view. The answer is the place reached, as
-names from the tree's root, and the node there. A view whose subdirectory is
-not a directory resolves nothing. -/
+names from the tree's root, and the node there. An empty pathname (`""`) fails
+with `.error .notFound` (POSIX `ENOENT`), and a view whose subdirectory is not
+a directory resolves nothing. -/
 def View.resolve (view : View) (path : Bytes) : Except ResolveError (Path × Node) :=
-  match view.root with
-  | none => .error .notFound
-  | some root =>
-    match Surface.resolve root maxLinks [] (components path) with
-    | .ok (place, node) => .ok (view.subdir ++ place, node)
-    | .error problem => .error problem
+  if path.isEmpty then .error .notFound
+  else
+    match view.root with
+    | none => .error .notFound
+    | some root =>
+      match Surface.resolve root maxLinks (trailingSlash path) [] (components path) with
+      | .ok (place, node) => .ok (view.subdir ++ place, node)
+      | .error problem => .error problem
+
+/-- Resolving an empty pathname `[]` through any view returns `.error .notFound`
+(POSIX `ENOENT`, `path_resolution(7)`). -/
+theorem View.resolve_empty_notFound (view : View) :
+    view.resolve [] = .error .notFound :=
+  rfl
+
+/-- Trailing `/` on a regular file is refused with `.error .notDirectory`
+(per POSIX `path_resolution(7)`). -/
+theorem resolve_trailing_slash_file (root : Node) (links : Nat) (here : Path) (name : Bytes)
+    {executable : Bool} {size : Nat} {content : ContentRef}
+    (notDot : name ≠ dot) (notDotDot : name ≠ dotDot)
+    (isFile : Tree.lookup root (here ++ [name]) = some (.file executable size content)) :
+    resolve root links true here [name] = .error .notDirectory := by
+  simp [resolve, notDot, notDotDot, isFile]
+
+/-- Following a symbolic link with an empty target `[]` fails with
+`.error .notFound` (POSIX `ENOENT`). -/
+theorem resolve_empty_symlink_notFound (root : Node) (links : Nat) (mustBeDir : Bool)
+    (here : Path) (name : Bytes) (rest : List Bytes)
+    (notDot : name ≠ dot) (notDotDot : name ≠ dotDot)
+    (isEmptyLink : Tree.lookup root (here ++ [name]) = some (.symlink [])) :
+    resolve root links mustBeDir here (name :: rest) = .error .notFound := by
+  simp [resolve, notDot, notDotDot, isEmptyLink]
 
 /-- Subtree confinement. Whatever path text a client supplies, and whatever
 symbolic links the tree holds, the node a view resolves lies inside the
@@ -329,20 +274,22 @@ theorem resolve_confined {view : View} {path : Bytes} {place : Path} {node : Nod
   unfold View.resolve at resolved
   split at resolved
   · simp at resolved
-  · next root opened =>
-    split at resolved
-    · next inner found walked =>
-      simp only [Except.ok.injEq, Prod.mk.injEq] at resolved
-      have inside := resolve_inside root maxLinks [] (components path) walked
-      have atRoot : Tree.lookup view.tree view.subdir = some root := by
-        unfold View.root at opened
-        split at opened
-        · next entries isDir => rw [isDir, ← Option.some.inj opened]
-        · simp at opened
-      refine ⟨resolved.1 ▸ List.prefix_append _ _, ?_⟩
-      rw [← resolved.1, ← resolved.2, lookup_append, atRoot]
-      exact inside
+  · split at resolved
     · simp at resolved
+    · next root opened =>
+      split at resolved
+      · next inner found walked =>
+        simp only [Except.ok.injEq, Prod.mk.injEq] at resolved
+        have inside := resolve_inside root maxLinks (trailingSlash path) [] (components path) walked
+        have atRoot : Tree.lookup view.tree view.subdir = some root := by
+          unfold View.root at opened
+          split at opened
+          · next entries isDir => rw [isDir, ← Option.some.inj opened]
+          · simp at opened
+        refine ⟨resolved.1 ▸ List.prefix_append _ _, ?_⟩
+        rw [← resolved.1, ← resolved.2, lookup_append, atRoot]
+        exact inside
+      · simp at resolved
 
 /-- Two trees that hold the same directory at a view's subdirectory resolve
 every path alike through it, up to the node reached: nothing outside the
@@ -354,79 +301,189 @@ theorem resolve_outside_irrelevant (first second : Node) (subdir : Path) (path :
 
 /-! ## Reader modes -/
 
+/-- Catalog position observed by a following reader: the L1 manifest sequence
+number together with per-writer L0 WAL watermarks `(writerId, seq)`. -/
+structure CatalogCursor where
+  /-- L1 manifest sequence number observed (`0` before the first manifest). -/
+  manifestSeq : Nat := 0
+  /-- Per-writer L0 WAL watermarks `(writerId, seq)`. -/
+  watermarks : List (Bytes × Nat) := []
+  deriving DecidableEq, Repr
+
+/-- The maximum watermark sequence observed for `writer` (`0` if unseen). -/
+def CatalogCursor.watermarkOf (c : CatalogCursor) (writer : Bytes) : Nat :=
+  (c.watermarks.filter fun e => e.1 == writer).foldl (fun acc e => max acc e.2) 0
+
+private theorem foldl_max_ge_init (init : Nat) :
+    ∀ (xs : List (Bytes × Nat)), init ≤ xs.foldl (fun acc e => max acc e.2) init
+  | [] => Nat.le_refl _
+  | _ :: rest => Nat.le_trans (Nat.le_max_left _ _) (foldl_max_ge_init _ rest)
+
+private theorem foldl_max_le_bound (bound : Nat) :
+    ∀ (xs : List (Bytes × Nat)) (init : Nat),
+      init ≤ bound → (∀ e ∈ xs, e.2 ≤ bound) →
+      xs.foldl (fun acc e => max acc e.2) init ≤ bound
+  | [], _, hInit, _ => hInit
+  | x :: rest, init, hInit, hAll =>
+    foldl_max_le_bound bound rest (max init x.2)
+      (Nat.max_le.mpr ⟨hInit, hAll x List.mem_cons_self⟩)
+      (fun e he => hAll e (List.mem_cons_of_mem _ he))
+
+private theorem watermarkOf_le_of_all {a b : CatalogCursor}
+    (hAll : ∀ e ∈ a.watermarks, e.2 ≤ b.watermarkOf e.1) (w : Bytes) :
+    a.watermarkOf w ≤ b.watermarkOf w := by
+  unfold CatalogCursor.watermarkOf
+  refine foldl_max_le_bound (b.watermarkOf w) _ 0 (Nat.zero_le _) ?_
+  intro e he
+  obtain ⟨heIn, hEq⟩ := List.mem_filter.mp he
+  have hw := beq_iff_eq.mp hEq
+  rw [← hw]
+  exact hAll e heIn
+
+/-- Partial order on catalog positions: `a ≤ b` iff `b` is at least as fresh
+as `a` in L1 `manifestSeq` AND in every writer's L0 WAL watermark. -/
+def CatalogCursor.le (a b : CatalogCursor) : Bool :=
+  decide (a.manifestSeq ≤ b.manifestSeq) &&
+    a.watermarks.all fun e => decide (e.2 ≤ b.watermarkOf e.1)
+
+/-- Strict advance of catalog position: `a ≤ b` AND either `manifestSeq`
+strictly increased OR at least one writer watermark strictly increased. -/
+def CatalogCursor.lt (a b : CatalogCursor) : Bool :=
+  a.le b &&
+    (decide (a.manifestSeq < b.manifestSeq) ||
+      b.watermarks.any fun e => decide (a.watermarkOf e.1 < e.2))
+
+theorem CatalogCursor.le_spec {a b : CatalogCursor} (h : a.le b = true) :
+    a.manifestSeq ≤ b.manifestSeq ∧ ∀ w, a.watermarkOf w ≤ b.watermarkOf w := by
+  simp only [CatalogCursor.le, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+  exact ⟨h.1, watermarkOf_le_of_all h.2⟩
+
+theorem CatalogCursor.le_refl (a : CatalogCursor) : a.le a = true := by
+  simp only [CatalogCursor.le, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
+  refine ⟨Nat.le_refl _, fun e he => ?_⟩
+  unfold CatalogCursor.watermarkOf
+  have hIn : e ∈ a.watermarks.filter (fun x => x.1 == e.1) :=
+    List.mem_filter.mpr ⟨he, beq_self_eq_true _⟩
+  have hAux : ∀ (xs : List (Bytes × Nat)) (init : Nat),
+      e ∈ xs → e.2 ≤ xs.foldl (fun acc x => max acc x.2) init := by
+    intro xs
+    induction xs with
+    | nil => intro _ h; cases h
+    | cons x rest ih =>
+      intro init hMem
+      rcases List.mem_cons.mp hMem with rfl | hR
+      · exact Nat.le_trans (Nat.le_max_right _ _) (foldl_max_ge_init _ rest)
+      · exact ih _ hR
+  exact hAux _ 0 hIn
+
+theorem CatalogCursor.le_trans {a b c : CatalogCursor}
+    (hab : a.le b = true) (hbc : b.le c = true) : a.le c = true := by
+  have ⟨hSeqAB, hWmAB⟩ := le_spec hab
+  have ⟨hSeqBC, hWmBC⟩ := le_spec hbc
+  simp only [CatalogCursor.le, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hab ⊢
+  exact ⟨Nat.le_trans hSeqAB hSeqBC, fun e he => Nat.le_trans (hab.2 e he) (hWmBC e.1)⟩
+
+theorem CatalogCursor.not_lt_of_le {a b : CatalogCursor}
+    (hba : b.le a = true) : a.lt b = false := by
+  have ⟨hSeqBA, hWmBA⟩ := le_spec hba
+  have hRefl := le_refl b
+  simp only [CatalogCursor.le, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hRefl
+  unfold CatalogCursor.lt
+  cases hAB : a.le b with
+  | false => rfl
+  | true =>
+    simp only [Bool.true_and, Bool.or_eq_false_iff, decide_eq_false_iff_not, List.any_eq_false]
+    refine ⟨by omega, fun e he => ?_⟩
+    have hLeB : e.2 ≤ b.watermarkOf e.1 := hRefl.2 e he
+    have hLeA : b.watermarkOf e.1 ≤ a.watermarkOf e.1 := hWmBA e.1
+    intro h
+    simp only [decide_eq_true_eq] at h
+    omega
+
 /-- How a reader chooses the commit it shows. -/
 inductive ReaderMode where
   /-- One commit, for the life of the reader. -/
   | pinned
-  /-- The head of a ref, as it advances. -/
+  /-- Following a ref in `ns = "refs"`, advancing monotonically along catalog
+  `(manifestSeq, watermarks)` positions. -/
   | following
   deriving DecidableEq, Repr
 
-/-- A reader: its mode, and the commit it shows with the sequence number of
-the ref record that named it. `Commit` is whatever identifies a commit. -/
+/-- A reader: its mode, current catalog cursor `(manifestSeq, watermarks)`, and
+shown commit. -/
 structure Reader (Commit : Type) where
   /-- The reader's mode. It never changes. -/
   mode : ReaderMode
-  /-- The sequence number of the ref record the shown commit came from. -/
-  seq : Nat
+  /-- The catalog cursor `(manifestSeq, watermarks)` the shown commit came from. -/
+  cursor : CatalogCursor := {}
   /-- The commit whose tree the reader shows. -/
   commit : Commit
 
 variable {Commit : Type}
 
-/-- A reader learns of a ref record: its sequence number and its commit, or
-no commit when the record marks the ref deleted. A following reader moves to
-the record's commit when the record is newer than the one it shows. In every
-other case, a pinned reader, an old record, or a deleted ref, the reader
-keeps showing what it shows. -/
-def Reader.observe (reader : Reader Commit) (seq : Nat) (head : Option Commit) : Reader Commit :=
+/-- A reader observes a catalog snapshot at `cursor` resolving its ref to
+`head`. A following reader moves to `head` only when `reader.cursor.lt cursor`
+holds (monotonically advancing `(manifestSeq, watermarks)`). In every other
+case — a pinned reader, a stale/incomparable cursor, or an absent/deleted ref —
+the reader keeps showing what it shows. -/
+def Reader.observe (reader : Reader Commit) (cursor : CatalogCursor) (head : Option Commit) :
+    Reader Commit :=
   match reader.mode, head with
-  | .following, some commit => if reader.seq < seq then { reader with seq := seq, commit := commit } else reader
+  | .following, some commit =>
+    if reader.cursor.lt cursor then { reader with cursor := cursor, commit := commit } else reader
   | _, _ => reader
 
-/-- One step of a reader: it observes some record. `published seq commit`
-says the ref held `commit` at sequence number `seq`; a reader only ever
-observes records the ref really held, in any order and any number of
-times. -/
-def ReaderStep (published : Nat → Commit → Prop) (before after : Reader Commit) : Prop :=
-  ∃ seq head, (∀ commit, head = some commit → published seq commit) ∧ after = before.observe seq head
+/-- One step of a reader: it observes a published catalog `(cursor, commit)`
+snapshot. -/
+def ReaderStep (published : CatalogCursor → Commit → Prop) (before after : Reader Commit) : Prop :=
+  ∃ cursor head, (∀ commit, head = some commit → published cursor commit) ∧
+    after = before.observe cursor head
 
 /-- A pinned reader shows the same commit forever. -/
-theorem pinned_fixed {published : Nat → Commit → Prop} {start finish : Reader Commit}
+theorem pinned_fixed {published : CatalogCursor → Commit → Prop} {start finish : Reader Commit}
     (pinned : start.mode = .pinned) (reach : Star (ReaderStep published) start finish) :
     finish = start := by
   induction reach with
   | refl => rfl
   | tail _ step ih =>
-    obtain ⟨seq, head, _, moved⟩ := step
+    obtain ⟨cursor, head, _, moved⟩ := step
     rw [moved, ih]
     simp [Reader.observe, pinned]
 
-/-- A reader never moves backwards: its sequence number never decreases, and
-while the number is unchanged so is the commit. -/
-theorem reader_monotone {published : Nat → Commit → Prop} {start finish : Reader Commit}
+/-- A reader never moves backwards: its catalog cursor `(manifestSeq, watermarks)`
+only advances monotonically (`start.cursor.le finish.cursor`), and while the
+cursor is unchanged so is the shown commit. -/
+theorem reader_monotone {published : CatalogCursor → Commit → Prop} {start finish : Reader Commit}
     (reach : Star (ReaderStep published) start finish) :
-    start.seq ≤ finish.seq ∧ (finish.seq = start.seq → finish.commit = start.commit) := by
+    start.cursor.le finish.cursor = true ∧
+      (finish.cursor = start.cursor → finish.commit = start.commit) := by
   induction reach with
-  | refl => exact ⟨Nat.le_refl _, fun _ => rfl⟩
+  | refl => exact ⟨CatalogCursor.le_refl _, fun _ => rfl⟩
   | tail _ step ih =>
-    obtain ⟨seq, head, _, moved⟩ := step
+    obtain ⟨cursor, head, _, moved⟩ := step
     subst moved
     unfold Reader.observe
     split
     · split
-      · exact ⟨by simp only; omega, fun same => by simp only at same; omega⟩
+      · rename_i hLt
+        have hStepLe : _ := (Bool.and_eq_true _ _).mp hLt |>.1
+        refine ⟨CatalogCursor.le_trans ih.1 hStepLe, fun hEq => ?_⟩
+        dsimp only at hEq
+        exfalso
+        have hNotLt := CatalogCursor.not_lt_of_le (hEq ▸ ih.1)
+        rw [hNotLt] at hLt
+        cases hLt
       · exact ih
     · exact ih
 
 /-- A reader that starts on a published commit shows a published commit at
 every moment: one commit's tree, whole, and never a mixture of two. -/
-theorem reader_shows_published {published : Nat → Commit → Prop} {start finish : Reader Commit}
-    (reach : Star (ReaderStep published) start finish) (initial : published start.seq start.commit) :
-    published finish.seq finish.commit := by
-  refine Star.invariant (inv := fun reader => published reader.seq reader.commit) ?_ reach initial
+theorem reader_shows_published {published : CatalogCursor → Commit → Prop} {start finish : Reader Commit}
+    (reach : Star (ReaderStep published) start finish) (initial : published start.cursor start.commit) :
+    published finish.cursor finish.commit := by
+  refine Star.invariant (inv := fun reader => published reader.cursor reader.commit) ?_ reach initial
   intro before after holds step
-  obtain ⟨seq, head, real, moved⟩ := step
+  obtain ⟨cursor, head, real, moved⟩ := step
   subst moved
   unfold Reader.observe
   split
@@ -471,8 +528,8 @@ structure Writer where
   working : Node
 
 /-- One event. A write changes the working tree only. A publishing event
-makes the working tree the committed one, with one compare-and-swap of the
-ref. Any other event changes nothing. `change` is the surface's write. -/
+makes the working tree the committed one, with one create-if-absent WAL append
+for the ref. Any other event changes nothing. `change` is the surface's write. -/
 def Writer.step {Op : Type} (change : Op → Node → Node) (mode : WriterMode) (writer : Writer)
     (event : WriterEvent Op) : Writer :=
   match event with

@@ -1,0 +1,13 @@
+{
+  "queries": [
+    {
+      "bloomHit": true,
+      "exactEquiv": false,
+      "fullCount": 1,
+      "hotcacheCount": null,
+      "key": "pkg-a",
+      "ns": "nix"
+    }
+  ],
+  "shardCount": 1
+}

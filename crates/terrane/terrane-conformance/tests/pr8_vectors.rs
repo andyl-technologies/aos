@@ -1094,6 +1094,20 @@ fn eval_fuse(pair: &VectorPair) -> Result<Value, ConformanceError> {
             .get("passthrough")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        uid: j
+            .get("uid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0),
+        gid: j
+            .get("gid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0),
+        for_writable_lower: j
+            .get("forWritableLower")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
     let requests: Vec<Request> = req_array(j, "requests")?
         .iter()

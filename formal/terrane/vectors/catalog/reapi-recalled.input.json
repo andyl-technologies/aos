@@ -1,0 +1,69 @@
+{
+  "actionPayload": "action-1",
+  "bindings": [
+    {
+      "attestedAt": 100,
+      "directBlobs": [
+        "out-direct"
+      ],
+      "labels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ],
+      "outputTrees": [
+        "dir-root"
+      ],
+      "result": "res-ok",
+      "variant": "ac-v1"
+    }
+  ],
+  "casBlobs": [
+    {
+      "children": [],
+      "payload": "out-direct"
+    },
+    {
+      "children": [
+        "dir-sub"
+      ],
+      "payload": "dir-root"
+    },
+    {
+      "children": [
+        "leaf-file"
+      ],
+      "payload": "dir-sub"
+    },
+    {
+      "children": [],
+      "payload": "leaf-file"
+    }
+  ],
+  "depth": 3,
+  "op": "reapiAc",
+  "recalls": [
+    {
+      "kind": "actionPayload",
+      "reason": "bad-build",
+      "target": "res-ok"
+    }
+  ],
+  "tiers": [
+    {
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false,
+      "name": "ci",
+      "priority": 10,
+      "requiredLabels": [
+        {
+          "key": "builder",
+          "scope": "origin",
+          "value": "ci"
+        }
+      ]
+    }
+  ]
+}

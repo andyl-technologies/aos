@@ -680,14 +680,23 @@ fn prepare_local_store_mounts(
             let _ = with_idmap_fsuid(uf, || {
                 fs::create_dir_all(root_dir.join("nix/store"))?;
                 fs::create_dir_all(&local_var_dst)?;
-                let etc_nix = root_dir.join("etc/nix");
-                fs::create_dir_all(&etc_nix)?;
-                let conf = etc_nix.join("nix.conf");
-                if !conf.exists() {
-                    fs::write(
-                        &conf,
-                        b"build-users-group =\nsandbox = false\nexperimental-features = nix-command flakes\n",
-                    )?;
+                // Native AOS sandbox bases converge `/etc/nix/nix.conf` via
+                // `aos-sandbox-guest` during `/usr/lib/aos-container/setup`;
+                // pre-writing it here causes `aos-configuration-provider` to
+                // fail with an externally-modified-file conflict.
+                let has_native_deployment = root_dir
+                    .join("usr/lib/aos-container/native-deployment")
+                    .exists();
+                if !has_native_deployment {
+                    let etc_nix = root_dir.join("etc/nix");
+                    fs::create_dir_all(&etc_nix)?;
+                    let conf = etc_nix.join("nix.conf");
+                    if !conf.exists() {
+                        fs::write(
+                            &conf,
+                            b"build-users-group =\nsandbox = false\nexperimental-features = nix-command flakes\n",
+                        )?;
+                    }
                 }
                 Ok(())
             });

@@ -1,0 +1,7 @@
+{"results":
+ [{"label": "valid-no-dup-delta-packs",
+   "effectiveAttestedAt": 495,
+   "accepted": true},
+  {"label": "duplicate-delta-packs-rejected",
+   "effectiveAttestedAt": 495,
+   "accepted": false}]}

@@ -1,0 +1,9 @@
+{
+  "op": "catalogPromote",
+  "srcDomain": "private:team-a",
+  "dstDomain": "public",
+  "now": 1000,
+  "copyClosureToDst": true,
+  "recallContentInSrc": false,
+  "supersedingSrcTombstone": true
+}

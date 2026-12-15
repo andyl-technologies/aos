@@ -1,0 +1,32 @@
+{
+  "issuers": [
+    "issuer-1"
+  ],
+  "now": 100,
+  "token": {
+    "subject": "ci-writer",
+    "expiry": 1000,
+    "holder": "writer-key",
+    "grants": [
+      {
+        "domain": "public",
+        "pattern": "wal/writer-1",
+        "verbs": [
+          "commit"
+        ]
+      }
+    ],
+    "signature": {
+      "key": "issuer-1"
+    },
+    "blocks": []
+  },
+  "request": {
+    "domain": "public",
+    "ref": "wal/writer-1",
+    "verb": "commit"
+  },
+  "possession": {
+    "key": "writer-key"
+  }
+}

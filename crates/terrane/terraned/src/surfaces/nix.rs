@@ -1,13 +1,9 @@
 //! Nix binary-cache HTTP surface adapter for `terraned`.
-//!
-//! Routes `/nix-cache-info`, `/<hash>.narinfo`, and `/nar/<hash>.nar[.zst|.xz]`
-//! requests into [`terrane_surfaces::nix::request`], enforcing per-surface
-//! authorization and configured upload staging retention.
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use terrane_authz::Verb;
-use terrane_format::domain::Domain;
+use terrane_catalog::GENESIS_HASH;
 use terrane_surfaces::nix::{self, ProductionDecompressor};
 
 use super::auth::{SurfaceAuthContext, auth_error_http, check_auth, status_response};
@@ -16,19 +12,16 @@ use super::{SurfaceId, SurfaceRegistry, SurfaceWriter};
 impl SurfaceRegistry {
     /// Handles one HTTP request routed to the Nix binary-cache surface.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_nix<F>(
+    pub(super) fn handle_nix(
         &mut self,
         method: &Method,
         raw_target: &str,
         raw_path: &str,
         headers: &HeaderMap,
         body: &[u8],
-        auth: &mut SurfaceAuthContext<'_, F>,
+        auth: &mut SurfaceAuthContext<'_>,
         writer_out: &mut Option<SurfaceWriter>,
-    ) -> Response<Body>
-    where
-        F: Fn(&Domain, &[Vec<u8>]) -> u64,
-    {
+    ) -> Response<Body> {
         let required_verb = match *method {
             Method::PUT | Method::DELETE => Verb::Commit,
             _ => Verb::Read,
@@ -63,19 +56,20 @@ impl SurfaceRegistry {
         let now_u128 = u128::from(auth.now);
         ticked
             .nars
-            .retain(|(_, _, at)| now_u128 < u128::from(*at) + age);
+            .retain(|(_, _, staged_at, _)| now_u128 < u128::from(*staged_at) + age);
         ticked
             .infos
-            .retain(|(_, at)| now_u128 < u128::from(*at) + age);
+            .retain(|(_, staged_at, _, _)| now_u128 < u128::from(*staged_at) + age);
 
+        let writer_token_id = writer_out.as_ref().map_or(GENESIS_HASH, |w| w.token_id);
         let (resp, next_state) = nix::request(
             &self.nix_config,
-            &mut self.nix_contents,
             &decompressor,
             nix_method,
             raw_path.as_bytes(),
             body,
             ticked,
+            writer_token_id,
         );
         self.nix_state = next_state;
 
@@ -95,15 +89,11 @@ impl SurfaceRegistry {
                     Some(nix::cache_info(&self.nix_config).len() as u64)
                 }
                 Some(nix::Target::Narinfo(hash)) => {
-                    nix::get_narinfo(&self.nix_contents, &self.nix_state.tree, &hash)
-                        .map(|b| b.len() as u64)
+                    nix::find_live(&self.nix_state, &hash).map(|e| e.narinfo.len() as u64)
                 }
-                Some(nix::Target::Nar { nar_hash, .. }) => self.nix_state.nar_index.nar_size(
-                    &self.nix_config,
-                    &self.nix_contents,
-                    &self.nix_state.tree,
-                    &nar_hash,
-                ),
+                Some(nix::Target::Nar { nar_hash, .. }) => {
+                    nix::serve_nar(&self.nix_state, &nar_hash).map(|b| b.len() as u64)
+                }
                 None => None,
             }
         } else {

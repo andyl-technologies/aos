@@ -13,6 +13,7 @@ import Reference.Protocols
 import Reference.Packs
 import Reference.Caches
 import Reference.Index
+import Reference.Catalog
 
 /-!
 # `terrane-model`
@@ -33,7 +34,7 @@ def commands : List (String × (Json → Except String Json)) :=
   Reference.Storage.commands ++ Reference.Security.commands ++ Reference.Host.commands ++
   Reference.Surface.commands ++ Reference.Formats.commands ++ Reference.Wire.commands ++
   Reference.Cli.commands ++ Reference.Protocols.commands ++ Reference.Packs.commands ++
-  Reference.Caches.commands ++ Reference.Index.commands
+  Reference.Caches.commands ++ Reference.Index.commands ++ Reference.Catalog.commands
 
 def usage : IO UInt32 := do
   IO.eprintln s!"usage: terrane-model COMMAND INPUT\ncommands: {" ".intercalate (commands.map (·.1))}"

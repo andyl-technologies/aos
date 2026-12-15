@@ -94,9 +94,16 @@ structure Entry (κ : Type) where
   place : Place
   deriving DecidableEq, Repr
 
-/-- An entry's quota charge: its length. -/
+/-- An entry's logical length in bytes. -/
 def Entry.size {κ : Type} (e : Entry κ) : Nat :=
   e.body.length
+
+/-- An entry's quota charge in bytes under `diskCharge` (defaults to logical
+length `id`; `Host.System` instantiates `diskCharge` with
+`sealedDiskCharge blockSize` to account for 4 KiB block rounding and fs-verity
+Merkle tree overhead). -/
+def Entry.charge {κ : Type} (diskCharge : Nat → Nat) (e : Entry κ) : Nat :=
+  diskCharge e.body.length
 
 /-- One quarantined object under `quarantine/<hex>-<id>`, held out of the
 active `entries` key map so the key can be re-fetched, re-admitted, and leased
@@ -159,19 +166,23 @@ structure State (κ : Type) where
   leases : List (Lease κ)
   /-- The in-memory counters. -/
   ledger : Ledger
+  /-- Maps logical body length to on-disk quota charge in bytes (default `id`;
+  `Host.System` binds `sealedDiskCharge blockSize`). -/
+  diskCharge : Nat → Nat := id
 
 /-- An empty cache. -/
-def State.empty {κ : Type} (limit grace : Nat) : State κ :=
-  ⟨limit, grace, 0, [], [], 0, [], [], ⟨0, 0, 0⟩⟩
+def State.empty {κ : Type} (limit grace : Nat) (diskCharge : Nat → Nat := id) : State κ :=
+  ⟨limit, grace, 0, [], [], 0, [], [], ⟨0, 0, 0⟩, diskCharge⟩
 
 variable {κ : Type} [DecidableEq κ]
 
 /-! ## Entries and sums -/
 
-/-- Bytes of the entries whose place satisfies `sel`. -/
-def usage (sel : Place → Bool) : List (Entry κ) → Nat
+/-- Bytes of the entries whose place satisfies `sel`, charged under `diskCharge`. -/
+def usage (sel : Place → Bool) (es : List (Entry κ)) (diskCharge : Nat → Nat := id) : Nat :=
+  match es with
   | [] => 0
-  | e :: es => (if sel e.place then e.size else 0) + usage sel es
+  | e :: rest => (if sel e.place then e.charge diskCharge else 0) + usage sel rest diskCharge
 
 /-- Places charged to the `resident` counter. -/
 def Place.charged : Place → Bool
@@ -194,11 +205,11 @@ def reservedBytes : List (Nat × Nat) → Nat
   | r :: rs => r.2 + reservedBytes rs
 
 /-- The counters computed from the entries, quarantined objects, and
-reservations. -/
+reservations under `diskCharge`. -/
 def measured (entries : List (Entry κ)) (quarantined : List (Quarantined κ))
-    (reservations : List (Nat × Nat)) : Ledger :=
-  ⟨usage Place.charged entries + quarantinedBytes quarantined, reservedBytes reservations,
-    usage Place.leaving entries⟩
+    (reservations : List (Nat × Nat)) (diskCharge : Nat → Nat := id) : Ledger :=
+  ⟨usage Place.charged entries diskCharge + quarantinedBytes quarantined,
+    reservedBytes reservations, usage Place.leaving entries diskCharge⟩
 
 /-- The entry with a key. -/
 def find (k : κ) (es : List (Entry κ)) : Option (Entry κ) :=
@@ -259,6 +270,9 @@ inductive Op (κ : Type) where
   | admit (id : Nat) (key : κ) (body : Bytes)
   /-- Grant a lease. -/
   | lease (id : Nat) (keys : List κ) (expiry : Nat)
+  /-- Extend a live lease's expiry so long-lived mounts stay pinned without
+  teardown (`s.now < expiry`, setting `expiry := max l.expiry expiry`). -/
+  | renewLease (lease : Nat) (expiry : Nat)
   /-- Release a live lease; its keys enter grace. -/
   | release (id : Nat)
   /-- Drop every lease whose pin has ended from the table. -/
@@ -299,19 +313,27 @@ def apply (measure : Bytes → κ) (s : State κ) : Op κ → Option (State κ)
   | .admit id key body =>
     match reservation id s.reservations with
     | some amount =>
-      if measure body = key ∧ body.length ≤ amount ∧ find key s.entries = none then
+      let charged := s.diskCharge body.length
+      if measure body = key ∧ charged ≤ amount ∧ find key s.entries = none then
         some { s with
           entries := ⟨key, body, .resident⟩ :: s.entries
           reservations := s.reservations.erase (id, amount)
           ledger := { s.ledger with
             reserved := s.ledger.reserved - amount
-            resident := s.ledger.resident + body.length } }
+            resident := s.ledger.resident + charged } }
       else none
     | none => none
   | .lease id keys expiry =>
     if (s.leases.all fun l => l.id != id) ∧ s.now < expiry ∧
         (s.entries.all fun e => !keys.contains e.key || e.place == .resident) then
       some { s with leases := ⟨id, keys, expiry, false⟩ :: s.leases }
+    else none
+  | .renewLease lease expiry =>
+    if (s.leases.any fun l => l.id == lease && l.live s.now) ∧ s.now < expiry then
+      some { s with
+        leases := s.leases.map fun l =>
+          if l.id = lease ∧ l.live s.now then { l with expiry := max l.expiry expiry }
+          else l }
     else none
   | .release id =>
     if s.leases.any fun l => l.id == id && l.live s.now then
@@ -331,7 +353,7 @@ def apply (measure : Bytes → κ) (s : State κ) : Op κ → Option (State κ)
           else
             some { s with
               entries := remove key s.entries
-              quarantined := ⟨s.nextQuarantine, key, e.size⟩ :: s.quarantined
+              quarantined := ⟨s.nextQuarantine, key, e.charge s.diskCharge⟩ :: s.quarantined
               nextQuarantine := s.nextQuarantine + 1 }
         else none
       | none => none
@@ -340,31 +362,34 @@ def apply (measure : Bytes → κ) (s : State κ) : Op κ → Option (State κ)
     match find key s.entries with
     | some e =>
       if e.place = .resident ∧ pinned s key = false then
+        let charged := e.charge s.diskCharge
         some { s with
           entries := update key (fun e => { e with place := .pending }) s.entries
           ledger := { s.ledger with
-            resident := s.ledger.resident - e.size
-            pending := s.ledger.pending + e.size } }
+            resident := s.ledger.resident - charged
+            pending := s.ledger.pending + charged } }
       else none
     | none => none
   | .restore key =>
     match find key s.entries with
     | some e =>
       if e.place = .pending then
+        let charged := e.charge s.diskCharge
         some { s with
           entries := update key (fun e => { e with place := .resident }) s.entries
           ledger := { s.ledger with
-            resident := s.ledger.resident + e.size
-            pending := s.ledger.pending - e.size } }
+            resident := s.ledger.resident + charged
+            pending := s.ledger.pending - charged } }
       else none
     | none => none
   | .unlink key =>
     match find key s.entries with
     | some e =>
       if e.place = .pending then
+        let charged := e.charge s.diskCharge
         some { s with
           entries := remove key s.entries
-          ledger := { s.ledger with pending := s.ledger.pending - e.size } }
+          ledger := { s.ledger with pending := s.ledger.pending - charged } }
       else none
     | none => none
   | .purge id =>
@@ -387,17 +412,19 @@ def Step (measure : Bytes → κ) (s t : State κ) : Prop :=
   ∃ op, apply measure s op = some t
 
 /-- The states reachable from an empty cache. -/
-def Reachable (measure : Bytes → κ) (limit grace : Nat) (s : State κ) : Prop :=
-  Star (Step measure) (State.empty limit grace) s
+def Reachable (measure : Bytes → κ) (limit grace : Nat) (s : State κ)
+    (diskCharge : Nat → Nat := id) : Prop :=
+  Star (Step measure) (State.empty limit grace diskCharge) s
 
 /-- What holds of the cache in every reachable state. -/
 structure Inv (s : State κ) : Prop where
   /-- The resident counter is the bytes of resident entries plus quarantined objects. -/
-  resident : s.ledger.resident = usage Place.charged s.entries + quarantinedBytes s.quarantined
+  resident :
+    s.ledger.resident = usage Place.charged s.entries s.diskCharge + quarantinedBytes s.quarantined
   /-- The reserved counter is the bytes of open reservations. -/
   reserved : s.ledger.reserved = reservedBytes s.reservations
   /-- The pending counter is the bytes of entries awaiting unlink. -/
-  pending : s.ledger.pending = usage Place.leaving s.entries
+  pending : s.ledger.pending = usage Place.leaving s.entries s.diskCharge
   /-- The charge is within the limit. -/
   within : s.ledger.resident + s.ledger.reserved + s.ledger.pending ≤ s.limit
   /-- A key has at most one active entry. -/
@@ -466,10 +493,10 @@ theorem remove_absent {k : κ} : ∀ {es : List (Entry κ)}, k ∉ es.map (·.ke
 
 /-- What an update does to a sum: the old entry's share is replaced by the
 new one's. -/
-theorem usage_update (sel : Place → Bool) {g : Entry κ → Entry κ} :
+theorem usage_update (sel : Place → Bool) (diskCharge : Nat → Nat := id) {g : Entry κ → Entry κ} :
     ∀ {es : List (Entry κ)} {e : Entry κ}, (es.map (·.key)).Nodup → e ∈ es →
-      usage sel (update e.key g es) + (if sel e.place then e.size else 0) =
-        usage sel es + (if sel (g e).place then (g e).size else 0)
+      usage sel (update e.key g es) diskCharge + (if sel e.place then e.charge diskCharge else 0) =
+        usage sel es diskCharge + (if sel (g e).place then (g e).charge diskCharge else 0)
   | x :: xs, e, distinct, mem => by
     simp only [List.map_cons, List.nodup_cons] at distinct
     by_cases head : x = e
@@ -480,15 +507,16 @@ theorem usage_update (sel : Place → Bool) {g : Entry κ → Entry κ} :
       omega
     · have tail : e ∈ xs := (List.mem_cons.mp mem).resolve_left fun h => head h.symm
       have differ : x.key ≠ e.key := fun h => distinct.1 (h ▸ List.mem_map_of_mem tail)
-      have ih := usage_update sel (g := g) distinct.2 tail
+      have ih := usage_update sel diskCharge (g := g) distinct.2 tail
       simp only [update] at ih
       simp only [update, List.map_cons, differ, ↓reduceIte, usage]
       omega
 
 /-- What a removal does to a sum: the entry's share is gone. -/
-theorem usage_remove (sel : Place → Bool) :
+theorem usage_remove (sel : Place → Bool) (diskCharge : Nat → Nat := id) :
     ∀ {es : List (Entry κ)} {e : Entry κ}, (es.map (·.key)).Nodup → e ∈ es →
-      usage sel (remove e.key es) + (if sel e.place then e.size else 0) = usage sel es
+      usage sel (remove e.key es) diskCharge + (if sel e.place then e.charge diskCharge else 0) =
+        usage sel es diskCharge
   | x :: xs, e, distinct, mem => by
     simp only [List.map_cons, List.nodup_cons] at distinct
     by_cases head : x = e
@@ -500,7 +528,7 @@ theorem usage_remove (sel : Place → Bool) :
       omega
     · have tail : e ∈ xs := (List.mem_cons.mp mem).resolve_left fun h => head h.symm
       have differ : x.key ≠ e.key := fun h => distinct.1 (h ▸ List.mem_map_of_mem tail)
-      have ih := usage_remove sel distinct.2 tail
+      have ih := usage_remove sel diskCharge distinct.2 tail
       simp only [remove] at ih
       simp only [remove, List.filter_cons, bne_iff_ne, ne_eq, differ, not_false_eq_true,
         ↓reduceIte, usage]
@@ -615,24 +643,28 @@ theorem reservedBytes_erase {id amount : Nat} :
 /-! ## The invariant holds -/
 
 /-- Both sums after an entry changes place. -/
-theorem sums_update {es : List (Entry κ)} {e : Entry κ} (distinct : (es.map (·.key)).Nodup)
-    (mem : e ∈ es) (p : Place) :
-    usage Place.charged (update e.key (fun x => { x with place := p }) es) +
-          (if e.place.charged then e.size else 0) =
-        usage Place.charged es + (if p.charged then e.size else 0) ∧
-      usage Place.leaving (update e.key (fun x => { x with place := p }) es) +
-          (if e.place.leaving then e.size else 0) =
-        usage Place.leaving es + (if p.leaving then e.size else 0) :=
-  ⟨usage_update Place.charged distinct mem, usage_update Place.leaving distinct mem⟩
+theorem sums_update (diskCharge : Nat → Nat := id) {es : List (Entry κ)} {e : Entry κ}
+    (distinct : (es.map (·.key)).Nodup) (mem : e ∈ es) (p : Place) :
+    usage Place.charged (update e.key (fun x => { x with place := p }) es) diskCharge +
+          (if e.place.charged then e.charge diskCharge else 0) =
+        usage Place.charged es diskCharge + (if p.charged then e.charge diskCharge else 0) ∧
+      usage Place.leaving (update e.key (fun x => { x with place := p }) es) diskCharge +
+          (if e.place.leaving then e.charge diskCharge else 0) =
+        usage Place.leaving es diskCharge + (if p.leaving then e.charge diskCharge else 0) :=
+  ⟨usage_update Place.charged diskCharge distinct mem,
+    usage_update Place.leaving diskCharge distinct mem⟩
 
 /-- Both sums after an entry is removed. -/
-theorem sums_remove {es : List (Entry κ)} {e : Entry κ} (distinct : (es.map (·.key)).Nodup)
-    (mem : e ∈ es) :
-    usage Place.charged (remove e.key es) + (if e.place.charged then e.size else 0) =
-        usage Place.charged es ∧
-      usage Place.leaving (remove e.key es) + (if e.place.leaving then e.size else 0) =
-        usage Place.leaving es :=
-  ⟨usage_remove Place.charged distinct mem, usage_remove Place.leaving distinct mem⟩
+theorem sums_remove (diskCharge : Nat → Nat := id) {es : List (Entry κ)} {e : Entry κ}
+    (distinct : (es.map (·.key)).Nodup) (mem : e ∈ es) :
+    usage Place.charged (remove e.key es) diskCharge +
+          (if e.place.charged then e.charge diskCharge else 0) =
+        usage Place.charged es diskCharge ∧
+      usage Place.leaving (remove e.key es) diskCharge +
+          (if e.place.leaving then e.charge diskCharge else 0) =
+        usage Place.leaving es diskCharge :=
+  ⟨usage_remove Place.charged diskCharge distinct mem,
+    usage_remove Place.leaving diskCharge distinct mem⟩
 
 /-- An update that keeps keys keeps them distinct. -/
 theorem nodup_update {k : κ} {g : Entry κ → Entry κ} {es : List (Entry κ)}
@@ -655,9 +687,10 @@ theorem unpinned_update {s : State κ} {k : κ} {g : Entry κ → Entry κ}
 
 /-- The invariant from its parts, with the ledger facts as one statement. -/
 theorem Inv.of {s : State κ}
-    (ledger : s.ledger.resident = usage Place.charged s.entries + quarantinedBytes s.quarantined ∧
+    (ledger :
+      s.ledger.resident = usage Place.charged s.entries s.diskCharge + quarantinedBytes s.quarantined ∧
       s.ledger.reserved = reservedBytes s.reservations ∧
-      s.ledger.pending = usage Place.leaving s.entries ∧
+      s.ledger.pending = usage Place.leaving s.entries s.diskCharge ∧
       s.ledger.resident + s.ledger.reserved + s.ledger.pending ≤ s.limit)
     (distinct : (s.entries.map (·.key)).Nodup)
     (qDistinct : (s.quarantined.map (·.id)).Nodup)
@@ -686,7 +719,7 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
     have back := reservedBytes_erase (reservation_mem found)
     refine Inv.of ?_ (List.nodup_cons.mpr ⟨find_none ok.2.2, distinct⟩) qDistinct qBelow
       fun e mem place => ?_
-    · simp only [usage, Place.charged, Place.leaving, Entry.size, ↓reduceIte, Bool.false_eq_true]
+    · simp only [usage, Place.charged, Place.leaving, Entry.charge, ↓reduceIte, Bool.false_eq_true]
       omega
     · cases List.mem_cons.mp mem with
       | inl new => simp [new] at place
@@ -704,6 +737,22 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
     · simp
     · rw [named] at allowed
       simp [place] at allowed
+  | renewLease lease expiry =>
+    accepted h
+    refine ⟨resident, reserved, pending, within, distinct, qDistinct, qBelow,
+      fun e mem place => ?_⟩
+    have old := unpinned e mem place
+    simp only [pinned, List.any_eq_false, List.any_map] at old ⊢
+    intro l member
+    have before := old l member
+    simp only [Function.comp]
+    split
+    · next live =>
+      simp only [Lease.live, Bool.and_eq_true] at live
+      have pins : l.pins s.now = true := live.2.2
+      have unnamed : l.keys.contains e.key = false := by simpa [pins] using before
+      simp only [unnamed, Bool.false_and, Bool.false_eq_true, not_false_eq_true]
+    · exact before
   | release id =>
     accepted h
     refine ⟨resident, reserved, pending, within, distinct, qDistinct, qBelow,
@@ -743,7 +792,7 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
     · exact ⟨resident, reserved, pending, within, distinct, qDistinct, qBelow, unpinned⟩
     · rename_i e found place _
       obtain ⟨mem, rfl⟩ := find_some found
-      have sums := sums_remove distinct mem
+      have sums := sums_remove s.diskCharge distinct mem
       simp only [place, Place.charged, Place.leaving, ↓reduceIte, Bool.false_eq_true] at sums
       have freshQ : s.nextQuarantine ∉ s.quarantined.map (·.id) := by
         intro inQ
@@ -760,7 +809,7 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
     accepted h
     rename_i e found ok
     obtain ⟨mem, rfl⟩ := find_some found
-    have sums := sums_update distinct mem .pending
+    have sums := sums_update s.diskCharge distinct mem .pending
     simp only [ok.1, Place.charged, Place.leaving, ↓reduceIte, Bool.false_eq_true] at sums
     exact Inv.of (by dsimp only; omega) (nodup_update (fun _ => rfl) distinct) qDistinct qBelow
       (unpinned_update unpinned fun _ _ same _ => (congrArg (pinned s) same).trans ok.2)
@@ -768,7 +817,7 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
     accepted h
     rename_i e found place
     obtain ⟨mem, rfl⟩ := find_some found
-    have sums := sums_update distinct mem .resident
+    have sums := sums_update s.diskCharge distinct mem .resident
     simp only [place, Place.charged, Place.leaving, ↓reduceIte, Bool.false_eq_true] at sums
     exact Inv.of (by dsimp only; omega) (nodup_update (fun _ => rfl) distinct) qDistinct qBelow
       (unpinned_update unpinned fun _ _ _ p => by simp at p)
@@ -776,7 +825,7 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
     accepted h
     rename_i e found place
     obtain ⟨mem, rfl⟩ := find_some found
-    have sums := sums_remove distinct mem
+    have sums := sums_remove s.diskCharge distinct mem
     simp only [place, Place.charged, Place.leaving, ↓reduceIte, Bool.false_eq_true] at sums
     exact Inv.of (by dsimp only; omega) (nodup_remove distinct) qDistinct qBelow
       fun x member p => unpinned x (List.mem_filter.mp member).1 p
@@ -791,27 +840,30 @@ theorem inv_step {measure : Bytes → κ} {s t : State κ} {op : Op κ} (inv : I
     accepted h
     rename_i e found same
     obtain ⟨mem, rfl⟩ := find_some found
-    have charged := usage_update Place.charged (g := fun x => { x with body := body }) distinct mem
-    have leaving := usage_update Place.leaving (g := fun x => { x with body := body }) distinct mem
-    simp only [Entry.size, same] at charged leaving
+    have charged := usage_update Place.charged s.diskCharge (g := fun x => { x with body := body })
+      distinct mem
+    have leaving := usage_update Place.leaving s.diskCharge (g := fun x => { x with body := body })
+      distinct mem
+    simp only [Entry.charge, same] at charged leaving
     exact Inv.of (by dsimp only; omega) (nodup_update (fun _ => rfl) distinct) qDistinct qBelow
       (unpinned_update unpinned fun x old _ p => unpinned x old p)
 
 /-- The empty cache satisfies the invariant. -/
-theorem empty_inv (limit grace : Nat) : Inv (State.empty limit grace : State κ) :=
+theorem empty_inv (limit grace : Nat) (diskCharge : Nat → Nat := id) :
+    Inv (State.empty limit grace diskCharge : State κ) :=
   ⟨rfl, rfl, rfl, Nat.zero_le _, List.nodup_nil, List.nodup_nil,
     fun _ mem => by simp [State.empty] at mem,
     fun _ mem => by simp [State.empty] at mem⟩
 
 /-- The invariant holds in every reachable state. -/
-theorem reachable_inv {measure : Bytes → κ} {limit grace : Nat} {s : State κ}
-    (reach : Reachable measure limit grace s) : Inv s :=
+theorem reachable_inv {measure : Bytes → κ} {limit grace : Nat} {diskCharge : Nat → Nat}
+    {s : State κ} (reach : Reachable measure limit grace s diskCharge) : Inv s :=
   Star.invariant (fun _ _ inv step => step.elim fun _ h => inv_step inv h) reach
-    (empty_inv limit grace)
+    (empty_inv limit grace diskCharge)
 
 /-- In every reachable state `resident + reserved + pending <= limit`. -/
-theorem within_limit {measure : Bytes → κ} {limit grace : Nat} {s : State κ}
-    (reach : Reachable measure limit grace s) :
+theorem within_limit {measure : Bytes → κ} {limit grace : Nat} {diskCharge : Nat → Nat}
+    {s : State κ} (reach : Reachable measure limit grace s diskCharge) :
     s.ledger.resident + s.ledger.reserved + s.ledger.pending ≤ s.limit :=
   (reachable_inv reach).within
 
@@ -819,9 +871,9 @@ theorem within_limit {measure : Bytes → κ} {limit grace : Nat} {s : State κ}
 quarantined objects, and reservations add up to. A charge is therefore
 released exactly once: twice would leave a counter below its sum, never would
 leave it above. -/
-theorem ledger_exact {measure : Bytes → κ} {limit grace : Nat} {s : State κ}
-    (reach : Reachable measure limit grace s) :
-    s.ledger = measured s.entries s.quarantined s.reservations := by
+theorem ledger_exact {measure : Bytes → κ} {limit grace : Nat} {diskCharge : Nat → Nat}
+    {s : State κ} (reach : Reachable measure limit grace s diskCharge) :
+    s.ledger = measured s.entries s.quarantined s.reservations s.diskCharge := by
   obtain ⟨resident, reserved, pending, _, _, _, _, _⟩ := reachable_inv reach
   cases ledger : s.ledger with
   | mk a b c =>
@@ -880,7 +932,8 @@ theorem pinned_stays {measure : Bytes → κ} {s t : State κ} {op : Op κ} {e :
       · obtain ⟨member, named⟩ := find_some found
         have := key_unique inv.distinct member mem (named.trans same.symm)
         subst this
-        exact .inr ⟨same ▸ bad, ⟨s.nextQuarantine, key, x.size⟩, List.mem_cons_self .., same.symm⟩
+        exact .inr ⟨same ▸ bad, ⟨s.nextQuarantine, key, x.charge s.diskCharge⟩,
+          List.mem_cons_self .., same.symm⟩
       · exact .inl ⟨e, List.mem_filter.mpr ⟨mem, by simpa using same⟩, rfl, resident⟩
   | retire key =>
     accepted h
@@ -904,18 +957,43 @@ theorem pinned_stays {measure : Bytes → κ} {s t : State κ} {op : Op κ} {e :
     accepted h
     exact .inl ⟨e, mem, rfl, resident⟩
 
+/-- Renewing a live lease preserves `Cache.Inv` and never unpins any currently
+pinned key (`pinned s k = true → pinned t k = true`), allowing long-lived FUSE
+mounts to extend their lease without teardown. -/
+theorem renewLease_inv {measure : Bytes → κ} {s t : State κ} {lease expiry : Nat}
+    (inv : Inv s) (h : apply measure s (.renewLease lease expiry) = some t) :
+    Inv t ∧ (∀ k, pinned s k = true → pinned t k = true) := by
+  refine ⟨inv_step inv h, fun k hp => ?_⟩
+  accepted h
+  simp only [pinned, List.any_eq_true, Lease.pins, Bool.and_eq_true, decide_eq_true_eq] at hp ⊢
+  obtain ⟨l, hlMem, hlKey, hlPins⟩ := hp
+  refine ⟨if l.id = lease ∧ l.live s.now then { l with expiry := max l.expiry expiry } else l,
+    List.mem_map.mpr ⟨l, hlMem, rfl⟩, ?_, ?_⟩
+  · split <;> exact hlKey
+  · split
+    · exact Nat.lt_of_lt_of_le hlPins (Nat.le_max_left _ _)
+    · exact hlPins
+
 /-- A lease leaves the table only by its own release, which replaces it with
-its in-grace form, or by reaping after its expiry. No other operation, and
-no operation on another lease, touches it. -/
+its in-grace form, by its own renewal, which extends its expiry, or by reaping
+after its expiry. No other operation, and no operation on another lease, touches it. -/
 theorem lease_persists {measure : Bytes → κ} {s t : State κ} {op : Op κ} {l : Lease κ}
     (h : apply measure s op = some t) (mem : l ∈ s.leases) :
-    l ∈ t.leases ∨ op = .release l.id ∨ l.expiry ≤ s.now := by
+    l ∈ t.leases ∨ op = .release l.id ∨ (∃ exp, op = .renewLease l.id exp) ∨ l.expiry ≤ s.now := by
   cases op with
   | lease id keys expiry =>
     simp only [apply] at h
     split at h
     · cases h
       exact .inl (List.mem_cons_of_mem _ mem)
+    · simp at h
+  | renewLease id expiry =>
+    simp only [apply] at h
+    split at h
+    · cases h
+      by_cases mine : l.id = id ∧ l.live s.now = true
+      · exact .inr (.inr (.inl ⟨expiry, mine.1 ▸ rfl⟩))
+      · exact .inl (List.mem_map.mpr ⟨l, mem, by simp only [mine, ↓reduceIte]⟩)
     · simp at h
   | release id =>
     simp only [apply] at h
@@ -931,7 +1009,7 @@ theorem lease_persists {measure : Bytes → κ} {s t : State κ} {op : Op κ} {l
     by_cases pins : l.pins s.now = true
     · exact .inl (List.mem_filter.mpr ⟨mem, pins⟩)
     · simp only [Lease.pins, decide_eq_true_eq] at pins
-      exact .inr (.inr (by omega))
+      exact .inr (.inr (.inr (by omega)))
   | _ =>
     accepted h
     all_goals exact .inl mem
@@ -951,7 +1029,7 @@ the quota charge until `Op.purge`. -/
 theorem quarantine_frees_key {measure : Bytes → κ} {s t : State κ} {lease : Nat} {key : κ}
     {e : Entry κ} (h : apply measure s (.read lease key) = some t)
     (found : find key s.entries = some e) (bad : measure e.body ≠ key) :
-    find key t.entries = none ∧ ⟨s.nextQuarantine, key, e.size⟩ ∈ t.quarantined ∧
+    find key t.entries = none ∧ ⟨s.nextQuarantine, key, e.charge s.diskCharge⟩ ∈ t.quarantined ∧
       t.ledger = s.ledger := by
   simp only [apply] at h
   split at h
@@ -975,7 +1053,7 @@ theorem quarantine_allows_readmit_and_lease {measure : Bytes → κ} {s t : Stat
     (quarantined : apply measure s (.read lease key) = some t)
     (found : find key s.entries = some e) (bad : measure e.body ≠ key)
     (res : reservation resId t.reservations = some amount)
-    (verified : measure freshBody = key) (fits : freshBody.length ≤ amount)
+    (verified : measure freshBody = key) (fits : t.diskCharge freshBody.length ≤ amount)
     (freshLease : (t.leases.all fun l => l.id != newLease) = true) (future : t.now < expiry) :
     (apply measure t (.admit resId key freshBody)).isSome = true ∧
       (apply measure t (.lease newLease [key] expiry)).isSome = true := by

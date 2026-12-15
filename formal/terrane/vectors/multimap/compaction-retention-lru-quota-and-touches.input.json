@@ -1,0 +1,6 @@
+{
+  "op": "compactionRetention",
+  "now": 1000,
+  "ttl": 300,
+  "quotaBytes": 250
+}

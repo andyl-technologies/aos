@@ -1,0 +1,45 @@
+{
+  "queries": [
+    {
+      "bloomHit": true,
+      "exactEquiv": false,
+      "fullCount": 1,
+      "hotcacheCount": null,
+      "key": "aaa-pkg",
+      "ns": "nix"
+    },
+    {
+      "bloomHit": true,
+      "exactEquiv": false,
+      "fullCount": 1,
+      "hotcacheCount": null,
+      "key": "cut-015",
+      "ns": "nix"
+    },
+    {
+      "bloomHit": true,
+      "exactEquiv": false,
+      "fullCount": 1,
+      "hotcacheCount": null,
+      "key": "zzz-pkg",
+      "ns": "nix"
+    },
+    {
+      "bloomHit": true,
+      "exactEquiv": false,
+      "fullCount": 1,
+      "hotcacheCount": null,
+      "key": "tail-key",
+      "ns": "reapi"
+    },
+    {
+      "bloomHit": false,
+      "exactEquiv": false,
+      "fullCount": 0,
+      "hotcacheCount": null,
+      "key": "missing-pkg",
+      "ns": "nix"
+    }
+  ],
+  "shardCount": 1
+}

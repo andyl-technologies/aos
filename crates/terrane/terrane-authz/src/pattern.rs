@@ -54,13 +54,13 @@ impl Segment {
         }
     }
 
-    /// Returns whether a literal segment satisfies [`valid_utf8_name`]
-    /// (`Terrane.Format.Token.segmentValid`).
+    /// Returns whether a literal segment satisfies [`valid_utf8_name`] and is
+    /// neither `*` nor `**` (`Terrane.Format.Token.segmentValid`).
     #[must_use]
     pub fn is_utf8_valid(&self) -> bool {
         match self {
             Self::Any => true,
-            Self::Literal(name) => valid_utf8_name(name),
+            Self::Literal(name) => valid_utf8_name(name) && name != b"*" && name != b"**",
         }
     }
 }
@@ -158,10 +158,21 @@ impl Pattern {
     }
 
     /// Returns whether this pattern is text-well-formed and every literal
-    /// segment satisfies [`valid_utf8_name`].
+    /// segment satisfies [`valid_utf8_name`] and is neither `*` nor `**`.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.is_well_formed() && self.segments.iter().all(Segment::is_utf8_valid)
+    }
+
+    /// Returns whether this pattern is scoped to the WAL writer namespace
+    /// (`wal/...`) (`Terrane.Authz.Pattern.isWalScoped`).
+    ///
+    /// WAL-scoped grants and caveats authorize only WAL inbox operations
+    /// (`ref = Some(["wal", writer_id])`) and never cover domain-wide
+    /// main-store object operations (`ref = None`).
+    #[must_use]
+    pub fn is_wal_scoped(&self) -> bool {
+        matches!(self.segments.first(), Some(Segment::Literal(s)) if s.as_slice() == b"wal")
     }
 }
 

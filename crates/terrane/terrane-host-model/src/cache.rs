@@ -144,20 +144,23 @@ where
     entries
         .iter()
         .filter(|e| selector(e.place))
-        .map(Entry::size)
-        .sum()
+        .fold(0u64, |acc, e| acc.saturating_add(e.size()))
 }
 
 /// Sums byte sizes of all quarantined objects.
 #[must_use]
 pub fn quarantined_bytes<K>(quarantined: &[Quarantined<K>]) -> u64 {
-    quarantined.iter().map(|q| q.size).sum()
+    quarantined
+        .iter()
+        .fold(0u64, |acc, q| acc.saturating_add(q.size))
 }
 
 /// Sums byte amounts of all open reservations.
 #[must_use]
 pub fn reserved_bytes(reservations: &[(u64, u64)]) -> u64 {
-    reservations.iter().map(|(_, amount)| *amount).sum()
+    reservations
+        .iter()
+        .fold(0u64, |acc, (_, amount)| acc.saturating_add(*amount))
 }
 
 /// Recomputes the exact [`Ledger`] from active entries, quarantined objects,
@@ -277,6 +280,14 @@ pub enum CacheOp<K> {
         /// Pinned content keys.
         keys: Vec<K>,
         /// Expiry timestamp.
+        expiry: u64,
+    },
+    /// Extend a live lease's expiry so long-lived mounts stay pinned without
+    /// teardown (`Terrane.Host.Cache.Op.renewLease`).
+    RenewLease {
+        /// Lease identifier to extend.
+        lease: u64,
+        /// Requested new expiry timestamp (`now < expiry`, sets `max(old, expiry)`).
         expiry: u64,
     },
     /// Release a live lease, transitioning it into its grace period.
@@ -410,6 +421,23 @@ where
                     released: false,
                 },
             );
+            Some(next)
+        }
+        CacheOp::RenewLease { lease, expiry } => {
+            if !state
+                .leases
+                .iter()
+                .any(|l| l.id == *lease && l.live(state.now))
+                || state.now >= *expiry
+            {
+                return None;
+            }
+            let mut next = state.clone();
+            for item in &mut next.leases {
+                if item.id == *lease && item.live(state.now) {
+                    item.expiry = item.expiry.max(*expiry);
+                }
+            }
             Some(next)
         }
         CacheOp::Release { id } => {

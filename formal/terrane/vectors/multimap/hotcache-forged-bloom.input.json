@@ -1,0 +1,25 @@
+{
+  "bloomBits": 16,
+  "forgedBloom": true,
+  "op": "hotcache",
+  "queries": [
+    {
+      "key": "pkg-a",
+      "ns": "nix"
+    },
+    {
+      "key": "missing-key",
+      "ns": "nix"
+    }
+  ],
+  "records": [
+    {
+      "attestedAt": 100,
+      "content": "c1",
+      "key": "pkg-a",
+      "ns": "nix",
+      "variant": "v1"
+    }
+  ],
+  "shardSize": 2
+}

@@ -1,0 +1,16 @@
+{
+  "command": {
+    "op": "compact",
+    "shards": [
+      [
+        "s1",
+        "s2"
+      ],
+      [
+        "s3"
+      ]
+    ],
+    "epoch": 3,
+    "manifestSeq": 42
+  }
+}

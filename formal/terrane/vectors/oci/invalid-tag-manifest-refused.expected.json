@@ -1,0 +1,28 @@
+{
+  "responses": [
+    {
+      "refused": "tagInvalid",
+      "verb": "read"
+    },
+    {
+      "refused": "tagInvalid",
+      "verb": "read"
+    },
+    {
+      "refused": "digestInvalid",
+      "verb": "read"
+    },
+    {
+      "refused": "digestInvalid",
+      "verb": "read"
+    },
+    {
+      "refused": "manifestUnknown",
+      "verb": "read"
+    }
+  ],
+  "tree": {
+    "entries": [],
+    "type": "dir"
+  }
+}

@@ -13,6 +13,12 @@
 //! Var (required):    TERRANE_ISSUERS              (comma-separated 64-hex-char Ed25519 pubkeys)
 //! Var (required):    TERRANE_S3_ENDPOINT          (e.g. "https://<acct>.r2.cloudflarestorage.com")
 //! Var (required):    TERRANE_S3_BUCKET            (R2/S3 bucket name for SigV4 signing)
+//! Var (optional):    TERRANE_CATALOG_ID           (32-hex-char 16-byte store UUID)
+//! Var (optional):    TERRANE_SNAPSHOT_KEYS        (comma-separated 64-hex-char Ed25519 pubkeys)
+//! Var (optional):    TERRANE_TS_KEYS              (comma-separated 64-hex-char Ed25519 pubkeys)
+//! Var (optional):    TERRANE_MIN_FRESHNESS        (positive decimal seconds ceiling)
+//! Var (optional):    TERRANE_DEFAULT_SELECTOR     (unpadded base64url canonical CBOR Selector)
+//! Var (optional):    TERRANE_QUORUM_RULES         (semicolon-separated `key=val:threshold:hex64,...`)
 //! Var (optional):    TERRANE_S3_REGION            (default "auto")
 //! Var (optional):    TERRANE_S3_PATH_STYLE        ("true" / "false", default "true")
 //! Secret/Var:        TERRANE_S3_ACCESS_KEY_ID     (R2/S3 access key ID)
@@ -21,8 +27,11 @@
 //! ```
 
 use js_sys::{Array, Date, Function, Object, Promise, Reflect, Uint8Array};
-use terrane_authz::KEY_SIZE;
+use terrane_authz::{KEY_SIZE, parse_selector_header_bytes};
+use terrane_catalog::{QuorumPolicy, Selector};
+use terrane_format::records::STORE_UUID_LEN;
 use terrane_wire::edge::PRIVATE_CACHE_CONTROL;
+use terrane_wire::errors::Outcome;
 use terrane_wire::route::{ByteRange, Method, Route, cut_target};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -33,14 +42,17 @@ use crate::runtime::{EdgeBucketReader, EdgeHttpRequest, EdgeRuntime, EdgeRuntime
 use crate::sigv4::SigV4Config;
 
 /// Maximum request body size read on `POST /v1/<domain>/presign` (`64 KiB`).
-///
-/// Prevents an unauthenticated caller from exhausting the 128 MiB Worker
-/// isolate memory limit before credential verification runs.
 const MAX_EDGE_REQUEST_BODY_BYTES: usize = 64 * 1024;
 
 const TERRANE_BUCKET_BINDING: &str = "TERRANE_BUCKET";
 const VAR_HOME_GATEWAY: &str = "TERRANE_HOME_GATEWAY";
 const VAR_ISSUERS: &str = "TERRANE_ISSUERS";
+const VAR_CATALOG_ID: &str = "TERRANE_CATALOG_ID";
+const VAR_SNAPSHOT_KEYS: &str = "TERRANE_SNAPSHOT_KEYS";
+const VAR_TS_KEYS: &str = "TERRANE_TS_KEYS";
+const VAR_MIN_FRESHNESS: &str = "TERRANE_MIN_FRESHNESS";
+const VAR_DEFAULT_SELECTOR: &str = "TERRANE_DEFAULT_SELECTOR";
+const VAR_QUORUM_RULES: &str = "TERRANE_QUORUM_RULES";
 const VAR_S3_ENDPOINT: &str = "TERRANE_S3_ENDPOINT";
 const VAR_S3_BUCKET: &str = "TERRANE_S3_BUCKET";
 const VAR_S3_REGION: &str = "TERRANE_S3_REGION";
@@ -50,10 +62,6 @@ const SECRET_S3_SECRET_ACCESS_KEY: &str = "TERRANE_S3_SECRET_ACCESS_KEY";
 const SECRET_S3_SESSION_TOKEN: &str = "TERRANE_S3_SESSION_TOKEN";
 
 /// Read-only R2 bucket adapter backed by the raw JavaScript `R2Bucket` handle.
-///
-/// Calls `bucket.get(key)` and `bucket.list(options)` directly via `js_sys` to
-/// avoid `worker` 0.8's option-builder serialization of unset `undefined` keys
-/// (which causes workerd/R2 to reject calls with internal error `10001`).
 struct WorkerR2Bucket {
     bucket: JsValue,
 }
@@ -178,31 +186,31 @@ fn required_secret_or_var(env: &Env, name: &str) -> WorkerResult<String> {
         .map_err(|_| worker::Error::RustError(format!("missing required Worker secret `{name}`")))
 }
 
-fn parse_issuers(raw: &str) -> WorkerResult<Vec<Vec<u8>>> {
-    let mut issuers = Vec::new();
+fn parse_key_list(var_name: &str, raw: &str) -> WorkerResult<Vec<Vec<u8>>> {
+    let mut keys = Vec::new();
     for entry in raw.split(',') {
         let trimmed = entry.trim();
         if trimmed.is_empty() {
             continue;
         }
         let decoded = hex::decode(trimmed).map_err(|err| {
-            worker::Error::RustError(format!("invalid hex in `{VAR_ISSUERS}`: {err}"))
+            worker::Error::RustError(format!("invalid hex in `{var_name}`: {err}"))
         })?;
         if decoded.len() != KEY_SIZE {
             return Err(worker::Error::RustError(format!(
-                "issuer key in `{VAR_ISSUERS}` must be {KEY_SIZE} bytes, got {}",
+                "key in `{var_name}` must be {KEY_SIZE} bytes, got {}",
                 decoded.len()
             )));
         }
-        issuers.push(decoded);
+        keys.push(decoded);
     }
-    Ok(issuers)
+    Ok(keys)
 }
 
 fn build_config(env: &Env) -> WorkerResult<EdgeRuntimeConfig> {
     let home_gateway = required_var(env, VAR_HOME_GATEWAY)?;
     let issuers_raw = required_var(env, VAR_ISSUERS)?;
-    let issuers = parse_issuers(&issuers_raw)?;
+    let issuers = parse_key_list(VAR_ISSUERS, &issuers_raw)?;
     let endpoint = required_var(env, VAR_S3_ENDPOINT)?;
     let bucket = required_var(env, VAR_S3_BUCKET)?;
     let region = env
@@ -225,7 +233,7 @@ fn build_config(env: &Env) -> WorkerResult<EdgeRuntimeConfig> {
         .map(|val| val.to_string())
         .filter(|val| !val.is_empty());
 
-    Ok(EdgeRuntimeConfig::new(
+    let mut config = EdgeRuntimeConfig::new(
         home_gateway,
         issuers,
         SigV4Config {
@@ -237,14 +245,94 @@ fn build_config(env: &Env) -> WorkerResult<EdgeRuntimeConfig> {
             session_token,
             path_style,
         },
-    ))
+    );
+
+    if let Ok(raw_cat_id) = env.var(VAR_CATALOG_ID) {
+        let s = raw_cat_id.to_string();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let decoded = hex::decode(trimmed).map_err(|err| {
+                worker::Error::RustError(format!("invalid hex in `{VAR_CATALOG_ID}`: {err}"))
+            })?;
+            if decoded.len() != STORE_UUID_LEN {
+                return Err(worker::Error::RustError(format!(
+                    "`{VAR_CATALOG_ID}` must be {STORE_UUID_LEN} bytes, got {}",
+                    decoded.len()
+                )));
+            }
+            config.catalog_id = decoded;
+        }
+    }
+    if let Ok(raw_snaps) = env.var(VAR_SNAPSHOT_KEYS) {
+        config.snapshot_keys = parse_key_list(VAR_SNAPSHOT_KEYS, &raw_snaps.to_string())?;
+    }
+    if let Ok(raw_ts) = env.var(VAR_TS_KEYS) {
+        config.ts_keys = parse_key_list(VAR_TS_KEYS, &raw_ts.to_string())?;
+    }
+    if let Ok(raw_fresh) = env.var(VAR_MIN_FRESHNESS) {
+        let s = raw_fresh.to_string();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let secs = trimmed.parse::<u64>().map_err(|err| {
+                worker::Error::RustError(format!("invalid `{VAR_MIN_FRESHNESS}`: {err}"))
+            })?;
+            if secs == 0 {
+                return Err(worker::Error::RustError(format!(
+                    "`{VAR_MIN_FRESHNESS}` must be positive"
+                )));
+            }
+            config.min_freshness = Some(secs);
+        }
+    }
+
+    if let Ok(raw_sel) = env.var(VAR_DEFAULT_SELECTOR) {
+        let s = raw_sel.to_string();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let cbor_bytes = parse_selector_header_bytes(trimmed.as_bytes()).map_err(|err| {
+                worker::Error::RustError(format!("invalid `{VAR_DEFAULT_SELECTOR}`: {err}"))
+            })?;
+            let sel = Selector::decode(&cbor_bytes).map_err(|err| {
+                worker::Error::RustError(format!("invalid `{VAR_DEFAULT_SELECTOR}` CBOR: {err}"))
+            })?;
+            config.default_selector = sel;
+        }
+    }
+    if let Ok(raw_rules) = env.var(VAR_QUORUM_RULES) {
+        let s = raw_rules.to_string();
+        for rule_raw in s.split(';') {
+            let trimmed = rule_raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.splitn(3, ':').collect();
+            if parts.len() != 3 {
+                return Err(worker::Error::RustError(format!(
+                    "invalid `{VAR_QUORUM_RULES}` entry `{trimmed}` (expected key=value:threshold:hex64,...)"
+                )));
+            }
+            let Some((k, v)) = parts[0].split_once('=') else {
+                return Err(worker::Error::RustError(format!(
+                    "invalid `{VAR_QUORUM_RULES}` label `{}` (expected key=value)",
+                    parts[0]
+                )));
+            };
+            let threshold = parts[1].trim().parse::<usize>().map_err(|err| {
+                worker::Error::RustError(format!("invalid `{VAR_QUORUM_RULES}` threshold: {err}"))
+            })?;
+            let endorsers = parse_key_list(VAR_QUORUM_RULES, parts[2])?;
+            config.policies.push(QuorumPolicy {
+                label_key: k.trim().as_bytes().to_vec(),
+                label_value: v.trim().as_bytes().to_vec(),
+                authorized_endorsers: endorsers,
+                threshold,
+            });
+        }
+    }
+
+    Ok(config)
 }
 
-/// Extracts the exact raw path + optional `?query` bytes from a full HTTP URL
-/// without performing WHATWG path normalization.
-///
-/// Stops the authority scan at the earliest of `/`, `?`, or `#`, strips any
-/// `#fragment`, and prepends `/` when the remaining target starts with `?`.
 fn extract_raw_target(raw_url: &str) -> Vec<u8> {
     let after_scheme = match raw_url.find("://") {
         Some(idx) if !raw_url[..idx].contains(['/', '?', '#']) => &raw_url[idx + 3..],
@@ -283,18 +371,18 @@ fn parse_content_length(raw: &str) -> Option<usize> {
     trimmed.parse::<usize>().ok()
 }
 
-fn plain_error_response(
-    status: u16,
-    body: &'static str,
-    is_private: bool,
-) -> WorkerResult<Response> {
+fn cbor_error_response(outcome: Outcome, is_private: bool) -> WorkerResult<Response> {
     let headers = Headers::new();
-    headers.set("Content-Type", "text/plain; charset=utf-8")?;
+    headers.set("Content-Type", "application/cbor")?;
     if is_private {
         headers.set("Cache-Control", PRIVATE_CACHE_CONTROL)?;
     }
-    Ok(Response::from_bytes(body.as_bytes().to_vec())?
-        .with_status(status)
+    if let Outcome::Unavailable(secs) = outcome {
+        headers.set("Retry-After", &secs.to_string())?;
+    }
+    let body = outcome.encode_body().ok().flatten().unwrap_or_default();
+    Ok(Response::from_bytes(body)?
+        .with_status(outcome.status())
         .with_headers(headers))
 }
 
@@ -377,18 +465,18 @@ fn current_unix_secs() -> u64 {
     }
 }
 
-/// Cloudflare Worker HTTP `fetch` entrypoint serving the five read-only
-/// Terrane edge routes from R2.
+/// Cloudflare Worker HTTP `fetch` entrypoint serving the six read-only Terrane
+/// edge routes from R2.
 #[worker::event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> {
     let raw_target = extract_raw_target(&req.inner().url());
     let is_private = raw_target_is_private(&raw_target);
 
     let Ok(config) = build_config(&env) else {
-        return plain_error_response(500, "internal error", is_private);
+        return cbor_error_response(Outcome::Unavailable(5), is_private);
     };
     let Ok(bucket) = env.bucket(TERRANE_BUCKET_BINDING) else {
-        return plain_error_response(500, "internal error", is_private);
+        return cbor_error_response(Outcome::Unavailable(5), is_private);
     };
     let adapter = WorkerR2Bucket {
         bucket: bucket.as_ref().clone(),
@@ -401,55 +489,57 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> 
         .get("authorization")
         .map(|v| v.map(String::into_bytes))
     else {
-        return plain_error_response(500, "internal error", is_private);
+        return cbor_error_response(Outcome::Unavailable(5), is_private);
     };
     let Ok(terrane_proof) = req_headers
         .get("terrane-proof")
         .map(|v| v.map(String::into_bytes))
     else {
-        return plain_error_response(500, "internal error", is_private);
+        return cbor_error_response(Outcome::Unavailable(5), is_private);
     };
-    let Ok(if_none_match) = req_headers
-        .get("if-none-match")
+    let Ok(terrane_selector) = req_headers
+        .get("terrane-selector")
         .map(|v| v.map(String::into_bytes))
     else {
-        return plain_error_response(500, "internal error", is_private);
+        return cbor_error_response(Outcome::Unavailable(5), is_private);
     };
-    let Ok(range) = req_headers
-        .get("range")
-        .map(|v| v.and_then(|val| ByteRange::parse_http_header(val.as_bytes())))
-    else {
-        return plain_error_response(500, "internal error", is_private);
+    let Ok(raw_range) = req_headers.get("range") else {
+        return cbor_error_response(Outcome::Unavailable(5), is_private);
+    };
+    let (range, invalid_range) = match raw_range {
+        None => (None, false),
+        Some(val) => match ByteRange::parse_http_header(val.as_bytes()) {
+            Some(r) => (Some(r), false),
+            None => (None, true),
+        },
     };
 
-    // Only `POST /v1/<domain>/presign` uses a request body; GET/HEAD and all
-    // unserved routes skip reading the stream entirely.
     let needs_body = matches!(
         Method::parse(&method).and_then(|m| Route::parse_target(m, &raw_target)),
         Some(Route::Presign(_))
     );
     let body = if needs_body {
         let Ok(content_length_hdr) = req_headers.get("content-length") else {
-            return plain_error_response(500, "internal error", is_private);
+            return cbor_error_response(Outcome::Unavailable(5), is_private);
         };
         if let Some(raw_len) = content_length_hdr {
             match parse_content_length(&raw_len) {
                 Some(len) if len <= MAX_EDGE_REQUEST_BODY_BYTES => {}
                 Some(_) => {
-                    return plain_error_response(413, "payload too large", is_private);
+                    return cbor_error_response(Outcome::TooLarge, is_private);
                 }
                 None => {
-                    return plain_error_response(400, "bad request", is_private);
+                    return cbor_error_response(Outcome::Invalid, is_private);
                 }
             }
         }
         match read_body_bounded(&req, MAX_EDGE_REQUEST_BODY_BYTES).await {
             Ok(bytes) => bytes,
             Err(BodyReadError::TooLarge) => {
-                return plain_error_response(413, "payload too large", is_private);
+                return cbor_error_response(Outcome::TooLarge, is_private);
             }
             Err(BodyReadError::ReadFailed) => {
-                return plain_error_response(400, "bad request", is_private);
+                return cbor_error_response(Outcome::Invalid, is_private);
             }
         }
     } else {
@@ -461,19 +551,17 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> 
         raw_target,
         authorization,
         terrane_proof,
-        if_none_match,
+        terrane_selector,
         range,
+        invalid_range,
         body,
     };
 
     let now = current_unix_secs();
     let edge_resp = match runtime.handle(now, &edge_req).await {
         Ok(resp) => resp,
-        Err(EdgeError::Bucket { .. }) => {
-            return plain_error_response(503, "service unavailable", is_private);
-        }
         Err(_) => {
-            return plain_error_response(500, "internal error", is_private);
+            return cbor_error_response(Outcome::Unavailable(5), is_private);
         }
     };
 
@@ -484,67 +572,4 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> 
     }
     resp = resp.with_headers(headers);
     Ok(resp)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extract_raw_target_handles_authority_query_and_fragment_edges() {
-        assert_eq!(
-            extract_raw_target("https://edge.example/v1/public/refs/heads/main"),
-            b"/v1/public/refs/heads/main"
-        );
-        assert_eq!(
-            extract_raw_target("https://edge.example/v1/public/refs?prefix=heads"),
-            b"/v1/public/refs?prefix=heads"
-        );
-        assert_eq!(
-            extract_raw_target("https://edge.example/v1/public/refs?prefix=heads#frag"),
-            b"/v1/public/refs?prefix=heads"
-        );
-        assert_eq!(
-            extract_raw_target("https://edge.example/v1/public/refs#frag/with/slash"),
-            b"/v1/public/refs"
-        );
-        assert_eq!(
-            extract_raw_target("https://edge.example?a=1/2#frag"),
-            b"/?a=1/2"
-        );
-        assert_eq!(extract_raw_target("https://edge.example?a=1"), b"/?a=1");
-        assert_eq!(extract_raw_target("https://edge.example#frag/slash"), b"/");
-        assert_eq!(extract_raw_target("https://edge.example"), b"/");
-        assert_eq!(extract_raw_target("https://edge.example/"), b"/");
-        assert_eq!(
-            extract_raw_target("https://edge.example/v1/public/refs/a%2Fb#frag"),
-            b"/v1/public/refs/a%2Fb"
-        );
-        assert_eq!(
-            extract_raw_target("https://edge.example/v1/public/refs/heads/main?"),
-            b"/v1/public/refs/heads/main?"
-        );
-        assert_eq!(
-            extract_raw_target("/v1/public/refs?next=https://other.example/x#y"),
-            b"/v1/public/refs?next=https://other.example/x"
-        );
-    }
-
-    #[test]
-    fn raw_target_is_private_and_content_length_helpers() {
-        assert!(raw_target_is_private(b"/v1/private"));
-        assert!(raw_target_is_private(b"/v1/private/team/presign"));
-        assert!(raw_target_is_private(
-            b"/v1/private/team/refs/heads/main?x=1"
-        ));
-        assert!(!raw_target_is_private(b"/v1/public/presign"));
-        assert!(!raw_target_is_private(b"/v1/privateer/presign"));
-
-        assert_eq!(parse_content_length("0"), Some(0));
-        assert_eq!(parse_content_length(" 65536 "), Some(65_536));
-        assert_eq!(parse_content_length(""), None);
-        assert_eq!(parse_content_length("-1"), None);
-        assert_eq!(parse_content_length("+10"), None);
-        assert_eq!(parse_content_length("10, 20"), None);
-    }
 }

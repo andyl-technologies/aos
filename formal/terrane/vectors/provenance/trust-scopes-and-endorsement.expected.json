@@ -1,0 +1,11 @@
+{
+  "labels": [
+    {
+      "key": "release",
+      "qualified": "endorsed.release",
+      "scope": "endorsed",
+      "value": "prod"
+    }
+  ],
+  "promoted": true
+}

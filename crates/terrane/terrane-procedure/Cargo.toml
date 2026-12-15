@@ -4,14 +4,13 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 publish = false
-description = "Ordered mutating command procedures, transport adaptation, ref-swap builders, and collector cycle planning for Terrane"
+description = "Ordered WAL/L1 mutating command procedures, transport adaptation, restore planning, and unified catalog collector cycle planning for Terrane"
 
 [dependencies]
+terrane-catalog.workspace = true
 terrane-config.workspace = true
 terrane-core.workspace = true
 terrane-format.workspace = true
-terrane-gc.workspace = true
-terrane-publish.workspace = true
 thiserror.workspace = true
 
 [lints]

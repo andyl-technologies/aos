@@ -1,0 +1,41 @@
+{
+  "requests": [
+    {
+      "tag": 0,
+      "op": "swap",
+      "key": "STORE",
+      "hex": "8350f0e0d0c0b0a0908070605040302010000150000102030405060708090a0b0c0d0e0f"
+    },
+    {
+      "op": "delete",
+      "key": "gc/lease"
+    },
+    {
+      "op": "delete",
+      "key": "gc/trash/public/caf7bb38a73aff2e9fb72ada06eec2018b5c4657f7073b7c376ae907bafd870f-0102030405060708090a0b0c0d0e0f10"
+    },
+    {
+      "op": "delete",
+      "key": "gc/trash-wal/public/writer-1/caf7bb38a73aff2e9fb72ada06eec2018b5c4657f7073b7c376ae907bafd870f-0102030405060708090a0b0c0d0e0f10"
+    },
+    {
+      "op": "delete",
+      "key": "public/leases/compact"
+    }
+  ],
+  "permits": false,
+  "bucket": [
+    {
+      "key": "STORE",
+      "hex": "8350f0e0d0c0b0a0908070605040302010000150000102030405060708090a0b0c0d0e0f"
+    },
+    {
+      "key": "public/manifests/00000000000000000001-00000000000000000001.manifest",
+      "hex": "a10103"
+    },
+    {
+      "key": "public/wal/writer-1/00000000000000000001.wal",
+      "hex": "8482005820ee78922944356d3b4e8990e7cc384f7f440d8987bb70b7bbb27b9c0efe6c56e5010080"
+    }
+  ]
+}

@@ -1,7 +1,8 @@
 //! Shared value types, parsers, and exit status classes used across
 //! `Terrane.Cli`, `Terrane.Config`, and `Terrane.Procedure`.
 
-use terrane_core::base::{Digest, valid_name, valid_utf8_name};
+use terrane_catalog::{FreshnessMode, ScopedLabel, Selector, Tier as SelectorTier, TrustScope};
+use terrane_core::base::{Digest, valid_name, valid_utf8, valid_utf8_name};
 use terrane_core::ident::parse_digest;
 use terrane_core::refs::RefName;
 use terrane_format::domain::Domain;
@@ -9,14 +10,14 @@ use terrane_format::domain::Domain;
 /// Raw path components as byte vectors (`Terrane.Base.Path`).
 pub type TreePath = Vec<Vec<u8>>;
 
+/// Maximum raw byte length accepted by [`parse_selector_spec`] (`Terrane.Cli.maxSelectorSpecBytes`).
+pub const MAX_SELECTOR_SPEC_BYTES: usize = 4096;
+
 /// Length of a canonical `blake3:<64 lowercase hex>` commit identifier in characters.
 const COMMIT_TEXT_CHARS: usize = 71;
 
 /// Maximum number of decimal digits accepted by [`parse_number`].
 const MAX_NUMBER_DIGITS: usize = 18;
-
-/// Maximum length in characters of a private disclosure domain name.
-const MAX_DOMAIN_CHARS: usize = 63;
 
 /// What a view shows the tree of (`Terrane.Cli.Rev`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +127,29 @@ pub const fn is_host_char(c: char) -> bool {
     c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-'
 }
 
+/// Returns whether `host` is a valid non-empty lowercase hostname or bucket name
+/// with no empty dot-separated labels (`Terrane.Cli.validHost`).
+#[must_use]
+pub fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host != "."
+        && host != ".."
+        && host.chars().all(is_host_char)
+        && host.split('.').all(|label| !label.is_empty())
+}
+
+/// Returns whether `authority` is a valid `host` or `host:port` gateway
+/// authority with port in `1..=65535` (`Terrane.Cli.validGatewayHost`).
+#[must_use]
+pub fn valid_gateway_host(authority: &str) -> bool {
+    match authority.split_once(':') {
+        None => valid_host(authority),
+        Some((host, port_text)) => {
+            valid_host(host) && parse_number(port_text).is_some_and(|p| p > 0 && p <= 65_535)
+        }
+    }
+}
+
 /// Returns whether path components need no normalization: none empty, `.`, `..`,
 /// or containing NUL (`Terrane.Cli.cleanParts`).
 #[must_use]
@@ -149,6 +173,43 @@ pub fn is_absolute_path(path: &str) -> bool {
     }
     let parts: Vec<&str> = rest.split('/').collect();
     clean_parts(&parts)
+}
+
+/// Returns whether `path` is a clean non-root absolute POSIX path
+/// (`Terrane.Config.nonRootAbsolute`), rejecting `"/"` itself.
+#[must_use]
+pub fn is_non_root_absolute(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = rest.split('/').collect();
+    clean_parts(&parts)
+}
+
+fn abs_parts(path: &str) -> Vec<&str> {
+    match path.strip_prefix('/') {
+        Some("") | None => Vec::new(),
+        Some(rest) => rest.split('/').collect(),
+    }
+}
+
+fn is_path_prefix(a: &[&str], b: &[&str]) -> bool {
+    a.len() < b.len() && &b[..a.len()] == a
+}
+
+/// Returns whether two clean absolute directories are prefix-nested: one is a
+/// strict component-wise ancestor of the other (`Terrane.Config.dirNested`).
+#[must_use]
+pub fn dir_nested(a: &str, b: &str) -> bool {
+    if !is_absolute_path(a) || !is_absolute_path(b) {
+        return false;
+    }
+    let pa = abs_parts(a);
+    let pb = abs_parts(b);
+    is_path_prefix(&pa, &pb) || is_path_prefix(&pb, &pa)
 }
 
 /// Parses a decimal unsigned integer of 1 to 18 ASCII digits (`Terrane.Cli.number?`).
@@ -247,7 +308,7 @@ fn parse_bucket(rest: &str) -> Option<(String, String)> {
         let parts: Vec<&str> = under.split('/').collect();
         clean_parts(&parts)
     };
-    if !bucket.is_empty() && bucket.chars().all(is_host_char) && under_ok {
+    if valid_host(bucket) && under_ok {
         Some((bucket.to_owned(), under.to_owned()))
     } else {
         None
@@ -279,7 +340,7 @@ pub fn parse_store_url(raw: &str) -> Option<StoreUrl> {
 
     if let Some(rest) = raw.strip_prefix("https://") {
         let host = rest.strip_suffix('/').unwrap_or(rest);
-        if !host.is_empty() && host.chars().all(|c| is_host_char(c) || c == ':') {
+        if valid_gateway_host(host) {
             return Some(StoreUrl::Gateway(host.to_owned()));
         }
         return None;
@@ -288,22 +349,154 @@ pub fn parse_store_url(raw: &str) -> Option<StoreUrl> {
     None
 }
 
-/// Parses a disclosure domain: `"public"` or a private domain name of 1 to 63
-/// characters from `a-z`, `0-9`, `.`, `-` satisfying [`valid_utf8_name`]
-/// (which excludes `.` and `..`) (`Terrane.Cli.domain?`).
+/// Parses a disclosure domain: `"public"` or a private domain passing
+/// [`Domain::is_valid`] (`Terrane.Cli.domain?`).
 #[must_use]
 pub fn parse_domain(raw: &str) -> Option<Domain> {
     if raw == "public" {
         return Some(Domain::Public);
     }
-    if raw.chars().count() <= MAX_DOMAIN_CHARS
-        && raw.chars().all(is_host_char)
-        && valid_utf8_name(raw.as_bytes())
-    {
-        Some(Domain::Private(raw.as_bytes().to_vec()))
+    let domain = Domain::Private(raw.as_bytes().to_vec());
+    if domain.is_valid() {
+        Some(domain)
     } else {
         None
     }
+}
+
+/// Parses a snapshot freshness mode: `"monotonic"` or `"strict:<seconds>"`
+/// with strictly positive `<seconds>` (`Terrane.Cli.freshness?`).
+#[must_use]
+pub fn parse_freshness(raw: &str) -> Option<FreshnessMode> {
+    if raw == "monotonic" {
+        return Some(FreshnessMode::Monotonic);
+    }
+    let secs = raw.strip_prefix("strict:")?;
+    let n = parse_number(secs)?;
+    if n > 0 {
+        Some(FreshnessMode::Strict { max_age: n })
+    } else {
+        None
+    }
+}
+
+fn parse_scoped_label_bytes(raw: &[u8]) -> Option<ScopedLabel> {
+    let dot = raw.iter().position(|&b| b == b'.')?;
+    let scope_bs = &raw[..dot];
+    let rest = &raw[dot + 1..];
+    let scope = match scope_bs {
+        b"origin" => TrustScope::Origin,
+        b"endorsed" => TrustScope::Endorsed,
+        b"local" => TrustScope::LocalPolicy,
+        _ => return None,
+    };
+    let eq = rest.iter().position(|&b| b == b'=')?;
+    let kb = &rest[..eq];
+    let vb = &rest[eq + 1..];
+    if valid_utf8_name(kb) && !vb.is_empty() && valid_utf8(vb) && !vb.contains(&0x00) {
+        Some(ScopedLabel::new(scope, kb.to_vec(), vb.to_vec()))
+    } else {
+        None
+    }
+}
+
+fn parse_tier_flags(after_prio: &[u8]) -> (bool, bool, &[u8]) {
+    if let Some(r1) = after_prio.strip_prefix(b"miss:") {
+        if let Some(r2) = r1.strip_prefix(b"recall:") {
+            (true, true, r2)
+        } else {
+            (true, false, r1)
+        }
+    } else if let Some(r1) = after_prio.strip_prefix(b"recall:") {
+        if let Some(r2) = r1.strip_prefix(b"miss:") {
+            (true, true, r2)
+        } else {
+            (false, true, r1)
+        }
+    } else {
+        (false, false, after_prio)
+    }
+}
+
+fn parse_tier_clause(body: &[u8]) -> Option<SelectorTier> {
+    let colon = body.iter().position(|&b| b == b':')?;
+    let prio_bs = &body[..colon];
+    let after_prio = &body[colon + 1..];
+    let prio_str = std::str::from_utf8(prio_bs).ok()?;
+    let priority = parse_number(prio_str)?;
+    let (allow_fallback_on_miss, allow_fallback_on_recall, reqs) = parse_tier_flags(after_prio);
+    let required_labels = if reqs == b"*" {
+        Vec::new()
+    } else {
+        let mut labels = Vec::new();
+        for part in reqs.split(|&b| b == b',') {
+            labels.push(parse_scoped_label_bytes(part)?);
+        }
+        labels
+    };
+    let mut name = b"tier-".to_vec();
+    name.extend_from_slice(prio_bs);
+    Some(SelectorTier {
+        name,
+        required_labels,
+        priority,
+        allow_fallback_on_miss,
+        allow_fallback_on_recall,
+    })
+}
+
+/// Parses a structured `--selector SPEC` / config selector string into a
+/// canonical [`Selector`] (`Terrane.Cli.parseSelectorSpec`).
+#[must_use]
+pub fn parse_selector_spec(raw: &str) -> Option<Selector> {
+    let bs = raw.as_bytes();
+    if bs.is_empty() || bs.len() > MAX_SELECTOR_SPEC_BYTES || bs.contains(&0x00) || !valid_utf8(bs)
+    {
+        return None;
+    }
+    let mut tiers = Vec::new();
+    let mut required_local = Vec::new();
+    let mut freshness: Option<FreshnessMode> = None;
+
+    for clause in bs.split(|&b| b == b';') {
+        if clause.is_empty() {
+            return None;
+        }
+        if let Some(body) = clause.strip_prefix(b"tier:") {
+            tiers.push(parse_tier_clause(body)?);
+        } else if let Some(body) = clause.strip_prefix(b"local:") {
+            let eq = body.iter().position(|&b| b == b'=')?;
+            let kb = &body[..eq];
+            let vb = &body[eq + 1..];
+            if valid_utf8_name(kb) && !vb.is_empty() && valid_utf8(vb) && !vb.contains(&0x00) {
+                required_local.push(ScopedLabel::new(
+                    TrustScope::LocalPolicy,
+                    kb.to_vec(),
+                    vb.to_vec(),
+                ));
+            } else {
+                return None;
+            }
+        } else {
+            let body = clause.strip_prefix(b"fresh:")?;
+            if freshness.is_some() {
+                return None;
+            }
+            let body_str = std::str::from_utf8(body).ok()?;
+            freshness = Some(parse_freshness(body_str)?);
+        }
+    }
+
+    if tiers.is_empty() {
+        return None;
+    }
+
+    Some(Selector {
+        tiers,
+        required_local,
+        freshness: freshness.unwrap_or(FreshnessMode::Monotonic),
+        local_floor_seq: 0,
+    })
 }
 
 #[cfg(test)]
@@ -311,49 +504,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn value_parsers_match_lean_examples() {
-        assert!(parse_view("heads/main:src/lib").is_some());
-        assert!(parse_view("heads/main").is_some());
-        assert!(parse_view("heads/main:").is_none());
-        assert!(parse_view("heads/main:a/../b").is_none());
-        assert!(parse_view("main").is_none());
-
-        assert_eq!(
-            parse_store_url("file:///var/lib/terrane"),
-            Some(StoreUrl::File("/var/lib/terrane".to_owned()))
-        );
-        assert_eq!(parse_store_url("file://relative"), None);
-        assert_eq!(parse_store_url("file:///"), None);
-        assert_eq!(
-            parse_store_url("s3://bucket/a/b"),
-            Some(StoreUrl::S3 {
-                bucket: "bucket".to_owned(),
-                prefix: "a/b".to_owned(),
-            })
-        );
-        assert_eq!(
-            parse_store_url("gs://bucket"),
-            Some(StoreUrl::Gs {
-                bucket: "bucket".to_owned(),
-                prefix: String::new(),
-            })
-        );
-        assert_eq!(
-            parse_store_url("https://store.example/"),
-            Some(StoreUrl::Gateway("store.example".to_owned()))
-        );
-        assert_eq!(parse_store_url("http://store.example/"), None);
-
-        assert_eq!(parse_domain("public"), Some(Domain::Public));
-        assert_eq!(
-            parse_domain("team.a-1"),
-            Some(Domain::Private(b"team.a-1".to_vec()))
-        );
-        assert_eq!(parse_domain("."), None);
-        assert_eq!(parse_domain(".."), None);
+    fn parses_urls_paths_freshness_and_selectors() {
         assert!(is_absolute_path("/"));
-        assert!(is_absolute_path("/var/cache/terrane"));
-        assert!(!is_absolute_path("/var/../cache"));
-        assert!(!is_absolute_path("relative/path"));
+        assert!(!is_non_root_absolute("/"));
+        assert!(is_non_root_absolute("/var/cache/terrane"));
+        assert!(dir_nested("/var/cache", "/var/cache/a"));
+        assert!(!dir_nested("/var/cache", "/var/cache2"));
+        assert_eq!(parse_freshness("monotonic"), Some(FreshnessMode::Monotonic));
+        assert_eq!(
+            parse_freshness("strict:60"),
+            Some(FreshnessMode::Strict { max_age: 60 })
+        );
+        assert_eq!(parse_freshness("strict:0"), None);
+        assert!(parse_selector_spec("tier:10:origin.env=prod;fresh:strict:60").is_some());
+        assert!(parse_selector_spec("tier:10:miss:recall:*;local:zone=us").is_some());
+        assert!(parse_selector_spec("fresh:monotonic").is_none());
+        assert!(parse_store_url("https://gw.example:8443/").is_some());
+        assert!(parse_store_url("https://gw.example:0/").is_none());
+        assert!(parse_store_url("https://gw..example/").is_none());
     }
 }

@@ -11,7 +11,8 @@
 //!   repairs, or writes.
 //! - Writes hit the home store first; post-home cache fills are strictly
 //!   best-effort (errors are logged and never fail an acknowledged write).
-//! - `has` and all ref reads/writes bypass cache tiers completely (home-only).
+//! - `has`, WAL segment appends, and L1 catalog resolution bypass cache tiers
+//!   completely (home-only).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -26,17 +27,17 @@ use rustix::fs::{AtFlags, CWD, Mode, OFlags, fsync, mkdirat, openat, renameat, u
 use rustix::io::Errno;
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::{hex_encode, object_id};
-use terrane_core::refs::{RefName, RefRecord};
 use terrane_store::terrane_format::domain::Domain;
+use terrane_store::terrane_format::key_listing::ListPrefix;
 use terrane_store::terrane_format::keys::{NONCE_BYTES, StoreKey};
-use terrane_store::terrane_format::ref_record::{decode_ref_record, encode_ref_record};
+use terrane_store::terrane_format::wal_keys::WalKey;
 use terrane_store::terrane_pack::verify::decode_and_verify_body;
 use terrane_store::terrane_pack::{
     HardenedZstdCodec, PackBody, PackBuilder, PackCodec, PackIndex, PackVerifier, ZstdCodec,
     decode_index, encode_index, extract, index_of,
 };
 use terrane_store::{
-    CreateOutcome, NonceSource, ObjectStore, OsNonceSource, StoreError, SwapOutcome, TypedStore,
+    CreateOutcome, NonceSource, ObjectStore, OsNonceSource, StoreError, TypedStore,
 };
 
 use crate::error::TierError;
@@ -60,7 +61,8 @@ pub trait BlobTier: Send + Sync {
 
 /// Authoritative home store backing [`TieredReader`] and [`TieredWriter`].
 ///
-/// `has` and all ref operations are home-only and never touch cache tiers.
+/// `has`, WAL appends, and L1 catalog resolution are home-only and never touch
+/// cache tiers (`catalog_home_only`).
 #[async_trait]
 pub trait HomeStore: Send + Sync {
     /// Fetches object bytes from the home store.
@@ -72,23 +74,21 @@ pub trait HomeStore: Send + Sync {
     /// Queries home-store resolvability (`has`), bypassing all cache tiers.
     async fn has(&self, ids: &[Digest]) -> Result<Vec<bool>, TierError>;
 
-    /// Reads a ref record directly from the home store.
-    async fn get_ref(&self, name: &RefName) -> Result<Option<(RefRecord, String)>, TierError>;
+    /// Reads an immutable WAL segment `(writer, seq)` directly from the home store.
+    async fn read_wal(&self, writer: &[u8], seq: u64) -> Result<Option<Bytes>, TierError>;
 
-    /// Creates a new ref record directly at the home store.
-    async fn create_ref(
+    /// Appends an immutable WAL segment `(writer, seq)` with create-if-absent
+    /// semantics directly at the home store (never touching cache tiers).
+    async fn append_wal(
         &self,
-        name: &RefName,
-        record: &RefRecord,
+        writer: &[u8],
+        seq: u64,
+        segment: Bytes,
     ) -> Result<CreateOutcome, TierError>;
 
-    /// Compare-and-swaps an existing ref record directly at the home store.
-    async fn swap_ref(
-        &self,
-        name: &RefName,
-        expected_etag: &str,
-        record: &RefRecord,
-    ) -> Result<SwapOutcome, TierError>;
+    /// Lists canonical L1 manifest keys directly from the home store, bypassing
+    /// all cache tiers (`resolveCatalog`).
+    async fn list_catalog_manifests(&self) -> Result<Vec<String>, TierError>;
 }
 
 /// In-memory [`BlobTier`] for testing and embedded caches.
@@ -629,46 +629,45 @@ impl<B: ObjectStore, C: ZstdCodec + Send + Sync> HomeStore for PackHomeStore<B, 
         Ok(ids.iter().map(|id| present.contains(id)).collect())
     }
 
-    async fn get_ref(&self, name: &RefName) -> Result<Option<(RefRecord, String)>, TierError> {
-        let key = StoreKey::Ref {
+    async fn read_wal(&self, writer: &[u8], seq: u64) -> Result<Option<Bytes>, TierError> {
+        let key = WalKey::Segment {
             domain: self.domain.clone(),
-            name: name.clone(),
-        };
-        let Some(got) = self.store.get(&key).await? else {
+            writer: writer.to_vec(),
+            seq,
+        }
+        .render()
+        .map_err(StoreError::from)?;
+        let Some(got) = self.store.backend().get(&key).await? else {
             return Ok(None);
         };
-        let record = decode_ref_record(&got.value).map_err(StoreError::from)?;
-        Ok(Some((record, got.etag)))
+        Ok(Some(got.value))
     }
 
-    async fn create_ref(
+    async fn append_wal(
         &self,
-        name: &RefName,
-        record: &RefRecord,
+        writer: &[u8],
+        seq: u64,
+        segment: Bytes,
     ) -> Result<CreateOutcome, TierError> {
-        let key = StoreKey::Ref {
+        if !self.store.mode().allows(terrane_store::StoreOp::Create) {
+            return Err(TierError::Store(StoreError::ReadOnly));
+        }
+        let key = WalKey::Segment {
             domain: self.domain.clone(),
-            name: name.clone(),
-        };
-        let encoded = encode_ref_record(record).map_err(StoreError::from)?;
-        Ok(self.store.create(&key, Bytes::from(encoded)).await?)
+            writer: writer.to_vec(),
+            seq,
+        }
+        .render()
+        .map_err(StoreError::from)?;
+        Ok(self.store.backend().create(&key, segment).await?)
     }
 
-    async fn swap_ref(
-        &self,
-        name: &RefName,
-        expected_etag: &str,
-        record: &RefRecord,
-    ) -> Result<SwapOutcome, TierError> {
-        let key = StoreKey::Ref {
-            domain: self.domain.clone(),
-            name: name.clone(),
-        };
-        let encoded = encode_ref_record(record).map_err(StoreError::from)?;
-        Ok(self
-            .store
-            .swap(&key, expected_etag, Bytes::from(encoded))
-            .await?)
+    async fn list_catalog_manifests(&self) -> Result<Vec<String>, TierError> {
+        let prefix = ListPrefix::Manifests(self.domain.clone())
+            .prefix()
+            .map_err(StoreError::from)?;
+        let entries = self.store.list_prefix(&prefix).await?;
+        Ok(entries.into_iter().map(|e| e.key).collect())
     }
 }
 
@@ -767,13 +766,24 @@ impl<H: HomeStore> TieredReader<H> {
         self.home.has(ids).await
     }
 
-    /// Reads a ref record directly from the home store, bypassing all cache tiers.
+    /// Reads a WAL segment `(writer, seq)` directly from the home store,
+    /// bypassing all cache tiers (`Terrane.Tiers.readWal`).
     ///
     /// # Errors
     ///
     /// Returns [`TierError`] if the home store fails.
-    pub async fn get_ref(&self, name: &RefName) -> Result<Option<(RefRecord, String)>, TierError> {
-        self.home.get_ref(name).await
+    pub async fn read_wal(&self, writer: &[u8], seq: u64) -> Result<Option<Bytes>, TierError> {
+        self.home.read_wal(writer, seq).await
+    }
+
+    /// Lists canonical L1 manifest keys directly from the home store, bypassing
+    /// all cache tiers (`Terrane.Tiers.resolveCatalog`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TierError`] if the home store fails.
+    pub async fn list_catalog_manifests(&self) -> Result<Vec<String>, TierError> {
+        self.home.list_catalog_manifests().await
     }
 }
 
@@ -819,31 +829,20 @@ impl<H: HomeStore> TieredWriter<H> {
         Ok(id)
     }
 
-    /// Creates a ref strictly at the home store (bypassing all cache tiers).
+    /// Appends an immutable WAL segment `(writer, seq)` strictly at the home
+    /// store with create-if-absent semantics, never touching cache tiers
+    /// (`Terrane.Tiers.appendWal`).
     ///
     /// # Errors
     ///
     /// Returns [`TierError`] if the home store fails.
-    pub async fn create_ref(
+    pub async fn append_wal(
         &self,
-        name: &RefName,
-        record: &RefRecord,
+        writer: &[u8],
+        seq: u64,
+        segment: Bytes,
     ) -> Result<CreateOutcome, TierError> {
-        self.home.create_ref(name, record).await
-    }
-
-    /// Compare-and-swaps a ref strictly at the home store (bypassing all cache tiers).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TierError`] if the home store fails.
-    pub async fn swap_ref(
-        &self,
-        name: &RefName,
-        expected_etag: &str,
-        record: &RefRecord,
-    ) -> Result<SwapOutcome, TierError> {
-        self.home.swap_ref(name, expected_etag, record).await
+        self.home.append_wal(writer, seq, segment).await
     }
 }
 
@@ -851,13 +850,12 @@ impl<H: HomeStore> TieredWriter<H> {
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use terrane_core::refs::RefTarget;
-
     use super::*;
 
     struct MockHome {
         blobs: Mutex<BTreeMap<Digest, Bytes>>,
-        refs: Mutex<BTreeMap<RefName, (RefRecord, u64)>>,
+        wals: Mutex<BTreeMap<(Vec<u8>, u64), Bytes>>,
+        manifests: Mutex<Vec<String>>,
         accept_writes: AtomicBool,
     }
 
@@ -865,7 +863,8 @@ mod tests {
         fn new(accept_writes: bool) -> Self {
             Self {
                 blobs: Mutex::new(BTreeMap::new()),
-                refs: Mutex::new(BTreeMap::new()),
+                wals: Mutex::new(BTreeMap::new()),
+                manifests: Mutex::new(Vec::new()),
                 accept_writes: AtomicBool::new(accept_writes),
             }
         }
@@ -896,53 +895,41 @@ mod tests {
             Ok(ids.iter().map(|id| guard.contains_key(id)).collect())
         }
 
-        async fn get_ref(&self, name: &RefName) -> Result<Option<(RefRecord, String)>, TierError> {
+        async fn read_wal(&self, writer: &[u8], seq: u64) -> Result<Option<Bytes>, TierError> {
             Ok(self
-                .refs
+                .wals
                 .lock()
                 .ok()
-                .and_then(|m| m.get(name).map(|(r, tag)| (r.clone(), tag.to_string()))))
+                .and_then(|m| m.get(&(writer.to_vec(), seq)).cloned()))
         }
 
-        async fn create_ref(
+        async fn append_wal(
             &self,
-            name: &RefName,
-            record: &RefRecord,
+            writer: &[u8],
+            seq: u64,
+            segment: Bytes,
         ) -> Result<CreateOutcome, TierError> {
-            let mut guard = self.refs.lock().map_err(|_| TierError::HomeUnavailable {
+            if !self.accept_writes.load(Ordering::SeqCst) {
+                return Err(TierError::HomeUnavailable {
+                    message: "home offline".to_owned(),
+                });
+            }
+            let mut guard = self.wals.lock().map_err(|_| TierError::HomeUnavailable {
                 message: "lock poisoned".to_owned(),
             })?;
-            if guard.contains_key(name) {
+            let key = (writer.to_vec(), seq);
+            if guard.contains_key(&key) {
                 return Ok(CreateOutcome::Taken);
             }
-            guard.insert(name.clone(), (record.clone(), 1));
+            guard.insert(key, segment);
             Ok(CreateOutcome::Created {
                 etag: "1".to_owned(),
                 store_now: 100,
             })
         }
 
-        async fn swap_ref(
-            &self,
-            name: &RefName,
-            expected_etag: &str,
-            record: &RefRecord,
-        ) -> Result<SwapOutcome, TierError> {
-            let mut guard = self.refs.lock().map_err(|_| TierError::HomeUnavailable {
-                message: "lock poisoned".to_owned(),
-            })?;
-            let Some((_, cur_tag)) = guard.get(name) else {
-                return Ok(SwapOutcome::Mismatch);
-            };
-            if cur_tag.to_string() != expected_etag {
-                return Ok(SwapOutcome::Mismatch);
-            }
-            let next_tag = cur_tag + 1;
-            guard.insert(name.clone(), (record.clone(), next_tag));
-            Ok(SwapOutcome::Swapped {
-                etag: next_tag.to_string(),
-                store_now: 101,
-            })
+        async fn list_catalog_manifests(&self) -> Result<Vec<String>, TierError> {
+            Ok(self.manifests.lock().map(|m| m.clone()).unwrap_or_default())
         }
     }
 
@@ -1016,30 +1003,27 @@ mod tests {
         };
         assert_eq!(has_res, vec![false]);
 
-        // Enable home writes -> write succeeds and refs work home-only.
+        // Enable home writes -> write succeeds and WAL ops work home-only.
         home.accept_writes.store(true, Ordering::SeqCst);
         let Ok(written_id) = writer.put(Kind::Chunk, data.clone()).await else {
             panic!("write");
         };
         assert_eq!(written_id, id);
 
-        let Ok(ref_name) = RefName::parse("heads/main") else {
-            panic!("ref");
-        };
-        let rec = RefRecord {
-            target: RefTarget::Commit(id),
-            seq: 1,
-            epoch: 0,
-            retired: Vec::new(),
-        };
+        let wal_payload = Bytes::from_static(b"wal-segment-1");
         assert!(matches!(
-            writer.create_ref(&ref_name, &rec).await,
+            writer.append_wal(b"writer-a", 1, wal_payload.clone()).await,
             Ok(CreateOutcome::Created { .. })
         ));
-        let Ok(Some((loaded, _))) = reader.get_ref(&ref_name).await else {
-            panic!("get_ref");
+        // Duplicate create-if-absent returns Taken.
+        assert!(matches!(
+            writer.append_wal(b"writer-a", 1, wal_payload.clone()).await,
+            Ok(CreateOutcome::Taken)
+        ));
+        let Ok(Some(loaded)) = reader.read_wal(b"writer-a", 1).await else {
+            panic!("read_wal");
         };
-        assert_eq!(loaded, rec);
+        assert_eq!(loaded, wal_payload);
     }
 
     #[tokio::test]
@@ -1171,39 +1155,27 @@ mod tests {
             Some(Some(chunk))
         );
 
-        // Ref operations work directly against PackHomeStore.
-        let Ok(ref_name) = RefName::parse("heads/main") else {
-            panic!("ref");
-        };
-        let rec1 = RefRecord {
-            target: RefTarget::Commit(chunk_id),
-            seq: 1,
-            epoch: 0,
-            retired: Vec::new(),
-        };
-        let Ok(CreateOutcome::Created { etag, .. }) =
-            public_home.create_ref(&ref_name, &rec1).await
-        else {
-            panic!("create_ref");
-        };
-        let rec2 = RefRecord {
-            target: RefTarget::Commit(chunk_id),
-            seq: 2,
-            epoch: 0,
-            retired: Vec::new(),
-        };
+        // Home-only WAL & catalog manifest operations work directly against PackHomeStore.
+        let wal_payload = Bytes::from_static(b"wal-seg-001");
         assert!(matches!(
-            public_home.swap_ref(&ref_name, &etag, &rec2).await,
-            Ok(SwapOutcome::Swapped { .. })
+            public_home
+                .append_wal(b"writer-a", 1, wal_payload.clone())
+                .await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+        assert!(matches!(
+            public_home
+                .append_wal(b"writer-a", 1, wal_payload.clone())
+                .await,
+            Ok(CreateOutcome::Taken)
         ));
         assert_eq!(
-            public_home
-                .get_ref(&ref_name)
-                .await
-                .ok()
-                .flatten()
-                .map(|(r, _)| r),
-            Some(rec2)
+            public_home.read_wal(b"writer-a", 1).await.ok().flatten(),
+            Some(wal_payload)
+        );
+        assert_eq!(
+            public_home.list_catalog_manifests().await.ok(),
+            Some(Vec::new())
         );
     }
 

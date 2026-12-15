@@ -1,0 +1,55 @@
+{
+  "a": [
+    {
+      "attestedAt": 100,
+      "content": "c1",
+      "key": "z",
+      "labels": [
+        {
+          "key": "stage",
+          "value": "prod"
+        }
+      ],
+      "ns": "a",
+      "variant": "v1"
+    },
+    {
+      "attestedAt": 105,
+      "content": "c2",
+      "key": "a",
+      "labels": [
+        {
+          "key": "stage",
+          "value": "canary"
+        }
+      ],
+      "ns": "a-",
+      "variant": "v2"
+    }
+  ],
+  "b": [
+    {
+      "attestedAt": 110,
+      "content": "c3",
+      "key": "z",
+      "labels": [
+        {
+          "key": "stage",
+          "value": "prod"
+        },
+        {
+          "key": "noise",
+          "value": "x"
+        }
+      ],
+      "ns": "a",
+      "variant": "v3"
+    }
+  ],
+  "indexedLabelKeys": [
+    "stage"
+  ],
+  "op": "merge",
+  "queryKey": "z",
+  "queryNs": "a"
+}

@@ -38,10 +38,9 @@
   }
  ],
  "timing": {
-  "window": 21600,
-  "grace": 3600,
-  "delay": 21600,
-  "skew": 300,
-  "listLag": 3600
+  "writerTtl": 3600,
+  "readerTtl": 3600,
+  "listLag": 3600,
+  "grace": 7200
  }
 }

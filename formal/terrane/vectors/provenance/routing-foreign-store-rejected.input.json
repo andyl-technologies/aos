@@ -1,0 +1,33 @@
+{
+  "op": "routing",
+  "domain": "public",
+  "now": 1000,
+  "freshness": "monotonic",
+  "foreignStore": true,
+  "queryNs": "nix",
+  "queryKey": "pkg-1",
+  "tiers": [
+    {
+      "name": "ci",
+      "priority": 10,
+      "requiredLabels": [
+        {"scope": "origin", "key": "builder", "value": "hydra"}
+      ],
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false
+    }
+  ],
+  "variants": [
+    {
+      "ns": "nix",
+      "key": "pkg-1",
+      "variant": "v1",
+      "content": "c1",
+      "metadata": "m1",
+      "attestedAt": 900,
+      "labels": [
+        {"scope": "origin", "key": "builder", "value": "hydra"}
+      ]
+    }
+  ]
+}

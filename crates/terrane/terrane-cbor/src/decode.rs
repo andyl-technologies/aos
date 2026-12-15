@@ -7,8 +7,16 @@
 use crate::error::CborError;
 use crate::value::CborValue;
 
+/// Maximum CBOR nesting depth accepted by [`decode`], matching
+/// `Terrane.Cbor.maxCborDepth`.
+///
+/// Scalars (`Uint`, `Bytes`, `Text`) and empty containers (`Array([])`,
+/// `Map([])`) have depth `1`; each enclosing non-empty `Array` or `Map` adds
+/// `1`.
+pub const MAX_CBOR_DEPTH: usize = 32;
+
 /// Default maximum container nesting depth accepted by [`decode`].
-pub const DEFAULT_MAX_DEPTH: usize = 64;
+pub const DEFAULT_MAX_DEPTH: usize = MAX_CBOR_DEPTH;
 
 /// Maximum initial element capacity pre-allocated for a single container.
 ///
@@ -16,6 +24,7 @@ pub const DEFAULT_MAX_DEPTH: usize = 64;
 /// cannot trigger large speculative allocations even within a large input.
 const MAX_INITIAL_CAPACITY: usize = 1024;
 
+#[derive(Debug)]
 struct Cursor<'a> {
     input: &'a [u8],
     offset: usize,
@@ -124,22 +133,395 @@ pub fn decode(input: &[u8]) -> Result<CborValue, CborError> {
     decode_with_max_depth(input, DEFAULT_MAX_DEPTH)
 }
 
-/// Decodes one canonical CBOR value with an explicit maximum container nesting depth.
+/// Decodes one canonical CBOR value with an explicit maximum nesting depth.
 ///
-/// A `max_depth` of `0` allows only scalar items (`Uint`, `Bytes`, `Text`).
-/// Each enclosing `Array` or `Map` consumes one level of depth.
+/// Depth follows `Terrane.Cbor.Value.depth`: scalars (`Uint`, `Bytes`, `Text`)
+/// and empty containers have depth `1`, and each enclosing non-empty `Array` or
+/// `Map` adds `1`. A `max_depth` of `0` rejects all inputs.
 ///
 /// # Errors
 ///
-/// Returns a [`CborError`] on any canonicality violation, truncation, trailing
-/// byte, or nesting deeper than `max_depth`.
+/// Returns a [`CborError`] on any canonicality violation, invalid UTF-8 in a
+/// text string, truncation, trailing byte, or nesting deeper than `max_depth`.
 pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<CborValue, CborError> {
     let mut cursor = Cursor::new(input);
-    let mut frames: Vec<Frame> = Vec::new();
+    let root = decode_one_from_cursor(&mut cursor, max_depth)?;
+    let trailing = cursor.remaining();
+    if trailing != 0 {
+        return Err(CborError::TrailingBytes {
+            remaining: trailing,
+        });
+    }
+    Ok(root)
+}
 
-    let root = 'outer: loop {
-        // When the top frame is a map waiting for its next entry key, read and
-        // validate that key before decoding the entry's value.
+#[derive(Debug, Clone, Copy)]
+enum StreamFrame {
+    Array {
+        remaining: usize,
+    },
+    Map {
+        remaining: usize,
+        expecting_key: bool,
+        last_key: Option<u64>,
+    },
+}
+
+/// Zero-AST streaming canonical CBOR decoder borrowing byte and UTF-8 text
+/// slices directly from the input buffer.
+///
+/// Enforces the exact same canonicality, shortest-head, strictly ascending
+/// uint map key, RFC 8949 UTF-8, container bounds, and `max_depth` rules as
+/// [`decode_with_max_depth`] without allocating intermediate [`CborValue`]
+/// trees or heap frame stacks.
+#[derive(Debug)]
+pub struct Decoder<'a> {
+    cursor: Cursor<'a>,
+    max_depth: usize,
+    depth: usize,
+    root_done: bool,
+    frames: [StreamFrame; MAX_CBOR_DEPTH],
+}
+
+impl<'a> Decoder<'a> {
+    /// Creates a streaming decoder over `input` with [`MAX_CBOR_DEPTH`].
+    #[must_use]
+    pub fn new(input: &'a [u8]) -> Self {
+        Self::with_max_depth(input, MAX_CBOR_DEPTH)
+    }
+
+    /// Creates a streaming decoder over `input` with an explicit maximum
+    /// nesting depth (capped at [`MAX_CBOR_DEPTH`]).
+    #[must_use]
+    pub fn with_max_depth(input: &'a [u8], max_depth: usize) -> Self {
+        Self {
+            cursor: Cursor::new(input),
+            max_depth: max_depth.min(MAX_CBOR_DEPTH),
+            depth: 0,
+            root_done: false,
+            frames: [StreamFrame::Array { remaining: 0 }; MAX_CBOR_DEPTH],
+        }
+    }
+
+    /// Returns the number of unread bytes remaining in the input slice.
+    #[must_use]
+    pub fn remaining(&self) -> usize {
+        self.cursor.remaining()
+    }
+
+    /// Peeks the 3-bit major type of the next CBOR item without consuming it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CborError::UnexpectedEof`] if no bytes remain.
+    pub fn peek_major(&self) -> Result<u8, CborError> {
+        let lead = *self
+            .cursor
+            .input
+            .get(self.cursor.offset)
+            .ok_or(CborError::UnexpectedEof)?;
+        Ok(lead >> 5)
+    }
+
+    fn prepare_value(&self) -> Result<(), CborError> {
+        if self.max_depth == 0 || self.depth >= self.max_depth {
+            return Err(CborError::DepthLimitExceeded {
+                max_depth: self.max_depth,
+            });
+        }
+        if self.depth == 0 && self.root_done {
+            return Err(CborError::TrailingBytes {
+                remaining: self.cursor.remaining(),
+            });
+        }
+        if self.depth > 0
+            && let StreamFrame::Map {
+                expecting_key: true,
+                ..
+            } = self.frames[self.depth - 1]
+        {
+            return Err(CborError::UnexpectedEof);
+        }
+        Ok(())
+    }
+
+    fn complete_value(&mut self) {
+        while self.depth > 0 {
+            let top = &mut self.frames[self.depth - 1];
+            match top {
+                StreamFrame::Array { remaining } => {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        self.depth -= 1;
+                    } else {
+                        return;
+                    }
+                }
+                StreamFrame::Map {
+                    remaining,
+                    expecting_key,
+                    ..
+                } => {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        self.depth -= 1;
+                    } else {
+                        *expecting_key = true;
+                        return;
+                    }
+                }
+            }
+        }
+        self.root_done = true;
+    }
+
+    fn check_major(expected: u8, actual: u8) -> Result<(), CborError> {
+        if actual == expected {
+            Ok(())
+        } else if matches!(actual, 0 | 2 | 3 | 4 | 5) {
+            Err(CborError::UnexpectedMajorType { expected, actual })
+        } else {
+            Err(CborError::UnsupportedMajorType { major: actual })
+        }
+    }
+
+    /// Reads one canonical major-type-0 unsigned integer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CborError`] on EOF, non-canonical head, depth overflow, or
+    /// mismatched/unsupported major type.
+    pub fn read_uint(&mut self) -> Result<u64, CborError> {
+        self.prepare_value()?;
+        let (major, argument) = self.cursor.read_head()?;
+        Self::check_major(0, major)?;
+        self.complete_value();
+        Ok(argument)
+    }
+
+    /// Reads one canonical major-type-2 byte string as a zero-copy borrowed slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CborError`] on EOF, non-canonical head, length exceeding input,
+    /// depth overflow, or mismatched/unsupported major type.
+    pub fn read_bytes_borrowed(&mut self) -> Result<&'a [u8], CborError> {
+        self.prepare_value()?;
+        let (major, argument) = self.cursor.read_head()?;
+        Self::check_major(2, major)?;
+        let remaining = self.cursor.remaining();
+        let len = usize::try_from(argument).map_err(|_| CborError::LengthExceedsInput {
+            declared: argument,
+            remaining,
+        })?;
+        if len > remaining {
+            return Err(CborError::LengthExceedsInput {
+                declared: argument,
+                remaining,
+            });
+        }
+        let slice = self.cursor.read_exact(len)?;
+        self.complete_value();
+        Ok(slice)
+    }
+
+    /// Reads one canonical major-type-3 UTF-8 text string as a zero-copy borrowed `&str`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CborError::InvalidUtf8`] if the payload is not valid UTF-8, or
+    /// another [`CborError`] on EOF, non-canonical head, bounds violation, or
+    /// mismatched/unsupported major type.
+    pub fn read_text_borrowed(&mut self) -> Result<&'a str, CborError> {
+        self.prepare_value()?;
+        let (major, argument) = self.cursor.read_head()?;
+        Self::check_major(3, major)?;
+        let remaining = self.cursor.remaining();
+        let len = usize::try_from(argument).map_err(|_| CborError::LengthExceedsInput {
+            declared: argument,
+            remaining,
+        })?;
+        if len > remaining {
+            return Err(CborError::LengthExceedsInput {
+                declared: argument,
+                remaining,
+            });
+        }
+        let slice = self.cursor.read_exact(len)?;
+        let text = std::str::from_utf8(slice).map_err(|_| CborError::InvalidUtf8)?;
+        self.complete_value();
+        Ok(text)
+    }
+
+    /// Reads one canonical major-type-4 array header and returns its item count.
+    ///
+    /// Non-empty arrays push a frame onto the inline depth stack so callers
+    /// must read exactly `count` items before finishing the enclosing container.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CborError`] on EOF, non-canonical head, length exceeding input,
+    /// depth limit violation, or mismatched/unsupported major type.
+    pub fn read_array_len(&mut self) -> Result<usize, CborError> {
+        self.prepare_value()?;
+        let (major, argument) = self.cursor.read_head()?;
+        Self::check_major(4, major)?;
+        let remaining = self.cursor.remaining();
+        let count = usize::try_from(argument).map_err(|_| CborError::LengthExceedsInput {
+            declared: argument,
+            remaining,
+        })?;
+        if count == 0 {
+            self.complete_value();
+            return Ok(0);
+        }
+        if self.depth + 1 >= self.max_depth {
+            return Err(CborError::DepthLimitExceeded {
+                max_depth: self.max_depth,
+            });
+        }
+        if count > remaining {
+            return Err(CborError::LengthExceedsInput {
+                declared: argument,
+                remaining,
+            });
+        }
+        self.frames[self.depth] = StreamFrame::Array { remaining: count };
+        self.depth += 1;
+        Ok(count)
+    }
+
+    /// Reads one canonical major-type-5 map header and returns its entry count.
+    ///
+    /// Non-empty maps push a frame onto the inline depth stack; callers must
+    /// alternate [`Self::read_map_key`] and one value read for each of the
+    /// `count` entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CborError`] on EOF, non-canonical head, length exceeding input,
+    /// depth limit violation, or mismatched/unsupported major type.
+    pub fn read_map_len(&mut self) -> Result<usize, CborError> {
+        self.prepare_value()?;
+        let (major, argument) = self.cursor.read_head()?;
+        Self::check_major(5, major)?;
+        let remaining = self.cursor.remaining();
+        let count = usize::try_from(argument).map_err(|_| CborError::LengthExceedsInput {
+            declared: argument,
+            remaining,
+        })?;
+        if count == 0 {
+            self.complete_value();
+            return Ok(0);
+        }
+        if self.depth + 1 >= self.max_depth {
+            return Err(CborError::DepthLimitExceeded {
+                max_depth: self.max_depth,
+            });
+        }
+        if count > remaining / 2 {
+            return Err(CborError::LengthExceedsInput {
+                declared: argument,
+                remaining,
+            });
+        }
+        self.frames[self.depth] = StreamFrame::Map {
+            remaining: count,
+            expecting_key: true,
+            last_key: None,
+        };
+        self.depth += 1;
+        Ok(count)
+    }
+
+    /// Reads the next strictly ascending uint key inside the active map frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CborError::NonUintMapKey`] if the key is not major type 0,
+    /// [`CborError::NonAscendingMapKey`] if the key is not strictly greater
+    /// than the preceding key, or [`CborError::UnexpectedEof`] if not inside a
+    /// map awaiting a key.
+    pub fn read_map_key(&mut self) -> Result<u64, CborError> {
+        if self.depth == 0 {
+            return Err(CborError::UnexpectedEof);
+        }
+        let StreamFrame::Map {
+            expecting_key,
+            last_key,
+            ..
+        } = &mut self.frames[self.depth - 1]
+        else {
+            return Err(CborError::UnexpectedEof);
+        };
+        if !*expecting_key {
+            return Err(CborError::UnexpectedEof);
+        }
+        let (major, key) = self.cursor.read_head()?;
+        if major != 0 {
+            return Err(CborError::NonUintMapKey { major });
+        }
+        if let Some(prev) = *last_key
+            && key <= prev
+        {
+            return Err(CborError::NonAscendingMapKey {
+                previous: prev,
+                current: key,
+            });
+        }
+        *last_key = Some(key);
+        *expecting_key = false;
+        Ok(key)
+    }
+
+    /// Decodes one complete nested [`CborValue`] at the current stream position
+    /// while respecting the remaining nesting depth budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CborError`] on any canonicality, UTF-8, bounds, or depth error.
+    pub fn read_value(&mut self) -> Result<CborValue, CborError> {
+        self.prepare_value()?;
+        let sub_max = self.max_depth - self.depth;
+        let value = decode_one_from_cursor(&mut self.cursor, sub_max)?;
+        self.complete_value();
+        Ok(value)
+    }
+
+    /// Verifies that the root item and all nested containers have completed and
+    /// zero trailing bytes remain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CborError::UnexpectedEof`] if the root item or any open
+    /// container was not fully read, or [`CborError::TrailingBytes`] if
+    /// unconsumed bytes remain.
+    pub fn finish(self) -> Result<(), CborError> {
+        if !self.root_done || self.depth != 0 {
+            return Err(CborError::UnexpectedEof);
+        }
+        let trailing = self.cursor.remaining();
+        if trailing != 0 {
+            return Err(CborError::TrailingBytes {
+                remaining: trailing,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn decode_one_from_cursor(
+    cursor: &mut Cursor<'_>,
+    max_depth: usize,
+) -> Result<CborValue, CborError> {
+    if max_depth == 0 {
+        return Err(CborError::DepthLimitExceeded { max_depth });
+    }
+    let mut frames: Vec<Frame> = Vec::new();
+    'outer: loop {
+        if frames.len() >= max_depth {
+            return Err(CborError::DepthLimitExceeded { max_depth });
+        }
         if let Some(Frame::Map {
             pending_key,
             last_key,
@@ -164,7 +546,6 @@ pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<CborValue
         }
 
         let (major, argument) = cursor.read_head()?;
-
         let completed = match major {
             0 => Some(CborValue::Uint(argument)),
             2 | 3 => {
@@ -179,32 +560,35 @@ pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<CborValue
                         remaining,
                     });
                 }
-                let payload = cursor.read_exact(len)?.to_vec();
+                let slice = cursor.read_exact(len)?;
                 if major == 2 {
-                    Some(CborValue::Bytes(payload))
+                    Some(CborValue::Bytes(slice.to_vec()))
                 } else {
-                    Some(CborValue::Text(payload))
+                    if std::str::from_utf8(slice).is_err() {
+                        return Err(CborError::InvalidUtf8);
+                    }
+                    Some(CborValue::Text(slice.to_vec()))
                 }
             }
             4 => {
-                if frames.len() >= max_depth {
-                    return Err(CborError::DepthLimitExceeded { max_depth });
-                }
                 let remaining = cursor.remaining();
                 let count =
                     usize::try_from(argument).map_err(|_| CborError::LengthExceedsInput {
                         declared: argument,
                         remaining,
                     })?;
-                if count > remaining {
-                    return Err(CborError::LengthExceedsInput {
-                        declared: argument,
-                        remaining,
-                    });
-                }
                 if count == 0 {
                     Some(CborValue::Array(Vec::new()))
                 } else {
+                    if frames.len() + 1 >= max_depth {
+                        return Err(CborError::DepthLimitExceeded { max_depth });
+                    }
+                    if count > remaining {
+                        return Err(CborError::LengthExceedsInput {
+                            declared: argument,
+                            remaining,
+                        });
+                    }
                     frames.push(Frame::Array {
                         remaining: count,
                         items: Vec::with_capacity(count.min(MAX_INITIAL_CAPACITY)),
@@ -213,25 +597,24 @@ pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<CborValue
                 }
             }
             5 => {
-                if frames.len() >= max_depth {
-                    return Err(CborError::DepthLimitExceeded { max_depth });
-                }
                 let remaining = cursor.remaining();
                 let count =
                     usize::try_from(argument).map_err(|_| CborError::LengthExceedsInput {
                         declared: argument,
                         remaining,
                     })?;
-                // Every map entry requires at least one key byte and one value byte.
-                if count > remaining / 2 {
-                    return Err(CborError::LengthExceedsInput {
-                        declared: argument,
-                        remaining,
-                    });
-                }
                 if count == 0 {
                     Some(CborValue::Map(Vec::new()))
                 } else {
+                    if frames.len() + 1 >= max_depth {
+                        return Err(CborError::DepthLimitExceeded { max_depth });
+                    }
+                    if count > remaining / 2 {
+                        return Err(CborError::LengthExceedsInput {
+                            declared: argument,
+                            remaining,
+                        });
+                    }
                     frames.push(Frame::Map {
                         remaining: count,
                         entries: Vec::with_capacity(count.min(MAX_INITIAL_CAPACITY)),
@@ -248,12 +631,10 @@ pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<CborValue
             continue;
         };
 
-        // Attach the completed value to enclosing frames, popping any that finish.
         loop {
             let Some(frame) = frames.pop() else {
-                break 'outer value;
+                break 'outer Ok(value);
             };
-
             match frame {
                 Frame::Array {
                     mut remaining,
@@ -291,16 +672,7 @@ pub fn decode_with_max_depth(input: &[u8], max_depth: usize) -> Result<CborValue
                 }
             }
         }
-    };
-
-    let trailing = cursor.remaining();
-    if trailing != 0 {
-        return Err(CborError::TrailingBytes {
-            remaining: trailing,
-        });
     }
-
-    Ok(root)
 }
 
 #[cfg(test)]
@@ -322,7 +694,7 @@ mod tests {
             CborValue::Uint(4_294_967_296),
             CborValue::Uint(u64::MAX),
             CborValue::Bytes(vec![0xDE, 0xAD]),
-            CborValue::Text(vec![0xFF, 0xFE]),
+            CborValue::text_from_str("terrane"),
             CborValue::Map(vec![
                 (0, CborValue::Array(vec![])),
                 (24, CborValue::Map(vec![])),
@@ -340,27 +712,66 @@ mod tests {
 
     #[test]
     fn rejects_depth_limit() {
-        // 64 nested arrays containing uint 0: depth 64 succeeds, depth 63 fails.
-        let mut bytes = vec![0x81; DEFAULT_MAX_DEPTH];
-        bytes.push(0x00);
+        // 31 nested arrays containing uint 0 has Value.depth == 32 == MAX_CBOR_DEPTH.
+        let mut at_limit = vec![0x81; MAX_CBOR_DEPTH - 1];
+        at_limit.push(0x00);
 
-        assert!(decode(&bytes).is_ok());
+        let Ok(decoded) = decode(&at_limit) else {
+            panic!("depth 32 must decode");
+        };
+        assert_eq!(decoded.depth(), MAX_CBOR_DEPTH);
+        assert!(decoded.is_well_formed());
+        assert_eq!(encode(&decoded), Ok(at_limit.clone()));
+
         assert_eq!(
-            decode_with_max_depth(&bytes, DEFAULT_MAX_DEPTH - 1),
+            decode_with_max_depth(&at_limit, MAX_CBOR_DEPTH - 1),
             Err(CborError::DepthLimitExceeded {
-                max_depth: DEFAULT_MAX_DEPTH - 1
+                max_depth: MAX_CBOR_DEPTH - 1
             })
         );
 
-        // 65 nested arrays fails default limit without stack overflow.
-        let mut too_deep = vec![0x81; DEFAULT_MAX_DEPTH + 1];
+        // 32 nested arrays containing uint 0 has Value.depth == 33 > MAX_CBOR_DEPTH.
+        let mut too_deep = vec![0x81; MAX_CBOR_DEPTH];
         too_deep.push(0x00);
         assert_eq!(
             decode(&too_deep),
             Err(CborError::DepthLimitExceeded {
-                max_depth: DEFAULT_MAX_DEPTH
+                max_depth: MAX_CBOR_DEPTH
             })
         );
+
+        // Empty array nested 31 times has depth 32; 32 times has depth 33.
+        let mut empty_at_limit = vec![0x81; MAX_CBOR_DEPTH - 1];
+        empty_at_limit.push(0x80);
+        let Ok(empty_decoded) = decode(&empty_at_limit) else {
+            panic!("empty array at depth 32 must decode");
+        };
+        assert_eq!(empty_decoded.depth(), MAX_CBOR_DEPTH);
+
+        let mut empty_too_deep = vec![0x81; MAX_CBOR_DEPTH];
+        empty_too_deep.push(0x80);
+        assert_eq!(
+            decode(&empty_too_deep),
+            Err(CborError::DepthLimitExceeded {
+                max_depth: MAX_CBOR_DEPTH
+            })
+        );
+
+        // max_depth 0 rejects even scalars.
+        assert_eq!(
+            decode_with_max_depth(&[0x00], 0),
+            Err(CborError::DepthLimitExceeded { max_depth: 0 })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_utf8_text() {
+        // Major 3, length 2, bytes 0xFF 0xFE.
+        assert_eq!(decode(&[0x62, 0xFF, 0xFE]), Err(CborError::InvalidUtf8));
+
+        let invalid = CborValue::Text(vec![0xFF, 0xFE]);
+        assert!(!invalid.is_well_formed());
+        assert_eq!(encode(&invalid), Err(CborError::InvalidUtf8));
     }
 
     #[test]
@@ -466,5 +877,59 @@ mod tests {
             panic!("encodes");
         };
         assert_eq!(enc.into_bytes(), expected);
+    }
+
+    #[test]
+    fn streaming_decoder_matches_canonical_rules() {
+        let mut enc = Encoder::new();
+        enc.write_array_header(3);
+        enc.write_uint(42);
+        enc.write_bytes(&[0xDE, 0xAD]);
+        enc.write_map_header(2);
+        enc.write_uint(0);
+        enc.write_text("ok");
+        enc.write_uint(5);
+        enc.write_array_header(0);
+        let wire = enc.into_bytes();
+
+        let mut dec = Decoder::new(&wire);
+        assert_eq!(dec.read_array_len(), Ok(3));
+        assert_eq!(dec.read_uint(), Ok(42));
+        assert_eq!(dec.read_bytes_borrowed(), Ok([0xDE, 0xAD].as_slice()));
+        assert_eq!(dec.read_map_len(), Ok(2));
+        assert_eq!(dec.read_map_key(), Ok(0));
+        assert_eq!(dec.read_text_borrowed(), Ok("ok"));
+        assert_eq!(dec.read_map_key(), Ok(5));
+        assert_eq!(dec.read_array_len(), Ok(0));
+        assert_eq!(dec.finish(), Ok(()));
+
+        // Rejects non-ascending map key and invalid UTF-8 and depth limit.
+        let mut bad_map = Decoder::new(&[0xA2, 0x02, 0x00, 0x01, 0x00]);
+        assert_eq!(bad_map.read_map_len(), Ok(2));
+        assert_eq!(bad_map.read_map_key(), Ok(2));
+        assert_eq!(bad_map.read_uint(), Ok(0));
+        assert_eq!(
+            bad_map.read_map_key(),
+            Err(CborError::NonAscendingMapKey {
+                previous: 2,
+                current: 1,
+            })
+        );
+
+        let mut bad_utf8 = Decoder::new(&[0x62, 0xFF, 0xFE]);
+        assert_eq!(bad_utf8.read_text_borrowed(), Err(CborError::InvalidUtf8));
+
+        let mut too_deep_bytes = vec![0x81; MAX_CBOR_DEPTH];
+        too_deep_bytes.push(0x00);
+        let mut too_deep = Decoder::new(&too_deep_bytes);
+        for _ in 0..(MAX_CBOR_DEPTH - 1) {
+            assert_eq!(too_deep.read_array_len(), Ok(1));
+        }
+        assert_eq!(
+            too_deep.read_array_len(),
+            Err(CborError::DepthLimitExceeded {
+                max_depth: MAX_CBOR_DEPTH,
+            })
+        );
     }
 }

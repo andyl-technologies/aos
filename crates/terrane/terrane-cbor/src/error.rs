@@ -74,4 +74,13 @@ pub enum CborError {
     /// A [`crate::CborValue::Text`] payload was not valid UTF-8, or was not a text value.
     #[error("CBOR value is not valid UTF-8 text")]
     InvalidUtf8,
+
+    /// A streaming decoder expected one valid CBOR major type but encountered another.
+    #[error("unexpected CBOR major type: expected {expected}, found {actual}")]
+    UnexpectedMajorType {
+        /// Expected CBOR major type.
+        expected: u8,
+        /// Actual CBOR major type encountered.
+        actual: u8,
+    },
 }

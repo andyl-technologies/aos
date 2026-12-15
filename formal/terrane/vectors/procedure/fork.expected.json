@@ -1,10 +1,23 @@
-{"effects":
- [{"site": "home", "ref": "heads/main", "do": "readRef"},
-  {"site": "home", "ref": "heads/pr/7", "do": "readRef"},
-  {"site": "home",
-   "ref": "heads/pr/7",
-   "new": "c2",
-   "expect": null,
-   "do": "swapRef",
-   "descends": false},
-  {"site": "home", "ref": "heads/pr/7", "do": "writeLog"}]}
+{
+  "effects": [
+    {
+      "do": "readRef",
+      "ref": "heads/main",
+      "site": "home"
+    },
+    {
+      "do": "readRef",
+      "ref": "heads/pr/7",
+      "site": "home"
+    },
+    {
+      "do": "appendWal",
+      "op": {
+        "advance": "c2",
+        "parents": []
+      },
+      "ref": "heads/pr/7",
+      "site": "home"
+    }
+  ]
+}

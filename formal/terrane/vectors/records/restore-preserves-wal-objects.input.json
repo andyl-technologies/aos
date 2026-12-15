@@ -1,0 +1,37 @@
+{
+  "restore": {
+    "fresh": "f0e0d0c0b0a090807060504030201000",
+    "bucket": [
+      {
+        "key": "STORE",
+        "hex": "8250000102030405060708090a0b0c0d0e0f01"
+      },
+      {
+        "key": "gc/lease",
+        "hex": "8450000102030405060708090a0b0c0d0e0f6467632d31071903e8"
+      },
+      {
+        "key": "gc/trash-wal/public/writer-1/caf7bb38a73aff2e9fb72ada06eec2018b5c4657f7073b7c376ae907bafd870f-0102030405060708090a0b0c0d0e0f10",
+        "hex": "8207190190"
+      },
+      {
+        "key": "public/leases/compact",
+        "hex": "a10102"
+      },
+      {
+        "key": "public/wal/writer-1/00000000000000000001.wal",
+        "hex": "deadbeef"
+      },
+      {
+        "key": "public/wal/writer-1/packs/ca/caf7bb38a73aff2e9fb72ada06eec2018b5c4657f7073b7c376ae907bafd870f-0102030405060708090a0b0c0d0e0f10.pack",
+        "hex": "cafebabe"
+      }
+    ],
+    "holding": {
+      "store": "000102030405060708090a0b0c0d0e0f",
+      "holder": "gc-1",
+      "epoch": 7
+    },
+    "now": 900
+  }
+}

@@ -11,13 +11,13 @@ bytes.workspace = true
 ed25519-dalek.workspace = true
 serde_json.workspace = true
 terrane-authz.workspace = true
+terrane-catalog.workspace = true
 terrane-cbor.workspace = true
 terrane-config.workspace = true
 terrane-core.workspace = true
 terrane-format.workspace = true
 terrane-pack = { path = "../terrane-pack" }
 terrane-store.workspace = true
-terrane-wire.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true

@@ -1,0 +1,18 @@
+{
+  "status": 200,
+  "remembered": [
+    {
+      "timestamp": 100,
+      "nonce": "twp-1"
+    }
+  ],
+  "outcome": "ok",
+  "effects": [],
+  "detail": null,
+  "bytes": null,
+  "body": {
+    "range": null,
+    "pack": "blake3:19994ef9fb4ef943873d21b3686a61681b05e04e97d29292f7c60cd5f43464b5",
+    "domain": "public"
+  }
+}
