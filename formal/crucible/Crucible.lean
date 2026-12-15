@@ -21,6 +21,7 @@ import Crucible.Crypto.Blake3
 import Crucible.Crypto.Sha256
 import Crucible.Crypto.StableHasher
 import Crucible.DebugGateway
+import Crucible.Device.AcceleratorExec
 import Crucible.Device.Block
 import Crucible.Device.BlockExec
 import Crucible.Device.IoCore
@@ -28,6 +29,7 @@ import Crucible.Device.NetLink
 import Crucible.Device.NetLinkExec
 import Crucible.Device.Ninep
 import Crucible.Device.NinepExec
+import Crucible.Engine.ClosedWorld
 import Crucible.Engine.FaultSignal.Binding2PC
 import Crucible.Engine.FaultSignal.Catalog
 import Crucible.Engine.FaultSignal.Evaluator
@@ -354,6 +356,16 @@ privilege and license boundaries.
   and 56-byte `CRUCIOP1` + 24-byte x86 port-I/O transcript codecs, `skip`/`replay`/
   `resultCorrupt` transforms, `CRUCIBLE_FAULT_ACTIVE_INSTRUCTION` TB-split chaining
   prohibition, and weakened `chainTbPastArmedPc_misses_transform`.
+* `Crucible.Device.AcceleratorExec` — bit-exact 4,736-byte `AcceleratorEntry`
+  wire codec, `"crucible.accelerator-entry.v1\0"` and
+  `"crucible.accelerator-job.v1\0"` BLAKE3 digests, deterministic integer-only
+  GPU/TPU/FPGA host servicer, all four `accelerator.*` fault effects, and
+  weakened `allowBothEccAndTransform_violates_exclusivity`.
+* `Crucible.Engine.ClosedWorld` — unified closed-world executable specification
+  above guest instruction execution composing all 71 canonical effects across
+  10 subsystems, dual `.event` / `.faultBoundary` resolution, inline
+  `SignalEvaluator`, live 4 KiB RAM Merkle verification, `ClosedWorldInv`, and
+  verified `Bisection.bisect` divergence localization.
 * `Crucible.Crypto.StableHasher` — exact 4-lane SplitMix64 `StableHasher` and
   `MaterialHash` matching `crucible-determinism` and `crucible-engine`.
 * `Crucible.Codec.Jcs` — RFC 8785 (JCS) integer-only canonical JSON serializer

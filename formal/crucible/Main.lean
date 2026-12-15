@@ -1,3 +1,4 @@
+import Reference.Accelerator
 import Reference.Authority
 import Reference.Campaign
 import Reference.Control
@@ -50,6 +51,7 @@ Lean theorems are proved about.
 | `Reference.RamPaging` | Paused-only RAM paging & `MemoryBudgetPermit`, `"ram-paging"` oracle | `Crucible.Vm.RamPaging` |
 | `Reference.Devices` | Deterministic `IoCore`, `Block`, `Ninep`, `NetLink` | `Crucible.Device.*` |
 | `Reference.DeviceExec` | Byte-exact `NetLinkExec`, `BlockExec`, `NinepExec` device reference engines | `Crucible.Device.*Exec` |
+| `Reference.Accelerator` | Bit-exact 4,736 B `AcceleratorEntry` codec, GPU/TPU/FPGA servicer, `ClosedWorld` 71-effect composition & dual-resolution replay, `"accelerator"` oracle | `Crucible.Device.AcceleratorExec`, `Crucible.Engine.ClosedWorld` |
 | `Reference.ProtocolRam` | `FaultArena`, CNP/1 & `PeerCredPolicy`, RAM `DirtyTracker`/Merkle, `"cnp-session"` oracle | `Crucible.Protocol.*`, `Crucible.Ram` |
 | `Reference.Scheduler` | Horizon, concurrent confluence, admission, held stop, 8 MiB Run Journal | `Crucible.Engine.Scheduler.*` |
 | `Reference.Topology` | Dynamic `TopologyEpoch` transitions, route validity, frame queueing | `Crucible.Engine.Topology` |
@@ -77,8 +79,9 @@ open Reference
 def commands : List Command :=
   Core.commands ++ CryptoCodecs.commands ++ NodeContract.commands ++ Shmem.commands ++
     RrBoundary.commands ++ RrClock.commands ++ CpuFaultSlices.commands ++ VmLifecycle.commands ++
-    RamPaging.commands ++ Devices.commands ++ DeviceExec.commands ++ ProtocolRam.commands ++
-    Scheduler.commands ++ Topology.commands ++ FaultAdaptersAbi.commands ++ FaultEngine.commands ++
+    RamPaging.commands ++ Devices.commands ++ DeviceExec.commands ++ Accelerator.commands ++
+    ProtocolRam.commands ++ Scheduler.commands ++ Topology.commands ++
+    FaultAdaptersAbi.commands ++ FaultEngine.commands ++
     FaultSignal.commands ++ SignalEval.commands ++ Triggers.commands ++
     TemporalGraph.commands ++ Store.commands ++ Authority.commands ++ Campaign.commands ++
     Control.commands ++ Workload.commands ++ WorldReducer.commands ++ DiffRun.commands ++
@@ -87,10 +90,11 @@ def commands : List Command :=
 /-- Every stateful oracle model exposed by `serve` and `check-trace`. -/
 def oracles : List Protocol.OracleModel :=
   [NodeContract.oracleModel, Shmem.oracleModel, RrBoundary.oracleModel, RrClock.rrClockOracle,
-   CpuFaultSlices.cpuFaultSlicesOracle, RamPaging.oracleModel, VmLifecycle.hotForkOracleModel,
-   ProtocolRam.cnpOracleModel, Scheduler.oracleModel, FaultEngine.faultEngineOracle,
-   FaultSignal.oracleModel, Triggers.oracleModel, TemporalGraph.oracleModel, Store.oracleModel,
-   Authority.oracleModel, Campaign.oracleModel, Control.oracleModel, Workload.oracleModel]
+   CpuFaultSlices.cpuFaultSlicesOracle, Accelerator.acceleratorOracle, RamPaging.oracleModel,
+   VmLifecycle.hotForkOracleModel, ProtocolRam.cnpOracleModel, Scheduler.oracleModel,
+   FaultEngine.faultEngineOracle, FaultSignal.oracleModel, Triggers.oracleModel,
+   TemporalGraph.oracleModel, Store.oracleModel, Authority.oracleModel, Campaign.oracleModel,
+   Control.oracleModel, Workload.oracleModel]
 
 def main (args : List String) : IO UInt32 :=
   match args with

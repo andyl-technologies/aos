@@ -3,28 +3,28 @@
 This page tracks end-to-end conformance between the Lean 4 formal specification
 in [`formal/crucible/`](../../../formal/crucible/lakefile.toml) (see
 [Formal model](formal-model.md)) and the Rust/QEMU Crucible implementation
-across the complete **M0–M13** stack (Parts 1–4G).
+across the entire closed-world stack above guest CPU instruction execution.
 
-- **Specification scope**: 83 Lean 4 modules, 37,611 audited `Crucible`
+- **Specification scope**: 94 Lean 4 modules, 48,523 audited `Crucible`
   declarations (`#audit_crucible_axioms` passing, zero `sorry`,
-  `autoImplicit = false`, `warningAsError = true`), 797 public theorems, 38
-  offline vector suites (340 cases total), 15 stateful
+  `autoImplicit = false`, `warningAsError = true`), 1,058 public theorems, 49
+  offline vector suites (449 cases total), 19 stateful
   `crucible.formal-oracle.v1` live oracle backends, and 2 closed-world
-  differential CLI verifiers (`crucible-model diff-run` and
-  `crucible-model diff-campaign`).
+  differential CLI verifiers (`crucible-model diff-run` with
+  `--resolution event|fault-boundary` and `crucible-model diff-campaign`).
 - **Open P0 conformance gaps**: **0**.
 
-## Crate-to-Lean-module conformance matrix (M0–M13)
+## Crate-to-Lean-module conformance matrix
 
 Every Crucible crate, program boundary, executable codec/reducer, and vector
 file is mapped to the Lean 4 modules that specify its invariants and the live
 oracle or differential CLI drivers that verify its runtime traces and artifacts.
 
-| Milestone | Crate / component | Lean 4 modules | Vector files (cases) | Live oracle / differential CLI |
+| Area | Crate / component | Lean 4 modules | Vector files (cases) | Live oracle / differential CLI |
 | --- | --- | --- | --- | --- |
 | M0 | `crucible-determinism` | `Crucible.Core.Time`, `Crucible.Core.Rng`, `Crucible.Core.Order`, `Crucible.Core.Digest`, `Crucible.Core.Trace`, `Crucible.Core.Relation`, `Crucible.Core.Machine` | `time-grid.json` (8), `rng-domain.json` (7), `order-key.json` (3), `trace-profile.json` (6) | All oracles validate trace coverage via `Crucible.Core.Trace` |
 | M0 | `crucible-node-format`, `crucible-node-transport` | `Crucible.NodeContract`, `Crucible.Protocol.Cnp` | `node-contract.json` (5), `cnp.json` (3) | `node-contract`, `cnp-session` |
-| M0–M13 | Nine-program boundary (`crucible` suite) | `Crucible.Programs` | `programs.json` (1) | Verified by `tests/formal/default.nix` tree check (83 modules, 38 commands) |
+| Suite boundary | Nine-program boundary (`crucible` suite) | `Crucible.Programs` | `programs.json` (1) | Verified by `tests/formal/default.nix` tree check (94 modules, 49 commands) |
 | M1 | `crucible-qemu-shmem`, `crucible-qemu-protocol` | `Crucible.Protocol.Shmem`, `Crucible.Protocol.SpscRing`, `Crucible.Protocol.Control`, `Crucible.Protocol.FaultArena` | `shmem.json` (5), `spsc-ring.json` (3), `control-lifecycle.json` (3), `fault-arena.json` (2) | `shmem-rr` |
 | M1 | `qemu-crucible` (GPL patch), `crucible-qemu-plugin` | `Crucible.Vm.RrBoundary`, `Crucible.Vm.Registration`, `Crucible.Vm.IdlePlan`, `Crucible.Vm.Checkpoint`, `Crucible.Vm.HotFork` | `rr-boundary.json` (3), `vm-lifecycle.json` (15) | `rr-boundary`, `hot-fork` |
 | M1 | `crucible-engine` (scheduler spine) | `Crucible.Engine.Scheduler.Horizon`, `Crucible.Engine.Scheduler.Concurrent`, `Crucible.Engine.Scheduler.Admission`, `Crucible.Engine.Scheduler.HeldStop`, `Crucible.Engine.Scheduler.RunJournal` | `scheduler.json` (11) | `scheduler` |
@@ -46,8 +46,12 @@ oracle or differential CLI drivers that verify its runtime traces and artifacts.
 | M9 (Part 4C) | `crucible-engine` (complete exact-rational Signal DAG & 3D spatial evaluator) | `Crucible.Engine.FaultSignal.Values`, `Crucible.Engine.FaultSignal.Spatial`, `Crucible.Engine.FaultSignal.SourcesAndPure`, `Crucible.Engine.FaultSignal.Stateful` | `signal-eval.json` (24) | Closed-world catalog exhaustiveness (21 sources, 36 pure ops, 9 stateful ops, 12 value types) and 3D spatial atmospheric-fade differential tests |
 | M10 (Part 4D) | `crucible-engine`, `crucible-qemu-shmem` (71-effect fault adapters & QEMU Fault ABI v1) | `Crucible.Engine.FaultSignal.Catalog`, `Crucible.Engine.FaultSignal.NetworkAdapter`, `Crucible.Engine.FaultSignal.StorageAdapter`, `Crucible.Protocol.FaultCommandAbi` | `fault-adapters-abi.json` (25) | Closed 71-effect catalog lock (31 network + 20 storage/9p + 20 node), `x86_64`/`aarch64` ABI wire-size & BLAKE3 payload authentication conformance |
 | M11 (Part 4E) | `crucible-engine` (authoritative `WorldReducer`, 17-condition triggers, `CRUCIBLE-ELOGSEG` v6 & `RunJournal`) | `Crucible.Engine.Trigger.ConditionsExec`, `Crucible.Engine.Scheduler.EventCodec`, `Crucible.Engine.Scheduler.WorldReducer` | `world-reducer.json` (22) | Closed 56-kind `EVENT_KIND_CATALOG` v8 BLAKE3 digest lock, 17-`Condition` binary/CBOR codec lock, and live `WorldReducer` differential replay |
-| M12 (Part 4F) | `crucible-daemon`, `crucible-engine` (10-part `StateRootV0` & closed-world `crucible.guest-tape.v1`) | `Crucible.Engine.StateRootV0` | `state-root-diff-run.json` (16) | Direct CLI `crucible-model diff-run` (`--verify-every-quantum`, `--verify-checkpoints`, `--bisect`) with M5 binary-search divergence bisection |
+| M12 (Part 4F) & Quantum Tape Closure | `crucible-daemon`, `crucible-engine` (10-part `StateRootV0` & closed-world `crucible.guest-tape.v1` hydration) | `Crucible.Engine.StateRootV0` | `state-root-diff-run.json` (20) | Direct CLI `crucible-model diff-run` (`--verify-every-quantum`, `--verify-checkpoints`, `--bisect`, `--resolution event\|fault-boundary`) |
 | M13 (Part 4G) | `crucible-campaign`, `crucible-store`, `crucible-daemon` (campaign DAG & content-store closure verifier) | `Crucible.Campaign.Exec`, `Crucible.Store.Exec` | `diff-campaign.json` (22) | Direct CLI `crucible-model diff-campaign <MANIFEST_OR_DIR \| ->` verifying JSON bundles and live `objects/` + `refs/` store directories |
+| SHA-256, `CRUC*` Codecs & QEMU Fault Engine | `crucible-qemu-shmem`, `crucible-qemu-host`, `qemu-crucible`, `crucible-qemu-plugin` | `Crucible.Crypto.Sha256`, `Crucible.Protocol.NodeFaultCodec`, `Crucible.Vm.FaultEngine` | `crypto-sha256.json` (9), `node-fault-codec.json` (32), `fault-engine.json` (7) | `fault-engine` live oracle (`fault_signal`) and bit-exact SHA-256 / `CRUC*` / 6-manifest Rust differential tests |
+| Multi-vCPU RR, Preemption, IPIs & Virtual Clocks | `crucible-qemu-protocol`, `crucible-qemu-shmem`, `crucible-qemu-host`, `qemu-crucible`, `crucible-qemu-plugin` | `Crucible.Vm.RrMachine`, `Crucible.Vm.ClockModel` | `rr-machine.json` (6), `clock-model.json` (4) | `rr-clock` live oracle (`shmem_rr`, `fault_signal`) and IPI / mailbox / clock-transform Rust conformance tests |
+| Fault-Interacting CPU & Memory Slices | `crucible-qemu-shmem`, `crucible-qemu-host`, `qemu-crucible`, `crucible-qemu-plugin`, `crucible-engine` | `Crucible.Cpu.MemoryFaultBus`, `Crucible.Cpu.RegisterFile`, `Crucible.Cpu.InterruptModel`, `Crucible.Cpu.InstructionBoundary` | `memory-fault-bus.json` (5), `register-file.json` (6), `interrupt-model.json` (7), `instruction-boundary.json` (9) | `cpu-fault-slices` live oracle (`fault_signal`, `shmem_rr`) and bit-exact `CRUCREG1`/`CRUCEEV1`/`CRUCIEV1`/`CRUCIOP1`/Merkle Rust conformance tests |
+| Co-Simulated Accelerator & Closed-World Composition | `crucible-qemu-shmem`, `crucible-qemu-host`, `crucible-engine`, `crucible-daemon`, `crucible-cli` | `Crucible.Device.AcceleratorExec`, `Crucible.Engine.ClosedWorld` | `accelerator-exec.json` (12), `closed-world.json` (8) | `accelerator` live oracle (`fault_signal`), `crucible-model diff-run --resolution event\|fault-boundary`, and `crucible --formal-resolution event\|fault-boundary` |
 
 `crucible-test-support` is test-only harness infrastructure that consumes the
 vector suites and live oracle protocol rather than owning production invariants.
@@ -114,19 +118,31 @@ skipped counterexample case is accounted for below:
 | `control.json` | `counterexample_allow_second_lease_breaks_exclusivity` | `allowSecondLease_breaks_exclusivity` | Production `DebugControllerHolderRegistry` admits at most one active lease per session |
 | `control.json` | `counterexample_allow_mutating_gdb_packet_corrupts_readonly` | `allowMutatingGdbPacket_corrupts_readonly` | Production `ReadOnlyGdbFilter` rejects all non-allowlisted packets fail-closed |
 | `debug-gateway.json` | `counterexample_partial_swap_exposes_inconsistent_backend` | `partialSwap_exposes_inconsistent_backend` | Production `DebugGateway` requires verification and clean boundary before commit |
+| `fault-engine.json` | `weakened_allow_cancel_while_applying` | `allowCancelWhileApplying_cancels_active_apply` | Production QEMU fault engine forbids canceling commands in `.applying` state |
+| `fault-engine.json` | `weakened_order_by_arrival_diverges` | `orderByArrivalNotCanonicalKey_diverges` | Production QEMU fault engine dispatches same-boundary commands in canonical `BoundaryOrderKey` order |
+| `fault-engine.json` | `weakened_snapshot_mid_apply` | `snapshotMidApply_captures_partial_state` | Production QEMU fault engine forbids VMState snapshots while any command is `.applying` |
+| `rr-machine.json` | `weakened_clamp_out_of_window_preemption` | `clampOutOfWindowPreemption_violates_auth_window` | Production preemption mailbox fails closed on out-of-window targets instead of clamping |
+| `rr-machine.json` | `weakened_exceed_strict_cap_service_ratio` | `exceedStrictCapServiceRatio_violates_cap` | Production `strict_cap` CPU service discipline enforces exact rational capacity budgets |
+| `clock-model.json` | `weakened_skip_monotonic_clamp` | `skipMonotonicClamp_regresses_clock` | Production `clamp_monotonic` clock policy never returns backward readings |
+| `memory-fault-bus.json` | `weakened_partial_batch_commit` | `partialBatchCommit_corrupts_atomicity` | Production `AllOrNothing` `memory.mutation` batches roll back completely on any read-only or invalid action |
+| `register-file.json` | `weakened_mutate_read_only_bit` | `mutateReadOnlyBit_violates_manifest` | Production architectural register file strictly enforces the manifest 4-way bit partition |
+| `interrupt-model.json` | `weakened_drop_level_without_repend` | `dropLevelWithoutRepend_loses_level_irq` | Production interrupt pipeline keeps asserted level-triggered lines pending after a drop |
+| `instruction-boundary.json` | `weakened_chain_tb_past_armed_pc` | `chainTbPastArmedPc_misses_transform` | Production TCG translation forbids `goto_tb` chaining across armed instruction-fault PCs |
+| `accelerator-exec.json` | `weakened_allow_both_ecc_and_transform` | `allowBothEccAndTransform_violates_exclusivity` | Production `accelerator.memory_event` validation enforces strict ECC-vs-transform mutual exclusivity |
 
 ## Spec-vs-code conformance ledger
 
-Three production Rust defects were uncovered directly by Lean-vs-Rust
-differential conformance suites across M5, M9, and M11; all three were fixed in
-the corresponding milestone and locked by regression vectors:
+Four production Rust defects were uncovered directly by Lean-vs-Rust
+differential conformance suites; all four were fixed and locked by regression
+vectors:
 
-| ID | Milestone | Component | Severity | Finding & resolution | Status |
+| ID | Area | Component | Severity | Finding & resolution | Status |
 | --- | --- | --- | --- | --- | --- |
-| `CONF-M5-01` | M5 | `crucible-engine` (`model/fault_signal/evaluator/math/arithmetic.rs`) | P0 | Replaying the M5 `fault-signal.json` exact-rational DAG conformance vector uncovered that `ratio_from_i128` passed unreduced `(numerator, denominator)` pairs directly to `ExactRatio::new`, rejecting valid unreduced intermediate sums/products (such as `3/2 + 1/4 = 14/8` before reduction to `7/4`). Fixed in M5 by reducing `(numerator, denominator)` by `gcd_u128` inside `ratio_from_i128` before `i64` bounds checking and `ExactRatio::new` construction. | **Closed** |
-| `CONF-M9-01` | M9 | `crucible-engine` (`model/fault_signal/evaluator/math/waveforms.rs`, `spatial_and_stateful.rs`) | P0 | Differential conformance testing of the M9 `signal-eval.json` suite uncovered that opportunity-operation filtering in waveform and stateful signal operators compared `FaultOperation::as_str()` (`snake_case`) directly against signal identifiers (`kebab-case`), making opportunity-keyed filters unsatisfiable whenever operation names contained underscores/hyphens. Fixed in M9 by adding canonical `operation_matches_signal_id` normalization across `waveforms.rs` and `spatial_and_stateful.rs`. | **Closed** |
-| `CONF-M11-01` | M11 | `crucible-engine` (`scheduler/event_codec/segment.rs`) | P0 | Closed-world `CRUCIBLE-ELOGSEG` v6 conformance testing in `formal_world_reducer_conformance.rs` uncovered that `decode_scheduler_event_log_segment` accepted arbitrary non-catalog `EventKind` strings and mismatched causal/observational event-class tags during binary segment decoding. Fixed in M11 by hardening `decode_scheduler_event_log_segment` against the closed 56-kind `EVENT_KIND_CATALOG` v8 to fail closed on any unknown `EventKind` or class mismatch. | **Closed** |
-| `CONF-M0-M13` | M0–M13 | All Crucible crates (`crucible-determinism` through `crucible-campaign`, `crucible-store`, `crucible-daemon`, and `crucible-qemu-debug-gateway`) | — | All 83 Lean modules compile with `autoImplicit = false`, `warningAsError = true`, zero `sorry`, `#audit_crucible_axioms` passing (37,611 declarations, 797 public theorems), `Crucible.Programs` tree check 100% matching (83 modules / 38 commands), 340/340 conformance vectors passing, all 15 `crucible.formal-oracle.v1` live oracles verified, and both `diff-run` and `diff-campaign` differential CLI checkers passing. | **Verified (0 open P0 gaps)** |
+| `CONF-M5-01` | M5 | `crucible-engine` (`model/fault_signal/evaluator/math/arithmetic.rs`) | P0 | Replaying the M5 `fault-signal.json` exact-rational DAG conformance vector uncovered that `ratio_from_i128` passed unreduced `(numerator, denominator)` pairs directly to `ExactRatio::new`, rejecting valid unreduced intermediate sums/products (such as `3/2 + 1/4 = 14/8` before reduction to `7/4`). Fixed by reducing `(numerator, denominator)` by `gcd_u128` inside `ratio_from_i128` before `i64` bounds checking and `ExactRatio::new` construction. | **Closed** |
+| `CONF-M9-01` | M9 | `crucible-engine` (`model/fault_signal/evaluator/math/waveforms.rs`, `spatial_and_stateful.rs`) | P0 | Differential conformance testing of the M9 `signal-eval.json` suite uncovered that opportunity-operation filtering in waveform and stateful signal operators compared `FaultOperation::as_str()` (`snake_case`) directly against signal identifiers (`kebab-case`), making opportunity-keyed filters unsatisfiable whenever operation names contained underscores/hyphens. Fixed by adding canonical `operation_matches_signal_id` normalization across `waveforms.rs` and `spatial_and_stateful.rs`. | **Closed** |
+| `CONF-M11-01` | M11 | `crucible-engine` (`scheduler/event_codec/segment.rs`) | P0 | Closed-world `CRUCIBLE-ELOGSEG` v6 conformance testing in `formal_world_reducer_conformance.rs` uncovered that `decode_scheduler_event_log_segment` accepted arbitrary non-catalog `EventKind` strings and mismatched causal/observational event-class tags during binary segment decoding. Fixed by hardening `decode_scheduler_event_log_segment` against the closed 56-kind `EVENT_KIND_CATALOG` v8 to fail closed on any unknown `EventKind` or class mismatch. | **Closed** |
+| `CONF-FAULT-TERMINAL-01` | SHA-256, `CRUC*` Codecs & QEMU Fault Engine | `crucible-qemu-shmem` (`shmem/fault_terminal_evidence.rs`) | P0 | Differential codec conformance against `Crucible.Protocol.NodeFaultCodec` (`node-fault-codec.json`) uncovered that `FaultTerminalEvidenceV1::decode` did not reject invalid 8-byte magic headers (neither `CRUCQFL1` nor `CRUCLIM1`), failing open on corrupted terminal evidence records. Fixed by checking `Self::has_magic(bytes)` inside `FaultTerminalEvidenceV1::decode` and returning `Err(FaultAbiError::CapabilityInvariant)` on mismatch. | **Closed** |
+| `CONF-CLOSED-WORLD` | Full stack above guest instruction execution | All Crucible crates (`crucible-determinism` through `crucible-campaign`, `crucible-store`, `crucible-daemon`, `crucible-qemu-shmem`, `crucible-qemu-protocol`, `crucible-qemu-host`, `crucible-cli`, and `crucible-qemu-debug-gateway`) | — | All 94 Lean modules compile with `autoImplicit = false`, `warningAsError = true`, zero `sorry`, `#audit_crucible_axioms` passing (48,523 declarations, 1,058 public theorems), `Crucible.Programs` tree check 100% matching (94 modules / 49 commands), 449/449 conformance vectors passing, all 19 `crucible.formal-oracle.v1` live oracles verified, and both `diff-run` (`--resolution event\|fault-boundary`) and `diff-campaign` differential CLI checkers passing. | **Verified (0 open P0 gaps)** |
 
 ## Verification commands
 
@@ -134,11 +150,11 @@ the corresponding milestone and locked by regression vectors:
 # Build the Lean 4 formal library, run #audit_crucible_axioms, and link crucible-model:
 cd formal/crucible && lake build
 
-# Replay all 38 vector suites (340 cases):
+# Replay all 49 vector suites (449 cases):
 .lake/build/bin/crucible-model replay vectors
 
-# Run closed-world single-run differential tape verification:
-.lake/build/bin/crucible-model diff-run --verify-checkpoints <TAPE_FILE | ->
+# Run closed-world single-run differential tape verification (event or fault-boundary resolution):
+.lake/build/bin/crucible-model diff-run --verify-checkpoints --resolution fault-boundary <TAPE_FILE | ->
 
 # Run campaign DAG & content-store closure verification (JSON bundle or live store directory):
 .lake/build/bin/crucible-model diff-campaign <MANIFEST_OR_DIR | ->

@@ -170,7 +170,7 @@ private def parseRatio (j : Json) : Except String ExactRatio := do
 private def ratioJson (r : ExactRatio) : Json :=
   Json.mkObj [("numerator", Json.num r.numerator), ("denominator", Json.num r.denominator)]
 
-private partial def parseSignalValue (j : Json) : Except String SignalValue := do
+partial def parseSignalValue (j : Json) : Except String SignalValue := do
   let ty ← field String j "type"
   let val ← j.getObjVal? "value"
   match ty with
@@ -427,7 +427,7 @@ private def parseChoice (j : Json) (fallback : Option SignalChoiceContext := non
     | none => fallback.bind (·.transitionSequence)
   return { scenarioSeed := seed, consumer, opportunity, transitionSequence }
 
-private def parseBoundarySnapshot (j : Json) : Except String SignalBoundarySnapshot := do
+def parseBoundarySnapshot (j : Json) : Except String SignalBoundarySnapshot := do
   let entries ← (items j "telemetry").mapM fun e => do
     let key : TelemetryKey := {
       adapter := ← field String e "adapter"
@@ -567,7 +567,7 @@ private def parseSamplerArtifact (j : Json) : Except String (String × InverseCd
     }
   return (content, { content, distribution, points })
 
-private def parseArtifacts (j : Json) : Except String SignalArtifactBundle := do
+def parseArtifacts (j : Json) : Except String SignalArtifactBundle := do
   match j.getObjVal? "artifacts" with
   | .error _ | .ok .null => return {}
   | .ok aj =>
@@ -925,7 +925,7 @@ private def parseStatefulSpec (j : Json) : Except String StatefulSignalSpec := d
       (fieldOr String p "overflow" "error")
   | other => throw s!"unknown StatefulSignalSpec kind '{other}'"
 
-private def parseSignalNode (j : Json) : Except String SignalNode := do
+def parseSignalNode (j : Json) : Except String SignalNode := do
   let id ← field String j "id"
   let domain ← parseDomain (fieldOr String j "domain" "virtual_time")
   let output ← parseShape (← j.getObjVal? "output")

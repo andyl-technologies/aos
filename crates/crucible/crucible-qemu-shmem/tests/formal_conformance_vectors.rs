@@ -19,22 +19,34 @@ use std::time::Duration;
 
 use crucible_qemu_protocol::deterministic_ipi_delivery_icount;
 use crucible_qemu_shmem::{
-    ADVANCE_STOP_CONDITION_CEILING, ADVANCE_STOP_CONDITION_NEXT_AUTHENTICATED_IDLE,
-    AdvanceStopCondition, DEFAULT_FAULT_COMMAND_CAPACITY, DEFAULT_FAULT_PAYLOAD_BYTES,
-    DequeuedFaultCommand, DequeuedFaultResult, FAULT_ACCELERATOR_MANIFEST_MAGIC_V1,
-    FAULT_CAPABILITY_HASH_OFFSET, FAULT_CAPABILITY_KIND_OFFSET,
-    FAULT_CAPABILITY_MAXIMUM_PAYLOAD_OFFSET, FAULT_CAPABILITY_MAXIMUM_PENDING_OFFSET,
-    FAULT_CAPABILITY_PHASE_MASK_OFFSET, FAULT_CAPABILITY_REQUIRED_FEATURES_OFFSET,
-    FAULT_CAPABILITY_ROW_V1_BYTES, FAULT_CAPABILITY_SCOPE_OFFSET,
-    FAULT_CAPABILITY_SEMANTIC_VERSION_OFFSET, FAULT_CLOCK_MANIFEST_MAGIC_V2,
-    FAULT_COMMAND_ABI_MAJOR, FAULT_COMMAND_ABI_MAJOR_OFFSET, FAULT_COMMAND_ABI_MINOR,
-    FAULT_COMMAND_ABI_MINOR_OFFSET, FAULT_COMMAND_AUTHORIZATION_CEILING_OFFSET,
-    FAULT_COMMAND_BINDING_HASH_OFFSET, FAULT_COMMAND_FLAG_NONE, FAULT_COMMAND_FLAGS_OFFSET,
-    FAULT_COMMAND_HEADER_V1_BYTES, FAULT_COMMAND_KIND_OFFSET,
-    FAULT_COMMAND_OPPORTUNITY_HASH_OFFSET, FAULT_COMMAND_PAYLOAD_HASH_OFFSET,
-    FAULT_COMMAND_PAYLOAD_LENGTH_OFFSET, FAULT_COMMAND_PAYLOAD_OFFSET_OFFSET,
-    FAULT_COMMAND_PHASE_OFFSET, FAULT_COMMAND_PRECONDITION_HASH_OFFSET,
-    FAULT_COMMAND_RESERVED0_OFFSET, FAULT_COMMAND_RESERVED1_OFFSET, FAULT_COMMAND_SEMANTIC_VERSION,
+    ACCELERATOR_COMPLETION_RING_OFFSET, ACCELERATOR_ENTRY_ALIGN, ACCELERATOR_ENTRY_CLASS_OFFSET,
+    ACCELERATOR_ENTRY_DATA_BYTES, ACCELERATOR_ENTRY_DATA_LEN_OFFSET, ACCELERATOR_ENTRY_DATA_OFFSET,
+    ACCELERATOR_ENTRY_DEVICE_ID_OFFSET, ACCELERATOR_ENTRY_FLAG_CANCELLATION,
+    ACCELERATOR_ENTRY_FLAGS_OFFSET, ACCELERATOR_ENTRY_GENERATION_OFFSET,
+    ACCELERATOR_ENTRY_JOB_KIND_OFFSET, ACCELERATOR_ENTRY_OUTPUT_CAPACITY_OFFSET,
+    ACCELERATOR_ENTRY_PROTOCOL_VERSION_OFFSET, ACCELERATOR_ENTRY_QUEUE_ID_OFFSET,
+    ACCELERATOR_ENTRY_RESERVED_OFFSET, ACCELERATOR_ENTRY_SEQUENCE_OFFSET,
+    ACCELERATOR_ENTRY_SERVICE_UNITS_OFFSET, ACCELERATOR_ENTRY_SIZE,
+    ACCELERATOR_ENTRY_STATUS_OFFSET, ACCELERATOR_ENTRY_SUBMIT_ICOUNT_OFFSET,
+    ACCELERATOR_PROTOCOL_VERSION, ACCELERATOR_QUEUE_CAPACITY, ACCELERATOR_REQUEST_RING_OFFSET,
+    ACCELERATOR_RINGS_PER_VM, ACCELERATOR_STATUS_CANCELLED, ADVANCE_STOP_CONDITION_CEILING,
+    ADVANCE_STOP_CONDITION_NEXT_AUTHENTICATED_IDLE, AcceleratorClass, AcceleratorEntry,
+    AcceleratorEntryError, AcceleratorRingDirection, AdvanceStopCondition,
+    DEFAULT_FAULT_COMMAND_CAPACITY, DEFAULT_FAULT_PAYLOAD_BYTES, DequeuedFaultCommand,
+    DequeuedFaultResult, FAULT_ACCELERATOR_MANIFEST_MAGIC_V1, FAULT_CAPABILITY_HASH_OFFSET,
+    FAULT_CAPABILITY_KIND_OFFSET, FAULT_CAPABILITY_MAXIMUM_PAYLOAD_OFFSET,
+    FAULT_CAPABILITY_MAXIMUM_PENDING_OFFSET, FAULT_CAPABILITY_PHASE_MASK_OFFSET,
+    FAULT_CAPABILITY_REQUIRED_FEATURES_OFFSET, FAULT_CAPABILITY_ROW_V1_BYTES,
+    FAULT_CAPABILITY_SCOPE_OFFSET, FAULT_CAPABILITY_SEMANTIC_VERSION_OFFSET,
+    FAULT_CLOCK_MANIFEST_MAGIC_V2, FAULT_COMMAND_ABI_MAJOR, FAULT_COMMAND_ABI_MAJOR_OFFSET,
+    FAULT_COMMAND_ABI_MINOR, FAULT_COMMAND_ABI_MINOR_OFFSET,
+    FAULT_COMMAND_AUTHORIZATION_CEILING_OFFSET, FAULT_COMMAND_BINDING_HASH_OFFSET,
+    FAULT_COMMAND_FLAG_NONE, FAULT_COMMAND_FLAGS_OFFSET, FAULT_COMMAND_HEADER_V1_BYTES,
+    FAULT_COMMAND_KIND_OFFSET, FAULT_COMMAND_OPPORTUNITY_HASH_OFFSET,
+    FAULT_COMMAND_PAYLOAD_HASH_OFFSET, FAULT_COMMAND_PAYLOAD_LENGTH_OFFSET,
+    FAULT_COMMAND_PAYLOAD_OFFSET_OFFSET, FAULT_COMMAND_PHASE_OFFSET,
+    FAULT_COMMAND_PRECONDITION_HASH_OFFSET, FAULT_COMMAND_RESERVED0_OFFSET,
+    FAULT_COMMAND_RESERVED1_OFFSET, FAULT_COMMAND_SEMANTIC_VERSION,
     FAULT_COMMAND_SEMANTIC_VERSION_OFFSET, FAULT_COMMAND_SEQUENCE_OFFSET,
     FAULT_COMMAND_SLOT_HEADER_OFFSET, FAULT_COMMAND_SLOT_PAYLOAD_START_OFFSET,
     FAULT_COMMAND_SLOT_RESERVATION_END_OFFSET, FAULT_COMMAND_SLOT_RESERVATION_START_OFFSET,
@@ -97,12 +109,12 @@ use crucible_qemu_shmem::{
     NodeFaultOperationV1, NodeFaultPayloadV1, NodeFaultTargetKindV1, NodeSlot, NodeSlotError,
     PreemptionMailboxError, RingHeader, STATUS_DONE, STATUS_IDLE, STATUS_RUNNING,
     SchedulerPreemptionCommand, SchedulerPreemptionKind, SpscRingError, authorize_advance_ceiling,
-    decode_fault_capability_manifest, dequeue_fault_command, dequeue_fault_event,
-    dequeue_fault_result, encode_fault_capability_manifest, enqueue_fault_command,
-    enqueue_fault_event, enqueue_fault_result, fault_capability_manifest_digest,
-    fault_object_id_hash_v1, fault_register_cpu_model_digest_v1, generated_c_header,
-    memory_dirty_ranges_for_fragments, memory_dirty_ranges_sha256, memory_mapping_sha256,
-    memory_mutation_precondition_sha256, memory_ram_block_identity_sha256,
+    canonical_accelerator_job_material, decode_fault_capability_manifest, dequeue_fault_command,
+    dequeue_fault_event, dequeue_fault_result, encode_fault_capability_manifest,
+    enqueue_fault_command, enqueue_fault_event, enqueue_fault_result,
+    fault_capability_manifest_digest, fault_object_id_hash_v1, fault_register_cpu_model_digest_v1,
+    generated_c_header, memory_dirty_ranges_for_fragments, memory_dirty_ranges_sha256,
+    memory_mapping_sha256, memory_mutation_precondition_sha256, memory_ram_block_identity_sha256,
     memory_region_identity_sha256, memory_translation_sha256, node_fault_field,
 };
 use serde_json::{Value, json};
@@ -5882,6 +5894,835 @@ fn instruction_boundary_vectors_match_rust_cruciev1_and_cruciop1_bit_for_bit() -
     assert_eq!(
         skipped_counterexamples,
         WEAKENED_INSTRUCTION_BOUNDARY_VECTORS.len()
+    );
+    assert!(replayed > 0);
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 5: Co-simulated Accelerator 4,736 B ABI, durable codecs, CRUCNOD1
+// schemas, and Lean conformance vectors (`accelerator-exec.json`)
+// ---------------------------------------------------------------------------
+
+fn policy_json_bytes(json: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(NODE_FAULT_POLICY_JSON_MAGIC_V1.len() + json.len());
+    out.extend_from_slice(&NODE_FAULT_POLICY_JSON_MAGIC_V1);
+    out.extend_from_slice(json.as_bytes());
+    out
+}
+
+#[test]
+fn accelerator_entry_4736b_and_fault_invariants() -> TestResult {
+    // 1. Pin the 4,736 B 64-byte-aligned `AcceleratorEntry` cross-process wire layout.
+    assert_eq!(ACCELERATOR_ENTRY_SIZE, 4_736);
+    assert_eq!(ACCELERATOR_ENTRY_ALIGN, 64);
+    assert_eq!(ACCELERATOR_ENTRY_DATA_BYTES, 4_608);
+    assert_eq!(ACCELERATOR_PROTOCOL_VERSION, 1);
+    assert_eq!(ACCELERATOR_ENTRY_FLAG_CANCELLATION, 2);
+    assert_eq!(ACCELERATOR_STATUS_CANCELLED, 6);
+    assert_eq!(ACCELERATOR_QUEUE_CAPACITY, 128);
+    assert_eq!(ACCELERATOR_RINGS_PER_VM, 2);
+    assert_eq!(ACCELERATOR_REQUEST_RING_OFFSET, 0);
+    assert_eq!(ACCELERATOR_COMPLETION_RING_OFFSET, 1);
+    assert_eq!(AcceleratorRingDirection::Request.ring_index(0), Some(0));
+    assert_eq!(AcceleratorRingDirection::Completion.ring_index(0), Some(1));
+    assert_eq!(AcceleratorRingDirection::Request.ring_index(3), Some(6));
+    assert_eq!(AcceleratorRingDirection::Completion.ring_index(3), Some(7));
+
+    assert_eq!(ACCELERATOR_ENTRY_SEQUENCE_OFFSET, 0);
+    assert_eq!(ACCELERATOR_ENTRY_GENERATION_OFFSET, 8);
+    assert_eq!(ACCELERATOR_ENTRY_DEVICE_ID_OFFSET, 16);
+    assert_eq!(ACCELERATOR_ENTRY_CLASS_OFFSET, 48);
+    assert_eq!(ACCELERATOR_ENTRY_JOB_KIND_OFFSET, 50);
+    assert_eq!(ACCELERATOR_ENTRY_QUEUE_ID_OFFSET, 52);
+    assert_eq!(ACCELERATOR_ENTRY_STATUS_OFFSET, 54);
+    assert_eq!(ACCELERATOR_ENTRY_PROTOCOL_VERSION_OFFSET, 56);
+    assert_eq!(ACCELERATOR_ENTRY_FLAGS_OFFSET, 58);
+    assert_eq!(ACCELERATOR_ENTRY_DATA_LEN_OFFSET, 60);
+    assert_eq!(ACCELERATOR_ENTRY_SERVICE_UNITS_OFFSET, 64);
+    assert_eq!(ACCELERATOR_ENTRY_SUBMIT_ICOUNT_OFFSET, 72);
+    assert_eq!(ACCELERATOR_ENTRY_OUTPUT_CAPACITY_OFFSET, 80);
+    assert_eq!(ACCELERATOR_ENTRY_DATA_OFFSET, 84);
+    assert_eq!(ACCELERATOR_ENTRY_RESERVED_OFFSET, 4_692);
+    assert_eq!(
+        ACCELERATOR_ENTRY_SIZE - ACCELERATOR_ENTRY_RESERVED_OFFSET,
+        44
+    );
+
+    let c_header = generated_c_header();
+    assert!(c_header.contains("CRUCIBLE_SHMEM_ACCELERATOR_ENTRY_SIZE"));
+    assert!(c_header.contains("crucible_shmem_accelerator_entry"));
+
+    // 2. Pin `crucible.accelerator-entry.v1\0` durable encoding and fail-closed validation.
+    let device_id = fault_object_id_hash_v1("accelerator-0");
+    let request = AcceleratorEntry::new(
+        1,
+        2,
+        device_id,
+        AcceleratorClass::Gpu,
+        1,
+        0,
+        0,
+        false,
+        64,
+        1_024,
+        16,
+        b"VEC+",
+    )?;
+    assert!(!request.is_completion());
+    assert!(!request.is_cancellation());
+    let req_bytes = request.canonical_bytes()?;
+    assert!(req_bytes.starts_with(b"crucible.accelerator-entry.v1\0"));
+    assert_eq!(req_bytes.len(), 112 + 4);
+    assert_eq!(AcceleratorEntry::from_canonical_bytes(&req_bytes)?, request);
+
+    let completion = AcceleratorEntry::new(
+        1,
+        2,
+        device_id,
+        AcceleratorClass::Gpu,
+        1,
+        0,
+        0,
+        true,
+        64,
+        1_024,
+        16,
+        b"OUT!",
+    )?;
+    assert!(completion.is_completion());
+    assert!(!completion.is_cancellation());
+    let comp_bytes = completion.canonical_bytes()?;
+    assert_eq!(
+        AcceleratorEntry::from_canonical_bytes(&comp_bytes)?,
+        completion
+    );
+
+    // Negative controls on durable encoding and constructor invariants.
+    let mut bad_magic = req_bytes.clone();
+    bad_magic[0] = b'X';
+    assert_eq!(
+        AcceleratorEntry::from_canonical_bytes(&bad_magic),
+        Err(AcceleratorEntryError::CanonicalDecode)
+    );
+    let mut trailing = req_bytes.clone();
+    trailing.push(0);
+    assert_eq!(
+        AcceleratorEntry::from_canonical_bytes(&trailing),
+        Err(AcceleratorEntryError::CanonicalDecode)
+    );
+    assert_eq!(
+        AcceleratorEntry::from_canonical_bytes(&req_bytes[..req_bytes.len() - 1]),
+        Err(AcceleratorEntryError::CanonicalDecode)
+    );
+    assert_eq!(
+        AcceleratorEntry::new(
+            0,
+            1,
+            device_id,
+            AcceleratorClass::Gpu,
+            1,
+            0,
+            0,
+            false,
+            1,
+            0,
+            4,
+            &[]
+        ),
+        Err(AcceleratorEntryError::InvalidIdentity)
+    );
+    assert_eq!(
+        AcceleratorEntry::new(
+            1,
+            0,
+            device_id,
+            AcceleratorClass::Gpu,
+            1,
+            0,
+            0,
+            false,
+            1,
+            0,
+            4,
+            &[]
+        ),
+        Err(AcceleratorEntryError::InvalidIdentity)
+    );
+    assert_eq!(
+        AcceleratorEntry::new(
+            1,
+            1,
+            [0; 32],
+            AcceleratorClass::Gpu,
+            1,
+            0,
+            0,
+            false,
+            1,
+            0,
+            4,
+            &[]
+        ),
+        Err(AcceleratorEntryError::InvalidIdentity)
+    );
+    assert_eq!(
+        AcceleratorEntry::new(
+            1,
+            1,
+            device_id,
+            AcceleratorClass::Gpu,
+            1,
+            0,
+            1,
+            false,
+            1,
+            0,
+            4,
+            &[]
+        ),
+        Err(AcceleratorEntryError::InvalidJob)
+    );
+    assert_eq!(
+        AcceleratorEntry::new(
+            1,
+            1,
+            device_id,
+            AcceleratorClass::Gpu,
+            1,
+            0,
+            0,
+            true,
+            1,
+            0,
+            2,
+            b"LONG"
+        ),
+        Err(AcceleratorEntryError::InvalidJob)
+    );
+
+    // 3. Pin `crucible.accelerator-job.v1\0` canonical job identity material.
+    let job_material =
+        canonical_accelerator_job_material(AcceleratorClass::Tpu, 1, 0, 256, 32, b"MATMUL")?;
+    assert!(job_material.starts_with(b"crucible.accelerator-job.v1\0"));
+    assert_eq!(job_material.len(), 50 + 6);
+    assert_eq!(
+        canonical_accelerator_job_material(AcceleratorClass::Tpu, 0, 0, 256, 32, b"MATMUL"),
+        Err(AcceleratorEntryError::InvalidJob)
+    );
+    assert_eq!(
+        canonical_accelerator_job_material(AcceleratorClass::Tpu, 1, 0, 0, 32, b"MATMUL"),
+        Err(AcceleratorEntryError::InvalidJob)
+    );
+    assert_eq!(
+        canonical_accelerator_job_material(
+            AcceleratorClass::Tpu,
+            1,
+            0,
+            256,
+            u32::try_from(ACCELERATOR_ENTRY_DATA_BYTES + 1)?,
+            b"MATMUL"
+        ),
+        Err(AcceleratorEntryError::InvalidJob)
+    );
+
+    // 4. Pin cancellation envelope invariants.
+    let cancel =
+        AcceleratorEntry::cancellation(9, 3, device_id, AcceleratorClass::Fpga, 1, 0, 32, 2048, 8)?;
+    assert!(cancel.is_cancellation());
+    assert!(!cancel.is_completion());
+    assert_eq!(cancel.status(), 0);
+    assert!(cancel.data()?.is_empty());
+    let cancel_bytes = cancel.canonical_bytes()?;
+    assert_eq!(
+        AcceleratorEntry::from_canonical_bytes(&cancel_bytes)?,
+        cancel
+    );
+    let mut bad_cancel_status = cancel_bytes.clone();
+    // Status is at magic(30) + seq(8) + gen(8) + device_id(32) + class(2) + job_kind(2) + queue_id(2) = 84.
+    bad_cancel_status[84] = 1;
+    assert_eq!(
+        AcceleratorEntry::from_canonical_bytes(&bad_cancel_status),
+        Err(AcceleratorEntryError::CanonicalDecode)
+    );
+    let cancel_ack = AcceleratorEntry::new(
+        9,
+        3,
+        device_id,
+        AcceleratorClass::Fpga,
+        1,
+        0,
+        ACCELERATOR_STATUS_CANCELLED,
+        true,
+        32,
+        2048,
+        8,
+        &[],
+    )?;
+    assert!(cancel_ack.is_completion());
+    assert_eq!(cancel_ack.status(), ACCELERATOR_STATUS_CANCELLED);
+
+    // 5. Pin all 4 `CRUCNOD1` `accelerator.*` schemas and their fail-closed invariants.
+    let mk_payload = |command_kind: FaultCommandKind,
+                      operation: NodeFaultOperationV1,
+                      fields: Vec<NodeFaultFieldV1>| {
+        NodeFaultPayloadV1 {
+            command_kind,
+            operation,
+            target_kind: NodeFaultTargetKindV1::Accelerator,
+            model_phase: 1,
+            generation: 1,
+            action_hash: [0x11; 32],
+            target_hash: device_id,
+            schema_hash: [0x33; 32],
+            fields,
+        }
+    };
+
+    // 5a. `accelerator.lifecycle`
+    let lifecycle = mk_payload(
+        FaultCommandKind::AcceleratorLifecycle,
+        NodeFaultOperationV1::Upsert,
+        vec![
+            NodeFaultFieldV1::hash(node_fault_field::P1, device_id),
+            NodeFaultFieldV1::u32(node_fault_field::P2, 1),
+            NodeFaultFieldV1::u32(node_fault_field::P3, 1),
+            NodeFaultFieldV1::u32(node_fault_field::P4, 1),
+            NodeFaultFieldV1::hash(node_fault_field::T1, device_id),
+        ],
+    );
+    let lc_wire = lifecycle.encode()?;
+    assert_eq!(&lc_wire[..8], &NODE_FAULT_PAYLOAD_MAGIC_V1);
+    assert_eq!(NodeFaultPayloadV1::decode(&lc_wire)?, lifecycle);
+    let bad_lifecycle = mk_payload(
+        FaultCommandKind::AcceleratorLifecycle,
+        NodeFaultOperationV1::Upsert,
+        vec![
+            NodeFaultFieldV1::hash(node_fault_field::P1, device_id),
+            NodeFaultFieldV1::u32(node_fault_field::P2, 4),
+            NodeFaultFieldV1::u32(node_fault_field::P3, 1),
+            NodeFaultFieldV1::u32(node_fault_field::P4, 1),
+            NodeFaultFieldV1::hash(node_fault_field::T1, device_id),
+        ],
+    );
+    assert!(bad_lifecycle.encode().is_err());
+
+    // 5b. `accelerator.result_transform`
+    let result_tx = mk_payload(
+        FaultCommandKind::AcceleratorResultTransform,
+        NodeFaultOperationV1::Apply,
+        vec![
+            NodeFaultFieldV1::bytes(
+                node_fault_field::P1,
+                policy_json_bytes(
+                    "{\"job_kind\":\"vector-add\",\"occurrence\":{\"kind\":\"every\"},\"queue\":0}",
+                ),
+            ),
+            NodeFaultFieldV1::bytes(
+                node_fault_field::P2,
+                policy_json_bytes("{\"mask\":\"ff\",\"offset\":0,\"value\":\"aa\"}"),
+            ),
+            NodeFaultFieldV1::u64(node_fault_field::P3, 1),
+            NodeFaultFieldV1::hash(node_fault_field::P4, [0x44; 32]),
+            NodeFaultFieldV1::hash(node_fault_field::T1, device_id),
+        ],
+    );
+    let rt_wire = result_tx.encode()?;
+    assert_eq!(NodeFaultPayloadV1::decode(&rt_wire)?, result_tx);
+    let bad_result_tx = mk_payload(
+        FaultCommandKind::AcceleratorResultTransform,
+        NodeFaultOperationV1::Apply,
+        vec![
+            NodeFaultFieldV1::bytes(
+                node_fault_field::P1,
+                b"{\"job_kind\":\"vector-add\"}".to_vec(),
+            ),
+            NodeFaultFieldV1::bytes(
+                node_fault_field::P2,
+                policy_json_bytes("{\"mask\":\"ff\",\"offset\":0,\"value\":\"aa\"}"),
+            ),
+            NodeFaultFieldV1::u64(node_fault_field::P3, 1),
+            NodeFaultFieldV1::hash(node_fault_field::P4, [0x44; 32]),
+            NodeFaultFieldV1::hash(node_fault_field::T1, device_id),
+        ],
+    );
+    assert!(bad_result_tx.encode().is_err());
+
+    // 5c. `accelerator.memory_event` (ECC, transform, and mutual-exclusion rejection)
+    let mem_ecc = mk_payload(
+        FaultCommandKind::AcceleratorMemoryEvent,
+        NodeFaultOperationV1::Apply,
+        vec![
+            NodeFaultFieldV1::u64(node_fault_field::P1, 0),
+            NodeFaultFieldV1::u64(node_fault_field::P2, 64),
+            NodeFaultFieldV1::boolean(node_fault_field::P3, true),
+            NodeFaultFieldV1::u32(node_fault_field::P4, 1),
+            NodeFaultFieldV1::boolean(node_fault_field::P5, true),
+            NodeFaultFieldV1::u64(node_fault_field::P6, 0x1234),
+            NodeFaultFieldV1::boolean(node_fault_field::P7, false),
+            NodeFaultFieldV1::bytes(node_fault_field::P8, vec![0]),
+            NodeFaultFieldV1::hash(node_fault_field::T1, device_id),
+        ],
+    );
+    let me_wire = mem_ecc.encode()?;
+    assert_eq!(NodeFaultPayloadV1::decode(&me_wire)?, mem_ecc);
+
+    let mem_tx = mk_payload(
+        FaultCommandKind::AcceleratorMemoryEvent,
+        NodeFaultOperationV1::Apply,
+        vec![
+            NodeFaultFieldV1::u64(node_fault_field::P1, 128),
+            NodeFaultFieldV1::u64(node_fault_field::P2, 4),
+            NodeFaultFieldV1::boolean(node_fault_field::P3, false),
+            NodeFaultFieldV1::u32(node_fault_field::P4, 0),
+            NodeFaultFieldV1::boolean(node_fault_field::P5, false),
+            NodeFaultFieldV1::u64(node_fault_field::P6, 0),
+            NodeFaultFieldV1::boolean(node_fault_field::P7, true),
+            NodeFaultFieldV1::bytes(node_fault_field::P8, vec![0xde, 0xad, 0xbe, 0xef]),
+            NodeFaultFieldV1::hash(node_fault_field::T1, device_id),
+        ],
+    );
+    let mt_wire = mem_tx.encode()?;
+    assert_eq!(NodeFaultPayloadV1::decode(&mt_wire)?, mem_tx);
+
+    // Mutual exclusion: setting both `has_ecc` and `has_transform` must fail closed.
+    let bad_mem_both = mk_payload(
+        FaultCommandKind::AcceleratorMemoryEvent,
+        NodeFaultOperationV1::Apply,
+        vec![
+            NodeFaultFieldV1::u64(node_fault_field::P1, 0),
+            NodeFaultFieldV1::u64(node_fault_field::P2, 4),
+            NodeFaultFieldV1::boolean(node_fault_field::P3, true),
+            NodeFaultFieldV1::u32(node_fault_field::P4, 1),
+            NodeFaultFieldV1::boolean(node_fault_field::P5, true),
+            NodeFaultFieldV1::u64(node_fault_field::P6, 0x1234),
+            NodeFaultFieldV1::boolean(node_fault_field::P7, true),
+            NodeFaultFieldV1::bytes(node_fault_field::P8, vec![0xde, 0xad, 0xbe, 0xef]),
+            NodeFaultFieldV1::hash(node_fault_field::T1, device_id),
+        ],
+    );
+    assert!(bad_mem_both.encode().is_err());
+
+    // 5d. `accelerator.service`
+    let service = mk_payload(
+        FaultCommandKind::AcceleratorService,
+        NodeFaultOperationV1::Upsert,
+        vec![
+            NodeFaultFieldV1::ratio(node_fault_field::P1, 1, 2),
+            NodeFaultFieldV1::boolean(node_fault_field::P2, true),
+            NodeFaultFieldV1::u64(node_fault_field::P3, 1_048_576),
+            NodeFaultFieldV1::boolean(node_fault_field::P4, true),
+            NodeFaultFieldV1::u64(node_fault_field::P5, 1_000),
+            NodeFaultFieldV1::bytes(
+                node_fault_field::P6,
+                policy_json_bytes(
+                    "{\"power_milliwatts\":150000,\"temperature_millikelvin\":320000}",
+                ),
+            ),
+            NodeFaultFieldV1::hash(node_fault_field::T1, device_id),
+        ],
+    );
+    let sv_wire = service.encode()?;
+    assert_eq!(NodeFaultPayloadV1::decode(&sv_wire)?, service);
+    let bad_service = mk_payload(
+        FaultCommandKind::AcceleratorService,
+        NodeFaultOperationV1::Upsert,
+        vec![
+            NodeFaultFieldV1::ratio(node_fault_field::P1, 1, 2),
+            NodeFaultFieldV1::boolean(node_fault_field::P2, false),
+            NodeFaultFieldV1::u64(node_fault_field::P3, 0),
+            NodeFaultFieldV1::boolean(node_fault_field::P4, false),
+            NodeFaultFieldV1::u64(node_fault_field::P5, 0),
+            NodeFaultFieldV1::bytes(node_fault_field::P6, b"not-policy-json".to_vec()),
+            NodeFaultFieldV1::hash(node_fault_field::T1, device_id),
+        ],
+    );
+    assert!(bad_service.encode().is_err());
+
+    Ok(())
+}
+
+const WEAKENED_ACCELERATOR_EXEC_VECTORS: &[&str] = &["weakened_allow_both_ecc_and_transform"];
+
+fn parse_accelerator_class(value: &Value) -> Result<AcceleratorClass, Box<dyn Error>> {
+    if let Some(name) = value.as_str() {
+        match name {
+            "gpu" | "Gpu" | "GPU" => Ok(AcceleratorClass::Gpu),
+            "tpu" | "Tpu" | "TPU" => Ok(AcceleratorClass::Tpu),
+            "fpga" | "Fpga" | "FPGA" => Ok(AcceleratorClass::Fpga),
+            other => Err(format!("unknown accelerator class `{other}`").into()),
+        }
+    } else if let Some(tag) = value.as_u64() {
+        match tag {
+            1 => Ok(AcceleratorClass::Gpu),
+            2 => Ok(AcceleratorClass::Tpu),
+            3 => Ok(AcceleratorClass::Fpga),
+            other => Err(format!("unknown accelerator class tag `{other}`").into()),
+        }
+    } else {
+        Err("missing accelerator class".into())
+    }
+}
+
+fn parse_accelerator_device_id(obj: &Value) -> Result<[u8; 32], Box<dyn Error>> {
+    if let Some(hex) = obj
+        .get("device_id_hex")
+        .or_else(|| obj.get("device_id"))
+        .and_then(Value::as_str)
+    {
+        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let bytes = decode_hex(hex)?;
+            let arr: [u8; 32] = bytes.try_into().map_err(|_| "device_id must be 32 bytes")?;
+            return Ok(arr);
+        }
+        return Ok(fault_object_id_hash_v1(hex));
+    }
+    Ok(fault_object_id_hash_v1("accelerator-0"))
+}
+
+fn build_rust_accelerator_entry(
+    obj: &Value,
+) -> Result<Result<AcceleratorEntry, AcceleratorEntryError>, Box<dyn Error>> {
+    let sequence = obj
+        .get("sequence")
+        .and_then(Value::as_u64)
+        .ok_or("missing entry.sequence")?;
+    let generation = obj.get("generation").and_then(Value::as_u64).unwrap_or(1);
+    let device_id = parse_accelerator_device_id(obj)?;
+    let class_val = obj
+        .get("class")
+        .or_else(|| obj.get("accel_class"))
+        .ok_or("missing entry.class")?;
+    let class = parse_accelerator_class(class_val)?;
+    let job_kind = u16::try_from(
+        obj.get("job_kind")
+            .and_then(Value::as_u64)
+            .ok_or("missing entry.job_kind")?,
+    )?;
+    let queue_id = u16::try_from(obj.get("queue_id").and_then(Value::as_u64).unwrap_or(0))?;
+    let status = u16::try_from(obj.get("status").and_then(Value::as_u64).unwrap_or(0))?;
+    let flags = u16::try_from(obj.get("flags").and_then(Value::as_u64).unwrap_or(0))?;
+    let service_units = obj
+        .get("service_units")
+        .and_then(Value::as_u64)
+        .ok_or("missing entry.service_units")?;
+    let submit_icount = obj
+        .get("submit_icount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output_capacity = u32::try_from(
+        obj.get("output_capacity")
+            .and_then(Value::as_u64)
+            .ok_or("missing entry.output_capacity")?,
+    )?;
+    let data = if let Some(hex) = obj.get("data_hex").and_then(Value::as_str) {
+        decode_hex(hex)?
+    } else {
+        Vec::new()
+    };
+
+    if flags == ACCELERATOR_ENTRY_FLAG_CANCELLATION {
+        if status != 0 || !data.is_empty() {
+            return Ok(Err(AcceleratorEntryError::InvalidJob));
+        }
+        Ok(AcceleratorEntry::cancellation(
+            sequence,
+            generation,
+            device_id,
+            class,
+            job_kind,
+            queue_id,
+            service_units,
+            submit_icount,
+            output_capacity,
+        ))
+    } else if flags <= 1 {
+        Ok(AcceleratorEntry::new(
+            sequence,
+            generation,
+            device_id,
+            class,
+            job_kind,
+            queue_id,
+            status,
+            flags == 1,
+            service_units,
+            submit_icount,
+            output_capacity,
+            &data,
+        ))
+    } else {
+        Ok(Err(AcceleratorEntryError::InvalidJob))
+    }
+}
+
+#[test]
+fn accelerator_exec_vectors_match_rust_4736b_entry_and_servicer() -> TestResult {
+    let vectors = load_vectors("accelerator-exec.json")?;
+    let model_bin = find_crucible_model_bin();
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if WEAKENED_ACCELERATOR_EXEC_VECTORS.contains(&name) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mode = input
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("machine");
+
+        match mode {
+            "codec" => {
+                let op = input["op"].as_str().ok_or("missing codec op")?;
+                let expect_ok = expected["ok"].as_bool().ok_or("missing ok")?;
+                match op {
+                    "encode_entry" | "roundtrip_entry" | "durable_entry" => {
+                        let entry_json = input.get("entry").unwrap_or(input);
+                        match build_rust_accelerator_entry(entry_json)? {
+                            Ok(entry) => {
+                                assert!(expect_ok, "vector {name} expected Rust entry failure");
+                                let canonical = entry.canonical_bytes()?;
+                                assert_eq!(
+                                    AcceleratorEntry::from_canonical_bytes(&canonical)?,
+                                    entry,
+                                    "vector {name} durable entry roundtrip"
+                                );
+                                if let Some(exp_durable) = expected
+                                    .get("durable_hex")
+                                    .or_else(|| expected.get("canonical_hex"))
+                                    .and_then(Value::as_str)
+                                {
+                                    assert_eq!(
+                                        encode_hex(&canonical),
+                                        exp_durable,
+                                        "vector {name} durable entry bytes diverged from Lean"
+                                    );
+                                }
+                                if let Some(exp_job) =
+                                    expected.get("job_material_hex").and_then(Value::as_str)
+                                {
+                                    let class = match entry.class() {
+                                        1 => AcceleratorClass::Gpu,
+                                        2 => AcceleratorClass::Tpu,
+                                        3 => AcceleratorClass::Fpga,
+                                        other => {
+                                            return Err(format!("invalid class {other}").into());
+                                        }
+                                    };
+                                    let mat = canonical_accelerator_job_material(
+                                        class,
+                                        entry.job_kind(),
+                                        entry.queue_id(),
+                                        entry.service_units(),
+                                        entry.output_capacity(),
+                                        entry.data()?,
+                                    )?;
+                                    assert_eq!(
+                                        encode_hex(&mat),
+                                        exp_job,
+                                        "vector {name} job identity material diverged from Lean"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                assert!(
+                                    !expect_ok,
+                                    "vector {name} Rust AcceleratorEntry failed unexpectedly: {err}"
+                                );
+                            }
+                        }
+                    }
+                    "decode_entry" => {
+                        if let Some(hex) = input.get("wire_hex").and_then(Value::as_str) {
+                            let wire = decode_hex(hex)?;
+                            if expect_ok {
+                                assert_eq!(wire.len(), ACCELERATOR_ENTRY_SIZE);
+                            }
+                        }
+                        if let Some(hex) = input
+                            .get("durable_hex")
+                            .or_else(|| input.get("canonical_hex"))
+                            .and_then(Value::as_str)
+                        {
+                            let bytes = decode_hex(hex)?;
+                            assert_eq!(
+                                AcceleratorEntry::from_canonical_bytes(&bytes).is_ok(),
+                                expect_ok,
+                                "vector {name} durable decode acceptance mismatch"
+                            );
+                        }
+                    }
+                    other => {
+                        return Err(format!("unknown accelerator-exec codec op `{other}`").into());
+                    }
+                }
+            }
+            "machine" => {
+                let steps = input["steps"].as_array().ok_or("missing input.steps")?;
+                let exp_steps = expected["steps"]
+                    .as_array()
+                    .ok_or("missing expected.steps")?;
+                assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+                if let Some(violations) = expected
+                    .get("state")
+                    .and_then(|s| s.get("exclusivity_violations"))
+                    .and_then(Value::as_u64)
+                {
+                    assert_eq!(
+                        violations, 0,
+                        "vector {name} strict accelerator machine must never violate ECC/transform exclusivity"
+                    );
+                }
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let op = step["op"].as_str().ok_or("missing step.op")?;
+                    let accepted = exp_step["accepted"].as_bool().ok_or("missing accepted")?;
+                    match op {
+                        "submit_job" | "submit" if accepted => {
+                            let entry_json = step.get("entry").unwrap_or(step);
+                            if entry_json.get("sequence").is_some() {
+                                let entry = build_rust_accelerator_entry(entry_json)?
+                                    .map_err(|err| {
+                                        format!(
+                                            "vector {name} step {step_idx} accepted submit failed Rust validation: {err}"
+                                        )
+                                    })?;
+                                assert!(!entry.is_completion());
+                                assert!(!entry.is_cancellation());
+                                let canonical = entry.canonical_bytes()?;
+                                assert_eq!(
+                                    AcceleratorEntry::from_canonical_bytes(&canonical)?,
+                                    entry
+                                );
+                            }
+                        }
+                        "cancel_job" | "cancel" if accepted => {
+                            let cancel_json = step
+                                .get("cancellation")
+                                .or_else(|| step.get("entry"))
+                                .unwrap_or(step);
+                            if cancel_json.get("sequence").is_some()
+                                && cancel_json.get("service_units").is_some()
+                            {
+                                let mut obj = cancel_json.clone();
+                                if let Some(map) = obj.as_object_mut() {
+                                    map.entry("flags").or_insert_with(|| {
+                                        json!(ACCELERATOR_ENTRY_FLAG_CANCELLATION)
+                                    });
+                                }
+                                let cancel = build_rust_accelerator_entry(&obj)?.map_err(|err| {
+                                    format!(
+                                        "vector {name} step {step_idx} accepted cancel failed Rust validation: {err}"
+                                    )
+                                })?;
+                                assert!(cancel.is_cancellation());
+                                let canonical = cancel.canonical_bytes()?;
+                                assert_eq!(
+                                    AcceleratorEntry::from_canonical_bytes(&canonical)?,
+                                    cancel
+                                );
+                            }
+                        }
+                        "apply_memory_event" | "memory_event" => {
+                            let ev_json = step.get("event").unwrap_or(step);
+                            if let (Some(offset), Some(length)) = (
+                                ev_json.get("offset").and_then(Value::as_u64),
+                                ev_json.get("length").and_then(Value::as_u64),
+                            ) {
+                                let ecc_str = ev_json.get("ecc").and_then(Value::as_str);
+                                let has_ecc = ecc_str.is_some();
+                                let ecc_code: u32 = match ecc_str {
+                                    Some("corrected") => 1,
+                                    Some("uncorrectable") => 2,
+                                    _ => 0,
+                                };
+                                let syndrome = ev_json.get("syndrome").and_then(Value::as_u64);
+                                let transform_hex = ev_json
+                                    .get("transform_hex")
+                                    .or_else(|| ev_json.get("transform"))
+                                    .and_then(Value::as_str);
+                                let has_transform = transform_hex.is_some();
+                                let transform_bytes = match transform_hex {
+                                    Some(hex) if !hex.is_empty() => decode_hex(hex)?,
+                                    _ => vec![0],
+                                };
+                                let device_id = parse_accelerator_device_id(ev_json)?;
+                                let payload = NodeFaultPayloadV1 {
+                                    command_kind: FaultCommandKind::AcceleratorMemoryEvent,
+                                    operation: NodeFaultOperationV1::Apply,
+                                    target_kind: NodeFaultTargetKindV1::Accelerator,
+                                    model_phase: 1,
+                                    generation: 1,
+                                    action_hash: [0x11; 32],
+                                    target_hash: device_id,
+                                    schema_hash: [0x33; 32],
+                                    fields: vec![
+                                        NodeFaultFieldV1::u64(node_fault_field::P1, offset),
+                                        NodeFaultFieldV1::u64(node_fault_field::P2, length),
+                                        NodeFaultFieldV1::boolean(node_fault_field::P3, has_ecc),
+                                        NodeFaultFieldV1::u32(node_fault_field::P4, ecc_code),
+                                        NodeFaultFieldV1::boolean(
+                                            node_fault_field::P5,
+                                            syndrome.is_some(),
+                                        ),
+                                        NodeFaultFieldV1::u64(
+                                            node_fault_field::P6,
+                                            syndrome.unwrap_or(0),
+                                        ),
+                                        NodeFaultFieldV1::boolean(
+                                            node_fault_field::P7,
+                                            has_transform,
+                                        ),
+                                        NodeFaultFieldV1::bytes(
+                                            node_fault_field::P8,
+                                            transform_bytes,
+                                        ),
+                                        NodeFaultFieldV1::hash(node_fault_field::T1, device_id),
+                                    ],
+                                };
+                                if accepted {
+                                    let encoded = payload.encode()?;
+                                    assert_eq!(NodeFaultPayloadV1::decode(&encoded)?, payload);
+                                } else if exp_step.get("reason").and_then(Value::as_str)
+                                    == Some("memory_event_not_exclusive")
+                                {
+                                    assert!(
+                                        payload.encode().is_err(),
+                                        "vector {name} step {step_idx} non-exclusive memory event must fail Rust CRUCNOD1 validation"
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            other => return Err(format!("unknown accelerator-exec mode `{other}`").into()),
+        }
+
+        if let Some(ref bin) = model_bin {
+            let live = run_crucible_model_subcommand(bin, "accelerator-exec", input)?;
+            assert_eq!(
+                &live, expected,
+                "live crucible-model accelerator-exec disagreed with checked-in vector `{name}`"
+            );
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(
+        skipped_counterexamples,
+        WEAKENED_ACCELERATOR_EXEC_VECTORS.len()
     );
     assert!(replayed > 0);
     assert_eq!(replayed + skipped_counterexamples, vectors.len());

@@ -1061,6 +1061,24 @@ pub enum FormalTraceEvent {
         /// Structured JSON object payload or detail string describing the slice parameters.
         detail: String,
     },
+
+    /// One co-simulated accelerator transport or fault-adapter transition was observed.
+    AcceleratorTransition {
+        /// Logical identifier of the target QEMU node.
+        node: String,
+        /// Stable identifier of the target accelerator device (e.g. `"accelerator-0"`).
+        device: String,
+        /// Canonical accelerator operation label (e.g. `"submit"`, `"complete"`, `"cancel"`, `"lifecycle"`, `"memory_event"`, `"service"`).
+        op: String,
+        /// Monotonic accelerator transport or fault command sequence number.
+        sequence: u64,
+        /// Class-specific accelerator job kind tag (`0` when not bound to a specific job).
+        job_kind: u16,
+        /// Accelerator completion or fault status code (`0` = OK).
+        status: u16,
+        /// Structured JSON object payload or detail string describing the accelerator transition.
+        detail: String,
+    },
 }
 
 impl FormalTraceEvent {
@@ -1104,7 +1122,8 @@ impl FormalTraceEvent {
             | Self::FaultEngineBoundaryBatch { .. }
             | Self::FaultEngineVmStateEvent { .. }
             | Self::ClockModelTransition { .. }
-            | Self::CpuFaultSliceTransition { .. } => TraceChannel::FAULT_SIGNAL,
+            | Self::CpuFaultSliceTransition { .. }
+            | Self::AcceleratorTransition { .. } => TraceChannel::FAULT_SIGNAL,
             Self::TriggerAssertionTransition { .. }
             | Self::EventuallyObligationTransition { .. } => TraceChannel::TRIGGERS,
             Self::SearchGraphFrontierEvent { .. } => TraceChannel::SEARCH_GRAPH,
@@ -1172,6 +1191,7 @@ impl FormalTraceEvent {
             Self::RrMachineTransition { .. } => "rr_machine_transition",
             Self::ClockModelTransition { .. } => "clock_model_transition",
             Self::CpuFaultSliceTransition { .. } => "cpu_fault_slice_transition",
+            Self::AcceleratorTransition { .. } => "accelerator_transition",
         }
     }
 }
@@ -2809,6 +2829,77 @@ mod tests {
         assert_eq!(fault_sink.len(), 4);
         assert!(lifecycle_sink.is_empty());
         assert_eq!(engine_verify_sink.len(), 4);
+
+        let ndjson = fault_sink.to_ndjson()?;
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), cases.len());
+        for (line, expected) in lines.iter().zip(&cases) {
+            let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+            assert_eq!(&decoded, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn accelerator_transition_roundtrips_json_and_maps_to_fault_signal() -> TestResult {
+        assert_eq!(TraceChannel::ALL.len(), 14);
+        assert_eq!(TraceChannel::COUNT, 14);
+
+        let cases: Vec<FormalTraceEvent> = vec![
+            FormalTraceEvent::AcceleratorTransition {
+                node: String::from("node-0"),
+                device: String::from("accelerator-0"),
+                op: String::from("submit"),
+                sequence: 1,
+                job_kind: 1,
+                status: 0,
+                detail: String::from("{\"class\":\"gpu\",\"service_units\":16}"),
+            },
+            FormalTraceEvent::AcceleratorTransition {
+                node: String::from("node-0"),
+                device: String::from("accelerator-0"),
+                op: String::from("complete"),
+                sequence: 1,
+                job_kind: 1,
+                status: 0,
+                detail: String::from("{\"output_len\":4}"),
+            },
+            FormalTraceEvent::AcceleratorTransition {
+                node: String::from("node-0"),
+                device: String::from("accelerator-0"),
+                op: String::from("cancel"),
+                sequence: 2,
+                job_kind: 1,
+                status: 6,
+                detail: String::from("{}"),
+            },
+        ];
+
+        let fault_sink = VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask());
+        let lifecycle_sink = VecFormalEventSink::new(TraceChannel::LIFECYCLE.mask());
+        let engine_verify_sink = VecFormalEventSink::from_profile(TraceProfile::EngineVerify);
+
+        for event in &cases {
+            assert_eq!(event.channel(), TraceChannel::FAULT_SIGNAL);
+            assert_eq!(event.kind_name(), "accelerator_transition");
+
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some("accelerator_transition")
+            );
+            let line = serde_json::to_string(event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&line)?;
+            assert_eq!(&decoded, event);
+
+            fault_sink.record(event.clone());
+            lifecycle_sink.record(event.clone());
+            engine_verify_sink.record(event.clone());
+        }
+
+        assert_eq!(fault_sink.len(), 3);
+        assert!(lifecycle_sink.is_empty());
+        assert_eq!(engine_verify_sink.len(), 3);
 
         let ndjson = fault_sink.to_ndjson()?;
         let lines: Vec<&str> = ndjson.lines().collect();

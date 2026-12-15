@@ -2386,3 +2386,198 @@ fn live_cpu_fault_slices_ndjson_validates_against_crucible_model() -> TestResult
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Stage 5: Live `crucible-model check-trace accelerator` conformance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn live_accelerator_ndjson_validates_against_crucible_model() -> TestResult {
+    let sink = VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask());
+    let device_id_hex = "11".repeat(32);
+
+    let valid_events = vec![
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("submit_job"),
+            sequence: 1,
+            job_kind: 1,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "generation": 1,
+                "device_id_hex": device_id_hex,
+                "class": "gpu",
+                "queue_id": 0,
+                "service_units": 16,
+                "submit_icount": 100,
+                "output_capacity": 8,
+                "data_hex": "01000000020000000300000004000000"
+            }))?,
+        },
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("complete_next_job"),
+            sequence: 1,
+            job_kind: 1,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "guest_icount": 120
+            }))?,
+        },
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("apply_memory_event"),
+            sequence: 2,
+            job_kind: 0,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "offset": 0,
+                "length": 64,
+                "ecc": "corrected",
+                "syndrome": 4660
+            }))?,
+        },
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("configure_service"),
+            sequence: 3,
+            job_kind: 0,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "capacity_numerator": 1,
+                "capacity_denominator": 2,
+                "temperature_millikelvin": 320_000,
+                "power_milliwatts": 150_000
+            }))?,
+        },
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("apply_lifecycle"),
+            sequence: 4,
+            job_kind: 0,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "device_id_hex": device_id_hex,
+                "transition": "disappear",
+                "queue_policy": "preserve",
+                "memory_policy": "preserve"
+            }))?,
+        },
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("apply_lifecycle"),
+            sequence: 5,
+            job_kind: 0,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "device_id_hex": device_id_hex,
+                "transition": "reconnect",
+                "queue_policy": "preserve",
+                "memory_policy": "preserve"
+            }))?,
+        },
+    ];
+
+    for event in &valid_events {
+        sink.record(event.clone());
+    }
+
+    let ndjson = sink.to_ndjson()?;
+    assert_eq!(ndjson.lines().count(), valid_events.len());
+    for (line, expected_event) in ndjson.lines().zip(&valid_events) {
+        let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(&decoded, expected_event);
+        assert_eq!(decoded.channel(), TraceChannel::FAULT_SIGNAL);
+        assert_eq!(decoded.kind_name(), "accelerator_transition");
+    }
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    // Positive control: `crucible-model check-trace accelerator`.
+    let (ok, verdict) = run_check_trace(&model_bin, "accelerator", &ndjson)?;
+    assert!(ok, "check-trace accelerator failed: {verdict}");
+    assert_eq!(verdict["ok"], Value::Bool(true));
+
+    let encode_ndjson = |events: &[FormalTraceEvent]| -> Result<String, Box<dyn Error>> {
+        Ok(events
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n")
+            + "\n")
+    };
+
+    // Negative control (a): `accelerator.memory_event` with BOTH ECC and transform
+    // violates strict mutual exclusivity and MUST fail closed.
+    let bad_memory_both = encode_ndjson(&[FormalTraceEvent::AcceleratorTransition {
+        node: String::from("node-0"),
+        device: String::from("accelerator-0"),
+        op: String::from("apply_memory_event"),
+        sequence: 1,
+        job_kind: 0,
+        status: 0,
+        detail: serde_json::to_string(&json!({
+            "offset": 0,
+            "length": 4,
+            "ecc": "corrected",
+            "syndrome": 4660,
+            "transform_hex": "deadbeef"
+        }))?,
+    }])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "accelerator", &bad_memory_both)?;
+    assert!(
+        !ok,
+        "memory_event with both ECC and transform must fail closed"
+    );
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    // Negative control (b): submitting a job while the accelerator is disappeared
+    // MUST fail closed.
+    let bad_submit_absent = encode_ndjson(&[
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("apply_lifecycle"),
+            sequence: 1,
+            job_kind: 0,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "device_id_hex": device_id_hex,
+                "transition": "disappear",
+                "queue_policy": "preserve",
+                "memory_policy": "preserve"
+            }))?,
+        },
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("submit_job"),
+            sequence: 2,
+            job_kind: 1,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "generation": 1,
+                "device_id_hex": device_id_hex,
+                "class": "gpu",
+                "queue_id": 0,
+                "service_units": 16,
+                "submit_icount": 100,
+                "output_capacity": 8,
+                "data_hex": "0100000002000000"
+            }))?,
+        },
+    ])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "accelerator", &bad_submit_absent)?;
+    assert!(!ok, "submit while device disappeared must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    Ok(())
+}
