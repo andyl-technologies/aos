@@ -43,6 +43,7 @@
     "crucible-controller"
     "crucible-fixtures"
     "crucible-guest"
+    "crucible-guest-sdks"
     "crucible-model"
     "crucible-qemu-plugin"
     "crucible-qemu-trace-plugin"
