@@ -43,19 +43,19 @@ still have narrower daemon or backend behavior, which its guide must state.
 
 | Command | Primary behavior | User documentation | Boundary |
 |---|---|---|---|
-| `run` | Execute one canonical scenario to a bounded terminal condition. | [Running Crucible](running.md), [Reference](reference-cli.md#run) | Local packaged-QEMU is primary; ordinary run does not attach the DAG store as a signal-artifact store. |
-| `verify` | Compare independent reductions or retained artifacts. | [Reproduction](reproduction.md#verify-repeated-execution), [Reference](reference-cli.md#verify) | Live verification uses fresh matched-QEMU execution; ordinary verify has the same signal-store boundary as run. |
-| `selftest` | Exercise the small packaged live-QEMU gate subset. | [Running Crucible](running.md#self-test) | Repository certification contains many gates that are not selectable here. |
-| `save` | Materialize an exact savepoint at an admitted boundary. | [Reproduction](reproduction.md#savepoints), [Reference](reference-cli.md#save) | Requires a durable DAG store and a supported boundary. |
-| `resume` | Continue an exact retained world. | [Reproduction](reproduction.md#resume), [Reference](reference-cli.md#resume) | Fails closed when the closure, scenario, scheduler identity, or backend identity differs. |
-| `replay` | Reproduce an artifact and optionally compare or bisect evidence. | [Reproduction](reproduction.md#replay), [Reference](reference-cli.md#replay) | Reproduction artifacts may carry authenticated signal objects and resolved-effect traces. |
-| `search` | Explore bounded alternate schedules and fault choices. | [Exploration](exploration.md#state-space-search), [Reference](reference-cli.md#search) | Local search attaches `--store` for signal search material; budgets are mandatory for useful exploration. |
-| `fuzz` | Instantiate and explore a bounded scenario family. | [Exploration](exploration.md#coverage-guided-fuzzing), [Reference](reference-cli.md#fuzz) | Packaged local campaigns exist; fleet campaign orchestration remains an API/certification surface. |
+| `run` | Execute one canonical scenario to a bounded terminal condition. | [Running Crucible](running.md), [Formal verification](formal-verification.md), [Reference](reference-cli.md#run) | Local packaged-QEMU is primary; attaches `--store` for both world and signal artifacts; supports `--local`, guest asset flags, `--stage`/`--stage-cmd`, and live formal oracles. |
+| `verify` | Compare independent reductions or retained artifacts. | [Reproduction](reproduction.md#verify-repeated-execution), [Reference](reference-cli.md#verify) | Live verification uses fresh matched-QEMU execution; attaches `--store` for both world and signal artifacts; supports `--local`, guest asset flags, and `--stage`/`--stage-cmd`. |
+| `selftest` | Exercise the small packaged live-QEMU gate subset. | [Running Crucible](running.md#self-test) | Requires a provisioned guarded deployment (`--local` is deliberately unavailable); repository certification contains many additional gates. |
+| `save` | Materialize an exact savepoint at an admitted boundary. | [Reproduction](reproduction.md#savepoints), [Reference](reference-cli.md#save) | Requires a durable DAG store and a supported boundary; supports `--checkpoint-store`, `--local`, and guest asset flags. |
+| `resume` | Continue an exact retained world. | [Reproduction](reproduction.md#resume), [Reference](reference-cli.md#resume) | Fails closed when the closure, scenario, scheduler identity, or backend identity differs; supports `--checkpoint-store`, `--local`, and guest asset flags. |
+| `replay` | Reproduce an artifact and optionally compare or bisect evidence. | [Reproduction](reproduction.md#replay), [Formal verification](formal-verification.md), [Reference](reference-cli.md#replay) | Authenticates embedded or store-backed signal objects and resolved-effect traces; supports fresh session-owned interactive replay, `--local`, `--bounded-scheduler-preemption`, and live formal oracles. |
+| `search` | Explore bounded alternate schedules and fault choices. | [Exploration](exploration.md#state-space-search), [Reference](reference-cli.md#search) | Local search attaches `--store` for signal search material and supports `--local` and guest asset flags; explicit budgets are required for useful exploration. |
+| `fuzz` | Instantiate and explore a bounded scenario family. | [Exploration](exploration.md#coverage-guided-fuzzing), [Reference](reference-cli.md#fuzz) | Packaged local campaigns support `--local` and guest asset flags; fleet campaign orchestration remains an API/certification surface. |
 | `triage` | Cluster and minimize the findings retained by a campaign snapshot. | [Exploration](exploration.md#findings-and-triage), [Reference](reference-cli.md#triage) | Requires a connected campaign service and an exact snapshot; it does not read findings-ledger files. |
-| `debug` | Inspect a retained or running execution. | [Debugging](debugging.md#debug-command), [Reference](reference-cli.md#debug) | Some actions require a daemon session, debug gateway, guest agent, or explicit mutable fork. |
-| `serve` | Run the mutual-TLS or explicitly trusted cleartext HTTP/2 lifecycle control plane. | [Daemon operation](daemon.md), [Reference](reference-cli.md#serve) | Not a distributed scheduler and not equivalent to every local CLI workflow. |
-| `campaign` | Author campaign inputs offline, and inspect or control a lazy campaign through the local daemon. | [Lazy campaigns](campaigns.md), [Reference](reference-cli.md#campaign) | Single-host; most subcommands need a connected campaign socket and an authorized principal. |
-| `store` | Inspect or maintain a configured content store. | [Lazy campaigns](campaigns-store.md#inspect-and-collect-a-composed-store), [Reference](reference-cli.md#store) | Operates on an explicit composed store deployment file; garbage collection, cleanup, and repair require a stopped owner. |
+| `debug` | Inspect a retained or running execution. | [Debugging](debugging.md#debug-command), [Formal verification](formal-verification.md), [Reference](reference-cli.md#debug) | Local `debug <ARTIFACT\|SAVEPOINT>` runs without `--daemon` via an ephemeral in-process QEMU + gateway; only `debug --session` requires `--daemon`. Supports `--local`, guest asset flags, and live formal oracles. |
+| `serve` | Run the mutual-TLS or explicitly trusted cleartext HTTP/2 lifecycle control plane. | [Daemon operation](daemon.md), [Reference](reference-cli.md#serve) | Accepts guest asset flags (`--local` is deliberately unavailable); not a distributed scheduler and not equivalent to every local CLI workflow. |
+| `campaign` | Author campaign inputs offline, and inspect or control a lazy campaign through the local daemon. | [Lazy campaigns](campaigns.md), [Reference](reference-cli.md#campaign) | Single-host (`--local` unavailable); most subcommands need a connected campaign socket and authorized principal. `campaign replay` accepts `--bounded-scheduler-preemption`, `--hash-only`, and formal oracles; `campaign debug` accepts formal oracles. |
+| `store` | Inspect or maintain a configured content store, or pack deterministic 9p payloads. | [Lazy campaigns](campaigns-store.md#inspect-and-collect-a-composed-store), [Custom workloads](custom-workloads.md), [Reference](reference-cli.md#store) | `store pack-9p <PATH>` packs deterministic 9p staging artifacts offline; composed-store commands require a deployment file, and GC/cleanup/repair require a stopped owner. |
 | `completions` | Emit an offline shell completion definition. | [Running Crucible](running.md#shell-completions), [Reference](reference-cli.md#completions) | Reads only command schema and does not discover a backend. |
 
 Global options, environment variables, input resolution, output formats,
@@ -123,7 +123,7 @@ The closed signal registry currently contains:
 | Family | Examples | Status | Current guide |
 |---|---|---|---|
 | Analytic | constant, step, pulse, periodic pulse, ramp, triangle, sawtooth | Public API and certified evaluator | [Signal-driven faults](signal-driven-faults.md) |
-| Recorded | event sequence and normalized trace | Public API; search/replay integrations; ordinary run limitation | [Recorded signal inputs](recorded-signals.md) |
+| Recorded | event sequence and normalized trace | Public API; attached via `--store` across `run`, `verify`, `save`, `resume`, `search`, `fuzz`, and `replay` | [Recorded signal inputs](recorded-signals.md) |
 | Spatial | point set, grids, zones, path profiles, fields, transmitters | Host model; may drive supported adapters | [Signal-driven faults](signal-driven-faults.md) |
 | Stochastic | Bernoulli, uniform integer, exponential wait, Weibull wait | Public API and certified evaluator/search | [Signal-driven faults](signal-driven-faults.md) |
 | Telemetry | One-boundary-delayed adapter state | Public API and certified evaluator | [Signal-driven faults](signal-driven-faults.md) |
@@ -188,7 +188,17 @@ schema tests.
 | Reproduction artifact | Scenario, schedule, evidence, backend identity, critical payloads, and optional effect/signal material. | Packaged replay and triage. |
 | Search frontier | Stable alternate choices reachable from an execution prefix. | Packaged bounded search and public API. |
 | Scenario family/corpus | Deterministic campaign inputs, coverage, findings, and lineage. | Packaged local fuzzing; fleet orchestration is API/certification-only. |
-| Debug branch | Read-only canonical inspection or explicit non-canonical mutable descendant. | Packaged with gateway/guest/session limitations. |
+| Debug branch | Read-only canonical inspection or explicit non-canonical mutable descendant. | Packaged locally via ephemeral QEMU + gateway (`debug <ARTIFACT\|SAVEPOINT>`) and over daemon (`debug --session`). |
+| Semantic deduplication (`--abstract-dedup`) | `soft` (deprioritize revisited abstract keys without pruning concrete states) or `hard` (prune revisited abstract keys). | Packaged via `--abstract-dedup <soft\|hard>` with guidance-capable formal oracles. See [Exploration](exploration.md#semantic-deduplication-and-formal-oracles). |
+
+## Formal verification inventory
+
+| Surface | Authority | Status | Documentation |
+|---|---|---|---|
+| Built-in Lean 4 live models (`--formal-model`) | `bin/crucible-model` (15 stateful models) | Packaged on local `run`, `replay`, `debug`, `campaign replay`, `campaign debug` (rejected with `--daemon`). | [Formal verification](formal-verification.md#built-in-lean-4-models), [Reference](reference-cli.md#formal-oracle-options) |
+| External workload oracles (`--workload-oracle`) | `crucible.formal-oracle.v1`, `bin/spatial-pacing-oracle`, `share/crucible/formal` (`Crucible.Workload`) | Packaged Lean 4 SDK and language-agnostic stdin/stdout protocol (`ndjson` and `binary-v1`). | [Formal verification](formal-verification.md#writing-a-custom-workload-oracle) |
+| Formal trace bus & enforcement | `--trace-profile`, `--trace-enable`, `--trace-disable`, `--oracle-mode`, `--oracle-encoding` | Packaged; pure observer bus (14 channels, fail-closed capability validation). | [Formal verification](formal-verification.md#attaching-live-oracles) |
+| Offline differential verifiers | `crucible-model diff-run`, `diff-campaign`, `check-trace`, `replay` | Packaged; runs in userspace with zero host cgroup/quota/root provisioning. | [Formal verification](formal-verification.md#offline-verification-with-crucible-model) |
 
 ## Rejected and non-guaranteed surfaces
 
@@ -197,10 +207,12 @@ The following are not inferred as supported from nearby schema concepts:
 - guest sensor, battery, power-supply, or cooling-device adapters;
 - arbitrary host QEMU, KVM, passthrough devices, or host GPU fault injection;
 - host `tc`, `netem`, namespaces, or load generators as deterministic inputs;
-- heterogeneous per-node guest images through the packaged CLI;
-- packaged AArch64 operator support merely because architecture types exist;
+- incomplete cross-architecture guest asset triplets (AArch64 is natively
+  packaged on `aarch64-linux` and supported cross-architecture on
+  `x86_64-linux` when the full `CRUCIBLE_KERNEL_AARCH64`,
+  `CRUCIBLE_ROOT_IMAGE_AARCH64`, and `CRUCIBLE_KERNEL_CMDLINE_AARCH64` triplet
+  is supplied together; partial triplets fail closed);
 - a raw-trace import CLI command;
-- ordinary `run`/`verify` automatic signal-store attachment;
 - every local workflow over the daemon; or
 - a general packaged distributed/fleet campaign operator.
 

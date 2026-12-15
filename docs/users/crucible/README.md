@@ -1,151 +1,134 @@
 # Operating Crucible
 
-Crucible is AOS's deterministic multi-VM simulation harness for testing systems
-whose failures depend on timing and event order. It runs guest machines under a
-patched build of QEMU's software emulator (TCG, the Tiny Code Generator),
-advances them under one authoritative scheduler, and
-records the decisions needed to reproduce and explore an execution.
+Crucible is AOS's deterministic multi-VM simulation harness for testing
+arbitrary Linux binaries, libraries, and distributed services whose failures
+depend on timing and event order. It boots guest machines under a patched build
+of QEMU's software emulator (TCG, the Tiny Code Generator), advances them under
+one authoritative scheduler, and records every decision needed to reproduce,
+debug, and explore an execution. Developers can run real deterministic QEMU
+sessions immediately on an ordinary Linux workstation with `--local`, and
+scale the same scenarios to offline formal checks or provisioned production
+campaign hosts.
 
-Crucible is currently an experimental developer tool. The local packaged-QEMU
-path is the primary supported operating mode. Remote execution, distributed
-campaigns, and some debugging workflows have narrower implementations than
-their command surfaces suggest; this guide calls those differences out
-explicitly.
+## Pick your starting path
+
+Crucible has three clean operating lanes. You do not need root privileges or
+host provisioning to start developing or testing locally.
+
+| Lane | Host setup | Commands and workflows | Evidence custody |
+|---|---|---|---|
+| **Local developer testing (`--local`)** | None (ordinary Linux workstation) | `run`, `verify`, `replay`, `save`, `resume`, `debug`, `search`, and `fuzz` with `--local` against real deterministic `qemu-crucible`. Uses a private `0o700` disk-backed `<artifact_dir>/local-attempts` and defaults `run_state_root` to `<artifact_dir>/local-run-state` (override with `--run-state-root`). Enforces `PR_SET_PDEATHSIG`, `PR_SET_NO_NEW_PRIVS`, `RLIMIT_FSIZE`, and optional delegated `systemd --user` cgroup v2, emits a stderr notice, and conflicts with `--campaign-deployment` and `--daemon`. Deliberately unavailable on `serve`, `selftest`, and `campaign`. | `custody_tier=local-developer-unprivileged`; `canonical_log` is byte-identical with production replay. |
+| **Offline, Nix VM, and remote workflows** | None | Author and validate scenarios in `cargo-shell.nix`, run offline formal verification (`crucible-model diff-run`, `diff-campaign`, `check-trace`), diff retained artifacts with `verify --compare`, talk to a remote host with `--daemon <addr>`, or run hermetic Nix checks (`checks.crucible.*`, `checks.formal.crucible`). | Offline verification or remote host custody. |
+| **Provisioned production / campaign host** | Dedicated cgroup-v2 root, ext4 `prjquota` `run_root`, distinct non-root child UID/GID, and `/etc/crucible/packaged-executor.toml` (or `--campaign-deployment`) | Required for `crucible serve`, `crucible selftest`, `crucible campaign`, and guarded production runs. See [campaign host setup](campaigns-host.md#start-the-single-host-owner). | `custody_tier=production-guarded`. |
+
+## First 2 minutes
+
+- [Quickstart](quickstart.md) — build `crucible`, run the representative
+  three-VM scenario with `--local`, verify determinism, and inspect locally
+  with zero host provisioning.
+- [Run your own binary or library](custom-workloads.md) — stage any local file
+  or directory into the stock guest with `--stage` and `--stage-cmd`, or boot
+  custom `--root-image`, `--kernel`, and `--initrd` assets.
+- [Formal verification and `diff-run`](formal-verification.md) — check traces
+  and compare runs or campaigns against the Lean formal model with
+  `crucible-model`.
+- [CLI reference](reference-cli.md) — look up every command, global flag, and
+  option.
 
 ## The model
 
-A scenario has four independent inputs:
+A scenario has four independent inputs, and a run adds a recorded schedule of
+decisions:
 
 ```text
 ScenarioDef = World + Plan + Properties + Seed
-```
-
-- **World** declares VM nodes, links, and their fixed configuration.
-- **Plan** declares faults and actions that may affect the world.
-- **Properties** grade the observed execution.
-- **Seed** is the root of every deterministic choice.
-
-A run adds a recorded schedule of decisions:
-
-```text
 Configuration = ScenarioDef + Schedule
 State(t) = reduce(ScenarioDef, Schedule[0..t])
 ```
 
-This distinction matters operationally. A `Plan` says what may happen; a
-`Schedule` records what did happen. A checkpoint is a position in that recorded
-execution. Save, resume, replay, and search all operate on the same
-content-addressed execution graph.
+- **World** declares VM nodes, links, and their fixed configuration.
+  `WorldNode::cmdline` is open: only `wcfg=` is validated, `crucible.workload=`
+  is optional, and built-in names like `httpd`, `httpget`, and `bench` are
+  example conventions rather than a closed workload list.
+- **Plan** declares faults and actions that may affect the world; a
+  **Schedule** records what actually happened.
+- **Properties** grade the observed execution from the canonical event log.
+- **Seed** is the root of every deterministic choice.
 
-## Terms
-
-These terms recur throughout the guide:
-
-- **Content-addressed**: named by the BLAKE3 hash of its bytes, written
-  `blake3:<64 lowercase hexadecimal digits>`.
-- **Admission**: the validation a scenario, plan, or checkpoint must pass
-  before any guest starts.
-- **Fail closed**: refuse the operation instead of continuing with missing,
-  mismatched, or unverified state.
-- **Scheduler quantum**: one bounded slice of execution between two points at
-  which the scheduler pauses the world; `--max-quanta` counts these.
-- **Reduction**: one independent execution of a scenario and schedule, as in
-  `reduce(ScenarioDef, Schedule)` above. `verify` compares reductions.
-- **Fingerprint**: a digest of deterministic machine and modeled state taken
-  at an admitted boundary and compared between executions.
-- **Frontier**: the alternate choices reachable from an execution prefix that
-  search or a campaign may still explore.
-- **Adapter**: the component that applies fault effects in one domain, such
-  as network, storage, or node.
-- **White-box channel**: the optional guest-host channel through which a
-  guest reports typed markers and requests application randomness.
-- **Reproduction artifact**: the self-contained `.crucible` file that `replay`
-  consumes. One written for a non-passing result is also called a failure
-  artifact.
+Key recurring terms are content-addressed BLAKE3 identities (`blake3:<64 hex>`),
+fail-closed admission before any guest starts, scheduler quanta
+(`--max-quanta`), independent reductions (`verify`), state fingerprints,
+explorable frontiers, domain fault adapters, the optional guest-host white-box
+channel, and self-contained `.crucible` reproduction artifacts. See
+[Scenarios](scenarios.md) and the
+[engineering glossary](../../engineering/crucible/glossary.md) for complete
+definitions.
 
 ## When to use it
 
 Crucible is a good fit when you need to:
 
+- run arbitrary Linux binaries, libraries, or multi-node services under
+  deterministic scheduling (using `--stage` / `--stage-cmd` for fast local
+  staging or custom `--root-image` / `--kernel` / `--initrd` / per-node asset
+  overrides);
 - reproduce a distributed-systems failure from the same scenario and schedule;
 - test partitions, loss, reordering, crashes, restarts, or deterministic I/O;
-- compare repeated executions for canonical-log or fingerprint divergence;
-- branch from a known execution point to test an alternate decision; or
-- search a bounded schedule space and retain self-contained findings.
+- compare repeated executions for canonical-log or fingerprint divergence; or
+- branch from a known execution point, search a bounded schedule space, and
+  retain self-contained findings.
 
-It is not a real-time benchmark, a model checker, a unit-test framework, or a
-general-purpose VM manager. Application traffic originates in the guests.
-Crucible observes and schedules it; it is not a host-side load generator.
+It is not a real-time benchmark, a unit-test framework, or a general-purpose VM
+manager. Application traffic originates inside the guests; Crucible schedules
+and observes it rather than generating load from the host. Crucible is
+experimental, and narrower surfaces (remote daemon fidelity, distributed
+campaigns, and some debugging paths) are labeled explicitly in
+[support boundaries](support.md).
 
-## Prerequisites
+## Prerequisites and packaging
 
 - A Linux host supported by the repository flake (`x86_64-linux` or
-  `aarch64-linux`).
-- Nix with flakes enabled.
-- Enough CPU, memory, and storage for the guest topology.
+  `aarch64-linux`) with Nix flakes enabled.
+- Enough CPU, memory, and storage for the guest topology. Crucible runs QEMU
+  TCG rather than KVM, so KVM is not required.
+- `pkgs.crucible` natively supports both `x86_64-linux` (`qemu-system-x86_64`,
+  `console=ttyS0`) and `aarch64-linux` (`qemu-system-aarch64`,
+  `console=ttyAMA0`). Cross-architecture AArch64 guests also run on
+  `x86_64-linux` when you supply the complete `CRUCIBLE_KERNEL_AARCH64`,
+  `CRUCIBLE_ROOT_IMAGE_AARCH64`, and `CRUCIBLE_KERNEL_CMDLINE_AARCH64` triplet.
 
-Crucible uses QEMU TCG, not KVM. KVM is not required. The packaged production
-path is currently wired to `qemu-system-x86_64`; treat AArch64 guest support in
-the scenario schema as an implementation surface, not a documented operator
-support guarantee.
-
-## Build and smoke-test the package
-
-From the repository root, enter the development shell with `nix develop`
-(or use the repository's direnv configuration), then build the complete suite:
+From the repository root, enter `nix develop` (or load direnv) and build the
+suite:
 
 ```sh
 aos-dev build package crucible
 ```
 
-The result includes the `crucible` CLI, patched QEMU, matching plugin, Crucible
-kernel, and fixture root image. The CLI has compile-time paths to the matching
-artifacts, so a packaged invocation normally needs no discovery flags.
-`aos-dev` is the repository's source-built development entry point at
-`tools/dev/aos-dev`. The command above creates `./result`; omitting the output
-link with `--no-out-link` requires using the returned store path instead.
-
-Run the live QEMU self-test before authoring or investigating a scenario:
-
-```sh
-./result/bin/crucible selftest
-```
-
-The production command runs the live QEMU gates by default. It fails closed if
-it cannot discover and validate a matched QEMU/plugin pair. Its live probes
-also load the provisioned campaign-executor deployment described under
-[First run](#first-run), so the self-test passes only on a provisioned host.
+To preserve the Apache/GPL process boundary, the Apache-2.0
+`crucible-controller` binary is forbidden from embedding QEMU, plugin, kernel,
+or fixture store paths. Instead, `./result/bin/crucible` is a runtime wrapper
+that exports the matched default `CRUCIBLE_*` environment variables (including
+`CRUCIBLE_QEMU`, `CRUCIBLE_PLUGIN`, `CRUCIBLE_MODEL`, `CRUCIBLE_KERNEL`,
+`CRUCIBLE_ROOT_IMAGE`, and `CRUCIBLE_KERNEL_CMDLINE`) before executing the
+controller. The suite also includes `crucible-model`, `gdb`, `ssh`, and the
+example scenario generators. Passing `--no-out-link` omits `./result`, so use
+the returned store path in that case.
 
 ## First run
 
-Local QEMU runs require a durable `CRUCIBLE_RUN_STATE_ROOT` and a provisioned
-campaign-executor deployment. An administrator must supply the dedicated
-cgroup-v2 and ext4 project-quota roots described in
-[campaign setup](campaigns-host.md#start-the-single-host-owner). Building the package
-does not provision these host resources. Select the owner-only deployment file
-with `--campaign-deployment`, `CRUCIBLE_CAMPAIGN_DEPLOYMENT`, or the default
-`/etc/crucible/packaged-executor.toml`.
+### Zero-setup local developer run (`--local`)
 
-After provisioning, set the paths for this shell:
-
-```sh
-mkdir -p .crucible/run-state
-export CRUCIBLE_RUN_STATE_ROOT="$PWD/.crucible/run-state"
-export CRUCIBLE_CAMPAIGN_DEPLOYMENT=/path/to/campaign-executor.toml
-```
-
-Run the built-in happy-path scenario with an explicit seed:
+Start immediately on any Linux workstation with no root setup:
 
 ```sh
 ./result/bin/crucible \
   --seed 0x2a \
-  run builtin:happy-path.scn
+  run --local builtin:happy-path.scn
 ```
 
-When standard output is a terminal, the default rendering is a human-readable
-table. When output is redirected or piped, the default is newline-delimited JSON
-for automation. Pass `--format` when a command must use a fixed representation
-regardless of its output destination.
+When standard output is a terminal, Crucible renders a human-readable table;
+when redirected or piped, it emits newline-delimited JSON. Pass `--format` to
+fix the representation.
 
 Other built-in inputs are:
 
@@ -155,40 +138,82 @@ builtin:crash-restart.scn
 fault-campaign.fam
 ```
 
-The `.scn` names identify built-in scenarios. `fault-campaign.fam` identifies
+The `.scn` names identify built-in scenarios; `fault-campaign.fam` identifies
 the built-in family used by `fuzz`.
+
+To run your own executable without building a custom root image, pass
+`--stage <[NODE=]PATH>` and `--stage-cmd <CMD>` on `run` or `verify` (or
+override guest images with `--root-image`, `--kernel`, `--initrd`,
+`--node-root-image <NODE=PATH>`, `--node-kernel`, and `--node-initrd`). See
+[Run your own binary or library](custom-workloads.md).
+
+### Provisioned production host
+
+Guarded production runs, `crucible serve`, `crucible selftest`, and
+`crucible campaign` require a durable run-state root (`--run-state-root` or
+`CRUCIBLE_RUN_STATE_ROOT`) and a provisioned campaign-executor deployment
+providing the dedicated cgroup-v2 root, ext4 `prjquota` `run_root`, and
+distinct non-root child UID/GID described in
+[campaign host setup](campaigns-host.md#start-the-single-host-owner). Building
+the package does not provision these host resources.
+
+Select the deployment file with `--campaign-deployment`,
+`CRUCIBLE_CAMPAIGN_DEPLOYMENT`, or the default
+`/etc/crucible/packaged-executor.toml`, then validate the host before running
+production workloads:
+
+```sh
+mkdir -p .crucible/run-state
+export CRUCIBLE_RUN_STATE_ROOT="$PWD/.crucible/run-state"
+export CRUCIBLE_CAMPAIGN_DEPLOYMENT=/path/to/campaign-executor.toml
+
+./result/bin/crucible selftest
+./result/bin/crucible --seed 0x2a run builtin:happy-path.scn
+```
+
+`crucible selftest` validates a provisioned production host and fails closed
+without a valid deployment; developers on an unprovisioned workstation should
+use `crucible run --local` instead.
 
 ## Operational workflow
 
-The usual progression is:
-
-1. Run `selftest` to validate the packaged backend.
-2. Run a scenario with an explicit seed and bounded terminal condition.
-3. Inspect the event log and branch on the process exit code.
-4. Use `verify` to compare independent reductions.
-5. Replay any emitted failure artifact before changing the scenario.
-6. Save or resume when investigating a particular execution prefix; use
-   `campaign branch` for an authenticated alternate Campaign decision.
-7. Use bounded `search` or `fuzz` only after ordinary runs are deterministic.
-8. Cluster findings retained by a campaign snapshot with `triage`.
+1. Start locally with `run --local` using an explicit seed and bounded terminal
+   condition (or validate a provisioned host first with `selftest`).
+2. Inspect the event log and branch on the process exit code.
+3. Use `verify --local` (or production `verify`) to compare independent
+   reductions.
+4. Replay any emitted `.crucible` failure artifact before changing the scenario,
+   or compare traces against the formal model with `crucible-model diff-run`.
+5. Use `save` / `resume` and `debug` to inspect a specific execution prefix;
+   use `campaign branch` on a provisioned host for authenticated alternate
+   campaign decisions.
+6. Run bounded `search` or `fuzz` only after ordinary runs are deterministic.
+7. Cluster findings retained by a campaign snapshot with `triage`.
 
 ## Guide map
 
-Start with the [representative-scenario quickstart](quickstart.md). It builds
-the suite, generates a three-VM nginx, curl, and I/O-probe scenario through the
-public Rust API, and installs its content-addressed I/O objects before execution.
-
-After the quickstart, the remaining pages are grouped by task.
+Start with the [quickstart](quickstart.md) or
+[Run your own binary or library](custom-workloads.md), then use the remaining
+pages by task.
 
 **Start here**
 
+- [Quickstart](quickstart.md) runs the representative three-VM scenario locally
+  with `--local`, verifies determinism, inspects locally, and shows how to
+  switch to a provisioned host.
+- [Run your own binary or library](custom-workloads.md) covers staging local
+  files or directories with `--stage` / `--stage-cmd`, custom guest images and
+  kernels, and open `WorldNode::cmdline` workloads.
+- [Formal verification and `diff-run`](formal-verification.md) explains
+  `crucible-model` offline checks (`diff-run`, `diff-campaign`, `check-trace`),
+  attached formal oracles, and `checks.formal.crucible`.
 - [Support boundaries](support.md) distinguishes packaged operator features,
   public APIs, repository certification surfaces, model-only behavior, and
   deliberately rejected device concepts.
 - [Scenarios](scenarios.md) explains scenario identity, authoring, and input
   resolution.
-- [Running Crucible](running.md) covers backend discovery, seeds, terminal
-  conditions, output, and exit codes.
+- [Running Crucible](running.md) covers `--local` vs. production execution,
+  backend discovery, seeds, terminal conditions, output, and exit codes.
 
 **Author**
 
@@ -223,8 +248,8 @@ After the quickstart, the remaining pages are grouped by task.
   `replay`, `save`, and `resume`.
 - [Stores and artifacts](artifacts.md) distinguishes scenarios, DAG objects,
   checkpoints, handles, reproduction artifacts, findings, and reports.
-- [Interactive control and debugging](debugging.md) covers the current
-  interactive and debugger surfaces.
+- [Interactive control and debugging](debugging.md) covers local and remote
+  interactive control, GDB attachment, and time-travel debugging.
 - [CI](ci.md) shows a bounded, reproducible pipeline with retained failure
   artifacts.
 - [Troubleshooting](troubleshooting.md) maps common failures to corrective
@@ -235,8 +260,8 @@ After the quickstart, the remaining pages are grouped by task.
 - [Exploration](exploration.md) covers bounded search, fuzzing, and triage.
 - [Lazy campaigns](campaigns.md) covers the single-host campaign repository,
   verified import, lifecycle control, authenticated inspection, and current
-  executor-attachment boundary.
-  Its pages are [campaign inputs](campaigns-inputs.md),
+  executor-attachment boundary. Its pages are
+  [campaign inputs](campaigns-inputs.md),
   [owner and host setup](campaigns-host.md),
   [operating a campaign](campaigns-operating.md), and
   [store maintenance](campaigns-store.md).
@@ -245,8 +270,9 @@ After the quickstart, the remaining pages are grouped by task.
 
 - [Daemon operation](daemon.md) documents the remote control plane and its
   current fidelity limitation.
-- [Lazy campaigns](campaigns-host.md#start-the-single-host-owner) also describes
-  the host resources and deployment file that local QEMU runs require.
+- [Campaign host setup](campaigns-host.md#start-the-single-host-owner)
+  describes the host resources and deployment file required for production
+  runs, `serve`, `selftest`, and campaigns.
 
 **Reference**
 
@@ -265,9 +291,11 @@ After the quickstart, the remaining pages are grouped by task.
 
 | Goal | Start here | Exhaustive details |
 |---|---|---|
+| Build and run a first workload locally | [Quickstart](quickstart.md) | [Running Crucible](running.md) |
+| Run your own binary, library, or custom guest image | [Run your own binary or library](custom-workloads.md) | [CLI reference](reference-cli.md) |
+| Verify runs or campaigns against the Lean formal model | [Formal verification and `diff-run`](formal-verification.md) | [Formal model conformance](../../engineering/crucible/formal-model-conformance.md) |
 | Audit whether a feature is documented | [Feature coverage](coverage.md) | Implementation registry and coverage tests |
 | Decide whether a surface is operationally supported | [Support boundaries](support.md) | [Reference](reference.md) |
-| Build and run a first workload | [Representative-scenario quickstart](quickstart.md) | [Running Crucible](running.md) |
 | Generate a signal-driven scenario | [Authoring fault scenarios](authoring.md) | [Signals and bindings](reference-plan.md#plans-signals-bindings-and-faults) |
 | Declare fault-addressable objects | [Fault topology reference](topology.md) | [Canonical scenario reference](reference-world.md#canonical-scenario-document) |
 | Simulate network failures | [Network faults](network-faults.md) | [Effect registry](reference-plan.md#exhaustive-effect-registry) |

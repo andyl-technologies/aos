@@ -29,11 +29,21 @@ daemon TLS options and each option's default are in the
 
 ## Backend discovery
 
-For both QEMU and the plugin, discovery order is:
+The packaged `$out/bin/crucible` executable is a runtime wrapper script around
+the Apache-2.0 `crucible-controller` binary. To maintain the Apache/GPL process
+boundary, `crucible-controller` contains **no** compile-time paths to QEMU, the
+plugin, guest kernels, or fixtures; instead, the suite wrapper exports default
+`CRUCIBLE_*` environment variables (`CRUCIBLE_QEMU`, `CRUCIBLE_PLUGIN`,
+`CRUCIBLE_DEBUG_GATEWAY`, `CRUCIBLE_MODEL`,
+`CRUCIBLE_NATIVE_GUEST_ARCHITECTURE`, `CRUCIBLE_KERNEL`, `CRUCIBLE_ROOT_IMAGE`,
+`CRUCIBLE_KERNEL_CMDLINE`, and the host-native `*_X86_64` or `*_AARCH64`
+triplet) whenever the caller has not already set them.
 
-1. `--qemu` or `--plugin`;
-2. `CRUCIBLE_QEMU` or `CRUCIBLE_PLUGIN`;
-3. compile-time paths from the AOS package closure.
+For QEMU, the plugin, and guest boot assets, resolution precedence is:
+
+1. explicit CLI flags (`--qemu`, `--plugin`, `--kernel`, `--root-image`, etc.);
+2. caller-supplied `CRUCIBLE_*` environment variables;
+3. packaged defaults exported at runtime by the `$out/bin/crucible` wrapper.
 
 Crucible does not search the host `PATH` for QEMU. It checks that QEMU is the
 patched build, reads the installed build marker, reads the plugin's ELF marker,
@@ -41,6 +51,65 @@ and verifies build identity and shared-memory ABI compatibility before running.
 
 `--backend auto` does not mean "use anything available." In a production build
 it resolves to the validated QEMU backend or fails with status `4`.
+
+## Local developer mode
+
+Pass `--local` to run unprivileged local simulations on a developer workstation
+without root privileges, host cgroup/quota setup, or a provisioned
+`--campaign-deployment`:
+
+```sh
+./result/bin/crucible \
+  --seed 0x9f86d081884c7d65 \
+  run --local scenario.toml
+```
+
+`--local` is accepted on `run`, `verify`, `replay`, `save`, `resume`, `debug`,
+`search`, and `fuzz`:
+
+- It conflicts with `--campaign-deployment` and `--daemon`.
+- It is deliberately unavailable on `serve`, `selftest`, and `campaign`, which
+  keep strict guarded host custody.
+- When `--run-state-root` and `CRUCIBLE_RUN_STATE_ROOT` are unset, `--local`
+  defaults `run_state_root` to `<artifact-dir>/local-run-state` and attempt
+  working directories to `<artifact-dir>/local-attempts`.
+- Artifacts and evidence are tagged `custody_tier=local-developer-unprivileged`
+  while preserving a byte-identical `canonical_log` compared to guarded runs.
+
+See [Quickstart](quickstart.md) for a zero-root first-run walkthrough.
+
+## Guest assets and 9p staging
+
+`run`, `verify`, `save`, `resume`, `replay`, `search`, `fuzz`, `debug`, and
+`serve` accept first-class guest asset and run-state flags, overriding
+`CRUCIBLE_*` environment variables and packaged wrapper defaults:
+
+- `--kernel <PATH>`, `--root-image <PATH>`, `--initrd <PATH>`,
+  `--kernel-cmdline <STR>`, and `--root-image-format <raw|qcow2>` set default
+  guest boot assets;
+- repeatable `--node-root-image <NODE=PATH>`, `--node-kernel <NODE=PATH>`, and
+  `--node-initrd <NODE=PATH>` supply heterogeneous per-node guest assets; and
+- `--run-state-root <DIR>` selects the durable QEMU process-supervision root.
+
+For lightweight workload iteration without rebuilding a root filesystem image,
+`run` and `verify` also accept repeatable deterministic 9p staging flags:
+
+```sh
+./result/bin/crucible store pack-9p ./my-workload-dir
+./result/bin/crucible run --local scenario.toml \
+  --stage node-a=./my-workload-dir \
+  --stage-cmd "/mnt/stage/run-workload"
+```
+
+Use `--stage <[NODE=]PATH>` to stage a host file, directory, or pre-packed
+`crucible store pack-9p` artifact into all nodes or a single node, and
+`--stage-cmd <CMD>` to execute a command inside the guest against the staged
+mount. See [Custom workloads](custom-workloads.md) and the
+[command-line reference](reference-cli.md#local-developer-mode-and-guest-asset-options).
+
+To attach live Lean 4 or custom `crucible.formal-oracle.v1` invariant checkers
+to local `run`, `replay`, or `debug` invocations (`--formal-model`,
+`--workload-oracle`), see [Formal verification](formal-verification.md).
 
 ## Seed resolution
 
@@ -223,7 +292,8 @@ Run the default live subset with:
 ```
 
 Each live probe loads the guarded campaign-executor deployment, resolved as
-for `run`. Provision the host as described in
+for guarded `run` (`selftest` deliberately does not support `--local`).
+Provision the host as described in
 [campaign setup](campaigns-host.md#start-the-single-host-owner) first.
 
 To select gates explicitly, pass a comma-separated list:
