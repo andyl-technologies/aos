@@ -201,3 +201,73 @@ fn network_output_resume_retries_a_busy_idle_reservation_after_the_control_ack()
     TEST_ICOUNT_RAW.set(0);
     Ok(())
 }
+
+#[test]
+fn network_output_while_device_io_is_active_fences_via_max_advance_without_vmstop()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _runtime_state = crate::runtime::isolate_runtime_state_for_test();
+    let mut fixture = OutputFixture::new()?;
+    let state = fixture.state()?;
+    state.on_vcpu_init(0)?;
+    TEST_ICOUNT_RAW.set(20);
+    TEST_CLOCK_DEADLINE_PS.set(-1);
+    fixture.slot.store_device_completion_deadline_tick(1_500);
+    fixture.slot.mark_device_io_active();
+
+    state.on_network_tx(20, b"tx-during-blk")?;
+
+    // Native `vm_stop` must not be requested while device I/O is active, or
+    // QEMU's `bdrv_drain_all` would deadlock against the future completion.
+    assert_eq!(TEST_REQUEST_VMSTOP_CALLS.get(), 0);
+    assert_eq!(state.max_advance_icount()?, 20);
+    let snapshot = fixture.slot.snapshot();
+    assert_eq!(snapshot.status, STATUS_IDLE);
+    assert_eq!(snapshot.current_icount, 1_000);
+    assert_eq!(snapshot.idle_wake_icount, 1_000);
+
+    // Once the host drains the outbound frame, `max_advance_icount` resumes
+    // advancing toward the pinned device completion deadline.
+    let consumed = fixture.outbound.dequeue(&fixture.outbound_entries)?;
+    assert!(consumed.is_some());
+    assert_eq!(state.max_advance_icount()?, 30);
+    TEST_ICOUNT_RAW.set(0);
+    Ok(())
+}
+
+#[test]
+fn vcpu_idle_skips_idle_publication_when_due_inbound_network_rx_is_delivered()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _runtime_state = crate::runtime::isolate_runtime_state_for_test();
+    let mut fixture = OutputFixture::new()?;
+    let frame = FrameEntry::new(1_000, 1, 0, b"rx-wake")?;
+    fixture
+        .inbound
+        .enqueue(&mut fixture.inbound_entries, &frame)?;
+    let state = fixture.state()?;
+    state.on_vcpu_init(0)?;
+    TEST_ICOUNT_RAW.set(20);
+    TEST_CLOCK_DEADLINE_PS.set(5_000);
+    LAST_QUEUED_ADVANCE_TICK.set(-1);
+
+    state.on_vcpu_idle(0, 20)?;
+
+    // Delivering the due inbound frame raises a NIC interrupt at `1_000`;
+    // `on_vcpu_idle` must keep `STATUS_RUNNING` instead of publishing
+    // `STATUS_IDLE` with the future timer deadline `5_000`.
+    assert_eq!(fixture.inbound.read_index(), 1);
+    let snapshot = fixture.slot.snapshot();
+    assert_eq!(snapshot.status, STATUS_RUNNING);
+    assert_eq!(snapshot.current_icount, 1_000);
+    assert!(!state.idle_advance_is_pending());
+    assert!(!state.all_halted_idle_handled.load(Ordering::Acquire));
+
+    // Because the one-shot edge was cleared, a subsequent halt with no due
+    // inbound frames proceeds normally to schedule the next idle advance.
+    TEST_CLOCK_DEADLINE_PS.set(1_500);
+    state.on_vcpu_idle(0, 20)?;
+    assert!(state.idle_advance_is_pending());
+    assert_eq!(LAST_QUEUED_ADVANCE_TICK.get(), 1_500);
+    TEST_ICOUNT_RAW.set(0);
+    TEST_CLOCK_DEADLINE_PS.set(-1);
+    Ok(())
+}

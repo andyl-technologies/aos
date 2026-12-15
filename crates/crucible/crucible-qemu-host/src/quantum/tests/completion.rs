@@ -208,6 +208,87 @@ fn qemu_quantum_accepts_a_release_acknowledged_runtime_clamp() {
 }
 
 #[test]
+fn halted_vcpu_with_sub_ceiling_or_unpinned_device_io_never_attests_beyond_ceiling_deadline() {
+    let slot = NodeSlot::default();
+    let inbound_ring = RingHeader::new();
+    let outbound_ring = RingHeader::new();
+    let mut inbound_entries = frame_entries(8);
+    let mut outbound_entries = frame_entries(8);
+    let mut hot_path = hot_path(
+        &slot,
+        &inbound_ring,
+        &mut inbound_entries,
+        &outbound_ring,
+        &mut outbound_entries,
+    );
+
+    // Case 1: Halted vCPU with a guest timer beyond the ceiling (500 > 100),
+    // but an active block I/O completion pinned strictly inside the ceiling (60).
+    let pending = match hot_path.start_quantum(horizon(100), QemuQuantumStopCondition::Ceiling) {
+        Ok(pending) => pending,
+        Err(error) => panic!("quantum start should publish ceiling: {error}"),
+    };
+    if let Err(error) = slot.publish_idle(40, 500) {
+        panic!("plugin idle report should publish: {error}");
+    }
+    slot.mark_device_io_active();
+    slot.store_device_completion_deadline_tick(60);
+    assert!(matches!(
+        hot_path.poll_quantum(&pending),
+        Err(QemuQuantumError::PluginReportNotPublished {
+            current_icount: 40,
+            ceiling: 100,
+        })
+    ));
+
+    // Even after a runtime clamp at 40, the reported next_deadline must be
+    // clamped to the sub-ceiling device deadline (60), never the stale 500.
+    let clamp = match authorize_advance_ceiling(40, 40, None) {
+        Ok(clamp) => clamp,
+        Err(error) => panic!("completed coordinate should authorize a clamp: {error}"),
+    };
+    if let Err(error) =
+        slot.publish_scheduler_advance(clamp, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+    {
+        panic!("completed quantum clamp should publish: {error}");
+    }
+    if let Err(error) = slot.request_control_boundary(0, None) {
+        panic!("runtime clamp should request a control boundary: {error}");
+    }
+    if let Err(error) = slot.publish_control_boundary(40, 0) {
+        panic!("plugin should publish the requested control boundary: {error}");
+    }
+    slot.acknowledge_control_boundary();
+    let report = match hot_path.poll_quantum(&pending) {
+        Ok(report) => report,
+        Err(error) => panic!("clamped sub-ceiling device IO should report a pause: {error}"),
+    };
+    assert_eq!(report.outcome, AdvanceOutcome::Paused { at: icount(40) });
+    assert_eq!(report.final_state.next_deadline, Some(icount(60)));
+
+    // Case 2: Unpinned active device IO (`deadline == 0`) must not satisfy clamp
+    // attestation or report a beyond-ceiling deadline.
+    slot.store_device_completion_deadline_tick(0);
+    assert!(matches!(
+        hot_path.poll_quantum(&pending),
+        Err(QemuQuantumError::PluginReportNotPublished {
+            current_icount: 40,
+            ceiling: 100,
+        })
+    ));
+
+    // Case 3: Once pinned strictly beyond the ceiling (250 > 100), the reported
+    // deadline is tightened to min(500, 250) = 250 > 100.
+    slot.store_device_completion_deadline_tick(250);
+    let report = match hot_path.finish_quantum(pending) {
+        Ok(report) => report,
+        Err(error) => panic!("beyond-ceiling pinned device IO should finish: {error}"),
+    };
+    assert_eq!(report.outcome, AdvanceOutcome::Paused { at: icount(40) });
+    assert_eq!(report.final_state.next_deadline, Some(icount(250)));
+}
+
+#[test]
 fn qemu_quantum_accepts_a_running_resume_at_the_exact_clamp() {
     let slot = NodeSlot::default();
     let inbound_ring = RingHeader::new();

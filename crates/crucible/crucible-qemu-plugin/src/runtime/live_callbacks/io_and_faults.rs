@@ -128,7 +128,7 @@ impl LiveVcpuTimeCallbackState {
     }
 
     pub(super) fn on_block_wait(&self, _request_id: u32) -> Result<(), LiveVcpuTimeCallbackError> {
-        if self.idle_advance_is_pending() {
+        if self.idle_advance_is_pending() || self.has_unconsumed_network_output_stop()? {
             return Ok(());
         }
         if !self.all_vcpus_halted_for_device_wait()? {

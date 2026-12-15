@@ -418,6 +418,22 @@ fn advance_rejects_checkpoint_idle_until_qemu_releases_it() {
 }
 
 #[test]
+fn zero_length_advance_at_checkpoint_idle_coordinate_does_not_hold_unreleased() {
+    let slot = crucible_qemu_shmem::NodeSlot::new(crucible_qemu_shmem::KIND_VM);
+    slot.arm_external_state_restore_ceiling(40)
+        .unwrap_or_else(|error| panic!("zero-length ceiling should publish: {error}"));
+    slot.publish_idle(40, 40)
+        .unwrap_or_else(|error| panic!("zero-length idle should publish: {error}"));
+    let zero_length = slot.snapshot();
+
+    assert_eq!(checkpoint_idle_coordinate(&zero_length), None);
+    assert!(!checkpoint_idle_publication_is_unreleased(
+        Some(40),
+        &zero_length,
+    ));
+}
+
+#[test]
 fn advance_accepts_future_idle_without_a_generation_fence() {
     let slot = crucible_qemu_shmem::NodeSlot::new(crucible_qemu_shmem::KIND_VM);
     slot.arm_external_state_restore_ceiling(200)
@@ -705,26 +721,47 @@ fn completed_clamp_accepts_preserved_future_idle_deadline() {
         &slot.snapshot(),
     ));
     // An idle node with an active in-flight device completion strictly in the
-    // future is settled at the clamped coordinate; due or unpinned freezes stay
-    // unsettled.
+    // future is settled at the clamped coordinate only when the host has pinned
+    // a future completion deadline; due or unpinned freezes stay unsettled even
+    // if `idle_wake_icount` retains a future guest timer or `IDLE_WAKE_NONE`.
     slot.publish_idle(40, 180)
         .unwrap_or_else(|error| panic!("future device idle should publish: {error}"));
-    assert!(completed_quantum_clamp_is_settled(
+    assert!(!completed_quantum_clamp_is_settled_with_device_deadline(
         true,
         true,
         40,
         200,
         false,
+        0,
+        &slot.snapshot(),
+    ));
+    assert!(!completed_quantum_clamp_is_settled_with_device_deadline(
+        true,
+        true,
+        40,
+        200,
+        false,
+        40,
+        &slot.snapshot(),
+    ));
+    assert!(completed_quantum_clamp_is_settled_with_device_deadline(
+        true,
+        true,
+        40,
+        200,
+        false,
+        180,
         &slot.snapshot(),
     ));
     slot.publish_idle(40, 40)
         .unwrap_or_else(|error| panic!("due device idle should publish: {error}"));
-    assert!(!completed_quantum_clamp_is_settled(
+    assert!(!completed_quantum_clamp_is_settled_with_device_deadline(
         true,
         true,
         40,
         40,
         false,
+        0,
         &slot.snapshot(),
     ));
     slot.clear_device_io_active();
@@ -1043,6 +1080,20 @@ fn active_device_io_freeze_holds_both_unpinned_and_due_idle_publications_pending
     // freeze; clearing `device_io_active` releases the guard completely.
     assert!(slot.publish_idle(500, 600).is_ok());
     assert!(!device_io_freeze_is_pending(&slot.snapshot()));
+    // With deadline awareness, unpinned (0) or due (<= 500) device I/O stays
+    // pending even when `idle_wake_icount` holds a future timer (600 > 500).
+    assert!(device_io_freeze_is_pending_with_deadline(
+        &slot.snapshot(),
+        0
+    ));
+    assert!(device_io_freeze_is_pending_with_deadline(
+        &slot.snapshot(),
+        500
+    ));
+    assert!(!device_io_freeze_is_pending_with_deadline(
+        &slot.snapshot(),
+        600
+    ));
 
     slot.clear_device_io_active();
     assert!(slot.publish_idle(500, 500).is_ok());

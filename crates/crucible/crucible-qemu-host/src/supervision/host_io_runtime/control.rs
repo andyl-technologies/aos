@@ -418,26 +418,42 @@ impl QemuLiveHostIoRuntime {
             // host observation timing from selecting liveness. Servicing device
             // work invalidates the retained deadline and requires another
             // observation after the current-coordinate fence.
-            let device_completion_deadline = self
-                .region
-                .node_slot(self.vm_slot)
-                .map_err(map_slot_error)?
-                .device_completion_deadline_tick();
-            if completed_quantum_clamp_is_settled_with_device_deadline(
-                boundary_acknowledged,
-                boundary_exactly_acknowledged,
-                snapshot.current_icount,
-                expected_idle_wake_icount,
-                device_progress,
-                device_completion_deadline,
-                &observed,
-            ) {
+            let block_in_flight = self
+                .block
+                .as_ref()
+                .is_some_and(|block| block.worker.work_in_flight());
+            let block_unpinned = block_in_flight || self.block_outbound_has_unconsumed_frames()?;
+            let device_completion_deadline = if block_unpinned {
+                0
+            } else {
+                self.region
+                    .node_slot(self.vm_slot)
+                    .map_err(map_slot_error)?
+                    .device_completion_deadline_tick()
+            };
+            if !block_unpinned
+                && completed_quantum_clamp_is_settled_with_device_deadline(
+                    boundary_acknowledged,
+                    boundary_exactly_acknowledged,
+                    snapshot.current_icount,
+                    expected_idle_wake_icount,
+                    device_progress,
+                    device_completion_deadline,
+                    &observed,
+                )
+            {
                 self.performance.finish(self.vm_slot, "acknowledged");
                 return Ok(());
             }
             let Some(remaining) = deadline.remaining() else {
                 break;
             };
+            if block_progress || block_unpinned {
+                if block_in_flight {
+                    std::thread::yield_now();
+                }
+                continue;
+            }
             self.observe_pending_wait(
                 "clamp-ack-pending",
                 &observed,

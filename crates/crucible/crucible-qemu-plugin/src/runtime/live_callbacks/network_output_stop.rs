@@ -119,11 +119,34 @@ impl LiveVcpuTimeCallbackState {
         }
     }
 
+    /// Reports whether an emitted network frame still awaits host consumption.
+    pub(super) fn has_unconsumed_network_output_stop(
+        &self,
+    ) -> Result<bool, LiveVcpuTimeCallbackError> {
+        let Some(network) = self.network.as_ref() else {
+            return Ok(false);
+        };
+        let mut owner = network.try_output_stop()?;
+        Ok(network.unconsumed_output_stop(&mut owner)?.is_some())
+    }
+
     /// Fences the exact output coordinate before native dispatch can continue.
     pub(super) fn request_network_output_stop(
         &self,
         original: network_output_stop::RetainedNetworkOutputStop,
     ) -> Result<(), LiveVcpuTimeCallbackError> {
+        if PluginShmemOrdering::device_io_active(self.slot.get()) {
+            // Calling `vm_stop(RUN_STATE_PAUSED)` while a `crucible-shmem`
+            // block coroutine is in flight enters QEMU's `do_vm_stop` ->
+            // `bdrv_drain_all()`, deadlocking against the future completion
+            // deadline because virtual time cannot advance while stopped.
+            // Keep `RetainedNetworkOutputStop` armed and exit the active TCG
+            // translation block instead; `max_advance_icount` and
+            // `on_block_wait` hold the guest at `original` until the host
+            // clamps and drains the TX ring.
+            self.force_vcpu_exit_for_device_submit();
+            return Ok(());
+        }
         let admission = self.request_checkpoint_vmstop_observed("network-output", Some(original));
         if let Err(LiveVcpuTimeCallbackError::CheckpointVmStopRejected { status, .. }) = &admission
         {

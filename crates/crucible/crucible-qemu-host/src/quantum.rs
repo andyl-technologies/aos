@@ -35,11 +35,13 @@ mod channel;
 mod support;
 
 pub use support::QemuQuantumError;
-pub(crate) use support::idle_state_from_snapshot;
 use support::{
-    authorize_qemu_delivery_ceiling, completed_quantum_clamp_is_attested,
-    device_io_freeze_from_snapshot, first_boundary_at_or_after, qemu_scheduler_node,
-    quantum_outcome, validate_queue_capacity,
+    authorize_qemu_delivery_ceiling, device_io_freeze_from_snapshot, first_boundary_at_or_after,
+    qemu_scheduler_node, quantum_outcome, validate_queue_capacity,
+};
+pub(crate) use support::{
+    clamp_idle_state_for_active_device_io, completed_quantum_clamp_is_attested,
+    device_io_blocks_ceiling_settlement, idle_state_from_snapshot,
 };
 
 const QUANTUM_FINGERPRINT_DOMAIN: &str = "crucible.qemu.quantum-shmem-fingerprint.v1";
@@ -613,24 +615,39 @@ impl<'a> QemuQuantumShmemHotPath<'a> {
             && final_snapshot.idle_wake_icount != crucible_qemu_shmem::IDLE_WAKE_NONE
         {
             // A release-acknowledged clamp may be followed immediately by a
-            // vCPU-resume publication. Dispatch remains fenced at the completed
-            // coordinate, and the attested retained timer is still the exact
-            // reason the quantum paused. Preserve that boundary evidence rather
-            // than making the scheduler depend on a later status re-read.
+            // transient `STATUS_RUNNING` publication (for example when
+            // `on_vcpu_idle` republishes `current_icount` at the clamped
+            // ceiling before re-arming its idle wait). Dispatch remains fenced
+            // at the completed coordinate, so preserve the retained timer and
+            // then tighten it against any active device completion below.
             final_state.next_deadline = Some(Icount {
                 retired: final_snapshot.idle_wake_icount,
             });
         }
-        let settled = final_snapshot.settles(pending.ceiling.retired, pending.settlement_sequence)
+        clamp_idle_state_for_active_device_io(
+            &mut final_state,
+            &final_snapshot,
+            device_completion_deadline,
+        );
+        let settled = !device_io_blocks_ceiling_settlement(
+            &final_snapshot,
+            device_completion_deadline,
+            pending.ceiling.retired,
+        ) && (final_snapshot
+            .settles(pending.ceiling.retired, pending.settlement_sequence)
             || (final_snapshot.max_advance_icount == pending.ceiling.retired
                 && final_snapshot.settles_current_advance())
             || pending
                 .discovery_settlement_snapshot
                 .is_some_and(|discovery| {
-                    discovery.settles(pending.ceiling.retired, pending.settlement_sequence)
+                    !device_io_blocks_ceiling_settlement(
+                        &discovery,
+                        device_completion_deadline,
+                        pending.ceiling.retired,
+                    ) && (discovery.settles(pending.ceiling.retired, pending.settlement_sequence)
                         || (discovery.max_advance_icount == pending.ceiling.retired
-                            && discovery.settles_current_advance())
-                });
+                            && discovery.settles_current_advance()))
+                }));
         let boundary = classify_quantum_boundary(
             &final_state,
             pending.ceiling.retired,

@@ -593,16 +593,33 @@ impl QemuNode {
     ) -> Result<AdvanceOutcome, QemuNodeError> {
         let output_boundary = network_output::exact_output_boundary(&report, ceiling)?;
         if output_boundary.is_some() {
-            // The producer's native dispatch fence precedes this confirmation.
-            // Every bounded advance path retains the stop until a later step
-            // publishes its ceiling and explicitly resumes QEMU.
-            self.channels
-                .qmp_machine_control
-                .stop_for_checkpoint()
-                .map_err(|source| {
-                    QemuNodeError::from_channel(QemuNodeChannelPlane::QmpMachineControl, source)
-                })?;
-            self.network_output_resume_pending = true;
+            if self.channels.shmem_hot_path.device_io_active() {
+                // While local device I/O is in flight with a future deadline,
+                // invoking QMP `stop` (`do_vm_stop` -> `bdrv_drain_all`) would
+                // deadlock against the in-flight `crucible-shmem` coroutine.
+                // The plugin skipped `request_vmstop` and fenced execution at
+                // `max_advance_icount == current_icount`; check read-only QMP
+                // runstate only to detect if QEMU already paused beforehand.
+                if matches!(
+                    self.channels
+                        .qmp_machine_control
+                        .is_paused_for_hot_fork_template(),
+                    Ok(true)
+                ) {
+                    self.network_output_resume_pending = true;
+                }
+            } else {
+                // The producer's native dispatch fence precedes this confirmation.
+                // Every bounded advance path retains the stop until a later step
+                // publishes its ceiling and explicitly resumes QEMU.
+                self.channels
+                    .qmp_machine_control
+                    .stop_for_checkpoint()
+                    .map_err(|source| {
+                        QemuNodeError::from_channel(QemuNodeChannelPlane::QmpMachineControl, source)
+                    })?;
+                self.network_output_resume_pending = true;
+            }
         }
         self.last_step_ceiling = report.ceiling;
         self.last_step_final_state = report.final_state;

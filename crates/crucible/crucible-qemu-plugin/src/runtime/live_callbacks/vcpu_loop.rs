@@ -66,8 +66,25 @@ impl LiveVcpuTimeCallbackState {
         // serialized RR owner, cross-vCPU register capture is intentionally
         // forbidden there; the host requests a BQL-held control boundary after
         // accepting the paused quantum and samples that exact coordinate.
-        self.publish_current_icount_for_boundary(raw_icount, true, "vcpu-idle")?;
+        let delivered_network_rx = self.publish_boundary_icount_observing_network_rx(
+            raw_icount,
+            true,
+            "vcpu-idle",
+            BoundaryIcountPublication::Reached,
+        )?;
         if self.preserve_network_output_stop(raw_icount, "vcpu-idle")? {
+            return Ok(());
+        }
+        if delivered_network_rx {
+            // Delivering an inbound network frame at `current_icount` raises a
+            // guest NIC interrupt that wakes a halted vCPU immediately. Do not
+            // publish `STATUS_IDLE` with a future timer deadline over that live
+            // wake: the host could otherwise clamp `max_advance_icount` or
+            // attest a settled gap across the already-pending RX interrupt.
+            // Clear the one-shot edge and return under `STATUS_RUNNING` so
+            // QEMU's RR loop either dispatches the woken vCPU or re-enters
+            // idle cleanly if the guest left the IRQ masked.
+            self.all_halted_idle_handled.store(false, Ordering::Release);
             return Ok(());
         }
         let current_icount = self.last_icount.load(Ordering::Acquire);
@@ -347,11 +364,27 @@ impl LiveVcpuTimeCallbackState {
         boundary: &'static str,
         publication: BoundaryIcountPublication,
     ) -> Result<(), LiveVcpuTimeCallbackError> {
+        self.publish_boundary_icount_observing_network_rx(
+            raw_icount,
+            checkpoint_handoff,
+            boundary,
+            publication,
+        )
+        .map(|_delivered_network_rx| ())
+    }
+
+    fn publish_boundary_icount_observing_network_rx(
+        &self,
+        raw_icount: u64,
+        checkpoint_handoff: bool,
+        boundary: &'static str,
+        publication: BoundaryIcountPublication,
+    ) -> Result<bool, LiveVcpuTimeCallbackError> {
         if self.publish_pause_for_boundary(raw_icount, checkpoint_handoff, false, None, boundary)? {
-            return Ok(());
+            return Ok(false);
         }
         if self.preserve_network_output_stop(raw_icount, boundary)? {
-            return Ok(());
+            return Ok(false);
         }
         let raw_icount_at_entry = self.last_raw_icount.load(Ordering::Acquire);
         let _fault_pump_drained = self.pump_fault_commands(raw_icount)?;
@@ -361,10 +394,10 @@ impl LiveVcpuTimeCallbackState {
             // A QEMU mutation may synchronously re-enter the sim loop and
             // publish a newer exact boundary before the outer callback resumes.
             // The older callback has no remaining state to commit.
-            return Ok(());
+            return Ok(false);
         }
         if self.pending_idle_advance_clamp(raw_icount)?.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let current_icount = self.logical_icount_for_raw(raw_icount)?;
         let (ceiling_icount, stop_condition) = self.scheduler_advance()?;
@@ -376,7 +409,9 @@ impl LiveVcpuTimeCallbackState {
         }
         let passed_delivery_floor_icount =
             self.last_network_rx_floor_icount.load(Ordering::Acquire);
-        self.inject_due_network_inbound(current_icount, passed_delivery_floor_icount)?;
+        let delivered_network_rx = self
+            .inject_due_network_inbound_counted(current_icount, passed_delivery_floor_icount)?
+            > 0;
         let slot = self.slot.get();
         // Suppress intermediate cross-process FUTEX_WAKE only while running
         // strictly below the scheduler ceiling with no control, pause,
@@ -407,14 +442,46 @@ impl LiveVcpuTimeCallbackState {
                 }
             }
             BoundaryIcountPublication::Settled(settled_ceiling) => {
-                PluginShmemOrdering::publish_settled_icount(slot, current_icount, settled_ceiling)
+                if self.device_io_blocks_settlement(settled_ceiling) {
+                    PluginShmemOrdering::publish_reached_icount(slot, current_icount)
+                } else {
+                    PluginShmemOrdering::publish_settled_icount(
+                        slot,
+                        current_icount,
+                        settled_ceiling,
+                    )
                     .map(|_recorded| ())
+                }
             }
         }
         .map_err(|source| LiveVcpuTimeCallbackError::PublishIcount { source })?;
         self.last_raw_icount.store(raw_icount, Ordering::Release);
         self.last_icount.store(current_icount, Ordering::Release);
-        Ok(())
+        Ok(delivered_network_rx)
+    }
+
+    /// Reports whether pending or unpinned local device I/O forbids settling
+    /// through `settled_ceiling`.
+    ///
+    /// A settled boundary attests that no local event lies in
+    /// `(current_icount, settled_ceiling]`. Any unconsumed outbound block
+    /// request, any unpinned active device I/O (`deadline == 0`), or any
+    /// active device completion at or below `settled_ceiling` can wake the
+    /// guest inside that interval and must keep settlement unrecorded.
+    fn device_io_blocks_settlement(&self, settled_ceiling: u64) -> bool {
+        if let Some(ring_handle) = self.block_outbound_ring.as_ref() {
+            let ring = ring_handle.get();
+            if ring.read_index() != ring.write_index() {
+                return true;
+            }
+        }
+        if PluginShmemOrdering::device_io_active(self.slot.get()) {
+            let deadline = self.effective_device_completion_deadline_tick();
+            if deadline == 0 || deadline <= settled_ceiling {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn publish_pause_for_boundary(

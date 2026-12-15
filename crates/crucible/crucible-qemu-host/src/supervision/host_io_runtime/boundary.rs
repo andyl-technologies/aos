@@ -214,6 +214,7 @@ pub(super) fn device_wake_publication_is_unobserved(
 /// (once the completion is due and awaiting guest polling). Neither edge is a
 /// quiesced quantum boundary; the quantum must remain pending until the guest
 /// consumes the response and clears `device_io_active`.
+#[cfg(test)]
 pub(super) fn device_io_freeze_is_pending(
     snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
 ) -> bool {
@@ -223,11 +224,46 @@ pub(super) fn device_io_freeze_is_pending(
             || snapshot.idle_wake_icount <= snapshot.current_icount)
 }
 
+/// Returns whether active local device I/O holds a non-output quantum boundary pending.
+///
+/// An active device request (`device_io_active != 0`) cannot settle or park
+/// beyond the ceiling while its completion is unpinned (`deadline == 0`) or
+/// already due (`deadline <= current_icount`), even if `idle_wake_icount` still
+/// holds a prior guest timer above the ceiling. Once pinned strictly in the
+/// future, any `IDLE_WAKE_NONE` or zero-length freeze edge likewise stays
+/// pending until the plugin observes the deadline.
+pub(super) fn device_io_freeze_is_pending_with_deadline(
+    snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
+    device_completion_deadline: u64,
+) -> bool {
+    if snapshot.device_io_active == 0 {
+        return false;
+    }
+    if device_completion_deadline == 0 || device_completion_deadline <= snapshot.current_icount {
+        return true;
+    }
+    if snapshot.current_icount >= snapshot.max_advance_icount {
+        return false;
+    }
+    snapshot.status == STATUS_IDLE
+        && (snapshot.idle_wake_icount == IDLE_WAKE_NONE
+            || snapshot.idle_wake_icount <= snapshot.current_icount)
+}
+
 /// Returns the coordinate of an idle publication that authorizes no future time.
+///
+/// Only a strictly future ceiling (`current_icount < max_advance_icount`) needs
+/// QEMU to release a stale zero-length idle marker before classifying the
+/// boundary. For a zero-length advance (`current_icount >= max_advance_icount`),
+/// QEMU is already at its ceiling and retains `STATUS_IDLE` through
+/// `publish_reached_icount_retaining_idle`, so holding that marker pending
+/// would spin indefinitely.
 pub(super) fn checkpoint_idle_coordinate(
     snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
 ) -> Option<u64> {
-    (snapshot.status == STATUS_IDLE && snapshot.idle_wake_icount <= snapshot.current_icount)
+    (snapshot.status == STATUS_IDLE
+        && snapshot.idle_wake_icount <= snapshot.current_icount
+        && snapshot.current_icount < snapshot.max_advance_icount)
         .then_some(snapshot.current_icount)
 }
 
@@ -239,6 +275,7 @@ pub(super) fn checkpoint_idle_publication_is_unreleased(
     coordinate.is_some_and(|coordinate| {
         snapshot.status == STATUS_IDLE
             && snapshot.current_icount == coordinate
+            && snapshot.current_icount < snapshot.max_advance_icount
             && snapshot.idle_wake_icount <= snapshot.current_icount
     })
 }
@@ -334,16 +371,12 @@ pub(super) fn completed_quantum_clamp_is_settled_with_device_deadline(
             && boundary_exactly_acknowledged);
     // An in-flight device completion scheduled strictly past the clamped
     // coordinate cannot clear `device_io_active` until a later quantum
-    // advances virtual time to that deadline. Accept either an idle wake past
-    // the clamped coordinate or an explicit host-pinned future completion
-    // deadline (for example, when a network output stop overwrote
-    // `idle_wake_icount == current_icount` or a vCPU-resume edge transiently
-    // republished `RUNNING` on a clamped boundary). Due or unpinned device I/O
-    // still fails closed.
-    let future_device_completion_pinned = (snapshot.status == STATUS_IDLE
-        && snapshot.idle_wake_icount > expected_current_icount)
-        || (device_completion_deadline != 0
-            && device_completion_deadline > expected_current_icount);
+    // advances virtual time to that deadline. Only an explicit host-pinned
+    // future completion deadline proves the request is neither unpinned nor
+    // already due/delivered; `idle_wake_icount` alone can retain a prior
+    // timer or `IDLE_WAKE_NONE` and must not settle an unpinned freeze.
+    let future_device_completion_pinned =
+        device_completion_deadline != 0 && device_completion_deadline > expected_current_icount;
     let device_io_is_settled = snapshot.device_io_active == 0 || future_device_completion_pinned;
 
     boundary_acknowledged

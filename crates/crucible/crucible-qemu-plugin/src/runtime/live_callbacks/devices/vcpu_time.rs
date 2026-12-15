@@ -53,7 +53,7 @@ impl LiveVcpuTimeCallbackState {
     /// `qemu_plugin_force_vcpu_exit()` when the symbol is absent or returns a
     /// non-zero status (for example `-EINVAL` when invoked from a main-loop
     /// coroutine wake with `current_cpu == NULL`).
-    fn force_vcpu_exit_for_device_submit(&self) {
+    pub(in crate::runtime::live_callbacks) fn force_vcpu_exit_for_device_submit(&self) {
         if let Some(force_tb_exit) = self.force_vcpu_tb_exit
             && force_tb_exit() == 0
         {
