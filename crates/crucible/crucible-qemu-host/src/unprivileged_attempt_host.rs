@@ -332,7 +332,12 @@ impl UnprivilegedAttemptHostFactory {
             let _ = unlinkat(&self.root_directory, &attempt_name, AtFlags::REMOVEDIR);
             io_unavailable("duplicate unprivileged attempt root handle", source)
         })?;
-        let landlock_rw_root = attempt_directory.try_clone().map_err(|source| {
+        // Pin Landlock to the private 0o700 attempt root (`self.root_directory`)
+        // rather than a single attempt subdirectory: retained hot-fork template
+        // QEMUs copy child-private VMState and overlay files into sibling
+        // attempt directories via `/proc/self/fd/<N>`, and forked child QEMUs
+        // inherit the source template's Landlock ruleset.
+        let landlock_rw_root = self.root_directory.try_clone().map_err(|source| {
             let _ = unlinkat(&self.root_directory, &attempt_name, AtFlags::REMOVEDIR);
             io_unavailable(
                 "duplicate unprivileged Landlock attempt root handle",
