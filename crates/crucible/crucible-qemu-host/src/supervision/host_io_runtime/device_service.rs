@@ -62,13 +62,21 @@ impl QemuLiveHostIoRuntime {
                 // flight can race coordinator installation during startup.
                 return Ok(false);
             }
+            // The lock-free `NodeSlot` snapshot may predate the guest's
+            // submission of the pinned ring entry. Clamp `service_icount` up to
+            // `observed.request_icount` so admitting a request and settling
+            // zero-latency opportunities at its own submission tick cannot
+            // reorder behind a later request based on host poll timing.
+            let service_icount = pin
+                .observed
+                .as_ref()
+                .map_or(snapshot.current_icount, |observed| {
+                    snapshot.current_icount.max(observed.request_icount)
+                });
             if !block.coordinator_required {
                 block
                     .worker
-                    .dispatch(
-                        snapshot.current_icount,
-                        crate::QemuDeviceHostWorkDelay::None,
-                    )
+                    .dispatch(service_icount, crate::QemuDeviceHostWorkDelay::None)
                     .map_err(|source| {
                         QemuAsyncDriverRuntimeError::new(
                             "dispatch block host work",
@@ -78,7 +86,7 @@ impl QemuLiveHostIoRuntime {
             } else {
                 block
                     .worker
-                    .dispatch_coordinated(snapshot.current_icount)
+                    .dispatch_coordinated(service_icount)
                     .map_err(|source| {
                         QemuAsyncDriverRuntimeError::new(
                             "dispatch coordinated block host work",

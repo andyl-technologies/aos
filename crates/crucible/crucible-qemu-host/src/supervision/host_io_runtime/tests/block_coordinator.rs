@@ -531,3 +531,93 @@ fn publish_device_completion_deadline_preserves_tighter_worker_deadline_while_in
     );
     Ok(())
 }
+
+struct RecordingIcountBlockCoordinator {
+    observed_icounts: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+impl QemuBlockFaultCoordinator for RecordingIcountBlockCoordinator {
+    fn apply_boundary_actions(
+        &mut self,
+        _servicer: &mut QemuLiveBlockIoServicer,
+        _coordinate: crucible_engine::model::FaultCoordinate,
+        _evaluation_sequence: u64,
+        _actions: &[crucible_engine::model::ResolvedBindingAction],
+    ) -> Result<(), QemuAsyncDriverRuntimeError> {
+        Ok(())
+    }
+
+    fn service_block_io(
+        &mut self,
+        servicer: &mut QemuLiveBlockIoServicer,
+        guest_icount: u64,
+    ) -> Result<crate::QemuLiveBlockIoServiceStep, QemuAsyncDriverRuntimeError> {
+        if let Ok(mut guard) = self.observed_icounts.lock() {
+            guard.push(guest_icount);
+        }
+        servicer.service(guest_icount).map_err(|source| {
+            QemuAsyncDriverRuntimeError::new("recording block coordinator", source.to_string())
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_block_io_clamps_stale_snapshot_icount_up_to_pinned_request_icount()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::AsFd;
+    use std::sync::Arc;
+
+    let (region, _unused_region, region_len) = private_region_pair()?;
+    let wake = tempfile::tempfile()?;
+    let mut plugin = crucible_qemu_shmem::mmap_setup_region(region.as_fd(), region_len)?;
+    let ceiling = authorize_advance_ceiling(0, 10_000_000, None)?;
+    plugin
+        .node_slot(0)?
+        .publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)?;
+    // NodeSlot snapshot lags behind the submitted request's `request_icount`.
+    plugin.node_slot(0)?.publish_reached_icount(1_000)?;
+    let request_icount = 5_000_u64;
+    let payload = crucible_device::BlockRequest::read(1, 0, 512).encode()?;
+    let frame = crucible_qemu_shmem::FrameEntry::new(request_icount, 0, 1, &payload)?;
+    {
+        let pair = plugin.node_directed_ring_pair_mut(
+            0,
+            0,
+            crucible_qemu_shmem::SLOT_BLK_IO as u32,
+            crucible_qemu_shmem::SLOT_BLK_IO as u32,
+            0,
+        )?;
+        pair.first.header.enqueue(pair.first.entries, &frame)?;
+    }
+
+    let block = QemuLiveBlockIoServicer::from_shmem_fd(region.as_fd(), region_len, 0, 16 * 1024)?;
+    let observed_icounts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut runtime =
+        QemuLiveHostIoRuntime::from_shmem_fd(region.as_fd(), wake.as_fd(), region_len, 0)?
+            .with_block_servicer(block, BlockIoDiagnostics::shared())?;
+    runtime.install_block_fault_coordinator(Box::new(RecordingIcountBlockCoordinator {
+        observed_icounts: Arc::clone(&observed_icounts),
+    }))?;
+
+    let stale_snapshot = runtime.region.node_slot(0)?.snapshot();
+    assert_eq!(stale_snapshot.current_icount, 1_000);
+    let mut progressed = false;
+    for _ in 0..200 {
+        if runtime.service_block_io(&stale_snapshot)? {
+            progressed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        progressed,
+        "pinned request should be serviced on first clamped pass"
+    );
+    let recorded = observed_icounts
+        .lock()
+        .map_err(|_| "observed_icounts mutex poisoned")?
+        .clone();
+    assert_eq!(recorded, vec![request_icount]);
+    Ok(())
+}
