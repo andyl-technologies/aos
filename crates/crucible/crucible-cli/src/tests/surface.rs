@@ -1056,6 +1056,8 @@ pub(super) fn cli_skeleton_parses_global_flag_block() {
         "trace.jsonl",
         "--artifact-dir",
         "artifacts",
+        "--max-artifact-bytes",
+        "268435456",
         "-vv",
         "--quiet",
         "run",
@@ -1083,6 +1085,11 @@ pub(super) fn cli_skeleton_parses_global_flag_block() {
         Some("trace.jsonl")
     );
     assert_eq!(cli.artifact_dir.to_str(), Some("artifacts"));
+    assert_eq!(cli.max_artifact_bytes, Some(268_435_456));
+    assert_eq!(
+        cli.artifact_max_bytes().expect("valid artifact limit"),
+        268_435_456
+    );
     assert_eq!(cli.verbose, 2);
     assert!(cli.quiet);
     assert!(matches!(
@@ -1092,6 +1099,34 @@ pub(super) fn cli_skeleton_parses_global_flag_block() {
             ..
         })
     ));
+}
+
+#[test]
+pub(super) fn cli_max_artifact_bytes_defaults_to_one_gib_and_rejects_zero() {
+    let default_cli = Cli::parse_from(["crucible", "replay", "finding.crucible"]);
+    assert_eq!(
+        default_cli
+            .artifact_max_bytes()
+            .expect("default artifact limit"),
+        1024 * 1024 * 1024
+    );
+
+    let zero_cli = Cli::parse_from([
+        "crucible",
+        "--max-artifact-bytes",
+        "0",
+        "replay",
+        "finding.crucible",
+    ]);
+    let error = zero_cli
+        .artifact_max_bytes()
+        .expect_err("zero --max-artifact-bytes must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("--max-artifact-bytes must be greater than zero"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]
@@ -1207,6 +1242,7 @@ pub(super) fn cli_resume_help_and_version_surface_matches_expected_copy() {
         "--format <jsonl|json|table|markdown>",
         "--trace <path>",
         "--artifact-dir <path>",
+        "--max-artifact-bytes <bytes>",
         "--quiet",
     ] {
         assert!(

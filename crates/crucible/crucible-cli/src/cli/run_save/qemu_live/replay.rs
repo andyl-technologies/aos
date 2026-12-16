@@ -7,7 +7,7 @@ pub(crate) struct LiveQemuReplayResources {
     pub(crate) campaign_closure:
         Option<crucible_daemon::qemu_campaign_lifecycle::GuardedCampaignReplayClosure>,
     pub(crate) effect_trace: Option<crucible_engine::ResolvedEffectTrace>,
-    pub(crate) lifecycle_artifacts: Option<std::sync::Arc<crucible_engine::MemoryDagStore>>,
+    pub(crate) lifecycle_artifacts: Option<std::sync::Arc<dyn crucible_engine::DagStore>>,
     pub(crate) bounded_scheduler_preemption:
         Option<crucible_daemon::BoundedSchedulerPreemptionEvidence>,
     pub(crate) formal_oracle: FormalOracleArgs,

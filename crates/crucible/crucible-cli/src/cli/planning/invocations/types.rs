@@ -582,6 +582,7 @@ pub(crate) struct VerifyInvocationPlan {
     pub(crate) applies_hostile_condition_matrix: bool,
     pub(crate) outcome_exit_codes: Vec<(BackendCommandStatus, i32)>,
     pub(crate) guest_assets: GuestAssetOverrides,
+    pub(crate) max_artifact_bytes: usize,
 }
 
 impl VerifyInvocationPlan {

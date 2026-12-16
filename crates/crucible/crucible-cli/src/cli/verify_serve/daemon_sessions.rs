@@ -74,6 +74,7 @@ impl LazyProductionQemuInputs {
             format: None,
             trace: None,
             artifact_dir: self.artifact_dir.clone(),
+            max_artifact_bytes: None,
             verbose: 0,
             quiet: true,
             command: Commands::Selftest(SelftestArgs::default()),

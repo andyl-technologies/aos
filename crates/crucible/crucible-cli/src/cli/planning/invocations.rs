@@ -322,13 +322,29 @@ pub(crate) fn plan_nonempty_label(
 ///
 /// Returns [`CliError`] when the savepoint cannot be resolved or the duration
 /// and terminal-condition arguments are inconsistent.
+#[cfg(test)]
 pub(crate) fn plan_resume_invocation(
     args: &ResumeArgs,
     store_root: &Path,
 ) -> Result<ResumeInvocationPlan, CliError> {
+    plan_resume_invocation_with_max_artifact_bytes(args, store_root, CLI_ARTIFACT_MAX_BYTES)
+}
+
+/// Validates resume arguments and resolves the savepoint reference bounded by
+/// `max_artifact_bytes`.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when the savepoint cannot be resolved or the duration
+/// and terminal-condition arguments are inconsistent.
+pub(crate) fn plan_resume_invocation_with_max_artifact_bytes(
+    args: &ResumeArgs,
+    store_root: &Path,
+    max_artifact_bytes: usize,
+) -> Result<ResumeInvocationPlan, CliError> {
     let guest_assets = args.guest_assets.to_overrides()?;
     let execution_limits = args.execution_limits.to_overrides()?;
-    let savepoint = resolve_resume_savepoint(args.savepoint.as_deref())?;
+    let savepoint = resolve_savepoint_ref("resume", args.savepoint.as_deref(), max_artifact_bytes)?;
     if args.max_quanta == Some(0) {
         return Err(usage_error("--max-quanta must be greater than zero"));
     }
@@ -383,18 +399,6 @@ pub(crate) fn plan_resume_invocation(
         guest_assets,
         execution_limits,
     })
-}
-
-/// Resolves the savepoint reference accepted by the resume command.
-///
-/// # Errors
-///
-/// Returns [`CliError`] when the reference is absent, malformed, unreadable, or
-/// does not contain a valid savepoint handle.
-pub(crate) fn resolve_resume_savepoint(
-    savepoint: Option<&str>,
-) -> Result<ResumeSavepointRef, CliError> {
-    resolve_savepoint_ref("resume", savepoint)
 }
 
 #[path = "invocations/savepoint.rs"]

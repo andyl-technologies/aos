@@ -109,7 +109,7 @@ const CLI_TLS_PEM_MAX_BYTES: usize = 1024 * 1024;
 #[cfg(any(test, feature = "test-double"))]
 const CLI_MANIFEST_MAX_BYTES: usize = 4 * 1024 * 1024;
 const CLI_SCENARIO_MAX_BYTES: usize = 16 * 1024 * 1024;
-const CLI_ARTIFACT_MAX_BYTES: usize = 128 * 1024 * 1024;
+const CLI_ARTIFACT_MAX_BYTES: usize = 1024 * 1024 * 1024;
 const DEFAULT_SELFTEST_RUNS: usize = 5;
 
 fn fs_error_to_io(error: aos_fs::FsError) -> io::Error {
@@ -237,6 +237,9 @@ struct Cli {
         global = true
     )]
     artifact_dir: PathBuf,
+    /// Maximum reproduction artifact or savepoint file size in bytes.
+    #[arg(long, value_name = "bytes", global = true)]
+    max_artifact_bytes: Option<usize>,
     /// Increase log verbosity (repeatable: -vv).
     #[arg(short = 'v', long, action = ArgAction::Count, global = true)]
     verbose: u8,
@@ -245,6 +248,25 @@ struct Cli {
     quiet: bool,
     #[command(subcommand)]
     command: Commands,
+}
+
+impl Cli {
+    /// Returns the validated byte ceiling for CLI reproduction artifacts and
+    /// savepoint handles read from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] when `--max-artifact-bytes` is explicitly set to
+    /// zero.
+    fn artifact_max_bytes(&self) -> Result<usize, CliError> {
+        match self.max_artifact_bytes {
+            Some(0) => Err(usage_error(
+                "--max-artifact-bytes must be greater than zero",
+            )),
+            Some(limit) => Ok(limit),
+            None => Ok(CLI_ARTIFACT_MAX_BYTES),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]

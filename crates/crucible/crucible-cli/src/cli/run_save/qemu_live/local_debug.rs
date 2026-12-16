@@ -21,6 +21,7 @@ pub(super) struct LocalDebugTarget {
     pub(super) replay_frontier_ticks: u64,
     pub(super) max_quantum_ticks: Option<Option<u64>>,
     pub(super) failure_context: Option<ArtifactFailureContext>,
+    pub(super) lifecycle_artifacts: Option<Arc<crucible_engine::MemoryDagStore>>,
 }
 
 pub(super) struct ArtifactFailureContext {
@@ -36,7 +37,7 @@ pub(super) fn load_local_debug_target(
             "local debug requires a reproduction artifact or savepoint handle path",
         ));
     };
-    let bytes = read_cli_regular_bytes(path, CLI_ARTIFACT_MAX_BYTES).map_err(|error| {
+    let bytes = read_cli_regular_bytes(path, plan.max_artifact_bytes).map_err(|error| {
         artifact_error(format!(
             "debug artifact `{}` could not be read: {error}",
             path.display()
@@ -81,6 +82,30 @@ pub(super) fn load_local_debug_target(
                 .map_err(|error| {
                     artifact_error(format!("debug artifact scenario is malformed: {error}"))
                 })?;
+        let lifecycle_artifacts = artifact
+            .components
+            .iter()
+            .find(|component| component.media_type == LIFECYCLE_ARTIFACT_BUNDLE_MEDIA_TYPE)
+            .map(|component| {
+                let payload = artifact
+                    .payloads
+                    .iter()
+                    .find(|payload| payload.digest == component.digest)
+                    .ok_or_else(|| {
+                        artifact_error(
+                            "debug artifact is missing its lifecycle artifact bundle payload",
+                        )
+                    })?;
+                decode_lifecycle_artifact_bundle(
+                    &payload.bytes,
+                    scenario_form
+                        .plan()
+                        .fault_signals()
+                        .resource_limits()
+                        .fat_checkpoint_bytes,
+                )
+            })
+            .transpose()?;
         let seed = scenario_form.scenario_def().seed();
         return Ok(LocalDebugTarget {
             scenario_form,
@@ -89,6 +114,7 @@ pub(super) fn load_local_debug_target(
             replay_frontier_ticks,
             max_quantum_ticks: live_contract.as_ref().map(|c| c.max_quantum_ticks),
             failure_context,
+            lifecycle_artifacts,
         });
     }
 
@@ -125,6 +151,7 @@ pub(super) fn load_local_debug_target(
             replay_frontier_ticks,
             max_quantum_ticks: None,
             failure_context: None,
+            lifecycle_artifacts: None,
         });
     }
 
@@ -188,9 +215,15 @@ pub(super) fn run_ephemeral_local_qemu_debug(
     let debug_authorization = local_debug_authorization_policy(plan.read_only);
     let deployment =
         resolve_cli_attempt_deployment(plan.campaign_deployment.as_deref(), &plan.artifact_dir)?;
+    let artifacts: Arc<dyn crucible_engine::DagStore> = match target.lifecycle_artifacts.clone() {
+        Some(embedded) => embedded,
+        None => Arc::new(crucible_engine::LocalDagStore::new(plan.store_root.clone())),
+    };
     let mut lifecycle =
         production_qemu_lifecycle_config(backend, &plan.guest_assets, &deployment.run_state_root)?
-            .with_run_ceiling_ticks(scenario_run_ceiling_ticks(&target.scenario_form));
+            .with_run_ceiling_ticks(scenario_run_ceiling_ticks(&target.scenario_form))
+            .with_world_artifacts(artifacts.clone())
+            .with_signal_artifacts(artifacts);
     if let Some(max_quantum_ticks) = target.max_quantum_ticks {
         lifecycle = lifecycle.with_max_quantum_ticks_opt(max_quantum_ticks);
     }

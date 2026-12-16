@@ -24,7 +24,8 @@ pub(crate) fn replay_reproduction_artifact(
         })?),
         None => None,
     };
-    let bytes = read_cli_regular_bytes(&args.artifact, CLI_ARTIFACT_MAX_BYTES)?;
+    let max_artifact_bytes = cli.artifact_max_bytes()?;
+    let bytes = read_cli_regular_bytes(&args.artifact, max_artifact_bytes)?;
     let artifact = validate_replayable_reproduction_artifact(cli, &bytes)?;
     let seed = artifact.seed;
     let scenario_digest = artifact.scenario.digest.clone();
@@ -67,7 +68,7 @@ pub(crate) fn replay_reproduction_artifact(
         .transpose()?;
     let check = if let Some(path) = &args.check {
         let replayed = canonical_log_entry_bytes(&canonical_log_entries_from_artifact(&artifact)?);
-        let original = read_cli_regular_bytes(path, CLI_ARTIFACT_MAX_BYTES)?;
+        let original = read_cli_regular_bytes(path, max_artifact_bytes)?;
         let mismatch = (original != replayed).then(|| ReplayCheckMismatchReport {
             original_digest: content_address_bytes(&original),
             replayed_digest: content_address_bytes(&replayed),
@@ -216,14 +217,20 @@ pub(crate) fn replay_live_qemu_evidence_with_options(
         resolved_component_payload(artifact, &artifact.scenario)?,
     )
     .map_err(|error| artifact_error(format!("decode live-QEMU replay scenario: {error}")))?;
-    let lifecycle_artifacts = replay_lifecycle_artifacts(
-        artifact,
-        scenario
-            .plan()
-            .fault_signals()
-            .resource_limits()
-            .fat_checkpoint_bytes,
-    )?;
+    let lifecycle_artifacts: Option<std::sync::Arc<dyn crucible_engine::DagStore>> =
+        match replay_lifecycle_artifacts(
+            artifact,
+            scenario
+                .plan()
+                .fault_signals()
+                .resource_limits()
+                .fat_checkpoint_bytes,
+        )? {
+            Some(embedded) => Some(embedded),
+            None => Some(std::sync::Arc::new(crucible_engine::LocalDagStore::new(
+                default_run_store_root(cli),
+            ))),
+        };
     let campaign_replay_closure_bytes = optional_single_component_payload(
         artifact,
         CAMPAIGN_REPLAY_CLOSURE_MEDIA_TYPE,

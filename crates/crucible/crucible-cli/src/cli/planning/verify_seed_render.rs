@@ -85,6 +85,7 @@ pub(crate) fn plan_verify_invocation(
             ),
         ],
         guest_assets,
+        max_artifact_bytes: CLI_ARTIFACT_MAX_BYTES,
     };
     if !plan.surface_shape_is_consistent() {
         return Err(CliError::Backend(

@@ -2,15 +2,18 @@
 
 use super::*;
 
-/// Resolves a command's savepoint argument as a hash or exported handle.
+/// Resolves a command's savepoint argument as a hash or exported handle bounded
+/// by `max_artifact_bytes`.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] when the argument is absent, malformed, unreadable, or
-/// cannot be decoded as a savepoint handle.
+/// Returns [`CliError`] when the argument is absent, malformed, exceeds
+/// `max_artifact_bytes`, is unreadable, or cannot be decoded as a savepoint
+/// handle.
 pub(crate) fn resolve_savepoint_ref(
     command_name: &'static str,
     savepoint: Option<&str>,
+    max_artifact_bytes: usize,
 ) -> Result<ResumeSavepointRef, CliError> {
     let Some(raw) = savepoint else {
         return Err(usage_error(format!(
@@ -33,7 +36,7 @@ pub(crate) fn resolve_savepoint_ref(
     }
 
     let path = Path::new(value);
-    let bytes = read_cli_regular_bytes(path, CLI_ARTIFACT_MAX_BYTES).map_err(|error| {
+    let bytes = read_cli_regular_bytes(path, max_artifact_bytes).map_err(|error| {
         artifact_error(format!(
             "savepoint handle `{}` could not be read: {error}",
             path.display()

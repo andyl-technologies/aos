@@ -122,6 +122,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
             let mut plan = plan_verify_invocation(args, &run_store_root)?;
             plan.artifact_dir = cli.artifact_dir.clone();
             plan.campaign_deployment = cli.campaign_deployment.clone();
+            plan.max_artifact_bytes = cli.artifact_max_bytes()?;
             Some(plan)
         }
         _ => None,
@@ -140,7 +141,11 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
     };
     let resume_plan = match &cli.command {
         Commands::Resume(args) => {
-            let mut plan = plan_resume_invocation(args, &run_store_root)?;
+            let mut plan = plan_resume_invocation_with_max_artifact_bytes(
+                args,
+                &run_store_root,
+                cli.artifact_max_bytes()?,
+            )?;
             plan.artifact_dir = cli.artifact_dir.clone();
             plan.campaign_deployment = cli.campaign_deployment.clone();
             Some(plan)
