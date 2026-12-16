@@ -185,12 +185,15 @@ impl AttemptExecutionContext {
 
     /// Derives a non-capturing context for mandatory resume-basis replay.
     ///
-    /// Cancellation and resource ceilings remain shared with the assignment.
-    /// A sticky checkpoint request is deferred until the semantic continuation
-    /// boundary has been independently reconstructed. The same context also
-    /// authenticates an ordinary EventCount attempt's immutable start prefix.
+    /// Cancellation cascades from the parent assignment via a derived child
+    /// incarnation so each replay lifecycle owns an independent resource-hook
+    /// slot while resource ceilings remain shared with the assignment. A sticky
+    /// checkpoint request is deferred until the semantic continuation boundary
+    /// has been independently reconstructed. The same context also authenticates
+    /// an ordinary EventCount attempt's immutable start prefix.
     pub(crate) fn for_origin_replay(&self) -> Self {
         let mut context = self.clone();
+        context.cancellation = self.cancellation.derive_child();
         context.start_mode = AttemptStartMode::Execute;
         context.checkpoint_request = ExecutionCheckpointRequest::default();
         context.resume_checkpoint = None;
@@ -200,12 +203,15 @@ impl AttemptExecutionContext {
 
     /// Derives a cold execution context when the preferred selected source is absent.
     ///
-    /// Only the physical restore input is cleared. The immutable selected-source
-    /// certificate remains available for provenance and retention, while the
-    /// cancellation signal, sticky checkpoint request, handoff, and physical
+    /// Only the physical restore input is cleared and cancellation is derived
+    /// into a fresh child incarnation so the fallback lifecycle has its own
+    /// resource-hook slot. The immutable selected-source certificate remains
+    /// available for provenance and retention, while parent cancellation
+    /// cascades and the sticky checkpoint request, handoff, and physical
     /// quantum budget remain shared with the accepted execution.
     pub(crate) fn for_absent_selected_source(&self) -> Self {
         let mut context = self.clone();
+        context.cancellation = self.cancellation.derive_child();
         context.resume_checkpoint = None;
         context
     }
