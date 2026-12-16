@@ -132,7 +132,7 @@ def crucibleQemuPlugin : Program where
      "Crucible.Cpu.InstructionBoundary", "Crucible.Cpu.InterruptModel",
      "Crucible.Cpu.MemoryFaultBus", "Crucible.Cpu.RegisterFile",
      "Crucible.Crypto.Sha256", "Crucible.Device.AcceleratorExec",
-     "Crucible.Protocol.Control",
+     "Crucible.Protocol.BlockRendezvous", "Crucible.Protocol.Control",
      "Crucible.Protocol.FaultArena", "Crucible.Protocol.FaultCommandAbi",
      "Crucible.Protocol.NodeFaultCodec", "Crucible.Protocol.Shmem",
      "Crucible.Protocol.SpscRing", "Crucible.Vm.ClockModel", "Crucible.Vm.Guest",
@@ -173,7 +173,7 @@ def crucibleQemuHost : Program where
      "Crucible.Device.NetLink", "Crucible.Device.NetLinkExec", "Crucible.Device.Ninep",
      "Crucible.Device.NinepExec", "Crucible.Engine.FaultSignal.Catalog",
      "Crucible.Engine.FaultSignal.StorageAdapter", "Crucible.NodeContract",
-     "Crucible.Protocol.Control", "Crucible.Protocol.FaultArena",
+     "Crucible.Protocol.BlockRendezvous", "Crucible.Protocol.Control", "Crucible.Protocol.FaultArena",
      "Crucible.Protocol.FaultCommandAbi", "Crucible.Protocol.NodeFaultCodec",
      "Crucible.Protocol.Shmem", "Crucible.Protocol.SpscRing", "Crucible.Ram",
      "Crucible.Ram.MerkleExec", "Crucible.Vm.Checkpoint", "Crucible.Vm.ClockModel",
@@ -274,7 +274,7 @@ def crucibleDaemon : Program where
      "Crucible.Engine.FaultSignal.Catalog", "Crucible.Engine.FaultSignal.NetworkAdapter",
      "Crucible.Engine.FaultSignal.StorageAdapter", "Crucible.Engine.StateRootV0",
      "Crucible.NodeContract",
-     "Crucible.Protocol.Cnp", "Crucible.Ram", "Crucible.Ram.MerkleExec",
+     "Crucible.Protocol.BlockRendezvous", "Crucible.Protocol.Cnp", "Crucible.Ram", "Crucible.Ram.MerkleExec",
      "Crucible.Store.Exec",
      "Crucible.Vm.Checkpoint", "Crucible.Vm.HotFork", "Crucible.Vm.RamPaging"]
   vectors :=

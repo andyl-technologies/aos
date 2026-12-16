@@ -108,7 +108,31 @@ structure State where
   pendingWake : Bool
   /-- Unconsumed plugin-to-host publication notification. -/
   pendingHostPub : Bool
+  /-- Plugin-published device-I/O tick-hold flag (`NodeSlot.device_io_active`). -/
+  deviceIoActive : Bool := false
+  /-- Host-published device completion deadline (`NodeSlot.device_completion_deadline_tick`;
+  `0` means unset or frozen). -/
+  deviceCompletionDeadlineTick : Nat := 0
   deriving DecidableEq, Repr
+
+/-- Projection of the `NodeSlot` fields coupled to mid-quantum device I/O. -/
+structure DeviceIoSlotView where
+  /-- Node-published current icount (`current_icount`). -/
+  currentIcount : Nat
+  /-- Scheduler-published maximum advance icount (`max_advance_icount`). -/
+  maxAdvanceIcount : Nat
+  /-- Plugin-published `device_io_active` flag. -/
+  deviceIoActive : Bool
+  /-- Host-published `device_completion_deadline_tick` (`0` = unset / frozen). -/
+  deviceCompletionDeadlineTick : Nat
+  deriving DecidableEq, Repr
+
+/-- Projects a `NodeSlot` state onto its device-I/O rendezvous fields. -/
+def State.deviceIoView (s : State) : DeviceIoSlotView where
+  currentIcount := s.reached
+  maxAdvanceIcount := s.ceiling
+  deviceIoActive := s.deviceIoActive
+  deviceCompletionDeadlineTick := s.deviceCompletionDeadlineTick
 
 /-- Initial boot-barrier `NodeSlot` state (`NodeSlot::new`). -/
 def State.init : State where
@@ -127,6 +151,8 @@ def State.init : State where
   hostWait := .awake
   pendingWake := false
   pendingHostPub := false
+  deviceIoActive := false
+  deviceCompletionDeadlineTick := 0
 
 /-- Whether the plugin is runnable at its current idle boundary (`is_runnable_after_idle_publish`). -/
 def State.isRunnableAfterIdle (s : State) : Bool :=
@@ -164,6 +190,10 @@ inductive Event where
   | hostPark (expectedPubSignal : Nat)
   /-- Host observes a pending plugin publication. -/
   | hostObservePublication
+  /-- Plugin publishes `NodeSlot.device_io_active` (`set_device_io_active`). -/
+  | publishDeviceIoActive (active : Bool)
+  /-- Host publishes `NodeSlot.device_completion_deadline_tick` (`set_device_completion_deadline_tick`). -/
+  | publishDeviceCompletionDeadline (deadlineTick : Nat)
   deriving DecidableEq, Repr
 
 /-- Structured refusal reasons returned by `check`. -/
@@ -219,6 +249,10 @@ def AllowedWith (rules : Rules) (s : State) : Event → Prop
       s.pendingHostPub = false
   | .hostObservePublication =>
     s.hostWait = .awake ∧ s.pendingHostPub = true
+  | .publishDeviceIoActive _ =>
+    s.status ≠ .stopped ∧ s.pluginWait = .awake
+  | .publishDeviceCompletionDeadline _ =>
+    s.status ≠ .stopped
 
 /-- Production guard predicate using race-free rules. -/
 abbrev Allowed : State → Event → Prop := AllowedWith {}
@@ -280,6 +314,13 @@ def checkWith (rules : Rules) (s : State) : Event → Except Refusal Unit
   | .hostObservePublication =>
     if s.hostWait ≠ .awake then .error .peerParked
     else if !s.pendingHostPub then .error .noPendingSignal
+    else .ok ()
+  | .publishDeviceIoActive _ =>
+    if s.status = .stopped then .error .nodeStopped
+    else if s.pluginWait ≠ .awake then .error .peerParked
+    else .ok ()
+  | .publishDeviceCompletionDeadline _ =>
+    if s.status = .stopped then .error .nodeStopped
     else .ok ()
 
 /-- Soundness of `checkWith`: every accepted event satisfies `AllowedWith`. -/
@@ -456,6 +497,21 @@ theorem checkWith_sound (rules : Rules) (s : State) (e : Event)
         cases hp : s.pendingHostPub with
         | true => exact ⟨haw', rfl⟩
         | false => simp [hp] at hpend
+  | publishDeviceIoActive _ =>
+    simp only [checkWith, AllowedWith] at h ⊢
+    split at h
+    · cases h
+    · rename_i hns
+      split at h
+      · cases h
+      · rename_i haw
+        exact ⟨hns, Classical.byContradiction haw⟩
+  | publishDeviceCompletionDeadline _ =>
+    simp only [checkWith, AllowedWith] at h ⊢
+    split at h
+    · cases h
+    · rename_i hns
+      exact hns
 
 /-- Total transition function parameterized by `rules`. -/
 def applyWith (rules : Rules) (s : State) : Event → State
@@ -543,6 +599,19 @@ def applyWith (rules : Rules) (s : State) : Event → State
   | .hostObservePublication =>
     { s with
       pendingHostPub := false }
+  | .publishDeviceIoActive active =>
+    { s with
+      deviceIoActive := active
+      publishGen := s.publishGen + 2
+      hostPublicationSignal := s.hostPublicationSignal + 1
+      hostWait := .awake
+      pendingHostPub := true }
+  | .publishDeviceCompletionDeadline deadlineTick =>
+    { s with
+      deviceCompletionDeadlineTick := deadlineTick
+      wakeSignal := s.wakeSignal + 1
+      pluginWait := .awake
+      pendingWake := true }
 
 /-- Production transition function using race-free rules. -/
 def apply (s : State) (e : Event) : State :=
@@ -776,6 +845,31 @@ theorem Inv.step {s t : State} (hinv : Inv s) (hstep : step s t) : Inv t := by
           rw [haw] at h
           cases h
         stoppedAwake := hinv.stoppedAwake }
+  | publishDeviceIoActive _ =>
+    rcases hallow with ⟨hns, haw⟩
+    refine
+      { reachedLeCeiling := hinv.reachedLeCeiling
+        idleWakeGeReached := hinv.idleWakeGeReached
+        publishGenEven := by
+          dsimp only [applyWith]
+          have := hinv.publishGenEven
+          omega
+        noLostPluginWake := by
+          intro exp h
+          dsimp only [applyWith] at h
+          rw [haw] at h
+          cases h
+        noLostHostWake := by intro exp h; cases h
+        stoppedAwake := by intro h; exact absurd h hns }
+  | publishDeviceCompletionDeadline _ =>
+    have hns : s.status ≠ .stopped := hallow
+    refine
+      { reachedLeCeiling := hinv.reachedLeCeiling
+        idleWakeGeReached := hinv.idleWakeGeReached
+        publishGenEven := hinv.publishGenEven
+        noLostPluginWake := by intro exp h; cases h
+        noLostHostWake := hinv.noLostHostWake
+        stoppedAwake := by intro h; exact absurd h hns }
 
 /-- Every state reachable from `State.init` satisfies `Inv`. -/
 theorem Inv.reach {s : State} (r : Star Shmem.step State.init s) : Inv s :=
@@ -842,6 +936,27 @@ theorem can_reach_stopped (s : State) :
     have h2 : step s1 s2 :=
       ⟨.publishDone, ⟨hs, rfl⟩, rfl⟩
     exact CanReach.after h1 (CanReach.after h2 (CanReach.now rfl))
+
+/-- Publishing `device_io_active` updates the shared-memory flag, preserves
+`deviceCompletionDeadlineTick`, and wakes any parked host. -/
+theorem publishDeviceIoActive_updates_flag_and_wakes_host (s : State) (active : Bool) :
+    let next := apply s (.publishDeviceIoActive active)
+    next.deviceIoActive = active ∧
+      next.deviceCompletionDeadlineTick = s.deviceCompletionDeadlineTick ∧
+      next.hostWait = .awake ∧
+      next.pendingHostPub = true := by
+  simp [apply, applyWith]
+
+/-- Publishing `device_completion_deadline_tick` updates the shared-memory
+deadline word, preserves `deviceIoActive`, and wakes any parked plugin. -/
+theorem publishDeviceCompletionDeadline_updates_deadline_and_wakes_plugin
+    (s : State) (deadlineTick : Nat) :
+    let next := apply s (.publishDeviceCompletionDeadline deadlineTick)
+    next.deviceCompletionDeadlineTick = deadlineTick ∧
+      next.deviceIoActive = s.deviceIoActive ∧
+      next.pluginWait = .awake ∧
+      next.pendingWake = true := by
+  simp [apply, applyWith]
 
 /-! ## Part 6: Weakened-rules counterexample -/
 

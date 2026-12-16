@@ -64,6 +64,7 @@ import Crucible.Engine.Trigger.OfflineBisim
 import Crucible.Engine.Trigger.Quantifiers
 import Crucible.NodeContract
 import Crucible.Programs
+import Crucible.Protocol.BlockRendezvous
 import Crucible.Protocol.Cnp
 import Crucible.Protocol.Control
 import Crucible.Protocol.FaultArena
@@ -137,6 +138,13 @@ privilege and license boundaries.
 * `Crucible.Protocol.Shmem` — `NodeSlot` shared-memory rendezvous, ceiling
   non-overrun, idle preservation, lost-wakeup impossibility, and the
   `clearWakeBeforeCheck` counterexample.
+* `Crucible.Protocol.BlockRendezvous` — coupled mid-quantum block-I/O
+  rendezvous across `NodeSlot`, `SLOT_BLK_IO` rings, `crucible-block-host-work`
+  worker, coordinator phases, and plugin coroutine/halt-edge state, proving
+  causality, no premature virtual-time advance, no stale worker-deadline
+  clobber, no pre-yield `block_poll` completion / deterministic batch
+  submission order, progress/deadlock freedom, and concrete counterexamples
+  for every unpatched variant.
 * `Crucible.Protocol.SpscRing` — bounded lock-free SPSC ring occupancy, exact
   FIFO preservation, and the `omitCapacityGuard` overwrite counterexample.
 * `Crucible.Protocol.Control` — `ControlLifecycle` state machine, run-phase
