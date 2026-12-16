@@ -19,13 +19,15 @@ use worker::{Env, Headers, Request, RequestInit, RequestRedirect, Response, Resu
 use super::proxy::{
     is_forwarded_header, proxy_upload_phase, read_bounded_body, read_bounded_response,
 };
-use super::{MAX_CONTROL_BODY_BYTES, acquire_upload_permit};
+use super::{MAX_CONTROL_BODY_BYTES, acquire_upload_permit, upload_capacity_exhausted_response};
 
 pub(super) async fn upload_registry_part(mut request: Request, env: &Env) -> Result<Response> {
     if request.method() != worker::Method::Put {
         return Response::error("method not allowed", 405);
     }
-    let _permit = acquire_upload_permit().await;
+    let Some(_permit) = acquire_upload_permit().await else {
+        return upload_capacity_exhausted_response();
+    };
     let url = request.url()?;
     let Some((upload_id, part_number)) = url
         .path()
@@ -193,7 +195,9 @@ pub(super) async fn upload_cache_part(mut request: Request, env: &Env) -> Result
     if request.method() != worker::Method::Put {
         return Response::error("method not allowed", 405);
     }
-    let _permit = acquire_upload_permit().await;
+    let Some(_permit) = acquire_upload_permit().await else {
+        return upload_capacity_exhausted_response();
+    };
     let url = request.url()?;
     let Some((upload_id, part_number)) = url
         .path()
@@ -295,7 +299,9 @@ pub(super) async fn upload_registry_object(mut request: Request, env: &Env) -> R
     if request.method() != worker::Method::Put {
         return Response::error("method not allowed", 405);
     }
-    let _permit = acquire_upload_permit().await;
+    let Some(_permit) = acquire_upload_permit().await else {
+        return upload_capacity_exhausted_response();
+    };
     // Authenticate and freeze the SQL destinations before consuming client bytes.
     let admission_request = upload_phase_request(&request, &[])?;
     let admission_response = proxy_upload_phase(admission_request, env, "admit").await?;
@@ -407,7 +413,9 @@ pub(super) async fn upload_cache_object(mut request: Request, env: &Env) -> Resu
     if request.method() != worker::Method::Put {
         return Response::error("method not allowed", 405);
     }
-    let _permit = acquire_upload_permit().await;
+    let Some(_permit) = acquire_upload_permit().await else {
+        return upload_capacity_exhausted_response();
+    };
     let url = request.url()?;
     let Some(encoded_path) = url.path().rsplit('/').next() else {
         return Response::error("invalid cache upload path", 400);

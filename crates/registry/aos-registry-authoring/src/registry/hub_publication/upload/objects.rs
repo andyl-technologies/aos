@@ -243,14 +243,48 @@ async fn upload_declared_publication_object(
     }
 }
 
-/// Retries transport failures without changing a declared object's bytes.
+/// Returns whether a failed single-object publication upload should be retried.
+///
+/// Transport connect/timeout failures and transient HTTP statuses (`429`,
+/// `502`, `503`, `504`) are retryable because the declared single-object upload
+/// endpoint is idempotent. Non-retryable client rejections (`400`, `401`,
+/// `403`, `404`, `409`, `413`, etc.) fail immediately.
+fn is_retryable_single_object_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|err| err.is_connect() || err.is_timeout())
+            || cause
+                .downcast_ref::<aos_hub_client::PublicationUploadHttpError>()
+                .is_some_and(aos_hub_client::PublicationUploadHttpError::is_retryable)
+    })
+}
+
+/// Retries transient transport and HTTP failures without changing a declared object's bytes.
 async fn upload_publication_single_object(
     access: &PublicationAccess,
     root: &OwnedFd,
     declared: &hub_types::RegistryPublicationObjectInput,
     object: &hub_types::RegistryPublicationObject,
 ) -> Result<()> {
-    let retry = RetryConfig::default();
+    upload_publication_single_object_with_retry(
+        access,
+        root,
+        declared,
+        object,
+        &RetryConfig::default(),
+    )
+    .await
+}
+
+async fn upload_publication_single_object_with_retry(
+    access: &PublicationAccess,
+    root: &OwnedFd,
+    declared: &hub_types::RegistryPublicationObjectInput,
+    object: &hub_types::RegistryPublicationObject,
+    retry: &RetryConfig,
+) -> Result<()> {
+    let max_attempts = retry.max_attempts.max(1);
     let mut attempt = 0;
 
     loop {
@@ -266,19 +300,215 @@ async fn upload_publication_single_object(
             Ok(()) => return Ok(()),
             Err(error) => {
                 attempt += 1;
-                let transport_failure = error.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<reqwest::Error>()
-                        .is_some_and(|error| error.is_connect() || error.is_timeout())
-                });
-                if !transport_failure || attempt >= retry.max_attempts {
+                if !is_retryable_single_object_error(&error) || attempt >= max_attempts {
                     return Err(error);
                 }
 
                 // The declared object endpoint is idempotent even if the
-                // previous request stored its bytes before the connection failed.
-                tokio::time::sleep(compute_retry_delay(&retry, attempt - 1)).await;
+                // previous request stored its bytes before the connection or
+                // proxy returned a transient error.
+                tokio::time::sleep(compute_retry_delay(retry, attempt - 1)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use aos_http::test_server::{TestHttpServer, TestResponse};
+
+    use super::*;
+    use crate::registry::hub_publication::inventory;
+
+    fn fixture_publication() -> (
+        tempfile::TempDir,
+        inventory::PinnedPublication,
+        hub_types::RegistryPublicationObjectInput,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("info")).unwrap();
+        std::fs::create_dir_all(dir.path().join("releases/1.0.0")).unwrap();
+        std::fs::write(dir.path().join("HEAD"), "ref: refs/heads/stable\n").unwrap();
+        std::fs::write(
+            dir.path().join("info/refs"),
+            format!("{}\trefs/heads/stable\n", "a".repeat(64)),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("releases/1.0.0/release.json"), b"{}").unwrap();
+
+        let pinned = inventory::publication_from_root(dir.path(), "example/main").unwrap();
+        let declared = pinned
+            .request
+            .objects
+            .iter()
+            .find(|item| item.path == "releases/1.0.0/release.json")
+            .cloned()
+            .unwrap();
+        (dir, pinned, declared)
+    }
+
+    fn object_for_url(
+        declared: &hub_types::RegistryPublicationObjectInput,
+        upload_url: String,
+    ) -> hub_types::RegistryPublicationObject {
+        hub_types::RegistryPublicationObject {
+            object_id: 1,
+            path: declared.path.clone(),
+            sha256: declared.sha256.clone(),
+            byte_size: declared.byte_size,
+            kind: declared.kind.clone(),
+            media_type: declared.media_type.clone(),
+            upload_url,
+            verified: false,
+            ..Default::default()
+        }
+    }
+
+    fn fast_retry(max_attempts: u32) -> RetryConfig {
+        RetryConfig {
+            max_attempts,
+            initial_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+            backoff_factor: 2.0,
+            jitter: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn single_object_upload_retries_transient_http_statuses() {
+        for (status, reason) in [
+            (503, "Service Unavailable"),
+            (502, "Bad Gateway"),
+            (429, "Too Many Requests"),
+            (504, "Gateway Timeout"),
+        ] {
+            let (_dir, pinned, declared) = fixture_publication();
+            let (server, captured) = TestHttpServer::serve_sequence([
+                TestResponse::status(status, reason, b"transient failure".to_vec()),
+                TestResponse::status(201, "Created", Vec::new()),
+            ])
+            .await
+            .unwrap();
+            let upload_url = format!(
+                "{}/aos.hub.v1.PublishService/UploadObject/pub-1/obj-1",
+                server.base_url()
+            );
+            let access = PublicationAccess {
+                hub: Some(server.base_url()),
+                token: Some("fixture-token".into()),
+            };
+            let object = object_for_url(&declared, upload_url);
+
+            upload_publication_single_object_with_retry(
+                &access,
+                &pinned.root,
+                &declared,
+                &object,
+                &fast_retry(3),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("expected HTTP {status} to retry and succeed: {err:#}"));
+
+            let requests = captured.await.unwrap();
+            assert_eq!(requests.len(), 2, "expected 1 retry after HTTP {status}");
+            assert_eq!(requests[0].method, "PUT");
+            assert_eq!(requests[1].method, "PUT");
+            assert_eq!(requests[0].body, b"{}");
+            assert_eq!(requests[1].body, b"{}");
+        }
+    }
+
+    #[tokio::test]
+    async fn single_object_upload_fails_immediately_on_non_retryable_client_errors() {
+        for (status, reason) in [
+            (400, "Bad Request"),
+            (401, "Unauthorized"),
+            (403, "Forbidden"),
+            (404, "Not Found"),
+            (409, "Conflict"),
+            (413, "Payload Too Large"),
+        ] {
+            let (_dir, pinned, declared) = fixture_publication();
+            let (server, captured) = TestHttpServer::serve_sequence([TestResponse::status(
+                status,
+                reason,
+                b"permanent rejection".to_vec(),
+            )])
+            .await
+            .unwrap();
+            let upload_url = format!(
+                "{}/aos.hub.v1.PublishService/UploadObject/pub-1/obj-1",
+                server.base_url()
+            );
+            let access = PublicationAccess {
+                hub: Some(server.base_url()),
+                token: Some("fixture-token".into()),
+            };
+            let object = object_for_url(&declared, upload_url);
+
+            let error = upload_publication_single_object_with_retry(
+                &access,
+                &pinned.root,
+                &declared,
+                &object,
+                &fast_retry(3),
+            )
+            .await
+            .expect_err("non-retryable HTTP status must fail");
+
+            let http_err = error
+                .chain()
+                .find_map(|cause| {
+                    cause.downcast_ref::<aos_hub_client::PublicationUploadHttpError>()
+                })
+                .expect("structured HTTP status error should be preserved");
+            assert_eq!(http_err.status.as_u16(), status);
+            assert!(!http_err.is_retryable());
+
+            let requests = captured.await.unwrap();
+            assert_eq!(requests.len(), 1, "HTTP {status} must not be retried");
+        }
+    }
+
+    #[tokio::test]
+    async fn single_object_upload_stops_after_max_attempts_on_persistent_503() {
+        let (_dir, pinned, declared) = fixture_publication();
+        let (server, captured) = TestHttpServer::serve_sequence([
+            TestResponse::status(503, "Service Unavailable", b"busy 1".to_vec()),
+            TestResponse::status(503, "Service Unavailable", b"busy 2".to_vec()),
+            TestResponse::status(503, "Service Unavailable", b"busy 3".to_vec()),
+        ])
+        .await
+        .unwrap();
+        let upload_url = format!(
+            "{}/aos.hub.v1.PublishService/UploadObject/pub-1/obj-1",
+            server.base_url()
+        );
+        let access = PublicationAccess {
+            hub: Some(server.base_url()),
+            token: Some("fixture-token".into()),
+        };
+        let object = object_for_url(&declared, upload_url);
+
+        let error = upload_publication_single_object_with_retry(
+            &access,
+            &pinned.root,
+            &declared,
+            &object,
+            &fast_retry(3),
+        )
+        .await
+        .expect_err("persistent 503 must fail once retry budget is exhausted");
+
+        let http_err = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<aos_hub_client::PublicationUploadHttpError>())
+            .expect("structured HTTP status error should be preserved");
+        assert_eq!(http_err.status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+        let requests = captured.await.unwrap();
+        assert_eq!(requests.len(), 3);
     }
 }

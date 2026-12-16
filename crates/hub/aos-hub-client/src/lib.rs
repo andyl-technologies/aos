@@ -19,7 +19,9 @@ pub use aos_hub_api as hub_types;
 pub use aos_hub_api::{
     HashRangeV1, Placement, PlacementObservation, PlacementSpec, PlacementStatus,
 };
-pub use hub::{hub_rpc, DirectHubControl, HubClient, HubRpc, HubSurfaceRef};
+pub use hub::{
+    DirectHubControl, HubClient, HubRpc, HubSurfaceRef, PublicationUploadHttpError, hub_rpc,
+};
 pub use login::{
     exchange_token, poll_device_token, refresh_token, revoke_refresh_token,
     start_device_authorization, DeviceAuthorization, DeviceTokenPoll, TokenGrant,

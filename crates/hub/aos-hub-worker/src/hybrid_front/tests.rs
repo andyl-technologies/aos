@@ -67,6 +67,66 @@ async fn fixture() -> Fixture {
             }),
         )
         .route(
+            "/browse-html",
+            get(|State(origin): State<Origin>| async move {
+                let count = origin.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    [("content-type", "text/html; charset=utf-8")],
+                    format!("<html><body>browse-page-{count}</body></html>"),
+                )
+            }),
+        )
+        .route(
+            "/browse-html-private",
+            get(|State(origin): State<Origin>| async move {
+                origin.calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    [
+                        ("content-type", "text/html; charset=utf-8"),
+                        ("cache-control", "private, no-store"),
+                    ],
+                    "<html><body>private-browse</body></html>",
+                )
+            }),
+        )
+        .route(
+            "/browse-html-set-cookie",
+            get(|State(origin): State<Origin>| async move {
+                origin.calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    [
+                        ("content-type", "text/html; charset=utf-8"),
+                        ("set-cookie", "__Host-aos_session=secret; Path=/"),
+                    ],
+                    "<html><body>cookie-browse</body></html>",
+                )
+            }),
+        )
+        .route(
+            "/browse-html-vis-private",
+            get(|State(origin): State<Origin>| async move {
+                origin.calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    [
+                        ("content-type", "text/html; charset=utf-8"),
+                        (VISIBILITY_REVISION_HEADER, "private"),
+                    ],
+                    "<html><body>vis-private-browse</body></html>",
+                )
+            }),
+        )
+        .route(
+            "/browse-html-not-found",
+            get(|State(origin): State<Origin>| async move {
+                origin.calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    [("content-type", "text/html; charset=utf-8")],
+                    "<html><body>not-found</body></html>",
+                )
+            }),
+        )
+        .route(
             "/held",
             get(|State(origin): State<Origin>| async move {
                 origin.calls.fetch_add(1, Ordering::SeqCst);
@@ -165,16 +225,16 @@ impl FrontTransport for HttpFront {
         if self.cache_unavailable {
             return Err(io::Error::other("cache write unavailable"));
         }
-        if let Some(age) = response_age(
+        if let Some(policy) = front_response_policy(
             response.status().as_u16(),
             response.headers(),
             response.body().len(),
         ) && let Some(store_key) = cache_store_key(key, response.headers())
         {
-            self.cache
-                .lock()
-                .unwrap()
-                .insert(store_key.to_owned(), (self.now + age, response.clone()));
+            self.cache.lock().unwrap().insert(
+                store_key.to_owned(),
+                (self.now + policy.age_secs(), response.clone()),
+            );
         }
         Ok(())
     }
@@ -843,4 +903,148 @@ fn origin_shield_default_and_configurable_active_limit() {
     assert_eq!(ShieldLimits::from_max_active(Some(0)).active, 64);
     assert_eq!(ShieldLimits::from_max_active(Some(128)).active, 128);
     assert_eq!(ShieldLimits::from_max_active(Some(10_000)).active, 512);
+}
+
+#[tokio::test]
+async fn anonymous_public_browse_html_is_cached_for_10s_while_private_and_bytes_stay_strict() {
+    let fixture = fixture().await;
+    let shield = OriginShield::new(ShieldLimits::default());
+    let key = key(&HeaderMap::new()).unwrap();
+
+    // Anonymous 200 text/html without Cache-Control (Rendered::Html shape) hits
+    // origin once, caches for 10s, serves from cache within 10s, and re-fetches
+    // after 10s expiry.
+    let first = dispatch(
+        &mut fixture.transport("/browse-html", 200),
+        &shield,
+        OriginClass::Browse,
+        "client",
+        Some(&key),
+        200,
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.body(), b"<html><body>browse-page-1</body></html>");
+    assert_eq!(fixture.origin.calls.load(Ordering::SeqCst), 1);
+
+    let hit = dispatch(
+        &mut fixture.transport("/browse-html", 209),
+        &shield,
+        OriginClass::Browse,
+        "client",
+        Some(&key),
+        209,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hit.body(), b"<html><body>browse-page-1</body></html>");
+    assert_eq!(
+        fixture.origin.calls.load(Ordering::SeqCst),
+        1,
+        "subsequent anonymous browse HTML within 10s must hit cache"
+    );
+
+    let refreshed = dispatch(
+        &mut fixture.transport("/browse-html", 210),
+        &shield,
+        OriginClass::Browse,
+        "client",
+        Some(&key),
+        210,
+    )
+    .await
+    .unwrap();
+    assert_eq!(refreshed.body(), b"<html><body>browse-page-2</body></html>");
+    assert_eq!(
+        fixture.origin.calls.load(Ordering::SeqCst),
+        2,
+        "expired 10s browse HTML entry must re-fetch from origin"
+    );
+
+    // Private, Set-Cookie, visibility=private, and non-200 HTML are never stored.
+    fixture.cache.lock().unwrap().clear();
+    for path in [
+        "/browse-html-private",
+        "/browse-html-set-cookie",
+        "/browse-html-vis-private",
+        "/browse-html-not-found",
+    ] {
+        dispatch(
+            &mut fixture.transport(path, 300),
+            &shield,
+            OriginClass::Browse,
+            "client",
+            Some(&key),
+            300,
+        )
+        .await
+        .unwrap();
+        assert!(
+            fixture.cache.lock().unwrap().is_empty(),
+            "{path} must never be cached"
+        );
+    }
+
+    // Requests carrying Cookie or Authorization never receive a request_key.
+    for (name, value) in [
+        ("cookie", "__Host-aos_session=secret"),
+        ("authorization", "Bearer secret"),
+    ] {
+        let mut auth_headers = HeaderMap::new();
+        auth_headers.insert(
+            http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+            value.parse().unwrap(),
+        );
+        assert!(self::key(&auth_headers).is_none());
+    }
+
+    // Policy invariants: front_response_policy admits unmarked 200 text/html for
+    // 10s, while response_age and delivery_key stay strictly immutable-only.
+    let mut html_headers = HeaderMap::new();
+    html_headers.insert("content-type", "text/html; charset=utf-8".parse().unwrap());
+    assert_eq!(
+        front_response_policy(200, &html_headers, 128),
+        Some(FrontCachePolicy::BrowseHtml {
+            age_secs: policy::BROWSE_HTML_CACHE_AGE_SECS,
+        })
+    );
+    assert!(response_age(200, &html_headers, 128).is_none());
+    assert!(front_response_policy(200, &html_headers, policy::MAX_CACHE_BODY_BYTES + 1).is_none());
+
+    let mut vary_cookie = html_headers.clone();
+    vary_cookie.insert("vary", "Cookie".parse().unwrap());
+    assert!(front_response_policy(200, &vary_cookie, 128).is_none());
+
+    let mut mutable_public_html = html_headers.clone();
+    mutable_public_html.insert("cache-control", "public, max-age=10".parse().unwrap());
+    assert!(response_age(200, &mutable_public_html, 128).is_none());
+    assert_eq!(
+        front_response_policy(200, &mutable_public_html, 128),
+        Some(FrontCachePolicy::BrowseHtml {
+            age_secs: policy::BROWSE_HTML_CACHE_AGE_SECS,
+        })
+    );
+
+    let target = aos_hub_db::hybrid_ingress::HybridDeliveryTarget {
+        object_key: "index.html".into(),
+        external_binding: None,
+        object_size: 128,
+        object_etag: "\"etag\"".into(),
+        content_type: "text/html; charset=utf-8".into(),
+        cache_control: "public, max-age=10".into(),
+        producer_document: false,
+        planned_response: None,
+    };
+    let delivery_url = url::Url::parse("https://public.invalid/example/index.html").unwrap();
+    assert!(
+        delivery_key(
+            "deployment",
+            &delivery_url,
+            &Method::GET,
+            &HeaderMap::new(),
+            &target
+        )
+        .is_none(),
+        "delivery_key must stay strictly immutable-only"
+    );
 }

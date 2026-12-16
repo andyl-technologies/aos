@@ -6,10 +6,12 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use sha2::{Digest as _, Sha256};
 use worker::{Cache, Env, Request, Response, ResponseBody, Result};
 
-use super::policy::{MAX_CACHE_AGE_SECS, MAX_CACHE_BODY_BYTES};
-use super::{FrontTransport, OriginShield, Refusal, ShieldLimits};
+use super::policy::{BROWSE_HTML_CACHE_AGE_SECS, MAX_CACHE_AGE_SECS, MAX_CACHE_BODY_BYTES};
+use super::{FrontCachePolicy, FrontTransport, OriginShield, Refusal, ShieldLimits};
 
 const CACHE_EXPIRY_HEADER: &str = "x-aos-front-cache-expires";
+const BROWSE_CACHE_HEADER: &str = "x-aos-browse-cache";
+const BROWSE_CACHE_STORED: &str = "stored";
 const KV_SESSIONS: &str = "SESSIONS";
 const BROWSE_INSTANCE_REVISION_KEY: &str = "__aos_browse_rev:instance";
 
@@ -173,7 +175,7 @@ impl FrontTransport for WorkerFront<'_> {
     type Error = worker::Error;
 
     async fn cached(&mut self, key: &str) -> Result<Option<Response>> {
-        cached_response(key).await
+        cached_front_response(key).await
     }
 
     async fn origin(&mut self) -> Result<Response> {
@@ -184,7 +186,7 @@ impl FrontTransport for WorkerFront<'_> {
     }
 
     async fn store(&mut self, key: &str, response: &mut Response) -> Result<()> {
-        store_response(key, response, self.context).await
+        store_front_response(key, response, self.context).await
     }
 
     fn refused(&self, refusal: Refusal) -> Result<Response> {
@@ -202,8 +204,9 @@ impl FrontTransport for WorkerFront<'_> {
     }
 }
 
+/// Reads a strictly immutable byte-delivery cache entry for `deliver_storage`.
 pub(crate) async fn cached_response(key: &str) -> Result<Option<Response>> {
-    match read_cache(key).await {
+    match read_byte_cache(key).await {
         Ok(response) => Ok(response),
         Err(error) => {
             worker::console_error!("hybrid_public_cache_read_failed: {error}");
@@ -212,7 +215,17 @@ pub(crate) async fn cached_response(key: &str) -> Result<Option<Response>> {
     }
 }
 
-async fn read_cache(key: &str) -> Result<Option<Response>> {
+async fn cached_front_response(key: &str) -> Result<Option<Response>> {
+    match read_front_cache(key).await {
+        Ok(response) => Ok(response),
+        Err(error) => {
+            worker::console_error!("hybrid_public_cache_read_failed: {error}");
+            Ok(None)
+        }
+    }
+}
+
+async fn read_byte_cache(key: &str) -> Result<Option<Response>> {
     let response = match Cache::default().get(key, false).await {
         Ok(Some(response)) => response,
         Ok(None) => return Ok(None),
@@ -223,6 +236,10 @@ async fn read_cache(key: &str) -> Result<Option<Response>> {
     };
     let now = aos_hub_model::clock::now_unix_secs();
     let headers = response.headers().clone();
+    // Byte-delivery reads never accept mutable browse-HTML entries.
+    if headers.get(BROWSE_CACHE_HEADER)?.is_some() {
+        return Ok(None);
+    }
     let expiry = headers
         .get(CACHE_EXPIRY_HEADER)?
         .and_then(|value| value.parse::<i64>().ok());
@@ -248,18 +265,86 @@ async fn read_cache(key: &str) -> Result<Option<Response>> {
     Ok(Some(response.with_headers(headers)))
 }
 
+async fn read_front_cache(key: &str) -> Result<Option<Response>> {
+    let response = match Cache::default().get(key, false).await {
+        Ok(Some(response)) => response,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            worker::console_error!("hybrid_public_cache_read_failed: {error}");
+            return Ok(None);
+        }
+    };
+    let now = aos_hub_model::clock::now_unix_secs();
+    let headers = response.headers().clone();
+    let is_browse_entry = headers.get(BROWSE_CACHE_HEADER)?.as_deref() == Some(BROWSE_CACHE_STORED);
+    let max_horizon = if is_browse_entry {
+        BROWSE_HTML_CACHE_AGE_SECS
+    } else {
+        MAX_CACHE_AGE_SECS
+    };
+    let expiry = headers
+        .get(CACHE_EXPIRY_HEADER)?
+        .and_then(|value| value.parse::<i64>().ok());
+    if expiry.is_none_or(|expiry| expiry <= now || expiry > now.saturating_add(max_horizon)) {
+        return Ok(None);
+    }
+    let status = response.status_code();
+    // Validate the cached representation's size from Content-Length so hits
+    // stream straight from the Cache API without buffering into Wasm memory.
+    let Some(content_length) = headers
+        .get("content-length")?
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|length| *length <= MAX_CACHE_BODY_BYTES)
+    else {
+        return Ok(None);
+    };
+    let parsed_headers = header_map(&headers)?;
+    if is_browse_entry {
+        if !matches!(
+            super::front_response_policy(status, &parsed_headers, content_length),
+            Some(FrontCachePolicy::BrowseHtml { .. })
+        ) {
+            return Ok(None);
+        }
+        headers.delete(CACHE_EXPIRY_HEADER)?;
+        headers.set("cache-control", "private, no-store")?;
+        headers.set(BROWSE_CACHE_HEADER, "hit")?;
+        headers.set("x-aos-front-cache", "hit")?;
+        headers.set("server-timing", "hubedgecache;dur=0;desc=\"hit\"")?;
+        return Ok(Some(response.with_headers(headers)));
+    }
+    if super::response_age(status, &parsed_headers, content_length).is_none() {
+        return Ok(None);
+    }
+    headers.delete(CACHE_EXPIRY_HEADER)?;
+    headers.set("x-aos-front-cache", "hit")?;
+    Ok(Some(response.with_headers(headers)))
+}
+
+/// Stores a strictly immutable byte-delivery response for `deliver_storage`.
 pub(crate) async fn store_response(
     key: &str,
     response: &mut Response,
     context: Option<&worker::Context>,
 ) -> Result<()> {
-    if let Err(error) = write_cache(key, response, context).await {
+    if let Err(error) = write_byte_cache(key, response, context).await {
         worker::console_error!("hybrid_public_cache_write_failed: {error}");
     }
     Ok(())
 }
 
-async fn write_cache(
+async fn store_front_response(
+    key: &str,
+    response: &mut Response,
+    context: Option<&worker::Context>,
+) -> Result<()> {
+    if let Err(error) = write_front_cache(key, response, context).await {
+        worker::console_error!("hybrid_public_cache_write_failed: {error}");
+    }
+    Ok(())
+}
+
+async fn write_byte_cache(
     key: &str,
     response: &mut Response,
     context: Option<&worker::Context>,
@@ -275,9 +360,48 @@ async fn write_cache(
     else {
         return Ok(());
     };
+    write_cache_entry(
+        key,
+        response,
+        &response_headers,
+        body_size,
+        FrontCachePolicy::Immutable { age_secs: age },
+        context,
+    )
+    .await
+}
+
+async fn write_front_cache(
+    key: &str,
+    response: &mut Response,
+    context: Option<&worker::Context>,
+) -> Result<()> {
+    let body_size = match response.body() {
+        ResponseBody::Empty => 0,
+        ResponseBody::Body(bytes) => bytes.len(),
+        // Streamed storage delivery has its own post-authorization cache.
+        ResponseBody::Stream(_) => return Ok(()),
+    };
+    let response_headers = header_map(response.headers())?;
+    let Some(policy) =
+        super::front_response_policy(response.status_code(), &response_headers, body_size)
+    else {
+        return Ok(());
+    };
+    write_cache_entry(key, response, &response_headers, body_size, policy, context).await
+}
+
+async fn write_cache_entry(
+    key: &str,
+    response: &mut Response,
+    response_headers: &HeaderMap,
+    body_size: usize,
+    policy: FrontCachePolicy,
+    context: Option<&worker::Context>,
+) -> Result<()> {
     // Validate origin-emitted revision headers and store under the exact same
-    // lookup key used by `read_cache` so cache hits work across revisions.
-    let Some(store_key) = super::cache_store_key(key, &response_headers) else {
+    // lookup key used by cache reads so hits work across revisions.
+    let Some(store_key) = super::cache_store_key(key, response_headers) else {
         return Ok(());
     };
     let store_key = store_key.to_owned();
@@ -291,9 +415,19 @@ async fn write_cache(
     headers.set(
         CACHE_EXPIRY_HEADER,
         &aos_hub_model::clock::now_unix_secs()
-            .saturating_add(age)
+            .saturating_add(policy.age_secs())
             .to_string(),
     )?;
+    if let FrontCachePolicy::BrowseHtml { age_secs } = policy {
+        headers.set("cache-control", &format!("public, max-age={age_secs}"))?;
+        headers.set(BROWSE_CACHE_HEADER, BROWSE_CACHE_STORED)?;
+
+        let client_headers = response.headers().clone();
+        client_headers.set("cache-control", "private, no-store")?;
+        client_headers.set(BROWSE_CACHE_HEADER, "miss")?;
+        let owned = std::mem::replace(response, Response::empty()?);
+        *response = owned.with_headers(client_headers);
+    }
     let cached = cached.with_headers(headers);
     let put_future = async move {
         if let Err(error) = Cache::default().put(&store_key, cached).await {
