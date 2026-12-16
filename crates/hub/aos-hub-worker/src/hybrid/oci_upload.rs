@@ -11,7 +11,6 @@ use aos_hub_db::hybrid_ingress::{
 };
 use worker::{Env, Headers, Request, RequestInit, RequestRedirect, Response, Result};
 
-use super::acquire_upload_permit;
 use super::oci_final;
 use super::proxy::{
     is_forwarded_header, proxy_control, proxy_upload_phase, proxy_with_upload_phase,
@@ -21,6 +20,7 @@ use super::uploads::{
     upload_phase_request, upload_phase_request_with_method, upload_phase_request_with_url,
     valid_r2_key,
 };
+use super::{acquire_upload_permit, upload_capacity_exhausted_response};
 
 pub(super) fn is_oci_upload_collection(path: &str) -> bool {
     path.split_once("/v2/")
@@ -48,7 +48,9 @@ pub(super) async fn put_oci_manifest(
     env: &Env,
     _context: &worker::Context,
 ) -> Result<Response> {
-    let _permit = acquire_upload_permit().await;
+    let Some(_permit) = acquire_upload_permit().await else {
+        return upload_capacity_exhausted_response();
+    };
     let mut completion_url = request.url()?;
     if completion_url
         .query_pairs()
@@ -195,7 +197,9 @@ pub(super) async fn put_oci_manifest(
 }
 
 pub(super) async fn append_oci_upload_chunk(mut request: Request, env: &Env) -> Result<Response> {
-    let _permit = acquire_upload_permit().await;
+    let Some(_permit) = acquire_upload_permit().await else {
+        return upload_capacity_exhausted_response();
+    };
     let preflight_request = upload_phase_request_with_method(&request, &[], worker::Method::Patch)?;
     let preflight_response =
         match proxy_with_upload_phase(preflight_request, env, Some("preflight")).await {

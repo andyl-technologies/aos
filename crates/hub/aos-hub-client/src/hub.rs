@@ -63,6 +63,63 @@ const PUBLICATION_UPLOAD_TIMEOUT_SECS: u64 = 120;
 /// Deadline for checking and installing an entire staged release inventory.
 const STAGED_FINALIZATION_TIMEOUT_SECS: u64 = 600;
 
+/// Non-success HTTP response returned by a Hub publication upload endpoint.
+///
+/// Preserves the HTTP status code in the `anyhow` error chain so callers can
+/// distinguish transient edge or origin failures (`429`, `502`, `503`, `504`)
+/// from permanent client rejections without parsing formatted error strings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationUploadHttpError {
+    /// Human-readable operation label used in formatted error messages.
+    operation: &'static str,
+    /// Target Hub upload URL that rejected the request.
+    pub target: String,
+    /// HTTP status code returned by the Hub or edge proxy.
+    pub status: reqwest::StatusCode,
+    /// Trimmed response body detail, if the server included one.
+    pub detail: String,
+}
+
+impl PublicationUploadHttpError {
+    fn new(
+        operation: &'static str,
+        target: &url::Url,
+        status: reqwest::StatusCode,
+        detail: String,
+    ) -> Self {
+        Self {
+            operation,
+            target: target.to_string(),
+            status,
+            detail: detail.trim().to_string(),
+        }
+    }
+
+    /// Returns whether this HTTP status represents a transient failure that is
+    /// safe to retry on an idempotent publication upload (`429`, `502`, `503`,
+    /// or `504`).
+    #[must_use]
+    pub fn is_retryable(&self) -> bool {
+        matches!(self.status.as_u16(), 429 | 502 | 503 | 504)
+    }
+}
+
+impl fmt::Display for PublicationUploadHttpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} to {} failed ({})",
+            self.operation, self.target, self.status
+        )?;
+        if !self.detail.is_empty() {
+            write!(f, ": {}", self.detail)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PublicationUploadHttpError {}
+
 /// A Connect-JSON client for an `aos-hub`'s services.
 ///
 /// Cheap to clone (the inner `reqwest` client is reference counted). Anonymous
@@ -914,14 +971,12 @@ impl HubClient {
         let status = response.status();
         if !status.is_success() {
             let detail = response.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "publication upload to {target} failed ({status}){}",
-                if detail.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", detail.trim())
-                }
-            );
+            return Err(anyhow::Error::new(PublicationUploadHttpError::new(
+                "publication upload",
+                &target,
+                status,
+                detail,
+            )));
         }
         Ok(())
     }
@@ -978,14 +1033,12 @@ impl HubClient {
         let status = response.status();
         if !status.is_success() {
             let detail = response.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "publication part upload to {target} failed ({status}){}",
-                if detail.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", detail.trim())
-                }
-            );
+            return Err(anyhow::Error::new(PublicationUploadHttpError::new(
+                "publication part upload",
+                &target,
+                status,
+                detail,
+            )));
         }
         response
             .json()
@@ -1546,6 +1599,54 @@ mod tests {
         assert!(update.get("writeEnabled").is_none());
         assert!(update.get("state").is_none());
         assert!(update.get("completeness").is_none());
+    }
+
+    #[test]
+    fn publication_upload_http_error_classifies_transient_statuses() {
+        let target = url::Url::parse(
+            "https://hub.example/aos.hub.v1.PublishService/UploadObject/pub-1/obj-1",
+        )
+        .unwrap();
+        for status in [
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            reqwest::StatusCode::BAD_GATEWAY,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            reqwest::StatusCode::GATEWAY_TIMEOUT,
+        ] {
+            let err = super::PublicationUploadHttpError::new(
+                "publication upload",
+                &target,
+                status,
+                "  busy  ".into(),
+            );
+            assert!(err.is_retryable(), "expected {status} to be retryable");
+            assert_eq!(
+                err.to_string(),
+                format!("publication upload to {target} failed ({status}): busy")
+            );
+        }
+
+        for status in [
+            reqwest::StatusCode::BAD_REQUEST,
+            reqwest::StatusCode::UNAUTHORIZED,
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::NOT_FOUND,
+            reqwest::StatusCode::CONFLICT,
+            reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            let err = super::PublicationUploadHttpError::new(
+                "publication upload",
+                &target,
+                status,
+                String::new(),
+            );
+            assert!(!err.is_retryable(), "expected {status} not to be retryable");
+            assert_eq!(
+                err.to_string(),
+                format!("publication upload to {target} failed ({status})")
+            );
+        }
     }
 
     #[test]

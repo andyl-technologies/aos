@@ -3815,12 +3815,15 @@ impl Database {
                      (pin_id, endpoint_id, endpoint_generation, consumer_scope_key,
                       grant_generation, grant_state, target_kind, target_stable_id,
                       target_generation_key, target_configuration_digest)
-                     SELECT ?1, grant.endpoint_id, grant.endpoint_generation,
-                       grant.consumer_scope_key, grant.grant_generation, grant.state,
-                       'listener', grant.endpoint_id, grant.endpoint_generation, ?5
-                     FROM endpoint_route_scopes grant
-                     WHERE grant.endpoint_id = ?2 AND grant.endpoint_generation = ?3
-                       AND grant.consumer_scope_key = ?4 AND grant.state = 'active'",
+                     SELECT ?1, scope_grant.endpoint_id, scope_grant.endpoint_generation,
+                       scope_grant.consumer_scope_key, scope_grant.grant_generation,
+                       scope_grant.state, 'listener', scope_grant.endpoint_id,
+                       scope_grant.endpoint_generation, ?5
+                     FROM endpoint_route_scopes scope_grant
+                     WHERE scope_grant.endpoint_id = ?2
+                       AND scope_grant.endpoint_generation = ?3
+                       AND scope_grant.consumer_scope_key = ?4
+                       AND scope_grant.state = 'active'",
                 vals![
                     old_pin_id,
                     replacement_id,
@@ -3837,15 +3840,16 @@ impl Database {
                       target_stable_id, target_generation_key,
                       target_configuration_digest, acquired_by, acquired_at)
                      SELECT ?1, revision.network_policy_id, revision.boundary_revision,
-                       grant.consumer_scope_key, boundary_grant.grant_generation,
+                       scope_grant.consumer_scope_key, boundary_grant.grant_generation,
                        boundary_grant.state, 'endpoint_listener', 'endpoint',
                        revision.endpoint_id, revision.generation, revision.content_digest,
                        'system:boundary-coordination', ?6
                      FROM endpoint_revisions revision
-                     JOIN endpoint_route_scopes grant
-                       ON grant.endpoint_id = revision.endpoint_id
-                      AND grant.endpoint_generation = revision.generation
-                      AND grant.consumer_scope_key = ?4 AND grant.state = 'active'
+                     JOIN endpoint_route_scopes scope_grant
+                       ON scope_grant.endpoint_id = revision.endpoint_id
+                      AND scope_grant.endpoint_generation = revision.generation
+                      AND scope_grant.consumer_scope_key = ?4
+                      AND scope_grant.state = 'active'
                      JOIN network_policy_consumer_scopes boundary_grant
                        ON boundary_grant.boundary_id = revision.network_policy_id
                       AND boundary_grant.consumer_scope_key = ?4

@@ -877,18 +877,37 @@ pub async fn abilities(
     if let Some(redirect) = query.pin_release(&format!("/{slug}/-/abilities"), &context) {
         return redirect;
     }
+    let session = session_indicator(svc, headers).await;
     let Some(release) = context.selected() else {
-        return Rendered::NotFound;
+        return Rendered::Html(super::ability_graph_page::empty_page(
+            &registry,
+            status.as_ref(),
+            &context,
+            None,
+            started,
+            &session,
+        ));
     };
+    let requested_platform = query
+        .platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let graph = match svc
-        .native_release_graph_for_registry(
-            registry.id,
-            release,
-            query.platform.as_deref().unwrap_or_default(),
-        )
+        .native_release_graph_for_registry(registry.id, release, requested_platform.unwrap_or(""))
         .await
     {
         Ok(graph) => graph,
+        Err(crate::service::RpcError::NotFound(_)) if requested_platform.is_none() => {
+            return Rendered::Html(super::ability_graph_page::empty_page(
+                &registry,
+                status.as_ref(),
+                &context,
+                Some(release),
+                started,
+                &session,
+            ));
+        }
         Err(crate::service::RpcError::NotFound(_)) => return Rendered::NotFound,
         Err(_) => return Rendered::ServiceUnavailable,
     };
@@ -909,7 +928,6 @@ pub async fn abilities(
         Ok(bytes) => aos_core::Sha256Digest::of_bytes(bytes).to_string(),
         Err(_) => return Rendered::ServiceUnavailable,
     };
-    let session = session_indicator(svc, headers).await;
     match super::ability_graph_page::page(
         &registry,
         status.as_ref(),
