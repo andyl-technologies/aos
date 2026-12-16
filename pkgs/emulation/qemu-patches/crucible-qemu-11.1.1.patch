@@ -1,4 +1,4 @@
-From 4d17769576c2baabe61a1fec6e13d4a54873dd83 Mon Sep 17 00:00:00 2001
+From a6b6761600d5f0748411ba6f5feda01f42e3548c Mon Sep 17 00:00:00 2001
 From: Dylan Plecki <dylan@andyl.com>
 Date: Thu, 3 Dec 2026 18:25:00 -0800
 Subject: [PATCH] Integrate deterministic execution, slimmed targets, and
@@ -29,9 +29,10 @@ iTLB/dTLB, observer-invariant dirty tracking, logical TLB VMState
 migration, schema v4 optional cgroup placement in hot-fork child process
 contracts, 4 KiB max_transfer limits with defensive transfer chunking in
 crucible-shmem, bdrv_co_flush registration on crucible-shmem to prevent
-short-circuited host-timed flush completion bottom halves, and child-side
+short-circuited host-timed flush completion bottom halves, child-side
 reinitialization of the hot-fork coordinator completion condvar to prevent
-second nested hot-fork deadlocks.
+second nested hot-fork deadlocks, and RR quantum-wake halt_cond/idle-wait
+wakeup plus pending-control-boundary preservation in wake_fd handling.
 
 Signed-off-by: Dylan Plecki <dylan@andyl.com>
 
@@ -5015,10 +5016,10 @@ index 0000000000000000000000000000000000000000..3500c8a07beb162bbfbb615dc5b2de36
 +    }
 +}
 diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
-index cdaa3e118082d7f100dd7655e57e28b55418d294..0a6e68a5c9df7ddfb0adf91ef899e9576f65e1e6 100644
+index cdaa3e118082d7f100dd7655e57e28b55418d294..f21f6714792b75e4d1ff1060943ab59781cb917b 100644
 --- a/accel/tcg/tcg-accel-ops-rr.c
 +++ b/accel/tcg/tcg-accel-ops-rr.c
-@@ -27,45 +27,2215 @@
+@@ -27,45 +27,2226 @@
  #include "qemu/lockable.h"
  #include "system/tcg.h"
  #include "system/replay.h"
@@ -5521,6 +5522,17 @@ index cdaa3e118082d7f100dd7655e57e28b55418d294..0a6e68a5c9df7ddfb0adf91ef899e957
 +{
 +    qatomic_store_release(&rr_quantum_wake_pending, true);
 +    rr_crucible_sim_notify_dispatch_ceiling();
++    /*
++     * Wake RR waiters parked on halt_cond (e.g. idle control-boundary waits
++     * after draining wake_fd) or on the idle-wait futex without touching
++     * rr_tcg_exec_state or injecting an asynchronous CPU exit.
++     */
++    if (first_cpu) {
++        if (first_cpu->halt_cond) {
++            qemu_cond_broadcast(first_cpu->halt_cond);
++        }
++        qemu_plugin_crucible_kick_idle_wait(first_cpu);
++    }
 +}
 +
 +void rr_crucible_sim_reset_handoff_ready(void)
@@ -7254,7 +7266,7 @@ index cdaa3e118082d7f100dd7655e57e28b55418d294..0a6e68a5c9df7ddfb0adf91ef899e957
  }
  
  /* Kick the currently round-robin scheduled vCPU to next */
-@@ -84,18 +2254,30 @@ static void rr_kick_next_cpu(void)
+@@ -84,18 +2265,30 @@ static void rr_kick_next_cpu(void)
  
  static void rr_kick_thread(void *opaque)
  {
@@ -7287,7 +7299,7 @@ index cdaa3e118082d7f100dd7655e57e28b55418d294..0a6e68a5c9df7ddfb0adf91ef899e957
      }
  }
  
-@@ -110,15 +2292,182 @@ static void rr_wait_io_event(void)
+@@ -110,15 +2303,182 @@ static void rr_wait_io_event(void)
  {
      CPUState *cpu;
  
@@ -7472,7 +7484,7 @@ index cdaa3e118082d7f100dd7655e57e28b55418d294..0a6e68a5c9df7ddfb0adf91ef899e957
      }
  }
  
-@@ -140,6 +2489,18 @@ static void rr_deal_with_unplugged_cpus(void)
+@@ -140,6 +2500,18 @@ static void rr_deal_with_unplugged_cpus(void)
  
  static void rr_force_rcu(Notifier *notify, void *data)
  {
@@ -7491,7 +7503,7 @@ index cdaa3e118082d7f100dd7655e57e28b55418d294..0a6e68a5c9df7ddfb0adf91ef899e957
      rr_kick_next_cpu();
  }
  
-@@ -184,6 +2545,8 @@ static void *rr_cpu_thread_fn(void *arg)
+@@ -184,6 +2556,8 @@ static void *rr_cpu_thread_fn(void *arg)
      CPUState *cpu = arg;
  
      assert(tcg_enabled());
@@ -7500,7 +7512,7 @@ index cdaa3e118082d7f100dd7655e57e28b55418d294..0a6e68a5c9df7ddfb0adf91ef899e957
      rcu_register_thread();
      force_rcu.notify = rr_force_rcu;
      rcu_add_force_rcu_notifier(&force_rcu);
-@@ -204,41 +2567,205 @@ static void *rr_cpu_thread_fn(void *arg)
+@@ -204,41 +2578,205 @@ static void *rr_cpu_thread_fn(void *arg)
          /* process any pending work */
          CPU_FOREACH(cpu) {
              current_cpu = cpu;
@@ -7724,7 +7736,7 @@ index cdaa3e118082d7f100dd7655e57e28b55418d294..0a6e68a5c9df7ddfb0adf91ef899e957
  
          if (icount_enabled()) {
              int cpu_count = rr_cpu_count();
-@@ -254,11 +2781,33 @@ static void *rr_cpu_thread_fn(void *arg)
+@@ -254,11 +2792,33 @@ static void *rr_cpu_thread_fn(void *arg)
              cpu_budget = icount_percpu_budget(cpu_count);
          }
  
@@ -7759,7 +7771,7 @@ index cdaa3e118082d7f100dd7655e57e28b55418d294..0a6e68a5c9df7ddfb0adf91ef899e957
  
          while (cpu && cpu_work_list_empty(cpu)) {
              /*
-@@ -276,28 +2825,139 @@ static void *rr_cpu_thread_fn(void *arg)
+@@ -276,28 +2836,139 @@ static void *rr_cpu_thread_fn(void *arg)
              qemu_clock_enable(QEMU_CLOCK_VIRTUAL,
                                (cpu->singlestep_flags & SSTEP_NOTIMER) == 0);
  
@@ -7914,7 +7926,7 @@ index cdaa3e118082d7f100dd7655e57e28b55418d294..0a6e68a5c9df7ddfb0adf91ef899e957
              } else if (cpu->stop) {
                  if (cpu->unplug) {
                      cpu = CPU_NEXT(cpu);
-@@ -305,11 +2965,146 @@ static void *rr_cpu_thread_fn(void *arg)
+@@ -305,11 +2976,146 @@ static void *rr_cpu_thread_fn(void *arg)
                  break;
              }
  
@@ -8063,7 +8075,7 @@ index cdaa3e118082d7f100dd7655e57e28b55418d294..0a6e68a5c9df7ddfb0adf91ef899e957
      }
  
      g_assert_not_reached();
-@@ -318,13 +3113,34 @@ static void *rr_cpu_thread_fn(void *arg)
+@@ -318,13 +3124,34 @@ static void *rr_cpu_thread_fn(void *arg)
  void rr_start_vcpu_thread(CPUState *cpu)
  {
      char thread_name[VCPU_THREAD_NAME_SIZE];
@@ -53451,7 +53463,7 @@ index 890497b0d22ede109c03bcc24fbc3aa24b09e59c..36c355bf303715c91112dcceb32fb779
  
  int monitor_puts(Monitor *mon, const char *str);
 diff --git a/include/plugins/qemu-plugin.h b/include/plugins/qemu-plugin.h
-index 3e913cd89ce62f9f65b9837d086afb19fa86fa05..f9676f0dd7c6778b92b60b1630c564bb4a352bcc 100644
+index 3e913cd89ce62f9f65b9837d086afb19fa86fa05..1b5aa8cd651c3dbfafa1edc399796ef634f92bd4 100644
 --- a/include/plugins/qemu-plugin.h
 +++ b/include/plugins/qemu-plugin.h
 @@ -198,6 +198,352 @@ typedef void (*qemu_plugin_vcpu_discon_cb_t)(unsigned int vcpu_index,
@@ -53807,7 +53819,7 @@ index 3e913cd89ce62f9f65b9837d086afb19fa86fa05..f9676f0dd7c6778b92b60b1630c564bb
  /**
   * qemu_plugin_uninstall() - Uninstall a plugin
   * @id: this plugin's opaque ID
-@@ -826,6 +1172,805 @@ const void *qemu_plugin_request_time_control(void);
+@@ -826,6 +1172,806 @@ const void *qemu_plugin_request_time_control(void);
  QEMU_PLUGIN_API
  void qemu_plugin_update_ns(const void *handle, int64_t time);
  
@@ -54378,8 +54390,9 @@ index 3e913cd89ce62f9f65b9837d086afb19fa86fa05..f9676f0dd7c6778b92b60b1630c564bb
 + *
 + * When registered in precise single-threaded RR execution, QEMU invokes @cb
 + * after draining the wake fd and notifying device wake listeners. If @cb
-+ * returns false and no plugin VM stop is pending, QEMU skips the two-pass RR
-+ * control boundary and wakes the RR thread directly for a bare quantum grant.
++ * returns false and no RR control boundary or plugin VM stop is pending, QEMU
++ * skips the two-pass RR control boundary and wakes the RR thread directly for
++ * a bare quantum grant.
 + */
 +QEMU_PLUGIN_API
 +void qemu_plugin_register_control_boundary_needed_cb(
@@ -54613,7 +54626,7 @@ index 3e913cd89ce62f9f65b9837d086afb19fa86fa05..f9676f0dd7c6778b92b60b1630c564bb
  /**
   * typedef qemu_plugin_vcpu_syscall_cb_t - vCPU syscall callback function type
   * @vcpu_index: the executing vCPU
-@@ -1178,6 +2323,59 @@ QEMU_PLUGIN_API
+@@ -1178,6 +2324,59 @@ QEMU_PLUGIN_API
  bool qemu_plugin_read_memory_vaddr(uint64_t addr,
                                     GByteArray *data, size_t len);
  
@@ -54673,7 +54686,7 @@ index 3e913cd89ce62f9f65b9837d086afb19fa86fa05..f9676f0dd7c6778b92b60b1630c564bb
  /**
   * qemu_plugin_write_memory_vaddr() - write to memory using a virtual address
   *
-@@ -1292,6 +2490,731 @@ qemu_plugin_write_memory_hwaddr(uint64_t addr, GByteArray *data);
+@@ -1292,6 +2491,731 @@ qemu_plugin_write_memory_hwaddr(uint64_t addr, GByteArray *data);
  QEMU_PLUGIN_API
  bool qemu_plugin_translate_vaddr(uint64_t vaddr, uint64_t *hwaddr);
  
@@ -70577,7 +70590,7 @@ index 9e9941fe73e77a7b3bcc3ca1ab7ad4bec58f0151..66e2d8cd64d01e2304aa51675bfe4959
  
  static int net_slirp_init(NetClientState *peer, const char *model,
 diff --git a/plugins/api-system.c b/plugins/api-system.c
-index fbf905cd63e4cc109748b379f4209f6ad6547c2c..a17e1e9d53b3c42e1ee3a37928f82fcb8c90377f 100644
+index fbf905cd63e4cc109748b379f4209f6ad6547c2c..019f3889beb8d3c26217edeb8b0b0952d3e180d0 100644
 --- a/plugins/api-system.c
 +++ b/plugins/api-system.c
 @@ -11,12 +11,40 @@
@@ -71551,7 +71564,7 @@ index fbf905cd63e4cc109748b379f4209f6ad6547c2c..a17e1e9d53b3c42e1ee3a37928f82fcb
          return &has_control;
      }
      return NULL;
-@@ -123,9 +1063,2022 @@ static void advance_virtual_time__async(CPUState *cpu, run_on_cpu_data data)
+@@ -123,9 +1063,2023 @@ static void advance_virtual_time__async(CPUState *cpu, run_on_cpu_data data)
  void qemu_plugin_update_ns(const void *handle, int64_t new_time)
  {
      if (handle == &has_control) {
@@ -72790,6 +72803,7 @@ index fbf905cd63e4cc109748b379f4209f6ad6547c2c..a17e1e9d53b3c42e1ee3a37928f82fcb
 +            } else if (single_threaded_rr) {
 +                if (qemu_plugin_control_boundary_needed_cb &&
 +                    !qemu_plugin_crucible_vmstop_pending() &&
++                    !qemu_plugin_crucible_rr_control_boundary_pending() &&
 +                    !qemu_plugin_control_boundary_needed_cb(
 +                        qemu_plugin_control_boundary_needed_userdata)) {
 +                    rr_crucible_sim_notify_quantum_wake();
