@@ -4079,13 +4079,152 @@ fn fault_signal_vectors_match_rust_fault_signal() -> TestResult {
                     0
                 );
             }
+            "storage_opportunity" => {
+                let steps = input["steps"].as_array().ok_or("steps")?;
+                let exp_steps = expected["steps"].as_array().ok_or("expected.steps")?;
+                assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+                let mut requests: BTreeMap<u64, (u64, u8)> = BTreeMap::new();
+                let mut checked_opportunities = 0_u64;
+
+                for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+                    let event = FormalTraceEvent::StorageOpportunityEvaluated {
+                        virtual_ticks: step["virtual_ticks"].as_u64().ok_or("virtual_ticks")?,
+                        guest_icount_snapshot: step["guest_icount_snapshot"]
+                            .as_u64()
+                            .ok_or("guest_icount_snapshot")?,
+                        request_icount: step["request_icount"].as_u64().ok_or("request_icount")?,
+                        effective_icount: step["effective_icount"]
+                            .as_u64()
+                            .ok_or("effective_icount")?,
+                        same_coordinate_sequence: step["same_coordinate_sequence"]
+                            .as_u64()
+                            .ok_or("same_coordinate_sequence")?,
+                        request_sequence: step["request_sequence"]
+                            .as_u64()
+                            .ok_or("request_sequence")?,
+                        phase: step["phase"].as_str().ok_or("phase")?.to_owned(),
+                        opportunity_id: step["opportunity_id"]
+                            .as_str()
+                            .ok_or("opportunity_id")?
+                            .to_owned(),
+                    };
+                    assert_eq!(event.channel(), TraceChannel::FAULT_SIGNAL);
+                    assert_eq!(event.kind_name(), "storage_opportunity_evaluated");
+                    let encoded = serde_json::to_string(&event)?;
+                    let decoded: FormalTraceEvent = serde_json::from_str(&encoded)?;
+                    assert_eq!(decoded, event);
+
+                    let FormalTraceEvent::StorageOpportunityEvaluated {
+                        virtual_ticks,
+                        request_icount,
+                        effective_icount,
+                        request_sequence,
+                        phase,
+                        opportunity_id,
+                        ..
+                    } = event
+                    else {
+                        unreachable!();
+                    };
+
+                    let phase_rank = match phase.as_str() {
+                        "admit" => Some(0_u8),
+                        "queue" => Some(1_u8),
+                        "resolve" => Some(2_u8),
+                        "persist" => Some(3_u8),
+                        "deliver" => Some(4_u8),
+                        _ => None,
+                    };
+                    let outcome: Result<(), String> = if let Some(rank) = phase_rank {
+                        if opportunity_id.is_empty() {
+                            Err(String::from("empty_opportunity_id"))
+                        } else if effective_icount < request_icount {
+                            Err(String::from("effective_icount_below_request_icount"))
+                        } else if virtual_ticks < request_icount {
+                            Err(String::from("opportunity_before_request_icount"))
+                        } else if virtual_ticks > effective_icount {
+                            Err(String::from("opportunity_beyond_effective_icount"))
+                        } else if phase == "admit" {
+                            if virtual_ticks != request_icount {
+                                Err(String::from("admit_tick_mismatch"))
+                            } else if let Some(&(admit_tick, max_rank)) =
+                                requests.get(&request_sequence)
+                            {
+                                if max_rank > 0 {
+                                    Err(String::from("storage_phase_out_of_order"))
+                                } else if admit_tick != request_icount {
+                                    Err(String::from("request_icount_mismatch"))
+                                } else {
+                                    checked_opportunities += 1;
+                                    Ok(())
+                                }
+                            } else {
+                                requests.insert(request_sequence, (request_icount, 0));
+                                checked_opportunities += 1;
+                                Ok(())
+                            }
+                        } else if let Some(&(admit_tick, max_rank)) =
+                            requests.get(&request_sequence)
+                        {
+                            let interleaved = rank >= 2
+                                && virtual_ticks <= request_icount
+                                && requests.iter().any(|(&other_seq, &(other_admit, _))| {
+                                    other_seq > request_sequence && other_admit >= virtual_ticks
+                                });
+                            if admit_tick != request_icount {
+                                Err(String::from("request_icount_mismatch"))
+                            } else if rank < max_rank {
+                                Err(String::from("storage_phase_out_of_order"))
+                            } else if interleaved {
+                                Err(String::from("equal_tick_settlement_interleaved"))
+                            } else {
+                                requests.insert(request_sequence, (admit_tick, max_rank.max(rank)));
+                                checked_opportunities += 1;
+                                Ok(())
+                            }
+                        } else {
+                            Err(String::from("storage_phase_without_admit"))
+                        }
+                    } else {
+                        Err(format!("unknown_storage_phase:{phase}"))
+                    };
+
+                    let expect_accepted = exp_step["accepted"].as_bool().ok_or("accepted")?;
+                    let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+                    assert_eq!(
+                        outcome.is_ok(),
+                        expect_accepted,
+                        "vector {name} step {step_idx}"
+                    );
+                    assert_eq!(
+                        outcome.as_ref().err().map(String::as_str),
+                        expect_reason,
+                        "vector {name} step {step_idx}"
+                    );
+                }
+
+                let exp_state = &expected["state"];
+                assert_eq!(
+                    u64::try_from(requests.len())?,
+                    exp_state["tracked_requests"]
+                        .as_u64()
+                        .ok_or("tracked_requests")?
+                );
+                assert_eq!(
+                    checked_opportunities,
+                    exp_state["checked_opportunities"]
+                        .as_u64()
+                        .ok_or("checked_opportunities")?
+                );
+            }
             other => return Err(format!("unknown fault-signal mode `{other}`").into()),
         }
 
         replayed += 1;
     }
 
-    assert_eq!(replayed, 5);
+    assert_eq!(replayed, 8);
     assert_eq!(skipped_counterexamples, 3);
     assert_eq!(replayed + skipped_counterexamples, vectors.len());
     Ok(())
@@ -5741,6 +5880,111 @@ fn live_fault_signal_triggers_and_temporal_graph_ndjson_validates_against_crucib
     assert_eq!(
         bad_poison_verdict["failures"][0]["actual_reason"],
         json!("binding_poisoned")
+    );
+
+    // 4b. `crucible-model check-trace fault-signal` on `StorageOpportunityEvaluated`
+    // streams: canonical equal-tick order and pipelined non-zero latency pass;
+    // stale-snapshot interleaving and unclamped `effective_icount < request_icount`
+    // fail closed.
+    let make_storage_ev = |virtual_ticks: u64,
+                           guest_icount_snapshot: u64,
+                           request_icount: u64,
+                           effective_icount: u64,
+                           same_coordinate_sequence: u64,
+                           request_sequence: u64,
+                           phase: &str,
+                           opportunity_id: &str| {
+        FormalTraceEvent::StorageOpportunityEvaluated {
+            virtual_ticks,
+            guest_icount_snapshot,
+            request_icount,
+            effective_icount,
+            same_coordinate_sequence,
+            request_sequence,
+            phase: phase.to_owned(),
+            opportunity_id: opportunity_id.to_owned(),
+        }
+    };
+    let encode_ndjson = |events: &[FormalTraceEvent]| -> Result<String, Box<dyn Error>> {
+        let mut out = String::new();
+        for ev in events {
+            out.push_str(&serde_json::to_string(ev)?);
+            out.push('\n');
+        }
+        Ok(out)
+    };
+
+    let canonical_storage_ndjson = encode_ndjson(&[
+        make_storage_ev(10, 8, 10, 10, 0, 0, "admit", "r0-admit"),
+        make_storage_ev(10, 8, 10, 10, 1, 0, "queue", "r0-queue"),
+        make_storage_ev(10, 8, 10, 10, 2, 0, "resolve", "r0-resolve"),
+        make_storage_ev(10, 8, 10, 10, 3, 0, "deliver", "r0-deliver"),
+        make_storage_ev(10, 8, 10, 10, 4, 1, "admit", "r1-admit"),
+        make_storage_ev(10, 8, 10, 10, 5, 1, "queue", "r1-queue"),
+        make_storage_ev(10, 8, 10, 10, 6, 1, "resolve", "r1-resolve"),
+        make_storage_ev(10, 8, 10, 10, 7, 1, "deliver", "r1-deliver"),
+    ])?;
+    let (so_ok, so_verdict) =
+        run_check_trace(&model_bin, "fault-signal", &canonical_storage_ndjson)?;
+    assert!(
+        so_ok,
+        "canonical storage opportunity order failed: {so_verdict}"
+    );
+    assert_eq!(so_verdict["state"]["tracked_storage_requests"], json!(2));
+    assert_eq!(
+        so_verdict["state"]["checked_storage_opportunities"],
+        json!(8)
+    );
+
+    let pipelined_latency_ndjson = encode_ndjson(&[
+        make_storage_ev(10, 8, 10, 10, 0, 0, "admit", "r0-admit"),
+        make_storage_ev(10, 8, 10, 10, 1, 0, "queue", "r0-queue"),
+        make_storage_ev(10, 8, 10, 10, 2, 0, "resolve", "r0-resolve"),
+        make_storage_ev(10, 8, 10, 10, 3, 0, "persist", "r0-persist"),
+        make_storage_ev(10, 8, 10, 10, 4, 1, "admit", "r1-admit"),
+        make_storage_ev(10, 8, 10, 10, 5, 1, "queue", "r1-queue"),
+        make_storage_ev(10, 8, 10, 10, 6, 1, "resolve", "r1-resolve"),
+        make_storage_ev(10, 8, 10, 10, 7, 1, "persist", "r1-persist"),
+        make_storage_ev(60, 60, 10, 60, 0, 0, "deliver", "r0-deliver"),
+        make_storage_ev(60, 60, 10, 60, 1, 1, "deliver", "r1-deliver"),
+    ])?;
+    let (pipe_ok, pipe_verdict) =
+        run_check_trace(&model_bin, "fault-signal", &pipelined_latency_ndjson)?;
+    assert!(
+        pipe_ok,
+        "pipelined latency storage order failed: {pipe_verdict}"
+    );
+
+    let interleaved_storage_ndjson = encode_ndjson(&[
+        make_storage_ev(10, 10, 10, 10, 0, 0, "admit", "r0-admit"),
+        make_storage_ev(10, 10, 10, 10, 1, 0, "queue", "r0-queue"),
+        make_storage_ev(10, 10, 10, 10, 2, 1, "admit", "r1-admit"),
+        make_storage_ev(10, 10, 10, 10, 3, 1, "queue", "r1-queue"),
+        make_storage_ev(10, 10, 10, 10, 4, 0, "resolve", "r0-resolve"),
+        make_storage_ev(10, 10, 10, 10, 5, 0, "deliver", "r0-deliver"),
+    ])?;
+    let (bad_interleave_ok, bad_interleave_verdict) =
+        run_check_trace(&model_bin, "fault-signal", &interleaved_storage_ndjson)?;
+    assert!(
+        !bad_interleave_ok,
+        "buggy stale-snapshot interleaving must fail closed"
+    );
+    assert_eq!(
+        bad_interleave_verdict["failures"][0]["actual_reason"],
+        json!("equal_tick_settlement_interleaved")
+    );
+
+    let unclamped_storage_ndjson =
+        encode_ndjson(&[make_storage_ev(10, 8, 10, 8, 0, 0, "admit", "r0-admit")])?;
+    let (bad_clamp_ok, bad_clamp_verdict) =
+        run_check_trace(&model_bin, "fault-signal", &unclamped_storage_ndjson)?;
+    assert!(
+        !bad_clamp_ok,
+        "effective_icount < request_icount must fail closed"
+    );
+    assert_eq!(
+        bad_clamp_verdict["failures"][0]["actual_reason"],
+        json!("effective_icount_below_request_icount")
     );
 
     // 5. `crucible-model check-trace triggers` on live NDJSON + corrupted trace.

@@ -730,28 +730,37 @@ impl ProductionVmLifecycleLoop {
             .inner
             .network_output_interceptor()
             .shared_cursor();
+        let formal_sink = self
+            .arena
+            .fault_runtime
+            .lock()
+            .map_err(|_| SchedulerError::BoundaryViolation {
+                message: String::from("production fault runtime lock is poisoned"),
+            })?
+            .formal_sink();
         for item in prepared
             .iter()
             .filter(|item| item.service_state != ProductionNodeServiceState::PermanentlyFailed)
         {
             if let Some(block) = self.inputs.block_bindings.get(&item.decision.node) {
+                let mut coordinator = storage_faults::ProductionBlockFaultCoordinator::new(
+                    Arc::clone(&self.arena.fault_runtime),
+                    Arc::clone(&fault_cursor),
+                    Arc::clone(&self.transients.storage_fault_observations),
+                    Arc::clone(&self.authority.block_devices),
+                    self.inputs.source.world().clone(),
+                    item.decision.node.clone(),
+                    block.target.clone(),
+                    self.inputs.source.plan().fault_signals(),
+                    self.inputs.scenario.id(),
+                );
+                if let Some(sink) = formal_sink.as_ref() {
+                    coordinator.set_formal_sink(Some(Arc::clone(sink)));
+                }
                 self.authority
                     .inner
                     .backend_mut()
-                    .install_block_fault_coordinator(
-                        &item.decision.node,
-                        Box::new(storage_faults::ProductionBlockFaultCoordinator::new(
-                            Arc::clone(&self.arena.fault_runtime),
-                            Arc::clone(&fault_cursor),
-                            Arc::clone(&self.transients.storage_fault_observations),
-                            Arc::clone(&self.authority.block_devices),
-                            self.inputs.source.world().clone(),
-                            item.decision.node.clone(),
-                            block.target.clone(),
-                            self.inputs.source.plan().fault_signals(),
-                            self.inputs.scenario.id(),
-                        )),
-                    )
+                    .install_block_fault_coordinator(&item.decision.node, Box::new(coordinator))
                     .map_err(|error| SchedulerError::BoundaryViolation {
                         message: format!(
                             "re-attach signal-driven block coordinator to `{}` after terminal replacement: {error}",

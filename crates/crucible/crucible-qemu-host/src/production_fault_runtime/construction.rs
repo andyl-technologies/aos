@@ -203,7 +203,17 @@ impl ProductionFaultRuntime {
 
     /// Replaces or clears the formal-trace observer sink attached to this runtime.
     pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        if let Some(runtime) = self.runtime.as_mut() {
+            runtime.set_formal_sink(sink.clone());
+        }
         self.formal_sink.set(sink);
+    }
+
+    /// Returns a cloned handle to the formal-trace observer sink attached to
+    /// this runtime, if any.
+    #[must_use]
+    pub fn formal_sink(&self) -> Option<Arc<dyn FormalEventSink>> {
+        self.formal_sink.cloned_sink()
     }
 
     /// Emits [`FormalTraceEvent::FaultEngineVmStateEvent`] (`op: "restore"`)

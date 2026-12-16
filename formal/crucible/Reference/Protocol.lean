@@ -39,7 +39,8 @@ def faultSignalSiblingKinds : List String :=
    "fault_engine_vmstate_event",
    "clock_model_transition",
    "cpu_fault_slice_transition",
-   "accelerator_transition"]
+   "accelerator_transition",
+   "storage_opportunity_evaluated"]
 
 /-- Known live `FormalTraceEvent` kinds carried on `TraceChannel.shmemRr`. -/
 def shmemRrSiblingKinds : List String :=

@@ -64,6 +64,7 @@ import Crucible.Engine.Trigger.OfflineBisim
 import Crucible.Engine.Trigger.Quantifiers
 import Crucible.NodeContract
 import Crucible.Programs
+import Crucible.Protocol.BlockRendezvous
 import Crucible.Protocol.Cnp
 import Crucible.Protocol.Control
 import Crucible.Protocol.FaultArena
@@ -85,6 +86,7 @@ import Crucible.Vm.RamPaging
 import Crucible.Vm.Registration
 import Crucible.Vm.RrBoundary
 import Crucible.Vm.RrMachine
+import Crucible.Vm.RrQuantumWake
 import Crucible.Workload
 import Crucible.Workload.Env
 import Crucible.Workload.Guidance
@@ -137,6 +139,13 @@ privilege and license boundaries.
 * `Crucible.Protocol.Shmem` — `NodeSlot` shared-memory rendezvous, ceiling
   non-overrun, idle preservation, lost-wakeup impossibility, and the
   `clearWakeBeforeCheck` counterexample.
+* `Crucible.Protocol.BlockRendezvous` — coupled mid-quantum block-I/O
+  rendezvous across `NodeSlot`, `SLOT_BLK_IO` rings, `crucible-block-host-work`
+  worker, coordinator phases, and plugin coroutine/halt-edge state, proving
+  causality, no premature virtual-time advance, no stale worker-deadline
+  clobber, no pre-yield `block_poll` completion / deterministic batch
+  submission order, progress/deadlock freedom, and concrete counterexamples
+  for every unpatched variant.
 * `Crucible.Protocol.SpscRing` — bounded lock-free SPSC ring occupancy, exact
   FIFO preservation, and the `omitCapacityGuard` overwrite counterexample.
 * `Crucible.Protocol.Control` — `ControlLifecycle` state machine, run-phase
@@ -339,6 +348,11 @@ privilege and license boundaries.
   preemption mailbox, deterministic IPI delivery boundary arithmetic, rational CPU
   service capacity discipline, hangs/watchdogs, node lifecycle state policies, and
   weakened counterexamples.
+* `Crucible.Vm.RrQuantumWake` — single-threaded RR quantum-wake and `halt_cond` /
+  `idle_wait` rendezvous, proving single-cycle wake across all three sleep
+  primitives, pending control-boundary preservation in `qemu_plugin_wake_fd_read()`,
+  and pre-fix counterexamples for unbounded `halt_cond` stranding and pending
+  control-boundary bypass.
 * `Crucible.Vm.ClockModel` — architectural x86 TSC / AArch64 CNTVCT projections,
   closed 9-source clock families, 6-mutation transforms, bounded wander, monotonicity
   policies, overdue timer resolution, source transitions, and weakened counterexample.

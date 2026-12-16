@@ -306,19 +306,39 @@ impl QemuBlockFaultCoordinator for ProductionBlockFaultCoordinator {
         self.service_array_rebuild(servicer, now_ticks)?;
         let mut aggregate = QemuLiveBlockIoServiceStep::default();
         let mut effective_icount = guest_icount;
-        if let Some(request_ticks) = self.admit_head_request(servicer)? {
+        let mut admitted_request_ticks = None;
+        if let Some(request_ticks) = self.admit_head_request(servicer, guest_icount)? {
             // The ring entry proves the guest has reached at least
             // `request_ticks`, even when the host's lock-free `NodeSlot`
             // snapshot predates `current_icount` publication. Clamp settlement
             // up to `request_ticks` so zero-latency resolve/deliver phases
             // cannot defer behind a subsequent request's admit phase.
             effective_icount = effective_icount.max(request_ticks);
+            if effective_icount < request_ticks {
+                if let Ok(mut runtime) = self.runtime.lock() {
+                    runtime.poison();
+                }
+                return Err(storage_error(
+                    "validate block service icount",
+                    format!(
+                        "effective settlement icount {effective_icount} is behind admitted request icount {request_ticks}"
+                    ),
+                ));
+            }
+            admitted_request_ticks = Some(request_ticks);
             let intake = servicer
                 .process_one_storage_request()
                 .map_err(|error| storage_error("consume coordinated block request", error))?;
             absorb_intake(&mut aggregate, intake)?;
         }
-        self.settle_opportunities(servicer, effective_icount, effective_icount, &mut aggregate)?;
+        self.settle_opportunities(
+            servicer,
+            guest_icount,
+            effective_icount,
+            effective_icount,
+            &mut aggregate,
+        )?;
+        self.verify_post_settlement_invariants(servicer, effective_icount, admitted_request_ticks)?;
         Ok(aggregate)
     }
 }

@@ -115,6 +115,7 @@ impl ProductionBlockFaultCoordinator {
         wire_digest: [u8; 32],
         phase: FaultPhase,
         coordinate: FaultCoordinate,
+        trace: StorageOpportunityTraceContext,
     ) -> Result<Option<crucible_qemu_host::ResolvedStorageArrayPolicy>, QemuAsyncDriverRuntimeError>
     {
         let mut actions = Vec::new();
@@ -128,7 +129,7 @@ impl ProductionBlockFaultCoordinator {
                 request_sequence,
             )
             .map_err(|error| storage_error("construct storage array opportunity", error))?;
-            actions.extend(self.evaluate_phase(&opportunity)?.actions);
+            actions.extend(self.evaluate_phase(&opportunity, Some(trace))?.actions);
         }
         self.active_array_policy(&actions)
             .map_err(|error| storage_error("resolve storage array policy", error))
@@ -214,7 +215,7 @@ impl ProductionBlockFaultCoordinator {
                 storage_array_rebuild_fault_opportunity(target, &rebuild).map_err(|error| {
                     storage_error("construct storage array rebuild opportunity", error)
                 })?;
-            let evaluation = self.evaluate_phase(&opportunity)?;
+            let evaluation = self.evaluate_phase(&opportunity, None)?;
             let failure_actions = evaluation.actions.iter().filter(|action| {
                 matches!(
                     action.effect.specification(),

@@ -111,3 +111,6 @@ use coordination::*;
 #[cfg(test)]
 #[path = "storage_faults/tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "storage_faults/twin_run_tests.rs"]
+mod twin_run_tests;

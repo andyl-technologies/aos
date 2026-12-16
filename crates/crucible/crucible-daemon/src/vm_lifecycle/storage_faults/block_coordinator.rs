@@ -1,9 +1,21 @@
 //! Production block-device fault coordinator and opportunity settling.
 
+use crucible_engine::formal_trace::{
+    FormalEventSink, FormalSinkSlot, FormalTraceEvent, TraceChannel,
+};
+
 use super::*;
 
 mod array;
 mod trait_impl;
+
+#[derive(Clone, Copy)]
+pub(super) struct StorageOpportunityTraceContext {
+    pub(super) guest_icount_snapshot: u64,
+    pub(super) request_icount: u64,
+    pub(super) effective_icount: u64,
+    pub(super) request_sequence: u64,
+}
 
 /// Coordinates one live block servicer with the authoritative signal runtime.
 pub(in crate::vm_lifecycle) struct ProductionBlockFaultCoordinator {
@@ -19,6 +31,7 @@ pub(in crate::vm_lifecycle) struct ProductionBlockFaultCoordinator {
     baseline_array_id: Option<String>,
     context: StorageFaultResolutionContext,
     resource_limits: FaultResourceLimits,
+    formal_sink: FormalSinkSlot,
 }
 
 impl ProductionBlockFaultCoordinator {
@@ -78,7 +91,26 @@ impl ProductionBlockFaultCoordinator {
             baseline_array_id,
             context: StorageFaultResolutionContext::new(scenario_seed),
             resource_limits: signal_plan.resource_limits(),
+            formal_sink: FormalSinkSlot::none(),
         }
+    }
+
+    /// Attaches a zero-perturbation formal-trace observer sink to this coordinator.
+    #[must_use]
+    pub(in crate::vm_lifecycle) fn with_formal_sink(
+        mut self,
+        sink: Arc<dyn FormalEventSink>,
+    ) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the formal-trace observer sink attached to this coordinator.
+    pub(in crate::vm_lifecycle) fn set_formal_sink(
+        &mut self,
+        sink: Option<Arc<dyn FormalEventSink>>,
+    ) {
+        self.formal_sink.set(sink);
     }
 
     fn request_targets(&self, request: &BlockRequest) -> Vec<ResolvedFaultTarget> {
@@ -163,6 +195,7 @@ impl ProductionBlockFaultCoordinator {
     fn evaluate_phase(
         &mut self,
         opportunity: &crucible_engine::model::FaultOpportunity,
+        trace: Option<StorageOpportunityTraceContext>,
     ) -> Result<EvaluatedStoragePhase, QemuAsyncDriverRuntimeError> {
         let mut cursor = self.cursor.lock().map_err(|_| {
             storage_error(
@@ -229,7 +262,22 @@ impl ProductionBlockFaultCoordinator {
             runtime.poison();
             return Err(error);
         }
+        drop(observations);
         drop(runtime);
+        if let Some(trace) = trace {
+            self.formal_sink.emit(TraceChannel::FAULT_SIGNAL, || {
+                FormalTraceEvent::StorageOpportunityEvaluated {
+                    virtual_ticks: opportunity.coordinate().virtual_ticks,
+                    guest_icount_snapshot: trace.guest_icount_snapshot,
+                    request_icount: trace.request_icount,
+                    effective_icount: trace.effective_icount,
+                    same_coordinate_sequence: sequence.same_coordinate,
+                    request_sequence: trace.request_sequence,
+                    phase: opportunity.phase().as_str().to_owned(),
+                    opportunity_id: opportunity.id().to_hex(),
+                }
+            });
+        }
         Ok(EvaluatedStoragePhase {
             actions,
             same_coordinate_sequence: sequence.same_coordinate,
@@ -478,9 +526,10 @@ impl ProductionBlockFaultCoordinator {
         Ok(())
     }
 
-    fn admit_head_request(
+    pub(super) fn admit_head_request(
         &mut self,
         servicer: &mut QemuLiveBlockIoServicer,
+        guest_icount_snapshot: u64,
     ) -> Result<Option<u64>, QemuAsyncDriverRuntimeError> {
         let pin = servicer
             .pin_next_request_completion()
@@ -526,6 +575,21 @@ impl ProductionBlockFaultCoordinator {
             self.resource_limits,
         )?;
         let request_ticks = observed.request_icount;
+        let effective_icount = guest_icount_snapshot.max(request_ticks);
+        if effective_icount < request_ticks {
+            return Err(storage_error(
+                "validate block admission icount",
+                format!(
+                    "effective settlement icount {effective_icount} is behind admitted request icount {request_ticks}"
+                ),
+            ));
+        }
+        let trace = StorageOpportunityTraceContext {
+            guest_icount_snapshot,
+            request_icount: request_ticks,
+            effective_icount,
+            request_sequence: observed.request_sequence,
+        };
         let coordinate = FaultCoordinate {
             virtual_ticks: request_ticks,
             retired_instructions: None,
@@ -551,7 +615,7 @@ impl ProductionBlockFaultCoordinator {
                     observed.request_sequence,
                 )
                 .map_err(|error| storage_error("construct block request opportunity", error))?;
-                let evaluation = self.evaluate_phase(&opportunity)?;
+                let evaluation = self.evaluate_phase(&opportunity, Some(trace))?;
                 let mut partial = self.after_evaluation(
                     "resolve block request phase",
                     self.resolve_request_directive(
@@ -584,6 +648,7 @@ impl ProductionBlockFaultCoordinator {
     fn settle_opportunities(
         &mut self,
         servicer: &mut QemuLiveBlockIoServicer,
+        guest_icount_snapshot: u64,
         guest_icount: u64,
         now_ticks: u64,
         aggregate: &mut QemuLiveBlockIoServiceStep,
@@ -595,6 +660,12 @@ impl ProductionBlockFaultCoordinator {
                 .map_err(|error| storage_error("inspect block execution opportunity", error))?
             {
                 self.ensure_observed_tick(opportunity.ready_ticks, guest_icount)?;
+                let trace = StorageOpportunityTraceContext {
+                    guest_icount_snapshot,
+                    request_icount: opportunity.request_icount,
+                    effective_icount: guest_icount,
+                    request_sequence: opportunity.request_sequence,
+                };
                 let coordinate = FaultCoordinate {
                     virtual_ticks: opportunity.ready_ticks,
                     retired_instructions: None,
@@ -610,7 +681,7 @@ impl ProductionBlockFaultCoordinator {
                         opportunity.request_sequence,
                     )
                     .map_err(|error| storage_error("construct block resolve opportunity", error))?;
-                    let evaluation = self.evaluate_phase(&fault_opportunity)?;
+                    let evaluation = self.evaluate_phase(&fault_opportunity, Some(trace))?;
                     let mut partial = self.after_evaluation(
                         "resolve block resolve phase",
                         self.resolve_request_directive(
@@ -640,6 +711,7 @@ impl ProductionBlockFaultCoordinator {
                     opportunity.wire_digest,
                     FaultPhase::Resolve,
                     coordinate,
+                    trace,
                 )?;
                 self.compose_array_phase(
                     &mut directive,
@@ -663,6 +735,12 @@ impl ProductionBlockFaultCoordinator {
                 .map_err(|error| storage_error("inspect block persistence opportunity", error))?
             {
                 self.ensure_observed_tick(opportunity.ready_ticks, guest_icount)?;
+                let trace = StorageOpportunityTraceContext {
+                    guest_icount_snapshot,
+                    request_icount: opportunity.request_icount,
+                    effective_icount: guest_icount,
+                    request_sequence: opportunity.request_sequence,
+                };
                 let coordinate = FaultCoordinate {
                     virtual_ticks: opportunity.ready_ticks,
                     retired_instructions: None,
@@ -675,7 +753,7 @@ impl ProductionBlockFaultCoordinator {
                         coordinate,
                     )
                     .map_err(|error| storage_error("construct block persist opportunity", error))?;
-                    let evaluation = self.evaluate_phase(&fault_opportunity)?;
+                    let evaluation = self.evaluate_phase(&fault_opportunity, Some(trace))?;
                     let mut partial = self.after_evaluation(
                         "resolve block persist phase",
                         self.resolve_request_directive(
@@ -709,7 +787,7 @@ impl ProductionBlockFaultCoordinator {
                     .map_err(|error| {
                         storage_error("construct storage array persist opportunity", error)
                     })?;
-                    let evaluation = self.evaluate_phase(&fault_opportunity)?;
+                    let evaluation = self.evaluate_phase(&fault_opportunity, Some(trace))?;
                     array_actions.extend(evaluation.actions);
                 }
                 let array_policy = self
@@ -890,6 +968,7 @@ impl ProductionBlockFaultCoordinator {
             absorb_delivery(aggregate, delivery)?;
             self.record_device_outcomes(servicer, guest_icount)?;
             let mut delivery_installed = false;
+            let mut delivered_disk_ops = Vec::new();
             while let Some(opportunity) = servicer
                 .next_storage_delivery_opportunity(now_ticks)
                 .map_err(|error| storage_error("inspect block delivery opportunity", error))?
@@ -903,6 +982,12 @@ impl ProductionBlockFaultCoordinator {
                     break;
                 }
                 self.ensure_observed_tick(opportunity.ready_ticks, guest_icount)?;
+                let trace = StorageOpportunityTraceContext {
+                    guest_icount_snapshot,
+                    request_icount: opportunity.request_icount,
+                    effective_icount: guest_icount,
+                    request_sequence: opportunity.request_sequence,
+                };
                 let coordinate = FaultCoordinate {
                     virtual_ticks: opportunity.ready_ticks,
                     retired_instructions: None,
@@ -914,7 +999,7 @@ impl ProductionBlockFaultCoordinator {
                             .map_err(|error| {
                                 storage_error("construct block delivery opportunity", error)
                             })?;
-                    let evaluation = self.evaluate_phase(&fault_opportunity)?;
+                    let evaluation = self.evaluate_phase(&fault_opportunity, Some(trace))?;
                     let mut partial = self.after_evaluation(
                         "resolve block delivery phase",
                         self.resolve_request_directive(
@@ -938,6 +1023,26 @@ impl ProductionBlockFaultCoordinator {
                         ),
                     )?;
                 }
+                let disk_op_record =
+                    self.formal_sink.is_enabled(TraceChannel::DISK_IO).then(|| {
+                        let (logical_block_bytes, epoch) = servicer
+                            .storage_fault_state()
+                            .map(|state| {
+                                (
+                                    state.config().atomic_write_bytes,
+                                    state.transport_epoch().unwrap_or(0),
+                                )
+                            })
+                            .unwrap_or((512, 0));
+                        let block_bytes = u64::from(logical_block_bytes.max(1));
+                        (
+                            opportunity.ready_ticks,
+                            block_op_kind_name(opportunity.request.op),
+                            opportunity.request.offset / block_bytes,
+                            opportunity.request.count,
+                            epoch,
+                        )
+                    });
                 self.after_evaluation(
                     "install block delivery directive",
                     servicer.install_storage_delivery_directive(ResolvedBlockDeliveryDirective {
@@ -945,6 +1050,9 @@ impl ProductionBlockFaultCoordinator {
                         directive,
                     }),
                 )?;
+                if let Some(record) = disk_op_record {
+                    delivered_disk_ops.push(record);
+                }
                 delivery_installed = true;
                 installed = true;
             }
@@ -970,8 +1078,34 @@ impl ProductionBlockFaultCoordinator {
                 }
                 absorb_delivery(aggregate, delivery)?;
                 self.record_device_outcomes(servicer, guest_icount)?;
+                for (virtual_time_ticks, op_kind, lba, len_bytes, epoch) in delivered_disk_ops {
+                    self.formal_sink.emit(TraceChannel::DISK_IO, || {
+                        FormalTraceEvent::DiskOpObserved {
+                            virtual_time_ticks,
+                            node_id: self.owner.name.clone(),
+                            op_kind: op_kind.to_owned(),
+                            lba,
+                            len_bytes,
+                            epoch,
+                        }
+                    });
+                }
             }
-            if !installed {
+            let has_more_due = servicer
+                .next_storage_execution_opportunity(now_ticks)
+                .map_err(|error| storage_error("inspect block execution opportunity", error))?
+                .is_some()
+                || servicer
+                    .next_storage_request_persistence_opportunity(now_ticks)
+                    .map_err(|error| storage_error("inspect block persistence opportunity", error))?
+                    .is_some()
+                || servicer
+                    .next_storage_persistence_opportunity(now_ticks)
+                    .map_err(|error| {
+                        storage_error("inspect physical persistence opportunity", error)
+                    })?
+                    .is_some();
+            if !installed && !has_more_due {
                 return Ok(());
             }
         }
@@ -979,5 +1113,85 @@ impl ProductionBlockFaultCoordinator {
             "settle block fault opportunities",
             "storage opportunity transitions exceeded the hard bound",
         ))
+    }
+
+    pub(super) fn verify_post_settlement_invariants(
+        &self,
+        servicer: &QemuLiveBlockIoServicer,
+        effective_icount: u64,
+        admitted_request_ticks: Option<u64>,
+    ) -> Result<(), QemuAsyncDriverRuntimeError> {
+        if let Some(request_ticks) = admitted_request_ticks
+            && effective_icount < request_ticks
+        {
+            if let Ok(mut runtime) = self.runtime.lock() {
+                runtime.poison();
+            }
+            return Err(storage_error(
+                "verify settled block icount",
+                format!(
+                    "effective settlement icount {effective_icount} is behind admitted request icount {request_ticks}"
+                ),
+            ));
+        }
+        if let Some(opportunity) = servicer
+            .next_storage_execution_opportunity(effective_icount)
+            .map_err(|error| storage_error("verify settled block execution opportunities", error))?
+        {
+            if let Ok(mut runtime) = self.runtime.lock() {
+                runtime.poison();
+            }
+            return Err(storage_error(
+                "verify settled block execution opportunities",
+                format!(
+                    "block execution opportunity for request sequence {} at ready_ticks {} remained unsettled at effective_icount {}",
+                    opportunity.request_sequence, opportunity.ready_ticks, effective_icount
+                ),
+            ));
+        }
+        if let Some(opportunity) = servicer
+            .next_storage_request_persistence_opportunity(effective_icount)
+            .map_err(|error| {
+                storage_error("verify settled block persistence opportunities", error)
+            })?
+        {
+            if let Ok(mut runtime) = self.runtime.lock() {
+                runtime.poison();
+            }
+            return Err(storage_error(
+                "verify settled block persistence opportunities",
+                format!(
+                    "block persistence opportunity for request sequence {} at ready_ticks {} remained unsettled at effective_icount {}",
+                    opportunity.request_sequence, opportunity.ready_ticks, effective_icount
+                ),
+            ));
+        }
+        if let Some(opportunity) = servicer
+            .next_storage_delivery_opportunity(effective_icount)
+            .map_err(|error| storage_error("verify settled block delivery opportunities", error))?
+            && self.external_durability_satisfied(&opportunity)?
+        {
+            if let Ok(mut runtime) = self.runtime.lock() {
+                runtime.poison();
+            }
+            return Err(storage_error(
+                "verify settled block delivery opportunities",
+                format!(
+                    "block delivery opportunity for request sequence {} at ready_ticks {} remained unsettled at effective_icount {}",
+                    opportunity.request_sequence, opportunity.ready_ticks, effective_icount
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+const fn block_op_kind_name(op: BlockOp) -> &'static str {
+    match op {
+        BlockOp::Read => "read",
+        BlockOp::Write => "write",
+        BlockOp::Flush => "flush",
+        BlockOp::GetLength => "get_length",
+        BlockOp::Discard => "discard",
     }
 }

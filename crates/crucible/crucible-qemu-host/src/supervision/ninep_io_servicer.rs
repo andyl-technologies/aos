@@ -25,6 +25,7 @@ use crucible_device::{
     NinepVisibilityRelease, NinepVisibilityState, Node, Request, ResolvedNinepRequestDirective,
     ResponseStatus,
 };
+use crucible_engine::formal_trace::{FormalEventSink, FormalSinkSlot};
 use crucible_engine::model::ContentHash;
 use crucible_qemu_shmem::{
     MappedDirectedRingMut, MappedNodeRingPairMut, MappedSetupRegion, MappedSetupRegionAccessError,
@@ -52,6 +53,8 @@ pub struct QemuLive9pIoServicer {
     frames_delivered: usize,
     pending_fault_opportunities:
         BTreeMap<(u64, NinepRequestIdentity), (NinepRequestOpportunity, bool)>,
+    node_id: Option<String>,
+    formal_sink: FormalSinkSlot,
 }
 
 /// Complete reversible state for one coordinator-owned service transaction.
@@ -93,6 +96,8 @@ impl QemuLive9pIoServicer {
             self.world_binding.clone(),
         )?;
         continuation.restore_checkpoint(execution_binding, &checkpoint)?;
+        continuation.node_id = self.node_id.clone();
+        continuation.formal_sink = self.formal_sink.clone();
         Ok(continuation)
     }
 
@@ -209,7 +214,33 @@ impl QemuLive9pIoServicer {
             frames_processed: 0,
             frames_delivered: 0,
             pending_fault_opportunities: BTreeMap::new(),
+            node_id: None,
+            formal_sink: FormalSinkSlot::none(),
         })
+    }
+
+    /// Attaches a zero-perturbation formal-trace observer sink to this servicer.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the formal-trace observer sink attached to this servicer.
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.formal_sink.set(sink);
+    }
+
+    /// Sets the logical node identifier stamped on emitted formal trace events.
+    #[must_use]
+    pub fn with_node_id(mut self, node_id: impl Into<String>) -> Self {
+        self.set_node_id(node_id);
+        self
+    }
+
+    /// Replaces the logical node identifier stamped on emitted formal trace events.
+    pub fn set_node_id(&mut self, node_id: impl Into<String>) {
+        self.node_id = Some(node_id.into());
     }
 
     /// Requires an authenticated signal decision for every production request.

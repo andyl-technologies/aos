@@ -63,7 +63,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crucible_device::block::BlockFaultWriteDisposition;
 use crucible_device::block::{
     BlockArrayDirtyRange, BlockDeliveryOpportunity, BlockDurabilityConfig,
-    BlockExecutionOpportunity, BlockExternalDurabilityDependency, BlockFaultState,
+    BlockExecutionOpportunity, BlockExternalDurabilityDependency, BlockFaultState, BlockOp,
     BlockPersistenceMediaOutcome, BlockPersistenceOpportunity, BlockRequestPersistenceOpportunity,
     BlockRetainedRelease, BlockRetainedReleaseOutcome, BlockServiceCompletion, BlockStorageOutcome,
     ResolvedBlockControllerTransition, ResolvedBlockDeliveryDirective,
@@ -76,6 +76,9 @@ use crucible_device::{
     Request,
 };
 use crucible_engine::ContentHash;
+use crucible_engine::formal_trace::{
+    FormalEventSink, FormalSinkSlot, FormalTraceEvent, TraceChannel,
+};
 use crucible_qemu_shmem::{
     MappedDirectedRingMut, MappedNodeRingPairMut, MappedSetupRegion, MappedSetupRegionAccessError,
     RegionHeaderSnapshot, SLOT_BLK_IO, STATUS_IDLE, STATUS_RUNNING, SetupRegionMapError,
