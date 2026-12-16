@@ -1,11 +1,13 @@
 //! Failure signatures and native replay-evidence binding.
 
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 
 use crucible_campaign::{
     CampaignCodecError, CampaignExecutorStore, CampaignHash, ConfigurationArtifact, FindingKind,
-    FindingSignature, FindingTarget, ObservationCandidate, ObservationStopSatisfaction,
-    PolicyTimeoutKind, PropertyVerdict, PropertyVerdictSet, StopOutcome,
+    FindingReplaySignature, FindingSignature, FindingTarget, ObservationCandidate,
+    ObservationStopSatisfaction, PolicyTimeoutKind, PropertyVerdict, PropertyVerdictSet,
+    StopOutcome,
 };
 use crucible_engine::{
     ContentHash, EngineError, FailureClusterReportFailure, FailureKind, FailureTimeoutBudgetKind,
@@ -136,6 +138,52 @@ pub(super) fn property_violation_signature(
         .map(Some)
 }
 
+/// Failure checking whether a private QEMU replay reproduces the target signature.
+pub(super) enum QemuReplaySignatureCheckError {
+    /// Multiple replay failure sources matched the selected finding kind.
+    Triage(EngineError),
+    /// Canonical replay-signature derivation failed.
+    Campaign(CampaignCodecError),
+}
+
+/// Returns whether private QEMU replay evidence reproduces `target_signature`.
+///
+/// Shares failure selection with [`bind_qemu_triage_evidence`] and signature
+/// derivation with [`replay_finding_signature`] so production-replay capture
+/// runs only when the candidate preserves `target_signature`.
+///
+/// # Errors
+///
+/// Returns [`QemuReplaySignatureCheckError`] when multiple failure sources
+/// match `target_signature` or canonical signature derivation fails.
+pub(super) fn qemu_replay_reproduces_target_signature(
+    input: &CrucibleAttemptExecution,
+    evidence: &crate::qemu_campaign_driver::QemuFindingCandidateBoundaryEvidence,
+    target_signature: &FindingSignature,
+) -> Result<bool, QemuReplaySignatureCheckError> {
+    let failure = select_matching_failure(
+        evidence.triage_failures(),
+        target_signature.kind(),
+        target_signature.property(),
+    )
+    .map_err(QemuReplaySignatureCheckError::Triage)?;
+    let observed = replay_finding_signature_for_failure(
+        input,
+        evidence.replay().configuration(),
+        evidence.replay().properties(),
+        evidence.replay().coverage(),
+        target_signature,
+        failure,
+    )
+    .map_err(QemuReplaySignatureCheckError::Campaign)?;
+    let target = FindingReplaySignature::from_observed(target_signature);
+    Ok(observed
+        .as_ref()
+        .map(FindingReplaySignature::from_observed)
+        .as_ref()
+        == Some(&target))
+}
+
 pub(super) fn replay_finding_signature(
     input: &CrucibleAttemptExecution,
     configuration: &ConfigurationArtifact,
@@ -143,6 +191,32 @@ pub(super) fn replay_finding_signature(
     coverage: &crucible_campaign::CoverageProjection,
     target_signature: &FindingSignature,
     triage: Option<&FailureTriageReplayEvidence>,
+) -> Result<Option<FindingSignature>, CampaignCodecError> {
+    let failure = triage.and_then(|triage| {
+        let expected_native_kind = match target_signature.kind() {
+            FindingKind::PropertyViolation => return None,
+            FindingKind::Divergence => FailureKind::Divergence,
+            FindingKind::Timeout => FailureKind::Timeout,
+        };
+        (triage.signature().failure_kind == expected_native_kind).then_some(triage.failure())
+    });
+    replay_finding_signature_for_failure(
+        input,
+        configuration,
+        properties,
+        coverage,
+        target_signature,
+        failure,
+    )
+}
+
+fn replay_finding_signature_for_failure(
+    input: &CrucibleAttemptExecution,
+    configuration: &ConfigurationArtifact,
+    properties: &PropertyVerdictSet,
+    coverage: &crucible_campaign::CoverageProjection,
+    target_signature: &FindingSignature,
+    failure: Option<&FailureClusterReportFailure>,
 ) -> Result<Option<FindingSignature>, CampaignCodecError> {
     if target_signature.kind() == FindingKind::PropertyViolation {
         let Some(preferred_property) = target_signature.property() else {
@@ -157,18 +231,10 @@ pub(super) fn replay_finding_signature(
             .transpose();
     }
 
-    let expected_native_kind = match target_signature.kind() {
-        FindingKind::PropertyViolation => return Ok(None),
-        FindingKind::Divergence => FailureKind::Divergence,
-        FindingKind::Timeout => FailureKind::Timeout,
-    };
-    let Some(triage) = triage else {
+    let Some(failure) = failure else {
         return Ok(None);
     };
-    if triage.signature().failure_kind != expected_native_kind {
-        return Ok(None);
-    }
-    let fingerprint = match (target_signature.kind(), triage.failure()) {
+    let fingerprint = match (target_signature.kind(), failure) {
         (FindingKind::Divergence, FailureClusterReportFailure::Divergence(divergence)) => {
             divergence_fingerprint(input, divergence)
         }
@@ -237,18 +303,9 @@ pub(crate) fn bind_qemu_triage_evidence(
         recorded_event_frames,
         paired_divergence_logs,
     ) = triage.into_parts();
-    let mut matching = failures
-        .into_iter()
-        .filter(|failure| failure_matches_finding(failure, kind, property));
-    let Some(mut failure) = matching.next() else {
+    let Some(mut failure) = select_matching_failure(failures, kind, property)? else {
         return Ok(None);
     };
-    if matching.next().is_some() {
-        return Err(EngineError::UnifiedOperationEvidenceMismatch {
-            operation: "automatic-finding-triage-evidence",
-            reason: "multiple replay failure sources match the selected finding",
-        });
-    }
     match &mut failure {
         FailureClusterReportFailure::Property(record) => {
             record.violation.reproduction_artifact = finding.artifact.id();
@@ -278,6 +335,26 @@ pub(crate) fn bind_qemu_triage_evidence(
         recorded_event_frames,
     )
     .map(Some)
+}
+
+fn select_matching_failure<T: Borrow<FailureClusterReportFailure>>(
+    failures: impl IntoIterator<Item = T>,
+    kind: FindingKind,
+    property: Option<&str>,
+) -> Result<Option<T>, EngineError> {
+    let mut matching = failures
+        .into_iter()
+        .filter(|failure| failure_matches_finding(failure.borrow(), kind, property));
+    let Some(failure) = matching.next() else {
+        return Ok(None);
+    };
+    if matching.next().is_some() {
+        return Err(EngineError::UnifiedOperationEvidenceMismatch {
+            operation: "automatic-finding-triage-evidence",
+            reason: "multiple replay failure sources match the selected finding",
+        });
+    }
+    Ok(Some(failure))
 }
 
 fn failure_matches_finding(

@@ -396,8 +396,39 @@ fn divergence_entry_summary(entry: Option<&SchedulerEventLogEntry>) -> String {
 }
 
 impl QemuFindingCandidateBoundaryEvidence {
+    pub(crate) const fn replay(&self) -> &CrucibleFindingReplayEvidence {
+        &self.replay
+    }
+
+    pub(crate) fn triage_failures(&self) -> &[FailureClusterReportFailure] {
+        &self.triage.failures
+    }
+
     pub(crate) fn causal_entries(&self) -> &[SchedulerEventLogEntry] {
         &self.triage.causal_entries
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_replay_capture_test(
+        replay: CrucibleFindingReplayEvidence,
+        failures: Vec<FailureClusterReportFailure>,
+        causal_entries: Vec<SchedulerEventLogEntry>,
+        policy_timeout: Option<(StopCondition, PolicyTimeoutKind, BoundedStopProof)>,
+    ) -> Self {
+        Self {
+            replay,
+            measurement_replay_evidence: Vec::new(),
+            final_events: Vec::new(),
+            triage: QemuFindingCandidateTriageInputs {
+                failures,
+                causal_entries,
+                coverage_fingerprint: ContentHash::default(),
+                recorded_event_frames: Vec::new(),
+                paired_divergence_logs: None,
+            },
+            policy_timeout,
+            paired_reproduced_coverage: None,
+        }
     }
 
     pub(crate) fn timeout_record(&self) -> Option<&FailureTimeoutRecord> {

@@ -10,7 +10,10 @@ use crate::{
     CrucibleAttemptExecution, FindingReplayIncompatibility, QemuFreshExecutionRunner,
 };
 
-use super::finding_signature::bind_qemu_triage_evidence;
+use super::finding_signature::{
+    QemuReplaySignatureCheckError, bind_qemu_triage_evidence,
+    qemu_replay_reproduces_target_signature,
+};
 use super::{AutomaticFindingDeterminismProbe, PrivateFindingReplayRunner, private};
 
 /// Owns immutable deployment inputs and process-local evidence for private replay capture.
@@ -293,16 +296,16 @@ where
             crate::qemu_campaign_lifecycle::QemuFindingCandidateReplayOutcome::Observed(
                 evidence,
             ) => {
-                let production_replay = capture_qemu_finding_replay_material(
+                let production_replay = capture_qemu_finding_replay_for_observed(
+                    input,
                     &evidence,
                     snapshots,
                     shared_context,
                     finding,
-                    target_signature.kind(),
+                    target_signature,
                     replay_closure,
                 )
-                .map_err(crate::QemuFreshExecutionRunnerError::FindingReplayCapture)
-                .map_err(AttemptWorkerFailure::Terminal)?;
+                .map_err(|failure| *failure)?;
                 finish_qemu_finding_replay(
                     *evidence,
                     candidate,
@@ -343,6 +346,66 @@ fn qemu_finding_replay_snapshot<F, D>(
         .transpose()
 }
 
+/// Captures production-replay material only when the candidate reproduces `target_signature`.
+///
+/// Reduced minimization candidates that do not preserve `target_signature` are
+/// rejected by the minimizer and their production-replay captures are
+/// discarded; skipping capture avoids assuming the target terminal outcome for
+/// non-reproducing stops (such as `NextChoice`, early passes, or unrelated
+/// timeouts).
+pub(super) fn capture_qemu_finding_replay_for_observed<F>(
+    input: &CrucibleAttemptExecution,
+    evidence: &crate::qemu_campaign_driver::QemuFindingCandidateBoundaryEvidence,
+    snapshots: QemuFindingReplaySnapshots,
+    shared_context: Option<
+        crate::FindingProductionReplayCaptureOutcome<
+            Arc<crate::FindingProductionReplaySharedContext>,
+        >,
+    >,
+    finding: &FindingReproductionArtifact,
+    target_signature: &FindingSignature,
+    replay_closure: &crate::qemu_campaign_lifecycle::GuardedCampaignReplayClosure,
+) -> Result<
+    Option<crate::FindingProductionReplayMaterialOutcome>,
+    Box<
+        AttemptWorkerFailure<
+            crate::QemuFreshExecutionRunnerError<F, crate::QemuFreshModeledDriverError>,
+        >,
+    >,
+> {
+    let reproduces_target =
+        qemu_replay_reproduces_target_signature(input, evidence, target_signature).map_err(
+            |error| {
+                let driver_error = match error {
+                    QemuReplaySignatureCheckError::Triage(error) => {
+                        crate::QemuFreshModeledDriverError::Triage(Box::new(error))
+                    }
+                    QemuReplaySignatureCheckError::Campaign(error) => {
+                        crate::QemuFreshModeledDriverError::Campaign(error)
+                    }
+                };
+                Box::new(AttemptWorkerFailure::Terminal(
+                    crate::QemuFreshExecutionRunnerError::Driver(driver_error),
+                ))
+            },
+        )?;
+    if !reproduces_target {
+        return Ok(None);
+    }
+
+    capture_qemu_finding_replay_material(
+        evidence,
+        snapshots,
+        shared_context,
+        finding,
+        target_signature.kind(),
+        replay_closure,
+    )
+    .map_err(crate::QemuFreshExecutionRunnerError::FindingReplayCapture)
+    .map_err(AttemptWorkerFailure::Terminal)
+    .map_err(Box::new)
+}
+
 fn capture_qemu_finding_replay_material(
     evidence: &crate::qemu_campaign_driver::QemuFindingCandidateBoundaryEvidence,
     snapshots: QemuFindingReplaySnapshots,
@@ -376,6 +439,7 @@ fn capture_qemu_finding_replay_material(
         return Ok(None);
     };
     let limits = crate::FindingProductionReplayCaptureLimits::for_finding(finding);
+    let run_ceiling_ticks = Some(shared_context.recipe().run_ceiling_ticks);
     let mut sides = Vec::with_capacity(2);
     match finding_kind {
         FindingKind::PropertyViolation | FindingKind::Timeout => {
@@ -390,6 +454,7 @@ fn capture_qemu_finding_replay_material(
                 first,
                 evidence.timeout_record(),
                 evidence.policy_timeout(),
+                run_ceiling_ticks,
                 limits,
             )?;
             match side {
@@ -414,6 +479,7 @@ fn capture_qemu_finding_replay_material(
                     snapshot,
                     None,
                     None,
+                    run_ceiling_ticks,
                     limits,
                 )? {
                     crate::FindingProductionReplayCaptureOutcome::Complete(side) => {
@@ -451,17 +517,29 @@ pub(super) fn capture_qemu_finding_replay_side(
         crucible_campaign::PolicyTimeoutKind,
         crucible_campaign::BoundedStopProof,
     )>,
+    run_ceiling_ticks: Option<u64>,
     limits: crate::FindingProductionReplayCaptureLimits,
 ) -> Result<
     crate::FindingProductionReplayCaptureOutcome<crate::FindingProductionReplayExecutionSide>,
     crate::FindingProductionReplayCaptureError,
 > {
+    // Property failures take precedence over a modeled timeout reached at the
+    // same boundary, so a `Failed` side may carry an authenticated timeout
+    // record and trailing host `execution_budget_exhausted` marker.
+    let allows_timeout_evidence = outcome == crate::FindingProductionReplayTerminalOutcome::Timeout
+        || (outcome == crate::FindingProductionReplayTerminalOutcome::Failed
+            && (timeout_record.is_some() || policy_timeout.is_some()));
+
     let suffix = snapshot.event_log_entries();
     let prefix_len = suffix.first().map_or_else(
         || {
-            complete_log.len().saturating_sub(usize::from(
-                outcome == crate::FindingProductionReplayTerminalOutcome::Timeout,
-            ))
+            let has_trailing_host_marker = allows_timeout_evidence
+                && complete_log.last().is_some_and(|entry| {
+                    entry.event_payload().kind() == "execution_budget_exhausted"
+                });
+            complete_log
+                .len()
+                .saturating_sub(usize::from(has_trailing_host_marker))
         },
         |entry| usize::try_from(entry.sequence()).unwrap_or(usize::MAX),
     );
@@ -476,12 +554,10 @@ pub(super) fn capture_qemu_finding_replay_side(
         .ok_or(crate::FindingProductionReplayCaptureError::InvalidEventLog)?;
     let terminal_entry = match trailing {
         [] => None,
-        [marker] if outcome == crate::FindingProductionReplayTerminalOutcome::Timeout => {
-            Some(marker)
-        }
+        [marker] if allows_timeout_evidence => Some(marker),
         _ => return Err(crate::FindingProductionReplayCaptureError::InvalidEventLog),
     };
-    if outcome == crate::FindingProductionReplayTerminalOutcome::Timeout {
+    if allows_timeout_evidence {
         authenticate_timeout_capture(
             complete_log,
             snapshot,
@@ -497,6 +573,7 @@ pub(super) fn capture_qemu_finding_replay_side(
         &complete_log[..prefix_len],
         snapshot,
         terminal_entry,
+        run_ceiling_ticks,
         limits,
     )
 }
@@ -520,11 +597,27 @@ fn authenticate_timeout_capture(
         crucible_engine::FailureTimeoutBudgetKind::ExecutionQuanta => "execution-quanta",
     };
     let marker = complete_log.last().ok_or(InvalidEventLog)?;
+    let is_multi_vm = snapshot
+        .terminal_fingerprints()
+        .is_some_and(|fingerprints| fingerprints.len() > 1);
+    let expected_marker_at = if is_multi_vm && terminal_entry.is_some() {
+        // When a host budget marker follows a leading sibling's native event,
+        // `retain_modeled_timeout` clamps its timestamp to `max(frontier, last.at())`.
+        complete_log
+            .len()
+            .checked_sub(2)
+            .and_then(|index| complete_log.get(index))
+            .map_or(snapshot.frontier(), |previous| {
+                snapshot.frontier().max(previous.at())
+            })
+    } else {
+        snapshot.frontier()
+    };
     if record.event_kind != "execution_budget_exhausted"
         || marker.event_payload().kind() != "execution_budget_exhausted"
         || marker.event_payload().string("budget_kind") != Some(budget_kind)
         || marker.at() != record.at_virtual_time
-        || marker.at() != snapshot.frontier()
+        || marker.at() != expected_marker_at
         || record.observed_quanta != snapshot.quanta()
         || marker.time().stamp.node != record.node
         || record
@@ -537,7 +630,7 @@ fn authenticate_timeout_capture(
         // Only the deterministic host budget marker may follow native QEMU evidence.
         let expected = crucible_engine::SchedulerEventLogEntry::execution_budget_exhausted(
             terminal_entry.sequence(),
-            snapshot.frontier(),
+            expected_marker_at,
             budget_kind,
         );
         if *terminal_entry != expected {

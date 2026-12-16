@@ -481,12 +481,12 @@ impl ProductionBlockFaultCoordinator {
     fn admit_head_request(
         &mut self,
         servicer: &mut QemuLiveBlockIoServicer,
-    ) -> Result<bool, QemuAsyncDriverRuntimeError> {
+    ) -> Result<Option<u64>, QemuAsyncDriverRuntimeError> {
         let pin = servicer
             .pin_next_request_completion()
             .map_err(|error| storage_error("pin live block request", error))?;
         let Some(observed) = pin.observed else {
-            return Ok(false);
+            return Ok(None);
         };
         let request = observed.request.ok_or_else(|| {
             storage_error(
@@ -578,7 +578,7 @@ impl ProductionBlockFaultCoordinator {
             "install block admission directive",
             servicer.install_storage_fault_directive(request.identity(), directive),
         )?;
-        Ok(true)
+        Ok(Some(request_ticks))
     }
 
     fn settle_opportunities(

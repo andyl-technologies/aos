@@ -217,14 +217,14 @@ fn continuation_event_parts_require_dense_nonoverlapping_sequences() {
         validate_event_log_parts(
             std::slice::from_ref(&prefix),
             &[suffix],
-            VirtualTime { ticks: 7 }
+            Some(VirtualTime { ticks: 7 }),
         )
         .is_ok()
     );
 
     let overlap = side_event(0, "prefix");
     assert!(matches!(
-        validate_event_log_parts(&[prefix], &[overlap], VirtualTime { ticks: 7 }),
+        validate_event_log_parts(&[prefix], &[overlap], Some(VirtualTime { ticks: 7 })),
         Err(FindingProductionReplayCaptureError::InvalidEventLog)
     ));
 }
@@ -1019,4 +1019,117 @@ fn per_node_guest_assets_capture_deduplicate_and_round_trip_wire() {
             .bytes(),
         custom_root_bytes
     );
+}
+
+#[test]
+fn multi_vm_leading_sibling_events_and_fingerprints_within_run_ceiling_are_valid() {
+    let mut server = vm_node();
+    server.id.name = String::from("server");
+    let mut client = vm_node();
+    client.id.name = String::from("client");
+    let world = World::from_nodes(vec![server.clone(), client.clone()]).expect("two-node world");
+    let finding = finding_for_world(world);
+    let limits = FindingProductionReplayCaptureLimits::for_finding(&finding);
+    let recipe = FindingProductionReplayRecipe::new(10_000, 64, true).expect("recipe");
+    let frontier = VirtualTime { ticks: 7 };
+    let leading_time = VirtualTime { ticks: 25 };
+
+    let mut attributes = BTreeMap::new();
+    attributes.insert(
+        String::from("canonical_selection"),
+        EventAttributeValue::String(String::from("leading-sibling-selectable")),
+    );
+    let leading_event = SchedulerEventLogEntry::from_retained_open_event(
+        0,
+        EventLogTime::from_virtual_time(leading_time),
+        EventSource::Engine,
+        EventLevel::Info,
+        SchedulerEventLogClass::Causal,
+        EventPayload::new("campaign_selection", attributes),
+    )
+    .expect("leading sibling event");
+    let fingerprints = vec![
+        FingerprintSample {
+            node: server.id.clone(),
+            at: frontier,
+            fingerprint: crucible_engine::ExecutionFingerprint {
+                hash: ContentHash::from_bytes(b"server-fp"),
+            },
+        },
+        FingerprintSample {
+            node: client.id.clone(),
+            at: leading_time,
+            fingerprint: crucible_engine::ExecutionFingerprint {
+                hash: ContentHash::from_bytes(b"client-fp"),
+            },
+        },
+    ];
+    let snapshot = QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+        1,
+        frontier,
+        vec![leading_event],
+    )
+    .with_terminal_fingerprints_for_test(fingerprints);
+
+    let captured = FindingProductionReplayExecutionSide::from_snapshot_with_terminal_entry(
+        FindingProductionReplayTerminalOutcome::Failed,
+        &[],
+        &snapshot,
+        None,
+        Some(recipe.run_ceiling_ticks),
+        limits,
+    )
+    .expect("multi-VM snapshot with leading sibling passes capture");
+    let FindingProductionReplayCaptureOutcome::Complete(mut side) = captured else {
+        panic!("complete multi-VM snapshot was marked incomplete");
+    };
+    assert_eq!(side.frontier(), frontier);
+
+    validate_execution_side(&side, finding.artifact.scenario_form(), recipe, limits)
+        .expect("multi-VM leading sibling within run ceiling passes validation");
+
+    let (reproduction, signature) = campaign_binding(&finding, FindingKind::PropertyViolation);
+    let closure = GuardedCampaignReplayClosure::from_canonical_bytes(b"CCRC\0\0\0\x01\0\0\0\0")
+        .expect("empty choice closure");
+    let capture = FindingProductionReplayCapture::new(
+        &finding,
+        reproduction,
+        signature,
+        &closure,
+        FindingProductionReplayCaptureInput::new(
+            recipe,
+            deployment(),
+            vec![side.clone()],
+            BTreeMap::new(),
+            limits,
+        ),
+    )
+    .expect("multi-VM capture builds");
+    let bytes = capture.to_canonical_bytes(limits).expect("encode capture");
+    let decoded =
+        FindingProductionReplayCapture::from_canonical_bytes(&bytes, limits).expect("decode");
+    assert_eq!(decoded, capture);
+
+    // Exceeding the shared run ceiling is still rejected for both fingerprints and events.
+    side.terminal_fingerprints[1].at = VirtualTime {
+        ticks: recipe.run_ceiling_ticks + 1,
+    };
+    assert!(matches!(
+        validate_execution_side(&side, finding.artifact.scenario_form(), recipe, limits),
+        Err(FindingProductionReplayCaptureError::InvalidTerminalFingerprints)
+    ));
+
+    side.terminal_fingerprints[1].at = leading_time;
+    let over_ceiling_event = SchedulerEventLogEntry::execution_budget_exhausted(
+        0,
+        VirtualTime {
+            ticks: recipe.run_ceiling_ticks + 1,
+        },
+        "virtual-time",
+    );
+    side.event_log = vec![over_ceiling_event];
+    assert!(matches!(
+        validate_execution_side(&side, finding.artifact.scenario_form(), recipe, limits),
+        Err(FindingProductionReplayCaptureError::InvalidEventLog)
+    ));
 }

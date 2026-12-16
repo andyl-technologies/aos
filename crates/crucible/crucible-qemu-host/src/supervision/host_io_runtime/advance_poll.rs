@@ -69,6 +69,28 @@ impl QemuLiveHostIoRuntime {
         Ok(pair.first.header.read_index() != pair.first.header.write_index())
     }
 
+    /// Reports whether the attached block servicer's inbound `SLOT_BLK_IO` ring
+    /// still holds unconsumed host response frames awaiting QEMU delivery.
+    pub(super) fn block_inbound_has_unconsumed_frames(
+        &mut self,
+    ) -> Result<bool, QemuAsyncDriverRuntimeError> {
+        if self.block.is_none() {
+            return Ok(false);
+        }
+        let blk_slot = crucible_qemu_shmem::SLOT_BLK_IO as u32;
+        let pair = self
+            .region
+            .node_directed_ring_pair_mut(
+                self.vm_slot,
+                self.vm_slot,
+                blk_slot,
+                blk_slot,
+                self.vm_slot,
+            )
+            .map_err(map_slot_error)?;
+        Ok(pair.second.header.read_index() != pair.second.header.write_index())
+    }
+
     /// Polls the node slot for a quantum boundary within a bounded attempt count.
     ///
     /// Signals the plugin wake eventfd once before polling.
@@ -198,10 +220,12 @@ impl QemuLiveHostIoRuntime {
                 .node_slot(self.vm_slot)
                 .map_err(map_slot_error)?
                 .device_completion_deadline_tick();
+            let block_inbound_unconsumed = self.block_inbound_has_unconsumed_frames()?;
             if device_wake_generation_observed
                 && !device_progress
                 && snapshot.device_io_active != 0
                 && !block_outbound_unconsumed
+                && !block_inbound_unconsumed
                 && slot_deadline != 0
                 && snapshot.current_icount < slot_deadline
             {
@@ -224,11 +248,12 @@ impl QemuLiveHostIoRuntime {
                     self.write_wake_doorbell()?;
                 }
             }
-            let effective_device_deadline = if block_in_flight || block_outbound_unconsumed {
-                0
-            } else {
-                slot_deadline
-            };
+            let effective_device_deadline =
+                if block_in_flight || block_outbound_unconsumed || block_inbound_unconsumed {
+                    0
+                } else {
+                    slot_deadline
+                };
             let mut idle = idle_state_from_snapshot(snapshot);
             crate::quantum::clamp_idle_state_for_active_device_io(
                 &mut idle,
@@ -246,6 +271,7 @@ impl QemuLiveHostIoRuntime {
             let device_io_freeze_pending = output_stop.is_none()
                 && (block_in_flight
                     || block_outbound_unconsumed
+                    || block_inbound_unconsumed
                     || device_io_freeze_is_pending_with_deadline(
                         &snapshot,
                         effective_device_deadline,
@@ -253,6 +279,7 @@ impl QemuLiveHostIoRuntime {
             let settled = snapshot.settles_current_advance()
                 && !block_in_flight
                 && !block_outbound_unconsumed
+                && !block_inbound_unconsumed
                 && !crate::quantum::device_io_blocks_ceiling_settlement(
                     &snapshot,
                     effective_device_deadline,
@@ -297,9 +324,13 @@ impl QemuLiveHostIoRuntime {
                             || (snapshot.status == STATUS_IDLE
                                 && snapshot.idle_wake_icount > slot_deadline))
                         && !block_outbound_unconsumed
+                        && !block_inbound_unconsumed
                         && slot_deadline != 0
                         && snapshot.current_icount < slot_deadline;
+                    let inbound_delivery_stalled =
+                        backstop_timeouts > 0 && block_inbound_unconsumed;
                     if pinned_device_io_stalled
+                        || inbound_delivery_stalled
                         || (backstop_timeouts > 0 && backstop_timeouts.is_multiple_of(16))
                     {
                         if pinned_device_io_stalled && snapshot.status == STATUS_IDLE {

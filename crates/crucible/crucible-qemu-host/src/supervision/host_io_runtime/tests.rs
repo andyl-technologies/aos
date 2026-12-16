@@ -1251,3 +1251,131 @@ fn completed_quantum_clamp_fast_skips_when_settled_and_falls_back_when_devices_r
         .map_err(|_panic| "full-clamp fallback thread panicked")??;
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn advance_poll_keeps_quantum_pending_while_block_inbound_ring_has_unconsumed_response()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+
+    let allocation = crucible_qemu_shmem::RegionAllocation::new_model(
+        crucible_qemu_shmem::RegionConfig::new(1, 4),
+    )?;
+    let layout = allocation.layout();
+    let bytes = allocation.setup_region_bytes()?;
+    let mut shmem = std::fs::File::from(crate::spawn::memfd_region(layout.region_size)?);
+    shmem.write_all(&bytes)?;
+    let (mut wake_notifications, wake) = UnixStream::pair()?;
+    wake_notifications.set_nonblocking(true)?;
+    let mut plugin = crucible_qemu_shmem::mmap_setup_region(shmem.as_fd(), layout.region_size)?;
+
+    // Install a live block servicer with a genuine in-flight write whose
+    // deterministic completion deadline D2 = 1_100 lies strictly beyond the
+    // quantum ceiling (500).
+    let latency = crucible_device::BlockLatency::new(0, 1_000, 0, 0, 0);
+    let mut block = QemuLiveBlockIoServicer::from_shmem_fd_with_base_and_latency(
+        shmem.as_fd(),
+        layout.region_size,
+        0,
+        crucible_device::BaseImage::new(vec![0_u8; 16 * 1024]),
+        latency,
+    )?;
+    {
+        let blk_slot = crucible_qemu_shmem::SLOT_BLK_IO as u32;
+        let write_payload = crucible_device::BlockRequest::write(0, 0, vec![0xaa; 512]).encode()?;
+        let write_frame = crucible_qemu_shmem::FrameEntry::new(100, 0, 0, &write_payload)?;
+        let pair = plugin.node_directed_ring_pair_mut(0, 0, blk_slot, blk_slot, 0)?;
+        pair.first
+            .header
+            .enqueue(pair.first.entries, &write_frame)?;
+    }
+    let _step = block.service(100)?;
+    let d2 = block
+        .next_completion_icount()?
+        .ok_or("in-flight write should retain future completion deadline D2")?;
+    assert!(d2 > 500, "D2 ({d2}) must lie strictly beyond ceiling 500");
+
+    let mut runtime = QemuLiveHostIoRuntime::from_shmem_fd_with_poll_interval(
+        shmem.as_fd(),
+        wake.as_fd(),
+        layout.region_size,
+        0,
+        Duration::from_millis(2),
+    )?
+    .with_block_servicer(block, BlockIoDiagnostics::shared())?;
+
+    // Publish an idle, settled boundary at 300 under ceiling 500 while D2 > 500
+    // is pinned in the servicer and an earlier due response (D1 = 300) remains
+    // unconsumed in `SLOT_BLK_IO`'s inbound ring (`pair.second`).
+    let ceiling = authorize_advance_ceiling(0, 500, None)?;
+    plugin
+        .node_slot(0)?
+        .publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)?;
+    plugin.node_slot(0)?.mark_device_io_active();
+    plugin
+        .node_slot(0)?
+        .store_device_completion_deadline_tick(d2);
+    plugin.node_slot(0)?.publish_idle(300, d2)?;
+    plugin.node_slot(0)?.publish_settled_icount(300, 500)?;
+    {
+        let blk_slot = crucible_qemu_shmem::SLOT_BLK_IO as u32;
+        let pair = plugin.node_directed_ring_pair_mut(0, 0, blk_slot, blk_slot, 0)?;
+        let response = crucible_qemu_shmem::FrameEntry::new(300, blk_slot, 1, b"d1-resp")?;
+        pair.second.header.enqueue(pair.second.entries, &response)?;
+    }
+
+    assert!(runtime.block_inbound_has_unconsumed_frames()?);
+
+    // While `pair.second` holds an unconsumed response, `poll_advance_completion`
+    // must keep the quantum pending even though `slot_deadline == D2 > ceiling`,
+    // and must ring the wake doorbell again after a backstop timeout.
+    let outcome = runtime.poll_advance_completion(Duration::from_millis(12))?;
+    assert_eq!(outcome, QemuAsyncWaitOutcome::TimedOut);
+    assert_eq!(plugin.node_slot(0)?.device_completion_deadline_tick(), d2);
+    let mut wake_bytes = Vec::new();
+    let mut chunk = [0_u8; 64];
+    loop {
+        match wake_notifications.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => wake_bytes.extend_from_slice(&chunk[..read]),
+            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    // Initial poll doorbell + at least one backstop retry doorbell.
+    assert!(
+        wake_bytes.len() >= 16,
+        "expected initial + backstop wake doorbells, got {} bytes",
+        wake_bytes.len()
+    );
+
+    // Once QEMU drains `pair.second`, the boundary settles cleanly even while
+    // `device_io_active != 0` and D2 > ceiling remains pinned in flight.
+    {
+        let blk_slot = crucible_qemu_shmem::SLOT_BLK_IO as u32;
+        let pair = plugin.node_directed_ring_pair_mut(0, 0, blk_slot, blk_slot, 0)?;
+        let dequeued = pair.second.header.dequeue(pair.second.entries)?;
+        assert!(dequeued.is_some());
+    }
+    assert!(!runtime.block_inbound_has_unconsumed_frames()?);
+    drop(wake);
+
+    let host = std::thread::spawn(move || runtime.poll_advance_completion(Duration::from_secs(2)));
+    for _ in 0..500 {
+        let snapshot = plugin.node_slot(0)?.snapshot();
+        if snapshot.control_boundary_ack & 1 == 0 {
+            plugin.node_slot(0)?.publish_control_boundary(300, 0)?;
+            plugin.node_slot(0)?.publish_idle(300, d2)?;
+            plugin.node_slot(0)?.acknowledge_control_boundary();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let outcome = host
+        .join()
+        .map_err(|_panic| "advance poll thread panicked")??;
+    assert_eq!(outcome, QemuAsyncWaitOutcome::Completed);
+    Ok(())
+}

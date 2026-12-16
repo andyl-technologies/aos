@@ -9,16 +9,17 @@ use super::*;
 pub(crate) const DEFAULT_DEBUG_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) fn plan_debug_invocation(
-    _cli: &Cli,
+    cli: &Cli,
     args: &DebugArgs,
 ) -> Result<DebugInvocationPlan, CliError> {
     #[cfg(any(test, feature = "test-double"))]
-    if _cli.backend == Backend::Double {
+    if cli.backend == Backend::Double {
         return Err(CliError::Backend(
             "selected backend `double` does not implement open_gdbstub".to_string(),
         ));
     }
 
+    let max_artifact_bytes = cli.artifact_max_bytes()?;
     args.formal_oracle.validate_static()?;
     let guest_assets = args.guest_assets.to_overrides()?;
     let target = debug_target(args)?;
@@ -145,8 +146,9 @@ pub(crate) fn plan_debug_invocation(
     }
 
     let plan = DebugInvocationPlan {
-        artifact_dir: _cli.artifact_dir.clone(),
-        campaign_deployment: _cli.campaign_deployment.clone(),
+        store_root: default_run_store_root(cli),
+        artifact_dir: cli.artifact_dir.clone(),
+        campaign_deployment: cli.campaign_deployment.clone(),
         target,
         coordinate,
         node: args.node.clone(),
@@ -168,6 +170,7 @@ pub(crate) fn plan_debug_invocation(
             .then(|| "NON-CANONICAL debug branch".to_string()),
         formal_oracle: args.formal_oracle.clone(),
         guest_assets,
+        max_artifact_bytes,
     };
     Ok(plan)
 }

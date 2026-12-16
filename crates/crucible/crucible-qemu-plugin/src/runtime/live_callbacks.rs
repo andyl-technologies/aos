@@ -10,7 +10,7 @@ use std::os::raw::{c_uint, c_void};
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering,
+    AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use std::sync::{Arc, Mutex, TryLockError};
 
@@ -156,6 +156,17 @@ pub(crate) struct LiveVcpuTimeCallbackState {
     network: Option<LiveNetworkCallbackState>,
     devices: Option<Mutex<LiveDeviceCallbackState>>,
     block_outbound_ring: Option<StableRingHeaderHandle>,
+    block_inbound_ring: Option<StableRingHeaderHandle>,
+    block_completed_pending: Arc<AtomicUsize>,
+    /// Block request IDs newly submitted in the current coroutine entry that
+    /// have not yet yielded from their initial `on_block_wait`.
+    ///
+    /// Deferring that initial synchronous wait lets QEMU's submission loop
+    /// finish enqueueing every request in a multi-request batch before any
+    /// coroutine can observe an already-drained outbound ring and arm a later
+    /// request's deadline ahead of an earlier sibling.
+    block_initial_wait_pending: Mutex<std::collections::BTreeSet<u32>>,
+    ninep_inbound_ring: Option<StableRingHeaderHandle>,
     fingerprint: Option<LiveFingerprintCallbackState>,
     fault_command_ring: Option<StableRingHeaderHandle>,
     fault_commands: Mutex<Box<dyn LiveFaultCommandControl>>,
@@ -354,6 +365,10 @@ impl LiveVcpuTimeCallbackState {
             network: None,
             devices: None,
             block_outbound_ring: None,
+            block_inbound_ring: None,
+            block_completed_pending: Arc::new(AtomicUsize::new(0)),
+            block_initial_wait_pending: Mutex::new(std::collections::BTreeSet::new()),
+            ninep_inbound_ring: None,
             fingerprint: None,
             fault_command_ring: None,
             fault_commands: Mutex::new(fault_commands),
@@ -410,16 +425,28 @@ impl LiveVcpuTimeCallbackState {
     }
 
     /// Returns the effective host-published device-completion deadline, or zero
-    /// while any submitted block request remains unconsumed in the outbound ring.
+    /// while any submitted block request remains unconsumed in the outbound ring
+    /// or any due response remains unconsumed in an inbound ring or out-of-order
+    /// demux buffer.
     ///
-    /// Checking the outbound `SLOT_BLK_IO` ring before reading the slot deadline
-    /// prevents a pipelined shorter-latency request (for example a flush
-    /// submitted behind an already-pinned write) from advancing under the
-    /// earlier request's looser deadline. The host release-stores
-    /// `device_completion_deadline_tick` during pinning before the worker
-    /// release-increments `outbound.read_index`, so acquire-loading `read_index`
-    /// before acquire-loading `device_completion_deadline_tick` observes the
-    /// tightened deadline once the ring drains.
+    /// Ordering is load-ordered against both host and main-loop producers:
+    /// 1. Check `block_outbound_ring` before loading `device_completion_deadline_tick`.
+    ///    The host release-stores the tightened deadline before release-incrementing
+    ///    `outbound.read_index`, so an empty acquire observation guarantees the
+    ///    subsequent deadline load observes the pinned request.
+    /// 2. Acquire-load `device_completion_deadline_tick` from the node slot.
+    /// 3. Check `block_inbound_ring` (and `ninep_inbound_ring`) *after* loading
+    ///    the deadline. The host enqueues a due response onto the inbound ring
+    ///    (release-incrementing `inbound.write_index`) before release-storing
+    ///    the next in-flight request's later deadline into the node slot; thus
+    ///    if step 2 observes that later deadline, step 3 is guaranteed to see
+    ///    the unconsumed inbound response unless QEMU has already dequeued it.
+    /// 4. Check `block_completed_pending` *after* checking `block_inbound_ring`.
+    ///    Out-of-order demux release-increments `block_completed_pending` before
+    ///    dequeuing a frame from `block_inbound_ring` and release-decrements it
+    ///    only after the owning coroutine consumes the buffered response, so an
+    ///    empty inbound ring followed by a zero acquire load guarantees no
+    ///    buffered completion is still awaiting delivery.
     pub(super) fn effective_device_completion_deadline_tick(&self) -> u64 {
         if let Some(ring_handle) = self.block_outbound_ring.as_ref() {
             let ring = ring_handle.get();
@@ -427,7 +454,23 @@ impl LiveVcpuTimeCallbackState {
                 return 0;
             }
         }
-        PluginShmemOrdering::device_completion_deadline_tick(self.slot.get())
+        let deadline = PluginShmemOrdering::device_completion_deadline_tick(self.slot.get());
+        if let Some(ring_handle) = self.block_inbound_ring.as_ref() {
+            let ring = ring_handle.get();
+            if ring.read_index() != ring.write_index() {
+                return 0;
+            }
+        }
+        if let Some(ring_handle) = self.ninep_inbound_ring.as_ref() {
+            let ring = ring_handle.get();
+            if ring.read_index() != ring.write_index() {
+                return 0;
+            }
+        }
+        if self.block_completed_pending.load(Ordering::Acquire) != 0 {
+            return 0;
+        }
+        deadline
     }
 
     pub(super) fn attach_fault_command_ring(mut self, header: NonNull<RingHeader>) -> Self {

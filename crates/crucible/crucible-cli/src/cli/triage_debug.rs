@@ -34,6 +34,7 @@ pub(crate) use triage::{
 };
 pub(crate) use triage::{
     emit_triage_report, run_campaign_triage_invocation,
+    triage_property_evidence_for_violation_with_entries,
     triage_property_evidence_for_violation_with_recording, triage_timeout_evidence,
 };
 

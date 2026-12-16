@@ -652,6 +652,7 @@ fn live_device_ninep_continuation_restores_exact_request_id_and_rejects_in_fligh
         crate::PluginStorageHistoryLimits::compiled_maximum(),
         1,
         accelerator,
+        Arc::new(AtomicUsize::new(0)),
     )
     .unwrap_or_else(|error| panic!("live devices should bind restored 9p id: {error}"));
 
@@ -1344,4 +1345,619 @@ fn block_submit_prefers_force_vcpu_tb_exit_and_falls_back_on_error() {
         .unwrap_or_else(|error| panic!("third block submit should succeed: {error}"));
     assert_eq!(TB_EXIT_CALLS.get(), 2);
     assert_eq!(FALLBACK_EXIT_CALLS.get(), 2);
+}
+
+#[test]
+fn unconsumed_block_inbound_response_freezes_deadline_while_later_request_is_pinned() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static INBOUND_ICOUNT_RAW: Cell<u64> = const { Cell::new(30) };
+    }
+    extern "C" fn inbound_icount_raw() -> u64 {
+        INBOUND_ICOUNT_RAW.get()
+    }
+
+    INBOUND_ICOUNT_RAW.set(30);
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 50_000, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let layout = RegionLayout::for_config(RegionConfig::new(1, 4))
+        .unwrap_or_else(|error| panic!("test region layout should validate: {error}"));
+    let header = RegionHeader::new(layout);
+    let deadline = crate::ExactDeadlineReader::require(Some(test_deadline))
+        .unwrap_or_else(|error| panic!("test deadline should bind: {error}"));
+    let advance = crate::QueuedIdleAdvance::require(Some(test_advance))
+        .unwrap_or_else(|error| panic!("test advance should bind: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let block = storage.block_pair();
+    let ninep = storage.ninep_pair();
+    let (teardown_sender, teardown_receiver) = std::sync::mpsc::channel();
+    std::mem::forget(teardown_receiver);
+    let state = LiveVcpuTimeCallbackState::new(
+        inbound_icount_raw,
+        crate::runtime::live_callbacks::test_support::test_force_vcpu_exit,
+        crate::runtime::live_callbacks::test_support::test_idle_wake_wait(),
+        crate::runtime::live_callbacks::test_support::test_request_vmstop,
+        crate::runtime::live_callbacks::test_support::test_preemption_injector(),
+        1,
+        0,
+        deadline,
+        advance,
+        crate::runtime::live_callbacks::test_support::test_virtual_timer_witness(),
+        Box::new(crate::runtime::live_callbacks::TestFaultCommandBridge::empty()),
+        &header,
+        &slot,
+        Arc::new(LiveCallbackQuiescence::new()),
+        LiveRuntimeTeardownRouter::new(teardown_sender),
+    )
+    .and_then(|state| state.attach_devices(0, block, ninep, 1, storage.accelerator_rings()))
+    .unwrap_or_else(|error| panic!("test live state should attach devices: {error}"));
+    state
+        .try_halted_vcpus()
+        .unwrap_or_else(|error| panic!("halt tracker should be free: {error}"))
+        .mark_halted(0)
+        .unwrap_or_else(|error| panic!("vCPU 0 should halt: {error}"));
+
+    // Submit two concurrent block reads at raw icount 30 (logical 1_500):
+    // request 0 with later deadline D2 = 10_000 and request 1 with earlier D1 = 3_000.
+    state
+        .block_submit(0, 0, 0, 0, None, 4)
+        .unwrap_or_else(|error| panic!("request 0 should submit: {error}"));
+    state
+        .block_submit(0, 1, 0, 4096, None, 4)
+        .unwrap_or_else(|error| panic!("request 1 should submit: {error}"));
+    let _req0 = storage
+        .block_out_header
+        .dequeue(&storage.block_out_entries)
+        .unwrap_or_else(|error| panic!("request 0 should dequeue: {error}"));
+    let _req1 = storage
+        .block_out_header
+        .dequeue(&storage.block_out_entries)
+        .unwrap_or_else(|error| panic!("request 1 should dequeue: {error}"));
+
+    // Advance virtual time to D1 = 3_000 (raw 60). Host pushes request 1's due
+    // response onto `block_in_header` and overwrites slot deadline with D2 = 10_000.
+    let d1: u64 = 3_000;
+    let d2: u64 = 10_000;
+    INBOUND_ICOUNT_RAW.set(d1 / crucible_qemu_shmem::TICKS_PER_INSTRUCTION);
+    state
+        .callback_current_icount()
+        .unwrap_or_else(|error| panic!("clock sample at D1 should publish: {error}"));
+    let resp1 = BlockResponse::new(BlockResponseStatus::Ok, 1, b"fast".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("response 1 should encode: {error}"));
+    enqueue_response(
+        &storage.block_in_header,
+        &mut storage.block_in_entries,
+        d1,
+        SLOT_BLK_IO as u32,
+        1,
+        &resp1,
+    );
+    slot.store_device_completion_deadline_tick(d2);
+
+    // Race A: while request 1's due response sits unconsumed in the inbound ring,
+    // effective deadline must stay 0 so neither RR dispatch nor block wait can
+    // advance virtual time to D2 before QEMU consumes D1.
+    assert_eq!(slot.device_completion_deadline_tick(), d2);
+    assert_eq!(state.effective_device_completion_deadline_tick(), 0);
+    assert_eq!(
+        state.max_advance_icount(),
+        Ok(d1 / crucible_qemu_shmem::TICKS_PER_INSTRUCTION)
+    );
+    assert_eq!(state.exact_event_tick(), Ok(u64::MAX));
+    state.on_block_wait(0).unwrap_or_else(|error| {
+        panic!("block wait should defer while inbound has frames: {error}")
+    });
+    state.on_block_wait(1).unwrap_or_else(|error| {
+        panic!("request 1 initial wait should defer before post-yield poll: {error}")
+    });
+    assert!(!state.idle_advance_is_pending());
+
+    // Once QEMU consumes request 1 directly, the inbound ring empties and D2 becomes
+    // visible for subsequent advancement.
+    let mut out1 = [0_u8; 4];
+    assert_eq!(
+        state
+            .block_poll(0, 1, &mut out1)
+            .unwrap_or_else(|error| panic!("request 1 should complete: {error}")),
+        4
+    );
+    assert_eq!(&out1, b"fast");
+    assert_eq!(state.block_completed_pending.load(Ordering::Acquire), 0);
+    assert_eq!(state.effective_device_completion_deadline_tick(), d2);
+    assert_eq!(
+        state.max_advance_icount(),
+        Ok(d2 / crucible_qemu_shmem::TICKS_PER_INSTRUCTION)
+    );
+    assert_eq!(state.exact_event_tick(), Ok(d2));
+
+    // Symmetric guard for an unconsumed 9p inbound response while D2 is pinned.
+    enqueue_response(
+        &storage.ninep_in_header,
+        &mut storage.ninep_in_entries,
+        d1,
+        SLOT_9P_IO as u32,
+        0,
+        b"9p",
+    );
+    assert_eq!(state.effective_device_completion_deadline_tick(), 0);
+    let _ninep = storage
+        .ninep_in_header
+        .dequeue(&storage.ninep_in_entries)
+        .unwrap_or_else(|error| panic!("9p test frame should dequeue: {error}"));
+    assert_eq!(state.effective_device_completion_deadline_tick(), d2);
+}
+
+#[test]
+fn out_of_order_block_demux_holds_deadline_frozen_until_buffered_response_is_consumed() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DEMUX_ICOUNT_RAW: Cell<u64> = const { Cell::new(30) };
+    }
+    extern "C" fn demux_icount_raw() -> u64 {
+        DEMUX_ICOUNT_RAW.get()
+    }
+
+    DEMUX_ICOUNT_RAW.set(30);
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 50_000, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let layout = RegionLayout::for_config(RegionConfig::new(1, 4))
+        .unwrap_or_else(|error| panic!("test region layout should validate: {error}"));
+    let header = RegionHeader::new(layout);
+    let deadline = crate::ExactDeadlineReader::require(Some(test_deadline))
+        .unwrap_or_else(|error| panic!("test deadline should bind: {error}"));
+    let advance = crate::QueuedIdleAdvance::require(Some(test_advance))
+        .unwrap_or_else(|error| panic!("test advance should bind: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let block = storage.block_pair();
+    let ninep = storage.ninep_pair();
+    let (teardown_sender, teardown_receiver) = std::sync::mpsc::channel();
+    std::mem::forget(teardown_receiver);
+    let state = LiveVcpuTimeCallbackState::new(
+        demux_icount_raw,
+        crate::runtime::live_callbacks::test_support::test_force_vcpu_exit,
+        crate::runtime::live_callbacks::test_support::test_idle_wake_wait(),
+        crate::runtime::live_callbacks::test_support::test_request_vmstop,
+        crate::runtime::live_callbacks::test_support::test_preemption_injector(),
+        1,
+        0,
+        deadline,
+        advance,
+        crate::runtime::live_callbacks::test_support::test_virtual_timer_witness(),
+        Box::new(crate::runtime::live_callbacks::TestFaultCommandBridge::empty()),
+        &header,
+        &slot,
+        Arc::new(LiveCallbackQuiescence::new()),
+        LiveRuntimeTeardownRouter::new(teardown_sender),
+    )
+    .and_then(|state| state.attach_devices(0, block, ninep, 1, storage.accelerator_rings()))
+    .unwrap_or_else(|error| panic!("test live state should attach devices: {error}"));
+    state
+        .try_halted_vcpus()
+        .unwrap_or_else(|error| panic!("halt tracker should be free: {error}"))
+        .mark_halted(0)
+        .unwrap_or_else(|error| panic!("vCPU 0 should halt: {error}"));
+
+    // Submit request 0 (D2 = 10_000) and request 1 (D1 = 3_000), dequeue outbound.
+    state
+        .block_submit(0, 0, 0, 0, None, 4)
+        .unwrap_or_else(|error| panic!("request 0 should submit: {error}"));
+    state
+        .block_submit(0, 1, 0, 4096, None, 4)
+        .unwrap_or_else(|error| panic!("request 1 should submit: {error}"));
+    let _req0 = storage
+        .block_out_header
+        .dequeue(&storage.block_out_entries)
+        .unwrap_or_else(|error| panic!("request 0 should dequeue: {error}"));
+    let _req1 = storage
+        .block_out_header
+        .dequeue(&storage.block_out_entries)
+        .unwrap_or_else(|error| panic!("request 1 should dequeue: {error}"));
+
+    // Consume the post-submit initial waits as QEMU's coroutine loop does
+    // before parking both waiters on `pending_requests`.
+    state
+        .on_block_wait(0)
+        .unwrap_or_else(|error| panic!("request 0 initial wait should defer: {error}"));
+    state
+        .on_block_wait(1)
+        .unwrap_or_else(|error| panic!("request 1 initial wait should defer: {error}"));
+    assert!(!state.idle_advance_is_pending());
+
+    let d1: u64 = 3_000;
+    let d2: u64 = 10_000;
+    DEMUX_ICOUNT_RAW.set(d1 / crucible_qemu_shmem::TICKS_PER_INSTRUCTION);
+    state
+        .callback_current_icount()
+        .unwrap_or_else(|error| panic!("clock sample at D1 should publish: {error}"));
+    let resp1 = BlockResponse::new(BlockResponseStatus::Ok, 1, b"demx".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("response 1 should encode: {error}"));
+    enqueue_response(
+        &storage.block_in_header,
+        &mut storage.block_in_entries,
+        d1,
+        SLOT_BLK_IO as u32,
+        1,
+        &resp1,
+    );
+    slot.store_device_completion_deadline_tick(d2);
+
+    // Race B: Coroutine 0 wakes first (FIFO), demuxes request 1 out of the
+    // inbound ring into `block_completed`, and gets PENDING.
+    let mut out0 = [0_u8; 4];
+    assert_eq!(
+        state
+            .block_poll(0, 0, &mut out0)
+            .unwrap_or_else(|error| panic!(
+                "coroutine 0 poll should demux and stay pending: {error}"
+            )),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+    assert_eq!(
+        storage.block_in_header.read_index(),
+        storage.block_in_header.write_index()
+    );
+    assert_eq!(state.block_completed_pending.load(Ordering::Acquire), 1);
+
+    // Even though the inbound ring is now empty and slot deadline is D2,
+    // `block_completed_pending != 0` keeps effective deadline at 0 so Coroutine 0's
+    // `on_block_wait` cannot arm an idle advance to D2 ahead of Coroutine 1.
+    assert_eq!(state.effective_device_completion_deadline_tick(), 0);
+    assert_eq!(
+        state.max_advance_icount(),
+        Ok(d1 / crucible_qemu_shmem::TICKS_PER_INSTRUCTION)
+    );
+    assert_eq!(state.exact_event_tick(), Ok(u64::MAX));
+    state
+        .on_block_wait(0)
+        .unwrap_or_else(|error| panic!("coroutine 0 block wait must not arm D2: {error}"));
+    assert!(!state.idle_advance_is_pending());
+
+    // An undersized retry by Coroutine 1 must leave `block_completed_pending` intact.
+    let mut short = [0_u8; 2];
+    assert_eq!(
+        state
+            .block_poll(0, 1, &mut short)
+            .unwrap_or_else(|error| panic!("short buffer retry should stay pending: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+    assert_eq!(state.block_completed_pending.load(Ordering::Acquire), 1);
+    assert_eq!(state.effective_device_completion_deadline_tick(), 0);
+
+    // Coroutine 1 drains its buffered response; `block_completed_pending` returns
+    // to 0, exposing D2, while halted vCPUs are marked dispatchable so Coroutine 0
+    // cannot jump over Coroutine 1's completion IRQ at D1 before RR syncs.
+    let mut out1 = [0_u8; 4];
+    assert_eq!(
+        state
+            .block_poll(0, 1, &mut out1)
+            .unwrap_or_else(|error| panic!("coroutine 1 should drain buffered response: {error}")),
+        4
+    );
+    assert_eq!(&out1, b"demx");
+    assert_eq!(state.block_completed_pending.load(Ordering::Acquire), 0);
+    assert_eq!(state.effective_device_completion_deadline_tick(), d2);
+    assert_eq!(state.exact_event_tick(), Ok(d2));
+
+    state
+        .on_block_wait(0)
+        .unwrap_or_else(|error| panic!("coroutine 0 wait must defer until RR syncs: {error}"));
+    assert!(!state.idle_advance_is_pending());
+
+    // Once RR confirms vCPU 0 is parked again (either after handling D1's IRQ
+    // and re-halting or observing no wake), Coroutine 0 can arm D2.
+    state
+        .try_halted_vcpus()
+        .unwrap_or_else(|error| panic!("halt tracker should be free: {error}"))
+        .mark_halted(0)
+        .unwrap_or_else(|error| panic!("vCPU 0 should re-park: {error}"));
+    state
+        .on_block_wait(0)
+        .unwrap_or_else(|error| panic!("coroutine 0 wait should now arm D2: {error}"));
+    assert!(state.idle_advance_is_pending());
+}
+
+#[test]
+fn block_submit_batch_defers_initial_wait_until_host_wake_exposes_earliest_deadline() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static BATCH_ICOUNT_RAW: Cell<u64> = const { Cell::new(30) };
+        static BATCH_LAST_ADVANCE: Cell<i64> = const { Cell::new(-1) };
+    }
+    extern "C" fn batch_icount_raw() -> u64 {
+        BATCH_ICOUNT_RAW.get()
+    }
+    extern "C" fn batch_advance(target_tick: i64) -> std::os::raw::c_int {
+        BATCH_LAST_ADVANCE.set(target_tick);
+        0
+    }
+
+    BATCH_ICOUNT_RAW.set(30);
+    BATCH_LAST_ADVANCE.set(-1);
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 50_000, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let layout = RegionLayout::for_config(RegionConfig::new(1, 4))
+        .unwrap_or_else(|error| panic!("test region layout should validate: {error}"));
+    let header = RegionHeader::new(layout);
+    let deadline = crate::ExactDeadlineReader::require(Some(test_deadline))
+        .unwrap_or_else(|error| panic!("test deadline should bind: {error}"));
+    let advance = crate::QueuedIdleAdvance::require(Some(batch_advance))
+        .unwrap_or_else(|error| panic!("test advance should bind: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let block = storage.block_pair();
+    let ninep = storage.ninep_pair();
+    let (teardown_sender, teardown_receiver) = std::sync::mpsc::channel();
+    std::mem::forget(teardown_receiver);
+    let state = LiveVcpuTimeCallbackState::new(
+        batch_icount_raw,
+        crate::runtime::live_callbacks::test_support::test_force_vcpu_exit,
+        crate::runtime::live_callbacks::test_support::test_idle_wake_wait(),
+        crate::runtime::live_callbacks::test_support::test_request_vmstop,
+        crate::runtime::live_callbacks::test_support::test_preemption_injector(),
+        1,
+        0,
+        deadline,
+        advance,
+        crate::runtime::live_callbacks::test_support::test_virtual_timer_witness(),
+        Box::new(crate::runtime::live_callbacks::TestFaultCommandBridge::empty()),
+        &header,
+        &slot,
+        Arc::new(LiveCallbackQuiescence::new()),
+        LiveRuntimeTeardownRouter::new(teardown_sender),
+    )
+    .and_then(|state| state.attach_devices(0, block, ninep, 1, storage.accelerator_rings()))
+    .unwrap_or_else(|error| panic!("test live state should attach devices: {error}"));
+    state
+        .try_halted_vcpus()
+        .unwrap_or_else(|error| panic!("halt tracker should be free: {error}"))
+        .mark_halted(0)
+        .unwrap_or_else(|error| panic!("vCPU 0 should halt: {error}"));
+
+    let d2: u64 = 15_596;
+    let d1: u64 = 12_524;
+
+    // Submit req0 (4096B -> D2) while all vCPUs are already halted.
+    // Even if the host drains req0 and publishes D2 before req0's synchronous
+    // initial `on_block_wait(0)` runs, that initial wait MUST defer so the
+    // submission loop can enqueue req1 (1024B -> D1) before any jump is armed.
+    state
+        .block_submit(0, 0, 0, 0, None, 4096)
+        .unwrap_or_else(|error| panic!("request 0 should submit: {error}"));
+    let _req0 = storage
+        .block_out_header
+        .dequeue(&storage.block_out_entries)
+        .unwrap_or_else(|error| panic!("request 0 should dequeue: {error}"));
+    slot.store_device_completion_deadline_tick(d2);
+
+    state
+        .on_block_wait(0)
+        .unwrap_or_else(|error| panic!("initial synchronous block wait should defer: {error}"));
+    assert!(!state.idle_advance_is_pending());
+    assert_eq!(BATCH_LAST_ADVANCE.get(), -1);
+
+    // Submission loop now enqueues req1 (1024B -> D1); its initial wait defers too.
+    state
+        .block_submit(0, 1, 0, 4096, None, 1024)
+        .unwrap_or_else(|error| panic!("request 1 should submit: {error}"));
+    state
+        .on_block_wait(1)
+        .unwrap_or_else(|error| panic!("request 1 initial wait should defer: {error}"));
+    assert!(!state.idle_advance_is_pending());
+
+    // Host drains req1 and tightens the slot deadline to min(D1, D2) = D1, then
+    // rings wake_fd. The resumed coroutine's second `on_block_wait(0)` arms D1.
+    let _req1 = storage
+        .block_out_header
+        .dequeue(&storage.block_out_entries)
+        .unwrap_or_else(|error| panic!("request 1 should dequeue: {error}"));
+    slot.store_device_completion_deadline_tick(d1);
+
+    state
+        .on_block_wait(0)
+        .unwrap_or_else(|error| panic!("post-wake block wait should arm D1: {error}"));
+    assert!(state.idle_advance_is_pending());
+    assert_eq!(BATCH_LAST_ADVANCE.get(), d1 as i64);
+}
+
+#[test]
+fn block_poll_completion_marks_halted_vcpus_dispatchable_and_clears_initial_wait() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static POLL_ICOUNT_RAW: Cell<u64> = const { Cell::new(30) };
+        static POLL_LAST_ADVANCE: Cell<i64> = const { Cell::new(-1) };
+    }
+    extern "C" fn poll_icount_raw() -> u64 {
+        POLL_ICOUNT_RAW.get()
+    }
+    extern "C" fn poll_advance(target_tick: i64) -> std::os::raw::c_int {
+        POLL_LAST_ADVANCE.set(target_tick);
+        0
+    }
+
+    POLL_ICOUNT_RAW.set(30);
+    POLL_LAST_ADVANCE.set(-1);
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 50_000, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let layout = RegionLayout::for_config(RegionConfig::new(1, 4))
+        .unwrap_or_else(|error| panic!("test region layout should validate: {error}"));
+    let header = RegionHeader::new(layout);
+    let deadline = crate::ExactDeadlineReader::require(Some(test_deadline))
+        .unwrap_or_else(|error| panic!("test deadline should bind: {error}"));
+    let advance = crate::QueuedIdleAdvance::require(Some(poll_advance))
+        .unwrap_or_else(|error| panic!("test advance should bind: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let block = storage.block_pair();
+    let ninep = storage.ninep_pair();
+    let (teardown_sender, teardown_receiver) = std::sync::mpsc::channel();
+    std::mem::forget(teardown_receiver);
+    let state = LiveVcpuTimeCallbackState::new(
+        poll_icount_raw,
+        crate::runtime::live_callbacks::test_support::test_force_vcpu_exit,
+        crate::runtime::live_callbacks::test_support::test_idle_wake_wait(),
+        crate::runtime::live_callbacks::test_support::test_request_vmstop,
+        crate::runtime::live_callbacks::test_support::test_preemption_injector(),
+        1,
+        0,
+        deadline,
+        advance,
+        crate::runtime::live_callbacks::test_support::test_virtual_timer_witness(),
+        Box::new(crate::runtime::live_callbacks::TestFaultCommandBridge::empty()),
+        &header,
+        &slot,
+        Arc::new(LiveCallbackQuiescence::new()),
+        LiveRuntimeTeardownRouter::new(teardown_sender),
+    )
+    .and_then(|state| state.attach_devices(0, block, ninep, 1, storage.accelerator_rings()))
+    .unwrap_or_else(|error| panic!("test live state should attach devices: {error}"));
+    state
+        .try_halted_vcpus()
+        .unwrap_or_else(|error| panic!("halt tracker should be free: {error}"))
+        .mark_halted(0)
+        .unwrap_or_else(|error| panic!("vCPU 0 should halt: {error}"));
+
+    // Submit req0 (D1 = 3_000) and req1 (D2 = 10_000).
+    state
+        .block_submit(0, 0, 0, 0, None, 4)
+        .unwrap_or_else(|error| panic!("request 0 should submit: {error}"));
+    state
+        .on_block_wait(0)
+        .unwrap_or_else(|error| panic!("request 0 initial wait should defer: {error}"));
+    state
+        .block_submit(0, 1, 0, 4096, None, 4)
+        .unwrap_or_else(|error| panic!("request 1 should submit: {error}"));
+    state
+        .on_block_wait(1)
+        .unwrap_or_else(|error| panic!("request 1 initial wait should defer: {error}"));
+    let _req0 = storage
+        .block_out_header
+        .dequeue(&storage.block_out_entries)
+        .unwrap_or_else(|error| panic!("request 0 should dequeue: {error}"));
+    let _req1 = storage
+        .block_out_header
+        .dequeue(&storage.block_out_entries)
+        .unwrap_or_else(|error| panic!("request 1 should dequeue: {error}"));
+
+    // At D1, req0 completes directly on the first coroutine entered by
+    // `crucible_shmem_wake`, emptying the inbound ring while D2 is in the slot.
+    let d1: u64 = 3_000;
+    let d2: u64 = 10_000;
+    POLL_ICOUNT_RAW.set(d1 / crucible_qemu_shmem::TICKS_PER_INSTRUCTION);
+    state
+        .callback_current_icount()
+        .unwrap_or_else(|error| panic!("clock sample at D1 should publish: {error}"));
+    let resp0 = BlockResponse::new(BlockResponseStatus::Ok, 0, b"done".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("response 0 should encode: {error}"));
+    enqueue_response(
+        &storage.block_in_header,
+        &mut storage.block_in_entries,
+        d1,
+        SLOT_BLK_IO as u32,
+        0,
+        &resp0,
+    );
+    slot.store_device_completion_deadline_tick(d2);
+
+    let mut out0 = [0_u8; 4];
+    assert_eq!(
+        state
+            .block_poll(0, 0, &mut out0)
+            .unwrap_or_else(|error| panic!("request 0 should complete: {error}")),
+        4
+    );
+    assert_eq!(&out0, b"done");
+
+    // In the same `qemu_co_enter_all` pass (before RR fires `on_vcpu_resume`
+    // for req0's VirtIO IRQ), req1 calls `on_block_wait(1)` and MUST NOT arm D2.
+    state
+        .on_block_wait(1)
+        .unwrap_or_else(|error| panic!("sibling wait must defer after completion: {error}"));
+    assert!(!state.idle_advance_is_pending());
+    assert_eq!(POLL_LAST_ADVANCE.get(), -1);
+
+    // Once RR re-parks vCPU 0, req1's wake-driven wait arms D2 cleanly.
+    state
+        .try_halted_vcpus()
+        .unwrap_or_else(|error| panic!("halt tracker should be free: {error}"))
+        .mark_halted(0)
+        .unwrap_or_else(|error| panic!("vCPU 0 should re-park: {error}"));
+    state
+        .on_block_wait(1)
+        .unwrap_or_else(|error| panic!("sibling wait should arm D2 after RR re-park: {error}"));
+    assert!(state.idle_advance_is_pending());
+    assert_eq!(POLL_LAST_ADVANCE.get(), d2 as i64);
+
+    // Verify pre-yield `block_poll` defers even when a due zero-latency response
+    // is already sitting in the inbound ring, so multi-chunk coroutines always
+    // yield through `on_block_wait` before submitting a follow-up chunk ahead of
+    // batch siblings.
+    state
+        .complete_idle_advance(crate::TimeAdvanceCompletion::from_qemu(0, d2 as i64))
+        .unwrap_or_else(|error| panic!("idle advance to D2 should commit: {error}"));
+    state
+        .block_submit(0, 2, 0, 8192, None, 4)
+        .unwrap_or_else(|error| panic!("request 2 should submit: {error}"));
+    let _req2 = storage
+        .block_out_header
+        .dequeue(&storage.block_out_entries)
+        .unwrap_or_else(|error| panic!("request 2 should dequeue: {error}"));
+    let resp2 = BlockResponse::new(BlockResponseStatus::Ok, 2, b"sync".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("response 2 should encode: {error}"));
+    enqueue_response(
+        &storage.block_in_header,
+        &mut storage.block_in_entries,
+        d2,
+        SLOT_BLK_IO as u32,
+        2,
+        &resp2,
+    );
+    let mut out2 = [0_u8; 4];
+    assert_eq!(
+        state
+            .block_poll(0, 2, &mut out2)
+            .unwrap_or_else(|error| panic!("pre-yield poll must defer: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+    assert!(
+        state
+            .block_initial_wait_pending
+            .try_lock()
+            .unwrap_or_else(|error| panic!("initial-wait lock should be free: {error}"))
+            .contains(&2)
+    );
+    state
+        .on_block_wait(2)
+        .unwrap_or_else(|error| panic!("request 2 initial wait should clear marker: {error}"));
+    assert_eq!(
+        state
+            .block_poll(0, 2, &mut out2)
+            .unwrap_or_else(|error| panic!("post-yield poll should complete request 2: {error}")),
+        4
+    );
+    assert_eq!(&out2, b"sync");
+    assert!(
+        state
+            .block_initial_wait_pending
+            .lock()
+            .unwrap_or_else(|error| panic!("initial-wait lock should be free: {error}"))
+            .is_empty()
+    );
 }

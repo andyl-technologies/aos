@@ -53,6 +53,54 @@ fn assignment_host_watchdog_interrupts_the_same_execution_incarnation() {
 }
 
 #[test]
+fn origin_replay_and_fallback_contexts_derive_independent_cancellation_hooks() {
+    #[derive(Debug)]
+    struct FlagHook(Arc<AtomicBool>);
+
+    impl ExecutionCancellationHook for FlagHook {
+        fn signal(&self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let parent_fired = Arc::new(AtomicBool::new(false));
+    let replay_fired = Arc::new(AtomicBool::new(false));
+    let fallback_fired = Arc::new(AtomicBool::new(false));
+
+    let cancellation = ExecutionCancellation::default();
+    let context = AttemptExecutionContext::new(
+        AttemptResourceLimits::new(1, 1024, 2048, 2).expect("resources"),
+        ExecutionRetentionIntent::RetainOnFailure,
+        cancellation.clone(),
+        ExecutionCheckpointRequest::default(),
+        crucible_campaign::AttemptRetentionPolicyDisposition::Disabled,
+    );
+    let _parent_hook = context
+        .cancellation()
+        .register_hook(Arc::new(FlagHook(Arc::clone(&parent_fired))))
+        .expect("register parent hook");
+
+    let replay = context.for_origin_replay();
+    let fallback = context.for_absent_selected_source();
+
+    let _replay_hook = replay
+        .cancellation()
+        .register_hook(Arc::new(FlagHook(Arc::clone(&replay_fired))))
+        .expect("replay context must have an independent cancellation hook slot");
+    let _fallback_hook = fallback
+        .cancellation()
+        .register_hook(Arc::new(FlagHook(Arc::clone(&fallback_fired))))
+        .expect("fallback context must have an independent cancellation hook slot");
+
+    cancellation.cancel();
+    assert!(replay.cancellation().is_canceled());
+    assert!(fallback.cancellation().is_canceled());
+    assert!(parent_fired.load(Ordering::Acquire));
+    assert!(replay_fired.load(Ordering::Acquire));
+    assert!(fallback_fired.load(Ordering::Acquire));
+}
+
+#[test]
 fn completed_assignment_disarms_host_watchdog_before_deadline() {
     let cancellation = ExecutionCancellation::default();
     let mut watchdog = AssignmentHostWatchdogGuard::start(500, cancellation.clone())

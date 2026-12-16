@@ -124,7 +124,7 @@ pub(super) fn replay_to_savepoint(
     target: &str,
     artifact: &CliReproductionArtifact,
 ) -> Result<ReplayToSavepointReport, CliError> {
-    let savepoint = resolve_savepoint_ref("replay --to", Some(target))?;
+    let savepoint = resolve_savepoint_ref("replay --to", Some(target), cli.artifact_max_bytes()?)?;
     let evidence = match savepoint_evidence("replay --to", &savepoint, &default_run_store_root(cli))
     {
         Ok(evidence) => evidence,

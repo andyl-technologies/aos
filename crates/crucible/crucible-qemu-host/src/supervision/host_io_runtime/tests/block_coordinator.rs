@@ -287,11 +287,24 @@ fn advance_poll_wakes_parked_guest_while_pinned_block_io_awaits_deadline()
     wake_notifications.read_exact(&mut buf)?;
     assert_eq!(u64::from_ne_bytes(buf), 1);
 
-    plugin.node_slot(0)?.clear_device_io_active();
     plugin.node_slot(0)?.publish_reached_icount(10_000_000)?;
-    // Acknowledge the completed-quantum control boundary requested by the host
-    // after device work completed during the advance.
-    for _ in 0..200 {
+    // Drain the delivered block response from `pair.second`, clear
+    // `device_io_active`, and acknowledge the completed-quantum control
+    // boundary requested by the host after device work completed during the
+    // advance.
+    for _ in 0..500 {
+        {
+            let pair = plugin.node_directed_ring_pair_mut(
+                0,
+                0,
+                crucible_qemu_shmem::SLOT_BLK_IO as u32,
+                crucible_qemu_shmem::SLOT_BLK_IO as u32,
+                0,
+            )?;
+            if pair.second.header.dequeue(pair.second.entries)?.is_some() {
+                plugin.node_slot(0)?.clear_device_io_active();
+            }
+        }
         let snapshot = plugin.node_slot(0)?.snapshot();
         if snapshot.control_boundary_ack & 1 == 0 {
             plugin
@@ -306,5 +319,305 @@ fn advance_poll_wakes_parked_guest_while_pinned_block_io_awaits_deadline()
         .join()
         .map_err(|_panic| "advance poll thread panicked")??;
     assert_eq!(completed, QemuAsyncWaitOutcome::Completed);
+    Ok(())
+}
+
+struct BarrierTighteningBlockCoordinator {
+    entered_second_pass: std::sync::Arc<std::sync::Barrier>,
+    request_enqueued: std::sync::Arc<std::sync::Barrier>,
+    dequeued_and_tightened: std::sync::Arc<std::sync::Barrier>,
+    release_worker: std::sync::Arc<std::sync::Barrier>,
+    pass: usize,
+}
+
+impl QemuBlockFaultCoordinator for BarrierTighteningBlockCoordinator {
+    fn apply_boundary_actions(
+        &mut self,
+        _servicer: &mut QemuLiveBlockIoServicer,
+        _coordinate: crucible_engine::model::FaultCoordinate,
+        _evaluation_sequence: u64,
+        _actions: &[crucible_engine::model::ResolvedBindingAction],
+    ) -> Result<(), QemuAsyncDriverRuntimeError> {
+        Ok(())
+    }
+
+    fn service_block_io(
+        &mut self,
+        servicer: &mut QemuLiveBlockIoServicer,
+        guest_icount: u64,
+    ) -> Result<crate::QemuLiveBlockIoServiceStep, QemuAsyncDriverRuntimeError> {
+        self.pass += 1;
+        if self.pass == 2 {
+            // Wait for the guest to enqueue a tighter request after the owner's
+            // pre-dispatch pin already cached the looser deadline D2.
+            self.entered_second_pass.wait();
+            self.request_enqueued.wait();
+            let _ = servicer.pin_next_request_completion().map_err(|source| {
+                QemuAsyncDriverRuntimeError::new("barrier pin", source.to_string())
+            })?;
+            let intake = servicer.process_one_storage_request().map_err(|source| {
+                QemuAsyncDriverRuntimeError::new("barrier intake", source.to_string())
+            })?;
+            // Hold the worker in flight after dequeuing the tighter request
+            // (so the outbound ring is empty and the node slot holds D1) while
+            // the owner thread invokes `publish_device_completion_deadline`.
+            self.dequeued_and_tightened.wait();
+            self.release_worker.wait();
+            let delivery = servicer
+                .advance_storage_to(guest_icount)
+                .map_err(|source| {
+                    QemuAsyncDriverRuntimeError::new("barrier delivery", source.to_string())
+                })?;
+            return Ok(crate::QemuLiveBlockIoServiceStep {
+                processed: intake.processed,
+                write_frames_processed: intake.write_frames_processed,
+                delivered: delivery.delivered,
+                first_request_icount: intake.first_request_icount,
+                computed_completion_icount: intake.computed_completion_icount,
+                next_completion_icount: delivery.next_completion_icount,
+            });
+        }
+        servicer.service(guest_icount).map_err(|source| {
+            QemuAsyncDriverRuntimeError::new("barrier block coordinator", source.to_string())
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn publish_device_completion_deadline_preserves_tighter_worker_deadline_while_in_flight()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::AsFd;
+    use std::sync::{Arc, Barrier};
+
+    let (region, _unused_region, region_len) = private_region_pair()?;
+    let wake = tempfile::tempfile()?;
+    let mut plugin = crucible_qemu_shmem::mmap_setup_region(region.as_fd(), region_len)?;
+    let ceiling = authorize_advance_ceiling(0, 100_000_000, None)?;
+    plugin
+        .node_slot(0)?
+        .publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)?;
+    plugin.node_slot(0)?.publish_reached_icount(1_000)?;
+    plugin.node_slot(0)?.mark_device_io_active();
+
+    let latency = crucible_device::BlockLatency {
+        read_base_ns: 1_000,
+        write_base_ns: 1_000,
+        flush_ns: 1_000,
+        get_length_ns: 1_000,
+        per_byte_ns: 1,
+    };
+    let block = QemuLiveBlockIoServicer::from_shmem_fd_with_base_and_latency(
+        region.as_fd(),
+        region_len,
+        0,
+        crucible_device::BaseImage::new(vec![0_u8; 16 * 1024]),
+        latency,
+    )?;
+    let mut runtime =
+        QemuLiveHostIoRuntime::from_shmem_fd(region.as_fd(), wake.as_fd(), region_len, 0)?
+            .with_block_servicer(block, BlockIoDiagnostics::shared())?;
+
+    let entered_second_pass = Arc::new(Barrier::new(2));
+    let request_enqueued = Arc::new(Barrier::new(2));
+    let dequeued_and_tightened = Arc::new(Barrier::new(2));
+    let release_worker = Arc::new(Barrier::new(2));
+    runtime.install_block_fault_coordinator(Box::new(BarrierTighteningBlockCoordinator {
+        entered_second_pass: Arc::clone(&entered_second_pass),
+        request_enqueued: Arc::clone(&request_enqueued),
+        dequeued_and_tightened: Arc::clone(&dequeued_and_tightened),
+        release_worker: Arc::clone(&release_worker),
+        pass: 0,
+    }))?;
+
+    // Pass 1: admit a slower 4096B read so D2 is pinned in the servicer and
+    // cached in `block.worker.published_completion_deadline()`.
+    {
+        let payload = crucible_device::BlockRequest::read(1, 0, 4096).encode()?;
+        let frame = crucible_qemu_shmem::FrameEntry::new(1_000, 0, 1, &payload)?;
+        let pair = plugin.node_directed_ring_pair_mut(
+            0,
+            0,
+            crucible_qemu_shmem::SLOT_BLK_IO as u32,
+            crucible_qemu_shmem::SLOT_BLK_IO as u32,
+            0,
+        )?;
+        pair.first.header.enqueue(pair.first.entries, &frame)?;
+    }
+    let snapshot = runtime.region.node_slot(0)?.snapshot();
+    for _ in 0..200 {
+        if runtime.service_block_io(&snapshot)? {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let d2 = runtime
+        .region
+        .node_slot(0)?
+        .device_completion_deadline_tick();
+    assert!(d2 > 1_000);
+    assert_eq!(
+        runtime
+            .block
+            .as_ref()
+            .ok_or("block servicer should be present")?
+            .worker
+            .published_completion_deadline(),
+        Some(d2)
+    );
+
+    // Pass 2: dispatch a coordinated pass while the outbound ring is empty
+    // (caching D2 as the pre-dispatch deadline), then let a faster 512B read
+    // arrive and be dequeued by the in-flight worker at D1 < D2.
+    let _ = runtime.service_block_io(&snapshot)?;
+    assert!(
+        runtime
+            .block
+            .as_ref()
+            .ok_or("block servicer should be present")?
+            .worker
+            .work_in_flight()
+    );
+    entered_second_pass.wait();
+    {
+        let payload = crucible_device::BlockRequest::read(2, 0, 512).encode()?;
+        let frame = crucible_qemu_shmem::FrameEntry::new(1_000, 0, 2, &payload)?;
+        let pair = plugin.node_directed_ring_pair_mut(
+            0,
+            0,
+            crucible_qemu_shmem::SLOT_BLK_IO as u32,
+            crucible_qemu_shmem::SLOT_BLK_IO as u32,
+            0,
+        )?;
+        pair.first.header.enqueue(pair.first.entries, &frame)?;
+    }
+    request_enqueued.wait();
+    dequeued_and_tightened.wait();
+
+    // The outbound ring is now empty and the worker published D1 < D2 while
+    // `work_in_flight()` is still true and the owner cache still holds D2.
+    assert!(!runtime.block_outbound_has_unconsumed_frames()?);
+    let d1 = runtime
+        .region
+        .node_slot(0)?
+        .device_completion_deadline_tick();
+    assert!(d1 > 1_000 && d1 < d2, "expected D1 ({d1}) < D2 ({d2})");
+
+    // Reconciling deadlines while the worker is in flight must not overwrite D1
+    // back to the stale pre-dispatch D2.
+    runtime.publish_device_completion_deadline()?;
+    assert_eq!(
+        runtime
+            .region
+            .node_slot(0)?
+            .device_completion_deadline_tick(),
+        d1
+    );
+
+    release_worker.wait();
+    for _ in 0..200 {
+        if runtime.service_block_io(&snapshot)? {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    runtime.publish_device_completion_deadline()?;
+    assert_eq!(
+        runtime
+            .region
+            .node_slot(0)?
+            .device_completion_deadline_tick(),
+        d1
+    );
+    Ok(())
+}
+
+struct RecordingIcountBlockCoordinator {
+    observed_icounts: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+impl QemuBlockFaultCoordinator for RecordingIcountBlockCoordinator {
+    fn apply_boundary_actions(
+        &mut self,
+        _servicer: &mut QemuLiveBlockIoServicer,
+        _coordinate: crucible_engine::model::FaultCoordinate,
+        _evaluation_sequence: u64,
+        _actions: &[crucible_engine::model::ResolvedBindingAction],
+    ) -> Result<(), QemuAsyncDriverRuntimeError> {
+        Ok(())
+    }
+
+    fn service_block_io(
+        &mut self,
+        servicer: &mut QemuLiveBlockIoServicer,
+        guest_icount: u64,
+    ) -> Result<crate::QemuLiveBlockIoServiceStep, QemuAsyncDriverRuntimeError> {
+        if let Ok(mut guard) = self.observed_icounts.lock() {
+            guard.push(guest_icount);
+        }
+        servicer.service(guest_icount).map_err(|source| {
+            QemuAsyncDriverRuntimeError::new("recording block coordinator", source.to_string())
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_block_io_clamps_stale_snapshot_icount_up_to_pinned_request_icount()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::AsFd;
+    use std::sync::Arc;
+
+    let (region, _unused_region, region_len) = private_region_pair()?;
+    let wake = tempfile::tempfile()?;
+    let mut plugin = crucible_qemu_shmem::mmap_setup_region(region.as_fd(), region_len)?;
+    let ceiling = authorize_advance_ceiling(0, 10_000_000, None)?;
+    plugin
+        .node_slot(0)?
+        .publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)?;
+    // NodeSlot snapshot lags behind the submitted request's `request_icount`.
+    plugin.node_slot(0)?.publish_reached_icount(1_000)?;
+    let request_icount = 5_000_u64;
+    let payload = crucible_device::BlockRequest::read(1, 0, 512).encode()?;
+    let frame = crucible_qemu_shmem::FrameEntry::new(request_icount, 0, 1, &payload)?;
+    {
+        let pair = plugin.node_directed_ring_pair_mut(
+            0,
+            0,
+            crucible_qemu_shmem::SLOT_BLK_IO as u32,
+            crucible_qemu_shmem::SLOT_BLK_IO as u32,
+            0,
+        )?;
+        pair.first.header.enqueue(pair.first.entries, &frame)?;
+    }
+
+    let block = QemuLiveBlockIoServicer::from_shmem_fd(region.as_fd(), region_len, 0, 16 * 1024)?;
+    let observed_icounts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut runtime =
+        QemuLiveHostIoRuntime::from_shmem_fd(region.as_fd(), wake.as_fd(), region_len, 0)?
+            .with_block_servicer(block, BlockIoDiagnostics::shared())?;
+    runtime.install_block_fault_coordinator(Box::new(RecordingIcountBlockCoordinator {
+        observed_icounts: Arc::clone(&observed_icounts),
+    }))?;
+
+    let stale_snapshot = runtime.region.node_slot(0)?.snapshot();
+    assert_eq!(stale_snapshot.current_icount, 1_000);
+    let mut progressed = false;
+    for _ in 0..200 {
+        if runtime.service_block_io(&stale_snapshot)? {
+            progressed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        progressed,
+        "pinned request should be serviced on first clamped pass"
+    );
+    let recorded = observed_icounts
+        .lock()
+        .map_err(|_| "observed_icounts mutex poisoned")?
+        .clone();
+    assert_eq!(recorded, vec![request_icount]);
     Ok(())
 }

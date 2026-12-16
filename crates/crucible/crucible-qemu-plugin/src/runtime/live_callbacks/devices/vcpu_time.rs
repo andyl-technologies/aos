@@ -84,6 +84,7 @@ impl LiveVcpuTimeCallbackState {
                 len,
             )
             .map_err(LiveVcpuTimeCallbackError::live_device)?;
+        self.record_block_initial_wait(request_id)?;
         // The submit callback has release-published `device_io_active` and the
         // request frame. Leave the active TCG reservation now so the sim loop
         // re-reads max-advance and freezes at this exact request boundary until
@@ -98,7 +99,13 @@ impl LiveVcpuTimeCallbackState {
         request_id: u32,
         output: &mut [u8],
     ) -> Result<i64, LiveVcpuTimeCallbackError> {
-        if self.idle_advance_is_pending() {
+        // Defer the synchronous pre-yield poll right after `block_submit` even
+        // when the host has already published a zero-latency response into the
+        // inbound ring. Completing before the coroutine yields would let a
+        // multi-chunk transfer (`crucible_shmem_co_preadv`/`pwritev`) submit
+        // its next chunk ahead of sibling coroutines in the same guest batch,
+        // making ring submission order depend on host response latency.
+        if self.idle_advance_is_pending() || self.has_block_initial_wait_pending(request_id)? {
             return Ok(QEMU_PLUGIN_BLOCK_POLL_PENDING);
         }
         let current_icount = self.callback_current_icount()?;
@@ -106,6 +113,9 @@ impl LiveVcpuTimeCallbackState {
             .lock_devices()?
             .poll_block(self.slot.get(), current_icount, epoch, request_id, output)
             .map_err(LiveVcpuTimeCallbackError::live_device)?;
+        if result != QEMU_PLUGIN_BLOCK_POLL_PENDING {
+            self.mark_halted_vcpus_dispatchable_after_device_completion()?;
+        }
         self.publish_device_completion_pause_if_quiesced("block-poll")?;
         Ok(result)
     }
@@ -148,7 +158,8 @@ impl LiveVcpuTimeCallbackState {
     ) -> Result<(), LiveVcpuTimeCallbackError> {
         self.lock_devices()?
             .restore_block_transport(encoded, qemu_epoch, qemu_next_request_id)
-            .map_err(LiveVcpuTimeCallbackError::live_device)
+            .map_err(LiveVcpuTimeCallbackError::live_device)?;
+        self.clear_all_block_initial_waits()
     }
 
     pub(in crate::runtime::live_callbacks) fn restore_ninep_continuation(
@@ -202,6 +213,9 @@ impl LiveVcpuTimeCallbackState {
             .lock_devices()?
             .poll_ninep(self.slot.get(), current_icount, request_id, output)
             .map_err(LiveVcpuTimeCallbackError::live_device)?;
+        if result != QEMU_PLUGIN_NINEP_POLL_PENDING {
+            self.mark_halted_vcpus_dispatchable_after_device_completion()?;
+        }
         self.publish_device_completion_pause_if_quiesced("ninep-poll")?;
         Ok(result)
     }
@@ -264,6 +278,9 @@ impl LiveVcpuTimeCallbackState {
             .lock_devices()?
             .poll_accelerator(self.slot.get(), sequence, output)
             .map_err(LiveVcpuTimeCallbackError::live_device)?;
+        if result.1 != QEMU_PLUGIN_ACCELERATOR_POLL_PENDING {
+            self.mark_halted_vcpus_dispatchable_after_device_completion()?;
+        }
         self.publish_device_completion_pause_if_quiesced("accelerator-poll")?;
         Ok(result)
     }

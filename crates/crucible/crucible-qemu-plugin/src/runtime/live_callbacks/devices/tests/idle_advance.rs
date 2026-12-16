@@ -106,6 +106,9 @@ fn live_block_event_poll_consumes_the_wake_during_idle_advance() {
     state
         .block_submit(0, 0, 0, 0, None, 0)
         .unwrap_or_else(|error| panic!("primary request should submit: {error}"));
+    state
+        .on_block_wait(0)
+        .unwrap_or_else(|error| panic!("primary request initial wait should defer: {error}"));
     let userdata = std::ptr::from_ref(&state).cast_mut().cast::<c_void>();
     assert_eq!(
         crucible_qemu_plugin_live_block_transport_save_cb(std::ptr::null_mut(), 0, userdata,),

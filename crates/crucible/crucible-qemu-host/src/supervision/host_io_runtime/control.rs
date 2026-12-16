@@ -423,15 +423,19 @@ impl QemuLiveHostIoRuntime {
                 .as_ref()
                 .is_some_and(|block| block.worker.work_in_flight());
             let block_unpinned = block_in_flight || self.block_outbound_has_unconsumed_frames()?;
-            let device_completion_deadline = if block_unpinned {
+            let slot_deadline = self
+                .region
+                .node_slot(self.vm_slot)
+                .map_err(map_slot_error)?
+                .device_completion_deadline_tick();
+            let block_inbound_unconsumed = self.block_inbound_has_unconsumed_frames()?;
+            let device_completion_deadline = if block_unpinned || block_inbound_unconsumed {
                 0
             } else {
-                self.region
-                    .node_slot(self.vm_slot)
-                    .map_err(map_slot_error)?
-                    .device_completion_deadline_tick()
+                slot_deadline
             };
             if !block_unpinned
+                && !block_inbound_unconsumed
                 && completed_quantum_clamp_is_settled_with_device_deadline(
                     boundary_acknowledged,
                     boundary_exactly_acknowledged,
@@ -466,7 +470,11 @@ impl QemuLiveHostIoRuntime {
                 }),
                 remaining,
             );
-            self.wait_for_node_publication(publication_signal, remaining);
+            if self.wait_for_node_publication(publication_signal, remaining)
+                && block_inbound_unconsumed
+            {
+                self.write_wake_doorbell()?;
+            }
         }
 
         let fault_command_indices = match self.region.fault_command_transport_mut(self.vm_slot) {

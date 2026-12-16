@@ -120,6 +120,7 @@ impl TriageInvocationPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DebugInvocationPlan {
+    pub(super) store_root: PathBuf,
     pub(super) artifact_dir: PathBuf,
     pub(super) campaign_deployment: Option<PathBuf>,
     pub(super) target: DebugPlanTarget,
@@ -142,6 +143,7 @@ pub(super) struct DebugInvocationPlan {
     pub(super) non_canonical_branch_label: Option<String>,
     pub(crate) formal_oracle: FormalOracleArgs,
     pub(crate) guest_assets: GuestAssetOverrides,
+    pub(super) max_artifact_bytes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

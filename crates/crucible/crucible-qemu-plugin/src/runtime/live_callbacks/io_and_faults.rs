@@ -108,6 +108,87 @@ impl LiveVcpuTimeCallbackState {
             .map_err(|source| LiveVcpuTimeCallbackError::VcpuHaltTracking { source })
     }
 
+    /// Marks every halted vCPU dispatchable after a main-loop device completion.
+    ///
+    /// Completing a block, 9p, or accelerator request on QEMU's main loop can
+    /// raise a VirtIO IRQ for a halted vCPU while the main loop still holds the
+    /// BQL, before the RR thread can fire `on_vcpu_resume`. Marking halted
+    /// vCPUs dispatchable keeps sibling coroutines (in the same wake pass or a
+    /// racing wake before RR acquires the BQL) from arming an idle advance past
+    /// the completion coordinate. Once RR runs its next halt-callback sync, any
+    /// woken vCPU fires `on_vcpu_resume`, while any still-halted vCPU fires
+    /// `on_vcpu_idle` (which clears `dispatchable` via `mark_halted`) and plans
+    /// the next wake cleanly.
+    pub(super) fn mark_halted_vcpus_dispatchable_after_device_completion(
+        &self,
+    ) -> Result<(), LiveVcpuTimeCallbackError> {
+        let mut halted_vcpus = self.try_halted_vcpus()?;
+        for vcpu_index in 0..self.vcpu_count {
+            halted_vcpus
+                .mark_dispatchable(vcpu_index)
+                .map_err(|source| LiveVcpuTimeCallbackError::VcpuHaltTracking { source })?;
+        }
+        // Release the one-shot all-halted edge so that if the completion did
+        // not raise a wake IRQ (e.g. an intermediate chunk of a multi-chunk
+        // block transfer), the RR thread's next `on_vcpu_idle` re-arms from
+        // the updated device deadline instead of exiting on a stale edge while
+        // `on_block_wait` deferred behind `dispatchable`.
+        self.all_halted_idle_handled.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn record_block_initial_wait(
+        &self,
+        request_id: u32,
+    ) -> Result<(), LiveVcpuTimeCallbackError> {
+        let mut pending = self.try_block_initial_wait_pending()?;
+        pending.insert(request_id);
+        Ok(())
+    }
+
+    pub(super) fn has_block_initial_wait_pending(
+        &self,
+        request_id: u32,
+    ) -> Result<bool, LiveVcpuTimeCallbackError> {
+        let pending = self.try_block_initial_wait_pending()?;
+        Ok(pending.contains(&request_id))
+    }
+
+    pub(super) fn clear_all_block_initial_waits(&self) -> Result<(), LiveVcpuTimeCallbackError> {
+        let mut pending = self.try_block_initial_wait_pending()?;
+        pending.clear();
+        Ok(())
+    }
+
+    fn consume_block_initial_wait(
+        &self,
+        request_id: u32,
+    ) -> Result<bool, LiveVcpuTimeCallbackError> {
+        match self.block_initial_wait_pending.try_lock() {
+            Ok(mut pending) => Ok(pending.remove(&request_id)),
+            // Conservative retry if the initial-wait set is transiently borrowed.
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Poisoned(_error)) => {
+                Err(LiveVcpuTimeCallbackError::CallbackStatePoisoned)
+            }
+        }
+    }
+
+    fn try_block_initial_wait_pending(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, std::collections::BTreeSet<u32>>, LiveVcpuTimeCallbackError>
+    {
+        match self.block_initial_wait_pending.try_lock() {
+            Ok(pending) => Ok(pending),
+            Err(TryLockError::WouldBlock) => Err(LiveVcpuTimeCallbackError::live_device(
+                LiveDeviceCallbackError::CallbackReentered,
+            )),
+            Err(TryLockError::Poisoned(_error)) => {
+                Err(LiveVcpuTimeCallbackError::CallbackStatePoisoned)
+            }
+        }
+    }
+
     /// Reports whether every vCPU is halted and parked, so an idle jump may move time.
     ///
     /// Both the initial async `virtio-blk` coroutine entry on the RR thread
@@ -127,7 +208,16 @@ impl LiveVcpuTimeCallbackState {
         }
     }
 
-    pub(super) fn on_block_wait(&self, _request_id: u32) -> Result<(), LiveVcpuTimeCallbackError> {
+    pub(super) fn on_block_wait(&self, request_id: u32) -> Result<(), LiveVcpuTimeCallbackError> {
+        // Consume the post-submit initial-wait marker unconditionally before
+        // other early returns so only the synchronous wait right after
+        // `block_submit` is deferred. Once QEMU's submission loop yields to the
+        // main loop, the host's wake doorbell (guaranteed whenever the host pops
+        // a submitted request from `block_outbound_ring`) re-enters this
+        // coroutine with the full batch's minimum completion deadline visible.
+        if self.consume_block_initial_wait(request_id)? {
+            return Ok(());
+        }
         if self.idle_advance_is_pending() || self.has_unconsumed_network_output_stop()? {
             return Ok(());
         }
