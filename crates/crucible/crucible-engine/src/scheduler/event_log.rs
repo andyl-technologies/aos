@@ -12,6 +12,8 @@ mod projections;
 mod quantum_loop;
 mod store;
 
+#[cfg(test)]
+pub(super) use backend_loop::sort_pending_observations;
 pub use backend_loop::{
     BackendNetworkOutputInterceptor, BackendNetworkSettlement, BackendQuantumLoop,
     FailedCapNegotiation, FailedDispatchResolution, FailedInputResolution, HeldHostStopKind,

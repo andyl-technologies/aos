@@ -638,6 +638,8 @@ in
               void *opaque;
               struct {
                   uint32_t request_alignment;
+                  uint32_t max_transfer;
+                  uint32_t opt_transfer;
               } bl;
               char exact_filename[128];
           } BlockDriverState;
@@ -660,6 +662,7 @@ in
               int (*bdrv_co_flush_to_disk)(BlockDriverState *bs);
               int (*bdrv_co_pdiscard)(BlockDriverState *bs, int64_t offset,
                                       int64_t bytes);
+              void (*bdrv_refresh_limits)(BlockDriverState *bs, Error **errp);
               void (*bdrv_refresh_filename)(BlockDriverState *bs);
               bool (*bdrv_guest_completion_dropped)(BlockDriverState *bs,
                                                      int error);

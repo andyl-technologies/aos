@@ -453,11 +453,11 @@ fn offline_assertion_checker_defers_incomplete_atomic_observation_segment() {
     online_evaluator.observe_prefix(&first, &mut oracle);
     let online = online_evaluator.finalize_prefix(&terminal, &mut oracle);
 
+    // The deferred observation at t=5 becomes visible at the closing atomic
+    // boundary t=10 and satisfies the Sometimes assertion in both online and
+    // offline checking rather than being silently dropped.
     assert_eq!(offline, online);
-    assert!(matches!(
-        offline.verdict(),
-        AssertionRunVerdict::Failed { .. }
-    ));
+    assert_eq!(offline.verdict(), &AssertionRunVerdict::Passed);
     assert!(terminal.observable_events().contains(&observation));
 }
 

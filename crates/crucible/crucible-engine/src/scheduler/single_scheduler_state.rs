@@ -168,6 +168,7 @@ impl SingleScheduler {
             timeline,
             quantum_budget: scenario.quantum_budget,
             time_limit: scenario.time_limit,
+            max_quantum_ticks: None,
             branch_frontier_cap: None,
             attempt_stop_frontier_cap: None,
             rendezvous: scenario.rendezvous,
@@ -423,6 +424,30 @@ impl SingleScheduler {
         &self.configuration
     }
 
+    /// Sets or clears the deterministic per-RUN virtual-time step cap.
+    ///
+    /// When `Some(step)` with `step > 0`, each individual node RUN is capped at
+    /// `current_time + step` without lowering `time_limit` or prematurely
+    /// parking the node `Idle`. `None` or `Some(0)` disables the cap.
+    #[must_use]
+    pub fn with_max_quantum_ticks(mut self, max_quantum_ticks: Option<u64>) -> Self {
+        self.set_max_quantum_ticks(max_quantum_ticks);
+        self
+    }
+
+    /// Replaces or clears the deterministic per-RUN virtual-time step cap.
+    ///
+    /// `None` or `Some(0)` disables the cap.
+    pub fn set_max_quantum_ticks(&mut self, max_quantum_ticks: Option<u64>) {
+        self.max_quantum_ticks = max_quantum_ticks.filter(|step| *step > 0);
+    }
+
+    /// Returns the active deterministic per-RUN virtual-time step cap, if set.
+    #[must_use]
+    pub const fn max_quantum_ticks(&self) -> Option<u64> {
+        self.max_quantum_ticks
+    }
+
     /// Replaces the exact global wakeup requested by signal-driven bindings.
     ///
     /// The wakeup is folded into every live node's effective exact horizon so
@@ -546,6 +571,31 @@ impl SingleScheduler {
             .or_default()
             .push(sub_node);
         self
+    }
+
+    /// Projects a resolved World network delivery into host-observed trigger input.
+    ///
+    /// Routing resolved deliveries through the frontier-gated observation queue
+    /// keeps black-box timestamps bounded by the conservative frontier, so a
+    /// leading node's `BackendInput` cannot commit ahead of earlier buffered
+    /// observations from lagging siblings.
+    pub(super) fn resolved_network_observation(
+        &self,
+        event: &ScheduledEvent,
+    ) -> Option<ObservableEvent> {
+        let ScheduledEventPayload::BackendInput(input) = &event.payload else {
+            return None;
+        };
+        let link = self
+            .world_network_links
+            .values()
+            .find(|runtime| &runtime.scheduler_node == event.key.producer())
+            .map(|runtime| runtime.canonical_id.clone())?;
+        Some(ObservableEvent::network_delivered(
+            event.key.virtual_time(),
+            Some(link),
+            input.payload.clone(),
+        ))
     }
 
     /// Projects a resolved World I/O delivery into host-observed trigger input.

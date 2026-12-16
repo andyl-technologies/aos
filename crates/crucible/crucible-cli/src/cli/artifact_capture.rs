@@ -51,6 +51,8 @@ pub(crate) struct LiveQemuArtifactRecipe<'a> {
     pub(crate) max_virtual_time_ticks: Option<u64>,
     /// Optional quantum ceiling used by the producer.
     pub(crate) max_quanta: Option<u64>,
+    /// Optional deterministic per-RUN virtual-time step cap used by the producer.
+    pub(crate) max_quantum_ticks: Option<u64>,
     /// Whether the run collected coverage observations.
     pub(crate) coverage: bool,
     /// Batch or interactive producer execution mode.
@@ -166,8 +168,12 @@ pub(crate) fn live_qemu_artifact_evidence_from_run(
         budget_timed_out: report.budget_timed_out,
         max_virtual_time_ticks: recipe.max_virtual_time_ticks,
         max_quanta: recipe.max_quanta,
-        run_ceiling_ticks: Some(scenario_run_ceiling_ticks(scenario)),
-        lifecycle_quantum_budget: Some(PRODUCTION_CLI_QUANTUM_BUDGET),
+        run_ceiling_ticks: Some(resolved_run_ceiling_ticks(
+            scenario,
+            recipe.max_virtual_time_ticks,
+        )),
+        lifecycle_quantum_budget: Some(resolved_quantum_budget(recipe.max_quanta)),
+        max_quantum_ticks: recipe.max_quantum_ticks,
         coverage: recipe.coverage,
         fingerprint_scope,
         branch: recipe.branch,
@@ -695,6 +701,7 @@ pub(crate) fn run_reproduction_artifact_bytes(
                 terminal_condition: run_plan.terminal_condition,
                 max_virtual_time_ticks: run_plan.max_virtual_time_ticks,
                 max_quanta: run_plan.max_quanta,
+                max_quantum_ticks: Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS),
                 coverage: false,
                 execution_mode: run_plan.execution_mode,
                 startup_commands: &run_plan.startup_commands,
@@ -750,6 +757,7 @@ pub(crate) fn live_finding_reproduction_artifact_bytes(
             terminal_condition: run_plan.terminal_condition,
             max_virtual_time_ticks: run_plan.max_virtual_time_ticks,
             max_quanta: run_plan.max_quanta,
+            max_quantum_ticks: Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS),
             coverage: true,
             execution_mode: run_plan.execution_mode,
             startup_commands: &run_plan.startup_commands,

@@ -140,6 +140,13 @@ pub(in crate::trigger) mod condition_evaluator_sealed {
             }
         }
 
+        pub(in crate::trigger) fn get(self, index: usize) -> Option<&'log T> {
+            match self.0 {
+                ObservedCollectionInner::Slice(slice) => slice.get(index),
+                ObservedCollectionInner::Chunked(chunked) => chunked.get(index),
+            }
+        }
+
         pub(in crate::trigger) fn iter(self) -> crate::chunked_vec::ChunkedVecIter<'log, T> {
             match self.0 {
                 ObservedCollectionInner::Slice(slice) => {
@@ -214,6 +221,36 @@ pub(in crate::trigger) mod condition_evaluator_sealed {
         fn observable_events_at_start(&self, at: super::VirtualTime) -> usize {
             let _ = at;
             0
+        }
+
+        /// Returns whether the observable event at `index` was committed in a
+        /// deferred atomic batch behind a higher-timestamp entry.
+        fn observable_event_is_deferred(&self, index: usize) -> bool {
+            let _ = index;
+            false
+        }
+
+        /// Returns the inclusive starting index from which deferred observable
+        /// events are active at this evaluation point, or `None` when none are.
+        fn active_deferred_observable_start(&self) -> Option<usize> {
+            None
+        }
+
+        /// Returns the prefix cursor snapshot for this evaluation input, if any.
+        fn observable_prefix_cursor(&self) -> Option<super::ObservablePrefixCursor> {
+            None
+        }
+
+        /// Returns the canonical content hash of the scheduler entry at `index`,
+        /// if this evaluator carries a checked prefix history.
+        fn scheduler_entry_hash_at(&self, index: usize) -> Option<super::ContentHash> {
+            let _ = index;
+            None
+        }
+
+        /// Returns the highest deferred observable index in this prefix, if any.
+        fn last_deferred_observable_index(&self) -> Option<usize> {
+            None
         }
     }
 }

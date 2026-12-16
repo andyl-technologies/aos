@@ -338,6 +338,7 @@ pub(in crate::trigger) fn observe_host_assertion_state<O>(
     white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
     code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
     mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
+    active_deferred_start: Option<usize>,
     formal_sink: &crate::formal_trace::FormalSinkSlot,
 ) -> Option<HostAssertionOutcome>
 where
@@ -352,6 +353,7 @@ where
         code_points,
         mem_places,
         scheduler_quiescence: None,
+        active_deferred_start,
     };
     let at = prefix.point().at();
     let property = state.assertion.property.clone();
@@ -636,6 +638,8 @@ where
         code_points,
         mem_places,
         scheduler_quiescence: None,
+        active_deferred_start: prefix
+            .active_deferred_start_from(prefix.default_active_deferred_start()),
     };
     let at = prefix.point().at();
     state.set_lifecycle(PropertyLifecycleState::Failing, at.ticks, formal_sink);

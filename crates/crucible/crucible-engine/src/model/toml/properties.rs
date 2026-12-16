@@ -6,7 +6,7 @@ pub(in crate::model) fn properties_to_toml(
     properties: &Properties,
 ) -> Result<PropertiesToml, EngineError> {
     Ok(PropertiesToml {
-        id: format_content_hash_ref(properties.content_hash()),
+        id: Some(format_content_hash_ref(properties.content_hash())),
         assertion: properties
             .assertions()
             .iter()
@@ -39,7 +39,23 @@ pub(in crate::model) fn properties_from_toml_with_plan(
 pub(in crate::model) fn properties_assertions_from_toml(
     toml: PropertiesToml,
 ) -> Result<(ContentHash, Vec<AssertionDef>), EngineError> {
-    let id = parse_content_hash_ref("properties.id", &toml.id)?;
+    let id = require_toml_id("properties.id", toml.id.as_deref())?;
+    let assertions = toml
+        .assertion
+        .into_iter()
+        .map(assertion_from_toml)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((id, assertions))
+}
+
+pub(in crate::model) fn properties_assertions_from_toml_with_policy(
+    toml: PropertiesToml,
+    policy: TomlIdPolicy,
+) -> Result<(Option<ContentHash>, Vec<AssertionDef>), EngineError> {
+    let id = match policy {
+        TomlIdPolicy::VerifyExact => Some(require_toml_id("properties.id", toml.id.as_deref())?),
+        TomlIdPolicy::Recompute => None,
+    };
     let assertions = toml
         .assertion
         .into_iter()

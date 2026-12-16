@@ -296,6 +296,9 @@ pub(super) fn lifecycle_config(
     if let Some(interval) = recipe.rendezvous_interval_ticks {
         config = config.with_rendezvous_interval_ticks(interval);
     }
+    if let Some(step) = recipe.max_quantum_ticks {
+        config = config.with_max_quantum_ticks(step);
+    }
     if recipe.coverage {
         config = crucible_daemon::with_production_qemu_coverage(config, true);
     }

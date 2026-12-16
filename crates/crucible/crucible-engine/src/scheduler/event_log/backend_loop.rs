@@ -184,6 +184,40 @@ fn observation_kind(payload: &ObservableEventPayload) -> &'static str {
     }
 }
 
+fn observation_kind_rank(payload: &ObservableEventPayload) -> u8 {
+    match payload {
+        ObservableEventPayload::NetworkDelivered { .. } => 0,
+        ObservableEventPayload::ConsoleOutput { .. } => 1,
+        ObservableEventPayload::CoverageBlock { .. } => 2,
+        ObservableEventPayload::CoverageMarker { .. } => 3,
+        ObservableEventPayload::AssertionProximity { .. } => 4,
+        ObservableEventPayload::MemorySample { .. } => 5,
+        ObservableEventPayload::IoCompletion { .. } => 6,
+        ObservableEventPayload::NodeState { .. } => 7,
+        ObservableEventPayload::AssertionStateChanged { .. } => 8,
+        ObservableEventPayload::AssertionEvaluated { .. } => 9,
+        ObservableEventPayload::GuestMarker { .. } => 10,
+        ObservableEventPayload::GuestMeasurement { .. } => 11,
+        ObservableEventPayload::GuestSemanticMarker { .. } => 12,
+        ObservableEventPayload::GuestAssertionMarker { .. } => 13,
+    }
+}
+
+/// Orders pending observations canonically by timestamp, payload kind, and node.
+///
+/// Uses a stable sort so observations with identical `(at, kind, node)` keep
+/// their within-node emission order (for example sequential console chunks).
+pub(in crate::scheduler) fn sort_pending_observations(observations: &mut [ObservableEvent]) {
+    observations.sort_by(|left, right| {
+        left.at()
+            .cmp(&right.at())
+            .then_with(|| {
+                observation_kind_rank(left.payload()).cmp(&observation_kind_rank(right.payload()))
+            })
+            .then_with(|| left.backend_node().cmp(&right.backend_node()))
+    });
+}
+
 fn normalize_backend_observations(
     loop_impl: &impl QuantumLoop,
     events: Vec<ObservableEvent>,

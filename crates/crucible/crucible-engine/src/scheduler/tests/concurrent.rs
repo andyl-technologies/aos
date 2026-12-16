@@ -13,6 +13,9 @@ mod held_stop;
 #[path = "concurrent/control_v3.rs"]
 mod control_v3;
 
+#[path = "concurrent/observation_order.rs"]
+mod observation_order;
+
 struct TestConcurrentBackend {
     inner: MockSimulationBackend,
     control_v3: bool,

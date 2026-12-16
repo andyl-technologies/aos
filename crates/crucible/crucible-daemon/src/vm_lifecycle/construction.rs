@@ -153,24 +153,26 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
         },
     };
 
-    if let Some(checkpoint) = &restore_checkpoint
-        && let Err(error) = checkpoint.assertion_state.restore_into(
-            &mut lifecycle.arena.assertion_evaluator,
-            lifecycle
-                .authority
-                .inner
-                .loop_impl()
-                .condition_event_log_prefix(),
-        )
-    {
-        let cleanup = QuantumLoop::shutdown(&mut lifecycle);
-        return Err(loop_factory_error(format!(
-            "restore host assertion continuation: {error}; lifecycle cleanup: {}",
-            cleanup.map_or_else(
-                |failure| failure.to_string(),
-                |_: Vec<_>| String::from("reaped and released")
-            )
-        )));
+    if let Some(checkpoint) = &restore_checkpoint {
+        let prefix = lifecycle
+            .authority
+            .inner
+            .loop_impl()
+            .condition_event_log_prefix();
+        if let Err(error) = checkpoint
+            .assertion_state
+            .restore_into(&mut lifecycle.arena.assertion_evaluator, prefix)
+        {
+            let cleanup = QuantumLoop::shutdown(&mut lifecycle);
+            return Err(loop_factory_error(format!(
+                "restore host assertion continuation: {error}; lifecycle cleanup: {}",
+                cleanup.map_or_else(
+                    |failure| failure.to_string(),
+                    |_: Vec<_>| String::from("reaped and released")
+                )
+            )));
+        }
+        lifecycle.arena.trigger_state.sync_observed_prefix(prefix);
     }
     if let Err(error) = lifecycle.capture_debug_runtime_evidence() {
         let cleanup = QuantumLoop::shutdown(&mut lifecycle);

@@ -23,7 +23,10 @@ pub fn production_vm_search_frontier(
     if source.world().vm_nodes().is_empty() {
         return Err(loop_factory_error("scenario World has no VM nodes"));
     }
-    if config.run_ceiling_ticks == 0 || config.quantum_budget == 0 {
+    if config.run_ceiling_ticks == 0
+        || config.quantum_budget == 0
+        || config.max_quantum_ticks == Some(0)
+    {
         return Err(loop_factory_error(
             "production QEMU lifecycle bounds must be nonzero",
         ));
@@ -46,6 +49,7 @@ pub fn production_vm_search_frontier(
             .map_err(|error| loop_factory_error(format!("configure QEMU rendezvous: {error}")))?;
     }
     let scheduler = SingleScheduler::new(runtime_scenario)
-        .map_err(|error| loop_factory_error(format!("construct QEMU scheduler: {error}")))?;
+        .map_err(|error| loop_factory_error(format!("construct QEMU scheduler: {error}")))?
+        .with_max_quantum_ticks(config.max_quantum_ticks());
     Ok(scheduler.materialized_scheduler_state().search_frontier)
 }

@@ -179,6 +179,76 @@ impl ObservableTimeTailIndex {
     }
 }
 
+/// Non-serialized cursor recording how many leading entries and observable
+/// events in a growing [`ConditionEventLogPrefix`] have already been observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservablePrefixCursor {
+    pub(in crate::trigger) base_sequence: u64,
+    pub(in crate::trigger) scheduler_len: usize,
+    pub(in crate::trigger) observable_len: usize,
+    pub(in crate::trigger) first_entry_hash: Option<ContentHash>,
+    pub(in crate::trigger) last_entry_hash: Option<ContentHash>,
+}
+
+impl ObservablePrefixCursor {
+    pub(in crate::trigger) fn from_prefix(prefix: &ConditionEventLogPrefix) -> Self {
+        let scheduler_len = prefix.scheduler_entries_len();
+        let first_entry_hash = prefix.scheduler_entry_hash_at(0);
+        let last_entry_hash = scheduler_len
+            .checked_sub(1)
+            .and_then(|last| prefix.scheduler_entry_hash_at(last));
+        Self {
+            base_sequence: prefix.base_sequence,
+            scheduler_len,
+            observable_len: prefix.observable_events_len(),
+            first_entry_hash,
+            last_entry_hash,
+        }
+    }
+
+    pub(in crate::trigger) fn start_index_for(self, prefix: &ConditionEventLogPrefix) -> usize {
+        self.extension_start_index_for(prefix).unwrap_or(0)
+    }
+
+    pub(in crate::trigger) fn extension_start_index_for(
+        self,
+        prefix: &ConditionEventLogPrefix,
+    ) -> Option<usize> {
+        self.extension_start_index_for_lookup(
+            prefix.base_sequence,
+            prefix.scheduler_entries_len(),
+            prefix.observable_events_len(),
+            |index| prefix.scheduler_entry_hash_at(index),
+        )
+    }
+
+    pub(in crate::trigger) fn extension_start_index_for_lookup(
+        self,
+        base_sequence: u64,
+        scheduler_len: usize,
+        observable_len: usize,
+        entry_hash_at: impl Fn(usize) -> Option<ContentHash>,
+    ) -> Option<usize> {
+        if self.base_sequence != base_sequence
+            || self.scheduler_len > scheduler_len
+            || self.observable_len > observable_len
+        {
+            return None;
+        }
+        if self.scheduler_len == 0 {
+            return Some(0);
+        }
+        let first_matches = entry_hash_at(0) == self.first_entry_hash;
+        let last_matches =
+            self.scheduler_len.checked_sub(1).and_then(entry_hash_at) == self.last_entry_hash;
+        if first_matches && last_matches {
+            Some(self.observable_len)
+        } else {
+            None
+        }
+    }
+}
+
 /// Observable event-log prefix visible at one deterministic evaluation point.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConditionEventLogPrefix {
@@ -189,7 +259,12 @@ pub struct ConditionEventLogPrefix {
     pub(in crate::trigger) scheduler_entries:
         crate::chunked_vec::ChunkedVec<SchedulerEventLogEntry, 64>,
     pub(super) last_black_box_observation: Option<(u64, VirtualTime)>,
+    pub(super) max_entry_ticks: u64,
     pub(in crate::trigger) observable_events: crate::chunked_vec::ChunkedVec<ObservableEvent, 128>,
+    pub(in crate::trigger) deferred_observable_indices:
+        Option<crate::chunked_vec::ChunkedVec<usize, 64>>,
+    pub(super) open_batch_observable_start: usize,
+    pub(super) trailing_batch_observable_start: usize,
     pub(in crate::trigger) observable_tail_index: ObservableTimeTailIndex,
     pub(in crate::trigger) black_box_observation_kinds: BTreeSet<BlackBoxObservationKind>,
     pub(in crate::trigger) event_firings: std::sync::Arc<BTreeMap<EventId, VirtualTime>>,
@@ -209,7 +284,11 @@ impl ConditionEventLogPrefix {
             prefix_offsets: BTreeMap::new(),
             scheduler_entries: crate::chunked_vec::ChunkedVec::new(),
             last_black_box_observation: None,
+            max_entry_ticks: 0,
             observable_events: crate::chunked_vec::ChunkedVec::new(),
+            deferred_observable_indices: None,
+            open_batch_observable_start: 0,
+            trailing_batch_observable_start: 0,
             observable_tail_index: ObservableTimeTailIndex::new(),
             black_box_observation_kinds: BTreeSet::new(),
             event_firings: std::sync::Arc::new(BTreeMap::new()),
@@ -435,6 +514,35 @@ impl ConditionEventLogPrefix {
             .map(SchedulerEventLogEntry::content_hash)
     }
 
+    /// Returns the starting observable index of the most recent batch of entries.
+    pub(in crate::trigger) fn default_active_deferred_start(&self) -> usize {
+        if self.scheduler_entries.last().is_some_and(|entry| {
+            matches!(
+                entry.payload(),
+                SchedulerEventLogPayload::EvaluationBoundary(_)
+            )
+        }) {
+            self.trailing_batch_observable_start
+        } else {
+            self.open_batch_observable_start
+        }
+    }
+
+    /// Returns the highest deferred observable index in this prefix, if any.
+    pub(in crate::trigger) fn last_deferred_observable_index(&self) -> Option<usize> {
+        self.deferred_observable_indices
+            .as_ref()
+            .and_then(|indices| indices.last().copied())
+    }
+
+    /// Returns `Some(start)` when at least one deferred observable exists at
+    /// index `>= start`, or `None` when none can match.
+    pub(in crate::trigger) fn active_deferred_start_from(&self, start: usize) -> Option<usize> {
+        self.last_deferred_observable_index()
+            .is_some_and(|last| last >= start)
+            .then_some(start)
+    }
+
     /// Returns the required black-box observation categories present in this prefix.
     #[must_use]
     pub fn black_box_observation_kinds(&self) -> &BTreeSet<BlackBoxObservationKind> {
@@ -454,6 +562,10 @@ impl ConditionEventLogPrefix {
             point: self.point,
             event_log_offset: self.event_log_offset,
             observable_events: ObservedCollection::from_chunked(&self.observable_events),
+            deferred_observable_indices: self
+                .deferred_observable_indices
+                .as_ref()
+                .map(ObservedCollection::from_chunked),
             observable_tail_index: self.observable_tail_index,
             ordering_facts: ObservedCollection::from_chunked(&self.ordering_facts),
         }
@@ -471,8 +583,30 @@ pub struct ObservedState<'log> {
     pub(in crate::trigger) point: EventEvaluationPoint,
     pub(in crate::trigger) event_log_offset: EventLogOffset,
     pub(in crate::trigger) observable_events: ObservedCollection<'log, ObservableEvent, 128>,
+    pub(in crate::trigger) deferred_observable_indices: Option<ObservedCollection<'log, usize, 64>>,
     pub(in crate::trigger) observable_tail_index: ObservableTimeTailIndex,
     pub(in crate::trigger) ordering_facts: ObservedCollection<'log, ObservedOrderingFact, 128>,
+}
+
+pub(in crate::trigger) fn deferred_indices_contain(
+    indices: Option<ObservedCollection<'_, usize, 64>>,
+    target: usize,
+) -> bool {
+    let Some(collection) = indices else {
+        return false;
+    };
+    let mut low = 0;
+    let mut high = collection.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        match collection.get(mid).copied() {
+            Some(value) if value < target => low = mid + 1,
+            Some(value) if value > target => high = mid,
+            Some(_) => return true,
+            None => return false,
+        }
+    }
+    false
 }
 
 impl<'log> ObservedState<'log> {

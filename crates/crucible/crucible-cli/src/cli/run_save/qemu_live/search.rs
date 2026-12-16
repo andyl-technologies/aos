@@ -2,9 +2,7 @@
 
 use super::*;
 
-use crucible_campaign::{
-    ObservationCondition, ObservationStopSatisfaction, PropertyVerdict, StopCondition, StopOutcome,
-};
+use crucible_campaign::{ObservationStopSatisfaction, PropertyVerdict, StopCondition, StopOutcome};
 use crucible_control_api as campaign_output_api;
 use crucible_daemon::qemu_campaign_lifecycle::{
     GuardedCampaignExploration, GuardedCampaignExplorationCompletion,
@@ -107,7 +105,7 @@ impl GuardedCampaignFindingOracle for QemuSearchSupplementalOracle {
 
 struct QemuSearchFinding {
     failure: crucible_engine::SearchDiscoveredFailure,
-    evidence: crate::cli_report::TriageFindingEvidence,
+    evidence: Option<crate::cli_report::TriageFindingEvidence>,
     outcome: OutcomeKind,
     frontier: crucible_engine::VirtualTime,
     quanta: u64,
@@ -117,15 +115,40 @@ struct QemuSearchFinding {
     replay_closure: crucible_daemon::qemu_campaign_lifecycle::GuardedCampaignReplayClosure,
 }
 
+fn resolved_search_run_ceiling_ticks(
+    plan: &SearchDriverPlan,
+    scenario: &crucible_engine::ScenarioDefForm,
+) -> u64 {
+    plan.max_virtual_time_ticks
+        .unwrap_or_else(|| scenario_run_ceiling_ticks(scenario))
+}
+
+fn resolved_search_quantum_limit(plan: &SearchDriverPlan) -> u64 {
+    plan.max_quanta.unwrap_or(PRODUCTION_CLI_QUANTUM_BUDGET)
+}
+
 fn search_finding_reproduction_artifact_bytes(
     backend_plan: &BackendSelectionPlan,
     plan: &SearchDriverPlan,
     finding: &QemuSearchFinding,
     mutation: Option<&crucible_engine::MaterializedSearchPlan>,
 ) -> Result<Vec<u8>, CliError> {
-    let model = &finding.evidence.finding;
+    let model = &finding.failure.reproduction_artifact;
     let scenario = model.artifact.scenario_form();
     let mut canonical_log = canonical_log_entries_from_engine_schedule(model.artifact.schedule());
+    if canonical_log.is_empty() {
+        canonical_log.push(CanonicalLogEntry {
+            sequence: 0,
+            virtual_time_ticks: finding.frontier.ticks,
+            node: String::from("search"),
+            kind: String::from("root-failure"),
+            summary: format!(
+                "configuration={} fingerprint={} discovery=state-space-search",
+                format_content_hash_ref(finding.failure.configuration),
+                format_content_hash_ref(finding.failure.fingerprint)
+            ),
+        });
+    }
     let fingerprints = finding
         .fingerprints
         .iter()
@@ -167,8 +190,9 @@ fn search_finding_reproduction_artifact_bytes(
                 budget_timed_out: finding.outcome == OutcomeKind::Timeout,
                 max_virtual_time_ticks: None,
                 max_quanta: None,
-                run_ceiling_ticks: Some(LIVE_EXPLORATION_RUN_CEILING_TICKS),
-                lifecycle_quantum_budget: Some(LIVE_EXPLORATION_QUANTUM_LIMIT),
+                run_ceiling_ticks: Some(resolved_search_run_ceiling_ticks(plan, scenario)),
+                lifecycle_quantum_budget: Some(resolved_search_quantum_limit(plan)),
+                max_quantum_ticks: Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS),
                 coverage: plan.engine_strategy == crucible_engine::SearchStrategy::CoverageGuided,
                 fingerprint_scope: LiveQemuFingerprintScope::TerminalAllNodes,
                 branch: LiveQemuReplayBranch::None,
@@ -312,20 +336,21 @@ fn run_local_qemu_search_scenario(
         std::sync::Arc::new(crucible_engine::LocalDagStore::new(plan.store_root.clone()));
     let deployment =
         resolve_cli_attempt_deployment(plan.campaign_deployment.as_deref(), &plan.artifact_dir)?;
+    let run_ceiling_ticks = resolved_search_run_ceiling_ticks(plan, scenario);
+    let quantum_limit = resolved_search_quantum_limit(plan);
     let lifecycle = crucible_daemon::with_production_qemu_coverage(
         production_qemu_lifecycle_config(backend, &plan.guest_assets, &deployment.run_state_root)?,
         coverage,
     )
-    .with_run_ceiling_ticks(LIVE_EXPLORATION_RUN_CEILING_TICKS)
-    .with_quantum_budget(LIVE_EXPLORATION_QUANTUM_LIMIT)
+    .with_run_ceiling_ticks(run_ceiling_ticks)
+    .with_quantum_budget(quantum_limit)
     .with_world_artifacts(lifecycle_artifacts.clone())
     .with_signal_artifacts(lifecycle_artifacts);
     let verify_determinism_findings = deployment.verify_determinism_findings;
-    if deployment.resources.maximum_execution_quanta() < LIVE_EXPLORATION_QUANTUM_LIMIT {
+    if deployment.resources.maximum_execution_quanta() < quantum_limit {
         return Err(backend_error(format!(
-            "campaign deployment admits {} execution quanta, below the search requirement of {}",
+            "campaign deployment admits {} execution quanta, below the search requirement of {quantum_limit}",
             deployment.resources.maximum_execution_quanta(),
-            LIVE_EXPLORATION_QUANTUM_LIMIT,
         )));
     }
     let strategy = match plan.engine_strategy {
@@ -348,9 +373,7 @@ fn run_local_qemu_search_scenario(
         plan.on_violation == SearchOnViolationArg::Stop,
         strategy,
     )
-    .and_then(|exploration| {
-        exploration.with_execution_quanta_timeout(LIVE_EXPLORATION_QUANTUM_LIMIT)
-    })
+    .and_then(|exploration| exploration.with_execution_quanta_timeout(quantum_limit))
     .map_err(|error| campaign_search_error("build bounded exploration contract", error))?;
     let mut request = GuardedDefaultCampaignRunRequest::new(
         scenario.clone(),
@@ -439,6 +462,10 @@ fn campaign_search_outcome(
             .iter()
             .filter(|finding| finding.outcome == OutcomeKind::Timeout)
             .count(),
+        crash_findings: findings
+            .iter()
+            .filter(|finding| finding.outcome == OutcomeKind::Crashed)
+            .count(),
         exhausted,
         failure_oracle: String::from("campaign-property-verdicts"),
         schedule_named_truths: plan
@@ -474,16 +501,18 @@ fn campaign_search_outcome(
     let mut evidence = Vec::with_capacity(findings.len());
     for finding in findings {
         let stored = finding
-            .evidence
-            .finding
+            .failure
+            .reproduction_artifact
             .store_artifact(&store)
             .map_err(CliError::Store)?;
-        if stored != finding.evidence.finding.artifact.id() {
+        if stored != finding.failure.reproduction_artifact.artifact.id() {
             return Err(artifact_error(
                 "stored search finding artifact did not match its content identity",
             ));
         }
-        evidence.push(finding.evidence);
+        if let Some(item) = finding.evidence {
+            evidence.push(item);
+        }
     }
     outcome.canonical_log.push(CanonicalLogEntry {
         sequence: outcome.canonical_log.len() as u64,
@@ -676,17 +705,14 @@ fn campaign_search_finding(
     accepted: &GuardedDefaultCampaignObservation,
 ) -> Result<Option<QemuSearchFinding>, CliError> {
     let mut outcome = accepted_observation_outcome(accepted);
-    if outcome == OutcomeKind::Crashed {
-        return Err(backend_error(format!(
-            "live QEMU search accepted modeled guest crash `{}`",
-            accepted_stop_label(accepted.observation().stop()),
-        )));
-    }
     let supplemental = accepted.supplemental_finding();
     if supplemental.is_some() {
         outcome = OutcomeKind::Failed;
     }
-    if !matches!(outcome, OutcomeKind::Failed | OutcomeKind::Timeout) {
+    if !matches!(
+        outcome,
+        OutcomeKind::Failed | OutcomeKind::Timeout | OutcomeKind::Crashed
+    ) {
         return Ok(None);
     }
     let timeout = (outcome == OutcomeKind::Timeout)
@@ -763,12 +789,17 @@ fn campaign_search_finding(
             None,
             reproduction_artifact.artifact.id(),
         );
-        crate::cli_triage_debug::triage_timeout_evidence(
-            reproduction_artifact.clone(),
-            timeout,
-            coverage.fingerprint(),
-            event_frames.clone(),
+        Some(
+            crate::cli_triage_debug::triage_timeout_evidence(
+                reproduction_artifact.clone(),
+                timeout,
+                coverage.fingerprint(),
+                event_frames.clone(),
+            )
+            .map_err(|error| backend_error(format!("build campaign search evidence: {error}")))?,
         )
+    } else if outcome == OutcomeKind::Crashed {
+        None
     } else {
         let violation = match supplemental_assertion {
             Some(finding) => {
@@ -782,14 +813,16 @@ fn campaign_search_finding(
                 reproduction_artifact.artifact.id(),
             )?,
         };
-        crate::cli_triage_debug::triage_property_evidence_for_violation_with_recording(
-            reproduction_artifact.clone(),
-            violation,
-            coverage.fingerprint(),
-            event_frames.clone(),
+        Some(
+            crate::cli_triage_debug::triage_property_evidence_for_violation_with_recording(
+                reproduction_artifact.clone(),
+                violation,
+                coverage.fingerprint(),
+                event_frames.clone(),
+            )
+            .map_err(|error| backend_error(format!("build campaign search evidence: {error}")))?,
         )
-    }
-    .map_err(|error| backend_error(format!("build campaign search evidence: {error}")))?;
+    };
     let fingerprints = accepted_terminal_fingerprints(plan.scenario.scenario_form(), accepted)?;
     Ok(Some(QemuSearchFinding {
         failure: crucible_engine::SearchDiscoveredFailure {
@@ -841,15 +874,21 @@ fn accepted_terminal_fingerprints(
 }
 
 fn accepted_observation_outcome(accepted: &GuardedDefaultCampaignObservation) -> OutcomeKind {
-    let property_failed = accepted
-        .properties()
+    stop_outcome_kind(accepted.properties(), accepted.observation().stop())
+}
+
+fn stop_outcome_kind(
+    properties: &crucible_campaign::PropertyVerdictSet,
+    stop: &StopOutcome,
+) -> OutcomeKind {
+    let property_failed = properties
         .properties()
         .values()
         .any(|evidence| evidence.verdict() == PropertyVerdict::Failed);
     if property_failed {
         return OutcomeKind::Failed;
     }
-    match accepted.observation().stop() {
+    match stop {
         StopOutcome::AssertionFailure(_) | StopOutcome::ScenarioFailure(_) => OutcomeKind::Failed,
         StopOutcome::ModeledTimeout(_)
         | StopOutcome::BoundedPrimaryTimeout { .. }
@@ -873,14 +912,20 @@ fn accepted_observation_outcome(accepted: &GuardedDefaultCampaignObservation) ->
 fn accepted_failure_material(
     accepted: &GuardedDefaultCampaignObservation,
 ) -> Result<String, CliError> {
-    let mut violations = accepted
-        .properties()
+    failure_material_for_stop(accepted.properties(), accepted.observation().stop())
+}
+
+fn failure_material_for_stop(
+    properties: &crucible_campaign::PropertyVerdictSet,
+    stop: &StopOutcome,
+) -> Result<String, CliError> {
+    let mut violations = properties
         .properties()
         .iter()
         .filter(|(_, evidence)| evidence.verdict() == PropertyVerdict::Failed)
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
-    match accepted.observation().stop() {
+    match stop {
         StopOutcome::AssertionFailure(property) => violations.push(property.clone()),
         StopOutcome::ScenarioFailure(reasons) => violations.extend(reasons.iter().cloned()),
         StopOutcome::ModeledTimeout(_)
@@ -895,10 +940,14 @@ fn accepted_failure_material(
             }
         }
         StopOutcome::ObservationReached(_) => {}
+        StopOutcome::GuestCrash(reason) => {
+            if violations.is_empty() {
+                return Ok(format!("kind=guest-crash\nreason={reason}"));
+            }
+        }
         StopOutcome::Reached(_)
         | StopOutcome::BoundedPrimaryReached { .. }
-        | StopOutcome::TerminalSuccess
-        | StopOutcome::GuestCrash(_) => {}
+        | StopOutcome::TerminalSuccess => {}
     }
     violations.sort();
     violations.dedup();
@@ -959,63 +1008,6 @@ fn accepted_event_frames(accepted: &GuardedDefaultCampaignObservation) -> Vec<Ve
         .collect()
 }
 
-fn accepted_stop_label(stop: &StopOutcome) -> String {
-    match stop {
-        StopOutcome::Reached(condition) => format!("reached:{condition:?}"),
-        StopOutcome::BoundedPrimaryReached { stop, proof } => format!(
-            "bounded-primary-reached:{:?}:frontier-ps={}:quanta={}",
-            stop.primary(),
-            proof.frontier_picoseconds(),
-            proof.completed_quanta()
-        ),
-        StopOutcome::BoundedPrimaryTimeout { stop, proof } => format!(
-            "bounded-primary-timeout:{:?}:frontier-ps={}:quanta={}",
-            stop.primary(),
-            proof.frontier_picoseconds(),
-            proof.completed_quanta()
-        ),
-        StopOutcome::PolicyTimeout { stop, kind, proof } => format!(
-            "policy-timeout:{kind:?}:{:?}:frontier-ps={}:quanta={}",
-            stop.primary(),
-            proof.frontier_picoseconds(),
-            proof.completed_quanta()
-        ),
-        StopOutcome::TerminalSuccess => String::from("terminal-success"),
-        StopOutcome::ModeledTimeout(name) => format!("modeled-timeout:{name}"),
-        StopOutcome::GuestCrash(class) => format!("guest-crash:{class}"),
-        StopOutcome::AssertionFailure(property) => format!("assertion-failure:{property}"),
-        StopOutcome::ScenarioFailure(reasons) => {
-            format!("scenario-failure:{}", reasons.join(","))
-        }
-        StopOutcome::ObservationReached(proof) => match proof.condition() {
-            ObservationCondition::SchedulerQuiescent => {
-                String::from("observation-reached:scheduler-quiescent")
-            }
-            ObservationCondition::AssertionViolationTransition(assertion) => {
-                format!("observation-reached:assertion-violation-transition:{assertion}")
-            }
-            ObservationCondition::AnyAssertionViolationTransition => {
-                let assertion = proof
-                    .assertion_witness()
-                    .map_or("unknown", |witness| witness.assertion());
-                format!("observation-reached:any-assertion-violation-transition:{assertion}")
-            }
-            ObservationCondition::SchedulerQuiescentOrExecutionQuanta { execution_quanta } => {
-                let satisfaction = match proof.satisfaction() {
-                    ObservationStopSatisfaction::SchedulerQuiescent => "scheduler-quiescent",
-                    ObservationStopSatisfaction::ExecutionQuanta => "execution-quanta",
-                    ObservationStopSatisfaction::AssertionViolationTransition => {
-                        "invalid-assertion-transition"
-                    }
-                };
-                format!(
-                    "observation-reached:scheduler-quiescent-or-execution-quanta:{execution_quanta}:{satisfaction}"
-                )
-            }
-        },
-    }
-}
-
 fn campaign_search_error(operation: &str, error: impl std::error::Error + 'static) -> CliError {
     let mut message = operation.to_owned();
     let mut cause = Some(&error as &(dyn std::error::Error + 'static));
@@ -1055,5 +1047,229 @@ mod tests {
         assert_ne!(material, changed_budget);
         assert_ne!(material, changed_quanta);
         assert_ne!(material, changed_frontier);
+    }
+
+    #[test]
+    fn search_budget_resolution_uses_clean_defaults_and_honors_explicit_overrides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scenario = crucible_engine::happy_path_scenario()?.scenario;
+        let scenario_ref = RunScenarioRef::BuiltInExample {
+            name: String::from("happy-path"),
+            scenario: scenario.scenario_def(),
+            form: scenario.clone(),
+        };
+        let mut plan = SearchDriverPlan {
+            campaign_deployment: None,
+            scenario: scenario_ref,
+            strategy_arg: SearchStrategyArg::Bfs,
+            engine_strategy: crucible_engine::SearchStrategy::BreadthFirst,
+            max_depth: None,
+            max_states: 1,
+            max_virtual_time: None,
+            max_virtual_time_ticks: None,
+            max_quanta: None,
+            budget: crucible_engine::SearchBudget::new(1),
+            on_violation: SearchOnViolationArg::Stop,
+            explicit_on_violation: false,
+            store_root: PathBuf::from("./.crucible/store"),
+            artifact_dir: PathBuf::from("./.crucible"),
+            findings_out: None,
+            schedule_named_truths: None,
+            retained_evidence: None,
+            delegates_policy_to_advanced_engine: true,
+            opportunistic_replay_oracle_sampling: true,
+            counterexamples_are_self_contained: true,
+            guest_assets: GuestAssetOverrides::default(),
+        };
+
+        assert_eq!(
+            resolved_search_quantum_limit(&plan),
+            PRODUCTION_CLI_QUANTUM_BUDGET,
+        );
+        assert_eq!(
+            resolved_search_run_ceiling_ticks(&plan, &scenario),
+            scenario_run_ceiling_ticks(&scenario),
+        );
+
+        let override_ticks = parse_run_duration_budget_ticks("750ms")
+            .ok_or_else(|| std::io::Error::other("parse 750ms"))?;
+        plan.max_virtual_time = Some(String::from("750ms"));
+        plan.max_virtual_time_ticks = Some(override_ticks);
+        plan.max_quanta = Some(64);
+        assert_eq!(resolved_search_quantum_limit(&plan), 64);
+        assert_eq!(
+            resolved_search_run_ceiling_ticks(&plan, &scenario),
+            override_ticks,
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn guest_crash_search_finding_records_crash_material_and_reproduction_artifact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scenario = crucible_engine::happy_path_scenario()?.scenario;
+        let configuration = crucible_engine::Configuration::genesis(scenario.scenario_def());
+        let empty_properties = crucible_campaign::PropertyVerdictSet::new(BTreeMap::new())?;
+        let stop = StopOutcome::GuestCrash(String::from("kernel-panic"));
+
+        assert_eq!(
+            stop_outcome_kind(&empty_properties, &stop),
+            OutcomeKind::Crashed
+        );
+        assert_eq!(
+            failure_material_for_stop(&empty_properties, &stop)?,
+            "kind=guest-crash\nreason=kernel-panic"
+        );
+
+        let temp = tempfile::TempDir::new()?;
+        let store_root = temp.path().join("store");
+        let artifact_dir = temp.path().join("artifacts");
+        let scenario_ref = RunScenarioRef::BuiltInExample {
+            name: String::from("happy-path"),
+            scenario: scenario.scenario_def(),
+            form: scenario.clone(),
+        };
+        let plan = SearchDriverPlan {
+            campaign_deployment: None,
+            scenario: scenario_ref,
+            strategy_arg: SearchStrategyArg::Bfs,
+            engine_strategy: crucible_engine::SearchStrategy::BreadthFirst,
+            max_depth: None,
+            max_states: 1,
+            max_virtual_time: Some(String::from("500ms")),
+            max_virtual_time_ticks: parse_run_duration_budget_ticks("500ms"),
+            max_quanta: Some(32),
+            budget: crucible_engine::SearchBudget::new(1),
+            on_violation: SearchOnViolationArg::Stop,
+            explicit_on_violation: false,
+            store_root: store_root.clone(),
+            artifact_dir: artifact_dir.clone(),
+            findings_out: None,
+            schedule_named_truths: None,
+            retained_evidence: None,
+            delegates_policy_to_advanced_engine: true,
+            opportunistic_replay_oracle_sampling: true,
+            counterexamples_are_self_contained: true,
+            guest_assets: GuestAssetOverrides::default(),
+        };
+        let fingerprint = crucible_engine::ContentHash::from_canonical_material(
+            "crucible.live-qemu-search-failure.v1",
+            &format!(
+                "configuration={}\nkind=guest-crash\nreason=kernel-panic",
+                configuration.id().to_hex(),
+            ),
+        );
+        let reproduction_artifact = crucible_engine::FindingReproductionArtifact::capture(
+            crucible_engine::FindingDiscoveryPath::StateSpaceSearch,
+            fingerprint,
+            &scenario,
+            &configuration,
+        )?;
+        let fingerprints = scenario
+            .world()
+            .vm_nodes()
+            .iter()
+            .map(|node| crucible_engine::FingerprintSample {
+                node: node.id.clone(),
+                at: crucible_engine::VirtualTime { ticks: 10 },
+                fingerprint: crucible_engine::ExecutionFingerprint {
+                    hash: crucible_engine::ContentHash::from_bytes(node.id.name.as_bytes()),
+                },
+            })
+            .collect();
+        let finding = QemuSearchFinding {
+            failure: crucible_engine::SearchDiscoveredFailure {
+                configuration: configuration.id(),
+                fingerprint,
+                reproduction_artifact,
+            },
+            evidence: None,
+            outcome: OutcomeKind::Crashed,
+            frontier: crucible_engine::VirtualTime { ticks: 10 },
+            quanta: 2,
+            event_frames: Vec::new(),
+            fingerprints,
+            resolved_effect_trace: None,
+            replay_closure:
+                crucible_daemon::qemu_campaign_lifecycle::GuardedCampaignReplayClosure::from_canonical_bytes(
+                    b"CCRC\0\0\0\x01\0\0\0\0",
+                )?,
+        };
+        let backend_plan = BackendSelectionPlan {
+            subcommand: CliSubcommand::Search,
+            target: BackendExecutionTarget::Local,
+            requested_backend: Backend::Qemu,
+            resolved_backend: Some(ResolvedLocalBackend::Qemu {
+                qemu: PathBuf::from("/nix/store/test-qemu/bin/qemu-system-x86_64"),
+                plugin: PathBuf::from("/nix/store/test-plugin/lib/libcrucible_qemu_plugin.so"),
+                qemu_build_id: content_address_bytes(b"test-qemu-build"),
+                qemu_atomic_patch_hash: content_address_bytes(b"test-patch-hash"),
+                plugin_abi: String::from("crucible-plugin-v1"),
+                shmem_abi_version: String::from("crucible-shmem-v1"),
+                qemu_source: QemuDiscoverySource::Flag,
+                plugin_source: QemuDiscoverySource::Flag,
+            }),
+            reason: BackendSelectionReason::ExplicitQemu,
+            daemon: None,
+            daemon_security: None,
+            remote_uses_control_api: false,
+            local_uses_simulation_backend: true,
+            local_remote_equivalence_contract: true,
+        };
+
+        let artifact_bytes =
+            search_finding_reproduction_artifact_bytes(&backend_plan, &plan, &finding, None)?;
+        assert!(!artifact_bytes.is_empty());
+
+        let thin_plan = CliThinWrapperPlan {
+            subcommand: CliSubcommand::Search,
+            session_commands: Vec::new(),
+            api_calls: Vec::new(),
+            delegated_drivers: Vec::new(),
+            state_references: Vec::new(),
+        };
+        let mut outcome = backend_command_outcome(&thin_plan, &backend_plan, None);
+        let report = LocalDoubleSearchReport {
+            root: configuration.id(),
+            expansions: 0,
+            explored: 1,
+            failures: 1,
+            property_findings: 0,
+            timeout_findings: 0,
+            crash_findings: 1,
+            exhausted: false,
+            failure_oracle: String::from("campaign-property-verdicts"),
+            schedule_named_truths: String::from("none"),
+            schedule_named_truths_digest: String::from("none"),
+            retained_evidence: String::from("none"),
+            retained_evidence_digest: String::from("none"),
+            counterexample: Some(LocalDoubleSearchCounterexample {
+                configuration: configuration.id(),
+                fingerprint,
+                artifact_digest: content_address_bytes(&artifact_bytes),
+            }),
+            replay_oracle_sampling: String::from("none"),
+            replay_oracle_considered: 0,
+            replay_oracle_sampled: 0,
+            replay_oracle_skipped: 0,
+        };
+        apply_local_double_search_report(&mut outcome, &plan, &report);
+        attach_qemu_findings_outputs(
+            &mut outcome,
+            &store_root,
+            &artifact_dir,
+            None,
+            Vec::new(),
+            vec![artifact_bytes.clone()],
+        )?;
+
+        assert_eq!(outcome.status, BackendCommandStatus::Crashed);
+        assert_eq!(outcome.exit_code, 3);
+        assert_eq!(outcome.reproduction_artifact, Some(artifact_bytes.clone()));
+        assert_eq!(
+            outcome.artifact_digest,
+            content_address_bytes(&artifact_bytes)
+        );
+        Ok(())
     }
 }

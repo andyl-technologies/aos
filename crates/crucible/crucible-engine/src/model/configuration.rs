@@ -246,13 +246,40 @@ impl ScenarioDefForm {
     /// mismatches, or the same validation errors as the component constructors
     /// when the parsed world, plan, or properties are invalid.
     pub fn from_canonical_toml(input: &str) -> Result<Self, EngineError> {
+        Self::parse_toml_with_policy(input, TomlIdPolicy::VerifyExact)
+    }
+
+    /// Parses and validates a human-authored `v9` scenario TOML form and
+    /// recomputes its canonical BLAKE3 content-hash identifiers.
+    ///
+    /// Unlike [`Self::from_canonical_toml`], this constructor accepts omitted,
+    /// empty, or stale `scenario.id`, `world.id`, `plan.id`, and
+    /// `properties.id` fields, defaults omitted `selectable_*` ceilings to
+    /// [`ScenarioSelectableLimits::default`], and defaults an omitted
+    /// `scenario.app_random_draw_cap` to `0`. Every typed domain invariant for
+    /// [`World`], [`Plan`], [`Properties`], [`MeasurementDefinitions`],
+    /// [`ScenarioSelectables`], and [`WorldFaultTopology`] is still enforced
+    /// fail-closed before returning the canonically hashed form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::ScenarioSerialization`] for malformed TOML,
+    /// unknown fields, unsupported schema versions, host-path image references,
+    /// or invalid fault-signal/selectable declarations, or the same validation
+    /// errors as the component constructors when the parsed world, plan, or
+    /// properties are invalid.
+    pub fn from_unsealed_toml(input: &str) -> Result<Self, EngineError> {
+        Self::parse_toml_with_policy(input, TomlIdPolicy::Recompute)
+    }
+
+    fn parse_toml_with_policy(input: &str, policy: TomlIdPolicy) -> Result<Self, EngineError> {
         validate_scenario_toml_size(input)?;
         validate_no_host_path_image_refs_in_toml(input)?;
         require_current_fault_schema(input)?;
         let toml = toml::from_str::<ScenarioDefToml>(input).map_err(|source| {
             scenario_serialization_error(format!("parse scenario TOML: {source}"))
         })?;
-        scenario_form_from_toml(toml)
+        scenario_form_from_toml_with_policy(toml, policy)
     }
 
     /// Serializes this form as the compact canonical binary representation.

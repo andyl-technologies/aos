@@ -574,8 +574,12 @@ fn drive_modeled_attempt_inner(
             reached_requested_stop(input.attempt().stop(), &evidence)
                 .map_err(AttemptWorkerFailure::Terminal)?
         };
-        if stop.is_none()
-            && quantum_quiesced_without_progress(
+        if stop.is_none() {
+            let fail_closed_on_time_limit = matches!(
+                context.start_mode(),
+                AttemptStartMode::SavepointCapture { .. }
+            ) || replay_target.is_some();
+            stop = quantum_quiesced_without_progress(
                 lifecycle,
                 &outcome,
                 &configuration,
@@ -586,9 +590,8 @@ fn drive_modeled_attempt_inner(
                 discoveries.discoveries.len(),
                 preselection_handoff.is_some(),
                 matches!(input.attempt().stop().primary(), StopCondition::Terminal),
-            )?
-        {
-            stop = Some(ModeledStop::TerminalPassed);
+                fail_closed_on_time_limit,
+            )?;
         }
         observed_event_count = observed_event_count
             .checked_add(outcome.event_log_entries.len())
@@ -751,7 +754,8 @@ fn quantum_quiesced_without_progress(
     discoveries_len: usize,
     has_preselection_handoff: bool,
     allow_time_limit_terminal: bool,
-) -> Result<bool, AttemptWorkerFailure<QemuFreshModeledDriverError>> {
+    fail_closed_on_time_limit: bool,
+) -> Result<Option<ModeledStop>, AttemptWorkerFailure<QemuFreshModeledDriverError>> {
     let made_no_progress = completed_quanta == quantum_start_completed_quanta
         && outcome.advanced_node.is_none()
         && outcome.resolved_events.is_empty()
@@ -766,7 +770,7 @@ fn quantum_quiesced_without_progress(
         && !lifecycle.has_held_host_stop()
         && lifecycle.pending_network_output_count() == 0;
     if !made_no_progress {
-        return Ok(false);
+        return Ok(None);
     }
 
     let is_quiescent = outcome
@@ -774,25 +778,35 @@ fn quantum_quiesced_without_progress(
         .as_ref()
         .is_some_and(SchedulerQuiescence::is_quiescent);
     if is_quiescent {
-        return Ok(true);
+        return Ok(Some(ModeledStop::TerminalPassed));
     }
 
     if !lifecycle
         .reached_time_limit()
         .map_err(classify_scheduler_error)?
     {
-        return Ok(false);
+        return Ok(None);
     }
 
     if allow_time_limit_terminal {
-        return Ok(true);
+        return Ok(Some(ModeledStop::TerminalPassed));
     }
 
-    Err(AttemptWorkerFailure::Terminal(
-        QemuFreshModeledDriverError::Scheduler(SchedulerError::BoundaryViolation {
-            message: String::from(
-                "scheduler reached virtual time limit without satisfying the requested stop condition",
-            ),
-        }),
-    ))
+    if fail_closed_on_time_limit {
+        return Err(AttemptWorkerFailure::Terminal(
+            QemuFreshModeledDriverError::Scheduler(SchedulerError::BoundaryViolation {
+                message: String::from(
+                    "scheduler reached virtual time limit without satisfying the requested stop condition",
+                ),
+            }),
+        ));
+    }
+
+    // Normal executions that exhaust the virtual-time ceiling before reaching
+    // a non-terminal stop (e.g. default `--until quiescence`) seal as a modeled
+    // virtual-time timeout so event logs, guest console output, and artifacts
+    // are retained instead of aborted as a boundary violation.
+    Ok(Some(ModeledStop::ModeledTimeout(String::from(
+        "virtual-time",
+    ))))
 }

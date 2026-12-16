@@ -28,21 +28,27 @@ Pick the lightest workflow that fits your binary and dependencies:
 
 You can run your own binary or directory on the stock guest image
 (`aos-minimal-root.ext4`) without building an ext4 image. Pass `--stage` (and
-optionally `--stage-cmd`) to `crucible run` or `crucible verify`:
+optionally `--stage-cmd`) to `crucible run`, `crucible verify`, or
+`crucible search`:
 
 ```sh
 # Stage one binary or directory onto every VM node:
 crucible --store .crucible/store --artifact-dir .crucible/artifacts \
   run --stage ./my-test-bin my.scenario.toml
 
-# Stage different directories onto specific nodes and choose the command:
+# Stage different directories onto specific nodes and choose the executable:
 crucible --store .crucible/store --artifact-dir .crucible/artifacts \
   run \
   --stage server=./dist/server \
   --stage client=./dist/client \
-  --stage-cmd '/mnt/crucible/bin/client --target 10.77.0.2:8080' \
+  --stage-cmd /mnt/crucible/bin/client \
   my.scenario.toml
 ```
+
+`--stage-cmd` takes a single whitespace-free executable path (serialized into
+`crucible.stage_exec=<PATH>` on the kernel command line). To pass arguments or
+run multiple commands, stage an executable wrapper script at
+`/mnt/crucible/entrypoint` (or point `--stage-cmd` at a staged wrapper script).
 
 What `--stage` does deterministically:
 
@@ -55,13 +61,16 @@ What `--stage` does deterministically:
 2. **Freezes canonical identity**: stores the canonical blob in `--store`,
    attaches a `WorldIoNode::ninep` sub-node (one per node, matching the
    `SLOT_9P_IO` limit) before computing `ScenarioDef::id()`, and appends
-   `crucible.stage=9p` (plus `crucible.stage_exec=<CMD>` when `--stage-cmd` is
+   `crucible.stage=9p` (plus `crucible.stage_exec=<PATH>` when `--stage-cmd` is
    set) to the node's `cmdline`.
-3. **Boots inside the stock guest**: `/init` mounts the `crucible` 9p tag
-   read-only at `/mnt/crucible`, prepends `/mnt/crucible/bin:/mnt/crucible` to
-   `PATH` and `/mnt/crucible/lib` to `LD_LIBRARY_PATH`, prints
-   `CRUCIBLE_STAGE_9P_READY`, and executes `crucible.stage_exec=` (or
-   `/mnt/crucible/entrypoint`) after `crucible-guest setup-complete`.
+3. **Boots inside the stock guest**: when `crucible.stage=9p` is present on
+   `/proc/cmdline`, `/init` mounts writable `tmpfs` filesystems on `/tmp` and
+   `/dev/shm`, mounts the `crucible` 9p tag read-only at `/mnt/crucible`,
+   prepends `/mnt/crucible/bin:/mnt/crucible` to `PATH` and `/mnt/crucible/lib`
+   to `LD_LIBRARY_PATH`, prints `CRUCIBLE_STAGE_9P_READY`, executes
+   `crucible.stage_exec=` (or `/mnt/crucible/entrypoint`) after
+   `crucible-guest setup-complete`, and emits `CRUCIBLE_STAGE_9P_EXIT=<code>`
+   with its exit status.
 
 For scenarios checked into TOML or CI, pack the directory into `--store` once
 and pin the returned `blake3:<hex>` hash in `WorldIoNode::ninep`:

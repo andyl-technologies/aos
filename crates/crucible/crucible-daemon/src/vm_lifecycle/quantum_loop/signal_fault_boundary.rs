@@ -260,16 +260,15 @@ impl ProductionVmLifecycleLoop {
                 ));
             }
         }
-        let lifecycle_events = {
+        let (lifecycle_at, lifecycle_events) = {
             let scheduler = self.authority.inner.loop_impl();
-            let at = scheduler
-                .frontier()
-                .max(scheduler.condition_event_log_prefix().point().at());
-            super::super::runtime::lifecycle_transition_node_state_events(
+            let at = scheduler.frontier();
+            let events = super::super::runtime::lifecycle_transition_node_state_events(
                 lifecycle_release.decisions(),
                 lifecycle_release.boot_requests(),
                 at,
-            )
+            );
+            (at, events)
         };
         if let Err(release) = release_runtime.complete_node_lifecycle_release(lifecycle_release) {
             release_runtime.poison();
@@ -287,11 +286,26 @@ impl ProductionVmLifecycleLoop {
         drop(release_runtime);
         if !lifecycle_events.is_empty() {
             self.invalidate_settled_trigger_graph_cache();
+            // Stamp black-box NodeState observations at the conservative
+            // frontier and close with a monotonic evaluation boundary when the
+            // condition prefix is already ahead of frontier.
+            let boundary_at = lifecycle_at.max(
+                self.authority
+                    .inner
+                    .loop_impl()
+                    .condition_event_log_prefix()
+                    .point()
+                    .at(),
+            );
             let lifecycle_append = self
                 .authority
                 .inner
                 .loop_impl_mut()
-                .append_observable_events(lifecycle_events)?;
+                .append_observations_at_boundary(
+                    lifecycle_events,
+                    boundary_at,
+                    crucible_engine::SchedulerEvaluationBoundaryKind::Quantum,
+                )?;
             append.entries.extend(lifecycle_append.entries);
             append.segment_bytes = lifecycle_append.segment_bytes;
             append.segment_text = lifecycle_append.segment_text;

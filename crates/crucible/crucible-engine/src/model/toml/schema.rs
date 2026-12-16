@@ -47,13 +47,16 @@ impl<'de> Deserialize<'de> for ScenarioSchemaV8 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::model) struct ScenarioHeaderToml {
-    pub(in crate::model) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) id: Option<String>,
     pub(in crate::model) seed: String,
     #[serde(
-        deserialize_with = "deserialize_u64_toml_number_or_string",
-        serialize_with = "serialize_u64_toml_number_or_string"
+        default,
+        deserialize_with = "deserialize_optional_u64_toml_number_or_string",
+        serialize_with = "serialize_optional_u64_toml_number_or_string",
+        skip_serializing_if = "Option::is_none"
     )]
-    pub(in crate::model) app_random_draw_cap: u64,
+    pub(in crate::model) app_random_draw_cap: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::model) selectable_declarations_per_node: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,7 +76,8 @@ pub(in crate::model) struct SelectableDeclarationToml {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::model) struct WorldToml {
-    pub(in crate::model) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(in crate::model) node: Vec<WorldNodeDefToml>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -205,7 +209,8 @@ pub(in crate::model) struct LinkToml {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::model) struct PlanToml {
-    pub(in crate::model) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) id: Option<String>,
     pub(in crate::model) fault_model: FaultModelToml,
     pub(in crate::model) fault_signal_semantic_version: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -298,7 +303,8 @@ pub(in crate::model) enum LogLevelToml {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::model) struct PropertiesToml {
-    pub(in crate::model) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(in crate::model) assertion: Vec<AssertionToml>,
 }
@@ -525,6 +531,28 @@ pub(in crate::model) fn reachable_disposition_warn_toml() -> ReachableDispositio
 #[serde(deny_unknown_fields)]
 pub(in crate::model) struct SeedToml {
     pub(in crate::model) bytes: String,
+}
+
+pub(in crate::model) fn serialize_optional_u64_toml_number_or_string<S>(
+    value: &Option<u64>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(value) => serialize_u64_toml_number_or_string(value, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+pub(in crate::model) fn deserialize_optional_u64_toml_number_or_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_u64_toml_number_or_string(deserializer).map(Some)
 }
 
 pub(in crate::model) fn serialize_u64_toml_number_or_string<S>(

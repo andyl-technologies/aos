@@ -75,6 +75,11 @@ pub(super) fn run_store_invocation(cli: &Cli, args: &StoreArgs) -> Result<(), Cl
             let hash = pack_9p_into_store(&pack_args.path, &store_root)?;
             format!("blake3:{}", hash.to_hex())
         }
+        StoreCommand::PutBlob(put_args) => {
+            let store_root = default_run_store_root(cli);
+            let (hash, _length) = put_blob_into_store(&put_args.path, &store_root)?;
+            format!("blake3:{}", hash.to_hex())
+        }
     };
     println!("{rendered}");
     Ok(())

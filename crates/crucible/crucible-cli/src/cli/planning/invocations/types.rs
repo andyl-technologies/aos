@@ -194,6 +194,9 @@ pub(crate) struct SearchDriverPlan {
     pub(crate) engine_strategy: crucible_engine::SearchStrategy,
     pub(crate) max_depth: Option<u64>,
     pub(crate) max_states: u64,
+    pub(crate) max_virtual_time: Option<String>,
+    pub(crate) max_virtual_time_ticks: Option<u64>,
+    pub(crate) max_quanta: Option<u64>,
     pub(crate) budget: crucible_engine::SearchBudget,
     pub(crate) on_violation: SearchOnViolationArg,
     pub(crate) explicit_on_violation: bool,
@@ -232,6 +235,7 @@ pub(crate) struct LocalDoubleSearchReport {
     pub(crate) failures: usize,
     pub(crate) property_findings: usize,
     pub(crate) timeout_findings: usize,
+    pub(crate) crash_findings: usize,
     pub(crate) exhausted: bool,
     pub(crate) failure_oracle: String,
     pub(crate) schedule_named_truths: String,
@@ -257,6 +261,9 @@ pub(crate) struct FuzzDriverPlan {
     pub(crate) campaign_deployment: Option<PathBuf>,
     pub(crate) family: FuzzFamilyRef,
     pub(crate) runs: u64,
+    pub(crate) max_virtual_time: Option<String>,
+    pub(crate) max_virtual_time_ticks: Option<u64>,
+    pub(crate) max_quanta: Option<u64>,
     pub(crate) coverage: FuzzCoverageArg,
     pub(crate) corpus: Option<PathBuf>,
     pub(crate) store_root: PathBuf,
@@ -291,6 +298,7 @@ pub(crate) struct FuzzExecutionReport {
     pub(crate) store_puts: u64,
     pub(crate) property_findings: usize,
     pub(crate) timeout_findings: usize,
+    pub(crate) crash_findings: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

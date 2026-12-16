@@ -1023,6 +1023,7 @@ pub(super) fn cli_skeleton_exposes_closed_subcommand_set() {
             "resume",
             "run",
             "save",
+            "scenario",
             "search",
             "selftest",
             "serve",
@@ -1500,6 +1501,8 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "strategy",
                 "max_depth",
                 "max_states",
+                "max_virtual_time",
+                "max_quanta",
                 "on_violation",
                 "findings_out",
                 "schedule_named_truths",
@@ -1513,10 +1516,13 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "node_kernel",
                 "node_initrd",
                 "run_state_root",
+                "stage",
+                "stage_cmd",
             ][..],
             concat!(
-                "about=Drive state-space search over the schedule space\nusage=Usage: crucible search [OPTIONS] <SCENARIO>\nscenario=Scenario file (the canonical TOML form) or its content hash\nstrategy=Frontier expansion strategy\nmax_depth=Decision-depth bound\nmax_states=Budget on materialized states\non_violation=Stop at the first finding, or collect findings within the search bound\nfindings_out=Write the signed findings ledger to this path\nschedule_named_truths=Load schedule-named assertion truth data\nretained_evidence=Load backend-retained assertion evidence\n",
+                "about=Drive state-space search over the schedule space\nusage=Usage: crucible search [OPTIONS] <SCENARIO>\nscenario=Scenario file (the canonical TOML form) or its content hash\nstrategy=Frontier expansion strategy\nmax_depth=Decision-depth bound\nmax_states=Budget on materialized states\nmax_virtual_time=Virtual-time ceiling per explored attempt\nmax_quanta=Scheduler-quantum ceiling per explored attempt\non_violation=Stop at the first finding, or collect findings within the search bound\nfindings_out=Write the signed findings ledger to this path\nschedule_named_truths=Load schedule-named assertion truth data\nretained_evidence=Load backend-retained assertion evidence\n",
                 guest_asset_help!(),
+                stage_help!(),
             ),
         ),
         (
@@ -1525,6 +1531,8 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "family",
                 "family_flag",
                 "runs",
+                "max_virtual_time",
+                "max_quanta",
                 "coverage",
                 "corpus",
                 "on_violation",
@@ -1540,7 +1548,7 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "run_state_root",
             ][..],
             concat!(
-                "about=Coverage-guided fuzzing over a scenario family\nusage=Usage: crucible fuzz [OPTIONS] <FAMILY|--family <path|hash>>\nfamily=A ScenarioFamily to sample\nfamily_flag=A ScenarioFamily to sample\nruns=Number of family instances to run\ncoverage=Coverage signal guiding sampling\ncorpus=Seed/regression corpus directory\non_violation=Stop at the first finding, or collect findings within the run bound\nfindings_out=Write the signed findings ledger to this path\n",
+                "about=Coverage-guided fuzzing over a scenario family\nusage=Usage: crucible fuzz [OPTIONS] <FAMILY|--family <path|hash>>\nfamily=A ScenarioFamily to sample\nfamily_flag=A ScenarioFamily to sample\nruns=Number of family instances to run\nmax_virtual_time=Virtual-time ceiling per fuzzed attempt\nmax_quanta=Scheduler-quantum ceiling per fuzzed attempt\ncoverage=Coverage signal guiding sampling\ncorpus=Seed/regression corpus directory\non_violation=Stop at the first finding, or collect findings within the run bound\nfindings_out=Write the signed findings ledger to this path\n",
                 guest_asset_help!(),
             ),
         ),
@@ -1591,7 +1599,7 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
         (
             "store",
             &[][..],
-            "about=Inspect or maintain a configured content store\nusage=Usage: crucible store [OPTIONS] <COMMAND>\ncommand.status=Describe one exact admitted store graph without accessing object bytes\ncommand.ensure=Read and authenticate one complete object without repair or promotion\ncommand.verify=Authenticate every bounded physical placement in one stable generation\ncommand.gc=Plan, cancel, or apply stopped-owner campaign-store garbage collection\ncommand.transform=Plan or apply one exact physical storage transformation\ncommand.credentials=Reload and validate deployment credential capabilities\ncommand.cleanup=Reclaim unreachable incomplete physical material under a stopped owner\ncommand.repair=Repair one physical copy from an independently authenticated peer\ncommand.pack-9p=Pack a host file or directory into a canonical 9p tree in --store\n",
+            "about=Inspect or maintain a configured content store\nusage=Usage: crucible store [OPTIONS] <COMMAND>\ncommand.status=Describe one exact admitted store graph without accessing object bytes\ncommand.ensure=Read and authenticate one complete object without repair or promotion\ncommand.verify=Authenticate every bounded physical placement in one stable generation\ncommand.gc=Plan, cancel, or apply stopped-owner campaign-store garbage collection\ncommand.transform=Plan or apply one exact physical storage transformation\ncommand.credentials=Reload and validate deployment credential capabilities\ncommand.cleanup=Reclaim unreachable incomplete physical material under a stopped owner\ncommand.repair=Repair one physical copy from an independently authenticated peer\ncommand.pack-9p=Pack a host file or directory into a canonical 9p tree in --store\ncommand.put-blob=Import a regular host file as a raw content-addressed blob in --store\n",
         ),
         (
             "debug",

@@ -206,13 +206,16 @@ impl QuantumLoop for SingleScheduler {
     }
 
     fn backend_observation_poll_boundary(&self, frontier: VirtualTime) -> VirtualTime {
-        frontier.max(self.event_log.condition_prefix().point().at())
+        frontier
     }
 
     fn resolved_event_observation(
         &self,
         event: &ScheduledEvent,
     ) -> Result<Option<ObservableEvent>, SchedulerError> {
+        if let Some(observation) = self.resolved_network_observation(event) {
+            return Ok(Some(observation));
+        }
         self.resolved_io_observation(event)
     }
 

@@ -270,6 +270,8 @@
         search \
         ${searchFixture} \
         --max-states 2 \
+        --max-virtual-time 1500ms \
+        --max-quanta 16 \
         --on-violation collect \
         > "/tmp/production-search.jsonl" \
         2> "/tmp/production-search.stderr"
@@ -285,6 +287,8 @@
         fuzz \
         ${fuzzFixture} \
         --runs 1 \
+        --max-virtual-time 51000000ticks \
+        --max-quanta 1024 \
         --corpus "/tmp/crucible-cli-fuzz-corpus" \
         > "/tmp/production-fuzz.jsonl"
 

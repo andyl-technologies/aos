@@ -620,32 +620,6 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
         None
     };
 
-    let deployment = crate::cli_verify_serve::resolve_cli_attempt_deployment(
-        cli.campaign_deployment.as_deref(),
-        &cli.artifact_dir,
-    )?;
-    let resources =
-        crate::cli_verify_serve::campaign_run::guarded_run_resources(deployment.resources, None)?;
-    let artifacts: std::sync::Arc<dyn crucible_engine::DagStore> = std::sync::Arc::new(
-        crucible_engine::LocalDagStore::new(default_run_store_root(cli)),
-    );
-    let mut lifecycle = production_qemu_lifecycle_config(
-        backend,
-        &GuestAssetOverrides::default(),
-        &deployment.run_state_root,
-    )?
-    .with_world_artifacts(artifacts.clone())
-    .with_signal_artifacts(artifacts);
-    if let Some((_, shared_sink)) = &formal_oracles {
-        lifecycle = lifecycle
-            .with_formal_sink(Arc::clone(shared_sink) as Arc<dyn crucible_engine::FormalEventSink>);
-    }
-    let preemption_evidence = bounded_scheduler_preemption
-        .then(crucible_daemon::BoundedSchedulerPreemptionEvidence::default);
-    if let Some(evidence) = preemption_evidence.clone() {
-        lifecycle = lifecycle.with_bounded_scheduler_preemption(evidence);
-    }
-
     let stop = match observation.map(crucible_campaign::Observation::stop) {
         Some(crucible_campaign::StopOutcome::Reached(stop)) => stop.clone(),
         Some(crucible_campaign::StopOutcome::BoundedPrimaryReached { stop, .. })
@@ -676,6 +650,50 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
         }
         _ => crucible_campaign::StopCondition::Terminal,
     };
+    let (stop_max_virtual_time_ticks, stop_max_quanta) = replay_stop_bounds(&stop);
+    let required_virtual_time_ticks = match (
+        stop_max_virtual_time_ticks,
+        model.schedule().recorded_virtual_time().map(|vt| vt.ticks),
+    ) {
+        (Some(deadline), Some(recorded)) => Some(deadline.max(recorded)),
+        (Some(deadline), None) => Some(deadline),
+        (None, Some(recorded)) if recorded > 0 => Some(recorded),
+        (None, _) => None,
+    };
+
+    let deployment = crate::cli_verify_serve::resolve_cli_attempt_deployment(
+        cli.campaign_deployment.as_deref(),
+        &cli.artifact_dir,
+    )?;
+    let resources = crate::cli_verify_serve::campaign_run::guarded_run_resources(
+        deployment.resources,
+        stop_max_quanta,
+    )?;
+    let artifacts: std::sync::Arc<dyn crucible_engine::DagStore> = std::sync::Arc::new(
+        crucible_engine::LocalDagStore::new(default_run_store_root(cli)),
+    );
+    let mut lifecycle = production_qemu_lifecycle_config(
+        backend,
+        &GuestAssetOverrides::default(),
+        &deployment.run_state_root,
+    )?
+    .with_run_ceiling_ticks(resolved_run_ceiling_ticks(
+        model.scenario_form(),
+        required_virtual_time_ticks,
+    ))
+    .with_quantum_budget(resolved_quantum_budget(stop_max_quanta))
+    .with_world_artifacts(artifacts.clone())
+    .with_signal_artifacts(artifacts);
+    if let Some((_, shared_sink)) = &formal_oracles {
+        lifecycle = lifecycle
+            .with_formal_sink(Arc::clone(shared_sink) as Arc<dyn crucible_engine::FormalEventSink>);
+    }
+    let preemption_evidence = bounded_scheduler_preemption
+        .then(crucible_daemon::BoundedSchedulerPreemptionEvidence::default);
+    if let Some(evidence) = preemption_evidence.clone() {
+        lifecycle = lifecycle.with_bounded_scheduler_preemption(evidence);
+    }
+
     let mut request =
         crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest::new(
             model.scenario_form().clone(),
@@ -721,4 +739,44 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
         bounded_scheduler_preemption_applied: host_scheduler_preemption
             .is_some_and(|snapshot| snapshot.applied),
     })
+}
+
+fn replay_stop_bounds(stop: &crucible_campaign::StopCondition) -> (Option<u64>, Option<u64>) {
+    match stop {
+        crucible_campaign::StopCondition::Bounded {
+            primary,
+            virtual_time_picoseconds,
+            execution_quanta,
+        } => {
+            let (primary_vt, primary_quanta) = replay_stop_bounds(primary);
+            let max_vt = match (*virtual_time_picoseconds, primary_vt) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let max_quanta = match (*execution_quanta, primary_quanta) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            (max_vt, max_quanta)
+        }
+        crucible_campaign::StopCondition::VirtualTimePicoseconds(ticks) => (Some(*ticks), None),
+        crucible_campaign::StopCondition::ExecutionQuanta(quanta)
+        | crucible_campaign::StopCondition::NextChoiceOrExecutionQuanta {
+            execution_quanta: quanta,
+        }
+        | crucible_campaign::StopCondition::Observation(
+            crucible_campaign::ObservationCondition::SchedulerQuiescentOrExecutionQuanta {
+                execution_quanta: quanta,
+            },
+        ) => (None, Some(*quanta)),
+        crucible_campaign::StopCondition::VirtualTimeOrExecutionQuanta {
+            virtual_time_picoseconds,
+            execution_quanta,
+        } => (Some(*virtual_time_picoseconds), Some(*execution_quanta)),
+        crucible_campaign::StopCondition::NextChoice
+        | crucible_campaign::StopCondition::NamedBoundary(_)
+        | crucible_campaign::StopCondition::EventCount(_)
+        | crucible_campaign::StopCondition::Terminal
+        | crucible_campaign::StopCondition::Observation(_) => (None, None),
+    }
 }

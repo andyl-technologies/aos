@@ -259,6 +259,7 @@ pub(crate) fn run_search_workflow_with_graph_and_failure_oracle(
         failures: run.discovered_failures.len(),
         property_findings: run.discovered_failures.len(),
         timeout_findings: 0,
+        crash_findings: 0,
         exhausted: run.exhausted,
         failure_oracle: failure_oracle_label.to_string(),
         schedule_named_truths: plan
@@ -442,7 +443,9 @@ pub(crate) fn apply_local_double_search_report(
     report: &LocalDoubleSearchReport,
 ) {
     let budget_exhausted = !report.exhausted;
-    let status = if report.property_findings > 0 {
+    let status = if report.crash_findings > 0 {
+        BackendCommandStatus::Crashed
+    } else if report.property_findings > 0 {
         BackendCommandStatus::Failed
     } else if report.timeout_findings > 0 {
         BackendCommandStatus::Timeout

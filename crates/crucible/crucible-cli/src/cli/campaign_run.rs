@@ -63,6 +63,32 @@ fn guarded_campaign_execution_shape_eligible(plan: &RunInvocationPlan) -> bool {
         && !plan.collect_execution_fingerprints
 }
 
+/// Builds the local-QEMU lifecycle configuration for one `run` or `save` plan.
+///
+/// Propagates both the resolved virtual-time run ceiling and the explicit
+/// quantum budget, and attaches the optional world/signal artifact store.
+pub(super) fn run_qemu_lifecycle_config(
+    backend: &ResolvedLocalBackend,
+    run_plan: &RunInvocationPlan,
+    default_run_state_root: &Path,
+) -> Result<crucible_daemon::ProductionVmLifecycleConfig, CliError> {
+    let mut lifecycle =
+        production_qemu_lifecycle_config(backend, &run_plan.guest_assets, default_run_state_root)?
+            .with_run_ceiling_ticks(resolved_run_ceiling_ticks(
+                run_plan.scenario.scenario_form(),
+                run_plan.max_virtual_time_ticks,
+            ))
+            .with_quantum_budget(resolved_quantum_budget(run_plan.max_quanta));
+    if let Some(store_root) = &run_plan.save_store_root {
+        let artifacts: Arc<dyn crucible_engine::DagStore> =
+            Arc::new(crucible_engine::LocalDagStore::new(store_root));
+        lifecycle = lifecycle
+            .with_world_artifacts(Arc::clone(&artifacts))
+            .with_signal_artifacts(artifacts);
+    }
+    Ok(lifecycle)
+}
+
 /// Runs one local-QEMU command through shared campaign ownership.
 pub(super) fn run_local_qemu_campaign_workflow(
     backend: &ResolvedLocalBackend,
@@ -72,18 +98,7 @@ pub(super) fn run_local_qemu_campaign_workflow(
     run_plan: &RunInvocationPlan,
 ) -> Result<BackendCommandOutcome, CliError> {
     let default_run_state = default_run_state_root(&run_plan.artifact_dir)?;
-    let mut lifecycle =
-        production_qemu_lifecycle_config(backend, &run_plan.guest_assets, &default_run_state)?
-            .with_run_ceiling_ticks(scenario_run_ceiling_ticks(
-                run_plan.scenario.scenario_form(),
-            ));
-    if let Some(store_root) = &run_plan.save_store_root {
-        let artifacts: Arc<dyn crucible_engine::DagStore> =
-            Arc::new(crucible_engine::LocalDagStore::new(store_root));
-        lifecycle = lifecycle
-            .with_world_artifacts(Arc::clone(&artifacts))
-            .with_signal_artifacts(artifacts);
-    }
+    let lifecycle = run_qemu_lifecycle_config(backend, run_plan, &default_run_state)?;
     let campaign = execute_local_qemu_campaign(backend, run_plan, lifecycle)?;
 
     campaign_run_outcome(
@@ -117,21 +132,7 @@ pub(super) fn run_local_qemu_interactive_workflow(
         &run_plan.artifact_dir,
     )?;
     let resources = guarded_run_resources(deployment.resources, run_plan.max_quanta)?;
-    let mut lifecycle = production_qemu_lifecycle_config(
-        backend,
-        &run_plan.guest_assets,
-        &deployment.run_state_root,
-    )?
-    .with_run_ceiling_ticks(scenario_run_ceiling_ticks(
-        run_plan.scenario.scenario_form(),
-    ));
-    if let Some(store_root) = &run_plan.save_store_root {
-        let artifacts: Arc<dyn crucible_engine::DagStore> =
-            Arc::new(crucible_engine::LocalDagStore::new(store_root));
-        lifecycle = lifecycle
-            .with_world_artifacts(Arc::clone(&artifacts))
-            .with_signal_artifacts(artifacts);
-    }
+    let mut lifecycle = run_qemu_lifecycle_config(backend, run_plan, &deployment.run_state_root)?;
     let resolved_oracles = if run_plan.formal_oracle.is_active() {
         let resolved = Arc::new(run_plan.formal_oracle.spawn_and_resolve()?);
         let shared_sink = resolved.new_shared_sink();
@@ -208,9 +209,7 @@ pub(crate) fn guarded_run_resources(
     deployment: AttemptResourceLimits,
     requested_quanta: Option<u64>,
 ) -> Result<AttemptResourceLimits, CliError> {
-    let admitted_quanta = requested_quanta
-        .unwrap_or(PRODUCTION_CLI_QUANTUM_BUDGET)
-        .max(PRODUCTION_CLI_QUANTUM_BUDGET);
+    let admitted_quanta = resolved_quantum_budget(requested_quanta);
     if deployment.maximum_execution_quanta() < admitted_quanta {
         return Err(backend_error(format!(
             "campaign deployment admits {} execution quanta, below the run requirement of {admitted_quanta}",
@@ -227,6 +226,16 @@ pub(crate) fn guarded_run_resources(
 }
 
 fn guarded_discovery_stop(plan: &RunInvocationPlan) -> Result<StopCondition, CliError> {
+    let virtual_time_deadline = match (&plan.max_virtual_time, plan.max_virtual_time_ticks) {
+        (Some(_), Some(deadline)) => Some(deadline),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(backend_error(
+                "the parsed virtual-time deadline is internally inconsistent",
+            ));
+        }
+        (None, None) => None,
+    };
+
     if plan.terminal_condition == RunTerminalCondition::Property {
         if plan
             .scenario
@@ -240,20 +249,14 @@ fn guarded_discovery_stop(plan: &RunInvocationPlan) -> Result<StopCondition, Cli
                 plan.scenario.scenario_id().to_hex()
             )));
         }
-        return Ok(StopCondition::Observation(
-            ObservationCondition::AnyAssertionViolationTransition,
-        ));
-    }
-
-    let virtual_time_deadline = match (&plan.max_virtual_time, plan.max_virtual_time_ticks) {
-        (Some(_), Some(deadline)) => Some(deadline),
-        (Some(_), None) | (None, Some(_)) => {
-            return Err(backend_error(
-                "the parsed virtual-time deadline is internally inconsistent",
-            ));
+        let primary =
+            StopCondition::Observation(ObservationCondition::AnyAssertionViolationTransition);
+        if virtual_time_deadline.is_some() || plan.max_quanta.is_some() {
+            return StopCondition::bounded(primary, virtual_time_deadline, plan.max_quanta)
+                .map_err(|error| campaign_run_error("build bounded property stop", error));
         }
-        (None, None) => None,
-    };
+        return Ok(primary);
+    }
 
     match (virtual_time_deadline, plan.max_quanta) {
         (Some(virtual_time_picoseconds), Some(execution_quanta)) => {

@@ -310,6 +310,7 @@ fn build_or_restore_scheduler(
         }
         scheduler
     };
+    scheduler.set_max_quantum_ticks(config.max_quantum_ticks());
     if let Some(sink) = config.formal_sink() {
         scheduler.set_formal_sink(Some(Arc::clone(sink)));
     }

@@ -36,6 +36,7 @@ fn cli_help_process_outputs_top_level_surface() -> Result<(), Box<dyn Error>> {
         "triage",
         "debug",
         "serve",
+        "scenario",
         "completions",
         "--seed <u64|hex>",
         "Root entropy. Overrides CRUCIBLE_SEED",
@@ -204,6 +205,7 @@ fn cli_help_process_outputs_every_normative_subcommand_surface() -> Result<(), B
         ("search", "--strategy <bfs|dfs|guided>"),
         ("fuzz", "<FAMILY|--family <path|hash>>"),
         ("serve", "--listen <addr>"),
+        ("scenario", "seal"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_crucible"))
             .args([subcommand, "--help"])
@@ -253,6 +255,44 @@ fn cli_replay_help_exposes_bounded_scheduler_preemption() -> Result<(), Box<dyn 
     assert!(stdout.contains(
         "Inject and require authenticated bounded host scheduler preemption during live QEMU replay"
     ));
+
+    Ok(())
+}
+
+#[test]
+fn cli_store_and_scenario_seal_help_expose_authoring_asset_commands() -> Result<(), Box<dyn Error>>
+{
+    let store_help = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args(["store", "--help"])
+        .output()?;
+    assert!(store_help.status.success());
+    assert!(store_help.stderr.is_empty());
+    let store_stdout = String::from_utf8(store_help.stdout)?;
+    assert!(store_stdout.contains("pack-9p"));
+    assert!(store_stdout.contains("put-blob"));
+
+    let seal_help = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args(["scenario", "seal", "--help"])
+        .output()?;
+    assert!(seal_help.status.success());
+    assert!(seal_help.stderr.is_empty());
+    let seal_stdout = String::from_utf8(seal_help.stdout)?;
+    for needle in [
+        "-o, --out <PATH>",
+        "--kernel <PATH>",
+        "--root-image <PATH>",
+        "--initrd <PATH>",
+        "--node-kernel <NODE=PATH>",
+        "--node-root-image <NODE=PATH>",
+        "--node-initrd <NODE=PATH>",
+        "--use-env-assets",
+        "--block-artifact <IO_NODE=PATH>",
+    ] {
+        assert!(
+            seal_stdout.contains(needle),
+            "scenario seal help is missing `{needle}`:\n{seal_stdout}",
+        );
+    }
 
     Ok(())
 }
@@ -405,6 +445,17 @@ fn cli_process_rejects_normative_conflicts_and_incomplete_alternatives()
         (
             "fuzz positional plus flag family",
             &["fuzz", "family.toml", "--family", "blake3:family"][..],
+        ),
+        (
+            "scenario seal out plus in-place",
+            &[
+                "scenario",
+                "seal",
+                "draft.toml",
+                "--out",
+                "sealed.toml",
+                "--in-place",
+            ][..],
         ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_crucible"))

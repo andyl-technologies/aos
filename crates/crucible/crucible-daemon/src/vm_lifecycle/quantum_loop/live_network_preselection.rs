@@ -32,7 +32,7 @@ impl ProductionVmLifecycleLoop {
             .point()
             .at();
         let storage_observations = queued.drain_ready(prefix_at.ticks);
-        let io_completions = queued.drain_ready_io_completions(outcome.frontier.max(prefix_at));
+        let io_completions = queued.drain_ready_io_completions(outcome.frontier);
         drop(queued);
         if !storage_observations.is_empty() {
             let append = self
@@ -43,11 +43,26 @@ impl ProductionVmLifecycleLoop {
             merge_event_log_append(&mut outcome, append);
         }
         if !io_completions.is_empty() {
+            // Keep black-box I/O completion timestamps bounded by the
+            // conservative frontier while preserving a monotonic closing
+            // evaluation boundary when a leading sibling is ahead of frontier.
+            let boundary_at = outcome.frontier.max(
+                self.authority
+                    .inner
+                    .loop_impl()
+                    .condition_event_log_prefix()
+                    .point()
+                    .at(),
+            );
             let append = self
                 .authority
                 .inner
                 .loop_impl_mut()
-                .append_observable_events(io_completions)?;
+                .append_observations_at_boundary(
+                    io_completions,
+                    boundary_at,
+                    crucible_engine::SchedulerEvaluationBoundaryKind::Quantum,
+                )?;
             merge_event_log_append(&mut outcome, append);
         }
 

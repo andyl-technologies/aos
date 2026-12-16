@@ -28,6 +28,8 @@ mod formal_trace;
 mod input_replan;
 #[path = "tests/io_origin.rs"]
 mod io_origin;
+#[path = "tests/max_quantum_ticks.rs"]
+mod max_quantum_ticks;
 #[path = "tests/network_checkpoint.rs"]
 mod network_checkpoint;
 #[path = "tests/ordering.rs"]

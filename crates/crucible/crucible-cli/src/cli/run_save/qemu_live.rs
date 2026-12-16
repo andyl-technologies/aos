@@ -8,38 +8,21 @@ use std::sync::Arc;
 mod finding_frames;
 use finding_frames::property_violation_from_frames;
 
-/// Maximum scheduler quanta for one live exploration realization.
-///
-/// Exact local events and conservative link horizons may split a realization;
-/// the bound leaves room for both VM nodes and terminal scheduler settling.
-pub(crate) const LIVE_EXPLORATION_QUANTUM_LIMIT: u64 = 16;
-
-/// Maximum scheduler quanta for one live fuzz realization.
-///
-/// Reaching this exact bound after producing coverage is normal campaign
-/// completion. An earlier timeout remains a finding, while a realization with
-/// no coverage fails closed before it can influence the corpus.
-pub(crate) const LIVE_FUZZ_QUANTUM_LIMIT: u64 = 1_024;
-
-/// Terminal timeline-tick ceiling for one live fuzz realization.
-///
-/// Production node construction authenticates the guest at the one-million
-/// instruction boot boundary. At 50 ps per retired instruction, that boundary
-/// is 50 million logical ticks. One additional million ticks exposes retained
-/// setup coverage while keeping each iteration below the general run ceiling.
-pub(crate) const LIVE_FUZZ_RUN_CEILING_TICKS: u64 = 51_000_000;
-
-/// Terminal timeline-tick ceiling for one live exploration realization.
-///
-/// The certified stock-kernel network workload and scheduler settling fit
-/// within 1.5 seconds of virtual time at 1000 logical ticks per nanosecond.
-pub(crate) const LIVE_EXPLORATION_RUN_CEILING_TICKS: u64 = 1_500_000_000_000;
-
 /// Five-second virtual-time ceiling for a production CLI lifecycle session.
 pub(crate) const PRODUCTION_CLI_RUN_CEILING_TICKS: u64 = 5_000_000_000_000;
 
 /// Scheduler-quantum ceiling for a production CLI lifecycle session.
 pub(crate) const PRODUCTION_CLI_QUANTUM_BUDGET: u64 = 10_000;
+
+/// Default deterministic per-RUN virtual-time step cap (500 ms in picosecond
+/// ticks) for live CLI QEMU lifecycles.
+///
+/// Slicing multi-second virtual-time horizons into 500 ms RUN steps allows
+/// single-VM and linkless scenarios to return to the host scheduler regularly
+/// to drain UART observations and evaluate `console_match`, `guest_marker`,
+/// and assertion stop conditions as soon as the workload completes, without
+/// perturbing multi-node scenarios already bounded by tighter link lookahead.
+pub(crate) const PRODUCTION_CLI_MAX_QUANTUM_TICKS: u64 = 500_000_000_000;
 
 /// Per-node wall-clock timeout for a production CLI lifecycle step.
 const PRODUCTION_CLI_COMPLETION_TIMEOUT: Duration = Duration::from_secs(300);
@@ -214,40 +197,45 @@ fn attach_qemu_findings_outputs(
     findings: Vec<crate::cli_report::TriageFindingEvidence>,
     reproduction_artifacts: Vec<Vec<u8>>,
 ) -> Result<(), CliError> {
-    if findings.is_empty() && findings_out.is_none() {
-        return Ok(());
-    }
-    let (path, digest, ledger_bytes) = crate::cli_triage_debug::write_reproduction_findings_ledger(
-        artifact_dir,
-        findings_out,
-        &findings,
-    )?;
-    let store = crucible_engine::LocalDagStore::new(store_root.to_path_buf());
-    let stored = store.put(&ledger_bytes).map_err(CliError::Store)?;
-    if stored != digest {
-        return Err(artifact_error(
-            "stored findings ledger did not match its content identity",
-        ));
-    }
-    outcome.stdout.push(format!(
-        "findings-ledger\tpath={}\tdigest={}\tfindings={}",
-        path.display(),
-        format_content_hash_ref(digest),
-        findings.len()
-    ));
-    outcome.canonical_log.push(CanonicalLogEntry {
-        sequence: outcome.canonical_log.len() as u64,
-        virtual_time_ticks: outcome.canonical_log.len() as u64,
-        node: String::from("crucible"),
-        kind: String::from("signed_findings_ledger"),
-        summary: format!(
-            "digest={} findings={}",
+    if !findings.is_empty() || findings_out.is_some() {
+        let (path, digest, ledger_bytes) =
+            crate::cli_triage_debug::write_reproduction_findings_ledger(
+                artifact_dir,
+                findings_out,
+                &findings,
+            )?;
+        let store = crucible_engine::LocalDagStore::new(store_root.to_path_buf());
+        let stored = store.put(&ledger_bytes).map_err(CliError::Store)?;
+        if stored != digest {
+            return Err(artifact_error(
+                "stored findings ledger did not match its content identity",
+            ));
+        }
+        outcome.stdout.push(format!(
+            "findings-ledger\tpath={}\tdigest={}\tfindings={}",
+            path.display(),
             format_content_hash_ref(digest),
             findings.len()
-        ),
-    });
+        ));
+        outcome.canonical_log.push(CanonicalLogEntry {
+            sequence: outcome.canonical_log.len() as u64,
+            virtual_time_ticks: outcome.canonical_log.len() as u64,
+            node: String::from("crucible"),
+            kind: String::from("signed_findings_ledger"),
+            summary: format!(
+                "digest={} findings={}",
+                format_content_hash_ref(digest),
+                findings.len()
+            ),
+        });
+        outcome.canonical_log_digest = canonical_log_digest(&outcome.canonical_log);
+    }
     match reproduction_artifacts.as_slice() {
-        [artifact] => outcome.reproduction_artifact = Some(artifact.clone()),
+        [] => {}
+        [artifact] => {
+            outcome.artifact_digest = content_address_bytes(artifact);
+            outcome.reproduction_artifact = Some(artifact.clone());
+        }
         artifacts => {
             outcome.side_reproduction_artifacts = artifacts
                 .iter()
@@ -256,7 +244,6 @@ fn attach_qemu_findings_outputs(
                 .collect();
         }
     }
-    outcome.canonical_log_digest = canonical_log_digest(&outcome.canonical_log);
     Ok(())
 }
 
@@ -304,7 +291,7 @@ pub(crate) fn run_local_qemu_verify_workflow(
         run_plan.collect_execution_fingerprints = false;
         let (lifecycle, preemption_evidence) = verify_qemu_lifecycle_config(
             backend,
-            seeded_scenario.scenario_form(),
+            &run_plan,
             reduction.host_profile,
             &verify_plan.store_root,
             &verify_plan.artifact_dir,
@@ -447,9 +434,35 @@ pub(crate) fn scenario_run_ceiling_ticks(scenario: &crucible_engine::ScenarioDef
     }
 }
 
+/// Computes the virtual-time run ceiling for a live QEMU lifecycle session.
+///
+/// Covers every authored coordinate in `scenario`, never below
+/// [`PRODUCTION_CLI_RUN_CEILING_TICKS`]. When an explicit virtual-time deadline
+/// is configured, the ceiling is strictly above that deadline (saturating at
+/// `u64::MAX`) so a requested `VirtualTime` or `PolicyTimeout` stop fires
+/// before `SingleScheduler::reached_time_limit()`.
+pub(crate) fn resolved_run_ceiling_ticks(
+    scenario: &crucible_engine::ScenarioDefForm,
+    max_virtual_time_ticks: Option<u64>,
+) -> u64 {
+    let base = scenario_run_ceiling_ticks(scenario);
+    match max_virtual_time_ticks {
+        Some(deadline) => base.max(deadline.saturating_add(1)),
+        None => base,
+    }
+}
+
+/// Computes the scheduler quantum budget for a live QEMU lifecycle session,
+/// never below [`PRODUCTION_CLI_QUANTUM_BUDGET`].
+pub(crate) fn resolved_quantum_budget(max_quanta: Option<u64>) -> u64 {
+    max_quanta
+        .unwrap_or(PRODUCTION_CLI_QUANTUM_BUDGET)
+        .max(PRODUCTION_CLI_QUANTUM_BUDGET)
+}
+
 fn verify_qemu_lifecycle_config(
     backend: &ResolvedLocalBackend,
-    scenario: &crucible_engine::ScenarioDefForm,
+    run_plan: &RunInvocationPlan,
     profile: VerifyHostProfile,
     store_root: &Path,
     artifact_dir: &Path,
@@ -473,7 +486,11 @@ fn verify_qemu_lifecycle_config(
     );
     let default_run_state = default_run_state_root(artifact_dir)?;
     let mut config = production_qemu_lifecycle_config(backend, guest_assets, &default_run_state)?
-        .with_run_ceiling_ticks(scenario_run_ceiling_ticks(scenario))
+        .with_run_ceiling_ticks(resolved_run_ceiling_ticks(
+            run_plan.scenario.scenario_form(),
+            run_plan.max_virtual_time_ticks,
+        ))
+        .with_quantum_budget(resolved_quantum_budget(run_plan.max_quanta))
         .with_maximum_host_workers(profile.executor_workers)
         .with_world_artifacts(artifacts.clone())
         .with_signal_artifacts(artifacts);
@@ -770,6 +787,7 @@ pub(crate) fn production_qemu_lifecycle_config(
     .with_root_image_format(root_image_format)
     .with_run_ceiling_ticks(PRODUCTION_CLI_RUN_CEILING_TICKS)
     .with_quantum_budget(PRODUCTION_CLI_QUANTUM_BUDGET)
+    .with_max_quantum_ticks(PRODUCTION_CLI_MAX_QUANTUM_TICKS)
     .with_completion_timeout(PRODUCTION_CLI_COMPLETION_TIMEOUT);
     if let Some(kernel_cmdline) = live_qemu_kernel_cmdline(overrides.kernel_cmdline.as_deref()) {
         config = config.with_kernel_cmdline_prefix(kernel_cmdline);

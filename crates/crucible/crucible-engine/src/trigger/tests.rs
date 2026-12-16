@@ -486,3 +486,242 @@ fn trigger_assertion_and_eventually_obligation_formal_trace_is_zero_perturbation
         assert_eq!(decoded.channel(), TraceChannel::TRIGGERS);
     }
 }
+
+#[test]
+fn deferred_sub_boundary_pulses_fire_once_and_reset_on_subsequent_same_tick_boundary() {
+    let node = NodeId {
+        name: String::from("node-a"),
+    };
+    let world = World::from_nodes(vec![WorldNode {
+        id: node.clone(),
+        arch: VmArchitecture::X86_64,
+        memory_mib: NodeTemplate::DEFAULT_MEMORY_MIB,
+        cmdline: String::new(),
+        ready_point: ReadyPoint::FixedIcount {
+            icount: Icount { retired: 1 },
+        },
+        white_box: WhiteBoxPolicy::Enabled,
+        smp_vcpus: NodeTemplate::DEFAULT_SMP_VCPUS,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    }])
+    .unwrap_or_else(|error| panic!("valid world: {error}"));
+
+    let marker = MarkerId::from_name("deferred.marker");
+    let code_point = CodePoint::GuestAddress { address: 0x4010 };
+    let mem_place = MemPlace::Register {
+        name: String::from("rax"),
+        width: crate::MemoryWidth::U64,
+    };
+
+    let graph = EventGraph::new_for_world(
+        vec![
+            Event::repeatable(
+                EventId::from_name("on-console"),
+                Some(Condition::console_match(
+                    node.clone(),
+                    RegexProgram::from_pattern("CRUCIBLE_BUG_FOUND"),
+                )),
+                Action::Log {
+                    level: LogLevel::Error,
+                    message: String::from("console"),
+                },
+            ),
+            Event::repeatable(
+                EventId::from_name("on-network"),
+                Some(Condition::network_match(
+                    None,
+                    FramePredicate::contains(b"ack".to_vec()),
+                )),
+                Action::Log {
+                    level: LogLevel::Info,
+                    message: String::from("network"),
+                },
+            ),
+            Event::repeatable(
+                EventId::from_name("on-io"),
+                Some(Condition::io_pattern(node.clone(), IoEventKind::Fsync)),
+                Action::Log {
+                    level: LogLevel::Info,
+                    message: String::from("io"),
+                },
+            ),
+            Event::repeatable(
+                EventId::from_name("on-node-state"),
+                Some(Condition::node_state(node.clone(), NodeLifecycle::Crashed)),
+                Action::Log {
+                    level: LogLevel::Info,
+                    message: String::from("state"),
+                },
+            ),
+            Event::repeatable(
+                EventId::from_name("on-marker"),
+                Some(Condition::guest_marker(marker.clone())),
+                Action::Log {
+                    level: LogLevel::Info,
+                    message: String::from("marker"),
+                },
+            ),
+            Event::repeatable(
+                EventId::from_name("on-coverage"),
+                Some(Condition::coverage_point(node.clone(), code_point.clone())),
+                Action::Log {
+                    level: LogLevel::Info,
+                    message: String::from("coverage"),
+                },
+            ),
+            Event::repeatable(
+                EventId::from_name("on-memory"),
+                Some(Condition::memory_predicate(
+                    node.clone(),
+                    mem_place.clone(),
+                    MemoryCmp::Eq,
+                    0xdead_beef,
+                )),
+                Action::Log {
+                    level: LogLevel::Info,
+                    message: String::from("memory"),
+                },
+            ),
+        ],
+        &world,
+    )
+    .unwrap_or_else(|error| panic!("valid event graph: {error}"));
+
+    let properties = Properties::from_assertions_for_world(
+        &world,
+        vec![AssertionDef {
+            id: AssertionId::from_name("sometimes-console-bug"),
+            message: String::from("deferred console pulse satisfies assertion"),
+            property: Property::Sometimes {
+                predicate: Condition::console_match(
+                    node.clone(),
+                    RegexProgram::from_pattern("CRUCIBLE_BUG_FOUND"),
+                ),
+            },
+        }],
+    )
+    .unwrap_or_else(|error| panic!("valid properties: {error}"));
+
+    let mut log = crate::EventLog::new();
+    let mut state = EventGraphState::new();
+    let mut assertions =
+        HostAssertionEvaluator::new(&properties).with_world_white_box_policies(&world);
+    let mut oracle = BlackBoxHostOracle;
+
+    // Leading sibling advances condition prefix to t=120.
+    log.append_evaluation_boundary(
+        VirtualTime { ticks: 120 },
+        SchedulerEvaluationBoundaryKind::Quantum,
+    )
+    .unwrap_or_else(|error| panic!("leading boundary: {error}"));
+    assertions.observe_prefix(log.condition_prefix(), &mut oracle);
+    let initial =
+        ConditionEvaluationPass::from_log_prefix_ref(log.condition_prefix(), false_condition_leaf)
+            .with_world_white_box_policies(&world)
+            .evaluate_event_graph(&graph, &mut state);
+    assert!(initial.is_empty());
+
+    // Lagging sibling drains deferred observations at t=40..50 behind boundary t=120.
+    log.append_observations_at_boundary(
+        vec![
+            ObservableEvent::console_output(
+                VirtualTime { ticks: 40 },
+                node.clone(),
+                b"CRUCIBLE_BUG_FOUND\n".to_vec(),
+            ),
+            ObservableEvent::network_delivered(VirtualTime { ticks: 42 }, None, b"ack".to_vec()),
+            ObservableEvent::io_completion(
+                VirtualTime { ticks: 44 },
+                node.clone(),
+                IoEventKind::Fsync,
+                Vec::new(),
+            ),
+            ObservableEvent::node_state(
+                VirtualTime { ticks: 46 },
+                node.clone(),
+                NodeLifecycle::Crashed,
+            ),
+            ObservableEvent::guest_marker(Icount { retired: 47 }, node.clone(), marker),
+            ObservableEvent::coverage_block(Icount { retired: 48 }, node.clone(), 0x4010, 16),
+            ObservableEvent::memory_sample(
+                VirtualTime { ticks: 50 },
+                Icount { retired: 50 },
+                node.clone(),
+                ResolvedMemPlace::register("rax", 8),
+                0xdead_beef,
+            ),
+        ],
+        VirtualTime { ticks: 120 },
+        SchedulerEvaluationBoundaryKind::Quantum,
+    )
+    .unwrap_or_else(|error| panic!("deferred batch: {error}"));
+
+    let assertion_outcomes = assertions.observe_prefix(log.condition_prefix(), &mut oracle);
+    assert_eq!(assertion_outcomes.len(), 1);
+    assert_eq!(
+        assertion_outcomes[0].kind,
+        HostAssertionOutcomeKind::Satisfied
+    );
+
+    let fired =
+        ConditionEvaluationPass::from_log_prefix_ref(log.condition_prefix(), false_condition_leaf)
+            .with_world_white_box_policies(&world)
+            .evaluate_event_graph(&graph, &mut state);
+    let fired_names = fired
+        .iter()
+        .map(|firing| firing.event().name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        fired_names,
+        vec![
+            "on-console",
+            "on-network",
+            "on-io",
+            "on-node-state",
+            "on-marker",
+            "on-coverage",
+            "on-memory",
+        ]
+    );
+
+    // Another quantum at the same boundary t=120 with no new observations must
+    // NOT double-fire any pulse, and must let Repeatable edges fall to false.
+    log.append_evaluation_boundary(
+        VirtualTime { ticks: 120 },
+        SchedulerEvaluationBoundaryKind::Quantum,
+    )
+    .unwrap_or_else(|error| panic!("quiet boundary: {error}"));
+    let quiet =
+        ConditionEvaluationPass::from_log_prefix_ref(log.condition_prefix(), false_condition_leaf)
+            .with_world_white_box_policies(&world)
+            .evaluate_event_graph(&graph, &mut state);
+    assert!(quiet.is_empty());
+
+    // A second deferred ConsoleOutput at t=60 behind boundary t=120 fires the
+    // Repeatable console trigger cleanly on its new rising edge, while the
+    // second CoverageBlock hit at the same address remains suppressed (first-hit).
+    log.append_observations_at_boundary(
+        vec![
+            ObservableEvent::console_output(
+                VirtualTime { ticks: 60 },
+                node.clone(),
+                b"CRUCIBLE_BUG_FOUND\n".to_vec(),
+            ),
+            ObservableEvent::coverage_block(Icount { retired: 61 }, node, 0x4010, 16),
+        ],
+        VirtualTime { ticks: 120 },
+        SchedulerEvaluationBoundaryKind::Quantum,
+    )
+    .unwrap_or_else(|error| panic!("second deferred batch: {error}"));
+    let second =
+        ConditionEvaluationPass::from_log_prefix_ref(log.condition_prefix(), false_condition_leaf)
+            .with_world_white_box_policies(&world)
+            .evaluate_event_graph(&graph, &mut state);
+    let second_names = second
+        .iter()
+        .map(|firing| firing.event().name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(second_names, vec!["on-console"]);
+}

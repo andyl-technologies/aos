@@ -244,6 +244,12 @@ pub(crate) struct SearchArgs {
     /// Budget on materialized states.
     #[arg(long, value_name = "n", default_value_t = 1)]
     pub(crate) max_states: u64,
+    /// Virtual-time ceiling per explored attempt.
+    #[arg(long, value_name = "dur")]
+    pub(crate) max_virtual_time: Option<String>,
+    /// Scheduler-quantum ceiling per explored attempt.
+    #[arg(long, value_name = "n")]
+    pub(crate) max_quanta: Option<u64>,
     /// Stop at the first finding, or collect findings within the search bound.
     #[arg(long, value_enum, value_name = "stop|collect")]
     pub(crate) on_violation: Option<SearchOnViolationArg>,
@@ -258,6 +264,8 @@ pub(crate) struct SearchArgs {
     pub(crate) retained_evidence: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
+    #[command(flatten)]
+    pub(crate) stage: StageArgs,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -277,6 +285,12 @@ pub(crate) struct FuzzArgs {
     /// Number of family instances to run.
     #[arg(long, value_name = "n", default_value_t = 1)]
     pub(crate) runs: u64,
+    /// Virtual-time ceiling per fuzzed attempt.
+    #[arg(long, value_name = "dur")]
+    pub(crate) max_virtual_time: Option<String>,
+    /// Scheduler-quantum ceiling per fuzzed attempt.
+    #[arg(long, value_name = "n")]
+    pub(crate) max_quanta: Option<u64>,
     /// Coverage signal guiding sampling.
     #[arg(
         long,
@@ -687,4 +701,62 @@ pub(crate) struct CompletionsArgs {
     /// Select completion shell.
     #[arg(value_enum)]
     pub(crate) shell: Shell,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub(crate) struct ScenarioArgs {
+    #[command(subcommand)]
+    pub(crate) command: ScenarioCommand,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub(crate) enum ScenarioCommand {
+    /// Compute canonical content-hash IDs and emit sealed v9 scenario TOML.
+    Seal(ScenarioSealArgs),
+    /// Strictly verify a sealed v9 scenario TOML file and report its canonical IDs.
+    Validate(ScenarioValidateArgs),
+}
+
+#[derive(Args, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScenarioSealArgs {
+    /// Input scenario TOML file, or `-` to read from stdin.
+    #[arg(value_name = "INPUT")]
+    pub(crate) input: PathBuf,
+    /// Write sealed scenario TOML to this path instead of stdout.
+    #[arg(short = 'o', long, value_name = "PATH", conflicts_with = "in_place")]
+    pub(crate) out: Option<PathBuf>,
+    /// Atomically overwrite the input file in place.
+    #[arg(short = 'i', long, action = ArgAction::SetTrue, conflicts_with = "out")]
+    pub(crate) in_place: bool,
+    /// Hash this guest kernel file with BLAKE3 and set `kernel` on every VM node.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) kernel: Option<PathBuf>,
+    /// Hash this root image file with BLAKE3 and set `root_image` on every VM node.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) root_image: Option<PathBuf>,
+    /// Hash this initrd file with BLAKE3 and set `initrd` on every VM node.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) initrd: Option<PathBuf>,
+    /// Hash and set `kernel` for one named VM node (`NODE=PATH`, repeatable).
+    #[arg(long, value_name = "NODE=PATH", action = ArgAction::Append)]
+    pub(crate) node_kernel: Vec<String>,
+    /// Hash and set `root_image` for one named VM node (`NODE=PATH`, repeatable).
+    #[arg(long, value_name = "NODE=PATH", action = ArgAction::Append)]
+    pub(crate) node_root_image: Vec<String>,
+    /// Hash and set `initrd` for one named VM node (`NODE=PATH`, repeatable).
+    #[arg(long, value_name = "NODE=PATH", action = ArgAction::Append)]
+    pub(crate) node_initrd: Vec<String>,
+    /// Fill unset --kernel/--root-image/--initrd from CRUCIBLE_* environment variables.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub(crate) use_env_assets: bool,
+    /// Hash a block disk image for one `block` I/O node (`IO_NODE=PATH`, repeatable); also stores into --store when set.
+    #[arg(long, value_name = "IO_NODE=PATH", action = ArgAction::Append)]
+    pub(crate) block_artifact: Vec<String>,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub(crate) struct ScenarioValidateArgs {
+    /// Sealed scenario TOML file, or `-` to read from stdin.
+    #[arg(value_name = "INPUT")]
+    pub(crate) input: PathBuf,
 }

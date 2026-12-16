@@ -17,6 +17,7 @@ pub(crate) enum CliSubcommand {
     Serve,
     Campaign,
     Store,
+    Scenario,
     Completions,
 }
 
@@ -36,6 +37,7 @@ impl CliSubcommand {
             Commands::Serve(_) => Self::Serve,
             Commands::Campaign(_) => Self::Campaign,
             Commands::Store(_) => Self::Store,
+            Commands::Scenario(_) => Self::Scenario,
             Commands::Completions(_) => Self::Completions,
         }
     }
@@ -55,6 +57,7 @@ impl CliSubcommand {
             Self::Serve => "serve",
             Self::Campaign => "campaign",
             Self::Store => "store",
+            Self::Scenario => "scenario",
             Self::Completions => "completions",
         }
     }
@@ -116,6 +119,7 @@ pub(crate) enum CliDelegatedDriver {
     DaemonHost,
     CampaignService,
     StoreMaintenance,
+    ScenarioAuthoring,
     ShellCompletionGenerator,
 }
 
@@ -338,6 +342,13 @@ pub(crate) fn plan_cli_invocation(cli: &Cli) -> CliThinWrapperPlan {
             api_calls: Vec::new(),
             delegated_drivers: vec![CliDelegatedDriver::StoreMaintenance],
             state_references: vec![CliStateReferenceKind::ContentAddressedStore],
+        },
+        Commands::Scenario(_) => CliThinWrapperPlan {
+            subcommand,
+            session_commands: Vec::new(),
+            api_calls: Vec::new(),
+            delegated_drivers: vec![CliDelegatedDriver::ScenarioAuthoring],
+            state_references: Vec::new(),
         },
         Commands::Completions(_) => CliThinWrapperPlan {
             subcommand,

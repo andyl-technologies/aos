@@ -20,6 +20,7 @@ pub struct EventGraphState {
     previous_truth: BTreeMap<EventId, bool>,
     last_firing: BTreeMap<EventId, VirtualTime>,
     once_latches: Vec<Condition>,
+    observed_observable_cursor: Option<ObservablePrefixCursor>,
     formal_sink: crate::formal_trace::FormalSinkSlot,
 }
 
@@ -65,6 +66,13 @@ impl EventGraphState {
     #[must_use]
     pub fn last_firing(&self, event: &EventId) -> Option<VirtualTime> {
         self.last_firing.get(event).copied()
+    }
+
+    /// Synchronizes the non-serialized observable-event cursor with a restored
+    /// checked event-log prefix so previously settled deferred observations do
+    /// not re-activate after checkpoint restore.
+    pub fn sync_observed_prefix(&mut self, prefix: &ConditionEventLogPrefix) {
+        self.observed_observable_cursor = Some(ObservablePrefixCursor::from_prefix(prefix));
     }
 
     /// Projects the next exact time-predicate transition after a settled boundary.
@@ -167,6 +175,24 @@ impl EventGraphState {
         let point = evaluator.evaluation_point();
         let event_log_offset = evaluator.event_log_offset();
         let timer_fires = evaluator.timer_fires();
+        let prefix_cursor = evaluator.observable_prefix_cursor();
+        let active_deferred_start = match (self.observed_observable_cursor, prefix_cursor) {
+            (Some(previous), Some(current)) => previous
+                .extension_start_index_for_lookup(
+                    current.base_sequence,
+                    current.scheduler_len,
+                    current.observable_len,
+                    |index| evaluator.scheduler_entry_hash_at(index),
+                )
+                .map(|start| {
+                    evaluator
+                        .last_deferred_observable_index()
+                        .is_some_and(|last| last >= start)
+                        .then_some(start)
+                })
+                .unwrap_or_else(|| evaluator.active_deferred_observable_start()),
+            _ => evaluator.active_deferred_observable_start(),
+        };
         for event in graph.events() {
             if frontier.is_some_and(|frontier| point.at() > frontier)
                 && let Some(condition) = event.trigger.as_ref()
@@ -175,7 +201,7 @@ impl EventGraphState {
                 // Leading-node observations precede the global time boundary,
                 // so preserve nested non-time Once latches without consuming
                 // the trigger, altering edge truth, or latching time predicates.
-                self.latch_non_time_once_subpredicates(condition, evaluator);
+                self.latch_non_time_once_subpredicates(condition, evaluator, active_deferred_start);
                 continue;
             }
             let truth = match &event.trigger {
@@ -183,6 +209,7 @@ impl EventGraphState {
                     let mut graph_evaluator = EventGraphConditionEvaluator {
                         state: self,
                         inner: evaluator,
+                        active_deferred_start,
                     };
                     evaluate_condition(&mut graph_evaluator, condition)
                 }
@@ -230,26 +257,42 @@ impl EventGraphState {
                     });
             }
         }
+        if let Some(cursor) = prefix_cursor {
+            self.observed_observable_cursor = Some(cursor);
+        }
         EventFirings::new(point, event_log_offset, timer_fires, firings)
     }
 
-    fn latch_non_time_once_subpredicates<E>(&mut self, condition: &Condition, evaluator: &mut E)
-    where
+    fn latch_non_time_once_subpredicates<E>(
+        &mut self,
+        condition: &Condition,
+        evaluator: &mut E,
+        active_deferred_start: Option<usize>,
+    ) where
         E: ConditionEvaluator,
     {
         match condition {
             Condition::AllOf { predicates } | Condition::AnyOf { predicates } => {
                 for predicate in predicates {
-                    self.latch_non_time_once_subpredicates(predicate, evaluator);
+                    self.latch_non_time_once_subpredicates(
+                        predicate,
+                        evaluator,
+                        active_deferred_start,
+                    );
                 }
             }
             Condition::Once { predicate } => {
                 if super::deadlines::requires_global_time(predicate) {
-                    self.latch_non_time_once_subpredicates(predicate, evaluator);
+                    self.latch_non_time_once_subpredicates(
+                        predicate,
+                        evaluator,
+                        active_deferred_start,
+                    );
                 } else {
                     let mut graph_evaluator = EventGraphConditionEvaluator {
                         state: self,
                         inner: evaluator,
+                        active_deferred_start,
                     };
                     if !graph_evaluator.once_condition_is_latched(predicate)
                         && evaluate_condition(&mut graph_evaluator, predicate)
@@ -266,6 +309,7 @@ impl EventGraphState {
 struct EventGraphConditionEvaluator<'state, 'inner, E> {
     state: &'state mut EventGraphState,
     inner: &'inner mut E,
+    active_deferred_start: Option<usize>,
 }
 
 impl<E> condition_evaluator_sealed::Sealed for EventGraphConditionEvaluator<'_, '_, E>
@@ -278,6 +322,14 @@ where
 
     fn observable_events_at_start(&self, at: VirtualTime) -> usize {
         self.inner.observable_events_at_start(at)
+    }
+
+    fn observable_event_is_deferred(&self, index: usize) -> bool {
+        self.inner.observable_event_is_deferred(index)
+    }
+
+    fn active_deferred_observable_start(&self) -> Option<usize> {
+        self.active_deferred_start
     }
 }
 
