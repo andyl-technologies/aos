@@ -115,6 +115,17 @@ impl QemuLiveHostIoRuntime {
         &mut self,
         snapshot: &crucible_qemu_shmem::NodeSlotSnapshot,
     ) -> Result<bool, QemuAsyncDriverRuntimeError> {
+        // Avoid racing with an active block worker over the shared node-slot
+        // completion deadline: `service_ninep_io` writes its own device horizon
+        // directly to the slot before `publish_device_completion_deadline`
+        // reconciles all attached devices.
+        if self
+            .block
+            .as_ref()
+            .is_some_and(|block| block.worker.work_in_flight())
+        {
+            return Ok(false);
+        }
         let Some(ninep) = &mut self.ninep else {
             return Ok(false);
         };

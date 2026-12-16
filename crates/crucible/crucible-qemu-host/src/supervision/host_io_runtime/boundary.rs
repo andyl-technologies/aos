@@ -97,13 +97,29 @@ impl QemuLiveHostIoRuntime {
             .node_slot(self.vm_slot)
             .map_err(map_slot_error)?;
         let current_slot_deadline = slot.device_completion_deadline_tick();
+        if self
+            .block
+            .as_ref()
+            .is_some_and(|block| block.worker.work_in_flight())
+        {
+            // While the block worker owns the servicer, it may pin and dequeue
+            // a newly arrived request and publish a tighter deadline directly
+            // into the node slot. Writing the owner thread's stale pre-dispatch
+            // `published_completion_deadline()` here would race with that worker
+            // and overwrite the slot back to an earlier, looser deadline after
+            // `block_outbound_ring` is already empty, letting the guest advance
+            // past the newly admitted request's completion. Leave the slot owned
+            // by the worker until its pass completes and the next poll
+            // reconciles every attached device.
+            self.wait_observation
+                .host_published_device_deadline
+                .set((current_slot_deadline != 0).then_some(current_slot_deadline));
+            return Ok(());
+        }
         let block = self
             .block
             .as_ref()
             .map(|block| {
-                if block.worker.work_in_flight() {
-                    return Ok(block.worker.published_completion_deadline());
-                }
                 if !block.worker.worker_exited()
                     && !block.worker.has_pending_completions()
                     && current_slot_deadline == 0

@@ -158,6 +158,14 @@ pub(crate) struct LiveVcpuTimeCallbackState {
     block_outbound_ring: Option<StableRingHeaderHandle>,
     block_inbound_ring: Option<StableRingHeaderHandle>,
     block_completed_pending: Arc<AtomicUsize>,
+    /// Block request IDs newly submitted in the current coroutine entry that
+    /// have not yet yielded from their initial `on_block_wait`.
+    ///
+    /// Deferring that initial synchronous wait lets QEMU's submission loop
+    /// finish enqueueing every request in a multi-request batch before any
+    /// coroutine can observe an already-drained outbound ring and arm a later
+    /// request's deadline ahead of an earlier sibling.
+    block_initial_wait_pending: Mutex<std::collections::BTreeSet<u32>>,
     ninep_inbound_ring: Option<StableRingHeaderHandle>,
     fingerprint: Option<LiveFingerprintCallbackState>,
     fault_command_ring: Option<StableRingHeaderHandle>,
@@ -359,6 +367,7 @@ impl LiveVcpuTimeCallbackState {
             block_outbound_ring: None,
             block_inbound_ring: None,
             block_completed_pending: Arc::new(AtomicUsize::new(0)),
+            block_initial_wait_pending: Mutex::new(std::collections::BTreeSet::new()),
             ninep_inbound_ring: None,
             fingerprint: None,
             fault_command_ring: None,
