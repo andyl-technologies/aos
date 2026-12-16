@@ -23,9 +23,9 @@ use crate::{
     DeviceIoRequestToken, NinePGuestCompletion, NinePGuestCompletionError, NinePInboundRing,
     NinePIoError, NinePOutboundRing, NinePPoll, NinePRequest, NinePRequestToken, NinePResponse,
     PendingBlockTransportEvent, PluginBlockIo, PluginDeviceIoFreeze, PluginNinePIo,
-    block_io::{BlockInboundHeadPeek, BufferedBlockDequeue},
-    handle_9p_burst_done_callback, handle_9p_burst_start_callback, handle_9p_poll_callback,
-    handle_9p_submit_callback, handle_block_poll_callback, handle_block_submit_callback,
+    block_io::BlockInboundHeadPeek, handle_9p_burst_done_callback, handle_9p_burst_start_callback,
+    handle_9p_poll_callback, handle_9p_submit_callback, handle_block_poll_callback,
+    handle_block_submit_callback,
 };
 
 use super::{

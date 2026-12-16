@@ -1,18 +1,19 @@
-//! Out-of-order inbound block response demultiplexing helpers.
+//! Inbound block response head-order inspection helpers.
 //!
 //! Linux `virtio-blk` submits concurrent requests into QEMU's block coroutines,
-//! and host storage latency or completion reordering can place a later
-//! request's response at the head of the inbound shared-memory ring before an
-//! earlier coroutine polls. These helpers inspect the ring head, validate and
-//! dequeue due primary responses belonging to another tracked in-flight token,
-//! and release buffered tokens once their owning coroutine polls.
+//! and host storage latency or coroutine wake order can cause a coroutine to
+//! poll while another tracked request's due primary response sits at the head
+//! of the inbound shared-memory ring. These helpers inspect the ring head so
+//! non-head callers defer without skipping past an earlier tracked completion,
+//! while still failing closed on untracked or malformed frames.
 
 use super::*;
 
-/// Outcome of inspecting the inbound block ring head for demultiplexing.
+/// Outcome of inspecting the inbound block ring head for strict head-order
+/// delivery.
 #[derive(Debug)]
 pub(crate) enum BlockInboundHeadPeek {
-    /// No due primary response can be demultiplexed right now (empty ring,
+    /// No due primary response can be dispatched right now (empty ring,
     /// future delivery icount, asynchronous transport event, held consumer
     /// barrier, or a staged delivery belonging to another request).
     NotReady,
@@ -20,29 +21,14 @@ pub(crate) enum BlockInboundHeadPeek {
     PrimaryReady {
         /// Epoch-scoped wire identity of the due primary response.
         identity: BlockRequestIdentity,
-        /// Exact physical frame observed at the ring head.
-        frame: FrameEntry,
-        /// Validated primary response decoded from `frame`.
-        response: BlockResponse,
     },
     /// The head belongs to the caller's token or requires direct fail-closed
     /// handling by [`PluginBlockIo::poll_response`].
     DispatchToCaller,
 }
 
-/// Outcome of dequeuing a due out-of-order primary response for buffering.
-#[derive(Debug)]
-pub(crate) enum BufferedBlockDequeue {
-    /// Consumer dequeue is temporarily held (for example by a hot-fork barrier)
-    /// or blocked behind an active staged delivery.
-    NotReady,
-    /// The due response was validated, dequeued from shared memory, and
-    /// recorded in completed-identity history.
-    Buffered(BlockResponse),
-}
-
 impl PluginBlockIo {
-    /// Inspects the inbound ring head before demultiplexing concurrent polls.
+    /// Inspects the inbound ring head before dispatching concurrent polls.
     ///
     /// Returns [`BlockInboundHeadPeek::PrimaryReady`] only for a due,
     /// well-formed primary response whose identity differs from
@@ -106,102 +92,11 @@ impl PluginBlockIo {
 
         Ok(BlockInboundHeadPeek::PrimaryReady {
             identity: response.identity(),
-            frame: head,
-            response,
         })
     }
 
-    /// Validates and dequeues a previously peeked out-of-order response for
-    /// `token`, recording its identity in duplicate-suppression history while
-    /// keeping `token`'s freeze hold active until its owning coroutine polls.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BlockIoError`] when the token belongs to a different owner,
-    /// the ring is wrong or changed since peek, history limits refuse the
-    /// identity, or freeze token validation fails.
-    pub(crate) fn dequeue_out_of_order_response(
-        &self,
-        freeze: &PluginDeviceIoFreeze,
-        inbound_ring: &BlockInboundRing<'_>,
-        expected_frame: &FrameEntry,
-        response: BlockResponse,
-        token: &BlockRequestToken,
-    ) -> Result<BufferedBlockDequeue, BlockIoError> {
-        if token.block_owner_id != self.owner_id {
-            return Err(BlockIoError::RequestForDifferentBlockOwner {
-                expected_owner_id: self.owner_id,
-                actual_owner_id: token.block_owner_id,
-                identity: token.identity,
-            });
-        }
-        self.check_inbound_ring(inbound_ring)?;
-
-        if let Some(pending) = self.pending_delivery.borrow().as_ref() {
-            if let Some(source) = pending.quarantine.clone() {
-                return Err(source);
-            }
-            return Ok(BufferedBlockDequeue::NotReady);
-        }
-        if response.identity() != token.identity {
-            return Err(BlockIoError::DequeuedUnexpectedFrame {
-                ring_index: self.inbound_ring_index,
-                expected: FrameDeliveryKey {
-                    delivery_icount: expected_frame.delivery_icount,
-                    src_node: self.block_slot,
-                    seq: token.identity.request_id,
-                },
-                actual: Some(expected_frame.delivery_key()),
-            });
-        }
-
-        self.completed_identities
-            .borrow()
-            .ensure_record_capacity(response.identity(), self.completed_history_limits)?;
-        freeze
-            .completion_current(
-                &token.device_token,
-                crate::DeviceIoRequestOutcome::Completed,
-            )
-            .map_err(|source| BlockIoError::DeviceIoFreeze { source })?;
-
-        let dequeued = match PluginShmemOrdering::dequeue_inbound_frame(
-            inbound_ring.header,
-            inbound_ring.entries,
-        ) {
-            Ok(dequeued) => dequeued,
-            Err(SpscRingError::ConsumerBarrierHeld) => return Ok(BufferedBlockDequeue::NotReady),
-            Err(source) => {
-                return Err(BlockIoError::RingDequeue {
-                    ring_index: self.inbound_ring_index,
-                    source,
-                });
-            }
-        };
-        let Some(dequeued) = dequeued else {
-            return Err(BlockIoError::DequeuedUnexpectedFrame {
-                ring_index: self.inbound_ring_index,
-                expected: expected_frame.delivery_key(),
-                actual: None,
-            });
-        };
-        if !same_response_frame(&dequeued, expected_frame) {
-            return Err(BlockIoError::DequeuedUnexpectedFrame {
-                ring_index: self.inbound_ring_index,
-                expected: expected_frame.delivery_key(),
-                actual: Some(dequeued.delivery_key()),
-            });
-        }
-
-        self.completed_identities
-            .borrow_mut()
-            .record(response.identity());
-        Ok(BufferedBlockDequeue::Buffered(response))
-    }
-
-    /// Releases the device-I/O freeze token for a buffered out-of-order
-    /// response once its owning coroutine polls with sufficient output
-    /// capacity.
+    /// Releases the device-I/O freeze token for a buffered response once its
+    /// owning coroutine polls with sufficient output capacity.
     ///
     /// # Errors
     ///
