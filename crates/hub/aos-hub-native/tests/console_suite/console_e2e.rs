@@ -734,18 +734,55 @@ async fn public_browse_routing_and_non_disclosure() {
     let containers_page = send_http(&app, "GET", containers_target, &[], None).await;
     assert_eq!(containers_page.status, StatusCode::OK);
 
-    // Public abilities route is routed cleanly and pins the active release.
+    // Public abilities route is routed cleanly, pins the active release, and
+    // renders an empty state when the release has no native ability documents.
     let abilities = send_http(&app, "GET", "/demo/-/abilities", &[], None).await;
     assert_eq!(abilities.status, StatusCode::TEMPORARY_REDIRECT);
     assert_eq!(
         abilities.header(header::LOCATION),
         Some("/demo/-/abilities?release=1.0.0")
     );
+    let abilities_page = send_http(&app, "GET", "/demo/-/abilities?release=1.0.0", &[], None).await;
+    assert_eq!(abilities_page.status, StatusCode::OK);
+    assert!(abilities_page.body.contains("Native ability declarations"));
+    assert!(
+        abilities_page
+            .body
+            .contains("No native ability declarations have been published in this release.")
+    );
+    let missing_platform_abilities = send_http(
+        &app,
+        "GET",
+        "/demo/-/abilities?release=1.0.0&platform=x86_64-linux",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(missing_platform_abilities.status, StatusCode::NOT_FOUND);
+    let missing_release_abilities =
+        send_http(&app, "GET", "/demo/-/abilities?release=9.9.9", &[], None).await;
+    assert_eq!(missing_release_abilities.status, StatusCode::NOT_FOUND);
+
+    // An empty public registry renders 200 on /-/abilities and 404 for unknown releases.
+    db.register_registry("empty", &[], false)
+        .await
+        .expect("register empty");
+    let empty_abilities = send_http(&app, "GET", "/empty/-/abilities", &[], None).await;
+    assert_eq!(empty_abilities.status, StatusCode::OK);
+    assert!(
+        empty_abilities
+            .body
+            .contains("No native ability declarations have been published in this registry yet.")
+    );
+    let empty_unknown_release =
+        send_http(&app, "GET", "/empty/-/abilities?release=1.0.0", &[], None).await;
+    assert_eq!(empty_unknown_release.status, StatusCode::NOT_FOUND);
 
     // Non-disclosure for anonymous requests to private /{org}/{registry}.
     for private_path in [
         "/acme/secret/",
         "/acme/secret/-/packages",
+        "/acme/secret/-/abilities",
         "/acme/secret/-/containers",
     ] {
         let resp = send_http(&app, "GET", private_path, &[], None).await;

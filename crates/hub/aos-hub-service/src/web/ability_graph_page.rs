@@ -68,3 +68,35 @@ pub fn page(
         session,
     ))
 }
+
+/// Renders the native ability declarations page when a registry has no
+/// published releases yet or when the selected release contains no native
+/// ability documents.
+#[must_use]
+pub fn empty_page(
+    registry: &RegistryRecord,
+    status: Option<&IndexStatus>,
+    context: &ReleaseContext,
+    release: Option<&str>,
+    started: Instant,
+    session: &SessionIndicator,
+) -> String {
+    let slug = &registry.slug;
+    let mut body = context.nav(slug, "abilities");
+    body.push_str(
+        "<h1>Native ability declarations</h1><p>Authenticated release declarations describe desired operation contracts. They do not establish observed live state.</p>",
+    );
+    body.push_str(&context.selector(slug, &format!("/{slug}/-/abilities"), &[]));
+    let message = match release {
+        Some(_) => "No native ability declarations have been published in this release.",
+        None => "No native ability declarations have been published in this registry yet.",
+    };
+    let _ = write!(body, "<p class=\"dim\">{message}</p>");
+    page_with_session(
+        "Native ability declarations",
+        &registry_crumbs(slug, &[(String::new(), "abilities".into())]),
+        &body,
+        &state_line(status, started),
+        session,
+    )
+}
