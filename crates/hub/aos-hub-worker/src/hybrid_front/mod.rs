@@ -1,21 +1,23 @@
 //! Public cache policy and bounded admission ahead of signed Native proxying.
 //!
 //! Limits are per Worker isolate; they do not claim a global origin budget.
-//! Cached control responses require Native's explicit public immutable policy.
-//! Object byte caches still require fresh Native authorization on every request.
-//! Each isolate admits 64 active origin calls (configurable via
-//! `HUB_ORIGIN_SHIELD_MAX_ACTIVE`) and retains at most 4096 counters.
-//! Client budgets are 120 page reads or 2400 batched controls per minute. Cache
-//! entries are capped at 256 KiB and 60 seconds; mutable browse pages stay at Native.
+//! Cached control responses either carry Native's explicit public immutable
+//! policy (up to 60 seconds) or are anonymous public HTML browse pages cached
+//! for 10 seconds with trusted KV revision keys. Object byte caches still
+//! require fresh Native authorization on every request and accept only
+//! explicitly immutable responses. Each isolate admits 64 active origin calls
+//! (configurable via `HUB_ORIGIN_SHIELD_MAX_ACTIVE`) and retains at most 4096
+//! counters. Client budgets are 120 page reads or 2400 batched controls per
+//! minute. Cache entries are capped at 256 KiB.
 
 mod policy;
 mod shield;
 
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) use policy::{
-    BrowseCacheRevision, PUBLICATION_REVISION_HEADER, VISIBILITY_REVISION_HEADER,
+    BrowseCacheRevision, FrontCachePolicy, PUBLICATION_REVISION_HEADER, VISIBILITY_REVISION_HEADER,
     browse_cache_key_url, browse_response_cacheable, cache_store_key, delivery_key,
-    instance_browse_purge_key, is_internal_revision_header, origin_class,
+    front_response_policy, instance_browse_purge_key, is_internal_revision_header, origin_class,
     registry_browse_purge_keys, request_key, response_age,
 };
 #[cfg(any(target_arch = "wasm32", test))]

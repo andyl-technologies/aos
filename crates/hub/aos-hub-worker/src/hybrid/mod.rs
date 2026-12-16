@@ -32,6 +32,7 @@ use aos_hub_db::storage_work::{
     STORAGE_BINDING_CONTROL_PATH, STORAGE_CAPABILITIES_PATH, STORAGE_CREDENTIAL_PROBE_PATH,
     STORAGE_FROZEN_CLEANUP_PATH, STORAGE_WORK_PATH, StorageWorkKey,
 };
+use rand::Rng as _;
 use worker::{Env, Request, Response, Result};
 
 // Re-export the public and crate-internal hybrid proxy and body helpers so
@@ -48,26 +49,67 @@ const DEFAULT_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 30;
 const MIN_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 5;
 const MAX_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 120;
 
+// Cloudflare Workers isolates have a 128 MiB memory ceiling. Registry and
+// binary-cache upload bodies are bounded at 8 MiB (`MAX_CONTROL_BODY_BYTES`),
+// OCI manifests at 4 MiB, and OCI chunks at 20 MiB. Each active upload holds
+// its body buffer while hashing and writing to R2, so bounding one isolate to 4
+// simultaneous upload permits keeps buffered memory comfortably within the
+// 128 MiB limit while absorbing concurrent small-object publication bursts
+// without unnecessary 503 retries.
+const UPLOAD_GATE_CAPACITY: usize = 4;
+// Reclaim leaked permits if `workerd` cancels a request at the JS/Wasm boundary
+// without running Rust `Drop`. 90 seconds covers normal preflight, body read,
+// R2 write, and completion round trips while preventing permanent isolate lockups.
+const UPLOAD_PERMIT_LEASE_TTL_MS: u64 = 90_000;
+// Bound how long a saturated isolate waits before returning 503 + Retry-After
+// so callers retry cleanly instead of hanging until edge gateway 502 timeout.
+const UPLOAD_PERMIT_WAIT_BUDGET_MS: u64 = 8_000;
+
 thread_local! {
-    // Buffered upload bodies share one isolate's memory. Cloudflare can run
-    // other isolates in parallel, while a local workerd cannot absorb an
-    // unbounded burst of large bodies in one instance.
-    static UPLOAD_GATE: crate::upload_gate::UploadGate = crate::upload_gate::UploadGate::new(2);
+    static UPLOAD_GATE: crate::upload_gate::UploadGate =
+        crate::upload_gate::UploadGate::new(UPLOAD_GATE_CAPACITY);
 }
 
-async fn acquire_upload_permit() -> crate::upload_gate::UploadPermit {
-    let acquire = UPLOAD_GATE.with(crate::upload_gate::UploadGate::acquire);
-    let mut acquire = std::pin::pin!(acquire);
+async fn acquire_upload_permit() -> Option<crate::upload_gate::UploadPermit> {
+    let started_ms = worker::Date::now().as_millis();
+    let mut waited_ms = 0_u64;
+    let mut attempt = 0_usize;
+
     loop {
-        // Wake immediately in FIFO order when a permit drops; keep a coarse 1s
-        // runtime timer only while waiting so workerd's IoContext does not
-        // cancel a request queued behind another isolate turn.
-        let keepalive = std::pin::pin!(worker::Delay::from(Duration::from_secs(1)));
-        match futures_util::future::select(acquire.as_mut(), keepalive).await {
-            futures_util::future::Either::Left((permit, _)) => return permit,
-            futures_util::future::Either::Right(((), _)) => {}
+        // Workers may freeze `Date.now()` across timers when no external I/O
+        // runs; advance monotonically by accumulated delay so both the wait
+        // budget and lease expiry always make forward progress.
+        let wall_now_ms = worker::Date::now().as_millis();
+        let effective_now_ms = wall_now_ms.max(started_ms.saturating_add(waited_ms));
+        if let Some(permit) =
+            UPLOAD_GATE.with(|gate| gate.try_acquire(effective_now_ms, UPLOAD_PERMIT_LEASE_TTL_MS))
+        {
+            return Some(permit);
         }
+
+        let elapsed_ms = effective_now_ms.saturating_sub(started_ms);
+        if elapsed_ms >= UPLOAD_PERMIT_WAIT_BUDGET_MS {
+            return None;
+        }
+
+        let remaining_ms = UPLOAD_PERMIT_WAIT_BUDGET_MS.saturating_sub(elapsed_ms);
+        let jitter_sample: u64 = rand::rng().random();
+        let delay_ms = crate::upload_gate::retry_delay_ms(attempt, jitter_sample)
+            .min(remaining_ms)
+            .max(1);
+        attempt = attempt.saturating_add(1);
+        waited_ms = waited_ms.saturating_add(delay_ms);
+
+        // Sleep strictly within the caller's own IoContext; UploadGate never
+        // stores or invokes cross-request Wakers.
+        worker::Delay::from(Duration::from_millis(delay_ms)).await;
     }
+}
+
+fn upload_capacity_exhausted_response() -> Result<Response> {
+    let mut response = Response::error("upload concurrency limit reached; retry shortly", 503)?;
+    response.headers_mut().set("retry-after", "1")?;
+    Ok(response)
 }
 
 /// Loads the active `HUB_HYBRID_INGRESS_KEY` plus an optional

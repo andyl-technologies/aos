@@ -1,229 +1,203 @@
-//! Asynchronous FIFO permit gate for bounded concurrent Worker uploads.
+//! Non-waking, lease-expiring permit gate for bounded concurrent Worker uploads.
 //!
-//! Replaces round-robin polling mutexes so any freed slot wakes the next queued
-//! request immediately without head-of-line blocking or 50ms timer loops.
+//! Cloudflare Workers (`workerd`) isolates each request inside its own
+//! `IoContext`. Storing another request's [`std::task::Waker`] in a shared
+//! `thread_local!` semaphore and invoking `wake()` when a different request
+//! drops its permit crosses `IoContext` boundaries and triggers runtime error
+//! 1101. In addition, if `workerd` cancels a request at the JS/Wasm boundary
+//! without running Rust destructors, an ordinary reference-counted permit would
+//! leak permanently for the lifetime of the warm isolate.
+//!
+//! [`UploadGate`] avoids both failure modes:
+//! - [`UploadGate::try_acquire`] is synchronous and never stores or invokes
+//!   `Waker`s. Callers that observe saturation sleep solely within their own
+//!   `IoContext` using `worker::Delay`.
+//! - Every granted [`UploadPermit`] carries a monotonic token ID and an expiry
+//!   deadline. Each [`UploadGate::try_acquire`] call reclaims expired leases
+//!   before checking capacity, so aborted requests cannot permanently wedge an
+//!   isolate.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
-use std::future::Future;
-use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
 
-struct Waiter {
-    granted: bool,
-    cancelled: bool,
-    waker: Option<Waker>,
+struct ActiveLease {
+    id: u64,
+    expires_at_ms: u64,
 }
 
 struct GateState {
-    available: usize,
-    waiters: VecDeque<Rc<RefCell<Waiter>>>,
+    capacity: usize,
+    next_id: u64,
+    active: Vec<ActiveLease>,
 }
 
-/// Single-threaded async semaphore with FIFO wakeup and cancellation safety.
+/// Single-threaded, non-waking, lease-expiring permit table for one isolate.
 #[derive(Clone)]
 pub(crate) struct UploadGate {
     state: Rc<RefCell<GateState>>,
 }
 
-/// Guard holding one active upload slot; dropping it wakes the next waiter.
+/// Guard holding one active upload slot identified by its monotonic lease ID.
+///
+/// Dropping the guard releases only its own lease entry and never wakes another
+/// request or task.
 pub(crate) struct UploadPermit {
     state: Rc<RefCell<GateState>>,
-}
-
-/// Future resolving to an [`UploadPermit`] when a slot becomes available.
-pub(crate) struct AcquireUploadPermit {
-    state: Rc<RefCell<GateState>>,
-    waiter: Option<Rc<RefCell<Waiter>>>,
-    acquired: bool,
+    id: u64,
 }
 
 impl UploadGate {
     /// Creates a gate admitting at most `capacity` simultaneous upload bodies.
     pub(crate) fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
         Self {
             state: Rc::new(RefCell::new(GateState {
-                available: capacity.max(1),
-                waiters: VecDeque::new(),
+                capacity,
+                next_id: 1,
+                active: Vec::with_capacity(capacity),
             })),
         }
     }
 
-    /// Acquires one permit immediately if free, or enqueues this caller in FIFO
-    /// order until an active [`UploadPermit`] is dropped.
-    pub(crate) fn acquire(&self) -> AcquireUploadPermit {
+    /// Reclaims any expired leases as of `now_ms` and tries to claim one slot
+    /// valid for `lease_ttl_ms` milliseconds.
+    ///
+    /// Returns `None` when all slots are held by unexpired leases.
+    pub(crate) fn try_acquire(&self, now_ms: u64, lease_ttl_ms: u64) -> Option<UploadPermit> {
         let mut state = self.state.borrow_mut();
-        if state.available > 0 && state.waiters.is_empty() {
-            state.available -= 1;
-            return AcquireUploadPermit {
-                state: Rc::clone(&self.state),
-                waiter: None,
-                acquired: false,
-            };
+        state.active.retain(|lease| lease.expires_at_ms > now_ms);
+
+        if state.active.len() >= state.capacity {
+            return None;
         }
 
-        let waiter = Rc::new(RefCell::new(Waiter {
-            granted: false,
-            cancelled: false,
-            waker: None,
-        }));
-        state.waiters.push_back(Rc::clone(&waiter));
-        AcquireUploadPermit {
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        let expires_at_ms = now_ms.saturating_add(lease_ttl_ms.max(1));
+        state.active.push(ActiveLease { id, expires_at_ms });
+
+        Some(UploadPermit {
             state: Rc::clone(&self.state),
-            waiter: Some(waiter),
-            acquired: false,
-        }
+            id,
+        })
     }
-}
 
-impl Future for AcquireUploadPermit {
-    type Output = UploadPermit;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let Some(waiter) = &self.waiter else {
-            self.acquired = true;
-            return Poll::Ready(UploadPermit {
-                state: Rc::clone(&self.state),
-            });
-        };
-
-        let mut entry = waiter.borrow_mut();
-        if entry.granted {
-            drop(entry);
-            self.acquired = true;
-            return Poll::Ready(UploadPermit {
-                state: Rc::clone(&self.state),
-            });
-        }
-        entry.waker = Some(cx.waker().clone());
-        Poll::Pending
-    }
-}
-
-impl Drop for AcquireUploadPermit {
-    fn drop(&mut self) {
-        if self.acquired {
-            return;
-        }
-        let Some(waiter) = self.waiter.take() else {
-            // Permit was eagerly claimed in `acquire()` before first poll.
-            release_slot(&self.state);
-            return;
-        };
-        let was_granted = {
-            let mut entry = waiter.borrow_mut();
-            entry.waker = None;
-            if entry.granted {
-                true
-            } else {
-                entry.cancelled = true;
-                false
-            }
-        };
-        if was_granted {
-            release_slot(&self.state);
-        }
+    /// Returns the number of unexpired leases at `now_ms`.
+    #[cfg(test)]
+    pub(crate) fn active_count(&self, now_ms: u64) -> usize {
+        self.state
+            .borrow()
+            .active
+            .iter()
+            .filter(|lease| lease.expires_at_ms > now_ms)
+            .count()
     }
 }
 
 impl Drop for UploadPermit {
     fn drop(&mut self) {
-        release_slot(&self.state);
+        let mut state = self.state.borrow_mut();
+        state.active.retain(|lease| lease.id != self.id);
     }
 }
 
-fn release_slot(state: &Rc<RefCell<GateState>>) {
-    let waker = {
-        let mut inner = state.borrow_mut();
-        let mut next_waker = None;
-        while let Some(waiter) = inner.waiters.pop_front() {
-            let mut entry = waiter.borrow_mut();
-            if entry.cancelled {
-                continue;
-            }
-            entry.granted = true;
-            next_waker = entry.waker.take();
-            return_waker(&mut next_waker);
-            drop(entry);
-            drop(inner);
-            if let Some(waker) = next_waker {
-                waker.wake();
-            }
-            return;
-        }
-        inner.available = inner.available.saturating_add(1);
-        next_waker
-    };
-    if let Some(waker) = waker {
-        waker.wake();
-    }
+/// Computes a bounded stepped backoff with integer jitter (`25..=100` ms).
+///
+/// Waiting requests sleep inside their own `IoContext` for this interval before
+/// retrying [`UploadGate::try_acquire`], avoiding lockstep polling bursts.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn retry_delay_ms(attempt: usize, jitter_sample: u64) -> u64 {
+    const BASE_STEPS_MS: [u64; 4] = [25, 45, 65, 80];
+    let base = BASE_STEPS_MS[attempt.min(BASE_STEPS_MS.len() - 1)];
+    let jitter = jitter_sample % 21;
+    (base + jitter).min(100)
 }
-
-fn return_waker(_: &mut Option<Waker>) {}
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use super::{UploadGate, retry_delay_ms};
 
-    use super::UploadGate;
+    #[test]
+    fn bounded_acquire_release_and_saturation_return_none_without_wakers() {
+        let gate = UploadGate::new(2);
 
-    #[tokio::test]
-    async fn fifo_wakeup_and_cancelled_waiter_do_not_leak_permits() {
-        let local = tokio::task::LocalSet::new();
-        local
-            .run_until(async {
-                let gate = UploadGate::new(2);
-                let order = Rc::new(RefCell::new(Vec::new()));
+        let p1 = gate.try_acquire(1_000, 60_000).unwrap();
+        let p2 = gate.try_acquire(1_010, 60_000).unwrap();
+        assert_eq!(gate.active_count(1_010), 2);
+        assert!(gate.try_acquire(1_020, 60_000).is_none());
 
-                let p1 = gate.acquire().await;
-                let p2 = gate.acquire().await;
+        drop(p1);
+        assert_eq!(gate.active_count(1_020), 1);
 
-                // Third waiter gets cancelled before acquiring; fourth must wake immediately.
-                let cancelled_future = gate.acquire();
-                drop(cancelled_future);
+        let p3 = gate.try_acquire(1_020, 60_000).unwrap();
+        assert!(gate.try_acquire(1_020, 60_000).is_none());
 
-                let (t4_acquired_tx, t4_acquired_rx) = tokio::sync::oneshot::channel();
-                let (t4_release_tx, t4_release_rx) = tokio::sync::oneshot::channel();
-                let g4 = gate.clone();
-                let o4 = Rc::clone(&order);
-                let t4 = tokio::task::spawn_local(async move {
-                    let _permit = g4.acquire().await;
-                    o4.borrow_mut().push(4);
-                    let _ = t4_acquired_tx.send(());
-                    let _ = t4_release_rx.await;
-                });
+        drop(p2);
+        drop(p3);
+        assert_eq!(gate.active_count(1_020), 0);
 
-                let g5 = gate.clone();
-                let o5 = Rc::clone(&order);
-                let t5 = tokio::task::spawn_local(async move {
-                    let _permit = g5.acquire().await;
-                    o5.borrow_mut().push(5);
-                });
+        let _a = gate.try_acquire(1_030, 60_000).unwrap();
+        let _b = gate.try_acquire(1_030, 60_000).unwrap();
+        assert!(gate.try_acquire(1_030, 60_000).is_none());
+    }
 
-                // Let tasks enqueue on the gate.
-                tokio::task::yield_now().await;
-                assert!(order.borrow().is_empty());
+    #[test]
+    fn forgotten_permits_are_reclaimed_when_their_lease_expires() {
+        let gate = UploadGate::new(2);
 
-                // Dropping p1 wakes only t4 in FIFO order while t5 remains queued.
-                drop(p1);
-                t4_acquired_rx.await.unwrap();
-                tokio::task::yield_now().await;
-                assert_eq!(*order.borrow(), vec![4]);
+        let leaked_first = gate.try_acquire(10_000, 60_000).unwrap();
+        let leaked_second = gate.try_acquire(15_000, 60_000).unwrap();
+        std::mem::forget(leaked_first);
+        std::mem::forget(leaked_second);
 
-                // Dropping p2 wakes t5 even while t4 still holds its permit.
-                drop(p2);
-                t5.await.unwrap();
-                assert_eq!(*order.borrow(), vec![4, 5]);
+        // Before either lease expires, the gate remains saturated.
+        assert!(gate.try_acquire(69_999, 60_000).is_none());
 
-                let _ = t4_release_tx.send(());
-                t4.await.unwrap();
+        // At the first lease's expiry (70_000), exactly one slot is reclaimed.
+        let replacement_one = gate.try_acquire(70_000, 60_000).unwrap();
+        assert!(gate.try_acquire(74_999, 60_000).is_none());
 
-                // Both slots must be free again (no permit leaked by the cancelled waiter).
-                let _a = gate.acquire().await;
-                let _b = gate.acquire().await;
-            })
-            .await;
+        // At the second lease's expiry (75_000), the second slot is reclaimed.
+        let replacement_two = gate.try_acquire(75_000, 60_000).unwrap();
+        assert!(gate.try_acquire(75_000, 60_000).is_none());
+
+        drop(replacement_one);
+        drop(replacement_two);
+        assert_eq!(gate.active_count(75_000), 0);
+    }
+
+    #[test]
+    fn late_drop_after_reclamation_does_not_release_a_newer_permit() {
+        let gate = UploadGate::new(2);
+
+        let slow_permit = gate.try_acquire(1_000, 5_000).unwrap();
+        let _held = gate.try_acquire(2_000, 60_000).unwrap();
+        assert!(gate.try_acquire(5_999, 60_000).is_none());
+
+        // `slow_permit` expires at 6_000 and its slot is claimed by `newer`.
+        let newer = gate.try_acquire(6_000, 60_000).unwrap();
+        assert!(gate.try_acquire(6_000, 60_000).is_none());
+
+        // When `slow_permit` eventually drops, it must not evict `newer` or `_held`.
+        drop(slow_permit);
+        assert_eq!(gate.active_count(6_000), 2);
+        assert!(gate.try_acquire(6_000, 60_000).is_none());
+
+        drop(newer);
+        assert_eq!(gate.active_count(6_000), 1);
+    }
+
+    #[test]
+    fn retry_delay_stays_within_bounded_jitter_window() {
+        for attempt in 0..8 {
+            for sample in 0..32_u64 {
+                let delay = retry_delay_ms(attempt, sample);
+                assert!((25..=100).contains(&delay), "delay={delay}");
+            }
+        }
+        assert_eq!(retry_delay_ms(0, 0), 25);
+        assert_eq!(retry_delay_ms(0, 20), 45);
+        assert_eq!(retry_delay_ms(3, 0), 80);
+        assert_eq!(retry_delay_ms(3, 20), 100);
     }
 }

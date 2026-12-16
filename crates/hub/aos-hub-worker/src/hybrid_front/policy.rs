@@ -5,10 +5,32 @@ use sha2::{Digest as _, Sha256};
 
 pub(crate) const MAX_CACHE_BODY_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_CACHE_AGE_SECS: i64 = 60;
+/// Bounded edge TTL in seconds for anonymous public HTML browse pages,
+/// matching `worker-only` mode's `public, max-age=10` cache policy.
+pub(crate) const BROWSE_HTML_CACHE_AGE_SECS: i64 = 10;
 /// Optional header carrying the surface's publication generation / revision.
 pub(crate) const PUBLICATION_REVISION_HEADER: &str = "x-aos-publication-revision";
 /// Optional header carrying the surface's visibility revision.
 pub(crate) const VISIBILITY_REVISION_HEADER: &str = "x-aos-visibility-revision";
+
+/// Admission decision for one front-door public response cache entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrontCachePolicy {
+    /// Explicitly `public, immutable` response admitted up to [`MAX_CACHE_AGE_SECS`].
+    Immutable { age_secs: i64 },
+    /// Anonymous public HTML browse page admitted for [`BROWSE_HTML_CACHE_AGE_SECS`].
+    BrowseHtml { age_secs: i64 },
+}
+
+impl FrontCachePolicy {
+    /// Returns the bounded TTL in seconds for this admitted cache entry.
+    #[must_use]
+    pub(crate) fn age_secs(self) -> i64 {
+        match self {
+            Self::Immutable { age_secs } | Self::BrowseHtml { age_secs } => age_secs,
+        }
+    }
+}
 
 /// Returns whether `name` is an internal browse-revision header that must be
 /// stripped from untrusted client requests before forwarding to origin and
@@ -80,6 +102,7 @@ pub(crate) fn registry_browse_purge_keys(
     for path in [
         format!("/{slug}/"),
         format!("/{slug}/-/packages"),
+        format!("/{slug}/-/abilities"),
         format!("/{slug}/-/images"),
         format!("/{slug}/-/containers"),
         // Query-bearing container detail pages are deliberately not
@@ -404,4 +427,58 @@ pub(crate) fn response_age(status: u16, headers: &HeaderMap, body_bytes: usize) 
         .min(shared_age.unwrap_or(i64::MAX))
         .checked_sub(age)?;
     (fresh > 0).then_some(fresh.min(MAX_CACHE_AGE_SECS))
+}
+
+/// Admits either an explicitly `public, immutable` response (up to 60s) or an
+/// anonymous public HTML browse page (10s) for front-door [`request_key`]
+/// caching.
+///
+/// Storage byte-delivery caching ([`delivery_key`]) continues to use
+/// [`response_age`] directly and never admits mutable HTML.
+#[must_use]
+pub(crate) fn front_response_policy(
+    status: u16,
+    headers: &HeaderMap,
+    body_bytes: usize,
+) -> Option<FrontCachePolicy> {
+    if let Some(age_secs) = response_age(status, headers, body_bytes) {
+        return Some(FrontCachePolicy::Immutable { age_secs });
+    }
+    if body_bytes > MAX_CACHE_BODY_BYTES {
+        return None;
+    }
+    let content_type = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok());
+    let mut cache_controls = Vec::new();
+    for value in headers.get_all("cache-control") {
+        cache_controls.push(value.to_str().ok()?);
+    }
+    let joined_cache_control = if cache_controls.is_empty() {
+        None
+    } else {
+        Some(cache_controls.join(", "))
+    };
+    let has_set_cookie = headers.contains_key("set-cookie");
+    if !browse_response_cacheable(
+        status,
+        content_type,
+        joined_cache_control.as_deref(),
+        has_set_cookie,
+    ) {
+        return None;
+    }
+    for value in headers.get_all("vary") {
+        if value.to_str().ok()?.split(',').any(|name| {
+            !matches!(
+                name.trim().to_ascii_lowercase().as_str(),
+                "accept" | "accept-encoding" | "accept-language"
+            )
+        }) {
+            return None;
+        }
+    }
+    Some(FrontCachePolicy::BrowseHtml {
+        age_secs: BROWSE_HTML_CACHE_AGE_SECS,
+    })
 }
