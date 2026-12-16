@@ -949,11 +949,18 @@ fn campaign_search_finding(
                 violation.reproduction_artifact = reproduction_artifact.artifact.id();
                 violation
             }
-            (None, Some(oracle_violation)) => property_violation_from_frames(
+            (None, Some(oracle_violation)) => property_violation_from_event_log(
                 plan.scenario.scenario_form(),
-                &event_frames,
+                accepted.evidence().event_log_entries(),
                 reproduction_artifact.artifact.id(),
             )
+            .or_else(|_| {
+                property_violation_from_frames(
+                    plan.scenario.scenario_form(),
+                    &event_frames,
+                    reproduction_artifact.artifact.id(),
+                )
+            })
             .unwrap_or_else(|_| {
                 formal_oracle_host_assertion_violation(
                     oracle_violation,
@@ -961,17 +968,25 @@ fn campaign_search_finding(
                     reproduction_artifact.artifact.id(),
                 )
             }),
-            (None, None) => property_violation_from_frames(
+            (None, None) => property_violation_from_event_log(
                 plan.scenario.scenario_form(),
-                &event_frames,
+                accepted.evidence().event_log_entries(),
                 reproduction_artifact.artifact.id(),
-            )?,
+            )
+            .or_else(|_| {
+                property_violation_from_frames(
+                    plan.scenario.scenario_form(),
+                    &event_frames,
+                    reproduction_artifact.artifact.id(),
+                )
+            })?,
         };
         Some(
-            crate::cli_triage_debug::triage_property_evidence_for_violation_with_recording(
+            crate::cli_triage_debug::triage_property_evidence_for_violation_with_entries(
                 reproduction_artifact.clone(),
                 violation,
                 coverage.fingerprint(),
+                accepted.evidence().event_log_entries().to_vec(),
                 event_frames.clone(),
             )
             .map_err(|error| backend_error(format!("build campaign search evidence: {error}")))?,
@@ -996,6 +1011,41 @@ fn campaign_search_finding(
             .map(ToOwned::to_owned),
         replay_closure: accepted.replay_closure().clone(),
     }))
+}
+
+fn property_violation_from_event_log(
+    scenario: &crucible_engine::ScenarioDefForm,
+    entries: &[crucible_engine::SchedulerEventLogEntry],
+    reproduction_artifact: crucible_engine::ContentHash,
+) -> Result<crucible_engine::HostAssertionViolation, CliError> {
+    let report = crucible_engine::OfflineAssertionChecker::new()
+        .with_world_white_box_policies(scenario.world())
+        .check_run(scenario.properties(), entries)
+        .map_err(|error| {
+            backend_error(format!(
+                "evaluate scenario properties for campaign search finding: {error}"
+            ))
+        })?;
+    let mut violations = report.violations().to_vec();
+    violations.sort_by(|left, right| {
+        (
+            left.assertion.name.as_str(),
+            left.at_virtual_time.ticks,
+            left.at_icount.map(|value| value.retired),
+            left.node.as_ref().map(|node| node.name.as_str()),
+        )
+            .cmp(&(
+                right.assertion.name.as_str(),
+                right.at_virtual_time.ticks,
+                right.at_icount.map(|value| value.retired),
+                right.node.as_ref().map(|node| node.name.as_str()),
+            ))
+    });
+    let mut violation = violations.into_iter().next().ok_or_else(|| {
+        backend_error("failed search observation did not violate a scenario assertion")
+    })?;
+    violation.reproduction_artifact = reproduction_artifact;
+    Ok(violation)
 }
 
 fn formal_oracle_host_assertion_violation(

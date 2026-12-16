@@ -527,6 +527,22 @@ pub(crate) fn triage_property_evidence_for_violation_with_recording(
     } else {
         triage_causal_entries_from_frames(&recorded_event_frames)?
     };
+    triage_property_evidence_for_violation_with_entries(
+        finding,
+        violation,
+        coverage_fingerprint,
+        entries,
+        recorded_event_frames,
+    )
+}
+
+pub(crate) fn triage_property_evidence_for_violation_with_entries(
+    finding: crucible_engine::FindingReproductionArtifact,
+    violation: crucible_model::HostAssertionViolation,
+    coverage_fingerprint: crucible_engine::ContentHash,
+    entries: Vec<crucible_engine::SchedulerEventLogEntry>,
+    recorded_event_frames: Vec<Vec<u8>>,
+) -> Result<TriageFindingEvidence, crucible_model::EngineError> {
     let recorded_event_log =
         crucible_model::FailureRecordedEventLog::from_causal_entries_coverage_and_frames(
             &finding,
