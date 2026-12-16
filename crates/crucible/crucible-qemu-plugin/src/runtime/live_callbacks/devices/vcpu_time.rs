@@ -99,7 +99,13 @@ impl LiveVcpuTimeCallbackState {
         request_id: u32,
         output: &mut [u8],
     ) -> Result<i64, LiveVcpuTimeCallbackError> {
-        if self.idle_advance_is_pending() {
+        // Defer the synchronous pre-yield poll right after `block_submit` even
+        // when the host has already published a zero-latency response into the
+        // inbound ring. Completing before the coroutine yields would let a
+        // multi-chunk transfer (`crucible_shmem_co_preadv`/`pwritev`) submit
+        // its next chunk ahead of sibling coroutines in the same guest batch,
+        // making ring submission order depend on host response latency.
+        if self.idle_advance_is_pending() || self.has_block_initial_wait_pending(request_id)? {
             return Ok(QEMU_PLUGIN_BLOCK_POLL_PENDING);
         }
         let current_icount = self.callback_current_icount()?;
@@ -108,7 +114,6 @@ impl LiveVcpuTimeCallbackState {
             .poll_block(self.slot.get(), current_icount, epoch, request_id, output)
             .map_err(LiveVcpuTimeCallbackError::live_device)?;
         if result != QEMU_PLUGIN_BLOCK_POLL_PENDING {
-            self.clear_block_initial_wait(request_id)?;
             self.mark_halted_vcpus_dispatchable_after_device_completion()?;
         }
         self.publish_device_completion_pause_if_quiesced("block-poll")?;

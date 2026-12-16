@@ -146,13 +146,12 @@ impl LiveVcpuTimeCallbackState {
         Ok(())
     }
 
-    pub(super) fn clear_block_initial_wait(
+    pub(super) fn has_block_initial_wait_pending(
         &self,
         request_id: u32,
-    ) -> Result<(), LiveVcpuTimeCallbackError> {
-        let mut pending = self.try_block_initial_wait_pending()?;
-        pending.remove(&request_id);
-        Ok(())
+    ) -> Result<bool, LiveVcpuTimeCallbackError> {
+        let pending = self.try_block_initial_wait_pending()?;
+        Ok(pending.contains(&request_id))
     }
 
     pub(super) fn clear_all_block_initial_waits(&self) -> Result<(), LiveVcpuTimeCallbackError> {

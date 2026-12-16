@@ -1452,6 +1452,9 @@ fn unconsumed_block_inbound_response_freezes_deadline_while_later_request_is_pin
     state.on_block_wait(0).unwrap_or_else(|error| {
         panic!("block wait should defer while inbound has frames: {error}")
     });
+    state.on_block_wait(1).unwrap_or_else(|error| {
+        panic!("request 1 initial wait should defer before post-yield poll: {error}")
+    });
     assert!(!state.idle_advance_is_pending());
 
     // Once QEMU consumes request 1 directly, the inbound ring empties and D2 becomes
@@ -1901,7 +1904,10 @@ fn block_poll_completion_marks_halted_vcpus_dispatchable_and_clears_initial_wait
     assert!(state.idle_advance_is_pending());
     assert_eq!(POLL_LAST_ADVANCE.get(), d2 as i64);
 
-    // Also verify synchronous first-poll completion clears `block_initial_wait_pending`.
+    // Verify pre-yield `block_poll` defers even when a due zero-latency response
+    // is already sitting in the inbound ring, so multi-chunk coroutines always
+    // yield through `on_block_wait` before submitting a follow-up chunk ahead of
+    // batch siblings.
     state
         .complete_idle_advance(crate::TimeAdvanceCompletion::from_qemu(0, d2 as i64))
         .unwrap_or_else(|error| panic!("idle advance to D2 should commit: {error}"));
@@ -1927,9 +1933,26 @@ fn block_poll_completion_marks_halted_vcpus_dispatchable_and_clears_initial_wait
     assert_eq!(
         state
             .block_poll(0, 2, &mut out2)
-            .unwrap_or_else(|error| panic!("request 2 should complete synchronously: {error}")),
+            .unwrap_or_else(|error| panic!("pre-yield poll must defer: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+    assert!(
+        state
+            .block_initial_wait_pending
+            .try_lock()
+            .unwrap_or_else(|error| panic!("initial-wait lock should be free: {error}"))
+            .contains(&2)
+    );
+    state
+        .on_block_wait(2)
+        .unwrap_or_else(|error| panic!("request 2 initial wait should clear marker: {error}"));
+    assert_eq!(
+        state
+            .block_poll(0, 2, &mut out2)
+            .unwrap_or_else(|error| panic!("post-yield poll should complete request 2: {error}")),
         4
     );
+    assert_eq!(&out2, b"sync");
     assert!(
         state
             .block_initial_wait_pending
