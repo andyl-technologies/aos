@@ -128,6 +128,12 @@ impl LiveVcpuTimeCallbackState {
                 .mark_dispatchable(vcpu_index)
                 .map_err(|source| LiveVcpuTimeCallbackError::VcpuHaltTracking { source })?;
         }
+        // Release the one-shot all-halted edge so that if the completion did
+        // not raise a wake IRQ (e.g. an intermediate chunk of a multi-chunk
+        // block transfer), the RR thread's next `on_vcpu_idle` re-arms from
+        // the updated device deadline instead of exiting on a stale edge while
+        // `on_block_wait` deferred behind `dispatchable`.
+        self.all_halted_idle_handled.store(false, Ordering::Release);
         Ok(())
     }
 
