@@ -256,6 +256,25 @@ impl NodeSlot {
         Ok(())
     }
 
+    /// Seeds a freshly cloned hot-fork branch slot with the source slot's
+    /// paused coordinate so pre-step boundary operations (such as delivering a
+    /// selectable reply before the forked child's first quantum) observe the
+    /// exact paused boundary instead of `0`.
+    pub fn seed_hot_fork_paused_boundary(&self, source: &NodeSlotSnapshot) {
+        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+        self.current_icount
+            .store(source.current_icount, Ordering::Release);
+        self.current_ns.store(source.current_ns, Ordering::Release);
+        self.logical_time_raw_icount
+            .store(source.logical_time_raw_icount, Ordering::Release);
+        self.idle_wake_icount
+            .store(source.idle_wake_icount, Ordering::Release);
+        self.device_io_active
+            .store(source.device_io_active, Ordering::Release);
+        self.status.store(source.status, Ordering::Release);
+        self.publish_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
     /// Publishes the reached icount and derived virtual time without waking waiting hosts.
     ///
     /// Updates the `publish_gen` seqlock, `current_icount`, `current_ns`, and

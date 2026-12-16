@@ -64,14 +64,18 @@ const MAX_CLEANUP_DEPTH: usize = 32;
 const MAX_CLEANUP_ENTRIES: usize = 65_536;
 const MAX_CGROUP_ANCESTOR_DEPTH: usize = 32;
 const MAX_CGROUP_CONTROL_READ_BYTES: u64 = 16 * 1024;
-const DEFAULT_UNPRIVILEGED_DELEGATED_PIDS_MAX: u32 = 256;
 const CGROUP_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(5);
-const CGROUP_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
 const SUPERVISOR_METADATA_DIRECTORY: &str = "supervisor-metadata";
 const RAMFS_MAGIC: libc::c_long = 0x8584_58f6;
 
 /// Default bounded wait for unprivileged attempt child reap and teardown.
 pub const DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default delegated cgroup `pids.max` and hot-fork child retention limit.
+pub const DEFAULT_UNPRIVILEGED_PIDS_MAX: u32 = 256;
+
+/// Default bounded wait to drain processes from a delegated user cgroup on teardown.
+pub const DEFAULT_UNPRIVILEGED_CGROUP_DRAIN_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Validated configuration for strictly non-root Linux QEMU attempts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +83,8 @@ pub struct UnprivilegedAttemptHostConfig {
     run_root: PathBuf,
     attempt_namespace: String,
     finish_timeout: Duration,
+    pids_max: u32,
+    cgroup_drain_deadline: Duration,
 }
 
 impl UnprivilegedAttemptHostConfig {
@@ -125,7 +131,42 @@ impl UnprivilegedAttemptHostConfig {
             run_root,
             attempt_namespace,
             finish_timeout,
+            pids_max: DEFAULT_UNPRIVILEGED_PIDS_MAX,
+            cgroup_drain_deadline: DEFAULT_UNPRIVILEGED_CGROUP_DRAIN_DEADLINE,
         })
+    }
+
+    /// Overrides the delegated cgroup `pids.max` and hot-fork child retention ceiling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuVmRealizationError::Executor`] when `pids_max` is zero.
+    pub fn with_pids_max(mut self, pids_max: u32) -> Result<Self, QemuVmRealizationError> {
+        if pids_max == 0 {
+            return Err(invalid_config(
+                "unprivileged QEMU delegated pids_max must be nonzero",
+            ));
+        }
+        self.pids_max = pids_max;
+        Ok(self)
+    }
+
+    /// Overrides the bounded wait to drain a delegated cgroup during teardown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuVmRealizationError::Executor`] when `deadline` is zero.
+    pub fn with_cgroup_drain_deadline(
+        mut self,
+        deadline: Duration,
+    ) -> Result<Self, QemuVmRealizationError> {
+        if deadline.is_zero() {
+            return Err(invalid_config(
+                "unprivileged QEMU cgroup drain deadline must be nonzero",
+            ));
+        }
+        self.cgroup_drain_deadline = deadline;
+        Ok(self)
     }
 
     /// Returns the dedicated disk-backed attempt run root.
@@ -144,6 +185,18 @@ impl UnprivilegedAttemptHostConfig {
     #[must_use]
     pub const fn finish_timeout(&self) -> Duration {
         self.finish_timeout
+    }
+
+    /// Returns the configured delegated cgroup `pids.max` and child retention limit.
+    #[must_use]
+    pub const fn pids_max(&self) -> u32 {
+        self.pids_max
+    }
+
+    /// Returns the configured delegated cgroup drain deadline.
+    #[must_use]
+    pub const fn cgroup_drain_deadline(&self) -> Duration {
+        self.cgroup_drain_deadline
     }
 }
 
@@ -332,7 +385,12 @@ impl UnprivilegedAttemptHostFactory {
             let _ = unlinkat(&self.root_directory, &attempt_name, AtFlags::REMOVEDIR);
             io_unavailable("duplicate unprivileged attempt root handle", source)
         })?;
-        let landlock_rw_root = attempt_directory.try_clone().map_err(|source| {
+        // Pin Landlock to the private 0o700 attempt root (`self.root_directory`)
+        // rather than a single attempt subdirectory: retained hot-fork template
+        // QEMUs copy child-private VMState and overlay files into sibling
+        // attempt directories via `/proc/self/fd/<N>`, and forked child QEMUs
+        // inherit the source template's Landlock ruleset.
+        let landlock_rw_root = self.root_directory.try_clone().map_err(|source| {
             let _ = unlinkat(&self.root_directory, &attempt_name, AtFlags::REMOVEDIR);
             io_unavailable(
                 "duplicate unprivileged Landlock attempt root handle",
@@ -346,8 +404,12 @@ impl UnprivilegedAttemptHostFactory {
             io_unavailable("create unprivileged cancellation eventfd", source)
         })?;
 
-        let delegated_cgroup =
-            try_create_delegated_user_cgroup(&attempt_name, maximum_resident_bytes);
+        let delegated_cgroup = try_create_delegated_user_cgroup(
+            &attempt_name,
+            maximum_resident_bytes,
+            self.config.pids_max,
+            self.config.cgroup_drain_deadline,
+        );
         let (cgroup_directory, cgroup_procs, retained_cgroup) = match delegated_cgroup {
             Some((dir_fd, procs_fd, cleanup)) => (Some(dir_fd), Some(procs_fd), Some(cleanup)),
             None => (None, None, None),
@@ -391,6 +453,7 @@ impl UnprivilegedAttemptHostFactory {
             maximum_vcpus,
             maximum_resident_bytes,
             maximum_writable_bytes,
+            pids_max: self.config.pids_max,
             finish_timeout: self.config.finish_timeout,
             next_generation: 0,
             terminal: false,
@@ -455,6 +518,7 @@ pub struct UnprivilegedAttemptHostOwner {
     maximum_vcpus: u32,
     maximum_resident_bytes: u64,
     maximum_writable_bytes: u64,
+    pids_max: u32,
     finish_timeout: Duration,
     next_generation: u64,
     terminal: bool,
@@ -941,7 +1005,7 @@ impl QemuHotForkChildProcessOwner for UnprivilegedAttemptHostOwner {
                 "unprivileged attempt host authority is terminal or canceled",
             ));
         }
-        if self.hot_fork_children_retained >= DEFAULT_UNPRIVILEGED_DELEGATED_PIDS_MAX {
+        if self.hot_fork_children_retained >= self.pids_max {
             return Err(QemuNodeChannelError::new(
                 "retain forked child process",
                 "unprivileged attempt host exhausted its bounded hot-fork child slots",
@@ -1168,6 +1232,7 @@ struct DelegatedUserCgroup {
     parent_directory: OwnedFd,
     directory: OwnedFd,
     name: String,
+    drain_deadline: Duration,
 }
 
 impl DelegatedUserCgroup {
@@ -1176,7 +1241,7 @@ impl DelegatedUserCgroup {
             self.signal_remaining_pids();
         }
 
-        let deadline = Instant::now() + CGROUP_DRAIN_DEADLINE;
+        let deadline = Instant::now() + self.drain_deadline;
         while Instant::now() < deadline {
             match read_cgroup_control_at(&self.directory, "cgroup.procs") {
                 Ok(contents) if contents.trim().is_empty() => break,
@@ -1211,6 +1276,8 @@ impl DelegatedUserCgroup {
 fn try_create_delegated_user_cgroup(
     attempt_name: &str,
     maximum_resident_bytes: u64,
+    pids_max: u32,
+    drain_deadline: Duration,
 ) -> Option<(OwnedFd, OwnedFd, DelegatedUserCgroup)> {
     let parent_directory = detect_delegated_user_cgroup_v2_parent()?;
     mkdirat(
@@ -1261,7 +1328,7 @@ fn try_create_delegated_user_cgroup(
     }
 
     let memory_value = format!("{maximum_resident_bytes}\n");
-    let pids_value = format!("{DEFAULT_UNPRIVILEGED_DELEGATED_PIDS_MAX}\n");
+    let pids_value = format!("{pids_max}\n");
     if write_cgroup_control_at(&directory, "memory.max", memory_value.as_bytes()).is_err()
         || write_cgroup_control_at(&directory, "pids.max", pids_value.as_bytes()).is_err()
     {
@@ -1298,6 +1365,7 @@ fn try_create_delegated_user_cgroup(
         parent_directory,
         directory: retained_directory,
         name: attempt_name.to_owned(),
+        drain_deadline,
     };
     Some((directory, procs, cleanup))
 }
@@ -1968,6 +2036,32 @@ mod tests {
         let status = child.wait()?;
         assert_eq!(status.signal(), Some(libc::SIGKILL));
         drop(authority);
+        Ok(())
+    }
+
+    #[test]
+    fn unprivileged_config_defaults_and_overrides_pids_and_drain_deadline()
+    -> Result<(), Box<dyn Error>> {
+        let base = UnprivilegedAttemptHostConfig::new(
+            "/var/tmp/crucible-unpriv-limits",
+            "unpriv-limits",
+            DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT,
+        )?;
+        assert_eq!(base.pids_max(), DEFAULT_UNPRIVILEGED_PIDS_MAX);
+        assert_eq!(
+            base.cgroup_drain_deadline(),
+            DEFAULT_UNPRIVILEGED_CGROUP_DRAIN_DEADLINE
+        );
+
+        let custom = base
+            .clone()
+            .with_pids_max(512)?
+            .with_cgroup_drain_deadline(Duration::from_secs(7))?;
+        assert_eq!(custom.pids_max(), 512);
+        assert_eq!(custom.cgroup_drain_deadline(), Duration::from_secs(7));
+
+        assert!(base.clone().with_pids_max(0).is_err());
+        assert!(base.with_cgroup_drain_deadline(Duration::ZERO).is_err());
         Ok(())
     }
 }

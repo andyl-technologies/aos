@@ -150,6 +150,10 @@ where
     H: QemuAttemptHostResourceFactory + QemuAttemptSelectedHostResourceFactory,
     H::Owner: Send + 'static,
 {
+    request
+        .limits
+        .validate()
+        .map_err(GuardedDefaultCampaignRunError::Codec)?;
     validate_initial_replay(&request)?;
     validate_resume_source(&request)?;
     validate_fresh_qemu_scenario_resources(&request.scenario, request.resources)
@@ -158,7 +162,7 @@ where
     let repository = Arc::new(CampaignRepository::new(
         Arc::new(MemoryBlobBackend::new(
             "guarded-campaign-run-campaign",
-            DEFAULT_RUN_REPOSITORY_BYTES,
+            request.limits.repository_max_bytes,
         )),
         Arc::new(MemoryRefBackend::new()),
     ));
@@ -253,13 +257,14 @@ where
     R: CrucibleExecutionRunner,
     R::Error: Error + Send + Sync + 'static,
 {
+    let repository_max_bytes = request.limits.repository_max_bytes;
     run_guarded_default_campaign_with_store(
         request,
         runner,
         execution_evidence,
         Arc::new(MemoryBlobBackend::new(
             "guarded-campaign-run-campaign",
-            DEFAULT_RUN_REPOSITORY_BYTES,
+            repository_max_bytes,
         )),
         Arc::new(MemoryRefBackend::new()),
     )
@@ -304,6 +309,10 @@ where
     R: CrucibleExecutionRunner,
     R::Error: Error + Send + Sync + 'static,
 {
+    request
+        .limits
+        .validate()
+        .map_err(GuardedDefaultCampaignRunError::Codec)?;
     if let Some(closure) = &request.initial_replay_closure {
         closure
             .publish(&repository, &request.scenario, &request.initial_schedule)
@@ -363,14 +372,14 @@ where
         .map_err(GuardedDefaultCampaignRunError::Repository)?;
     let (maximum_branch_requests, maximum_attempts) = request.exploration.map_or_else(
         || {
+            let extra_attempts = if request.resume_source.is_some() {
+                2
+            } else {
+                1
+            };
             (
-                DEFAULT_RUN_MAX_CHOICES,
-                DEFAULT_RUN_MAX_CHOICES
-                    + if request.resume_source.is_some() {
-                        2
-                    } else {
-                        1
-                    },
+                request.limits.max_choices,
+                request.limits.max_choices.saturating_add(extra_attempts),
             )
         },
         |exploration| {
@@ -452,7 +461,8 @@ where
         daemon_epoch,
         request.resources,
         request.cancellation.clone(),
-    );
+    )
+    .with_reconciliation_steps(request.limits.reconciliation_steps);
     let capture_checkpoints = request.capture_reached_stop.as_ref().or_else(|| {
         request
             .resume_source
@@ -469,6 +479,7 @@ where
         &repository,
         request.exploration,
         request.formal_oracle.as_deref(),
+        request.limits.planner_scan_limit,
     )?;
     let executor = CampaignExecutorDriver::new(
         Arc::clone(&repository),
@@ -477,7 +488,7 @@ where
         1,
         request.resources,
         ExecutionRetentionIntent::Discard,
-        DEFAULT_RUN_EXECUTOR_SCAN,
+        request.limits.executor_scan_limit,
     )
     .map_err(GuardedDefaultCampaignRunError::ExecutorConfiguration)?;
     let mut supervisor = CampaignSupervisor::new(
@@ -532,6 +543,7 @@ where
             supplemental_finding_oracle: request.supplemental_finding_oracle.as_deref(),
             formal_oracle: request.formal_oracle.as_deref(),
             formal_planner,
+            limits: request.limits,
         },
         vec![created_state, running_state],
         watch_frames,
@@ -540,12 +552,14 @@ where
         request.resume_source.as_ref(),
         &mut supervisor,
     )?;
-    let finding_export = capture_final_finding_export(
+    let finding_export = capture_final_finding_export_with_limits(
         &client,
         &principal,
         &campaign,
         execution.final_snapshot,
         &request.cancellation,
+        request.limits.finding_export_max_bytes,
+        request.limits.finding_export_deadline,
     )?;
     materialize_result(
         &repository,

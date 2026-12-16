@@ -250,6 +250,20 @@ impl QemuMappedQuantumShmemHotPath {
             let _view = mapped_view(&mut region, &self.config)?;
         }
 
+        // Preserve the paused boundary coordinate in the freshly materialized
+        // branch-private slot so pre-step operations on a decision-point fork
+        // (such as delivering a selectable reply before the child's first
+        // quantum) observe the exact paused boundary instead of `0`.
+        if let (Ok(source_slot), Ok(target_slot)) = (
+            self.region.node_slot(self.config.vm_slot),
+            region.node_slot(self.config.vm_slot),
+        ) {
+            let source_snapshot = source_slot.snapshot();
+            if target_slot.snapshot().current_icount == 0 && source_snapshot.current_icount > 0 {
+                target_slot.seed_hot_fork_paused_boundary(&source_snapshot);
+            }
+        }
+
         // A paused selectable request may already have been mirrored out of
         // `self.pending_selectable_requests` into `QemuNodeSet`; repopulate it
         // from `selectable_catalog_plan` unless a reply is already queued or

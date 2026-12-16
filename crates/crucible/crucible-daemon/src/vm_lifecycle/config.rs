@@ -53,12 +53,80 @@ impl ProductionVmLifecycleConfig {
 
     /// Returns this configuration with the selected bounded host-worker ceiling.
     ///
-    /// Lifecycle construction rejects zero or values above the production
-    /// maximum before allocating host resources. The ceiling governs host
-    /// dispatch only; it does not enter canonical scheduler state.
+    /// Lifecycle construction rejects zero before allocating host resources.
+    /// The ceiling governs host dispatch only; it does not enter canonical
+    /// scheduler state.
     #[must_use]
     pub const fn with_maximum_host_workers(mut self, maximum: usize) -> Self {
         self.maximum_host_workers = maximum;
+        self
+    }
+
+    /// Returns the per-direction shared-memory queue capacity for VM nodes.
+    #[must_use]
+    pub const fn queue_capacity(&self) -> u32 {
+        self.queue_capacity
+    }
+
+    /// Returns this configuration with a custom per-direction shared-memory queue capacity.
+    ///
+    /// `capacity` must be a nonzero power of two.
+    #[must_use]
+    pub const fn with_queue_capacity(mut self, capacity: u32) -> Self {
+        self.queue_capacity = capacity;
+        self
+    }
+
+    /// Returns the maximum trigger-settlement batches allowed at one scheduler boundary.
+    #[must_use]
+    pub const fn max_trigger_settle_batches(&self) -> usize {
+        self.max_trigger_settle_batches
+    }
+
+    /// Returns this configuration with a custom per-boundary trigger-settlement batch limit.
+    #[must_use]
+    pub const fn with_max_trigger_settle_batches(mut self, max_batches: usize) -> Self {
+        self.max_trigger_settle_batches = max_batches;
+        self
+    }
+
+    /// Returns the maximum durable `run-state.json` size accepted during recovery.
+    #[must_use]
+    pub const fn max_run_state_bytes(&self) -> u64 {
+        self.max_run_state_bytes
+    }
+
+    /// Returns this configuration with a custom durable `run-state.json` byte ceiling.
+    #[must_use]
+    pub const fn with_max_run_state_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_run_state_bytes = max_bytes;
+        self
+    }
+
+    /// Returns the per-boundary console observation retention ceiling in bytes.
+    #[must_use]
+    pub const fn max_console_observation_bytes(&self) -> usize {
+        self.max_console_observation_bytes
+    }
+
+    /// Returns this configuration with a custom per-boundary console retention ceiling.
+    #[must_use]
+    pub const fn with_max_console_observation_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_console_observation_bytes = max_bytes;
+        self
+    }
+
+    /// Returns the configured QMP client operational settings.
+    #[must_use]
+    pub const fn qmp(&self) -> crucible_qemu_host::QmpClientConfig {
+        self.qmp
+    }
+
+    /// Returns this configuration with explicit QMP client timeouts and framing bounds.
+    #[must_use]
+    pub const fn with_qmp(mut self, qmp: crucible_qemu_host::QmpClientConfig) -> Self {
+        self.qmp = qmp;
+        self.qmp_override = true;
         self
     }
 
@@ -169,10 +237,17 @@ impl ProductionVmLifecycleConfig {
             run_state_root: run_state_root.into(),
             run_ceiling_ticks: DEFAULT_RUN_CEILING_TICKS,
             quantum_budget: DEFAULT_QUANTUM_BUDGET,
-            maximum_host_workers: quantum_loop::MAX_PRODUCTION_QEMU_HOST_WORKERS,
+            maximum_host_workers: quantum_loop::DEFAULT_PRODUCTION_QEMU_HOST_WORKERS,
+            queue_capacity: DEFAULT_PRODUCTION_QUEUE_CAPACITY,
+            max_trigger_settle_batches: DEFAULT_MAX_TRIGGER_SETTLE_BATCHES,
+            max_run_state_bytes: DEFAULT_MAX_RUN_STATE_BYTES,
+            max_console_observation_bytes:
+                crucible_qemu_host::DEFAULT_MAX_CONSOLE_OBSERVATION_BYTES,
+            qmp: crucible_qemu_host::QmpClientConfig::default(),
+            qmp_override: false,
             rendezvous_interval_ticks: None,
             max_quantum_ticks: None,
-            completion_timeout: Duration::from_secs(240),
+            completion_timeout: DEFAULT_COMPLETION_TIMEOUT,
             unbounded_advance_completion: false,
             coverage: QemuLaunchPluginSwitch::Off,
             rr_control_boundary_trace: false,
@@ -856,5 +931,42 @@ mod tests {
 
         let cleared = capped.with_max_quantum_ticks_opt(None);
         assert_eq!(cleared.max_quantum_ticks(), None);
+    }
+
+    #[test]
+    fn operational_limits_preserve_defaults_and_support_overrides() {
+        let base =
+            ProductionVmLifecycleConfig::new("qemu", "plugin", "kernel", "root", "run-state");
+        assert_eq!(base.completion_timeout(), DEFAULT_COMPLETION_TIMEOUT);
+        assert_eq!(base.queue_capacity(), DEFAULT_PRODUCTION_QUEUE_CAPACITY);
+        assert_eq!(
+            base.max_trigger_settle_batches(),
+            DEFAULT_MAX_TRIGGER_SETTLE_BATCHES
+        );
+        assert_eq!(base.max_run_state_bytes(), DEFAULT_MAX_RUN_STATE_BYTES);
+        assert_eq!(
+            base.max_console_observation_bytes(),
+            crucible_qemu_host::DEFAULT_MAX_CONSOLE_OBSERVATION_BYTES
+        );
+        assert_eq!(base.qmp(), crucible_qemu_host::QmpClientConfig::default());
+        assert!(!base.qmp_override);
+
+        let custom_qmp = crucible_qemu_host::QmpClientConfig::from_timeout(Duration::from_secs(30))
+            .with_max_line_bytes(4 * 1024 * 1024);
+        let overridden = base
+            .with_queue_capacity(2_048)
+            .with_max_trigger_settle_batches(4_096)
+            .with_max_run_state_bytes(128 * 1024 * 1024)
+            .with_max_console_observation_bytes(32 * 1024 * 1024)
+            .with_maximum_host_workers(128)
+            .with_qmp(custom_qmp);
+
+        assert_eq!(overridden.queue_capacity(), 2_048);
+        assert_eq!(overridden.max_trigger_settle_batches(), 4_096);
+        assert_eq!(overridden.max_run_state_bytes(), 128 * 1024 * 1024);
+        assert_eq!(overridden.max_console_observation_bytes(), 32 * 1024 * 1024);
+        assert_eq!(overridden.maximum_host_workers(), 128);
+        assert_eq!(overridden.qmp(), custom_qmp);
+        assert!(overridden.qmp_override);
     }
 }

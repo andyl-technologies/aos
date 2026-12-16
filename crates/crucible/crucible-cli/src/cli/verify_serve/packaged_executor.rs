@@ -110,6 +110,14 @@ struct PackagedExecutorDeployment {
     guest_selectable_boundary_diagnostics: Option<GuestSelectableBoundaryDiagnosticsDeployment>,
     #[serde(default)]
     verify_determinism_findings: bool,
+    #[serde(default)]
+    rendezvous_interval_icount: Option<u64>,
+    #[serde(default)]
+    run_ceiling_ticks: Option<u64>,
+    #[serde(default)]
+    completion_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pids_max: Option<u32>,
 }
 
 /// Required fixed bounds for coordinator and executor service work.
@@ -160,6 +168,7 @@ enum ValidatedHostSpec {
         run_root: Option<PathBuf>,
         attempt_namespace: String,
         finish_timeout: Duration,
+        pids_max: Option<u32>,
     },
 }
 
@@ -175,6 +184,9 @@ struct ValidatedPackagedExecutorDeployment {
     guest_selectable_boundary_diagnostics:
         Option<crucible_daemon::GuestSelectableBoundaryDiagnosticConfig>,
     verify_determinism_findings: bool,
+    rendezvous_interval_icount: Option<u64>,
+    run_ceiling_ticks: Option<u64>,
+    completion_timeout: Option<Duration>,
 }
 
 /// Host containment, resource ceilings, and run-state policy for one CLI QEMU workflow.
@@ -183,6 +195,33 @@ pub(crate) struct CliAttemptDeployment {
     pub(crate) resources: crucible_campaign::AttemptResourceLimits,
     pub(crate) run_state_root: PathBuf,
     pub(crate) verify_determinism_findings: bool,
+    pub(crate) maximum_checkpoint_bytes: Option<u64>,
+    pub(crate) rendezvous_interval_icount: Option<u64>,
+    pub(crate) run_ceiling_ticks: Option<u64>,
+    pub(crate) completion_timeout: Option<Duration>,
+}
+
+impl CliAttemptDeployment {
+    /// Applies deployment lifecycle defaults and then explicit CLI execution overrides.
+    #[must_use]
+    pub(crate) fn apply_lifecycle_overrides(
+        &self,
+        mut lifecycle: crucible_daemon::ProductionVmLifecycleConfig,
+        execution_limits: &ExecutionLimitOverrides,
+        resource_limits: &UnprivilegedResourceOverrides,
+    ) -> crucible_daemon::ProductionVmLifecycleConfig {
+        if let Some(interval) = self.rendezvous_interval_icount {
+            lifecycle = lifecycle.with_rendezvous_interval_ticks(interval);
+        }
+        if let Some(ceiling) = self.run_ceiling_ticks {
+            lifecycle = lifecycle.with_run_ceiling_ticks(ceiling);
+        }
+        if let Some(timeout) = self.completion_timeout {
+            lifecycle = lifecycle.with_completion_timeout(timeout);
+        }
+        let lifecycle = execution_limits.apply_to_lifecycle(lifecycle);
+        resource_limits.apply_to_lifecycle(lifecycle)
+    }
 }
 
 /// Prepared packaged executor and its authenticated coordinator tuning.
@@ -401,34 +440,103 @@ pub(crate) fn resolve_cli_attempt_deployment(
     explicit: Option<&Path>,
     artifact_dir: &Path,
 ) -> Result<CliAttemptDeployment, CliError> {
-    if let Some(path) = resolve_optional_campaign_deployment_path(explicit)? {
-        return load_cli_attempt_deployment(&path, artifact_dir);
+    resolve_cli_attempt_deployment_with_overrides(
+        explicit,
+        artifact_dir,
+        &UnprivilegedResourceOverrides::default(),
+    )
+}
+
+/// Resolves host containment and resource ceilings with optional CLI overrides.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when deployment resolution fails or an explicit override
+/// violates attempt resource bounds.
+// crucible-lint: allow host-nondeterminism-state -- host capability resolution governs local process containment and never enters modeled campaign identity.
+pub(crate) fn resolve_cli_attempt_deployment_with_overrides(
+    explicit: Option<&Path>,
+    artifact_dir: &Path,
+    overrides: &UnprivilegedResourceOverrides,
+) -> Result<CliAttemptDeployment, CliError> {
+    let mut deployment = if let Some(path) = resolve_optional_campaign_deployment_path(explicit)? {
+        load_cli_attempt_deployment(&path, artifact_dir)?
+    } else {
+        let attempt_root = resolve_unprivileged_attempt_root(artifact_dir)?;
+        let run_state_root = default_run_state_root(artifact_dir)?;
+        let namespace = default_unprivileged_attempt_namespace();
+        let finish_timeout = overrides
+            .finish_timeout
+            .unwrap_or(crucible_daemon::DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT);
+        let host = crucible_daemon::UnprivilegedAttemptHostConfig::new(
+            attempt_root,
+            namespace,
+            finish_timeout,
+        )
+        .map(crucible_daemon::QemuAttemptHostConfig::Unprivileged)
+        .map_err(|error| serve_error(format!("unprivileged attempt host policy error: {error}")))?;
+        let resources = crucible_campaign::AttemptResourceLimits::new(
+            default_unprivileged_vcpus(),
+            overrides
+                .max_resident_bytes
+                .unwrap_or(DEFAULT_UNPRIVILEGED_RESIDENT_BYTES),
+            overrides
+                .max_disk_bytes
+                .unwrap_or(DEFAULT_UNPRIVILEGED_DISK_BYTES),
+            DEFAULT_UNPRIVILEGED_EXECUTION_QUANTA,
+        )
+        .map_err(|error| serve_error(format!("unprivileged resource limits error: {error}")))?;
+
+        return Ok(CliAttemptDeployment {
+            host,
+            resources,
+            run_state_root,
+            verify_determinism_findings: false,
+            maximum_checkpoint_bytes: overrides.max_checkpoint_bytes,
+            rendezvous_interval_icount: None,
+            run_ceiling_ticks: None,
+            completion_timeout: None,
+        });
+    };
+
+    if overrides.max_resident_bytes.is_some() || overrides.max_disk_bytes.is_some() {
+        deployment.resources = crucible_campaign::AttemptResourceLimits::new(
+            deployment.resources.maximum_vcpus(),
+            overrides
+                .max_resident_bytes
+                .unwrap_or_else(|| deployment.resources.maximum_resident_bytes()),
+            overrides
+                .max_disk_bytes
+                .unwrap_or_else(|| deployment.resources.maximum_disk_bytes()),
+            deployment.resources.maximum_execution_quanta(),
+        )
+        .map_err(|error| {
+            serve_error(format!("campaign executor resource limits error: {error}"))
+        })?;
+    }
+    if let Some(checkpoint_bytes) = overrides.max_checkpoint_bytes {
+        if checkpoint_bytes > deployment.resources.maximum_disk_bytes() {
+            return Err(usage_error(
+                "--max-checkpoint-bytes must not exceed the attempt disk ceiling",
+            ));
+        }
+        deployment.maximum_checkpoint_bytes = Some(checkpoint_bytes);
+    }
+    if let Some(finish_timeout) = overrides.finish_timeout
+        && let crucible_daemon::QemuAttemptHostConfig::Unprivileged(config) = &deployment.host
+    {
+        let updated = crucible_daemon::UnprivilegedAttemptHostConfig::new(
+            config.run_root().to_path_buf(),
+            config.attempt_namespace().to_owned(),
+            finish_timeout,
+        )
+        .and_then(|value| value.with_pids_max(config.pids_max()))
+        .and_then(|value| value.with_cgroup_drain_deadline(config.cgroup_drain_deadline()))
+        .map_err(|error| serve_error(format!("unprivileged attempt host policy error: {error}")))?;
+        deployment.host = crucible_daemon::QemuAttemptHostConfig::Unprivileged(updated);
     }
 
-    let attempt_root = resolve_unprivileged_attempt_root(artifact_dir)?;
-    let run_state_root = default_run_state_root(artifact_dir)?;
-    let namespace = default_unprivileged_attempt_namespace();
-    let host = crucible_daemon::UnprivilegedAttemptHostConfig::new(
-        attempt_root,
-        namespace,
-        crucible_daemon::DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT,
-    )
-    .map(crucible_daemon::QemuAttemptHostConfig::Unprivileged)
-    .map_err(|error| serve_error(format!("unprivileged attempt host policy error: {error}")))?;
-    let resources = crucible_campaign::AttemptResourceLimits::new(
-        default_unprivileged_vcpus(),
-        DEFAULT_UNPRIVILEGED_RESIDENT_BYTES,
-        DEFAULT_UNPRIVILEGED_DISK_BYTES,
-        DEFAULT_UNPRIVILEGED_EXECUTION_QUANTA,
-    )
-    .map_err(|error| serve_error(format!("unprivileged resource limits error: {error}")))?;
-
-    Ok(CliAttemptDeployment {
-        host,
-        resources,
-        run_state_root,
-        verify_determinism_findings: false,
-    })
+    Ok(deployment)
 }
 
 /// Loads and validates one explicit deployment file for a CLI QEMU workflow.
@@ -472,6 +580,10 @@ pub(crate) fn load_cli_attempt_deployment(
         resources,
         run_state_root,
         verify_determinism_findings: deployment.verify_determinism_findings,
+        maximum_checkpoint_bytes: Some(deployment.maximum_checkpoint_bytes),
+        rendezvous_interval_icount: deployment.rendezvous_interval_icount,
+        run_ceiling_ticks: deployment.run_ceiling_ticks,
+        completion_timeout: deployment.completion_timeout,
     })
 }
 
@@ -507,6 +619,9 @@ pub(super) fn prepare_cli_packaged_executor(
             hot_fork,
             guest_selectable_diagnostics: deployment.guest_selectable_boundary_diagnostics,
             verify_determinism_findings: deployment.verify_determinism_findings,
+            rendezvous_interval_icount: deployment.rendezvous_interval_icount,
+            run_ceiling_ticks: deployment.run_ceiling_ticks,
+            completion_timeout: deployment.completion_timeout,
         },
     )
 }
@@ -534,22 +649,48 @@ pub(super) fn prepare_cli_packaged_executor_unprivileged(
         .campaign_state
         .as_ref()
         .ok_or_else(|| serve_error("campaign packaged executor has no state directory"))?;
+    let overrides = args.resource_limits.to_overrides()?;
     let attempt_root = resolve_unprivileged_attempt_root_in(state, "executor-attempts")?;
+    let finish_timeout = overrides
+        .finish_timeout
+        .unwrap_or(crucible_daemon::DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT);
     let host = crucible_daemon::UnprivilegedAttemptHostConfig::new(
         attempt_root,
         default_unprivileged_attempt_namespace(),
-        crucible_daemon::DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT,
+        finish_timeout,
     )
     .map(crucible_daemon::QemuAttemptHostConfig::Unprivileged)
     .map_err(|error| serve_error(format!("campaign executor host policy error: {error}")))?;
-    let worker_count = default_unprivileged_worker_count();
-    let maximum_slots = DEFAULT_UNPRIVILEGED_EXECUTOR_SLOTS
-        .max(u32::try_from(worker_count).unwrap_or(DEFAULT_UNPRIVILEGED_EXECUTOR_SLOTS));
+    let maximum_slots = overrides.executor_slots.unwrap_or_else(|| {
+        let workers = overrides
+            .max_workers
+            .unwrap_or_else(default_unprivileged_worker_count);
+        DEFAULT_UNPRIVILEGED_EXECUTOR_SLOTS
+            .max(u32::try_from(workers).unwrap_or(DEFAULT_UNPRIVILEGED_EXECUTOR_SLOTS))
+    });
+    let worker_count = overrides.max_workers.unwrap_or_else(|| {
+        default_unprivileged_worker_count()
+            .min(usize::try_from(maximum_slots).unwrap_or(usize::MAX).max(1))
+    });
+    let maximum_resident_bytes = overrides
+        .max_resident_bytes
+        .unwrap_or(DEFAULT_UNPRIVILEGED_RESIDENT_BYTES);
+    let maximum_disk_bytes = overrides
+        .max_disk_bytes
+        .unwrap_or(DEFAULT_UNPRIVILEGED_DISK_BYTES);
+    let maximum_checkpoint_bytes = overrides
+        .max_checkpoint_bytes
+        .unwrap_or_else(|| maximum_disk_bytes.min(DEFAULT_UNPRIVILEGED_CHECKPOINT_BYTES));
+    if maximum_checkpoint_bytes > maximum_disk_bytes {
+        return Err(usage_error(
+            "--max-checkpoint-bytes must not exceed the writable-disk capacity",
+        ));
+    }
     let capacity = crucible_daemon::ExecutorCapacity::new(
         maximum_slots,
         default_unprivileged_vcpus(),
-        DEFAULT_UNPRIVILEGED_RESIDENT_BYTES,
-        DEFAULT_UNPRIVILEGED_DISK_BYTES,
+        maximum_resident_bytes,
+        maximum_disk_bytes,
         DEFAULT_UNPRIVILEGED_EXECUTION_QUANTA,
     )
     .map_err(|error| serve_error(format!("campaign executor capacity error: {error}")))?;
@@ -567,7 +708,7 @@ pub(super) fn prepare_cli_packaged_executor_unprivileged(
         PackagedExecutorSpec {
             host,
             capacity,
-            maximum_checkpoint_bytes: DEFAULT_UNPRIVILEGED_CHECKPOINT_BYTES,
+            maximum_checkpoint_bytes,
             worker_count,
             host_architecture: std::env::consts::ARCH.to_owned(),
             qemu_profile: GUARDED_RUN_QEMU_PROFILE.to_owned(),
@@ -575,6 +716,9 @@ pub(super) fn prepare_cli_packaged_executor_unprivileged(
             hot_fork: None,
             guest_selectable_diagnostics: None,
             verify_determinism_findings: false,
+            rendezvous_interval_icount: None,
+            run_ceiling_ticks: None,
+            completion_timeout: None,
         },
     )
 }
@@ -590,6 +734,9 @@ struct PackagedExecutorSpec {
     hot_fork: Option<crucible_daemon::PackagedQemuHotForkConfig>,
     guest_selectable_diagnostics: Option<crucible_daemon::GuestSelectableBoundaryDiagnosticConfig>,
     verify_determinism_findings: bool,
+    rendezvous_interval_icount: Option<u64>,
+    run_ceiling_ticks: Option<u64>,
+    completion_timeout: Option<Duration>,
 }
 
 fn prepare_cli_packaged_executor_from_spec(
@@ -623,10 +770,18 @@ fn prepare_cli_packaged_executor_from_spec(
     } else {
         lifecycle.clone()
     };
-    let run_ceiling = lifecycle
-        .run_ceiling_ticks()
-        .max(PACKAGED_CAMPAIGN_MIN_RUN_CEILING_TICKS);
-    let lifecycle = lifecycle.with_run_ceiling_ticks(run_ceiling);
+    let run_ceiling = spec.run_ceiling_ticks.unwrap_or_else(|| {
+        lifecycle
+            .run_ceiling_ticks()
+            .max(PACKAGED_CAMPAIGN_MIN_RUN_CEILING_TICKS)
+    });
+    let mut lifecycle = lifecycle.with_run_ceiling_ticks(run_ceiling);
+    if let Some(interval) = spec.rendezvous_interval_icount {
+        lifecycle = lifecycle.with_rendezvous_interval_ticks(interval);
+    }
+    if let Some(timeout) = spec.completion_timeout {
+        lifecycle = lifecycle.with_completion_timeout(timeout);
+    }
     let mut config = crucible_daemon::PackagedQemuExecutorConfig::new(
         campaigns,
         endpoint,
@@ -722,18 +877,26 @@ fn materialize_host_config(
             run_root,
             attempt_namespace,
             finish_timeout,
+            pids_max,
         } => {
             let resolved_root = match run_root {
                 Some(path) => path.clone(),
                 None => resolve_unprivileged_attempt_root_in(fallback_base_dir, fallback_subdir)?,
             };
-            crucible_daemon::UnprivilegedAttemptHostConfig::new(
+            let mut config = crucible_daemon::UnprivilegedAttemptHostConfig::new(
                 resolved_root,
                 attempt_namespace.clone(),
                 *finish_timeout,
             )
-            .map(crucible_daemon::QemuAttemptHostConfig::Unprivileged)
-            .map_err(|error| serve_error(format!("campaign executor host policy error: {error}")))
+            .map_err(|error| {
+                serve_error(format!("campaign executor host policy error: {error}"))
+            })?;
+            if let Some(pids_max) = *pids_max {
+                config = config.with_pids_max(pids_max).map_err(|error| {
+                    serve_error(format!("campaign executor host policy error: {error}"))
+                })?;
+            }
+            Ok(crucible_daemon::QemuAttemptHostConfig::Unprivileged(config))
         }
     }
 }
@@ -908,6 +1071,12 @@ fn validate_deployment(
 fn validate_guarded_deployment(
     deployment: PackagedExecutorDeployment,
 ) -> Result<ValidatedPackagedExecutorDeployment, CliError> {
+    if deployment.pids_max.is_some() {
+        return Err(serve_error(
+            "guarded campaign packaged-executor deployment uses `maximum_tasks` instead of `pids_max`",
+        ));
+    }
+
     let cgroup_root = require_guarded_field(deployment.cgroup_root, "cgroup_root")?;
     let run_root = require_guarded_field(deployment.run_root, "run_root")?;
     let attempt_namespace =
@@ -977,6 +1146,9 @@ fn validate_guarded_deployment(
             .guest_selectable_boundary_diagnostics
             .as_ref(),
         verify_determinism_findings: deployment.verify_determinism_findings,
+        rendezvous_interval_icount: deployment.rendezvous_interval_icount,
+        run_ceiling_ticks: deployment.run_ceiling_ticks,
+        completion_timeout_ms: deployment.completion_timeout_ms,
     })
 }
 
@@ -1007,13 +1179,12 @@ fn validate_unprivileged_deployment(
         .unwrap_or(DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT_MS);
     let finish_timeout = validate_finish_timeout(finish_timeout_ms)?;
 
-    if let Some(run_root) = deployment.run_root.as_ref() {
+    let validation_config = if let Some(run_root) = deployment.run_root.as_ref() {
         crucible_daemon::UnprivilegedAttemptHostConfig::new(
             run_root.clone(),
             attempt_namespace.clone(),
             finish_timeout,
         )
-        .map_err(|error| serve_error(format!("campaign executor host policy error: {error}")))?;
     } else {
         // Validate namespace and finish_timeout eagerly against the same contract.
         crucible_daemon::UnprivilegedAttemptHostConfig::new(
@@ -1021,7 +1192,12 @@ fn validate_unprivileged_deployment(
             attempt_namespace.clone(),
             finish_timeout,
         )
-        .map_err(|error| serve_error(format!("campaign executor host policy error: {error}")))?;
+    }
+    .map_err(|error| serve_error(format!("campaign executor host policy error: {error}")))?;
+    if let Some(pids_max) = deployment.pids_max {
+        validation_config.with_pids_max(pids_max).map_err(|error| {
+            serve_error(format!("campaign executor host policy error: {error}"))
+        })?;
     }
 
     let default_workers = default_unprivileged_worker_count();
@@ -1065,6 +1241,7 @@ fn validate_unprivileged_deployment(
             run_root: deployment.run_root,
             attempt_namespace,
             finish_timeout,
+            pids_max: deployment.pids_max,
         },
         maximum_slots,
         maximum_vcpus,
@@ -1081,6 +1258,9 @@ fn validate_unprivileged_deployment(
             .guest_selectable_boundary_diagnostics
             .as_ref(),
         verify_determinism_findings: deployment.verify_determinism_findings,
+        rendezvous_interval_icount: deployment.rendezvous_interval_icount,
+        run_ceiling_ticks: deployment.run_ceiling_ticks,
+        completion_timeout_ms: deployment.completion_timeout_ms,
     })
 }
 
@@ -1099,6 +1279,9 @@ struct CommonDeploymentBounds<'a> {
     hot_fork: Option<PackagedHotForkDeployment>,
     guest_selectable_boundary_diagnostics: Option<&'a GuestSelectableBoundaryDiagnosticsDeployment>,
     verify_determinism_findings: bool,
+    rendezvous_interval_icount: Option<u64>,
+    run_ceiling_ticks: Option<u64>,
+    completion_timeout_ms: Option<u64>,
 }
 
 fn validate_common_deployment_bounds(
@@ -1119,7 +1302,29 @@ fn validate_common_deployment_bounds(
         hot_fork,
         guest_selectable_boundary_diagnostics,
         verify_determinism_findings,
+        rendezvous_interval_icount,
+        run_ceiling_ticks,
+        completion_timeout_ms,
     } = bounds;
+    if rendezvous_interval_icount == Some(0) {
+        return Err(serve_error(
+            "campaign packaged-executor rendezvous_interval_icount must be greater than zero",
+        ));
+    }
+    if run_ceiling_ticks == Some(0) {
+        return Err(serve_error(
+            "campaign packaged-executor run_ceiling_ticks must be greater than zero",
+        ));
+    }
+    let completion_timeout = match completion_timeout_ms {
+        Some(0) => {
+            return Err(serve_error(
+                "campaign packaged-executor completion_timeout_ms must be greater than zero",
+            ));
+        }
+        Some(ms) => Some(Duration::from_millis(ms)),
+        None => None,
+    };
     if maximum_checkpoint_bytes > maximum_disk_bytes {
         return Err(serve_error(
             "campaign packaged-executor checkpoint ceiling exceeds writable-disk capacity",
@@ -1158,6 +1363,9 @@ fn validate_common_deployment_bounds(
         hot_fork,
         guest_selectable_boundary_diagnostics,
         verify_determinism_findings,
+        rendezvous_interval_icount,
+        run_ceiling_ticks,
+        completion_timeout,
     })
 }
 

@@ -789,7 +789,9 @@ pub(crate) fn production_qemu_lifecycle_config(
     .with_quantum_budget(PRODUCTION_CLI_QUANTUM_BUDGET)
     .with_max_quantum_ticks(PRODUCTION_CLI_MAX_QUANTUM_TICKS)
     .with_completion_timeout(PRODUCTION_CLI_COMPLETION_TIMEOUT);
-    if let Some(kernel_cmdline) = live_qemu_kernel_cmdline(overrides.kernel_cmdline.as_deref()) {
+    if let Some(kernel_cmdline) =
+        live_qemu_kernel_cmdline(overrides.kernel_cmdline.as_deref(), native_guest_architecture)
+    {
         config = config.with_kernel_cmdline_prefix(kernel_cmdline);
     }
     if let Some((kernel, root_image, kernel_cmdline)) = live_qemu_aarch64_assets()? {

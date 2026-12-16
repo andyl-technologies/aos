@@ -565,14 +565,16 @@ pub(crate) use qemu_baked_genesis::{
 pub(crate) use qemu_campaign_driver::QemuSavepointReplayProbe;
 pub use qemu_campaign_driver::{
     MAX_QEMU_CAMPAIGN_ASSERTION_EVENT_VISITS, MAX_QEMU_CAMPAIGN_EVENT_LOG_BYTES,
-    MAX_QEMU_CAMPAIGN_EVENT_LOG_ENTRIES, QemuAttemptStartReplayProof, QemuFreshModeledDriver,
-    QemuFreshModeledDriverError, QemuModeledAttemptLifecycle, QemuSavepointReplayProof,
+    MAX_QEMU_CAMPAIGN_EVENT_LOG_ENTRIES, QemuAttemptStartReplayProof, QemuCampaignDriverLimits,
+    QemuFreshModeledDriver, QemuFreshModeledDriverError, QemuModeledAttemptLifecycle,
+    QemuSavepointReplayProof,
 };
 pub use qemu_campaign_lifecycle::{
-    InteractiveQemuSessionError, QemuAttemptContinuation, QemuAttemptProductionVmLifecycleError,
-    QemuExactCheckpointRefusal, QemuFreshAttemptDriver, QemuFreshAttemptLifecycle,
-    QemuFreshDriveOutcome, QemuFreshExecutionRunnerError, QemuFreshGenesisCheckpointCandidate,
-    QemuFreshGenesisCheckpointError, QemuFreshStartMaterialization, QemuFreshStartReplayError,
+    GuardedCampaignRunLimits, InteractiveQemuSessionError, QemuAttemptContinuation,
+    QemuAttemptProductionVmLifecycleError, QemuExactCheckpointRefusal, QemuFreshAttemptDriver,
+    QemuFreshAttemptLifecycle, QemuFreshDriveOutcome, QemuFreshExecutionRunnerError,
+    QemuFreshGenesisCheckpointCandidate, QemuFreshGenesisCheckpointError,
+    QemuFreshStartMaterialization, QemuFreshStartReplayError,
     build_guarded_interactive_qemu_session, build_guarded_resumed_qemu_session,
 };
 pub(crate) use qemu_campaign_lifecycle::{
@@ -648,15 +650,18 @@ pub use vm_lifecycle::{
     build_streaming_production_checkpoint_codec_fixture,
 };
 #[cfg(target_os = "linux")]
+pub use crucible_qemu_host::QmpClientConfig;
+#[cfg(target_os = "linux")]
 pub use vm_lifecycle::{
     BoundedSchedulerPreemptionEvidence, BoundedSchedulerPreemptionEvidenceSnapshot,
-    DecodedProductionExactCheckpoint, PreparedProductionReplayOraclePromotion,
-    ProductionBakedSnapshotCatalog, ProductionBakedSnapshotSet, ProductionBlockFaultEvidence,
-    ProductionExactCheckpointClosure, ProductionExactCheckpointNotReady,
-    ProductionExactCheckpointObject, ProductionExactCheckpointRetirement,
-    ProductionExactCheckpointRetirementError, ProductionExactCheckpointRetirementReport,
-    ProductionFaultEvidenceSnapshot, ProductionNetworkOutageEvidence,
-    ProductionNetworkQueueEvidence, ProductionNodeFaultEvidence,
+    DEFAULT_COMPLETION_TIMEOUT, DEFAULT_MAX_RUN_STATE_BYTES, DEFAULT_MAX_TRIGGER_SETTLE_BATCHES,
+    DEFAULT_PRODUCTION_QUEUE_CAPACITY, DecodedProductionExactCheckpoint,
+    PreparedProductionReplayOraclePromotion, ProductionBakedSnapshotCatalog,
+    ProductionBakedSnapshotSet, ProductionBlockFaultEvidence, ProductionExactCheckpointClosure,
+    ProductionExactCheckpointNotReady, ProductionExactCheckpointObject,
+    ProductionExactCheckpointRetirement, ProductionExactCheckpointRetirementError,
+    ProductionExactCheckpointRetirementReport, ProductionFaultEvidenceSnapshot,
+    ProductionNetworkOutageEvidence, ProductionNetworkQueueEvidence, ProductionNodeFaultEvidence,
     ProductionVmExactNodeRestoreAdmission, ProductionVmExactNodeRestoreAdmissions,
     ProductionVmLifecycleConfig, ProductionVmLifecycleLoop, ProductionVmLifecycleResumeState,
     ProductionVmNodeAssetOverrides, ProductionVmNodeGeneration, ProductionVmNodeLaunch,

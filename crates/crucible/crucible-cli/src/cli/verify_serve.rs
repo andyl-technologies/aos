@@ -9,9 +9,11 @@ pub(super) use artifact_capture::*;
 #[path = "verify_serve/packaged_executor.rs"]
 mod packaged_executor;
 
+#[cfg(test)]
+pub(crate) use packaged_executor::load_cli_attempt_deployment;
 pub(crate) use packaged_executor::{
     default_run_state_root, resolve_cli_attempt_deployment,
-    resolve_optional_campaign_deployment_path,
+    resolve_cli_attempt_deployment_with_overrides, resolve_optional_campaign_deployment_path,
 };
 
 /// Applies the deployment's paired-replay policy to one guarded campaign request.
@@ -239,6 +241,9 @@ pub(super) fn verify_run_invocation_plan(
         invalid_scenario_exit_code: CliError::InvalidScenario(String::new()).exit_code(),
         formal_oracle: FormalOracleArgs::default(),
         guest_assets: GuestAssetOverrides::default(),
+        execution_limits: ExecutionLimitOverrides::default(),
+        campaign_limits: crucible_daemon::GuardedCampaignRunLimits::default(),
+        resource_limits: UnprivilegedResourceOverrides::default(),
     }
 }
 

@@ -76,6 +76,10 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
         let campaign = CampaignArgs {
             socket: Some(args.campaign_socket.clone()),
             principal: Some(args.principal.clone()),
+            rpc_read_timeout: None,
+            rpc_write_timeout: None,
+            max_pages: None,
+            max_aggregate_entries: None,
             command: CampaignCommand::Triage(CampaignTriageArgs {
                 name: args.campaign.name.clone(),
                 snapshot: args.campaign.snapshot.clone(),
@@ -83,6 +87,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
                 minimize: args.campaign.minimize,
                 report: args.campaign.report.clone(),
                 recompute_signatures: args.campaign.recompute_signatures,
+                max_findings: args.campaign.max_findings,
             }),
         };
         return run_campaign_invocation(cli, &campaign);

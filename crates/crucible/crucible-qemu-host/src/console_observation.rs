@@ -13,12 +13,15 @@ use thiserror::Error;
 
 use crate::QemuAsyncDriverRuntimeError;
 
-/// Maximum console output retained between scheduler observation boundaries.
+/// Default maximum console output retained between scheduler observation boundaries.
 ///
 /// The limit prevents a guest from turning one long quantum into unbounded host
 /// memory growth. Exceeding it aborts the bounded node step instead of silently
 /// losing observational evidence.
-pub(crate) const MAX_CONSOLE_OBSERVATION_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_CONSOLE_OBSERVATION_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(test)]
+pub(crate) const MAX_CONSOLE_OBSERVATION_BYTES: usize = DEFAULT_MAX_CONSOLE_OBSERVATION_BYTES;
 
 /// Owns the output-only console descriptor drained between scheduler polls.
 pub(crate) struct QemuConsoleObservationReader {
@@ -61,15 +64,36 @@ impl QemuConsoleObservationReader {
 }
 
 /// Shared console bytes staged by host-I/O polling for the next boundary.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct QemuConsoleObservationSpool {
     bytes: Arc<Mutex<Vec<u8>>>,
+    max_bytes: usize,
+}
+
+impl Default for QemuConsoleObservationSpool {
+    fn default() -> Self {
+        Self::with_max_bytes(DEFAULT_MAX_CONSOLE_OBSERVATION_BYTES)
+    }
 }
 
 impl QemuConsoleObservationSpool {
-    /// Creates an empty boundary staging spool.
+    /// Creates an empty boundary staging spool with the default retention limit.
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty boundary staging spool bounded to `max_bytes`.
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            bytes: Arc::new(Mutex::new(Vec::new())),
+            max_bytes,
+        }
+    }
+
+    /// Returns the configured per-boundary retention ceiling in bytes.
+    pub(crate) const fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     /// Appends one socket-read batch without exceeding the retention limit.
@@ -82,13 +106,13 @@ impl QemuConsoleObservationSpool {
         let attempted = retained.checked_add(batch.len()).ok_or(
             QemuConsoleObservationSpoolError::Capacity {
                 attempted: usize::MAX,
-                limit: MAX_CONSOLE_OBSERVATION_BYTES,
+                limit: self.max_bytes,
             },
         )?;
-        if attempted > MAX_CONSOLE_OBSERVATION_BYTES {
+        if attempted > self.max_bytes {
             return Err(QemuConsoleObservationSpoolError::Capacity {
                 attempted,
-                limit: MAX_CONSOLE_OBSERVATION_BYTES,
+                limit: self.max_bytes,
             });
         }
         bytes.extend_from_slice(batch);
@@ -150,6 +174,22 @@ mod tests {
             Err(QemuConsoleObservationSpoolError::Capacity { .. })
         ));
         assert_eq!(spool.take()?, retained);
+        Ok(())
+    }
+
+    #[test]
+    fn spool_respects_custom_max_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        let spool = QemuConsoleObservationSpool::with_max_bytes(8);
+        assert_eq!(spool.max_bytes(), 8);
+        spool.append(b"12345678")?;
+        assert!(matches!(
+            spool.append(b"9"),
+            Err(QemuConsoleObservationSpoolError::Capacity {
+                attempted: 9,
+                limit: 8,
+            })
+        ));
+        assert_eq!(spool.take()?, b"12345678");
         Ok(())
     }
 

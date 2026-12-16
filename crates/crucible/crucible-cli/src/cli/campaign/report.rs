@@ -65,12 +65,17 @@ struct CampaignReportEndpointView {
     estimator_weight: String,
 }
 
-pub(super) fn validate_campaign_report_command(command: &CampaignCommand) -> Result<(), CliError> {
+pub(super) fn validate_campaign_report_command_with_limits(
+    command: &CampaignCommand,
+    limits: CampaignClientLimits,
+) -> Result<(), CliError> {
     let CampaignCommand::Report(args) = command else {
         return Err(backend_error(
             "campaign report validation received another command",
         ));
     };
+    let max_pages = limits.max_pages;
+    let max_entries = limits.max_aggregate_entries;
     campaign_name(&args.name)?;
     CampaignSnapshotId::parse(&args.snapshot)
         .map_err(|error| usage_error(format!("invalid campaign report snapshot: {error}")))?;
@@ -84,9 +89,9 @@ pub(super) fn validate_campaign_report_command(command: &CampaignCommand) -> Res
             "campaign report page size must be between 1 and {MAX_CAMPAIGN_REPORT_PAGE_ITEMS}"
         )));
     }
-    if args.pages == 0 || args.pages > MAX_CAMPAIGN_PAGE_FOLLOW_PAGES {
+    if args.pages == 0 || args.pages > max_pages {
         return Err(usage_error(format!(
-            "campaign report page budget must be between 1 and {MAX_CAMPAIGN_PAGE_FOLLOW_PAGES}"
+            "campaign report page budget must be between 1 and {max_pages}"
         )));
     }
     let endpoints = usize::try_from(args.limit)
@@ -97,24 +102,26 @@ pub(super) fn validate_campaign_report_command(command: &CampaignCommand) -> Res
                 .and_then(|pages| limit.checked_mul(pages))
         })
         .ok_or_else(|| usage_error("campaign report endpoint count overflows"))?;
-    if endpoints > MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES {
+    if endpoints > max_entries {
         return Err(usage_error(format!(
-            "campaign report request exceeds the {MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES}-endpoint aggregate bound"
+            "campaign report request exceeds the {max_entries}-endpoint aggregate bound"
         )));
     }
     Ok(())
 }
 
-pub(super) fn query_campaign_report<S>(
+pub(super) fn query_campaign_report_with_limits<S>(
     client: &CampaignClient<S>,
     principal: CampaignPrincipal,
     command: &CampaignCommand,
+    limits: CampaignClientLimits,
 ) -> Result<CampaignReport, CliError>
 where
     S: CampaignService,
     S::Error: CampaignServiceFailureSource,
 {
-    validate_campaign_report_command(command)?;
+    validate_campaign_report_command_with_limits(command, limits)?;
+    let max_entries = limits.max_aggregate_entries;
     let CampaignCommand::Report(args) = command else {
         return Err(backend_error(
             "campaign report query received another command",
@@ -163,9 +170,9 @@ where
             )));
         }
         for endpoint in response.endpoints() {
-            if endpoints.len() >= MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES {
+            if endpoints.len() >= max_entries {
                 return Err(backend_error(format!(
-                    "campaign report exceeds the {MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES}-endpoint aggregate bound"
+                    "campaign report exceeds the {max_entries}-endpoint aggregate bound"
                 )));
             }
             endpoints.push(endpoint_view(*endpoint));

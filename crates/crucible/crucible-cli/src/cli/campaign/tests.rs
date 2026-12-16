@@ -1716,6 +1716,7 @@ fn campaign_status_watch_and_list_parse_under_the_nested_cli() {
             socket: None,
             principal: None,
             command,
+            ..
         }) = cli.command
         else {
             panic!("expected offline campaign command without socket or principal");
@@ -3158,6 +3159,7 @@ fn campaign_triage_and_top_level_sugar_parse_the_same_request() {
         socket: Some(nested_socket),
         principal: Some(nested_principal),
         command: CampaignCommand::Triage(nested_args),
+        ..
     }) = nested.command
     else {
         panic!("expected nested campaign triage command");

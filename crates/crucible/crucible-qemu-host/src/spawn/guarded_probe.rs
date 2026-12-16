@@ -448,13 +448,14 @@ pub(super) fn run_guarded_image_tool(
     run_directory: &QemuPreparedRunDirectory,
     process_contract: &QemuChildProcessContract,
 ) -> Result<(), QemuGuardedImagePreparationError> {
-    run_guarded_image_tool_for_purpose(
+    run_guarded_image_tool_for_purpose_with_timeouts(
         executable,
         args,
         operation,
         run_directory,
         process_contract,
         GuardedImageToolPurpose::FreshLaunch,
+        QemuSpawnTimeouts::default(),
     )
 }
 
@@ -466,6 +467,32 @@ pub(super) fn run_guarded_image_tool_for_purpose(
     process_contract: &QemuChildProcessContract,
     purpose: GuardedImageToolPurpose,
 ) -> Result<(), QemuGuardedImagePreparationError> {
+    run_guarded_image_tool_for_purpose_with_timeouts(
+        executable,
+        args,
+        operation,
+        run_directory,
+        process_contract,
+        purpose,
+        QemuSpawnTimeouts::default(),
+    )
+}
+
+pub(super) fn run_guarded_image_tool_for_purpose_with_timeouts(
+    executable: &Path,
+    args: &[std::ffi::OsString],
+    operation: &'static str,
+    run_directory: &QemuPreparedRunDirectory,
+    process_contract: &QemuChildProcessContract,
+    purpose: GuardedImageToolPurpose,
+    timeouts: QemuSpawnTimeouts,
+) -> Result<(), QemuGuardedImagePreparationError> {
+    if let Err(source) = timeouts.validate() {
+        return Err(QemuGuardedImagePreparationError {
+            source,
+            child: None,
+        });
+    }
     let admission = match purpose {
         GuardedImageToolPurpose::FreshLaunch => {
             run_directory.validate_helper_basis(process_contract)
@@ -505,7 +532,7 @@ pub(super) fn run_guarded_image_tool_for_purpose(
         child: None,
     })?;
     let mut child = QemuNodeChild::new(child);
-    let deadline = HostSupervisionDeadline::start(GUARDED_IMAGE_TOOL_TIMEOUT);
+    let deadline = HostSupervisionDeadline::start(timeouts.image_tool_timeout);
     loop {
         match child.try_wait_natural_exit() {
             Ok(Some(status)) if status.success() => return Ok(()),
@@ -522,18 +549,20 @@ pub(super) fn run_guarded_image_tool_for_purpose(
                 thread::sleep(GUARDED_IMAGE_TOOL_POLL_INTERVAL)
             }
             Ok(None) => {
-                return Err(cleanup_failed_image_tool(
+                return Err(cleanup_failed_image_tool_with_timeout(
                     child,
                     QemuSpawnError::GuardedImageToolTimeout { operation },
+                    timeouts.reap_timeout,
                 ));
             }
             Err(error) => {
-                return Err(cleanup_failed_image_tool(
+                return Err(cleanup_failed_image_tool_with_timeout(
                     child,
                     QemuSpawnError::Io {
                         operation,
                         source: io::Error::other(error.to_string()),
                     },
+                    timeouts.reap_timeout,
                 ));
             }
         }
@@ -541,10 +570,18 @@ pub(super) fn run_guarded_image_tool_for_purpose(
 }
 
 pub(super) fn cleanup_failed_image_tool(
-    mut child: QemuNodeChild,
+    child: QemuNodeChild,
     source: QemuSpawnError,
 ) -> QemuGuardedImagePreparationError {
-    match child.force_kill_and_reap_failed_helper(GUARDED_IMAGE_TOOL_REAP_TIMEOUT) {
+    cleanup_failed_image_tool_with_timeout(child, source, DEFAULT_GUARDED_IMAGE_TOOL_REAP_TIMEOUT)
+}
+
+pub(super) fn cleanup_failed_image_tool_with_timeout(
+    mut child: QemuNodeChild,
+    source: QemuSpawnError,
+    reap_timeout: Duration,
+) -> QemuGuardedImagePreparationError {
+    match child.force_kill_and_reap_failed_helper(reap_timeout) {
         Ok(()) => QemuGuardedImagePreparationError {
             source,
             child: None,

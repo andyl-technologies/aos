@@ -28,12 +28,16 @@ impl QemuLiveNodeStepGateConfig {
         left.process_generation = 0;
         left.gdbstub = None;
         left.selectable_catalog_plan = None;
+        left.qmp_config = None;
+        left.max_console_observation_bytes = crate::DEFAULT_MAX_CONSOLE_OBSERVATION_BYTES;
 
         let mut right = other.clone();
         right.run_directory = PathBuf::new();
         right.process_generation = 0;
         right.gdbstub = None;
         right.selectable_catalog_plan = None;
+        right.qmp_config = None;
+        right.max_console_observation_bytes = crate::DEFAULT_MAX_CONSOLE_OBSERVATION_BYTES;
 
         left == right
     }
@@ -156,8 +160,10 @@ impl QemuLiveNodeStepGateConfig {
             accelerator: false,
             queue_capacity: GATE_QUEUE_CAPACITY,
             completion_timeout: Duration::from_secs(240),
+            qmp_config: None,
             unbounded_advance_completion: false,
             console_capture: false,
+            max_console_observation_bytes: crate::DEFAULT_MAX_CONSOLE_OBSERVATION_BYTES,
             guest_derived_code_buffer: false,
             rr_control_boundary_trace: false,
             runtime_determinism_trace: false,
@@ -220,8 +226,10 @@ impl QemuLiveNodeStepGateConfig {
             accelerator: false,
             queue_capacity: GATE_QUEUE_CAPACITY,
             completion_timeout: Duration::from_secs(240),
+            qmp_config: None,
             unbounded_advance_completion: false,
             console_capture: false,
+            max_console_observation_bytes: crate::DEFAULT_MAX_CONSOLE_OBSERVATION_BYTES,
             guest_derived_code_buffer: false,
             rr_control_boundary_trace: false,
             runtime_determinism_trace: false,
@@ -497,6 +505,26 @@ impl QemuLiveNodeStepGateConfig {
         self
     }
 
+    /// Returns this configuration with an explicit QMP client configuration.
+    ///
+    /// When omitted, QMP greeting and command timeouts inherit
+    /// `completion_timeout` while framing and job-polling bounds use
+    /// [`crate::QmpClientConfig::default`].
+    #[must_use]
+    pub const fn with_qmp_config(mut self, qmp_config: crate::QmpClientConfig) -> Self {
+        self.qmp_config = Some(qmp_config);
+        self
+    }
+
+    /// Returns the effective QMP client configuration for this launch.
+    #[must_use]
+    pub const fn qmp_config(&self) -> crate::QmpClientConfig {
+        match self.qmp_config {
+            Some(config) => config,
+            None => crate::QmpClientConfig::from_timeout(self.completion_timeout),
+        }
+    }
+
     /// Selects renewable advance polling while keeping lifecycle waits bounded.
     #[must_use]
     pub const fn with_unbounded_advance_completion(mut self, enabled: bool) -> Self {
@@ -509,6 +537,19 @@ impl QemuLiveNodeStepGateConfig {
     pub const fn with_console_capture(mut self) -> Self {
         self.console_capture = true;
         self
+    }
+
+    /// Returns this configuration with a custom per-boundary console retention ceiling.
+    #[must_use]
+    pub const fn with_max_console_observation_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_console_observation_bytes = max_bytes;
+        self
+    }
+
+    /// Returns the per-boundary console observation retention ceiling in bytes.
+    #[must_use]
+    pub const fn max_console_observation_bytes(&self) -> usize {
+        self.max_console_observation_bytes
     }
 
     /// Returns this configuration with the native RR control-boundary trace enabled.

@@ -1,4 +1,4 @@
-From 95b441c05084a6b5bfa906d23caf6d6fc034d714 Mon Sep 17 00:00:00 2001
+From 4d17769576c2baabe61a1fec6e13d4a54873dd83 Mon Sep 17 00:00:00 2001
 From: Dylan Plecki <dylan@andyl.com>
 Date: Thu, 3 Dec 2026 18:25:00 -0800
 Subject: [PATCH] Integrate deterministic execution, slimmed targets, and
@@ -28,8 +28,10 @@ fingerprinting, deterministic sim-mode SoftMMU TLB sizing, split x86
 iTLB/dTLB, observer-invariant dirty tracking, logical TLB VMState
 migration, schema v4 optional cgroup placement in hot-fork child process
 contracts, 4 KiB max_transfer limits with defensive transfer chunking in
-crucible-shmem, and bdrv_co_flush registration on crucible-shmem to prevent
-short-circuited host-timed flush completion bottom halves.
+crucible-shmem, bdrv_co_flush registration on crucible-shmem to prevent
+short-circuited host-timed flush completion bottom halves, and child-side
+reinitialization of the hot-fork coordinator completion condvar to prevent
+second nested hot-fork deadlocks.
 
 Signed-off-by: Dylan Plecki <dylan@andyl.com>
 
@@ -119904,10 +119906,10 @@ index 0000000000000000000000000000000000000000..1cf48bd182f8a7879dc0c3587365de10
 +}
 diff --git a/system/crucible-hot-fork-coordinator.c b/system/crucible-hot-fork-coordinator.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..a5829a1177d69f9c47b7c1c6f83f558386fd1ad4
+index 0000000000000000000000000000000000000000..7de0a45a4f46597213a7ef1aeaa8b0dbdfef3aa2
 --- /dev/null
 +++ b/system/crucible-hot-fork-coordinator.c
-@@ -0,0 +1,646 @@
+@@ -0,0 +1,662 @@
 +/*
 + * Crucible main-loop hot-fork coordinator.
 + *
@@ -120183,6 +120185,22 @@ index 0000000000000000000000000000000000000000..a5829a1177d69f9c47b7c1c6f83f5583
 +         * no other thread exists and the coordinator lock was not held.
 +         */
 +        event_notifier_cleanup(&coordinator->wake);
++
++        /*
++         * Reinitialize the copied completion condvar while the child is still
++         * single-threaded.  At fork() time the parent's submitter thread
++         * (mon_iothread) is parked inside qemu_cond_wait() on completed_cond,
++         * leaving a vanished ghost waiter in glibc NPTL's two-group waiter
++         * state (G1/G2).  Do not call qemu_cond_destroy(), which blocks
++         * waiting for that ghost waiter's __wrefs to drain; without clearing
++         * the condvar, an adopted child's second nested fork deadlocks when
++         * qemu_cond_signal() signals the ghost waiter in G1 instead of the
++         * child's live submitter waiting in G2.
++         */
++        memset(&coordinator->completed_cond, 0,
++               sizeof(coordinator->completed_cond));
++        qemu_cond_init(&coordinator->completed_cond);
++
 +        coordinator->main_thread_id = qemu_get_thread_id();
 +        coordinator->child_slot = 0;
 +        coordinator->poll_index = SIZE_MAX;
@@ -153008,10 +153026,10 @@ index 0000000000000000000000000000000000000000..57b2f5de179724dbb072619030cc86ec
 +}
 diff --git a/tests/unit/test-crucible-hot-fork-coordinator.c b/tests/unit/test-crucible-hot-fork-coordinator.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..4e96634a4ba9fd5cc7e825d1ba9c0aedc93a0238
+index 0000000000000000000000000000000000000000..1e19f66c78fd3a6f62b2fbef8eaa4866693c77ef
 --- /dev/null
 +++ b/tests/unit/test-crucible-hot-fork-coordinator.c
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,523 @@
 +/*
 + * Crucible main-loop hot-fork coordinator tests.
 + *
@@ -153021,8 +153039,12 @@ index 0000000000000000000000000000000000000000..4e96634a4ba9fd5cc7e825d1ba9c0aed
 +
 +#include "qemu/osdep.h"
 +
++#include <poll.h>
++#include <signal.h>
++
 +#include "qapi/error.h"
 +#include "qemu/atomic.h"
++#include "qemu/crucible-hot-fork-child.h"
 +#include "qemu/main-loop.h"
 +#include "qemu/notify.h"
 +#include "qemu/rcu.h"
@@ -153303,6 +153325,215 @@ index 0000000000000000000000000000000000000000..4e96634a4ba9fd5cc7e825d1ba9c0aed
 +                    ==, -ENOENT);
 +}
 +
++#define NESTED_FORK_TIMEOUT_MS 10000
++
++typedef struct NestedCoordinatorReport {
++    pid_t adopted_child_pid;
++    pid_t first_grandchild_pid;
++    pid_t second_grandchild_pid;
++    int adopt_result;
++} NestedCoordinatorReport;
++
++typedef struct NestedParentState {
++    CoordinatorTestState base;
++    QemuCrucibleHotForkParentIdentity parent_identity;
++    bool in_adopted_child;
++} NestedParentState;
++
++static int nested_parent_child(void *opaque)
++{
++    NestedParentState *state = container_of(opaque, NestedParentState, base);
++    int result;
++
++    result = qemu_crucible_hot_fork_authenticate_immediate_child(
++        &state->parent_identity);
++    qemu_crucible_hot_fork_release_parent_identity(&state->parent_identity);
++    if (result != 0) {
++        return result;
++    }
++
++    state->in_adopted_child = true;
++    return 0;
++}
++
++/*
++ * Verify that a forked child adopted as a new parent can execute at least two
++ * sequential nested main-loop forks without deadlocking on a copied completion
++ * condvar carrying the vanished parent submitter as a ghost waiter.
++ */
++static void test_adopted_child_nested_forks(void)
++{
++    NestedParentState parent_state = {
++        .base = {
++            .operation = {
++                .prepare = coordinator_prepare,
++                .parent = coordinator_parent,
++                .child = nested_parent_child,
++                .child_cgroup_fd = -1,
++                .child_cgroup_procs_fd = -1,
++            },
++            .source_process_id = getpid(),
++            .submitted_child_pid = -1,
++            .parent_child_pid = -1,
++            .main_thread_id = qemu_get_thread_id(),
++            .submit_result = -EINPROGRESS,
++            .child_process_contract_generation = 19,
++        },
++    };
++    int go_pipe[2];
++    int nested_report_pipe[2];
++    struct pollfd pfd;
++    NestedCoordinatorReport nested_report = { 0 };
++    QemuCrucibleHotForkChildProcessState child_process;
++    char go_byte = 'G';
++    ssize_t transferred;
++    int ready;
++
++    parent_state.base.operation.opaque = &parent_state.base;
++    g_assert_cmpint(qemu_crucible_hot_fork_capture_parent_identity(
++                        &parent_state.parent_identity), ==, 0);
++    g_assert_cmpint(pipe2(go_pipe, O_CLOEXEC), ==, 0);
++    g_assert_cmpint(pipe2(nested_report_pipe, O_CLOEXEC), ==, 0);
++
++    qemu_thread_create(&parent_state.base.submitter, "nested fork submitter",
++                       coordinator_submit, &parent_state.base,
++                       QEMU_THREAD_JOINABLE);
++    while (!qatomic_read(&parent_state.base.submission_done) &&
++           !parent_state.in_adopted_child) {
++        main_loop_wait(false);
++    }
++
++    if (parent_state.in_adopted_child) {
++        CoordinatorChildReport first_grandchild;
++        CoordinatorChildReport second_grandchild;
++        QemuCrucibleHotForkChildProcessState first_process;
++        QemuCrucibleHotForkChildProcessState second_process;
++        int adopt_result;
++
++        close(go_pipe[1]);
++        close(nested_report_pipe[0]);
++
++        /*
++         * Wait until the parent leaves main_loop_wait() so parent and child
++         * never contend on the inherited GLib wakeup descriptor.
++         */
++        do {
++            transferred = read(go_pipe[0], &go_byte, 1);
++        } while (transferred < 0 && errno == EINTR);
++        close(go_pipe[0]);
++        if (transferred != 1 || go_byte != 'G') {
++            _exit(EXIT_FAILURE);
++        }
++
++        g_assert_cmpuint(seal_reset_calls, ==, 1);
++        seal_reset_calls = 0;
++
++        adopt_result =
++            qemu_crucible_hot_fork_main_loop_coordinator_adopt_child();
++        g_assert_cmpint(adopt_result, ==, 0);
++
++        coordinator_test = (CoordinatorTestState) {
++            .operation = {
++                .prepare = coordinator_prepare,
++                .parent = coordinator_parent,
++                .child = coordinator_child,
++                .child_cgroup_fd = -1,
++                .child_cgroup_procs_fd = -1,
++            },
++            .source_process_id = getpid(),
++            .main_thread_id = qemu_get_thread_id(),
++        };
++        coordinator_test.operation.opaque = &coordinator_test;
++        g_assert_cmpint(pipe2(coordinator_test.report_pipe, O_CLOEXEC), ==, 0);
++
++        first_grandchild = coordinator_submit_child(101);
++        first_process = coordinator_await_child(101);
++        g_assert_cmpint(first_process.process_id, ==,
++                        first_grandchild.process_id);
++        g_assert_cmpint(qemu_crucible_hot_fork_child_process_release(
++                            101, &first_process), ==, 0);
++
++        second_grandchild = coordinator_submit_child(102);
++        second_process = coordinator_await_child(102);
++        g_assert_cmpint(second_process.process_id, ==,
++                        second_grandchild.process_id);
++        g_assert_cmpint(second_process.process_id, !=,
++                        first_process.process_id);
++        g_assert_cmpint(qemu_crucible_hot_fork_child_process_release(
++                            102, &second_process), ==, 0);
++
++        close(coordinator_test.report_pipe[0]);
++        close(coordinator_test.report_pipe[1]);
++
++        nested_report = (NestedCoordinatorReport) {
++            .adopted_child_pid = getpid(),
++            .first_grandchild_pid = first_grandchild.process_id,
++            .second_grandchild_pid = second_grandchild.process_id,
++            .adopt_result = adopt_result,
++        };
++        do {
++            transferred = write(nested_report_pipe[1], &nested_report,
++                                sizeof(nested_report));
++        } while (transferred < 0 && errno == EINTR);
++        close(nested_report_pipe[1]);
++        _exit(transferred == (ssize_t)sizeof(nested_report) ?
++                  EXIT_SUCCESS : EXIT_FAILURE);
++    }
++
++    qemu_thread_join(&parent_state.base.submitter);
++    qemu_crucible_hot_fork_release_parent_identity(
++        &parent_state.parent_identity);
++    g_assert_cmpint(parent_state.base.submit_result, ==, 0);
++    g_assert_cmpint(parent_state.base.submitted_child_pid, >, 0);
++    g_assert_cmpint(parent_state.base.parent_child_pid, ==,
++                    parent_state.base.submitted_child_pid);
++
++    close(go_pipe[0]);
++    close(nested_report_pipe[1]);
++    do {
++        transferred = write(go_pipe[1], &go_byte, 1);
++    } while (transferred < 0 && errno == EINTR);
++    close(go_pipe[1]);
++    g_assert_cmpint(transferred, ==, 1);
++
++    pfd = (struct pollfd) {
++        .fd = nested_report_pipe[0],
++        .events = POLLIN,
++    };
++    do {
++        ready = poll(&pfd, 1, NESTED_FORK_TIMEOUT_MS);
++    } while (ready < 0 && errno == EINTR);
++    if (ready != 1) {
++        kill(parent_state.base.submitted_child_pid, SIGKILL);
++    }
++    g_assert_cmpint(ready, ==, 1);
++
++    do {
++        transferred = read(nested_report_pipe[0], &nested_report,
++                           sizeof(nested_report));
++    } while (transferred < 0 && errno == EINTR);
++    close(nested_report_pipe[0]);
++    g_assert_cmpint(transferred, ==, (ssize_t)sizeof(nested_report));
++    g_assert_cmpint(nested_report.adopt_result, ==, 0);
++    g_assert_cmpint(nested_report.adopted_child_pid, ==,
++                    parent_state.base.submitted_child_pid);
++    g_assert_cmpint(nested_report.first_grandchild_pid, >, 0);
++    g_assert_cmpint(nested_report.second_grandchild_pid, >, 0);
++    g_assert_cmpint(nested_report.first_grandchild_pid, !=,
++                    nested_report.adopted_child_pid);
++    g_assert_cmpint(nested_report.second_grandchild_pid, !=,
++                    nested_report.adopted_child_pid);
++    g_assert_cmpint(nested_report.second_grandchild_pid, !=,
++                    nested_report.first_grandchild_pid);
++
++    child_process = coordinator_await_child(19);
++    g_assert_cmpint(child_process.process_id, ==,
++                    parent_state.base.submitted_child_pid);
++    g_assert_cmpint(qemu_crucible_hot_fork_child_process_release(
++                        19, &child_process), ==, 0);
++    g_assert_false(child_process.retained);
++}
++
 +int main(int argc, char **argv)
 +{
 +    qemu_init_main_loop(&error_abort);
@@ -153318,6 +153549,8 @@ index 0000000000000000000000000000000000000000..4e96634a4ba9fd5cc7e825d1ba9c0aed
 +                    test_main_loop_owns_fork);
 +    g_test_add_func("/crucible/hot-fork/coordinator/status-schema-boundary",
 +                    test_status_schema_rejects_before_record_access);
++    g_test_add_func("/crucible/hot-fork/coordinator/adopted-child-nested-forks",
++                    test_adopted_child_nested_forks);
 +    return g_test_run();
 +}
 diff --git a/tests/unit/test-crucible-hpet-phase.c b/tests/unit/test-crucible-hpet-phase.c

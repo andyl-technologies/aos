@@ -215,6 +215,7 @@ pub(super) struct SynchronousCampaignExecutor<M> {
     completed: BTreeMap<AttemptExecutionKey, ObservationId>,
     checkpoint_capture: Option<SynchronousCheckpointCapture>,
     next_execution_ordinal: u64,
+    reconciliation_steps: usize,
 }
 
 type CheckpointCaptureSupervisor =
@@ -299,7 +300,13 @@ impl<M> SynchronousCampaignExecutor<M> {
             completed: BTreeMap::new(),
             checkpoint_capture: None,
             next_execution_ordinal: 1,
+            reconciliation_steps: DEFAULT_RUN_RECONCILIATION_STEPS,
         }
+    }
+
+    pub(super) const fn with_reconciliation_steps(mut self, steps: usize) -> Self {
+        self.reconciliation_steps = steps;
+        self
     }
 
     pub(super) fn with_checkpoint_capture(
@@ -538,34 +545,51 @@ where
             request.retention_policy(),
         )
         .with_runtime_basis(AttemptExecutionRuntimeBasis::new(key, execution_id));
+        let reconciliation_steps = self.reconciliation_steps;
         let product = match self.worker.model_mut().execute(&input, &context) {
             Ok(product) => product,
             Err(failure) => {
                 // `execute` returned `Err`, so routers that only arm pending
                 // reconciliation on `Ok` have no pending route to reconcile;
                 // attempt cleanup without masking the underlying execution error.
-                let _ = reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed);
+                let _ = reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                );
                 return Err(SynchronousCampaignExecutorError::Execution(failure));
             }
         };
         let result = match product {
             AttemptExecutionProduct::PreparedSemantic(result) => Ok(*result),
             AttemptExecutionProduct::ExactCheckpoint(_) => {
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 return Err(SynchronousCampaignExecutorError::UnexpectedCheckpoint);
             }
         };
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 return Err(SynchronousCampaignExecutorError::Preparation(Box::new(
                     AttemptResultPreparationFailure::Result(error),
                 )));
             }
         };
         if let Err(error) = validate_prepared_semantic_attempt_result(&self.store, key, &result) {
-            reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+            reconcile_model(
+                self.worker.model_mut(),
+                AttemptExecutionDisposition::Failed,
+                reconciliation_steps,
+            )?;
             return Err(SynchronousCampaignExecutorError::Preparation(Box::new(
                 error,
             )));
@@ -577,17 +601,26 @@ where
         ) {
             Ok(observation) => observation,
             Err(error) => {
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 return Err(SynchronousCampaignExecutorError::Publication(error));
             }
         };
         if let Err(reason) = self.admission.validate_completion(request, observation) {
-            reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+            reconcile_model(
+                self.worker.model_mut(),
+                AttemptExecutionDisposition::Failed,
+                reconciliation_steps,
+            )?;
             return Err(SynchronousCampaignExecutorError::Completion(reason));
         }
         reconcile_model(
             self.worker.model_mut(),
             AttemptExecutionDisposition::Observation(observation),
+            reconciliation_steps,
         )?;
         self.completed.insert(key, observation);
         SubmitAttemptResponse::new(
@@ -642,25 +675,38 @@ where
         queued.install_checkpoint_handoff(ExecutionCheckpointHandoff::new(Arc::new(handoff)));
 
         let work = self.worker.execute(queued);
+        let reconciliation_steps = self.reconciliation_steps;
         let prepared = match prepare_attempt_result(&self.store, &checkpoints, work) {
             Ok(PreparedAttemptWorkResult::ExactCheckpoint(prepared)) => *prepared,
             Ok(PreparedAttemptWorkResult::Observation(prepared)) => {
                 let queued = prepared.queued().reconciliation_copy();
                 let cleanup = stop_capture_terminally(&supervisor, &queued);
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 cleanup.map_err(SynchronousCampaignExecutorError::CaptureSupervisor)?;
                 return Err(SynchronousCampaignExecutorError::CaptureUnexpectedSemanticResult);
             }
             Err(AttemptResultPreparationError::Worker { queued, failure }) => {
                 let cleanup = stop_capture_after_worker_failure(&supervisor, &queued, &failure);
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 cleanup.map_err(SynchronousCampaignExecutorError::CaptureSupervisor)?;
                 return Err(SynchronousCampaignExecutorError::CaptureExecution(failure));
             }
             Err(AttemptResultPreparationError::Candidate { pending, source }) => {
                 let (queued, _) = pending.into_parts();
                 let cleanup = stop_capture_terminally(&supervisor, &queued);
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 cleanup.map_err(SynchronousCampaignExecutorError::CaptureSupervisor)?;
                 return Err(SynchronousCampaignExecutorError::CaptureCandidate(source));
             }
@@ -669,7 +715,11 @@ where
                 let retirement = checkpoint_result_retirement(checkpoint);
                 let cleanup = stop_capture_terminally(&supervisor, &queued);
                 let retirement = retire_checkpoint_source(retirement);
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 cleanup.map_err(SynchronousCampaignExecutorError::CaptureSupervisor)?;
                 retirement?;
                 return Err(SynchronousCampaignExecutorError::CaptureCheckpoint(*source));
@@ -686,7 +736,11 @@ where
                     &supervisor,
                     CheckpointResultAbortToken::Prepared(Box::new(prepared)),
                 );
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 cleanup?;
                 return Err(SynchronousCampaignExecutorError::CaptureSupervisorPoisoned);
             }
@@ -705,6 +759,7 @@ where
                 reconcile_model(
                     self.worker.model_mut(),
                     AttemptExecutionDisposition::ExactCheckpoint(checkpoint),
+                    reconciliation_steps,
                 )?;
                 retirement?;
                 return Ok(response);
@@ -714,7 +769,11 @@ where
                     &supervisor,
                     CheckpointResultAbortToken::Prepared(prepared),
                 );
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 cleanup?;
                 return Err(SynchronousCampaignExecutorError::CaptureNotPaused);
             }
@@ -724,7 +783,11 @@ where
                     &supervisor,
                     CheckpointResultAbortToken::Prepared(error.prepared),
                 );
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 cleanup?;
                 return Err(SynchronousCampaignExecutorError::CaptureSupervisor(source));
             }
@@ -737,7 +800,11 @@ where
                     &supervisor,
                     CheckpointResultAbortToken::Staged(error.staged),
                 );
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 cleanup?;
                 return Err(SynchronousCampaignExecutorError::CaptureCheckpoint(source));
             }
@@ -751,7 +818,11 @@ where
                     &supervisor,
                     CheckpointResultAbortToken::Published(Box::new(published)),
                 );
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 cleanup?;
                 return Err(SynchronousCampaignExecutorError::CaptureSupervisorPoisoned);
             }
@@ -766,11 +837,16 @@ where
                 reconcile_model(
                     self.worker.model_mut(),
                     AttemptExecutionDisposition::ExactCheckpoint(checkpoint),
+                    reconciliation_steps,
                 )?;
                 Ok(response)
             }
             Ok(CheckpointCompletionOutcome::NotCurrent) => {
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 Err(SynchronousCampaignExecutorError::CaptureNotPaused)
             }
             Err(error) => {
@@ -779,7 +855,11 @@ where
                     &supervisor,
                     CheckpointResultAbortToken::Published(error.published),
                 );
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                reconcile_model(
+                    self.worker.model_mut(),
+                    AttemptExecutionDisposition::Failed,
+                    reconciliation_steps,
+                )?;
                 cleanup?;
                 Err(SynchronousCampaignExecutorError::CaptureSupervisor(source))
             }
@@ -875,11 +955,12 @@ fn retire_checkpoint_source<E>(
 fn reconcile_model<M: AttemptExecutionModel>(
     model: &mut M,
     disposition: AttemptExecutionDisposition,
+    reconciliation_steps: usize,
 ) -> Result<(), SynchronousCampaignExecutorError<M::Error>>
 where
     M::Error: Error + 'static,
 {
-    for _ in 0..DEFAULT_RUN_RECONCILIATION_STEPS {
+    for _ in 0..reconciliation_steps {
         match model.reconcile_execution(disposition) {
             Ok(AttemptExecutionReconciliationStep::Complete) => return Ok(()),
             Ok(AttemptExecutionReconciliationStep::Progressed) => {}

@@ -50,7 +50,7 @@ use crucible_qemu_host::{
 };
 use quantum_loop::{
     DurableRunStateError, LifecycleStatePersistence, PRODUCTION_RUN_STATE_FILE,
-    decode_prior_run_state, decode_run_json_bounded, persist_run_state_atomic,
+    decode_prior_run_state_with_max_bytes, decode_run_json_bounded, persist_run_state_atomic,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -66,8 +66,10 @@ mod assets;
 use assets::production_kernel_cmdline_prefix;
 #[cfg(target_os = "linux")]
 use assets::validate_hot_fork_guest_assets_with_authenticated_boot;
+#[cfg(any(test, feature = "test-support"))]
+use assets::resolve_guest_assets_for_vm;
 use assets::{
-    ProductionVmGuestAssets, ResolvedVmGuestAssets, resolve_guest_assets_for_vm,
+    ProductionVmGuestAssets, ResolvedVmGuestAssets,
     resolve_guest_assets_for_vm_with_authenticated_root, validate_guest_assets_and_hash_root,
     validate_node_guest_asset_keys,
 };
@@ -126,10 +128,14 @@ pub use hot_fork::{
 const DEFAULT_RUN_CEILING_TICKS: u64 = 16_000_000;
 /// Default scheduler quantum budget for one production CLI lifecycle session.
 const DEFAULT_QUANTUM_BUDGET: u64 = 4_096;
-/// Per-direction shared-memory frame capacity for production VM nodes.
-const PRODUCTION_QUEUE_CAPACITY: u32 = 1_024;
-/// Maximum number of trigger batches admitted at one scheduler boundary.
-const MAX_TRIGGER_SETTLE_BATCHES: usize = 1_024;
+/// Default wall-clock ceiling for one production QEMU lifecycle operation.
+pub const DEFAULT_COMPLETION_TIMEOUT: Duration = Duration::from_secs(240);
+/// Default per-direction shared-memory frame capacity for production VM nodes.
+pub const DEFAULT_PRODUCTION_QUEUE_CAPACITY: u32 = 1_024;
+/// Default maximum number of trigger batches admitted at one scheduler boundary.
+pub const DEFAULT_MAX_TRIGGER_SETTLE_BATCHES: usize = 1_024;
+/// Default maximum durable `run-state.json` size read during lifecycle recovery.
+pub const DEFAULT_MAX_RUN_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
 // Packaged execution captures baked genesis before its first modeled quantum,
 // while the guest catalog is still exactly cold. Both lifecycle and event-log
@@ -174,6 +180,12 @@ pub struct ProductionVmLifecycleConfig {
     run_ceiling_ticks: u64,
     quantum_budget: u64,
     maximum_host_workers: usize,
+    queue_capacity: u32,
+    max_trigger_settle_batches: usize,
+    max_run_state_bytes: u64,
+    max_console_observation_bytes: usize,
+    qmp: crucible_qemu_host::QmpClientConfig,
+    qmp_override: bool,
     rendezvous_interval_ticks: Option<u64>,
     max_quantum_ticks: Option<u64>,
     completion_timeout: Duration,
@@ -254,6 +266,17 @@ impl std::fmt::Debug for ProductionVmLifecycleConfig {
             .field("run_ceiling_ticks", &self.run_ceiling_ticks)
             .field("quantum_budget", &self.quantum_budget)
             .field("maximum_host_workers", &self.maximum_host_workers)
+            .field("queue_capacity", &self.queue_capacity)
+            .field(
+                "max_trigger_settle_batches",
+                &self.max_trigger_settle_batches,
+            )
+            .field("max_run_state_bytes", &self.max_run_state_bytes)
+            .field(
+                "max_console_observation_bytes",
+                &self.max_console_observation_bytes,
+            )
+            .field("qmp", &self.qmp)
             .field("max_quantum_ticks", &self.max_quantum_ticks)
             .field("completion_timeout", &self.completion_timeout)
             .field("coverage", &self.coverage)

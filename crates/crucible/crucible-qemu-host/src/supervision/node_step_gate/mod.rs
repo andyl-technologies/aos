@@ -163,8 +163,10 @@ pub struct QemuLiveNodeStepGateConfig {
     accelerator: bool,
     queue_capacity: u32,
     completion_timeout: Duration,
+    qmp_config: Option<crate::QmpClientConfig>,
     unbounded_advance_completion: bool,
     console_capture: bool,
+    max_console_observation_bytes: usize,
     /// Sizes the TCG code buffer from guest RAM.
     guest_derived_code_buffer: bool,
     rr_control_boundary_trace: bool,

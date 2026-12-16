@@ -226,6 +226,135 @@ impl Default for QmpIoTimeoutPolicy {
     }
 }
 
+/// Operational timeout, framing, and job-polling configuration for [`QmpClient`].
+///
+/// [`Default::default`] reproduces the crate's historical QMP bounds
+/// ([`QMP_GREETING_TIMEOUT`], [`QMP_COMMAND_TIMEOUT`], [`QMP_JOB_QUERY_LIMIT`],
+/// [`QMP_JOB_QUERY_INTERVAL`], [`QMP_MAX_LINE_BYTES`], and
+/// [`QMP_MAX_ASYNC_EVENTS_PER_COMMAND`]). Callers can override any field without
+/// affecting canonical guest execution state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QmpClientConfig {
+    /// Timeout for reading the initial QMP greeting.
+    pub greeting_timeout: Duration,
+    /// Timeout for each QMP command write and response read.
+    pub command_timeout: Duration,
+    /// Maximum `query-jobs` polls for a snapshot or retained-template operation.
+    pub job_query_limit: usize,
+    /// Delay between consecutive `query-jobs` polls.
+    pub job_query_interval: Duration,
+    /// Maximum bytes accepted in one QMP JSON line before newline.
+    pub max_line_bytes: usize,
+    /// Maximum asynchronous QMP event objects skipped while awaiting a command.
+    pub max_async_events: usize,
+}
+
+impl QmpClientConfig {
+    /// Builds a configuration using `timeout` for both greeting and command I/O.
+    #[must_use]
+    pub const fn from_timeout(timeout: Duration) -> Self {
+        Self {
+            greeting_timeout: timeout,
+            command_timeout: timeout,
+            job_query_limit: QMP_JOB_QUERY_LIMIT,
+            job_query_interval: QMP_JOB_QUERY_INTERVAL,
+            max_line_bytes: QMP_MAX_LINE_BYTES,
+            max_async_events: QMP_MAX_ASYNC_EVENTS_PER_COMMAND,
+        }
+    }
+
+    /// Returns this configuration with a different QMP greeting timeout.
+    #[must_use]
+    pub const fn with_greeting_timeout(mut self, timeout: Duration) -> Self {
+        self.greeting_timeout = timeout;
+        self
+    }
+
+    /// Returns this configuration with a different per-command QMP timeout.
+    #[must_use]
+    pub const fn with_command_timeout(mut self, timeout: Duration) -> Self {
+        self.command_timeout = timeout;
+        self
+    }
+
+    /// Returns this configuration with a different snapshot-job poll ceiling.
+    #[must_use]
+    pub const fn with_job_query_limit(mut self, limit: usize) -> Self {
+        self.job_query_limit = limit;
+        self
+    }
+
+    /// Returns this configuration with a different delay between job polls.
+    #[must_use]
+    pub const fn with_job_query_interval(mut self, interval: Duration) -> Self {
+        self.job_query_interval = interval;
+        self
+    }
+
+    /// Returns this configuration with a different QMP JSON-line byte ceiling.
+    #[must_use]
+    pub const fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
+        self.max_line_bytes = max_line_bytes;
+        self
+    }
+
+    /// Returns this configuration with a different async-event skip ceiling.
+    #[must_use]
+    pub const fn with_max_async_events(mut self, max_async_events: usize) -> Self {
+        self.max_async_events = max_async_events;
+        self
+    }
+
+    /// Projects this configuration into a [`QmpJobPollPolicy`].
+    #[must_use]
+    pub const fn job_poll_policy(self) -> QmpJobPollPolicy {
+        QmpJobPollPolicy {
+            max_polls: self.job_query_limit,
+            poll_interval: self.job_query_interval,
+        }
+    }
+
+    /// Projects this configuration into a [`QmpIoTimeoutPolicy`].
+    #[must_use]
+    pub const fn io_timeout_policy(self) -> QmpIoTimeoutPolicy {
+        QmpIoTimeoutPolicy {
+            greeting_timeout: self.greeting_timeout,
+            command_timeout: self.command_timeout,
+            max_line_bytes: self.max_line_bytes,
+            max_async_events_per_command: self.max_async_events,
+        }
+    }
+
+    /// Validates that every required timeout and framing bound is nonzero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QmpError::UnboundedTimeout`] when a timeout is zero or
+    /// [`QmpError::InvalidBound`] when a framing or polling bound is zero.
+    pub fn validate(self) -> Result<(), QmpError> {
+        self.io_timeout_policy().validate()?;
+        if self.job_query_limit == 0 {
+            return Err(QmpError::InvalidBound {
+                operation: "QMP job query limit",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for QmpClientConfig {
+    fn default() -> Self {
+        Self {
+            greeting_timeout: QMP_GREETING_TIMEOUT,
+            command_timeout: QMP_COMMAND_TIMEOUT,
+            job_query_limit: QMP_JOB_QUERY_LIMIT,
+            job_query_interval: QMP_JOB_QUERY_INTERVAL,
+            max_line_bytes: QMP_MAX_LINE_BYTES,
+            max_async_events: QMP_MAX_ASYNC_EVENTS_PER_COMMAND,
+        }
+    }
+}
+
 /// Fields observed in the QMP greeting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QmpGreeting {

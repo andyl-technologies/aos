@@ -28,6 +28,14 @@ where
             .repository
             .lookup_finding(head.snapshot().roots().findings, request.finding())?;
         let occurrence_root = finding.candidate_occurrences();
+        if request.limit() == 0
+            || request.limit() > self.query_page_limits.finding_occurrence_page_items
+        {
+            return Err(CampaignRepositoryError::InvalidRequest {
+                reason: "campaign-finding-occurrence-query-page-size-is-invalid",
+            }
+            .into());
+        }
         let limit = usize::try_from(request.limit()).map_err(|_| {
             CampaignRepositoryError::InvalidRequest {
                 reason: "campaign-finding-occurrence-query-page-size-is-invalid",

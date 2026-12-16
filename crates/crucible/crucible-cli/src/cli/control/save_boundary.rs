@@ -25,6 +25,10 @@ where
             save_plan.at.label()
         )));
     };
+    let observer_timeout = save_plan
+        .run_plan
+        .execution_limits
+        .observer_timeout(SAVE_WORKFLOW_OBSERVER_TIMEOUT);
     let (boundary, breakpoint_id) = {
         let mut trace = ControlCommandTrace {
             command_id,
@@ -38,6 +42,7 @@ where
             &mut trace,
             "paused save selector breakpoint boundary",
             true,
+            observer_timeout,
         )
         .await?
     };
@@ -84,6 +89,7 @@ pub(super) async fn run_save_predicate_to_boundary<C>(
     trace: &mut ControlCommandTrace<'_>,
     description: &str,
     guard_at_quiescence: bool,
+    observer_timeout: Duration,
 ) -> Result<(crucible_control_api::SessionSummary, BreakpointId), CliError>
 where
     C: ControlClient + Sync,
@@ -122,7 +128,9 @@ where
     } else {
         None
     };
-    let before = wait_for_save_workflow_state(client, session, LiveStateKind::Paused).await?;
+    let before =
+        wait_for_save_workflow_state(client, session, LiveStateKind::Paused, observer_timeout)
+            .await?;
     send_save_workflow_command(
         client,
         session,
@@ -137,6 +145,7 @@ where
         session,
         &before,
         "paused initial save boundary",
+        observer_timeout,
     )
     .await?;
     let priming_firings = query_save_breakpoint_firings(
@@ -202,8 +211,14 @@ where
         trace.state_updates,
     )
     .await?;
-    let boundary =
-        wait_for_save_workflow_advanced_paused(client, session, &primed, description).await?;
+    let boundary = wait_for_save_workflow_advanced_paused(
+        client,
+        session,
+        &primed,
+        description,
+        observer_timeout,
+    )
+    .await?;
     Ok((boundary, breakpoint_id))
 }
 
@@ -359,6 +374,7 @@ pub(in super::super) async fn wait_for_save_workflow_state<C>(
     client: &C,
     session: SessionRef,
     expected: LiveStateKind,
+    observer_timeout: Duration,
 ) -> Result<crucible_control_api::SessionSummary, CliError>
 where
     C: ControlClient + Sync,
@@ -369,7 +385,7 @@ where
         session,
         |summary| summary.state == expected,
         &description,
-        SAVE_WORKFLOW_OBSERVER_TIMEOUT,
+        observer_timeout,
     )
     .await
 }
@@ -379,6 +395,7 @@ pub(in super::super) async fn wait_for_save_workflow_advanced_paused<C>(
     session: SessionRef,
     before: &crucible_control_api::SessionSummary,
     description: &str,
+    observer_timeout: Duration,
 ) -> Result<crucible_control_api::SessionSummary, CliError>
 where
     C: ControlClient + Sync,
@@ -392,7 +409,7 @@ where
                     || summary.event_log_len > before.event_log_len)
         },
         description,
-        SAVE_WORKFLOW_OBSERVER_TIMEOUT,
+        observer_timeout,
     )
     .await
 }
@@ -405,11 +422,14 @@ pub(in super::super) async fn drive_save_to_virtual_time_boundary<C>(
     acknowledged_commands: &mut Vec<SessionCommandKind>,
     state_updates: &mut Vec<String>,
     route_label: &str,
+    observer_timeout: Duration,
 ) -> Result<crucible_control_api::SessionSummary, CliError>
 where
     C: ControlClient + Sync,
 {
-    let mut boundary = wait_for_save_workflow_state(client, session, LiveStateKind::Paused).await?;
+    let mut boundary =
+        wait_for_save_workflow_state(client, session, LiveStateKind::Paused, observer_timeout)
+            .await?;
     let mut stagnant_quanta = 0_u64;
     while boundary.frontier.ticks < budget {
         let before = boundary;
@@ -430,7 +450,7 @@ where
                     && candidate.quanta_stepped > before.quanta_stepped
             },
             "paused requested virtual-time save boundary",
-            SAVE_WORKFLOW_OBSERVER_TIMEOUT,
+            observer_timeout,
         )
         .await?;
         if boundary.frontier.ticks <= before.frontier.ticks {

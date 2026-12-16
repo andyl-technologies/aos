@@ -204,6 +204,7 @@ mod tests {
             out: Some(PathBuf::from("/tmp/example/boot.crucible-savepoint")),
             checkpoint_store: Some(PathBuf::from("/tmp/custom-checkpoints")),
             guest_assets: GuestAssetArgs::default(),
+            execution_limits: ExecutionLimitsArgs::default(),
         };
         let plan = plan_save_invocation(
             &save_args,
@@ -310,12 +311,14 @@ mod tests {
             terminal_condition: RunTerminalCondition::Quiescence,
             max_virtual_time: None,
             max_virtual_time_ticks: None,
+            max_quanta: None,
             execution_mode: RunExecutionMode::ToCompletion,
             watch_streams_live_status: false,
             startup_commands: vec![SessionCommandKind::Start, SessionCommandKind::Continue],
             initial_control_commands: vec![SessionCommandKind::Query],
             accepted_interactive_commands: Vec::new(),
             guest_assets: GuestAssetOverrides::default(),
+            execution_limits: ExecutionLimitOverrides::default(),
         };
 
         // Present in durable checkpoint store -> direct restore available.

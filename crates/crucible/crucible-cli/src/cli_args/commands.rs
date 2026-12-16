@@ -41,6 +41,12 @@ pub(crate) struct RunArgs {
     pub(crate) guest_assets: GuestAssetArgs,
     #[command(flatten)]
     pub(crate) stage: StageArgs,
+    #[command(flatten)]
+    pub(crate) execution_limits: ExecutionLimitsArgs,
+    #[command(flatten)]
+    pub(crate) campaign_limits: GuardedCampaignLimitsArgs,
+    #[command(flatten)]
+    pub(crate) resource_limits: UnprivilegedResourceLimitsArgs,
     /// Emit a mock failure artifact for gate testing.
     #[cfg(any(test, feature = "test-double"))]
     #[arg(long, hide = true, action = ArgAction::SetTrue)]
@@ -171,6 +177,8 @@ pub(crate) struct SaveArgs {
     pub(crate) checkpoint_store: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
+    #[command(flatten)]
+    pub(crate) execution_limits: ExecutionLimitsArgs,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -189,6 +197,9 @@ pub(crate) struct ResumeArgs {
     /// Stop with Timeout past this virtual time.
     #[arg(long, value_name = "dur", required_if_eq("until", "virtual-time"))]
     pub(crate) max_virtual_time: Option<String>,
+    /// Stop with Timeout at this scheduler-quantum boundary.
+    #[arg(long, value_name = "n")]
+    pub(crate) max_quanta: Option<u64>,
     /// Drive the resumed session interactively (as in `run`).
     #[arg(long, action = ArgAction::SetTrue)]
     pub(crate) interactive: bool,
@@ -200,6 +211,8 @@ pub(crate) struct ResumeArgs {
     pub(crate) checkpoint_store: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
+    #[command(flatten)]
+    pub(crate) execution_limits: ExecutionLimitsArgs,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -219,10 +232,18 @@ pub(crate) struct ReplayArgs {
     /// Inject and require authenticated bounded host scheduler preemption during live QEMU replay.
     #[arg(long, action = ArgAction::SetTrue)]
     pub(crate) bounded_scheduler_preemption: bool,
+    /// Override the virtual-time ceiling during live replay.
+    #[arg(long, value_name = "dur")]
+    pub(crate) max_virtual_time: Option<String>,
+    /// Override the scheduler-quantum ceiling during live replay.
+    #[arg(long, value_name = "n")]
+    pub(crate) max_quanta: Option<u64>,
     #[command(flatten)]
     pub(crate) formal_oracle: FormalOracleArgs,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
+    #[command(flatten)]
+    pub(crate) execution_limits: ExecutionLimitsArgs,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -268,6 +289,12 @@ pub(crate) struct SearchArgs {
     pub(crate) guest_assets: GuestAssetArgs,
     #[command(flatten)]
     pub(crate) stage: StageArgs,
+    #[command(flatten)]
+    pub(crate) execution_limits: ExecutionLimitsArgs,
+    #[command(flatten)]
+    pub(crate) campaign_limits: GuardedCampaignLimitsArgs,
+    #[command(flatten)]
+    pub(crate) resource_limits: UnprivilegedResourceLimitsArgs,
 }
 
 #[derive(Args, Debug, Default, PartialEq, Eq)]
@@ -312,6 +339,12 @@ pub(crate) struct FuzzArgs {
     pub(crate) findings_out: Option<PathBuf>,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
+    #[command(flatten)]
+    pub(crate) execution_limits: ExecutionLimitsArgs,
+    #[command(flatten)]
+    pub(crate) campaign_limits: GuardedCampaignLimitsArgs,
+    #[command(flatten)]
+    pub(crate) resource_limits: UnprivilegedResourceLimitsArgs,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -474,6 +507,12 @@ pub(crate) struct DebugArgs {
     /// Fail when the guest agent produces no response for this duration.
     #[arg(long, value_name = "dur")]
     pub(crate) guest_idle_timeout: Option<String>,
+    /// Maximum guest channel transcript size in bytes.
+    #[arg(long, value_name = "BYTES")]
+    pub(crate) max_transcript_bytes: Option<u64>,
+    /// Wall-clock timeout while waiting for local debug session startup.
+    #[arg(long, value_name = "DURATION")]
+    pub(crate) startup_timeout: Option<String>,
     #[command(flatten)]
     pub(crate) formal_oracle: FormalOracleArgs,
     #[command(flatten)]
@@ -688,8 +727,15 @@ pub(crate) struct ServeArgs {
         value_parser = parse_campaign_socket_mode
     )]
     pub(crate) campaign_socket_mode: u32,
+    /// Graceful HTTP/2 shutdown drain timeout in milliseconds.
+    #[arg(long, value_name = "MS")]
+    pub(crate) shutdown_drain_timeout_ms: Option<u64>,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
+    #[command(flatten)]
+    pub(crate) execution_limits: ExecutionLimitsArgs,
+    #[command(flatten)]
+    pub(crate) resource_limits: UnprivilegedResourceLimitsArgs,
 }
 
 pub(crate) fn parse_campaign_socket_mode(value: &str) -> Result<u32, String> {

@@ -100,6 +100,7 @@ pub struct RepositoryCampaignService<'a, A> {
     repository: &'a CampaignRepository,
     authorizer: A,
     operational_status: Option<&'a dyn CampaignOperationalStatusProvider>,
+    query_page_limits: CampaignQueryPageLimits,
 }
 
 impl<'a, A> RepositoryCampaignService<'a, A> {
@@ -110,6 +111,14 @@ impl<'a, A> RepositoryCampaignService<'a, A> {
             repository,
             authorizer,
             operational_status: None,
+            query_page_limits: CampaignQueryPageLimits {
+                graph_page_items: MAX_CAMPAIGN_QUERY_PAGE_ITEMS,
+                choice_page_items: MAX_CAMPAIGN_CHOICE_QUERY_PAGE_ITEMS,
+                frontier_page_items: MAX_CAMPAIGN_FRONTIER_QUERY_PAGE_ITEMS,
+                finding_page_items: MAX_CAMPAIGN_FINDING_QUERY_PAGE_ITEMS,
+                finding_occurrence_page_items: MAX_CAMPAIGN_FINDING_OCCURRENCE_QUERY_PAGE_ITEMS,
+                request_attempt_page_items: MAX_CAMPAIGN_REQUEST_ATTEMPT_PAGE_ITEMS,
+            },
         }
     }
 
@@ -121,6 +130,19 @@ impl<'a, A> RepositoryCampaignService<'a, A> {
     ) -> Self {
         self.operational_status = Some(operational_status);
         self
+    }
+
+    /// Installs explicit per-page item limits for snapshot-bound campaign queries.
+    #[must_use]
+    pub const fn with_query_page_limits(mut self, limits: CampaignQueryPageLimits) -> Self {
+        self.query_page_limits = limits;
+        self
+    }
+
+    /// Returns the configured per-page item limits for snapshot-bound queries.
+    #[must_use]
+    pub const fn query_page_limits(&self) -> CampaignQueryPageLimits {
+        self.query_page_limits
     }
 }
 
@@ -386,6 +408,12 @@ where
             }
             .into());
         }
+        if request.limit() == 0 || request.limit() > self.query_page_limits.graph_page_items {
+            return Err(CampaignRepositoryError::InvalidRequest {
+                reason: "campaign-query-page-size-is-invalid",
+            }
+            .into());
+        }
         let limit = usize::try_from(request.limit()).map_err(|_| {
             CampaignRepositoryError::InvalidRequest {
                 reason: "campaign-query-page-size-is-invalid",
@@ -455,6 +483,12 @@ where
             }
             .into());
         }
+        if request.limit() == 0 || request.limit() > self.query_page_limits.choice_page_items {
+            return Err(CampaignRepositoryError::InvalidRequest {
+                reason: "campaign-choice-query-page-size-is-invalid",
+            }
+            .into());
+        }
         let limit = usize::try_from(request.limit()).map_err(|_| {
             CampaignRepositoryError::InvalidRequest {
                 reason: "campaign-choice-query-page-size-is-invalid",
@@ -504,6 +538,14 @@ where
         let ledger = self
             .repository
             .read_budget_ledger(head.snapshot().budget_ledger())?;
+        if request.limit() == 0
+            || request.limit() > self.query_page_limits.request_attempt_page_items
+        {
+            return Err(CampaignRepositoryError::InvalidRequest {
+                reason: "request-attempt-page-size-is-invalid",
+            }
+            .into());
+        }
         let limit = usize::try_from(request.limit()).map_err(|_| {
             CampaignRepositoryError::InvalidRequest {
                 reason: "request-attempt-page-size-is-invalid",
@@ -539,6 +581,12 @@ where
             return Err(CampaignRepositoryError::Stale {
                 expected: request.snapshot(),
                 current: head.snapshot_id(),
+            }
+            .into());
+        }
+        if request.limit() == 0 || request.limit() > self.query_page_limits.frontier_page_items {
+            return Err(CampaignRepositoryError::InvalidRequest {
+                reason: "campaign-frontier-query-page-size-is-invalid",
             }
             .into());
         }
@@ -583,6 +631,12 @@ where
             return Err(CampaignRepositoryError::Stale {
                 expected: request.snapshot(),
                 current: head.snapshot_id(),
+            }
+            .into());
+        }
+        if request.limit() == 0 || request.limit() > self.query_page_limits.finding_page_items {
+            return Err(CampaignRepositoryError::InvalidRequest {
+                reason: "campaign-finding-query-page-size-is-invalid",
             }
             .into());
         }

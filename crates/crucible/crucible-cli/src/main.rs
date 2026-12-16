@@ -333,6 +333,8 @@ mod cli_args_dispatch_plan;
 mod cli_args_formal_oracle;
 #[path = "cli_args/guest_assets.rs"]
 mod cli_args_guest_assets;
+#[path = "cli_args/limits.rs"]
+mod cli_args_limits;
 
 use cli_args_campaign::*;
 use cli_args_campaign_ops::*;
@@ -340,6 +342,7 @@ use cli_args_commands::*;
 use cli_args_dispatch_plan::*;
 use cli_args_formal_oracle::*;
 use cli_args_guest_assets::*;
+use cli_args_limits::*;
 
 #[path = "cli/artifact.rs"]
 mod cli_artifact;

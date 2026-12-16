@@ -98,7 +98,7 @@ pub use exploration::{
     GuardedCampaignBranchAcceptance, GuardedCampaignExploration,
     GuardedCampaignExplorationCompletion, GuardedCampaignExplorationStrategy,
 };
-use finding_export::capture_final_finding_export;
+use finding_export::capture_final_finding_export_with_limits;
 pub use finding_export::{
     GuardedCampaignFindingExport, GuardedCampaignFindingObjectProof,
     GuardedCampaignFindingOccurrenceObjectProof, GuardedCampaignFindingOccurrenceProof,
@@ -124,7 +124,7 @@ pub use replay_closure::{
     validate_remote_resume_replay_closure,
 };
 pub use request::{
-    GuardedCampaignTimeoutEvidence, GuardedDefaultCampaignObservation,
+    GuardedCampaignRunLimits, GuardedCampaignTimeoutEvidence, GuardedDefaultCampaignObservation,
     GuardedDefaultCampaignObservationSource, GuardedDefaultCampaignRunRequest,
 };
 use result::*;
@@ -145,7 +145,7 @@ mod tests;
 pub mod test_support;
 
 const DEFAULT_RUN_MAX_CHOICES: u64 = 65_536;
-const DEFAULT_RUN_REPOSITORY_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_RUN_REPOSITORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const DEFAULT_RUN_EXECUTOR_SCAN: usize = 1_024;
 const DEFAULT_RUN_PLANNER_SCAN: u32 = 1_024;
 const DEFAULT_RUN_MAX_SUPERVISOR_STEPS: usize = 1_000_000;

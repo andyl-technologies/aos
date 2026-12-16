@@ -76,7 +76,32 @@ impl QueryCampaignChoicesRequest {
         after: Option<ChoiceOpportunityId>,
         limit: u32,
     ) -> Result<Self, CampaignCodecError> {
-        if limit == 0 || limit > MAX_CAMPAIGN_CHOICE_QUERY_PAGE_ITEMS {
+        Self::new_with_limits(
+            principal,
+            campaign,
+            snapshot,
+            after,
+            limit,
+            CampaignQueryPageLimits::default(),
+        )
+    }
+
+    /// Builds one snapshot-bound choice query validated against `limits`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] when `limit` is zero or exceeds
+    /// `limits.choice_page_items`, or when the encoded request exceeds the
+    /// service message bound.
+    pub fn new_with_limits(
+        principal: CampaignPrincipal,
+        campaign: CampaignName,
+        snapshot: CampaignSnapshotId,
+        after: Option<ChoiceOpportunityId>,
+        limit: u32,
+        limits: CampaignQueryPageLimits,
+    ) -> Result<Self, CampaignCodecError> {
+        if limit == 0 || limit > limits.choice_page_items {
             return Err(CampaignCodecError::LimitExceeded {
                 limit: "campaign-choice-query-page-items",
             });

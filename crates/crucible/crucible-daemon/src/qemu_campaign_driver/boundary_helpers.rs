@@ -428,6 +428,13 @@ pub(super) struct QemuBoundaryProjection {
 pub(super) fn check_pending_assertions(
     pending: &QemuFreshPendingObservation,
 ) -> Result<crucible_engine::HostAssertionReport, QemuFreshModeledDriverError> {
+    check_pending_assertions_with_limits(pending, QemuCampaignDriverLimits::default())
+}
+
+pub(super) fn check_pending_assertions_with_limits(
+    pending: &QemuFreshPendingObservation,
+    limits: QemuCampaignDriverLimits,
+) -> Result<crucible_engine::HostAssertionReport, QemuFreshModeledDriverError> {
     let assertion_count = pending
         .input
         .scenario()
@@ -440,7 +447,7 @@ pub(super) fn check_pending_assertions(
             limit: "fresh-campaign-assertion-event-visits",
         },
     )?;
-    if assertion_visits > MAX_QEMU_CAMPAIGN_ASSERTION_EVENT_VISITS {
+    if assertion_visits > limits.max_assertion_event_visits {
         return Err(QemuFreshModeledDriverError::LimitExceeded {
             limit: "fresh-campaign-assertion-event-visits",
         });

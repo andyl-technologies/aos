@@ -462,9 +462,14 @@ where
     let client = RpcControlClient::new(RpcEndpoint::http2(daemon_url.to_owned()))
         .map_err(control_client_error)?;
     if replay_quanta > 0 || replay_frontier_ticks > 0 {
-        let replayed =
-            advance_ephemeral_debug_session(&client, session, replay_quanta, replay_frontier_ticks)
-                .await?;
+        let replayed = advance_ephemeral_debug_session(
+            &client,
+            session,
+            replay_quanta,
+            replay_frontier_ticks,
+            plan.startup_timeout,
+        )
+        .await?;
         lines.push(format!(
             "local-debug-replayed\tquanta={}\tfrontier_ticks={}\tschedule_prefix={}\tconfiguration={}",
             replayed.quanta,
@@ -638,6 +643,7 @@ where
                 },
                 interactive: false,
                 transcript_path: plan.record_transcript.as_deref(),
+                max_transcript_bytes: plan.max_transcript_bytes,
                 guest_idle_timeout: plan.guest_idle_timeout,
             })
             .await?;
@@ -661,6 +667,7 @@ where
                 },
                 interactive: true,
                 transcript_path: plan.record_transcript.as_deref(),
+                max_transcript_bytes: plan.max_transcript_bytes,
                 guest_idle_timeout: plan.guest_idle_timeout,
             })
             .await?;
@@ -677,6 +684,7 @@ where
                 },
                 interactive: true,
                 transcript_path: plan.record_transcript.as_deref(),
+                max_transcript_bytes: plan.max_transcript_bytes,
                 guest_idle_timeout: plan.guest_idle_timeout,
             })
             .await?;
@@ -692,6 +700,7 @@ async fn advance_ephemeral_debug_session(
     session: SessionRef,
     replay_quanta: u64,
     replay_frontier_ticks: u64,
+    startup_timeout: Duration,
 ) -> Result<Box<crucible_session::EngineSnapshot>, CliError> {
     let control = client
         .control_attach(
@@ -716,6 +725,7 @@ async fn advance_ephemeral_debug_session(
                 session,
                 |item| matches!(item.state, LiveStateKind::Paused | LiveStateKind::Stopped),
                 "paused local debug quantum boundary",
+                startup_timeout,
             )
             .await?;
             continue;
@@ -736,6 +746,7 @@ async fn advance_ephemeral_debug_session(
                     || (matches!(item.state, LiveStateKind::Paused) && item.quanta_stepped > before)
             },
             "advanced local debug quantum boundary",
+            startup_timeout,
         )
         .await?;
     }
@@ -778,8 +789,9 @@ async fn wait_local_debug_summary(
     session: SessionRef,
     predicate: impl Fn(&crucible_control_api::SessionSummary) -> bool,
     description: &str,
+    startup_timeout: Duration,
 ) -> Result<crucible_control_api::SessionSummary, CliError> {
-    let deadline = crate::host_boundary::HostWaitDeadline::after(Duration::from_secs(120));
+    let deadline = crate::host_boundary::HostWaitDeadline::after(startup_timeout);
     loop {
         let summary = lookup_local_debug_summary(client, session).await?;
         if predicate(&summary) {

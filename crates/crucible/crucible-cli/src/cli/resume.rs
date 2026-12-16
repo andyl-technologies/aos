@@ -960,6 +960,7 @@ pub(super) async fn wait_for_resume_workflow_state<C>(
     client: &C,
     session: SessionRef,
     expected: LiveStateKind,
+    observer_timeout: Duration,
 ) -> Result<crucible_control_api::SessionSummary, CliError>
 where
     C: ControlClient + Sync,
@@ -970,7 +971,7 @@ where
         session,
         |summary| summary.state == expected,
         &description,
-        RESUME_WORKFLOW_OBSERVER_TIMEOUT,
+        observer_timeout,
     )
     .await
 }

@@ -9,9 +9,18 @@ pub(super) fn validate_campaign_command(command: &CampaignCommand) -> Result<(),
     prepare_campaign_command(command, &principal).map(|_| ())
 }
 
+#[cfg(test)]
 pub(super) fn prepare_campaign_command(
     command: &CampaignCommand,
     principal: &CampaignPrincipal,
+) -> Result<Option<PreparedCampaignCommand>, CliError> {
+    prepare_campaign_command_with_limits(command, principal, CampaignClientLimits::default())
+}
+
+pub(super) fn prepare_campaign_command_with_limits(
+    command: &CampaignCommand,
+    principal: &CampaignPrincipal,
+    limits: CampaignClientLimits,
 ) -> Result<Option<PreparedCampaignCommand>, CliError> {
     match command {
         CampaignCommand::Fixture(_) => Ok(None),
@@ -65,7 +74,7 @@ pub(super) fn prepare_campaign_command(
             }))
         }
         CampaignCommand::List(list) => {
-            validate_campaign_list(list)?;
+            validate_campaign_list_with_limits(list, limits)?;
             Ok(None)
         }
         CampaignCommand::Attach(attach) => {
@@ -153,7 +162,7 @@ pub(super) fn prepare_campaign_command(
             Ok(None)
         }
         CampaignCommand::Report(_) => {
-            validate_campaign_report_command(command)?;
+            validate_campaign_report_command_with_limits(command, limits)?;
             Ok(None)
         }
         CampaignCommand::Watch(watch) => {
@@ -167,34 +176,41 @@ pub(super) fn prepare_campaign_command(
             Ok(None)
         }
         CampaignCommand::Graph(page) => {
-            validate_campaign_page(page, "graph", MAX_CAMPAIGN_QUERY_PAGE_ITEMS, |cursor| {
-                CampaignHash::parse(cursor).map(|_| ())
-            })?;
+            validate_campaign_page_with_limits(
+                page,
+                "graph",
+                MAX_CAMPAIGN_QUERY_PAGE_ITEMS,
+                limits,
+                |cursor| CampaignHash::parse(cursor).map(|_| ()),
+            )?;
             Ok(None)
         }
         CampaignCommand::Choices(page) => {
-            validate_campaign_page(
+            validate_campaign_page_with_limits(
                 page,
                 "choice",
                 MAX_CAMPAIGN_CHOICE_QUERY_PAGE_ITEMS,
+                limits,
                 |cursor| ChoiceOpportunityId::parse(cursor).map(|_| ()),
             )?;
             Ok(None)
         }
         CampaignCommand::Frontier(page) => {
-            validate_campaign_page(
+            validate_campaign_page_with_limits(
                 page,
                 "frontier",
                 MAX_CAMPAIGN_FRONTIER_QUERY_PAGE_ITEMS,
+                limits,
                 |cursor| BranchRequestId::parse(cursor).map(|_| ()),
             )?;
             Ok(None)
         }
         CampaignCommand::Findings(page) => {
-            validate_campaign_page(
+            validate_campaign_page_with_limits(
                 page,
                 "finding",
                 MAX_CAMPAIGN_FINDING_QUERY_PAGE_ITEMS,
+                limits,
                 |cursor| CampaignHash::parse(cursor).map(|_| ()),
             )?;
             Ok(None)
@@ -231,7 +247,7 @@ pub(super) fn prepare_campaign_command(
             Ok(None)
         }
         CampaignCommand::RequestAttempts(request) => {
-            validate_campaign_request_attempts(request)?;
+            validate_campaign_request_attempts_with_limits(request, limits)?;
             Ok(None)
         }
         CampaignCommand::ChoiceObject(object) => {

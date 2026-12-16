@@ -261,8 +261,13 @@ pub(super) fn production_run_directory(
     let mut retained_last_index: Option<u64> = None;
     for (index, directory) in &run_indexes {
         let (mut manifest, mut journal, runtime_event_records, runtime_event_log_bytes) =
-            decode_prior_run_state(directory, &scenario_identity, resource_limits)
-                .map_err(durable_run_state_api_error)?;
+            decode_prior_run_state_with_max_bytes(
+                directory,
+                &scenario_identity,
+                resource_limits,
+                config.max_run_state_bytes,
+            )
+            .map_err(durable_run_state_api_error)?;
         let state_path = directory.join(PRODUCTION_RUN_STATE_FILE);
         if !manifest.clean_shutdown {
             let live_owner =

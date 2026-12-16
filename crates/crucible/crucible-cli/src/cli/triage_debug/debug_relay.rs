@@ -1,10 +1,12 @@
 //! Debug command planning and authenticated remote relay execution.
 
 use super::debug_terminal::{
-    RemoteGuestChannelRequest, parse_debug_session_ref, run_remote_debug_relay_async,
-    run_remote_guest_channel, run_remote_guest_fork,
+    GUEST_TRANSCRIPT_MAX_BYTES, RemoteGuestChannelRequest, parse_debug_session_ref,
+    run_remote_debug_relay_async, run_remote_guest_channel, run_remote_guest_fork,
 };
 use super::*;
+
+pub(crate) const DEFAULT_DEBUG_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(crate) fn plan_debug_invocation(
     _cli: &Cli,
@@ -77,6 +79,19 @@ pub(crate) fn plan_debug_invocation(
         ))
     })?;
     let guest_idle_timeout = Duration::from_nanos(guest_idle_nanos);
+    let max_transcript_bytes = match args.max_transcript_bytes {
+        Some(0) => {
+            return Err(usage_error(
+                "--max-transcript-bytes must be greater than zero",
+            ));
+        }
+        Some(limit) => limit,
+        None => GUEST_TRANSCRIPT_MAX_BYTES,
+    };
+    let startup_timeout = match args.startup_timeout.as_deref() {
+        Some(value) => parse_host_duration_flag("--startup-timeout", value)?,
+        None => DEFAULT_DEBUG_STARTUP_TIMEOUT,
+    };
 
     if (explicit_fork || guest_shell) && !args.allow_mutate {
         return Err(usage_error(
@@ -141,6 +156,8 @@ pub(crate) fn plan_debug_invocation(
         checkpoint_stride,
         record_transcript: args.record_transcript.clone(),
         guest_idle_timeout,
+        max_transcript_bytes,
+        startup_timeout,
         verb,
         session_commands,
         engine_operations,
@@ -216,6 +233,7 @@ pub(crate) fn run_remote_debug_relay(
                 },
                 interactive: false,
                 transcript_path: plan.record_transcript.as_deref(),
+                max_transcript_bytes: plan.max_transcript_bytes,
                 guest_idle_timeout: plan.guest_idle_timeout,
             }))
         }
@@ -236,6 +254,7 @@ pub(crate) fn run_remote_debug_relay(
             },
             interactive: true,
             transcript_path: plan.record_transcript.as_deref(),
+            max_transcript_bytes: plan.max_transcript_bytes,
             guest_idle_timeout: plan.guest_idle_timeout,
         })),
         DebugInteractiveVerbPlan::Ssh => {
@@ -249,6 +268,7 @@ pub(crate) fn run_remote_debug_relay(
                 },
                 interactive: true,
                 transcript_path: plan.record_transcript.as_deref(),
+                max_transcript_bytes: plan.max_transcript_bytes,
                 guest_idle_timeout: plan.guest_idle_timeout,
             }))
         }

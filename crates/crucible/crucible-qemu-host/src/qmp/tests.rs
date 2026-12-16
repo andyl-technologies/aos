@@ -597,3 +597,38 @@ fn hot_fork_child_process_contract_v4_supports_cgroup_less_and_rejects_mismatche
     assert!(!released.staged());
     assert!(!released.cgroup_placement_bound());
 }
+
+#[test]
+fn qmp_client_config_defaults_and_overrides_apply_to_client() {
+    let default = QmpClientConfig::default();
+    assert_eq!(default.greeting_timeout, QMP_GREETING_TIMEOUT);
+    assert_eq!(default.command_timeout, QMP_COMMAND_TIMEOUT);
+    assert_eq!(default.job_query_limit, QMP_JOB_QUERY_LIMIT);
+    assert_eq!(default.job_query_interval, QMP_JOB_QUERY_INTERVAL);
+    assert_eq!(default.max_line_bytes, QMP_MAX_LINE_BYTES);
+    assert_eq!(default.max_async_events, QMP_MAX_ASYNC_EVENTS_PER_COMMAND);
+
+    assert!(matches!(
+        default.with_command_timeout(Duration::ZERO).validate(),
+        Err(QmpError::UnboundedTimeout { .. })
+    ));
+    assert!(matches!(
+        default.with_max_line_bytes(0).validate(),
+        Err(QmpError::InvalidBound { .. })
+    ));
+    assert!(matches!(
+        default.with_job_query_limit(0).validate(),
+        Err(QmpError::InvalidBound { .. })
+    ));
+
+    let tight = QmpClientConfig::from_timeout(Duration::from_secs(12))
+        .with_max_line_bytes(16)
+        .with_max_async_events(3)
+        .with_job_query_limit(4)
+        .with_job_query_interval(Duration::from_millis(10));
+    let stream = ScriptedStream::new(&[r#"{"QMP":{"version":{},"capabilities":[]}}"#]);
+    assert!(matches!(
+        QmpClient::connect_with_config(stream, tight),
+        Err(QmpError::LineTooLong { max_bytes: 16, .. })
+    ));
+}

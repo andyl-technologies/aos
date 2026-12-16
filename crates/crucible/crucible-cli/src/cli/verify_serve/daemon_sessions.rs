@@ -14,6 +14,8 @@ pub(super) struct LazyProductionQemuInputs {
     pub(super) quantum_budget: Option<u64>,
     pub(super) debug_authorization: DebugAuthorizationPolicy,
     pub(super) guest_assets: GuestAssetOverrides,
+    pub(super) execution_limits: ExecutionLimitOverrides,
+    pub(super) resource_limits: UnprivilegedResourceOverrides,
 }
 
 #[derive(Clone)]
@@ -29,6 +31,8 @@ impl LazyProductionQemuInputs {
         args: &ServeArgs,
         debug_authorization: &DebugAuthorizationPolicy,
         guest_assets: GuestAssetOverrides,
+        execution_limits: ExecutionLimitOverrides,
+        resource_limits: UnprivilegedResourceOverrides,
     ) -> Self {
         Self {
             qemu: cli.qemu.clone(),
@@ -43,6 +47,8 @@ impl LazyProductionQemuInputs {
             quantum_budget: args.qemu_quantum_budget,
             debug_authorization: debug_authorization.clone(),
             guest_assets,
+            execution_limits,
+            resource_limits,
         }
     }
 
@@ -91,6 +97,8 @@ impl LazyProductionQemuInputs {
         if let Some(budget) = self.quantum_budget {
             config = config.with_quantum_budget(budget);
         }
+        config = self.execution_limits.apply_to_lifecycle(config);
+        config = self.resource_limits.apply_to_lifecycle(config);
         let config = production_session_lifecycle_config(config, &self.debug_authorization);
         Ok((config, qemu_build_id))
     }
@@ -102,8 +110,16 @@ pub(super) fn resolve_serve_production_qemu(
     debug_authorization: &DebugAuthorizationPolicy,
 ) -> Result<ResolvedServeProductionQemu, CliError> {
     let guest_assets = args.guest_assets.to_overrides()?;
-    let lazy_inputs =
-        LazyProductionQemuInputs::from_cli(cli, args, debug_authorization, guest_assets);
+    let execution_limits = args.execution_limits.to_overrides()?;
+    let resource_limits = args.resource_limits.to_overrides()?;
+    let lazy_inputs = LazyProductionQemuInputs::from_cli(
+        cli,
+        args,
+        debug_authorization,
+        guest_assets,
+        execution_limits,
+        resource_limits,
+    );
     let require_eager = args.production_qemu
         || args.campaign_packaged_executor.is_some()
         || args.qemu_rendezvous_ticks.is_some()
@@ -264,6 +280,8 @@ mod tests {
                 quantum_budget: None,
                 debug_authorization: DebugAuthorizationPolicy::deny_all(),
                 guest_assets: GuestAssetOverrides::default(),
+                execution_limits: ExecutionLimitOverrides::default(),
+                resource_limits: UnprivilegedResourceOverrides::default(),
             },
         };
 

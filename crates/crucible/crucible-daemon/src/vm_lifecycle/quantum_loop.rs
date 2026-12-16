@@ -33,7 +33,7 @@ use debug_policy::private_gateway_listener_request;
 use debug_policy::trusted_debug_listener;
 use host_concurrent::merge_host_concurrent_outcomes;
 pub(super) use signal_fault_boundary::sync_node_fault_time_offset;
-pub(super) const MAX_PRODUCTION_QEMU_HOST_WORKERS: usize = 64;
+pub(super) const DEFAULT_PRODUCTION_QEMU_HOST_WORKERS: usize = 64;
 
 pub(super) struct PendingHeldHostOutcomes {
     pub(super) released_configuration: Configuration,
@@ -62,10 +62,12 @@ impl PendingLiveNetworkPrefix {
 pub(in crate::vm_lifecycle) use lifecycle::map_journal_limit;
 pub(super) use lifecycle::{
     DurableRunStateError, LifecycleStatePersistence, PRODUCTION_RUN_STATE_FILE,
-    decode_prior_run_state, decode_run_json_bounded, persist_run_state_atomic,
+    decode_prior_run_state_with_max_bytes, decode_run_json_bounded, persist_run_state_atomic,
 };
 #[cfg(test)]
-pub(super) use lifecycle::{HARD_RUN_STATE_JSON_BYTES, validate_recovered_lifecycle_journal};
+pub(super) use lifecycle::{
+    HARD_RUN_STATE_JSON_BYTES, decode_prior_run_state, validate_recovered_lifecycle_journal,
+};
 use lifecycle::{
     PreparedLifecyclePrecommit, PreparedLifecycleTerminal, PreparedTerminalReplacement,
     release_restored_generation_after_scheduler_publication, select_preowned_terminal_generation,
@@ -600,7 +602,7 @@ impl ProductionVmLifecycleLoop {
                     .backend()
                     .len()
                     .min(self.inputs.config.maximum_host_workers)
-                    .clamp(1, MAX_PRODUCTION_QEMU_HOST_WORKERS)
+                    .max(1)
             };
             // Dispatch one node RUN per quantum when shared multi-node fault
             // coordinators or an active signal fault plan are present, or when

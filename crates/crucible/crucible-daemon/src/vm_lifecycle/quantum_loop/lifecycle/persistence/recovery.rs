@@ -123,16 +123,17 @@ pub(in crate::vm_lifecycle) fn decode_run_json_bounded<T: DeserializeOwned>(
     path: &Path,
     configured_maximum: u64,
 ) -> Result<T, String> {
-    let bytes =
-        read_run_json_bounded(path, configured_maximum).map_err(|error| error.to_string())?;
+    let bytes = read_run_json_bounded(path, configured_maximum, HARD_RUN_STATE_JSON_BYTES)
+        .map_err(|error| error.to_string())?;
     serde_json::from_slice(&bytes).map_err(|error| format!("decode {}: {error}", path.display()))
 }
 
 fn read_run_json_bounded(
     path: &Path,
     configured_maximum: u64,
+    hard_maximum: u64,
 ) -> Result<Vec<u8>, DurableRunStateError> {
-    let maximum = configured_maximum.min(HARD_RUN_STATE_JSON_BYTES);
+    let maximum = configured_maximum.min(hard_maximum);
     let mut file = File::open(path).map_err(|error| format!("open {}: {error}", path.display()))?;
     let length = file
         .metadata()
@@ -144,7 +145,7 @@ fn read_run_json_bounded(
             current: 0,
             requested: length,
             configured: maximum,
-            hard: HARD_RUN_STATE_JSON_BYTES,
+            hard: hard_maximum,
         });
     }
     let capacity = usize::try_from(length)
@@ -157,7 +158,7 @@ fn read_run_json_bounded(
             current: 0,
             requested: length,
             configured: maximum,
-            hard: HARD_RUN_STATE_JSON_BYTES,
+            hard: hard_maximum,
         })?;
     bytes.resize(capacity, 0);
     file.read_exact(&mut bytes)
@@ -173,19 +174,32 @@ fn read_run_json_bounded(
     Ok(bytes)
 }
 
+#[cfg(test)]
 pub(in crate::vm_lifecycle) fn decode_prior_run_state(
     directory: &Path,
     scenario_identity: &str,
     limits: FaultResourceLimits,
 ) -> Result<(ProductionRunManifest, ProductionLifecycleJournal, u64, u64), DurableRunStateError> {
+    decode_prior_run_state_with_max_bytes(
+        directory,
+        scenario_identity,
+        limits,
+        HARD_RUN_STATE_JSON_BYTES,
+    )
+}
+
+pub(in crate::vm_lifecycle) fn decode_prior_run_state_with_max_bytes(
+    directory: &Path,
+    scenario_identity: &str,
+    limits: FaultResourceLimits,
+    max_run_state_bytes: u64,
+) -> Result<(ProductionRunManifest, ProductionLifecycleJournal, u64, u64), DurableRunStateError> {
     let state_path = directory.join(PRODUCTION_RUN_STATE_FILE);
-    let bytes =
-        read_run_json_bounded(&state_path, limits.event_log_bytes).map_err(
-            |error| match error {
-                DurableRunStateError::ResourceLimit { .. } => error,
-                error => format!("invalid prior run state: {error}").into(),
-            },
-        )?;
+    let bytes = read_run_json_bounded(&state_path, limits.event_log_bytes, max_run_state_bytes)
+        .map_err(|error| match error {
+            DurableRunStateError::ResourceLimit { .. } => error,
+            error => format!("invalid prior run state: {error}").into(),
+        })?;
     let preflight: ProductionRunStatePreflight = serde_json::from_slice(&bytes)
         .map_err(|error| format!("preflight {}: {error}", state_path.display()))?;
     if preflight.version != PRODUCTION_RUN_STATE_VERSION {

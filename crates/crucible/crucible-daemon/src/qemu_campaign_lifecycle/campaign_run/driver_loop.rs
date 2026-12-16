@@ -58,6 +58,7 @@ pub(super) struct DefaultRunContext<'a, S> {
     pub(super) supplemental_finding_oracle: Option<&'a dyn GuardedCampaignFindingOracle>,
     pub(super) formal_oracle: Option<&'a dyn GuardedCampaignFormalOracleEvaluator>,
     pub(super) formal_planner: Option<SharedFormalGuidedPlanner>,
+    pub(super) limits: GuardedCampaignRunLimits,
 }
 
 fn decode_observation_configuration<S, E>(
@@ -170,7 +171,7 @@ where
     if let Some(oracle) = context.formal_oracle {
         oracle.clear_trace_sink();
     }
-    for supervisor_iteration in 0..DEFAULT_RUN_MAX_SUPERVISOR_STEPS {
+    for supervisor_iteration in 0..context.limits.max_supervisor_steps {
         if crate::publish_next_objective_evaluation(
             context.repository,
             context.campaign.as_str(),
@@ -737,7 +738,8 @@ where
                 .next()
                 .copied()
                 .ok_or(GuardedDefaultCampaignInvariantError::MissingChoice)?;
-            if branch_request_count >= DEFAULT_RUN_MAX_CHOICES as usize {
+            if u64::try_from(branch_request_count).unwrap_or(u64::MAX) >= context.limits.max_choices
+            {
                 return Err(GuardedDefaultCampaignInvariantError::ChoiceLimit.into());
             }
             let opportunity = context

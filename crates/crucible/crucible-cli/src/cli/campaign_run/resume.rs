@@ -64,7 +64,7 @@ pub(crate) fn run_local_qemu_campaign_resume_workflow(
         resume_plan.campaign_deployment.as_deref(),
         &resume_plan.artifact_dir,
     )?;
-    let resources = guarded_run_resources(deployment.resources, None)?;
+    let resources = guarded_run_resources(deployment.resources, resume_plan.max_quanta)?;
 
     match lookup_durable_exact_checkpoint(resume_plan, evidence, resources.maximum_disk_bytes()) {
         DurableCheckpointLookup::Available {
@@ -124,11 +124,15 @@ pub(super) fn run_local_qemu_direct_exact_resume_workflow(
     let artifacts: Arc<dyn crucible_engine::DagStore> =
         Arc::new(crucible_engine::LocalDagStore::new(&resume_plan.store_root));
     let default_run_state = default_run_state_root(&resume_plan.artifact_dir)?;
-    let lifecycle =
+    let mut lifecycle =
         production_qemu_lifecycle_config(backend, &resume_plan.guest_assets, &default_run_state)?
             .with_run_ceiling_ticks(resolved_resume_run_ceiling_ticks(resume_plan, evidence))
             .with_world_artifacts(Arc::clone(&artifacts))
             .with_signal_artifacts(artifacts);
+    if let Some(max_quanta) = resume_plan.max_quanta {
+        lifecycle = lifecycle.with_quantum_budget(resolved_quantum_budget(Some(max_quanta)));
+    }
+    let lifecycle = resume_plan.execution_limits.apply_to_lifecycle(lifecycle);
     let resumed_loop = crucible_daemon::build_guarded_resumed_qemu_session(
         checkpoints,
         checkpoint_id,
@@ -174,7 +178,7 @@ pub(super) fn run_local_qemu_interactive_fallback_resume_workflow(
     };
     let artifacts: Arc<dyn crucible_engine::DagStore> =
         Arc::new(crucible_engine::LocalDagStore::new(&resume_plan.store_root));
-    let lifecycle = production_qemu_lifecycle_config(
+    let mut lifecycle = production_qemu_lifecycle_config(
         backend,
         &resume_plan.guest_assets,
         &deployment.run_state_root,
@@ -182,6 +186,14 @@ pub(super) fn run_local_qemu_interactive_fallback_resume_workflow(
     .with_run_ceiling_ticks(resolved_resume_run_ceiling_ticks(resume_plan, evidence))
     .with_world_artifacts(Arc::clone(&artifacts))
     .with_signal_artifacts(artifacts);
+    if let Some(max_quanta) = resume_plan.max_quanta {
+        lifecycle = lifecycle.with_quantum_budget(resolved_quantum_budget(Some(max_quanta)));
+    }
+    let lifecycle = deployment.apply_lifecycle_overrides(
+        lifecycle,
+        &resume_plan.execution_limits,
+        &UnprivilegedResourceOverrides::default(),
+    );
     let checkpoint_directory = tempfile::Builder::new()
         .prefix("crucible-interactive-resume-")
         .tempdir()
@@ -265,7 +277,7 @@ pub(super) fn run_local_qemu_campaign_continuation_workflow(
         resume_plan.campaign_deployment.as_deref(),
         &resume_plan.artifact_dir,
     )?;
-    let resources = guarded_run_resources(deployment.resources, None)?;
+    let resources = guarded_run_resources(deployment.resources, resume_plan.max_quanta)?;
     let verify_determinism_findings = deployment.verify_determinism_findings;
     let qemu_build_id = match backend {
         ResolvedLocalBackend::Qemu { qemu_build_id, .. } => qemu_build_id.clone(),
@@ -278,7 +290,7 @@ pub(super) fn run_local_qemu_campaign_continuation_workflow(
     };
     let artifacts: Arc<dyn crucible_engine::DagStore> =
         Arc::new(crucible_engine::LocalDagStore::new(&resume_plan.store_root));
-    let lifecycle = production_qemu_lifecycle_config(
+    let mut lifecycle = production_qemu_lifecycle_config(
         backend,
         &resume_plan.guest_assets,
         &deployment.run_state_root,
@@ -286,6 +298,14 @@ pub(super) fn run_local_qemu_campaign_continuation_workflow(
     .with_run_ceiling_ticks(resolved_resume_run_ceiling_ticks(resume_plan, evidence))
     .with_world_artifacts(Arc::clone(&artifacts))
     .with_signal_artifacts(artifacts);
+    if let Some(max_quanta) = resume_plan.max_quanta {
+        lifecycle = lifecycle.with_quantum_budget(resolved_quantum_budget(Some(max_quanta)));
+    }
+    let lifecycle = deployment.apply_lifecycle_overrides(
+        lifecycle,
+        &resume_plan.execution_limits,
+        &UnprivilegedResourceOverrides::default(),
+    );
     let final_stop = guarded_resume_stop(resume_plan, evidence)?;
     let checkpoint_directory = tempfile::Builder::new()
         .prefix("crucible-campaign-resume-")
@@ -402,10 +422,16 @@ pub(in super::super) fn run_local_qemu_campaign_replay(
     schedule: crucible_engine::Schedule,
     replay_closure: GuardedCampaignReplayClosure,
 ) -> Result<RunWorkflowReport, CliError> {
-    let deployment = resolve_cli_attempt_deployment(
+    let deployment = resolve_cli_attempt_deployment_with_overrides(
         run_plan.campaign_deployment.as_deref(),
         &run_plan.artifact_dir,
+        &run_plan.resource_limits,
     )?;
+    let lifecycle = deployment.apply_lifecycle_overrides(
+        lifecycle,
+        &run_plan.execution_limits,
+        &run_plan.resource_limits,
+    );
     let resources = guarded_run_resources(deployment.resources, run_plan.max_quanta)?;
     let verify_determinism_findings = deployment.verify_determinism_findings;
     let qemu_build_id = match backend {
@@ -430,6 +456,7 @@ pub(in super::super) fn run_local_qemu_campaign_replay(
         deployment.host,
         resources,
     )
+    .with_limits(run_plan.campaign_limits)
     .with_discovery_stop(guarded_discovery_stop(run_plan)?)
     .with_initial_replay(schedule, Some(replay_closure));
     let request = apply_guarded_campaign_determinism_policy(request, verify_determinism_findings);

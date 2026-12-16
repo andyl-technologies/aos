@@ -92,9 +92,14 @@ fn hot_fork_clone_copies_host_state_onto_an_independent_private_mapping()
     source.queued_selectable_reply = Some(SelectionReply::selected(53, [1; 32], [2; 32], vec![3])?);
 
     let source_identity = source.region.backing_identity();
+    let source_slot = source.region.node_slot(0)?;
+    let mut paused = source_slot.snapshot();
+    paused.current_icount = 3_000;
+    source_slot.seed_hot_fork_paused_boundary(&paused);
     let mut child = source.clone_onto_hot_fork_region(mapped_model_region()?)?;
 
     assert_ne!(child.region.backing_identity(), source_identity);
+    assert_eq!(child.region.node_slot(0)?.snapshot().current_icount, 3_000);
     assert_eq!(
         child.next_router_inbound_sequence,
         source.next_router_inbound_sequence

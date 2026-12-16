@@ -148,7 +148,8 @@ impl ProductionVmLifecycleLoop {
             );
             self.arena.initial_lifecycle_observations_pending = false;
         }
-        for _ in 0..MAX_TRIGGER_SETTLE_BATCHES {
+        let max_batches = self.inputs.config.max_trigger_settle_batches;
+        for _ in 0..max_batches {
             // Rebuild this derived horizon from restored/settled authority before
             // quiescence evaluation. In particular, a consumed deadline must not
             // remain a stale blocker, and a newly armed timer must cap the next RUN.
@@ -262,9 +263,7 @@ impl ProductionVmLifecycleLoop {
             }
         }
         Err(SchedulerError::BoundaryViolation {
-            message: format!(
-                "trigger graph did not settle within {MAX_TRIGGER_SETTLE_BATCHES} batches"
-            ),
+            message: format!("trigger graph did not settle within {max_batches} batches"),
         })
     }
 }

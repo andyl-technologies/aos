@@ -12,6 +12,9 @@ pub(crate) struct LiveQemuReplayResources {
         Option<crucible_daemon::BoundedSchedulerPreemptionEvidence>,
     pub(crate) formal_oracle: FormalOracleArgs,
     pub(crate) guest_assets: GuestAssetOverrides,
+    pub(crate) max_virtual_time_ticks: Option<u64>,
+    pub(crate) max_quanta: Option<u64>,
+    pub(crate) execution_limits: ExecutionLimitOverrides,
 }
 
 /// Re-executes an artifact through a fresh packaged-QEMU lifecycle session.
@@ -70,11 +73,14 @@ pub(crate) fn run_live_qemu_artifact_replay(
             scenario: scenario_def.clone(),
         },
         terminal_condition,
-        max_virtual_time: contract
+        max_virtual_time: resources
             .max_virtual_time_ticks
+            .or(contract.max_virtual_time_ticks)
             .map(|ticks| ticks.to_string()),
-        max_virtual_time_ticks: contract.max_virtual_time_ticks,
-        max_quanta: contract.max_quanta,
+        max_virtual_time_ticks: resources
+            .max_virtual_time_ticks
+            .or(contract.max_virtual_time_ticks),
+        max_quanta: resources.max_quanta.or(contract.max_quanta),
         execution_mode: contract.execution_mode,
         save_policy: RunSavePolicy::Never,
         watch_streams_live_status: false,
@@ -97,6 +103,9 @@ pub(crate) fn run_live_qemu_artifact_replay(
         invalid_scenario_exit_code: 4,
         formal_oracle: resources.formal_oracle.clone(),
         guest_assets: resources.guest_assets.clone(),
+        execution_limits: resources.execution_limits,
+        campaign_limits: crucible_daemon::GuardedCampaignRunLimits::default(),
+        resource_limits: UnprivilegedResourceOverrides::default(),
     };
     let formal_oracles = if resources.formal_oracle.is_active() {
         let resolved = resources.formal_oracle.spawn_and_resolve()?;
@@ -112,24 +121,33 @@ pub(crate) fn run_live_qemu_artifact_replay(
         config = config
             .with_formal_sink(Arc::clone(shared_sink) as Arc<dyn crucible_engine::FormalEventSink>);
     }
+    let effective_virtual_time_ticks = resources
+        .max_virtual_time_ticks
+        .or(contract.max_virtual_time_ticks);
     let run_ceiling_ticks = match contract.run_ceiling_ticks {
-        Some(recorded) => match contract.max_virtual_time_ticks {
+        Some(recorded) => match effective_virtual_time_ticks {
             Some(deadline) => recorded.max(deadline.saturating_add(1)),
             None => recorded,
         },
-        None => resolved_run_ceiling_ticks(&scenario, contract.max_virtual_time_ticks),
+        None => resolved_run_ceiling_ticks(&scenario, effective_virtual_time_ticks),
     };
     config = config.with_run_ceiling_ticks(run_ceiling_ticks);
+    let effective_max_quanta = resources.max_quanta.or(contract.max_quanta);
     let quantum_budget = match contract.lifecycle_quantum_budget {
-        Some(recorded) => match contract.max_quanta {
+        Some(recorded) => match effective_max_quanta {
             Some(requested) => recorded.max(requested),
             None => recorded,
         },
-        None => resolved_quantum_budget(contract.max_quanta),
+        None => resolved_quantum_budget(effective_max_quanta),
     };
+    let effective_max_quantum_ticks = resources
+        .execution_limits
+        .max_quantum_ticks
+        .or(contract.max_quantum_ticks);
     config = config
         .with_quantum_budget(quantum_budget)
-        .with_max_quantum_ticks_opt(contract.max_quantum_ticks);
+        .with_max_quantum_ticks_opt(effective_max_quantum_ticks);
+    config = resources.execution_limits.apply_to_lifecycle(config);
     if let Some(lifecycle_artifacts) = resources.lifecycle_artifacts {
         config = config
             .with_world_artifacts(lifecycle_artifacts.clone())

@@ -24,9 +24,10 @@ pub(in super::super) fn run_local_qemu_campaign_save_workflow(
     }
 
     let run_plan = &save_plan.run_plan;
-    let deployment = resolve_cli_attempt_deployment(
+    let deployment = resolve_cli_attempt_deployment_with_overrides(
         run_plan.campaign_deployment.as_deref(),
         &run_plan.artifact_dir,
+        &run_plan.resource_limits,
     )?;
     let resources = guarded_run_resources(deployment.resources, run_plan.max_quanta)?;
     let verify_determinism_findings = deployment.verify_determinism_findings;
@@ -43,9 +44,15 @@ pub(in super::super) fn run_local_qemu_campaign_save_workflow(
     // Persist the physical exact checkpoint closure durably so subsequent
     // `crucible resume` invocations can restore directly without replaying from genesis.
     let checkpoint_root = resolve_save_checkpoint_store_root(save_plan);
-    let checkpoints =
-        open_durable_exact_checkpoint_store(&checkpoint_root, resources.maximum_disk_bytes())?;
-    let lifecycle = run_qemu_lifecycle_config(backend, run_plan, &deployment.run_state_root)?;
+    let checkpoint_max_bytes = deployment
+        .maximum_checkpoint_bytes
+        .unwrap_or_else(|| resources.maximum_disk_bytes());
+    let checkpoints = open_durable_exact_checkpoint_store(&checkpoint_root, checkpoint_max_bytes)?;
+    let lifecycle = deployment.apply_lifecycle_overrides(
+        run_qemu_lifecycle_config(backend, run_plan, &deployment.run_state_root)?,
+        &run_plan.execution_limits,
+        &run_plan.resource_limits,
+    );
     let scenario = run_plan.scenario.scenario_form().clone();
     let seed = run_plan
         .request_seed
@@ -59,6 +66,7 @@ pub(in super::super) fn run_local_qemu_campaign_save_workflow(
         deployment.host,
         resources,
     )
+    .with_limits(run_plan.campaign_limits)
     .with_discovery_stop(stop.clone())
     .with_reached_stop_savepoint_capture(Arc::clone(&checkpoints));
     let request = apply_guarded_campaign_determinism_policy(request, verify_determinism_findings);

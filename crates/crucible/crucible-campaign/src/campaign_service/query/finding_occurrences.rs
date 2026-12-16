@@ -30,7 +30,34 @@ impl QueryCampaignFindingOccurrencesRequest {
         after: Option<CampaignHash>,
         limit: u32,
     ) -> Result<Self, CampaignCodecError> {
-        if limit == 0 || limit > MAX_CAMPAIGN_FINDING_OCCURRENCE_QUERY_PAGE_ITEMS {
+        Self::new_with_limits(
+            principal,
+            campaign,
+            snapshot,
+            finding,
+            after,
+            limit,
+            CampaignQueryPageLimits::default(),
+        )
+    }
+
+    /// Builds one snapshot- and finding-bound occurrence query validated against `limits`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] when `limit` is zero or exceeds
+    /// `limits.finding_occurrence_page_items`, or when the encoded request
+    /// exceeds the service message bound.
+    pub fn new_with_limits(
+        principal: CampaignPrincipal,
+        campaign: CampaignName,
+        snapshot: CampaignSnapshotId,
+        finding: FindingId,
+        after: Option<CampaignHash>,
+        limit: u32,
+        limits: CampaignQueryPageLimits,
+    ) -> Result<Self, CampaignCodecError> {
+        if limit == 0 || limit > limits.finding_occurrence_page_items {
             return Err(CampaignCodecError::LimitExceeded {
                 limit: "campaign-finding-occurrence-query-page-items",
             });

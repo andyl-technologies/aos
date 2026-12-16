@@ -33,9 +33,11 @@ struct CampaignRequestAttemptEntry {
     value: String,
 }
 
-pub(super) fn validate_campaign_request_attempts(
+pub(super) fn validate_campaign_request_attempts_with_limits(
     args: &CampaignRequestAttemptsArgs,
+    limits: CampaignClientLimits,
 ) -> Result<(), CliError> {
+    let max_pages = limits.max_pages;
     campaign_name(&args.name)?;
     CampaignSnapshotId::parse(&args.snapshot)
         .map_err(|error| usage_error(format!("invalid campaign snapshot: {error}")))?;
@@ -50,24 +52,25 @@ pub(super) fn validate_campaign_request_attempts(
             "request-attempt page limit must be between 1 and {MAX_CAMPAIGN_REQUEST_ATTEMPT_PAGE_ITEMS}"
         )));
     }
-    if args.pages == 0 || args.pages > MAX_CAMPAIGN_PAGE_FOLLOW_PAGES {
+    if args.pages == 0 || args.pages > max_pages {
         return Err(usage_error(format!(
-            "request-attempt page budget must be between 1 and {MAX_CAMPAIGN_PAGE_FOLLOW_PAGES}"
+            "request-attempt page budget must be between 1 and {max_pages}"
         )));
     }
     Ok(())
 }
 
-pub(super) fn query_campaign_request_attempts<S>(
+pub(super) fn query_campaign_request_attempts_with_limits<S>(
     client: &CampaignClient<S>,
     principal: CampaignPrincipal,
     args: &CampaignRequestAttemptsArgs,
+    limits: CampaignClientLimits,
 ) -> Result<CampaignRequestAttemptsReport, CliError>
 where
     S: CampaignService,
     S::Error: CampaignServiceFailureSource,
 {
-    validate_campaign_request_attempts(args)?;
+    validate_campaign_request_attempts_with_limits(args, limits)?;
     let campaign = campaign_name(&args.name)?;
     let snapshot = CampaignSnapshotId::parse(&args.snapshot)
         .map_err(|error| usage_error(format!("invalid campaign snapshot: {error}")))?;

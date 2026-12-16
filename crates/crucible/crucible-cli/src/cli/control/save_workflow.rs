@@ -24,6 +24,9 @@ where
         .create_session(request)
         .await
         .map_err(save_control_client_error)?;
+    let observer_timeout = run_plan
+        .execution_limits
+        .observer_timeout(SAVE_WORKFLOW_OBSERVER_TIMEOUT);
     let mut acknowledged_commands = Vec::new();
     let mut state_updates = Vec::new();
     let mut command_id = 1;
@@ -44,6 +47,7 @@ where
                     &mut trace,
                     "paused remote quiescence save boundary",
                     false,
+                    observer_timeout,
                 )
                 .await?
             };
@@ -76,6 +80,7 @@ where
                 &mut acknowledged_commands,
                 &mut state_updates,
                 "remote ",
+                observer_timeout,
             )
             .await?;
             (boundary, None)
