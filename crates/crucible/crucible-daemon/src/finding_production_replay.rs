@@ -293,7 +293,14 @@ impl FindingProductionReplayExecutionSide {
         limits: FindingProductionReplayCaptureLimits,
     ) -> Result<FindingProductionReplayCaptureOutcome<Self>, FindingProductionReplayCaptureError>
     {
-        Self::from_snapshot_with_terminal_entry(outcome, event_log_prefix, snapshot, None, limits)
+        Self::from_snapshot_with_terminal_entry(
+            outcome,
+            event_log_prefix,
+            snapshot,
+            None,
+            None,
+            limits,
+        )
     }
 
     /// Includes one authenticated host-owned terminal marker after native QEMU evidence.
@@ -307,6 +314,7 @@ impl FindingProductionReplayExecutionSide {
         event_log_prefix: &[SchedulerEventLogEntry],
         snapshot: &QemuAttemptExecutionEvidenceSnapshot,
         terminal_entry: Option<&SchedulerEventLogEntry>,
+        run_ceiling_ticks: Option<u64>,
         limits: FindingProductionReplayCaptureLimits,
     ) -> Result<FindingProductionReplayCaptureOutcome<Self>, FindingProductionReplayCaptureError>
     {
@@ -357,7 +365,16 @@ impl FindingProductionReplayExecutionSide {
         event_log.extend_from_slice(event_log_prefix);
         event_log.extend_from_slice(snapshot.event_log_entries());
         event_log.extend(terminal_entry.cloned());
-        validate_event_log_parts(&[], &event_log, snapshot.frontier())?;
+        let max_event_time = match snapshot.terminal_fingerprints() {
+            // Single-VM worlds cannot have a leading sibling ahead of the
+            // shared scheduler frontier.
+            Some(fingerprints) if fingerprints.len() <= 1 => Some(snapshot.frontier()),
+            // Multi-VM snapshots (and incomplete snapshots whose VM count is
+            // unknown here) bound leading-sibling entries by `run_ceiling_ticks`
+            // when available; `validate_execution_side` always enforces it.
+            Some(_) | None => run_ceiling_ticks.map(|ticks| VirtualTime { ticks }),
+        };
+        validate_event_log_parts(&[], &event_log, max_event_time)?;
         let Some(terminal_fingerprints) = snapshot.terminal_fingerprints() else {
             return Ok(FindingProductionReplayCaptureOutcome::Incomplete(
                 FindingProductionReplayIncomplete::MissingTerminalFingerprints,
@@ -414,12 +431,14 @@ impl FindingProductionReplayExecutionSide {
 fn validate_event_log_parts(
     prefix: &[SchedulerEventLogEntry],
     suffix: &[SchedulerEventLogEntry],
-    frontier: VirtualTime,
+    max_event_time: Option<VirtualTime>,
 ) -> Result<(), FindingProductionReplayCaptureError> {
     for (sequence, entry) in prefix.iter().chain(suffix).enumerate() {
         let sequence = u64::try_from(sequence)
             .map_err(|_| FindingProductionReplayCaptureError::InvalidEventLog)?;
-        if entry.sequence() != sequence || !entry.has_valid_content_hash() || entry.at() > frontier
+        if entry.sequence() != sequence
+            || !entry.has_valid_content_hash()
+            || max_event_time.is_some_and(|limit| entry.at() > limit)
         {
             return Err(FindingProductionReplayCaptureError::InvalidEventLog);
         }

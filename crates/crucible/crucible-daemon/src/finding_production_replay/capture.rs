@@ -611,7 +611,24 @@ pub(super) fn validate_execution_side(
             },
         });
     }
-    validate_event_log_parts(&side.event_log, &[], side.frontier)?;
+    let expected_nodes = scenario
+        .world()
+        .vm_nodes()
+        .iter()
+        .map(|node| node.id.clone())
+        .collect::<BTreeSet<_>>();
+    // In a single-VM world no sibling can advance past the shared frontier.
+    // In a multi-VM world `side.frontier` is the conservative minimum across
+    // active VMs, so a leading sibling can legitimately emit events and
+    // terminal fingerprints ahead of `side.frontier` up to `run_ceiling_ticks`.
+    let max_observed_time = if expected_nodes.len() > 1 {
+        VirtualTime {
+            ticks: recipe.run_ceiling_ticks,
+        }
+    } else {
+        side.frontier
+    };
+    validate_event_log_parts(&side.event_log, &[], Some(max_observed_time))?;
     let mut event_bytes = 0usize;
     for entry in &side.event_log {
         event_bytes = event_bytes
@@ -626,26 +643,20 @@ pub(super) fn validate_execution_side(
         });
     }
 
-    let expected_nodes = scenario
-        .world()
-        .vm_nodes()
-        .iter()
-        .map(|node| node.id.clone())
-        .collect::<BTreeSet<_>>();
     let actual_nodes = side
         .terminal_fingerprints
         .iter()
         .map(|sample| sample.node.clone())
         .collect::<BTreeSet<_>>();
-    // A paused node can precede the shared scheduler frontier. A future
-    // sample cannot belong to the completed execution side.
+    // A paused node can precede the shared scheduler frontier, while a leading
+    // sibling in a multi-VM world may advance up to `max_observed_time`.
     if expected_nodes.is_empty()
         || actual_nodes != expected_nodes
         || actual_nodes.len() != side.terminal_fingerprints.len()
         || side
             .terminal_fingerprints
             .iter()
-            .any(|sample| sample.at > side.frontier)
+            .any(|sample| sample.at > max_observed_time)
     {
         return Err(FindingProductionReplayCaptureError::InvalidTerminalFingerprints);
     }

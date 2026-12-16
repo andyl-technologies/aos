@@ -105,6 +105,7 @@ fn policy_timeout_capture_authenticates_host_marker_after_native_qemu_log() {
         &snapshot,
         Some(&record),
         Some(&policy),
+        Some(10_000_000),
         replay_capture_limits(),
     )
     .expect("authenticated timeout capture");
@@ -131,6 +132,7 @@ fn policy_timeout_capture_authenticates_host_marker_after_native_qemu_log() {
                 &snapshot,
                 Some(&record),
                 Some(&policy),
+                Some(10_000_000),
                 replay_capture_limits(),
             ),
             Err(crate::FindingProductionReplayCaptureError::InvalidEventLog)
@@ -143,6 +145,7 @@ fn policy_timeout_capture_authenticates_host_marker_after_native_qemu_log() {
             &snapshot,
             Some(&record),
             Some(&policy),
+            Some(10_000_000),
             replay_capture_limits(),
         ),
         Err(crate::FindingProductionReplayCaptureError::InvalidEventLog)
@@ -168,6 +171,7 @@ fn ordinary_replay_capture_preserves_exact_native_snapshot_suffix() {
             &snapshot,
             None,
             None,
+            Some(10_000),
             replay_capture_limits(),
         ),
         Ok(crate::FindingProductionReplayCaptureOutcome::Complete(side))
@@ -182,9 +186,438 @@ fn ordinary_replay_capture_preserves_exact_native_snapshot_suffix() {
             &snapshot,
             None,
             None,
+            Some(10_000),
             replay_capture_limits(),
         ),
         Err(crate::FindingProductionReplayCaptureError::InvalidEventLog)
+    ));
+}
+
+#[test]
+fn simultaneous_property_failure_and_modeled_timeout_authenticates_trailing_marker() {
+    use crucible_campaign::{BoundedStopProof, PolicyTimeoutKind};
+    use crucible_engine::{FailureTimeoutBudgetKind, FailureTimeoutRecord, FingerprintSample};
+
+    let frontier = VirtualTime { ticks: 2_000_000 };
+    let native =
+        SchedulerEventLogEntry::execution_budget_exhausted(0, frontier, "execution-quanta");
+    let marker = SchedulerEventLogEntry::execution_budget_exhausted(1, frontier, "virtual-time");
+    let snapshot = crate::qemu_campaign_lifecycle::QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+        1,
+        frontier,
+        vec![native.clone()],
+    );
+    let record = FailureTimeoutRecord::new(
+        FailureTimeoutBudgetKind::VirtualTime,
+        Some(frontier.ticks),
+        1,
+        frontier,
+        None,
+        None,
+        ContentHash::default(),
+    );
+    let policy = (
+        StopCondition::Bounded {
+            primary: Box::new(StopCondition::NextChoice),
+            virtual_time_picoseconds: Some(frontier.ticks),
+            execution_quanta: None,
+        },
+        PolicyTimeoutKind::VirtualTime,
+        BoundedStopProof::new(frontier.ticks, 1),
+    );
+    let failed = crate::FindingProductionReplayTerminalOutcome::Failed;
+    let complete_log = [native.clone(), marker.clone()];
+
+    let captured = capture_qemu_finding_replay_side(
+        failed,
+        &complete_log,
+        &snapshot,
+        Some(&record),
+        Some(&policy),
+        Some(10_000_000),
+        replay_capture_limits(),
+    )
+    .expect("simultaneous property violation and modeled timeout must authenticate");
+    assert!(matches!(
+        captured,
+        crate::FindingProductionReplayCaptureOutcome::Complete(side)
+            if side.outcome() == failed && side.event_log() == complete_log
+    ));
+
+    // Trailing marker without timeout metadata on a `Failed` side is still rejected.
+    assert!(matches!(
+        capture_qemu_finding_replay_side(
+            failed,
+            &complete_log,
+            &snapshot,
+            None,
+            None,
+            Some(10_000_000),
+            replay_capture_limits(),
+        ),
+        Err(crate::FindingProductionReplayCaptureError::InvalidEventLog)
+    ));
+
+    // Forged trailing marker on a simultaneous `Failed` + timeout side is still rejected.
+    let forged = SchedulerEventLogEntry::execution_budget_exhausted(
+        1,
+        VirtualTime { ticks: 1 },
+        "virtual-time",
+    );
+    assert!(matches!(
+        capture_qemu_finding_replay_side(
+            failed,
+            &[native, forged],
+            &snapshot,
+            Some(&record),
+            Some(&policy),
+            Some(10_000_000),
+            replay_capture_limits(),
+        ),
+        Err(crate::FindingProductionReplayCaptureError::InvalidEventLog)
+    ));
+
+    // Multi-VM leading sibling followed by host budget marker clamped to max(frontier, last.at()).
+    let leading = VirtualTime { ticks: 2_500_000 };
+    let leading_native =
+        SchedulerEventLogEntry::execution_budget_exhausted(0, leading, "execution-quanta");
+    let multi_marker =
+        SchedulerEventLogEntry::execution_budget_exhausted(1, leading, "virtual-time");
+    let multi_record = FailureTimeoutRecord::new(
+        FailureTimeoutBudgetKind::VirtualTime,
+        Some(frontier.ticks),
+        1,
+        leading,
+        None,
+        None,
+        ContentHash::default(),
+    );
+    let multi_snapshot = crate::qemu_campaign_lifecycle::QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+        1,
+        frontier,
+        vec![leading_native.clone()],
+    )
+    .with_terminal_fingerprints_for_test(vec![
+        FingerprintSample {
+            node: crucible_engine::NodeId {
+                name: String::from("server"),
+            },
+            at: frontier,
+            fingerprint: crucible_engine::ExecutionFingerprint {
+                hash: ContentHash::from_bytes(b"server"),
+            },
+        },
+        FingerprintSample {
+            node: crucible_engine::NodeId {
+                name: String::from("client"),
+            },
+            at: leading,
+            fingerprint: crucible_engine::ExecutionFingerprint {
+                hash: ContentHash::from_bytes(b"client"),
+            },
+        },
+    ]);
+    let multi_log = [leading_native, multi_marker];
+    let multi_captured = capture_qemu_finding_replay_side(
+        failed,
+        &multi_log,
+        &multi_snapshot,
+        Some(&multi_record),
+        Some(&policy),
+        Some(10_000_000),
+        replay_capture_limits(),
+    )
+    .expect("multi-VM simultaneous property violation and timeout must authenticate");
+    assert!(matches!(
+        multi_captured,
+        crate::FindingProductionReplayCaptureOutcome::Complete(side)
+            if side.outcome() == failed && side.event_log() == multi_log
+    ));
+}
+
+#[test]
+fn non_reproducing_minimization_candidates_skip_production_replay_capture() {
+    use crucible_campaign::{BoundedStopProof, PolicyTimeoutKind};
+    use crucible_engine::{
+        FailureClusterReportFailure, FailureTimeoutBudgetKind, FailureTimeoutRecord,
+        FingerprintSample, ScenarioDefForm, Seed, VmArchitecture, World,
+    };
+
+    let base_scenario = crucible_engine::happy_path_scenario()
+        .expect("happy-path scenario")
+        .scenario;
+    let nodes = base_scenario
+        .world()
+        .vm_nodes()
+        .iter()
+        .cloned()
+        .map(|mut node| {
+            node.kernel = None;
+            node.root_image = None;
+            node.initrd = None;
+            node
+        })
+        .collect();
+    let world = World::from_nodes(nodes).expect("two-node world");
+    let scenario_form = ScenarioDefForm::from_components(
+        &world,
+        base_scenario.plan(),
+        base_scenario.properties(),
+        Seed::from_u64(1),
+    )
+    .expect("portable test scenario");
+    let (input, property, store, _) = input_fixture_for_scenario(scenario_form);
+    let scenario = input.scenario();
+    let scenario_artifact = encode_crucible_scenario_artifact(scenario).expect("scenario artifact");
+    let candidate = encode_crucible_configuration_artifact(&scenario_artifact, &Schedule::empty())
+        .expect("candidate configuration");
+    let finding_result = failed_result_for_schedule(&input, &property, &Schedule::empty());
+    let property_signature = automatic_finding_signature(&input, finding_result.observation())
+        .expect("derive property signature")
+        .expect("property violation signature");
+    let finding = original_finding(
+        &input,
+        &store,
+        finding_result.observation(),
+        &property_signature,
+    )
+    .expect("original finding");
+    let closure =
+        crate::qemu_campaign_lifecycle::GuardedCampaignReplayClosure::from_canonical_bytes(
+            b"CCRC\0\0\0\x01\0\0\0\0",
+        )
+        .expect("empty choice closure");
+    let limits = crate::FindingProductionReplayCaptureLimits::for_finding(&finding);
+    let runtime = crate::FindingProductionReplayRuntimeIdentity::new(
+        "sha256:qemu-build",
+        "sha256:qemu-patches",
+        format!("crucible-shmem-abi-v{}", crucible_engine::SHMEM_ABI_VERSION),
+        crucible_engine::SHMEM_ABI_VERSION.to_string(),
+    )
+    .expect("runtime identity");
+    let deployment = crate::FindingProductionReplayDeployment::new(
+        runtime,
+        crate::FindingProductionReplayRootImageFormat::Raw,
+        vec![crate::FindingProductionReplayGuestAssets::new(
+            VmArchitecture::X86_64,
+            crate::FindingProductionReplayAsset::from_bytes(b"kernel".to_vec()),
+            crate::FindingProductionReplayAsset::from_bytes(b"root-image".to_vec()),
+            None,
+        )],
+        None,
+    );
+    let shared_context = Arc::new(
+        crate::FindingProductionReplaySharedContext::new(
+            &finding,
+            crate::FindingProductionReplayRecipe::new(10_000, 64, true).expect("recipe"),
+            deployment,
+            BTreeMap::new(),
+            limits,
+        )
+        .expect("shared context"),
+    );
+
+    let passed_properties = PropertyVerdictSet::new(BTreeMap::from([(
+        property.clone(),
+        PropertyEvidence::new(PropertyVerdict::Passed, BTreeSet::new()).expect("passed verdict"),
+    )]))
+    .expect("passed property verdict set");
+    let measurements = finding_result.observation().measurements().clone();
+    let coverage = finding_result.observation().coverage().clone();
+    let passing_replay = crate::CrucibleFindingReplayEvidence::new(
+        None,
+        candidate.clone(),
+        measurements.clone(),
+        passed_properties,
+        coverage.clone(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("passing replay evidence");
+
+    // 1. PropertyViolation target, reduced candidate stops at NextChoice with a
+    //    leading-sibling entry ahead of frontier (no property failed): must skip
+    //    production-replay capture cleanly instead of failing with InvalidEventLog.
+    let frontier = VirtualTime { ticks: 5 };
+    let leading_entry = SchedulerEventLogEntry::execution_budget_exhausted(
+        0,
+        VirtualTime { ticks: 12 },
+        "execution-quanta",
+    );
+    let next_choice_snapshot =
+        crate::qemu_campaign_lifecycle::QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+            1,
+            frontier,
+            vec![leading_entry.clone()],
+        );
+    let next_choice_evidence =
+        crate::qemu_campaign_driver::QemuFindingCandidateBoundaryEvidence::for_replay_capture_test(
+            passing_replay.clone(),
+            Vec::new(),
+            vec![leading_entry],
+            None,
+        );
+    let captured = capture_qemu_finding_replay_for_observed::<io::Error>(
+        &input,
+        &next_choice_evidence,
+        Some((Some(next_choice_snapshot), None)),
+        Some(crate::FindingProductionReplayCaptureOutcome::Complete(
+            Arc::clone(&shared_context),
+        )),
+        &finding,
+        &property_signature,
+        &closure,
+    )
+    .expect("non-reproducing NextChoice candidate must not fail capture");
+    assert!(captured.is_none());
+
+    // 2. PropertyViolation target, reduced candidate hits an unrelated modeled
+    //    timeout (trailing budget marker, property passed): must skip capture cleanly.
+    let native =
+        SchedulerEventLogEntry::execution_budget_exhausted(0, frontier, "execution-quanta");
+    let marker = SchedulerEventLogEntry::execution_budget_exhausted(1, frontier, "virtual-time");
+    let timeout_record = FailureTimeoutRecord::new(
+        FailureTimeoutBudgetKind::VirtualTime,
+        Some(frontier.ticks),
+        1,
+        frontier,
+        None,
+        None,
+        ContentHash::default(),
+    );
+    let policy_timeout = (
+        StopCondition::Bounded {
+            primary: Box::new(StopCondition::NextChoice),
+            virtual_time_picoseconds: Some(frontier.ticks),
+            execution_quanta: None,
+        },
+        PolicyTimeoutKind::VirtualTime,
+        BoundedStopProof::new(frontier.ticks, 1),
+    );
+    let timeout_snapshot =
+        crate::qemu_campaign_lifecycle::QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+            1,
+            frontier,
+            vec![native.clone()],
+        );
+    let unrelated_timeout_evidence =
+        crate::qemu_campaign_driver::QemuFindingCandidateBoundaryEvidence::for_replay_capture_test(
+            passing_replay.clone(),
+            vec![FailureClusterReportFailure::Timeout(timeout_record)],
+            vec![native.clone(), marker],
+            Some(policy_timeout),
+        );
+    let captured = capture_qemu_finding_replay_for_observed::<io::Error>(
+        &input,
+        &unrelated_timeout_evidence,
+        Some((Some(timeout_snapshot), None)),
+        Some(crate::FindingProductionReplayCaptureOutcome::Complete(
+            Arc::clone(&shared_context),
+        )),
+        &finding,
+        &property_signature,
+        &closure,
+    )
+    .expect("non-reproducing timeout candidate for property finding must not fail capture");
+    assert!(captured.is_none());
+
+    // 3. Timeout target, reduced candidate passes early (timeout_record == None):
+    //    must skip capture cleanly instead of hitting timeout_record.ok_or(InvalidEventLog).
+    let timeout_signature = FindingSignature::new(
+        FindingKind::Timeout,
+        CampaignHash::from_bytes(finding.finding_fingerprint.bytes),
+        None,
+        String::from(EXECUTION_QUANTA_TIMEOUT_CLASS),
+        Some(FindingTarget::Configuration(
+            candidate.id().expect("candidate id"),
+        )),
+        BTreeSet::from([coverage.id().expect("coverage id").content_id()]),
+    )
+    .expect("timeout signature");
+    let passing_snapshot =
+        crate::qemu_campaign_lifecycle::QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+            1,
+            frontier,
+            vec![native.clone()],
+        );
+    let passing_evidence =
+        crate::qemu_campaign_driver::QemuFindingCandidateBoundaryEvidence::for_replay_capture_test(
+            passing_replay,
+            Vec::new(),
+            vec![native.clone()],
+            None,
+        );
+    let captured = capture_qemu_finding_replay_for_observed::<io::Error>(
+        &input,
+        &passing_evidence,
+        Some((Some(passing_snapshot), None)),
+        Some(crate::FindingProductionReplayCaptureOutcome::Complete(
+            Arc::clone(&shared_context),
+        )),
+        &finding,
+        &timeout_signature,
+        &closure,
+    )
+    .expect("passing reduced candidate for timeout finding must not fail capture");
+    assert!(captured.is_none());
+
+    // 4. Positive control: reproducing PropertyViolation candidate still captures.
+    let failed_properties = PropertyVerdictSet::new(BTreeMap::from([(
+        property,
+        PropertyEvidence::new(PropertyVerdict::Failed, BTreeSet::new()).expect("failed verdict"),
+    )]))
+    .expect("failed property verdict set");
+    let failing_replay = crate::CrucibleFindingReplayEvidence::new(
+        None,
+        candidate,
+        measurements,
+        failed_properties,
+        coverage,
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("failing replay evidence");
+    let node_fingerprints = scenario
+        .world()
+        .vm_nodes()
+        .iter()
+        .map(|node| FingerprintSample {
+            node: node.id.clone(),
+            at: frontier,
+            fingerprint: crucible_engine::ExecutionFingerprint {
+                hash: ContentHash::from_bytes(node.id.name.as_bytes()),
+            },
+        })
+        .collect();
+    let reproducing_snapshot =
+        crate::qemu_campaign_lifecycle::QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+            1,
+            frontier,
+            vec![native.clone()],
+        )
+        .with_terminal_fingerprints_for_test(node_fingerprints);
+    let reproducing_evidence =
+        crate::qemu_campaign_driver::QemuFindingCandidateBoundaryEvidence::for_replay_capture_test(
+            failing_replay,
+            Vec::new(),
+            vec![native],
+            None,
+        );
+    let captured = capture_qemu_finding_replay_for_observed::<io::Error>(
+        &input,
+        &reproducing_evidence,
+        Some((Some(reproducing_snapshot), None)),
+        Some(crate::FindingProductionReplayCaptureOutcome::Complete(
+            shared_context,
+        )),
+        &finding,
+        &property_signature,
+        &closure,
+    )
+    .expect("reproducing property candidate must capture");
+    assert!(matches!(
+        captured,
+        Some(crate::FindingProductionReplayCaptureOutcome::Complete(_))
     ));
 }
 #[cfg(target_os = "linux")]
@@ -890,11 +1323,22 @@ fn input_fixture() -> (
     CampaignExecutorStore,
     AttemptRetentionPolicyBasis,
 ) {
-    const CAMPAIGN: &str = "automatic-finding-runner";
-
     let scenario = crucible_engine::happy_path_scenario()
         .expect("happy-path scenario")
         .scenario;
+    input_fixture_for_scenario(scenario)
+}
+
+fn input_fixture_for_scenario(
+    scenario: crucible_engine::ScenarioDefForm,
+) -> (
+    CrucibleAttemptExecution,
+    String,
+    CampaignExecutorStore,
+    AttemptRetentionPolicyBasis,
+) {
+    const CAMPAIGN: &str = "automatic-finding-runner";
+
     let property = scenario
         .properties()
         .assertions()

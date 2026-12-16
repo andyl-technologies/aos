@@ -64,7 +64,7 @@ pub(crate) use finding_signature::automatic_finding_signature;
 use finding_signature::{minimization_seed, original_finding};
 pub(crate) use qemu_replay::QemuFindingReplayCaptureProducer;
 #[cfg(test)]
-use qemu_replay::capture_qemu_finding_replay_side;
+use qemu_replay::{capture_qemu_finding_replay_for_observed, capture_qemu_finding_replay_side};
 
 #[cfg(test)]
 pub(crate) fn test_finding_exact_retention_source() -> Arc<dyn FindingExactRetentionSource> {
