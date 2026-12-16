@@ -270,6 +270,16 @@ impl PluginShmemOrdering {
         slot.mark_device_io_active();
     }
 
+    /// Signals a waiting host after an outbound device request is enqueued.
+    ///
+    /// [`Self::publish_device_io_active`] runs before [`Self::enqueue_outbound_frame`],
+    /// so a host woken on the active-flag edge can observe an empty ring and
+    /// return to `wait_host_publication`. Signaling again after `write_index`
+    /// advances closes that lost-wake race for both first and pipelined submits.
+    pub fn signal_host_publication_best_effort(slot: &NodeSlot) {
+        let _ = slot.signal_host_publication();
+    }
+
     /// Clears the plugin-submitted device-I/O-active flag.
     pub fn clear_device_io_active(slot: &NodeSlot) {
         slot.clear_device_io_active();

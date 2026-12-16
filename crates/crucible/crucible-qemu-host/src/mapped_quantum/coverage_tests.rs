@@ -141,3 +141,78 @@ fn host_rejects_acknowledgement_before_the_plugin_empties_coverage()
     assert!(error.message.contains("coverage cursors"));
     Ok(())
 }
+
+#[test]
+fn post_priming_coverage_rebinds_observation_time_to_logical_boundary()
+-> Result<(), Box<dyn std::error::Error>> {
+    let allocation = RegionAllocation::new_model(RegionConfig::new(1, 4))?;
+    let layout = allocation.layout();
+    let mut shmem = std::fs::File::from(crate::spawn::memfd_region(layout.region_size)?);
+    shmem.write_all(&allocation.setup_region_bytes()?)?;
+    let map_index = u64::try_from(basic_block_coverage_map_index(
+        0x4010,
+        BasicBlockCoverageConfig::on().map_entries(),
+    )?)?;
+
+    // Priming ends at 1_000_000 ps (20_000 retired instructions at 50 ps/insn).
+    // The first TB in the next quantum retires at raw icount 20_000 while the
+    // quantum completes at logical picosecond boundary 1_050_000.
+    let prime_ready_ticks = 1_000_000_u64;
+    let first_tb_raw_icount = 20_000_u64;
+    let quantum_boundary_ticks = 1_050_000_u64;
+    let quantum_boundary_raw_icount = 21_000_u64;
+    {
+        let mut producer = mmap_setup_region(shmem.as_fd(), layout.region_size)?;
+        let ring = producer.coverage_ring_mut(0)?;
+        ring.header.enqueue_coverage(
+            ring.entries,
+            CoverageEntry::new(first_tb_raw_icount, 0, 0x4010, 4, map_index)?,
+        )?;
+        producer
+            .node_slot(0)?
+            .publish_pause_quiesced(quantum_boundary_ticks, quantum_boundary_raw_icount)?;
+    }
+
+    let region = mmap_setup_region(shmem.as_fd(), layout.region_size)?;
+    let config = QemuQuantumShmemConfig::new(
+        NodeId {
+            name: String::from("vm-a"),
+        },
+        0,
+    )
+    .with_coverage(BasicBlockCoverageConfig::on());
+    let mut hot_path = QemuMappedQuantumShmemHotPath::new(config, region, AllowCoverageTestSends)?;
+    let events = QemuShmemHotPathChannel::drain_observable_events(&mut hot_path)?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].at().ticks, quantum_boundary_ticks);
+    assert_eq!(
+        events[0].payload(),
+        &crucible_engine::ObservableEventPayload::CoverageBlock {
+            execution_icount: crucible_engine::Icount {
+                retired: first_tb_raw_icount,
+            },
+            node: NodeId {
+                name: String::from("vm-a"),
+            },
+            guest_pc: 0x4010,
+            block_len: 4,
+        }
+    );
+
+    let mapping = crucible_engine::NodeTimeMapping {
+        anchor_counter: crucible_engine::NodeCounter {
+            ticks: prime_ready_ticks,
+        },
+        anchor_time: crucible_engine::SimInstant::EPOCH,
+    };
+    let projected = mapping.logical_time(crucible_engine::NodeCounter {
+        ticks: events[0].at().ticks,
+    })?;
+    assert_eq!(
+        projected,
+        crucible_engine::SimInstant {
+            ticks: quantum_boundary_ticks - prime_ready_ticks,
+        }
+    );
+    Ok(())
+}

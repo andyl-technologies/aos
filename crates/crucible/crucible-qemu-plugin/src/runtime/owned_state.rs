@@ -520,6 +520,7 @@ impl OwnedCallbackRuntimeState {
         fault_node_hash: [u8; 32],
         icount_raw: crate::QemuIcountRawFn,
         force_vcpu_exit: crate::QemuForceVcpuExitFn,
+        force_vcpu_tb_exit: Option<crate::QemuForceVcpuTbExitFn>,
         request_vmstop: crate::QemuRequestVmstopFn,
         preemption_injector: crate::PluginPreemptionInjector,
         initial_raw_icount: u64,
@@ -581,6 +582,7 @@ impl OwnedCallbackRuntimeState {
             Arc::clone(&state.quiescence),
             Arc::clone(&state.teardown_router),
         )?
+        .with_force_vcpu_tb_exit(force_vcpu_tb_exit)
         .attach_fault_command_ring(fault_command_ring)
         .attach_stop_caller_identity(stop_backing_identity, slot_index, process_generation)
         .attach_network(

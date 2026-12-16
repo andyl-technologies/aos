@@ -278,14 +278,18 @@ impl OfflineAssertionChecker {
             && intermediate_prefix_times_are_visible_or_atomic(event_log);
         let mut pending_enabled_marker = false;
         let mut latest_entry_ticks = 0;
+        let mut running_prefix = ConditionEventLogPrefix::genesis();
+        let mut pending_start = 0_usize;
+        let mut running_max_ticks = 0_u64;
 
         for index in 0..event_log.len() {
             let prefix_len = index + 1;
             if prefix_len == terminal_prefix_len {
                 continue;
             }
+            let entry = &event_log[index];
+            running_max_ticks = running_max_ticks.max(entry.at().ticks);
             if observe_new_markers_only {
-                let entry = &event_log[index];
                 latest_entry_ticks = latest_entry_ticks.max(entry.at().ticks);
                 pending_enabled_marker |= matches!(
                     entry.payload(),
@@ -309,22 +313,41 @@ impl OfflineAssertionChecker {
             if require_recorded_offsets && recorded_offset.is_none() {
                 continue;
             }
-            let prefix = match condition_prefix_from_recorded_log(
-                recorded_log,
-                prefix_len,
-                require_recorded_offsets,
-            ) {
-                Ok(prefix) => prefix,
-                Err(OfflineAssertionCheckError::ConditionEvaluation(
-                    ConditionEvaluationError::FutureEventLogEntry { .. },
-                )) if entry_awaits_atomic_evaluation_boundary(event_log, index)
-                    && (!require_recorded_offsets || recorded_offset.is_none()) =>
+            // Avoid cloning and rescanning deferred entries inside a multi-VM
+            // atomic batch; the closing evaluation boundary appends the whole
+            // batch atomically once `point.at().ticks >= running_max_ticks`.
+            if running_max_ticks > EventEvaluationPoint::event_log_entry(entry).at().ticks
+                && entry_awaits_atomic_evaluation_boundary(event_log, index)
+                && (!require_recorded_offsets || recorded_offset.is_none())
+            {
+                continue;
+            }
+            match running_prefix.append_scheduler_entries(event_log[pending_start..=index].to_vec())
+            {
+                Ok(()) => {
+                    pending_start = prefix_len;
+                    if !recorded_log.prefix_offsets.is_empty() {
+                        running_prefix.prefix_offsets = recorded_log.prefix_offsets.clone();
+                    }
+                    if let Some(offset) = recorded_offset {
+                        if offset.events != prefix_len_u64 {
+                            return Err(OfflineAssertionCheckError::EventLogOffsetMismatch {
+                                prefix_len: prefix_len_u64,
+                                offset_events: offset.events,
+                            });
+                        }
+                        running_prefix.set_event_log_offset(offset);
+                    }
+                }
+                Err(ConditionEvaluationError::FutureEventLogEntry { .. })
+                    if entry_awaits_atomic_evaluation_boundary(event_log, index)
+                        && (!require_recorded_offsets || recorded_offset.is_none()) =>
                 {
                     continue;
                 }
-                Err(error) => return Err(error),
-            };
-            evaluator.observe_prefix(&prefix, oracle);
+                Err(error) => return Err(error.into()),
+            }
+            evaluator.observe_prefix(&running_prefix, oracle);
             pending_enabled_marker = false;
         }
 

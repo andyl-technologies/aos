@@ -6,7 +6,9 @@ use std::sync::Mutex;
 use crate::{PluginBlockIo, PluginDeviceIoFreeze, PluginNinePIo, PluginStorageHistoryLimits};
 
 use super::{LiveDeviceCallbackError, LiveDeviceCallbackState, LiveDirectedRingPair};
-use crate::runtime::live_callbacks::{LiveVcpuTimeCallbackError, LiveVcpuTimeCallbackState};
+use crate::runtime::live_callbacks::{
+    LiveVcpuTimeCallbackError, LiveVcpuTimeCallbackState, StableRingHeaderHandle,
+};
 
 impl LiveDeviceCallbackState {
     #[cfg(test)]
@@ -56,6 +58,7 @@ impl LiveDeviceCallbackState {
             block,
             block_rings,
             block_tokens: BTreeMap::new(),
+            block_completed: BTreeMap::new(),
             block_reissue_preserve: BTreeSet::new(),
             pending_block_event: None,
             ninep,
@@ -109,6 +112,7 @@ impl LiveVcpuTimeCallbackState {
         accelerator_generation: u64,
         accelerator_rings: crucible_qemu_shmem::DetachedPluginAcceleratorRings,
     ) -> Result<Self, LiveVcpuTimeCallbackError> {
+        let block_outbound_header = block.outbound.header;
         self.devices = Some(Mutex::new(
             LiveDeviceCallbackState::new_with_history_limits(
                 vm_slot,
@@ -121,6 +125,7 @@ impl LiveVcpuTimeCallbackState {
             )
             .map_err(LiveVcpuTimeCallbackError::live_device)?,
         ));
+        self.block_outbound_ring = Some(StableRingHeaderHandle::new(block_outbound_header));
         Ok(self)
     }
 }

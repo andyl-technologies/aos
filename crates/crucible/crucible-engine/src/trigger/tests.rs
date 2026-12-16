@@ -725,3 +725,98 @@ fn deferred_sub_boundary_pulses_fire_once_and_reset_on_subsequent_same_tick_boun
         .collect::<Vec<_>>();
     assert_eq!(second_names, vec!["on-console"]);
 }
+
+#[test]
+fn offline_assertion_checker_evaluates_incremental_prefixes_across_backwards_atomic_batches() {
+    let node_a = NodeId {
+        name: String::from("proxy"),
+    };
+    let node_b = NodeId {
+        name: String::from("client"),
+    };
+    let make_node = |id: NodeId| WorldNode {
+        id,
+        arch: VmArchitecture::X86_64,
+        memory_mib: NodeTemplate::DEFAULT_MEMORY_MIB,
+        cmdline: String::new(),
+        ready_point: ReadyPoint::FixedIcount {
+            icount: Icount { retired: 1 },
+        },
+        white_box: WhiteBoxPolicy::Enabled,
+        smp_vcpus: NodeTemplate::DEFAULT_SMP_VCPUS,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    };
+    let world = World::from_nodes(vec![make_node(node_a.clone()), make_node(node_b.clone())])
+        .unwrap_or_else(|error| panic!("valid world: {error}"));
+
+    let mut log = crate::EventLog::new();
+    let mut batch_one = Vec::new();
+    for pc in 0..8_u64 {
+        let mut event = ObservableEvent::coverage_block(
+            Icount {
+                retired: 20_000 + pc,
+            },
+            node_a.clone(),
+            0x4000 + pc * 16,
+            8,
+        );
+        event.set_observation_time(VirtualTime { ticks: 100 });
+        batch_one.push(event);
+    }
+    log.append_observations_at_boundary(
+        batch_one,
+        VirtualTime { ticks: 120 },
+        SchedulerEvaluationBoundaryKind::Quantum,
+    )
+    .unwrap_or_else(|error| panic!("batch one: {error}"));
+
+    // A lagging sibling drains at t=110 behind boundary t=120, followed by a
+    // violating console match at t=150.
+    let mut lagging_coverage =
+        ObservableEvent::coverage_block(Icount { retired: 20_010 }, node_b, 0x5000, 8);
+    lagging_coverage.set_observation_time(VirtualTime { ticks: 110 });
+    log.append_observations_at_boundary(
+        vec![lagging_coverage],
+        VirtualTime { ticks: 120 },
+        SchedulerEvaluationBoundaryKind::Quantum,
+    )
+    .unwrap_or_else(|error| panic!("lagging batch: {error}"));
+
+    log.append_observations_at_boundary(
+        vec![ObservableEvent::console_output(
+            VirtualTime { ticks: 150 },
+            node_a.clone(),
+            b"CRUCIBLE_BUG_FOUND\n".to_vec(),
+        )],
+        VirtualTime { ticks: 150 },
+        SchedulerEvaluationBoundaryKind::Quantum,
+    )
+    .unwrap_or_else(|error| panic!("console violation batch: {error}"));
+
+    let properties = Properties::from_assertions_for_world(
+        &world,
+        vec![AssertionDef {
+            id: AssertionId::from_name("no-proxy-bug"),
+            property: Property::Always {
+                predicate: Condition::not(Condition::console_match(
+                    node_a,
+                    RegexProgram::from_pattern("CRUCIBLE_BUG_FOUND"),
+                )),
+            },
+            message: String::from("proxy must not log CRUCIBLE_BUG_FOUND"),
+        }],
+    )
+    .unwrap_or_else(|error| panic!("build properties: {error}"));
+
+    let report = OfflineAssertionChecker::new()
+        .with_world_white_box_policies(&world)
+        .check_prefix(&properties, log.condition_prefix().scheduler_entries())
+        .unwrap_or_else(|error| panic!("offline check_prefix: {error}"));
+    assert_eq!(report.violations().len(), 1);
+    assert_eq!(
+        report.violations()[0].at_virtual_time,
+        VirtualTime { ticks: 150 }
+    );
+}

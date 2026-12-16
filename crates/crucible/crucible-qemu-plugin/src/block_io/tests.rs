@@ -977,3 +977,29 @@ fn assert_frame(frame: &FrameEntry, delivery_icount: u64, src_node: u32, seq: u3
     assert_eq!(frame.seq, seq);
     assert!(usize::from(frame.len) <= MAX_FRAME_DATA);
 }
+
+#[test]
+fn submit_request_signals_host_publication_after_enqueue_even_when_pipelined() {
+    let slot = NodeSlot::new(KIND_VM);
+    let mut freeze = PluginDeviceIoFreeze::new();
+    let block = PluginBlockIo::new(0, 2, 3);
+    let outbound_header = RingHeader::new();
+    let mut outbound_entries = empty_entries(4);
+    let mut outbound = outbound_ring(2, 0, &outbound_header, &mut outbound_entries);
+
+    let before_first = slot.host_publication_signal();
+    let _first = submit_read(&block, &mut freeze, &slot, &mut outbound, 100);
+    let after_first = slot.host_publication_signal();
+    // First submit signals once when marking device_io_active and once after
+    // enqueuing the outbound frame so a host that woke early still sees write_index.
+    assert!(after_first >= before_first + 2);
+    assert_eq!(outbound_header.write_index(), 1);
+
+    // Second pipelined submit runs while device_io_active is already set; it
+    // must still signal host_publication_signal after enqueue so the host does
+    // not sleep until its backstop timer.
+    let _second = submit_read(&block, &mut freeze, &slot, &mut outbound, 120);
+    let after_second = slot.host_publication_signal();
+    assert!(after_second > after_first);
+    assert_eq!(outbound_header.write_index(), 2);
+}

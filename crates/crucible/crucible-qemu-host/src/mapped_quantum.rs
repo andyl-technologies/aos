@@ -459,7 +459,16 @@ impl QemuMappedQuantumShmemHotPath {
             let consumed = bridge
                 .consume_plugin_observation(observation)
                 .map_err(|error| QemuNodeChannelError::new("drain coverage", error.to_string()))?;
-            events.push(consumed.into_event());
+            let mut event = consumed.into_event();
+            // The plugin stamps `CoverageEntry::current_icount` with exact
+            // TB-entry retired instructions, whereas scheduler observation
+            // projection expects the node's logical picosecond coordinate.
+            // Retain the retired instruction count on the payload and rebind
+            // the observation time to this completed quantum boundary.
+            event.set_observation_time(crucible_engine::VirtualTime {
+                ticks: boundary_icount,
+            });
+            events.push(event);
             *was_seen = true;
             self.last_coverage_icount = Some(entry.current_icount());
             self.next_coverage_sequence =
@@ -871,8 +880,15 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
         pending: &mut QemuNodePendingQuantum,
     ) -> Result<QemuAsyncQuantumCompletion, QemuNodeChannelError> {
         let pending = pending.downcast_mut::<QemuMappedPendingQuantum>("finish_quantum")?;
-        let snapshot = self.node_slot_snapshot("finish_quantum")?;
-        if !quantum_report_is_published(pending, snapshot) {
+        let (snapshot, device_completion_deadline) = self
+            .region
+            .node_slot(self.config.vm_slot)
+            .map(|slot| (slot.snapshot(), slot.device_completion_deadline_tick()))
+            .map_err(|source| {
+                QemuMappedQuantumShmemHotPathError::RegionAccess { source }
+                    .into_channel_error("finish_quantum")
+            })?;
+        if !quantum_report_is_published(pending, snapshot, device_completion_deadline) {
             return Err(QemuNodeChannelError::from(
                 QemuQuantumError::PluginReportNotPublished {
                     current_icount: snapshot.current_icount,
@@ -1223,6 +1239,12 @@ impl QemuShmemHotPathChannel for QemuMappedQuantumShmemHotPath {
         Ok(crate::quantum::idle_state_from_snapshot(snapshot))
     }
 
+    fn device_io_active(&self) -> bool {
+        self.region
+            .node_slot(self.config.vm_slot)
+            .is_ok_and(|slot| slot.load_device_io_active())
+    }
+
     fn execution_fingerprint(&mut self) -> Result<ExecutionFingerprint, QemuNodeChannelError> {
         let current_icount = self
             .node_slot_snapshot("execution_fingerprint")?
@@ -1354,34 +1376,17 @@ fn view_from_ring_pair(
     .map_err(|source| QemuMappedQuantumShmemHotPathError::Quantum { source })
 }
 
-fn completed_quantum_clamp_is_attested(
-    pending: &QemuPendingQuantum,
-    snapshot: &NodeSlotSnapshot,
-) -> bool {
-    let acknowledgement_distance = snapshot
-        .control_boundary_ack
-        .wrapping_sub(pending.initial_control_boundary_ack);
-    let acknowledgement_is_new = snapshot.control_boundary_ack & 1 == 1
-        && acknowledgement_distance != 0
-        && acknowledgement_distance < (1_u32 << 31);
-    let status_is_settled =
-        snapshot.status == STATUS_IDLE || snapshot.status == crucible_qemu_shmem::STATUS_RUNNING;
-
-    acknowledgement_is_new
-        && snapshot.publish_gen != pending.report_generation
-        && snapshot.current_icount >= pending.initial_state.current_icount.retired
-        && snapshot.current_icount <= pending.ceiling.retired
-        && snapshot.max_advance_icount == snapshot.current_icount
-        && snapshot.device_io_active == 0
-        && status_is_settled
-}
-
 fn quantum_report_is_published(
     mapped: &QemuMappedPendingQuantum,
     final_snapshot: NodeSlotSnapshot,
+    device_completion_deadline: u64,
 ) -> bool {
     let pending = &mapped.pending;
-    let completed_clamp = completed_quantum_clamp_is_attested(pending, &final_snapshot);
+    let completed_clamp = crate::quantum::completed_quantum_clamp_is_attested(
+        pending,
+        &final_snapshot,
+        device_completion_deadline,
+    );
     let mut final_state = crate::quantum::idle_state_from_snapshot(final_snapshot);
     if completed_clamp
         && final_state.next_deadline.is_none()
@@ -1392,16 +1397,30 @@ fn quantum_report_is_published(
             retired: final_snapshot.idle_wake_icount,
         });
     }
-    let settled = final_snapshot.settles(pending.ceiling.retired, mapped.settlement_sequence)
+    crate::quantum::clamp_idle_state_for_active_device_io(
+        &mut final_state,
+        &final_snapshot,
+        device_completion_deadline,
+    );
+    let settled = !crate::quantum::device_io_blocks_ceiling_settlement(
+        &final_snapshot,
+        device_completion_deadline,
+        pending.ceiling.retired,
+    ) && (final_snapshot
+        .settles(pending.ceiling.retired, mapped.settlement_sequence)
         || (final_snapshot.max_advance_icount == pending.ceiling.retired
             && final_snapshot.settles_current_advance())
         || pending
             .discovery_settlement_snapshot
             .is_some_and(|discovery| {
-                discovery.settles(pending.ceiling.retired, mapped.settlement_sequence)
+                !crate::quantum::device_io_blocks_ceiling_settlement(
+                    &discovery,
+                    device_completion_deadline,
+                    pending.ceiling.retired,
+                ) && (discovery.settles(pending.ceiling.retired, mapped.settlement_sequence)
                     || (discovery.max_advance_icount == pending.ceiling.retired
-                        && discovery.settles_current_advance())
-            });
+                        && discovery.settles_current_advance()))
+            }));
     let boundary = crate::quantum_boundary::classify_quantum_boundary(
         &final_state,
         pending.ceiling.retired,

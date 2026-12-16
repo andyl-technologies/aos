@@ -116,6 +116,14 @@ pub enum LiveDeviceCallbackError {
         /// Request whose primary completion was invalid.
         request_id: u32,
     },
+    /// A second primary response arrived for an already-buffered block request.
+    #[error("duplicate block response for in-flight request ({epoch}, {request_id})")]
+    DuplicateBlockResponse {
+        /// Request epoch of the duplicated response.
+        epoch: u64,
+        /// Request id of the duplicated response.
+        request_id: u32,
+    },
     /// QEMU attempted to commit without first preparing a block event.
     #[error("no block transport event is prepared for commit")]
     NoPreparedBlockEvent,

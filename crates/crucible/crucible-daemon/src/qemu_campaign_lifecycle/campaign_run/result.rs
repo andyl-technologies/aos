@@ -66,6 +66,7 @@ pub(super) fn materialize_result<E>(
     finding_export: GuardedCampaignFindingExport,
     checkpoints: Option<&ExactCheckpointStore>,
     resume_source: Option<&GuardedDefaultCampaignResumeSource>,
+    virtual_time_ceiling_ticks: u64,
 ) -> Result<GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError<E>>
 where
     E: Error + 'static,
@@ -122,6 +123,7 @@ where
             accepted.id,
             &observation,
             &accepted.evidence,
+            virtual_time_ceiling_ticks,
         )?;
         if index + 1 == observation_count {
             terminal_configuration = Some(configuration.clone());
@@ -287,39 +289,84 @@ pub(super) fn authenticated_timeout_evidence<E>(
     observation_id: ObservationId,
     observation: &Observation,
     evidence: &QemuAttemptExecutionEvidenceSnapshot,
+    virtual_time_ceiling_ticks: u64,
 ) -> Result<Option<GuardedCampaignTimeoutEvidence>, GuardedDefaultCampaignRunError<E>>
 where
     E: Error + 'static,
 {
-    let bounded_proof = match observation.stop() {
-        StopOutcome::BoundedPrimaryTimeout { proof, .. } => Some(proof),
-        StopOutcome::ModeledTimeout(name) if name == "execution-quanta" => None,
-        StopOutcome::ModeledTimeout(_) => {
-            return Err(GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch.into());
-        }
-        _ => return Ok(None),
-    };
-    let attempt = repository
-        .load_attempt(observation.attempt())
-        .map_err(GuardedDefaultCampaignRunError::Repository)?;
-    let StopCondition::NextChoiceOrExecutionQuanta { execution_quanta } = attempt.stop().primary()
-    else {
-        return Err(GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch.into());
-    };
-    if evidence.quanta() < *execution_quanta
-        || bounded_proof.is_some_and(|proof| {
-            proof.completed_quanta() != evidence.quanta()
+    match observation.stop() {
+        StopOutcome::BoundedPrimaryTimeout { proof, .. } => {
+            let attempt = repository
+                .load_attempt(observation.attempt())
+                .map_err(GuardedDefaultCampaignRunError::Repository)?;
+            let StopCondition::NextChoiceOrExecutionQuanta { execution_quanta } =
+                attempt.stop().primary()
+            else {
+                return Err(GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch.into());
+            };
+            if evidence.quanta() < *execution_quanta
+                || proof.completed_quanta() != evidence.quanta()
                 || proof.frontier_picoseconds() != evidence.frontier().ticks
-        })
-    {
-        return Err(GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch.into());
+            {
+                return Err(GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch.into());
+            }
+            Ok(Some(GuardedCampaignTimeoutEvidence {
+                observation: observation_id,
+                budget_kind: crucible_engine::FailureTimeoutBudgetKind::ExecutionQuanta,
+                budget_limit: *execution_quanta,
+                observed_execution_quanta: evidence.quanta(),
+                frontier: evidence.frontier(),
+            }))
+        }
+        StopOutcome::ModeledTimeout(name) if name == "execution-quanta" => {
+            let attempt = repository
+                .load_attempt(observation.attempt())
+                .map_err(GuardedDefaultCampaignRunError::Repository)?;
+            let StopCondition::NextChoiceOrExecutionQuanta { execution_quanta } =
+                attempt.stop().primary()
+            else {
+                return Err(GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch.into());
+            };
+            if evidence.quanta() < *execution_quanta {
+                return Err(GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch.into());
+            }
+            Ok(Some(GuardedCampaignTimeoutEvidence {
+                observation: observation_id,
+                budget_kind: crucible_engine::FailureTimeoutBudgetKind::ExecutionQuanta,
+                budget_limit: *execution_quanta,
+                observed_execution_quanta: evidence.quanta(),
+                frontier: evidence.frontier(),
+            }))
+        }
+        StopOutcome::ModeledTimeout(name) if name == "virtual-time" => {
+            let attempt = repository
+                .load_attempt(observation.attempt())
+                .map_err(GuardedDefaultCampaignRunError::Repository)?;
+            let reached_ceiling = evidence.frontier().ticks >= virtual_time_ceiling_ticks
+                || evidence.terminal_fingerprints().is_some_and(|samples| {
+                    samples
+                        .iter()
+                        .any(|sample| sample.at.ticks >= virtual_time_ceiling_ticks)
+                });
+            if matches!(attempt.stop().primary(), StopCondition::Terminal)
+                || virtual_time_ceiling_ticks == 0
+                || !reached_ceiling
+            {
+                return Err(GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch.into());
+            }
+            Ok(Some(GuardedCampaignTimeoutEvidence {
+                observation: observation_id,
+                budget_kind: crucible_engine::FailureTimeoutBudgetKind::VirtualTime,
+                budget_limit: virtual_time_ceiling_ticks,
+                observed_execution_quanta: evidence.quanta(),
+                frontier: evidence.frontier(),
+            }))
+        }
+        StopOutcome::ModeledTimeout(_) => {
+            Err(GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch.into())
+        }
+        _ => Ok(None),
     }
-    Ok(Some(GuardedCampaignTimeoutEvidence {
-        observation: observation_id,
-        execution_quanta_limit: *execution_quanta,
-        observed_execution_quanta: evidence.quanta(),
-        frontier: evidence.frontier(),
-    }))
 }
 
 pub(super) fn capture_evidence_reaches_stop(
@@ -360,5 +407,398 @@ where
 {
     fn from(error: GuardedDefaultCampaignInvariantError) -> Self {
         Self::Invariant(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn publish_attempt_and_observation(
+        repository: &Arc<CampaignRepository>,
+        campaign_suffix: &str,
+        stop_condition: StopCondition,
+        stop_outcome: StopOutcome,
+    ) -> (ObservationId, Observation) {
+        let scenario_id = ScenarioDefId::from_hash(CampaignHash::derive(
+            "crucible.test.timeout-evidence-scenario.v1",
+            b"scenario",
+        ));
+        let scenario_content = repository
+            .publish_scenario_artifact(scenario_id, 1, b"scenario".to_vec())
+            .expect("publish scenario artifact");
+        let configuration_id = crucible_campaign::ConfigurationId::from_hash(CampaignHash::derive(
+            "crucible.test.timeout-evidence-config.v1",
+            b"config",
+        ));
+        let child_id = repository
+            .publish_configuration_artifact(
+                scenario_id,
+                scenario_content,
+                configuration_id,
+                1,
+                b"config".to_vec(),
+            )
+            .expect("publish configuration artifact");
+        let lineage = CampaignLineage::new(
+            scenario_id,
+            scenario_content,
+            configuration_id,
+            child_id,
+            String::from("test-engine"),
+            String::from("test-qemu"),
+            BTreeMap::from([
+                (
+                    String::from("control"),
+                    crucible_control_api::CONTROL_PROTOCOL_VERSION,
+                ),
+                (
+                    String::from("shared-memory"),
+                    crucible_engine::SHMEM_ABI_VERSION,
+                ),
+            ]),
+            1,
+            crate::EXACT_CHECKPOINT_ROOT_SCHEMA_VERSION,
+        )
+        .expect("campaign lineage");
+        let policy = local_campaign_policy::<std::io::Error>(
+            &lineage,
+            Seed::from_u64(1),
+            &stop_condition,
+            None,
+            None,
+        )
+        .expect("local campaign policy");
+        let campaign = CampaignName::new(format!("timeout-evidence-{campaign_suffix}"))
+            .expect("campaign name");
+        let principal = CampaignPrincipal::new("local:timeout-evidence-test").expect("principal");
+        let client = CampaignClient::new(RepositoryCampaignService::new(
+            repository.as_ref(),
+            LocalRunAuthorizer {
+                principal: principal.clone(),
+                campaign: campaign.clone(),
+            },
+        ));
+        let created = client
+            .create_campaign(
+                &CreateCampaignRequest::new(principal.clone(), campaign.clone(), lineage, policy)
+                    .expect("create request"),
+            )
+            .expect("create campaign");
+        let funded = apply_campaign_control::<_, std::io::Error>(
+            &client,
+            &principal,
+            &campaign,
+            created.snapshot(),
+            0,
+            CampaignControlAction::GrantBudget(BudgetGrant::new(1, 1).expect("budget grant")),
+        )
+        .expect("grant budget");
+        let running = apply_campaign_control::<_, std::io::Error>(
+            &client,
+            &principal,
+            &campaign,
+            funded,
+            1,
+            CampaignControlAction::Resume,
+        )
+        .expect("resume campaign");
+        let discovery = DiscoveryRequest::new(
+            CampaignCommandId::from_hash(CampaignHash::derive(
+                "crucible.test.timeout-evidence-discovery.v1",
+                campaign_suffix.as_bytes(),
+            )),
+            running,
+            child_id,
+            stop_condition,
+        )
+        .expect("discovery request");
+        let discovered = repository
+            .submit_discovery_request(campaign.as_str(), &discovery)
+            .expect("submit discovery request");
+        let path_id = crucible_campaign::BranchPath::new(Vec::new())
+            .expect("branch path")
+            .id()
+            .expect("branch path id");
+        let measurements_id = crucible_campaign::MeasurementSet::from_evaluation(
+            CampaignHash::derive("crucible.test.timeout-evidence-defs.v1", b"defs"),
+            1,
+            CampaignHash::derive("crucible.test.timeout-evidence-eval.v1", b"eval"),
+            b"eval".to_vec(),
+            BTreeSet::new(),
+        )
+        .expect("measurement set")
+        .id()
+        .expect("measurement set id");
+        let properties_id = crucible_campaign::PropertyVerdictSet::new(BTreeMap::new())
+            .expect("property verdicts")
+            .id()
+            .expect("property verdicts id");
+        let coverage_id =
+            crucible_campaign::CoverageProjection::new(BTreeSet::new(), BTreeSet::new())
+                .expect("coverage projection")
+                .id()
+                .expect("coverage projection id");
+        let observation = Observation::new(
+            discovered.attempt,
+            Observation::outcome(
+                configuration_id,
+                child_id,
+                path_id,
+                stop_outcome,
+                measurements_id,
+                properties_id,
+                coverage_id,
+            ),
+            BTreeSet::new(),
+        )
+        .expect("observation");
+        let observation_id = observation.id().expect("observation id");
+        (observation_id, observation)
+    }
+
+    fn test_repository() -> Arc<CampaignRepository> {
+        Arc::new(CampaignRepository::new(
+            Arc::new(MemoryBlobBackend::new(
+                "campaign-run-timeout-evidence-test",
+                1024 * 1024,
+            )),
+            Arc::new(MemoryRefBackend::new()),
+        ))
+    }
+
+    #[test]
+    fn virtual_time_modeled_timeout_authenticates_against_virtual_time_ceiling() {
+        let repository = test_repository();
+        let ceiling_ticks = 2_000_000_000_000_u64;
+        let (observation_id, observation) = publish_attempt_and_observation(
+            &repository,
+            "vt-ok",
+            StopCondition::NextChoiceOrExecutionQuanta {
+                execution_quanta: 10_000,
+            },
+            StopOutcome::ModeledTimeout(String::from("virtual-time")),
+        );
+        let evidence = QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+            128,
+            VirtualTime {
+                ticks: ceiling_ticks,
+            },
+            Vec::new(),
+        );
+
+        let timeout = authenticated_timeout_evidence::<std::io::Error>(
+            &repository,
+            observation_id,
+            &observation,
+            &evidence,
+            ceiling_ticks,
+        )
+        .expect("virtual-time timeout at ceiling should authenticate")
+        .expect("virtual-time timeout should produce evidence");
+
+        assert_eq!(timeout.observation(), observation_id);
+        assert_eq!(
+            timeout.budget_kind(),
+            crucible_engine::FailureTimeoutBudgetKind::VirtualTime
+        );
+        assert_eq!(timeout.budget_limit(), ceiling_ticks);
+        assert_eq!(timeout.virtual_time_limit(), Some(ceiling_ticks));
+        assert_eq!(timeout.execution_quanta_limit(), None);
+        assert_eq!(timeout.observed_execution_quanta(), 128);
+        assert_eq!(timeout.frontier().ticks, ceiling_ticks);
+    }
+
+    #[test]
+    fn virtual_time_modeled_timeout_accepts_multi_vm_node_reaching_ceiling() {
+        let repository = test_repository();
+        let ceiling_ticks = 2_000_000_000_000_u64;
+        let (observation_id, observation) = publish_attempt_and_observation(
+            &repository,
+            "vt-multi-vm",
+            StopCondition::NextChoice,
+            StopOutcome::ModeledTimeout(String::from("virtual-time")),
+        );
+        let evidence = QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+            90,
+            VirtualTime {
+                ticks: 1_500_000_000_000,
+            },
+            Vec::new(),
+        )
+        .with_terminal_fingerprints_for_test(vec![
+            crucible_engine::FingerprintSample {
+                node: crucible_engine::NodeId {
+                    name: String::from("idle-peer"),
+                },
+                at: VirtualTime {
+                    ticks: 1_500_000_000_000,
+                },
+                fingerprint: crucible_engine::ExecutionFingerprint {
+                    hash: crucible_engine::ContentHash::from_bytes(b"idle-peer"),
+                },
+            },
+            crucible_engine::FingerprintSample {
+                node: crucible_engine::NodeId {
+                    name: String::from("active-peer"),
+                },
+                at: VirtualTime {
+                    ticks: ceiling_ticks,
+                },
+                fingerprint: crucible_engine::ExecutionFingerprint {
+                    hash: crucible_engine::ContentHash::from_bytes(b"active-peer"),
+                },
+            },
+        ]);
+
+        let timeout = authenticated_timeout_evidence::<std::io::Error>(
+            &repository,
+            observation_id,
+            &observation,
+            &evidence,
+            ceiling_ticks,
+        )
+        .expect("multi-VM virtual-time timeout with node at ceiling should authenticate")
+        .expect("virtual-time timeout should produce evidence");
+
+        assert_eq!(
+            timeout.budget_kind(),
+            crucible_engine::FailureTimeoutBudgetKind::VirtualTime
+        );
+        assert_eq!(timeout.budget_limit(), ceiling_ticks);
+        assert_eq!(timeout.frontier().ticks, 1_500_000_000_000);
+    }
+
+    #[test]
+    fn virtual_time_modeled_timeout_fails_closed_on_inconsistent_evidence() {
+        let repository = test_repository();
+        let ceiling_ticks = 2_000_000_000_000_u64;
+
+        let (short_id, short_obs) = publish_attempt_and_observation(
+            &repository,
+            "vt-short",
+            StopCondition::NextChoiceOrExecutionQuanta {
+                execution_quanta: 10_000,
+            },
+            StopOutcome::ModeledTimeout(String::from("virtual-time")),
+        );
+        let short_evidence = QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+            64,
+            VirtualTime {
+                ticks: ceiling_ticks - 1,
+            },
+            Vec::new(),
+        );
+        assert!(matches!(
+            authenticated_timeout_evidence::<std::io::Error>(
+                &repository,
+                short_id,
+                &short_obs,
+                &short_evidence,
+                ceiling_ticks,
+            ),
+            Err(GuardedDefaultCampaignRunError::Invariant(
+                GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch
+            ))
+        ));
+
+        let (terminal_id, terminal_obs) = publish_attempt_and_observation(
+            &repository,
+            "vt-terminal",
+            StopCondition::Terminal,
+            StopOutcome::ModeledTimeout(String::from("virtual-time")),
+        );
+        let reached_evidence = QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+            64,
+            VirtualTime {
+                ticks: ceiling_ticks,
+            },
+            Vec::new(),
+        );
+        assert!(matches!(
+            authenticated_timeout_evidence::<std::io::Error>(
+                &repository,
+                terminal_id,
+                &terminal_obs,
+                &reached_evidence,
+                ceiling_ticks,
+            ),
+            Err(GuardedDefaultCampaignRunError::Invariant(
+                GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch
+            ))
+        ));
+
+        let (unknown_id, unknown_obs) = publish_attempt_and_observation(
+            &repository,
+            "vt-unknown",
+            StopCondition::NextChoiceOrExecutionQuanta {
+                execution_quanta: 10_000,
+            },
+            StopOutcome::ModeledTimeout(String::from("unexpected")),
+        );
+        assert!(matches!(
+            authenticated_timeout_evidence::<std::io::Error>(
+                &repository,
+                unknown_id,
+                &unknown_obs,
+                &reached_evidence,
+                ceiling_ticks,
+            ),
+            Err(GuardedDefaultCampaignRunError::Invariant(
+                GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch
+            ))
+        ));
+    }
+
+    #[test]
+    fn execution_quanta_modeled_timeout_preserves_quanta_invariants() {
+        let repository = test_repository();
+        let (observation_id, observation) = publish_attempt_and_observation(
+            &repository,
+            "quanta",
+            StopCondition::NextChoiceOrExecutionQuanta {
+                execution_quanta: 64,
+            },
+            StopOutcome::ModeledTimeout(String::from("execution-quanta")),
+        );
+        let short_evidence = QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+            63,
+            VirtualTime { ticks: 5_000 },
+            Vec::new(),
+        );
+        assert!(matches!(
+            authenticated_timeout_evidence::<std::io::Error>(
+                &repository,
+                observation_id,
+                &observation,
+                &short_evidence,
+                2_000_000_000_000,
+            ),
+            Err(GuardedDefaultCampaignRunError::Invariant(
+                GuardedDefaultCampaignInvariantError::TimeoutEvidenceMismatch
+            ))
+        ));
+
+        let ok_evidence = QemuAttemptExecutionEvidenceSnapshot::for_replay_capture_test(
+            64,
+            VirtualTime { ticks: 5_000 },
+            Vec::new(),
+        );
+        let timeout = authenticated_timeout_evidence::<std::io::Error>(
+            &repository,
+            observation_id,
+            &observation,
+            &ok_evidence,
+            2_000_000_000_000,
+        )
+        .expect("execution-quanta timeout at bound should authenticate")
+        .expect("execution-quanta timeout should produce evidence");
+        assert_eq!(
+            timeout.budget_kind(),
+            crucible_engine::FailureTimeoutBudgetKind::ExecutionQuanta
+        );
+        assert_eq!(timeout.execution_quanta_limit(), Some(64));
+        assert_eq!(timeout.virtual_time_limit(), None);
+        assert_eq!(timeout.observed_execution_quanta(), 64);
     }
 }

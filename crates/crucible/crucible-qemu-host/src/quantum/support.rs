@@ -114,14 +114,53 @@ pub(super) fn device_io_freeze_from_snapshot(
     }
 }
 
+/// Tightens an idle node's reported next deadline against active local device I/O.
+///
+/// While `device_io_active != 0`, an unpinned or already-due device request
+/// (`device_completion_deadline == 0` or `<= current_icount`) is not a valid
+/// idle boundary at all and clears `next_deadline` to `None` (preventing both
+/// beyond-ceiling settlement and false zero-length quiesced classification).
+/// Once the host pins a future completion (`device_completion_deadline >
+/// current_icount`), `next_deadline` is tightened to at most
+/// `device_completion_deadline` so a stale guest timer in `idle_wake_icount`
+/// cannot attest an empty settled gap across a local device completion.
+pub(crate) fn clamp_idle_state_for_active_device_io(
+    state: &mut QemuNodeIdleState,
+    snapshot: &NodeSlotSnapshot,
+    device_completion_deadline: u64,
+) {
+    if snapshot.device_io_active == 0 {
+        return;
+    }
+    let Some(deadline) = state.next_deadline.as_mut() else {
+        return;
+    };
+    if device_completion_deadline == 0 || device_completion_deadline <= snapshot.current_icount {
+        state.next_deadline = None;
+        return;
+    }
+    deadline.retired = deadline.retired.min(device_completion_deadline);
+}
+
+/// Returns whether active local device I/O forbids settling through `ceiling`.
+pub(crate) const fn device_io_blocks_ceiling_settlement(
+    snapshot: &NodeSlotSnapshot,
+    device_completion_deadline: u64,
+    ceiling: u64,
+) -> bool {
+    snapshot.device_io_active != 0
+        && (device_completion_deadline == 0 || device_completion_deadline <= ceiling)
+}
+
 /// Returns whether the live runtime attested a settled post-quantum clamp.
 ///
 /// The runtime serializes lifecycle control with quantum execution. Its clamp
 /// callback publishes the exact boundary before release-storing a fresh odd
 /// acknowledgement. The acquire snapshot therefore turns a newer odd token,
-/// the clamped ceiling, and an inactive device plane into completion proof even
-/// if a following vCPU-resume edge has transiently republished `RUNNING`.
-pub(super) fn completed_quantum_clamp_is_attested(
+/// the clamped ceiling, and an inactive or future-pinned device plane into
+/// completion proof even if a following vCPU-resume edge has transiently
+/// republished `RUNNING`.
+pub(crate) fn completed_quantum_clamp_is_attested(
     pending: &QemuPendingQuantum,
     snapshot: &NodeSlotSnapshot,
     device_completion_deadline: u64,
@@ -133,10 +172,8 @@ pub(super) fn completed_quantum_clamp_is_attested(
         && acknowledgement_distance != 0
         && acknowledgement_distance < (1_u32 << 31);
     let status_is_settled = snapshot.status == STATUS_IDLE || snapshot.status == STATUS_RUNNING;
-    let future_device_completion_pinned = (snapshot.status == STATUS_IDLE
-        && snapshot.idle_wake_icount > snapshot.current_icount)
-        || (device_completion_deadline != 0
-            && device_completion_deadline > snapshot.current_icount);
+    let future_device_completion_pinned =
+        device_completion_deadline != 0 && device_completion_deadline > snapshot.current_icount;
     let device_io_is_settled = snapshot.device_io_active == 0 || future_device_completion_pinned;
 
     acknowledgement_is_new

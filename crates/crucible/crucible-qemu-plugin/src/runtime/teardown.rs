@@ -223,6 +223,7 @@ where
 pub(crate) struct LiveInstallCapabilities {
     pub(crate) icount_raw: crate::QemuIcountRawFn,
     pub(crate) force_vcpu_exit: crate::QemuForceVcpuExitFn,
+    pub(crate) force_vcpu_tb_exit: Option<crate::QemuForceVcpuTbExitFn>,
     pub(crate) idle_wake_wait: crate::QemuIdleWakeWait,
     pub(crate) request_vmstop: crate::QemuRequestVmstopFn,
     pub(crate) inject_preemption: Option<crate::QemuInjectPreemptionFn>,

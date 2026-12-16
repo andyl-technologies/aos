@@ -283,6 +283,10 @@ impl QemuShmemHotPathChannel for QemuQuantumShmemHotPath<'_> {
             )
         })
     }
+
+    fn device_io_active(&self) -> bool {
+        self.view.node_slot.load_device_io_active()
+    }
 }
 
 impl From<QemuQuantumError> for QemuNodeChannelError {

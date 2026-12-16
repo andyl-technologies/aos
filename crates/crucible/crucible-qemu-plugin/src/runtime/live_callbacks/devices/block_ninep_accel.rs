@@ -7,6 +7,7 @@ pub(in crate::runtime::live_callbacks) struct LiveDeviceCallbackState {
     pub(super) block: PluginBlockIo,
     pub(super) block_rings: LiveDirectedRingPair,
     pub(super) block_tokens: BTreeMap<BlockRequestIdentity, BlockRequestToken>,
+    pub(super) block_completed: BTreeMap<BlockRequestIdentity, CompletedBlockEntry>,
     pub(super) block_reissue_preserve: BTreeSet<BlockRequestIdentity>,
     pub(super) pending_block_event: Option<PendingBlockTransportEvent>,
     pub(super) ninep: PluginNinePIo,
@@ -20,6 +21,11 @@ pub(in crate::runtime::live_callbacks) struct LiveDeviceCallbackState {
     pub(super) accelerator_cancelled: BTreeMap<u64, AcceleratorEntry>,
     pub(super) accelerator_restore_staging:
         Option<(u32, BTreeMap<u64, PendingAcceleratorEnvelope>)>,
+}
+
+pub(super) struct CompletedBlockEntry {
+    token: BlockRequestToken,
+    response: BlockResponse,
 }
 
 pub(super) struct PendingNinePRequest {
@@ -108,6 +114,7 @@ impl LiveDeviceCallbackState {
                 .map_err(|source| LiveDeviceCallbackError::AcceleratorFreeze { source })?;
             return Err(LiveDeviceCallbackError::AcceleratorRing { source });
         }
+        crate::PluginShmemOrdering::signal_host_publication_best_effort(slot);
         self.accelerator_pending.insert(
             sequence,
             PendingAcceleratorRequest {
@@ -393,6 +400,7 @@ impl LiveDeviceCallbackState {
         let retry_preserve = self.block_reissue_preserve.contains(&qemu_identity);
         if (!retry_preserve && plugin_identity != qemu_identity)
             || self.block_tokens.contains_key(&qemu_identity)
+            || self.block_completed.contains_key(&qemu_identity)
         {
             return Err(LiveDeviceCallbackError::RequestIdMismatch {
                 family: "block",
@@ -451,6 +459,35 @@ impl LiveDeviceCallbackState {
         output: &mut [u8],
     ) -> Result<i64, LiveDeviceCallbackError> {
         let identity = BlockRequestIdentity::new(epoch, request_id);
+
+        if let Some(entry) = self.block_completed.get(&identity) {
+            if entry.response.status() == BlockResponseStatus::Ok
+                && entry.response.payload().len() > output.len()
+            {
+                return Ok(QEMU_PLUGIN_BLOCK_POLL_PENDING);
+            }
+            let Some(entry) = self.block_completed.remove(&identity) else {
+                return Err(LiveDeviceCallbackError::UnknownRequest {
+                    family: "block",
+                    epoch,
+                    request_id,
+                });
+            };
+            let response = self
+                .block
+                .complete_buffered_response(&mut self.freeze, slot, entry.token, entry.response)
+                .map_err(|source| LiveDeviceCallbackError::Block { source })?;
+            return self.finish_completed_block_response(identity, response, output);
+        }
+
+        if !self.block_tokens.contains_key(&identity) {
+            return Err(LiveDeviceCallbackError::UnknownRequest {
+                family: "block",
+                epoch,
+                request_id,
+            });
+        }
+
         if self
             .block
             .pending_delivery_len(identity)
@@ -458,13 +495,99 @@ impl LiveDeviceCallbackState {
         {
             return Ok(QEMU_PLUGIN_BLOCK_POLL_PENDING);
         }
+
+        // Drain due out-of-order primary responses for other tracked in-flight
+        // tokens into `block_completed` until the caller's identity reaches the
+        // ring head, an untracked/duplicate response triggers fail-closed
+        // rejection, or no further due primary response is available.
+        loop {
+            let peek = {
+                let inbound = self.block_rings.inbound.block_inbound();
+                self.block
+                    .peek_demux_head(&inbound, current_icount, identity)
+                    .map_err(|source| LiveDeviceCallbackError::Block { source })?
+            };
+
+            match peek {
+                BlockInboundHeadPeek::NotReady => return Ok(QEMU_PLUGIN_BLOCK_POLL_PENDING),
+                BlockInboundHeadPeek::DispatchToCaller => {
+                    return self.poll_block_direct(slot, current_icount, identity, output);
+                }
+                BlockInboundHeadPeek::PrimaryReady {
+                    identity: head_identity,
+                    frame,
+                    response,
+                } => {
+                    if self.block_completed.contains_key(&head_identity) {
+                        return Err(LiveDeviceCallbackError::DuplicateBlockResponse {
+                            epoch: head_identity.epoch(),
+                            request_id: head_identity.request_id(),
+                        });
+                    }
+                    let Some(other_token) = self.block_tokens.remove(&head_identity) else {
+                        // Untracked identity: delegate to single-token poll so
+                        // the caller fails closed with UnexpectedResponse.
+                        return self.poll_block_direct(slot, current_icount, identity, output);
+                    };
+
+                    let dequeue = {
+                        let inbound = self.block_rings.inbound.block_inbound();
+                        self.block.dequeue_out_of_order_response(
+                            &self.freeze,
+                            &inbound,
+                            &frame,
+                            response,
+                            &other_token,
+                        )
+                    };
+
+                    match dequeue {
+                        Ok(BufferedBlockDequeue::NotReady) => {
+                            self.block_tokens.insert(head_identity, other_token);
+                            return Ok(QEMU_PLUGIN_BLOCK_POLL_PENDING);
+                        }
+                        Ok(BufferedBlockDequeue::Buffered(response)) => {
+                            if self
+                                .block_completed
+                                .insert(
+                                    head_identity,
+                                    CompletedBlockEntry {
+                                        token: other_token,
+                                        response,
+                                    },
+                                )
+                                .is_some()
+                            {
+                                return Err(LiveDeviceCallbackError::DuplicateBlockResponse {
+                                    epoch: head_identity.epoch(),
+                                    request_id: head_identity.request_id(),
+                                });
+                            }
+                        }
+                        Err(source) => {
+                            self.block_tokens.insert(head_identity, other_token);
+                            return Err(LiveDeviceCallbackError::Block { source });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_block_direct(
+        &mut self,
+        slot: &NodeSlot,
+        current_icount: u64,
+        identity: BlockRequestIdentity,
+        output: &mut [u8],
+    ) -> Result<i64, LiveDeviceCallbackError> {
         let token =
             self.block_tokens
                 .remove(&identity)
                 .ok_or(LiveDeviceCallbackError::UnknownRequest {
                     family: "block",
-                    epoch,
-                    request_id,
+                    epoch: identity.epoch(),
+                    request_id: identity.request_id(),
                 })?;
         let inbound = self.block_rings.inbound.block_inbound();
         let mut completion = BlockOutput { output };
@@ -499,49 +622,55 @@ impl LiveDeviceCallbackState {
                 Err(LiveDeviceCallbackError::Block { source })
             }
             BlockPoll::Completed { response, .. } => {
-                if response.status() == BlockResponseStatus::Ok {
-                    let Some(destination) = output.get_mut(..response.payload().len()) else {
-                        // A successful delivery checked capacity before ring settlement.
-                        std::process::abort();
-                    };
-                    destination.copy_from_slice(response.payload());
-                }
-                match response.status() {
-                    BlockResponseStatus::Ok => {
-                        i64::try_from(response.payload().len()).map_err(|_error| {
-                            LiveDeviceCallbackError::ResponseLengthOverflow {
-                                family: "block",
-                                len: response.payload().len(),
-                            }
-                        })
-                    }
-                    BlockResponseStatus::Error => {
-                        let errno = block_error_errno(response.error_code().map_err(|source| {
-                            LiveDeviceCallbackError::Block {
-                                source: BlockIoError::Wire { source },
-                            }
-                        })?);
-                        Ok(-(QEMU_PLUGIN_BLOCK_ERROR_BASE + errno))
-                    }
-                    BlockResponseStatus::TransportReset => {
-                        Err(LiveDeviceCallbackError::UnexpectedBlockResetPrimary {
-                            request_id: response.request_id(),
-                        })
-                    }
-                    BlockResponseStatus::DuplicateIgnored
-                    | BlockResponseStatus::DuplicateProtocolError => {
-                        Err(LiveDeviceCallbackError::UnexpectedBlockDuplicatePrimary {
-                            request_id: response.request_id(),
-                        })
-                    }
-                    BlockResponseStatus::RetryPreserveId => {
-                        self.block_reissue_preserve.insert(identity);
-                        Ok(QEMU_PLUGIN_BLOCK_RETRY_PRESERVE_ID)
-                    }
-                    BlockResponseStatus::RetryNewId => Ok(QEMU_PLUGIN_BLOCK_RETRY_NEW_ID),
-                    BlockResponseStatus::DropCompletion => Ok(QEMU_PLUGIN_BLOCK_DROP_COMPLETION),
-                }
+                self.finish_completed_block_response(identity, response, output)
             }
+        }
+    }
+
+    fn finish_completed_block_response(
+        &mut self,
+        identity: BlockRequestIdentity,
+        response: BlockResponse,
+        output: &mut [u8],
+    ) -> Result<i64, LiveDeviceCallbackError> {
+        if response.status() == BlockResponseStatus::Ok {
+            let Some(destination) = output.get_mut(..response.payload().len()) else {
+                // A successful delivery checked capacity before ring settlement.
+                std::process::abort();
+            };
+            destination.copy_from_slice(response.payload());
+        }
+        match response.status() {
+            BlockResponseStatus::Ok => i64::try_from(response.payload().len()).map_err(|_error| {
+                LiveDeviceCallbackError::ResponseLengthOverflow {
+                    family: "block",
+                    len: response.payload().len(),
+                }
+            }),
+            BlockResponseStatus::Error => {
+                let errno = block_error_errno(response.error_code().map_err(|source| {
+                    LiveDeviceCallbackError::Block {
+                        source: BlockIoError::Wire { source },
+                    }
+                })?);
+                Ok(-(QEMU_PLUGIN_BLOCK_ERROR_BASE + errno))
+            }
+            BlockResponseStatus::TransportReset => {
+                Err(LiveDeviceCallbackError::UnexpectedBlockResetPrimary {
+                    request_id: response.request_id(),
+                })
+            }
+            BlockResponseStatus::DuplicateIgnored | BlockResponseStatus::DuplicateProtocolError => {
+                Err(LiveDeviceCallbackError::UnexpectedBlockDuplicatePrimary {
+                    request_id: response.request_id(),
+                })
+            }
+            BlockResponseStatus::RetryPreserveId => {
+                self.block_reissue_preserve.insert(identity);
+                Ok(QEMU_PLUGIN_BLOCK_RETRY_PRESERVE_ID)
+            }
+            BlockResponseStatus::RetryNewId => Ok(QEMU_PLUGIN_BLOCK_RETRY_NEW_ID),
+            BlockResponseStatus::DropCompletion => Ok(QEMU_PLUGIN_BLOCK_DROP_COMPLETION),
         }
     }
 
@@ -597,12 +726,13 @@ impl LiveDeviceCallbackState {
         &self,
         output: &mut [u8],
     ) -> Result<usize, LiveDeviceCallbackError> {
-        if !self.block_tokens.is_empty()
+        let in_flight_block_tokens = self.block_tokens.len() + self.block_completed.len();
+        if in_flight_block_tokens != 0
             || !self.block_reissue_preserve.is_empty()
             || self.pending_block_event.is_some()
         {
             return Err(LiveDeviceCallbackError::TransportContinuationBusy {
-                block_tokens: self.block_tokens.len(),
+                block_tokens: in_flight_block_tokens,
                 retry_authorizations: self.block_reissue_preserve.len(),
                 prepared_event: self.pending_block_event.is_some(),
             });
@@ -631,12 +761,13 @@ impl LiveDeviceCallbackState {
         qemu_epoch: u64,
         qemu_next_request_id: u32,
     ) -> Result<(), LiveDeviceCallbackError> {
-        if !self.block_tokens.is_empty()
+        let in_flight_block_tokens = self.block_tokens.len() + self.block_completed.len();
+        if in_flight_block_tokens != 0
             || !self.block_reissue_preserve.is_empty()
             || self.pending_block_event.is_some()
         {
             return Err(LiveDeviceCallbackError::TransportContinuationBusy {
-                block_tokens: self.block_tokens.len(),
+                block_tokens: in_flight_block_tokens,
                 retry_authorizations: self.block_reissue_preserve.len(),
                 prepared_event: self.pending_block_event.is_some(),
             });

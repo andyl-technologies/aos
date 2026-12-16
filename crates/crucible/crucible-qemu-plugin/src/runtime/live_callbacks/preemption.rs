@@ -68,6 +68,9 @@ impl LiveVcpuTimeCallbackState {
         if let Some(raw_icount_at_request) = self.pending_idle_advance_clamp(raw_icount)? {
             return Ok(raw_icount_at_request);
         }
+        if self.has_unconsumed_network_output_stop()? {
+            return Ok(raw_icount);
+        }
         let (_fault_pump_drained, observed_time) =
             self.pump_fault_commands_observing_logical_icount(raw_icount)?;
         let (ceiling, _) =
@@ -87,7 +90,7 @@ impl LiveVcpuTimeCallbackState {
             });
         }
         let effective_ceiling = if PluginShmemOrdering::device_io_active(self.slot.get()) {
-            match PluginShmemOrdering::device_completion_deadline_tick(self.slot.get()) {
+            match self.effective_device_completion_deadline_tick() {
                 0 => ceiling.min(self.last_icount.load(Ordering::Acquire)),
                 deadline => ceiling.min(first_boundary_at_or_after(current_icount, deadline)),
             }

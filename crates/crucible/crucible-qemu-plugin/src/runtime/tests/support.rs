@@ -240,6 +240,7 @@ pub(super) const fn test_capabilities() -> LiveInstallCapabilities {
     LiveInstallCapabilities {
         icount_raw: test_icount_raw,
         force_vcpu_exit: test_force_vcpu_exit,
+        force_vcpu_tb_exit: None,
         idle_wake_wait: crate::QemuIdleWakeWait::test_stub(test_wait_idle_wake),
         request_vmstop: test_request_vmstop,
         inject_preemption: Some(test_inject_preemption),

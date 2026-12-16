@@ -659,7 +659,7 @@ in
               int (*bdrv_co_pwritev)(BlockDriverState *bs, int64_t offset,
                                      int64_t bytes, QEMUIOVector *qiov,
                                      BdrvRequestFlags flags);
-              int (*bdrv_co_flush_to_disk)(BlockDriverState *bs);
+              int (*bdrv_co_flush)(BlockDriverState *bs);
               int (*bdrv_co_pdiscard)(BlockDriverState *bs, int64_t offset,
                                       int64_t bytes);
               void (*bdrv_refresh_limits)(BlockDriverState *bs, Error **errp);

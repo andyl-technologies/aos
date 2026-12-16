@@ -729,3 +729,63 @@ fn selectable_prefix_is_disjoint_from_marker_frames() -> Result<(), Box<dyn std:
     assert!(!super::super::is_setup_complete_marker(&test_done));
     Ok(())
 }
+
+#[test]
+fn freeze_if_registering_validates_first_freeze_and_allows_repeated_setup_complete()
+-> Result<(), Box<dyn std::error::Error>> {
+    let plan = cold_plan()?;
+    let mut state = live_state(&plan, reply_input())?;
+
+    let Err(missing) = state.freeze_if_registering() else {
+        panic!("first freeze must still reject missing required declarations");
+    };
+    assert!(
+        missing
+            .to_string()
+            .contains("required selectables were not registered")
+    );
+    assert_eq!(state.catalog().phase(), SelectableCatalogPhase::Registering);
+
+    state.register_selectable(
+        &registration(1)?,
+        SelectableCallbackCoordinate::new(10, 500, 0),
+    )?;
+    state.freeze_if_registering()?;
+    assert_eq!(state.catalog().phase(), SelectableCatalogPhase::Frozen);
+
+    // Guest-initiated reboot or repeated setup_complete keeps the catalog frozen.
+    state.freeze_if_registering()?;
+    assert_eq!(state.catalog().phase(), SelectableCatalogPhase::Frozen);
+
+    let Err(late) = state.register_selectable(
+        &registration(2)?,
+        SelectableCallbackCoordinate::new(20, 1_000, 0),
+    ) else {
+        panic!("registration after freeze must still fail closed");
+    };
+    assert!(late.to_string().contains("after catalog freeze"));
+    Ok(())
+}
+
+#[test]
+fn freeze_if_registering_accepts_setup_complete_on_restored_frozen_continuation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let plan = restored_plan()?;
+    let mut state = live_state(&plan, reply_input())?;
+    state.restore_continuation()?;
+    assert_eq!(state.catalog().phase(), SelectableCatalogPhase::Frozen);
+
+    // Restored continuations (exact checkpoint / VMState load) start in the
+    // Frozen phase and may re-emit setup_complete after a subsequent reboot.
+    state.freeze_if_registering()?;
+    assert_eq!(state.catalog().phase(), SelectableCatalogPhase::Frozen);
+
+    let Err(late) = state.register_selectable(
+        &registration(10)?,
+        SelectableCallbackCoordinate::new(30, 1_500, 0),
+    ) else {
+        panic!("registration after restored frozen setup_complete must still fail closed");
+    };
+    assert!(late.to_string().contains("after catalog freeze"));
+    Ok(())
+}

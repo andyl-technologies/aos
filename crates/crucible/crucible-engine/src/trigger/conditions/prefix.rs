@@ -118,47 +118,38 @@ impl fmt::Display for ConditionEvaluationError {
 
 impl Error for ConditionEvaluationError {}
 
-/// Tracks the contiguous tail of monotonic observable events at the latest timestamp.
+/// Tracks the earliest observable-event index at the maximum timestamp seen so far.
 ///
-/// When observable timestamps are non-decreasing (the normal scheduler order),
-/// boundary predicates checking `event.at() == at` only scan from
-/// `last_at_start` instead of scanning the entire historical log. Any
-/// out-of-order timestamp disables the shortcut and falls back to index 0 so
+/// Boundary predicates checking `event.at() == at` only need to scan from
+/// `max_at_start` whenever `at == max_at` (and can skip the scan entirely when
+/// `at > max_at`), even if earlier out-of-order entries occurred inside a
+/// multi-VM atomic batch. Queries with `at < max_at` fall back to index 0 so
 /// predicate semantics remain exact in every case.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::trigger) struct ObservableTimeTailIndex {
-    monotonic: bool,
-    last_at: Option<VirtualTime>,
-    last_at_start: usize,
+    max_at: Option<VirtualTime>,
+    max_at_start: usize,
 }
 
 impl ObservableTimeTailIndex {
     pub(in crate::trigger) const fn new() -> Self {
         Self {
-            monotonic: true,
-            last_at: None,
-            last_at_start: 0,
+            max_at: None,
+            max_at_start: 0,
         }
     }
 
     pub(in crate::trigger) fn record_event(&mut self, index: usize, at: VirtualTime) {
-        if !self.monotonic {
-            return;
-        }
-        match self.last_at {
+        match self.max_at {
             None => {
-                self.last_at = Some(at);
-                self.last_at_start = index;
+                self.max_at = Some(at);
+                self.max_at_start = index;
             }
-            Some(last) if at > last => {
-                self.last_at = Some(at);
-                self.last_at_start = index;
+            Some(max) if at > max => {
+                self.max_at = Some(at);
+                self.max_at_start = index;
             }
-            Some(last) if at == last => {}
-            Some(_) => {
-                self.monotonic = false;
-                self.last_at_start = 0;
-            }
+            Some(_) => {}
         }
     }
 
@@ -167,13 +158,10 @@ impl ObservableTimeTailIndex {
         at: VirtualTime,
         total_len: usize,
     ) -> usize {
-        if !self.monotonic {
-            return 0;
-        }
-        match self.last_at {
+        match self.max_at {
             None => total_len,
-            Some(last) if at.ticks > last.ticks => total_len,
-            Some(last) if at.ticks == last.ticks => self.last_at_start,
+            Some(max) if at.ticks > max.ticks => total_len,
+            Some(max) if at.ticks == max.ticks => self.max_at_start,
             Some(_) => 0,
         }
     }

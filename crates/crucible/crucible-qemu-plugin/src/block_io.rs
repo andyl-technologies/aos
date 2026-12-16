@@ -23,12 +23,14 @@ use crate::{
 };
 
 mod completion;
+mod demux;
 mod errors;
 mod history;
 mod inbound_head;
 mod wire;
 
 pub use completion::*;
+pub(crate) use demux::{BlockInboundHeadPeek, BufferedBlockDequeue};
 pub use errors::*;
 pub use inbound_head::BlockInboundHead;
 pub use wire::*;
@@ -584,6 +586,8 @@ impl PluginBlockIo {
                 release,
             });
         }
+
+        PluginShmemOrdering::signal_host_publication_best_effort(slot);
 
         if let Some(next_request_id) = next_request_id {
             self.next_request_id.set(next_request_id);

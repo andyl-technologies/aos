@@ -82,6 +82,9 @@ pub const QEMU_PLUGIN_ICOUNT_RAW_SYMBOL: &str = "qemu_plugin_icount_raw";
 pub const QEMU_PLUGIN_SIM_TICK_OBSERVED_SYMBOL: &str = "qemu_plugin_sim_tick_observed";
 /// QEMU plugin API symbol used to request current-vCPU exit.
 pub const QEMU_PLUGIN_FORCE_VCPU_EXIT_SYMBOL: &str = "qemu_plugin_force_vcpu_exit";
+/// QEMU plugin API symbol used to force immediate translation-block exit on the active vCPU.
+pub const QEMU_PLUGIN_CRUCIBLE_FORCE_VCPU_TB_EXIT_SYMBOL: &str =
+    "qemu_plugin_crucible_force_vcpu_tb_exit";
 /// QEMU plugin API symbol used to enter the native paused runstate.
 pub const QEMU_PLUGIN_REQUEST_VMSTOP_SYMBOL: &str = "qemu_plugin_request_vmstop";
 /// QEMU plugin API symbol used to register the setup wake fd with QEMU.
@@ -148,6 +151,8 @@ const QEMU_PLUGIN_RR_CURSOR_SYMBOL_C: &[u8] = b"qemu_plugin_rr_cursor\0";
 const QEMU_PLUGIN_ICOUNT_RAW_SYMBOL_C: &[u8] = b"qemu_plugin_icount_raw\0";
 const QEMU_PLUGIN_SIM_TICK_OBSERVED_SYMBOL_C: &[u8] = b"qemu_plugin_sim_tick_observed\0";
 const QEMU_PLUGIN_FORCE_VCPU_EXIT_SYMBOL_C: &[u8] = b"qemu_plugin_force_vcpu_exit\0";
+const QEMU_PLUGIN_CRUCIBLE_FORCE_VCPU_TB_EXIT_SYMBOL_C: &[u8] =
+    b"qemu_plugin_crucible_force_vcpu_tb_exit\0";
 const QEMU_PLUGIN_REQUEST_VMSTOP_SYMBOL_C: &[u8] = b"qemu_plugin_request_vmstop\0";
 const QEMU_PLUGIN_REGISTER_WAKE_FD_SYMBOL_C: &[u8] = b"qemu_plugin_register_wake_fd\0";
 const QEMU_PLUGIN_REGISTER_RESOURCE_MANIFEST_SYMBOL_C: &[u8] =
@@ -294,6 +299,8 @@ pub type QemuIcountRawFn = extern "C" fn() -> u64;
 pub type QemuSimTickObservedFn = extern "C" fn() -> i64;
 /// QEMU current-vCPU exit request exported by `crucible-plugin-vcpu-exit`.
 pub type QemuForceVcpuExitFn = extern "C" fn();
+/// QEMU active-vCPU immediate translation-block exit export.
+pub type QemuForceVcpuTbExitFn = extern "C" fn() -> c_int;
 /// QEMU native VM-stop request exported by the checkpoint-handoff patch.
 pub type QemuRequestVmstopFn = extern "C" fn() -> c_int;
 /// QEMU wake-fd registration exported by `crucible-plugin-wake-fd`.

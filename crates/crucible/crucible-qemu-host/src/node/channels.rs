@@ -470,6 +470,11 @@ pub trait QemuShmemHotPathChannel: Send {
     /// Returns [`QemuNodeChannelError`] when the idle state cannot be observed.
     fn idle_state(&mut self) -> Result<QemuNodeIdleState, QemuNodeChannelError>;
 
+    /// Reports whether plugin-submitted local device I/O is currently active.
+    fn device_io_active(&self) -> bool {
+        false
+    }
+
     /// Reads the current execution fingerprint from the shared-memory data path.
     ///
     /// # Errors

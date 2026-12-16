@@ -492,7 +492,10 @@ static int exercise_driver(void)
                     "format name mismatch") ||
         expect_bool(strcmp(fixture_registered_driver->protocol_name,
                            "crucible-shmem") == 0,
-                    "protocol name mismatch")) {
+                    "protocol name mismatch") ||
+        expect_bool(fixture_registered_driver->bdrv_co_flush ==
+                        crucible_shmem_co_flush,
+                    "bdrv_co_flush hook mismatch")) {
         return 1;
     }
 

@@ -110,6 +110,7 @@ pub(crate) struct LiveVcpuTimeCallbackState {
     icount_raw: QemuIcountRawFn,
     sim_tick_observed: Option<crate::abi::QemuSimTickObservedFn>,
     force_vcpu_exit: QemuForceVcpuExitFn,
+    force_vcpu_tb_exit: Option<crate::QemuForceVcpuTbExitFn>,
     idle_wake_wait: QemuIdleWakeWait,
     request_vmstop: crate::QemuRequestVmstopFn,
     selectable_vmstop: Arc<SelectableVmstopHandoff>,
@@ -154,6 +155,7 @@ pub(crate) struct LiveVcpuTimeCallbackState {
     pending_idle_advance: Mutex<Option<LivePendingIdleAdvance>>,
     network: Option<LiveNetworkCallbackState>,
     devices: Option<Mutex<LiveDeviceCallbackState>>,
+    block_outbound_ring: Option<StableRingHeaderHandle>,
     fingerprint: Option<LiveFingerprintCallbackState>,
     fault_command_ring: Option<StableRingHeaderHandle>,
     fault_commands: Mutex<Box<dyn LiveFaultCommandControl>>,
@@ -313,6 +315,7 @@ impl LiveVcpuTimeCallbackState {
             icount_raw,
             sim_tick_observed,
             force_vcpu_exit,
+            force_vcpu_tb_exit: None,
             idle_wake_wait,
             request_vmstop,
             selectable_vmstop: Arc::new(SelectableVmstopHandoff::new()),
@@ -350,6 +353,7 @@ impl LiveVcpuTimeCallbackState {
             pending_idle_advance: Mutex::new(None),
             network: None,
             devices: None,
+            block_outbound_ring: None,
             fingerprint: None,
             fault_command_ring: None,
             fault_commands: Mutex::new(fault_commands),
@@ -395,6 +399,35 @@ impl LiveVcpuTimeCallbackState {
         self.teardown_router
             .send(LiveRuntimeTeardownTrigger::SharedShutdown(proof))
             .map_err(|()| LiveVcpuTimeCallbackError::TeardownWorkerUnavailable)
+    }
+
+    pub(super) fn with_force_vcpu_tb_exit(
+        mut self,
+        force_vcpu_tb_exit: Option<crate::QemuForceVcpuTbExitFn>,
+    ) -> Self {
+        self.force_vcpu_tb_exit = force_vcpu_tb_exit;
+        self
+    }
+
+    /// Returns the effective host-published device-completion deadline, or zero
+    /// while any submitted block request remains unconsumed in the outbound ring.
+    ///
+    /// Checking the outbound `SLOT_BLK_IO` ring before reading the slot deadline
+    /// prevents a pipelined shorter-latency request (for example a flush
+    /// submitted behind an already-pinned write) from advancing under the
+    /// earlier request's looser deadline. The host release-stores
+    /// `device_completion_deadline_tick` during pinning before the worker
+    /// release-increments `outbound.read_index`, so acquire-loading `read_index`
+    /// before acquire-loading `device_completion_deadline_tick` observes the
+    /// tightened deadline once the ring drains.
+    pub(super) fn effective_device_completion_deadline_tick(&self) -> u64 {
+        if let Some(ring_handle) = self.block_outbound_ring.as_ref() {
+            let ring = ring_handle.get();
+            if ring.read_index() != ring.write_index() {
+                return 0;
+            }
+        }
+        PluginShmemOrdering::device_completion_deadline_tick(self.slot.get())
     }
 
     pub(super) fn attach_fault_command_ring(mut self, header: NonNull<RingHeader>) -> Self {

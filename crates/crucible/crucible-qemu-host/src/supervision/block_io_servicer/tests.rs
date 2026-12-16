@@ -661,3 +661,102 @@ fn world_bound_queue_retains_original_key_through_codec_restore_and_private_clon
         before
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn pin_next_request_completion_tightens_deadline_before_advancing_read_index() {
+    let latency = BlockLatency::new(100_000, 5_600_000, 500_000, 10_000, 0);
+    let (_file, _region_len, mut servicer) = checkpoint_fixture_with_latency(latency);
+
+    // Enqueue Request A: 4 KiB write at tick 1_000 (long latency -> d_A = 5_601_000).
+    let write_payload = BlockRequest::write(1, 0, vec![0xaa; 512])
+        .encode()
+        .unwrap_or_else(|error| panic!("encode write request: {error}"));
+    let write_frame = crucible_qemu_shmem::FrameEntry::new(1_000, 0, 1, &write_payload)
+        .unwrap_or_else(|error| panic!("build write frame: {error}"));
+    {
+        let pair = servicer
+            .region
+            .node_directed_ring_pair_mut(0, 0, SLOT_BLK_IO as u32, SLOT_BLK_IO as u32, 0)
+            .unwrap_or_else(|error| panic!("borrow block rings: {error}"));
+        pair.first
+            .header
+            .enqueue(pair.first.entries, &write_frame)
+            .unwrap_or_else(|error| panic!("enqueue write frame: {error}"));
+    }
+
+    let pin_a = servicer
+        .pin_next_request_completion()
+        .unwrap_or_else(|error| panic!("pin request A: {error}"));
+    let d_a = pin_a
+        .observed
+        .as_ref()
+        .unwrap_or_else(|| panic!("request A must be observed"))
+        .completion_icount;
+    assert_eq!(pin_a.next_completion_icount, Some(d_a));
+
+    let intake_a = servicer
+        .process_one_storage_request()
+        .unwrap_or_else(|error| panic!("process request A: {error}"));
+    assert_eq!(intake_a.processed, 1);
+
+    // Enqueue Request B: Flush at tick 1_500 (shorter latency -> d_B < d_A).
+    let flush_payload = BlockRequest::flush(2)
+        .encode()
+        .unwrap_or_else(|error| panic!("encode flush request: {error}"));
+    let flush_frame = crucible_qemu_shmem::FrameEntry::new(1_500, 0, 2, &flush_payload)
+        .unwrap_or_else(|error| panic!("build flush frame: {error}"));
+    {
+        let pair = servicer
+            .region
+            .node_directed_ring_pair_mut(0, 0, SLOT_BLK_IO as u32, SLOT_BLK_IO as u32, 0)
+            .unwrap_or_else(|error| panic!("borrow block rings for flush: {error}"));
+        assert_eq!(pair.first.header.read_index(), 1);
+        assert_eq!(pair.first.header.write_index(), 1);
+        assert_eq!(pair.node_slot.device_completion_deadline_tick(), d_a);
+        pair.first
+            .header
+            .enqueue(pair.first.entries, &flush_frame)
+            .unwrap_or_else(|error| panic!("enqueue flush frame: {error}"));
+    }
+
+    // Pinning Request B must publish min(d_A, d_B) == d_B BEFORE read_index advances.
+    let pin_b = servicer
+        .pin_next_request_completion()
+        .unwrap_or_else(|error| panic!("pin request B: {error}"));
+    let d_b = pin_b
+        .observed
+        .as_ref()
+        .unwrap_or_else(|| panic!("request B must be observed"))
+        .completion_icount;
+    assert!(
+        d_b < d_a,
+        "flush completion {d_b} must precede write completion {d_a}"
+    );
+    assert_eq!(pin_b.next_completion_icount, Some(d_b));
+    {
+        let pair = servicer
+            .region
+            .node_directed_ring_pair_mut(0, 0, SLOT_BLK_IO as u32, SLOT_BLK_IO as u32, 0)
+            .unwrap_or_else(|error| panic!("inspect rings after pin B: {error}"));
+        assert_eq!(pair.node_slot.device_completion_deadline_tick(), d_b);
+        assert_eq!(pair.first.header.read_index(), 1);
+        assert_eq!(pair.first.header.write_index(), 2);
+    }
+
+    // Processing Request B advances outbound.read_index while preserving deadline d_b.
+    let intake_b = servicer
+        .process_one_storage_request()
+        .unwrap_or_else(|error| panic!("process request B: {error}"));
+    assert_eq!(intake_b.processed, 1);
+    assert_eq!(intake_b.next_completion_icount, Some(d_b));
+    {
+        let pair = servicer
+            .region
+            .node_directed_ring_pair_mut(0, 0, SLOT_BLK_IO as u32, SLOT_BLK_IO as u32, 0)
+            .unwrap_or_else(|error| panic!("inspect rings after process B: {error}"));
+        assert_eq!(pair.node_slot.device_completion_deadline_tick(), d_b);
+        assert_eq!(pair.first.header.read_index(), 2);
+        assert_eq!(pair.first.header.write_index(), 2);
+    }
+}
