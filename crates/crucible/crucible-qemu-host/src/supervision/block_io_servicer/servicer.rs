@@ -10,6 +10,8 @@ pub struct QemuLiveBlockIoServicer {
     vm_slot: u32,
     pub(super) frames_processed: usize,
     pub(super) frames_delivered: usize,
+    node_id: Option<String>,
+    formal_sink: FormalSinkSlot,
 }
 
 impl QemuLiveBlockIoServicer {
@@ -17,6 +19,61 @@ impl QemuLiveBlockIoServicer {
     #[must_use]
     pub fn shared_device(&self) -> QemuSharedBlockDevice {
         self.device.clone()
+    }
+
+    /// Attaches a zero-perturbation formal-trace observer sink to this servicer.
+    ///
+    /// [`FormalTraceEvent::DiskOpObserved`] events are emitted lazily on
+    /// [`TraceChannel::DISK_IO`] during uncoordinated servicing passes and
+    /// never allocate, enter checkpoints, or perturb simulation state when
+    /// disabled.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the formal-trace observer sink attached to this servicer.
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.formal_sink.set(sink);
+    }
+
+    /// Sets the logical node identifier stamped on emitted formal trace events.
+    #[must_use]
+    pub fn with_node_id(mut self, node_id: impl Into<String>) -> Self {
+        self.set_node_id(node_id);
+        self
+    }
+
+    /// Replaces the logical node identifier stamped on emitted formal trace events.
+    pub fn set_node_id(&mut self, node_id: impl Into<String>) {
+        self.node_id = Some(node_id.into());
+    }
+
+    fn trace_node_id(&self) -> String {
+        self.node_id
+            .clone()
+            .unwrap_or_else(|| format!("vm-slot-{}", self.vm_slot))
+    }
+
+    fn emit_disk_op_observed(
+        &self,
+        virtual_time_ticks: u64,
+        request: &BlockRequest,
+        logical_block_bytes: u32,
+        epoch: u64,
+    ) {
+        self.formal_sink.emit(TraceChannel::DISK_IO, || {
+            let block_bytes = u64::from(logical_block_bytes.max(1));
+            FormalTraceEvent::DiskOpObserved {
+                virtual_time_ticks,
+                node_id: self.trace_node_id(),
+                op_kind: block_op_kind_name(request.op).to_owned(),
+                lba: request.offset / block_bytes,
+                len_bytes: request.count,
+                epoch,
+            }
+        });
     }
 
     /// Clones this quiescent device onto one branch-private shared-memory ring.
@@ -48,6 +105,8 @@ impl QemuLiveBlockIoServicer {
             self.world_binding.clone(),
         )?;
         continuation.restore_checkpoint(execution_binding, &checkpoint)?;
+        continuation.node_id = self.node_id.clone();
+        continuation.formal_sink = self.formal_sink.clone();
         Ok(continuation)
     }
 
@@ -178,6 +237,8 @@ impl QemuLiveBlockIoServicer {
             vm_slot,
             frames_processed: 0,
             frames_delivered: 0,
+            node_id: None,
+            formal_sink: FormalSinkSlot::none(),
         })
     }
 
@@ -282,6 +343,8 @@ impl QemuLiveBlockIoServicer {
             vm_slot: checkpoint.vm_slot,
             frames_processed: checkpoint.frames_processed,
             frames_delivered: checkpoint.frames_delivered,
+            node_id: None,
+            formal_sink: FormalSinkSlot::none(),
         })
     }
 
@@ -603,7 +666,24 @@ impl QemuLiveBlockIoServicer {
                 )?;
                 installed = true;
             }
+            let mut delivered_disk_ops = Vec::new();
             while let Some(opportunity) = self.next_storage_delivery_opportunity(now_tick)? {
+                if self.formal_sink.is_enabled(TraceChannel::DISK_IO) {
+                    let (logical_block_bytes, epoch) = {
+                        let device = self.device.lock()?;
+                        let state = device.storage_fault_state();
+                        (
+                            state.config().atomic_write_bytes,
+                            state.transport_epoch().unwrap_or(0),
+                        )
+                    };
+                    delivered_disk_ops.push((
+                        opportunity.ready_ticks,
+                        opportunity.request.clone(),
+                        logical_block_bytes,
+                        epoch,
+                    ));
+                }
                 let directive = opportunity.resolved.clone();
                 self.install_storage_delivery_directive(ResolvedBlockDeliveryDirective {
                     opportunity,
@@ -612,6 +692,9 @@ impl QemuLiveBlockIoServicer {
                 installed = true;
             }
             let delivery = self.advance_storage_to(guest_icount)?;
+            for (ticks, request, logical_block_bytes, epoch) in delivered_disk_ops {
+                self.emit_disk_op_observed(ticks, &request, logical_block_bytes, epoch);
+            }
             aggregate.absorb_delivery(delivery)?;
             if intake.processed == 0 && !installed && delivery.delivered == 0 {
                 return Ok(aggregate);
@@ -1326,6 +1409,17 @@ pub struct QemuLiveBlockIoHostWorkPin {
     pub observed: Option<QemuLiveBlockIoObservedRequest>,
     /// Earliest safe wake horizon across observed and already-computed work.
     pub next_completion_icount: Option<u64>,
+}
+
+/// Returns the canonical `snake_case` operation label for `DiskOpObserved`.
+const fn block_op_kind_name(op: BlockOp) -> &'static str {
+    match op {
+        BlockOp::Read => "read",
+        BlockOp::Write => "write",
+        BlockOp::Flush => "flush",
+        BlockOp::GetLength => "get_length",
+        BlockOp::Discard => "discard",
+    }
 }
 
 /// Builds the deterministic base-image bytes for a device of `size_bytes`.

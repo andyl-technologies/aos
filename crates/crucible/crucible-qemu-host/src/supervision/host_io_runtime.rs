@@ -613,6 +613,16 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         node_id: &str,
         sink: Option<std::sync::Arc<dyn crucible_engine::formal_trace::FormalEventSink>>,
     ) {
+        if let Some(block) = self.block.as_mut()
+            && let Ok(mut servicer) = block.servicer.lock()
+        {
+            servicer.set_node_id(node_id);
+            servicer.set_formal_sink(sink.clone());
+        }
+        if let Some(ninep) = self.ninep.as_mut() {
+            ninep.servicer.set_node_id(node_id);
+            ninep.servicer.set_formal_sink(sink.clone());
+        }
         if let Some(accelerator) = self.accelerator.as_mut() {
             accelerator.set_node_id(node_id);
             accelerator.set_formal_sink(sink);

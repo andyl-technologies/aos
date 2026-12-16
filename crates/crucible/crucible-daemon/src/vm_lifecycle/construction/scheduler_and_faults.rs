@@ -150,6 +150,7 @@ pub(super) fn wire_scheduler_and_faults(
     let block_devices = attach_storage_fault_coordinators(
         scenario,
         source,
+        config,
         assembled,
         &fault_runtime,
         &fault_evaluation_cursor,
@@ -632,6 +633,7 @@ fn build_or_restore_fault_runtime(
 fn attach_storage_fault_coordinators(
     scenario: &ScenarioDef,
     source: &ScenarioDefForm,
+    config: &ProductionVmLifecycleConfig,
     assembled: &mut AssembledNodes,
     fault_runtime: &Arc<std::sync::Mutex<ProductionFaultRuntime>>,
     fault_evaluation_cursor: &SharedProductionFaultEvaluationCursor,
@@ -671,22 +673,23 @@ fn attach_storage_fault_coordinators(
         {
             continue;
         }
+        let mut coordinator = ProductionBlockFaultCoordinator::new(
+            Arc::clone(fault_runtime),
+            Arc::clone(fault_evaluation_cursor),
+            Arc::clone(storage_fault_observations),
+            Arc::clone(&block_devices),
+            source.world().clone(),
+            node.clone(),
+            block.target.clone(),
+            source.plan().fault_signals(),
+            scenario.id(),
+        );
+        if let Some(sink) = config.formal_sink() {
+            coordinator = coordinator.with_formal_sink(Arc::clone(sink));
+        }
         assembled
             .backends
-            .install_block_fault_coordinator(
-                node,
-                Box::new(ProductionBlockFaultCoordinator::new(
-                    Arc::clone(fault_runtime),
-                    Arc::clone(fault_evaluation_cursor),
-                    Arc::clone(storage_fault_observations),
-                    Arc::clone(&block_devices),
-                    source.world().clone(),
-                    node.clone(),
-                    block.target.clone(),
-                    source.plan().fault_signals(),
-                    scenario.id(),
-                )),
-            )
+            .install_block_fault_coordinator(node, Box::new(coordinator))
             .map_err(|error| {
                 loop_factory_error(format!(
                     "attach signal-driven block coordinator to `{}`: {error}",

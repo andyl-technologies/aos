@@ -1079,6 +1079,26 @@ pub enum FormalTraceEvent {
         /// Structured JSON object payload or detail string describing the accelerator transition.
         detail: String,
     },
+
+    /// One storage fault opportunity phase was evaluated by the production block coordinator.
+    StorageOpportunityEvaluated {
+        /// Exact virtual-time coordinate of the evaluated storage opportunity in ticks.
+        virtual_ticks: u64,
+        /// Raw guest retired-instruction snapshot observed before clamping.
+        guest_icount_snapshot: u64,
+        /// In-band submission icount stamped on the block request frame.
+        request_icount: u64,
+        /// Effective settlement icount used by the coordinator (`>= request_icount`).
+        effective_icount: u64,
+        /// Monotonic same-coordinate evaluation sequence assigned by the fault cursor.
+        same_coordinate_sequence: u64,
+        /// Adapter-owned monotonic block request sequence number.
+        request_sequence: u64,
+        /// Canonical storage fault phase label (`"admit"`, `"queue"`, `"resolve"`, `"persist"`, `"deliver"`).
+        phase: String,
+        /// Lowercase hex content-hash identifier of the evaluated [`FaultOpportunity`](crate::model::FaultOpportunity).
+        opportunity_id: String,
+    },
 }
 
 impl FormalTraceEvent {
@@ -1123,7 +1143,8 @@ impl FormalTraceEvent {
             | Self::FaultEngineVmStateEvent { .. }
             | Self::ClockModelTransition { .. }
             | Self::CpuFaultSliceTransition { .. }
-            | Self::AcceleratorTransition { .. } => TraceChannel::FAULT_SIGNAL,
+            | Self::AcceleratorTransition { .. }
+            | Self::StorageOpportunityEvaluated { .. } => TraceChannel::FAULT_SIGNAL,
             Self::TriggerAssertionTransition { .. }
             | Self::EventuallyObligationTransition { .. } => TraceChannel::TRIGGERS,
             Self::SearchGraphFrontierEvent { .. } => TraceChannel::SEARCH_GRAPH,
@@ -1192,6 +1213,7 @@ impl FormalTraceEvent {
             Self::ClockModelTransition { .. } => "clock_model_transition",
             Self::CpuFaultSliceTransition { .. } => "cpu_fault_slice_transition",
             Self::AcceleratorTransition { .. } => "accelerator_transition",
+            Self::StorageOpportunityEvaluated { .. } => "storage_opportunity_evaluated",
         }
     }
 }
@@ -2908,6 +2930,59 @@ mod tests {
             let decoded: FormalTraceEvent = serde_json::from_str(line)?;
             assert_eq!(&decoded, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn storage_opportunity_evaluated_event_roundtrips_and_respects_masks() -> TestResult {
+        let cases = [
+            FormalTraceEvent::StorageOpportunityEvaluated {
+                virtual_ticks: 100,
+                guest_icount_snapshot: 80,
+                request_icount: 100,
+                effective_icount: 100,
+                same_coordinate_sequence: 0,
+                request_sequence: 0,
+                phase: String::from("admit"),
+                opportunity_id: String::from("0123456789abcdef"),
+            },
+            FormalTraceEvent::StorageOpportunityEvaluated {
+                virtual_ticks: 100,
+                guest_icount_snapshot: 80,
+                request_icount: 100,
+                effective_icount: 100,
+                same_coordinate_sequence: 3,
+                request_sequence: 0,
+                phase: String::from("deliver"),
+                opportunity_id: String::from("fedcba9876543210"),
+            },
+        ];
+
+        let fault_sink = VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask());
+        let disk_sink = VecFormalEventSink::new(TraceChannel::DISK_IO.mask());
+        let workload_storage_sink = VecFormalEventSink::from_profile(TraceProfile::WorkloadStorage);
+
+        for event in &cases {
+            assert_eq!(event.channel(), TraceChannel::FAULT_SIGNAL);
+            assert_eq!(event.kind_name(), "storage_opportunity_evaluated");
+
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some("storage_opportunity_evaluated")
+            );
+            let line = serde_json::to_string(event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&line)?;
+            assert_eq!(&decoded, event);
+
+            fault_sink.record(event.clone());
+            disk_sink.record(event.clone());
+            workload_storage_sink.record(event.clone());
+        }
+
+        assert_eq!(fault_sink.len(), 2);
+        assert!(disk_sink.is_empty());
+        assert_eq!(workload_storage_sink.len(), 2);
         Ok(())
     }
 }

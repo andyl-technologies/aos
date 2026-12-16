@@ -16,6 +16,9 @@ Provides:
   accepting abstract `"op"` commands and live `FormalTraceEvent` records:
   - `"kind": "fault_binding_2pc_transition"` `{ binding_id, phase, effect_count, poisoned }`
   - `"kind": "fault_mirror_action_synced"` `{ sink_id, action_seq, mirrored }`
+  - `"kind": "storage_opportunity_evaluated"` `{ virtual_ticks, guest_icount_snapshot,
+    request_icount, effective_icount, same_coordinate_sequence, request_sequence,
+    phase, opportunity_id }`
 -/
 
 open Lean
@@ -176,6 +179,96 @@ private def replayStateJson (s : Crucible.Engine.FaultSignal.ReplayMode.State) :
      ("accepted_actions", Json.num s.acceptedActions),
      ("divergent_accepted", Json.num s.divergentAccepted)]
 
+/-! ## Storage opportunity ordering checker -/
+
+private structure StorageRequestProgress where
+  requestSequence : Nat
+  admitTick : Nat
+  maxPhaseRank : Nat
+  deriving DecidableEq, Repr, BEq
+
+private structure StorageOpportunityState where
+  requests : List StorageRequestProgress := []
+  checkedCount : Nat := 0
+  deriving DecidableEq, Repr, BEq
+
+private def storagePhaseRank? : String → Option Nat
+  | "admit" => some 0
+  | "queue" => some 1
+  | "resolve" => some 2
+  | "persist" => some 3
+  | "deliver" => some 4
+  | _ => none
+
+private def upsertStorageRequest (entry : StorageRequestProgress) :
+    List StorageRequestProgress → List StorageRequestProgress
+  | [] => [entry]
+  | cur :: rest =>
+    if cur.requestSequence == entry.requestSequence then
+      entry :: rest
+    else
+      cur :: upsertStorageRequest entry rest
+
+private def stepStorageOpportunity (st : StorageOpportunityState) (ev : Json) :
+    Except String (Bool × Option String × StorageOpportunityState) := do
+  let virtualTicks ← field Nat ev "virtual_ticks"
+  let _guestIcountSnapshot ← field Nat ev "guest_icount_snapshot"
+  let requestIcount ← field Nat ev "request_icount"
+  let effectiveIcount ← field Nat ev "effective_icount"
+  let _sameCoordinateSeq ← field Nat ev "same_coordinate_sequence"
+  let requestSeq ← field Nat ev "request_sequence"
+  let phase ← field String ev "phase"
+  let opportunityId ← field String ev "opportunity_id"
+  let some phaseRank := storagePhaseRank? phase
+    | return (false, some s!"unknown_storage_phase:{phase}", st)
+  if opportunityId.isEmpty then
+    return (false, some "empty_opportunity_id", st)
+  if effectiveIcount < requestIcount then
+    return (false, some "effective_icount_below_request_icount", st)
+  if virtualTicks < requestIcount then
+    return (false, some "opportunity_before_request_icount", st)
+  if virtualTicks > effectiveIcount then
+    return (false, some "opportunity_beyond_effective_icount", st)
+  let existing? := st.requests.find? (fun r => r.requestSequence == requestSeq)
+  if phase == "admit" then
+    if virtualTicks != requestIcount then
+      return (false, some "admit_tick_mismatch", st)
+    match existing? with
+    | some prev =>
+      if prev.maxPhaseRank > 0 then
+        return (false, some "storage_phase_out_of_order", st)
+      if prev.admitTick != requestIcount then
+        return (false, some "request_icount_mismatch", st)
+      return (true, none, { st with checkedCount := st.checkedCount + 1 })
+    | none =>
+      let entry : StorageRequestProgress :=
+        { requestSequence := requestSeq, admitTick := requestIcount, maxPhaseRank := 0 }
+      let nextReqs := upsertStorageRequest entry st.requests
+      return (true, none, { requests := nextReqs, checkedCount := st.checkedCount + 1 })
+  else
+    let some prev := existing?
+      | return (false, some "storage_phase_without_admit", st)
+    if prev.admitTick != requestIcount then
+      return (false, some "request_icount_mismatch", st)
+    if phaseRank < prev.maxPhaseRank then
+      return (false, some "storage_phase_out_of_order", st)
+    let interleaved :=
+      phaseRank >= 2 &&
+      virtualTicks <= requestIcount &&
+      st.requests.any (fun other =>
+        other.requestSequence > requestSeq && other.admitTick >= virtualTicks)
+    if interleaved then
+      return (false, some "equal_tick_settlement_interleaved", st)
+    let updated : StorageRequestProgress :=
+      { prev with maxPhaseRank := max prev.maxPhaseRank phaseRank }
+    let nextReqs := upsertStorageRequest updated st.requests
+    return (true, none, { requests := nextReqs, checkedCount := st.checkedCount + 1 })
+
+private def storageOpportunityStateJson (st : StorageOpportunityState) : Json :=
+  Json.mkObj
+    [("tracked_requests", Json.num st.requests.length),
+     ("checked_opportunities", Json.num st.checkedCount)]
+
 /-! ## Unified `"fault-signal"` vector command -/
 
 /-- Vector command runner for `"fault-signal"`. -/
@@ -242,6 +335,22 @@ def run (input : Json) : Except String Json := do
       [("mode", Json.str "replay_mode"),
        ("steps", listJson vJson verdicts),
        ("state", replayStateJson finalState)]
+  | "storage_opportunity" =>
+    let steps := items input "steps"
+    let mut st : StorageOpportunityState := {}
+    let mut verdicts : Array Json := #[]
+    for step in steps do
+      let (accepted, reason?, nextSt) ← stepStorageOpportunity st step
+      st := nextSt
+      let verdict :=
+        match reason? with
+        | none => Json.mkObj [("accepted", Json.bool accepted)]
+        | some r => Json.mkObj [("accepted", Json.bool accepted), ("reason", Json.str r)]
+      verdicts := verdicts.push verdict
+    return Json.mkObj
+      [("mode", Json.str "storage_opportunity"),
+       ("steps", Json.arr verdicts),
+       ("state", storageOpportunityStateJson st)]
   | other => .error s!"unknown fault-signal vector mode '{other}'"
 
 /-- Vector commands exported by `Reference.FaultSignal`. -/
@@ -257,6 +366,7 @@ private structure LiveFaultState where
   sinks : List (String × Crucible.Engine.FaultSignal.MirroredSink.State)
   defaultBinding : Crucible.Engine.FaultSignal.Binding2PC.State
   defaultSink : Crucible.Engine.FaultSignal.MirroredSink.State
+  storageOpportunities : StorageOpportunityState
 
 private def LiveFaultState.init (cfg : Json) : LiveFaultState where
   b2pcRules :=
@@ -268,6 +378,7 @@ private def LiveFaultState.init (cfg : Json) : LiveFaultState where
   sinks := []
   defaultBinding := Crucible.Engine.FaultSignal.Binding2PC.State.init
   defaultSink := Crucible.Engine.FaultSignal.MirroredSink.State.init
+  storageOpportunities := {}
 
 private def setAssoc {α : Type} (key : String) (val : α) : List (String × α) → List (String × α)
   | [] => [(key, val)]
@@ -278,7 +389,9 @@ private def LiveFaultState.toJson (s : LiveFaultState) : Json :=
     [("default_binding", b2pcStateJson s.defaultBinding),
      ("default_sink", mirrorStateJson s.defaultSink),
      ("tracked_bindings", Json.num s.bindings.length),
-     ("tracked_sinks", Json.num s.sinks.length)]
+     ("tracked_sinks", Json.num s.sinks.length),
+     ("tracked_storage_requests", Json.num s.storageOpportunities.requests.length),
+     ("checked_storage_opportunities", Json.num s.storageOpportunities.checkedCount)]
 
 private def stepLiveFaultEvent (s : LiveFaultState) (ev : Json) :
     Except String (Bool × Option String × LiveFaultState) := do
@@ -340,6 +453,9 @@ private def stepLiveFaultEvent (s : LiveFaultState) (ev : Json) :
       | (none, committed) =>
         let nextSinks := setAssoc sinkId committed s.sinks
         return (true, none, { s with sinks := nextSinks, defaultSink := committed })
+  | "storage_opportunity_evaluated" =>
+    let (accepted, reason?, nextStorage) ← stepStorageOpportunity s.storageOpportunities ev
+    return (accepted, reason?, { s with storageOpportunities := nextStorage })
   | other =>
     if Reference.Protocol.faultSignalSiblingKinds.contains other then
       return (true, none, s)
