@@ -901,6 +901,18 @@ pub struct PuctScore {
 }
 
 impl PuctScore {
+    /// Returns a zero-valued score with every component set to `0`.
+    #[must_use]
+    pub const fn zero() -> Self {
+        Self {
+            mean_reward_micros: 0,
+            exploration_bonus_micros: 0,
+            novelty_bonus_micros: 0,
+            fairness_bonus_micros: 0,
+            total_micros: 0,
+        }
+    }
+
     /// Derives the deterministic score for one authenticated edge.
     ///
     /// Divisions of nonnegative terms round down, and the signed reward mean

@@ -19,6 +19,8 @@ pub(super) struct DefaultRunAcceptedObservation {
     pub(super) virtual_time_ticks: u64,
     pub(super) evidence: QemuAttemptExecutionEvidenceSnapshot,
     pub(super) supplemental_finding: Option<GuardedCampaignSupplementalFinding>,
+    pub(super) formal_guidance: Option<crucible_campaign::OracleGuidance>,
+    pub(super) formal_oracle_violations: Vec<crucible_session::FormalOracleViolation>,
 }
 
 pub(super) struct DefaultRunPendingSavepointCapture {
@@ -54,18 +56,17 @@ pub(super) struct DefaultRunContext<'a, S> {
     pub(super) scenario_content: crucible_campaign::ScenarioArtifactId,
     pub(super) executor_store: &'a CampaignExecutorStore,
     pub(super) supplemental_finding_oracle: Option<&'a dyn GuardedCampaignFindingOracle>,
+    pub(super) formal_oracle: Option<&'a dyn GuardedCampaignFormalOracleEvaluator>,
+    pub(super) formal_planner: Option<SharedFormalGuidedPlanner>,
 }
 
-fn evaluate_supplemental_finding<S, E>(
+fn decode_observation_configuration<S, E>(
     context: &DefaultRunContext<'_, S>,
     observation: &Observation,
-) -> Result<Option<GuardedCampaignSupplementalFinding>, GuardedDefaultCampaignRunError<E>>
+) -> Result<Configuration, GuardedDefaultCampaignRunError<E>>
 where
     E: Error + 'static,
 {
-    let Some(oracle) = context.supplemental_finding_oracle else {
-        return Ok(None);
-    };
     let child = context
         .repository
         .load_configuration_artifact(observation.child_content())
@@ -84,6 +85,37 @@ where
     if configuration.id().bytes != observation.child().as_hash().as_bytes() {
         return Err(GuardedDefaultCampaignInvariantError::ObservationConfigurationMismatch.into());
     }
+    Ok(configuration)
+}
+
+fn evaluate_formal_oracle_for_observation<S, E>(
+    context: &DefaultRunContext<'_, S>,
+    observation: &Observation,
+    quantum_index: u64,
+) -> Result<GuardedCampaignFormalOracleOutcome, GuardedDefaultCampaignRunError<E>>
+where
+    E: Error + 'static,
+{
+    let Some(oracle) = context.formal_oracle else {
+        return Ok(GuardedCampaignFormalOracleOutcome::default());
+    };
+    let configuration = decode_observation_configuration(context, observation)?;
+    oracle
+        .evaluate_attempt(&configuration, quantum_index)
+        .map_err(GuardedDefaultCampaignRunError::FormalOracle)
+}
+
+fn evaluate_supplemental_finding<S, E>(
+    context: &DefaultRunContext<'_, S>,
+    observation: &Observation,
+) -> Result<Option<GuardedCampaignSupplementalFinding>, GuardedDefaultCampaignRunError<E>>
+where
+    E: Error + 'static,
+{
+    let Some(oracle) = context.supplemental_finding_oracle else {
+        return Ok(None);
+    };
+    let configuration = decode_observation_configuration(context, observation)?;
     let evaluation = oracle
         .evaluate(&configuration)
         .map_err(GuardedDefaultCampaignRunError::SupplementalFinding)?;
@@ -135,6 +167,9 @@ where
     let mut pending_capture: Option<DefaultRunPendingSavepointCapture> = None;
     let mut resume_progress = resume_source.map(|_| DefaultRunResumeProgress::AwaitingSource);
     let mut objective_evaluation_cursor = None;
+    if let Some(oracle) = context.formal_oracle {
+        oracle.clear_trace_sink();
+    }
     for supervisor_iteration in 0..DEFAULT_RUN_MAX_SUPERVISOR_STEPS {
         if crate::publish_next_objective_evaluation(
             context.repository,
@@ -144,6 +179,11 @@ where
         .map_err(GuardedDefaultCampaignRunError::Objective)?
         {
             continue;
+        }
+        if pending_capture.is_none()
+            && let Some(oracle) = context.formal_oracle
+        {
+            oracle.clear_trace_sink();
         }
         let supervisor_result = supervisor.step();
         let outcome = supervisor_result
@@ -431,11 +471,31 @@ where
             .map_err(GuardedDefaultCampaignRunError::Repository)?;
         let supplemental_finding = evaluate_supplemental_finding(&context, &observation)?;
         let has_supplemental_finding = supplemental_finding.is_some();
+        let formal_outcome = evaluate_formal_oracle_for_observation(
+            &context,
+            &observation,
+            execution_boundary.quanta(),
+        )?;
+        let has_formal_oracle_finding = !formal_outcome.violations.is_empty()
+            && context.formal_oracle.is_some_and(|oracle| {
+                matches!(
+                    oracle.mode(),
+                    crucible_session::FormalOracleMode::FailClosed
+                        | crucible_session::FormalOracleMode::Break
+                )
+            });
+        let formal_branch_guidance = formal_outcome
+            .guidance
+            .as_ref()
+            .zip(context.formal_planner.as_ref())
+            .map(|(guidance, planner)| planner.record_observation_guidance(guidance));
         observations.push(DefaultRunAcceptedObservation {
             id: observation_id,
             virtual_time_ticks,
             evidence: execution_boundary.clone(),
             supplemental_finding,
+            formal_guidance: formal_outcome.guidance,
+            formal_oracle_violations: formal_outcome.violations,
         });
         if collect_watch_frames {
             watch_frames.push(campaign_watch_frame(
@@ -571,6 +631,7 @@ where
         if let Some(exploration) = context.exploration
             && exploration.stop_on_finding()
             && (has_supplemental_finding
+                || has_formal_oracle_finding
                 || observation_has_finding(context.repository, &observation)?)
         {
             let final_snapshot = complete_default_campaign(
@@ -602,6 +663,13 @@ where
         }
         if observation.stop().reached_next_choice() && !resume_final_stop_reached {
             if let Some(exploration) = context.exploration {
+                if formal_branch_guidance
+                    .as_ref()
+                    .is_some_and(|(_, decision)| decision.is_pruned())
+                {
+                    planner_no_work_snapshot = None;
+                    continue;
+                }
                 let all_candidates = context
                     .all_candidates
                     .ok_or(GuardedDefaultCampaignInvariantError::MissingChoice)?;
@@ -619,6 +687,15 @@ where
                             request: branch,
                             exhausts_domain,
                         } => {
+                            if let (Some((bp_guidance, _)), Some(planner)) = (
+                                formal_branch_guidance.as_ref(),
+                                context.formal_planner.as_ref(),
+                            ) {
+                                planner.register_branch_point_guidance(
+                                    branch.branch_point(),
+                                    bp_guidance.clone(),
+                                );
+                            }
                             let submission = SubmitCampaignBranchRequest::new(
                                 context.principal.clone(),
                                 context.campaign.clone(),

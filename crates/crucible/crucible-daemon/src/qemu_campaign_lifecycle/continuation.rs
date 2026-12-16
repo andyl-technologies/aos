@@ -699,15 +699,41 @@ where
         } else {
             Ok(None)
         };
-        let cleanup = lifecycle.shutdown();
+        let promotion_configuration = match &driven {
+            Ok(QemuFreshRunnerResult::Observation(pending))
+                if captured_trace.is_ok()
+                    && !context.cancellation().is_canceled()
+                    && lifecycle.exact_checkpoint_ready().unwrap_or(false) =>
+            {
+                self.driver.promotable_decision_point(pending).cloned()
+            }
+            _ => None,
+        };
+        let (promoted, cleanup) = if let Some(decision_config) = promotion_configuration {
+            match self.lifecycles.try_promote_decision_point(
+                lifecycle,
+                input,
+                context,
+                &decision_config,
+            ) {
+                Ok(QemuDecisionPointPromotion::Promoted) => (true, Ok(Vec::new())),
+                Ok(QemuDecisionPointPromotion::Declined(mut lifecycle)) => {
+                    (false, lifecycle.shutdown())
+                }
+                Err(error) => (false, Err(error)),
+            }
+        } else {
+            (false, lifecycle.shutdown())
+        };
         crate::crucible_execution::record_execution_phase_diagnostic(
             "shutdown-return",
             format_args!(
-                "basis={:?} canceled={} driven_ok={} shutdown_ok={}",
+                "basis={:?} canceled={} driven_ok={} shutdown_ok={} promoted={}",
                 context.runtime_basis(),
                 context.cancellation().is_canceled(),
                 driven.is_ok(),
-                cleanup.is_ok()
+                cleanup.is_ok(),
+                promoted
             ),
         );
         if cleanup.is_ok()
@@ -724,23 +750,40 @@ where
 
         let (pending, final_events) = match (driven, cleanup) {
             (Ok(pending), Ok(events)) => (pending, events),
-            (Err(failure), Ok(_events)) => return Err(failure),
+            (Err(failure), Ok(_events)) => {
+                if promoted {
+                    self.lifecycles.quarantine_promoted_decision_point();
+                }
+                return Err(failure);
+            }
             (Ok(_pending), Err(cleanup)) => {
+                if promoted {
+                    self.lifecycles.quarantine_promoted_decision_point();
+                }
                 return Err(AttemptWorkerFailure::Terminal(
                     QemuFreshExecutionRunnerError::Cleanup(cleanup),
                 ));
             }
             (Err(failure), Err(cleanup)) => {
+                if promoted {
+                    self.lifecycles.quarantine_promoted_decision_point();
+                }
                 return Err(AttemptWorkerFailure::Terminal(
                     cleanup_after_fresh_runner_failure(failure, cleanup),
                 ));
             }
         };
-        let resolved_effect_trace = captured_trace.map_err(|error| {
-            AttemptWorkerFailure::Terminal(
-                QemuFreshExecutionRunnerError::ResolvedEffectTraceCapture(error),
-            )
-        })?;
+        let resolved_effect_trace = match captured_trace {
+            Ok(trace) => trace,
+            Err(error) => {
+                if promoted {
+                    self.lifecycles.quarantine_promoted_decision_point();
+                }
+                return Err(AttemptWorkerFailure::Terminal(
+                    QemuFreshExecutionRunnerError::ResolvedEffectTraceCapture(error),
+                ));
+            }
+        };
         let product = match pending {
             QemuFreshRunnerResult::Observation(pending) => {
                 crate::crucible_execution::record_execution_phase_diagnostic(
@@ -764,16 +807,46 @@ where
                         sealed.is_ok()
                     ),
                 );
-                sealed.map_err(map_fresh_driver_failure)?
+                match sealed {
+                    Ok(product) => product,
+                    Err(failure) => {
+                        if promoted {
+                            self.lifecycles.quarantine_promoted_decision_point();
+                        }
+                        return Err(map_fresh_driver_failure(failure));
+                    }
+                }
             }
             QemuFreshRunnerResult::Checkpoint(checkpoint) => {
                 AttemptExecutionProduct::exact_checkpoint(checkpoint)
             }
         };
+        if promoted {
+            self.pending_promotion = true;
+        }
         Ok(CrucibleExecutionOutcome::new(
             product,
             CrucibleMaterializationTier::ThinReplay,
         ))
+    }
+
+    fn reconcile_execution(
+        &mut self,
+        disposition: crate::AttemptExecutionDisposition,
+    ) -> Result<crate::AttemptExecutionReconciliationStep, AttemptWorkerFailure<Self::Error>> {
+        if self.pending_promotion {
+            self.pending_promotion = false;
+            self.lifecycles
+                .reconcile_promoted_decision_point(disposition);
+        }
+        Ok(crate::AttemptExecutionReconciliationStep::Complete)
+    }
+
+    fn quarantine_pending_execution(&mut self) {
+        if self.pending_promotion {
+            self.pending_promotion = false;
+            self.lifecycles.quarantine_promoted_decision_point();
+        }
     }
 }
 

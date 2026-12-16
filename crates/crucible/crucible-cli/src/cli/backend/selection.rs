@@ -236,6 +236,7 @@ fn plan_backend_selection_unconditional_with_discovery(
             Commands::Run(args) => args.formal_oracle.reject_for_remote_daemon("run")?,
             Commands::Debug(args) => args.formal_oracle.reject_for_remote_daemon("debug")?,
             Commands::Replay(args) => args.formal_oracle.reject_for_remote_daemon("replay")?,
+            Commands::Search(args) => args.formal_oracle.reject_for_remote_daemon("search")?,
             _ => {}
         }
         let daemon_security = daemon_mutual_tls_paths(cli)?;

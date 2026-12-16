@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::planner_service::*;
 use crate::{
-    AdversarialSeed, BranchEdgeId, CampaignLineage, CampaignPolicyId, CampaignViewId,
-    GuidanceEvidence, GuidedBranchCandidate, GuidedBranchRanker, GuidedRankingConfig,
-    OracleGuidance, PlannerEngineId, SemanticCoverageObservation, SemanticCoverageTracker,
+    AdversarialSeed, BranchEdgeId, BranchPointId, CampaignLineage, CampaignPolicyId,
+    CampaignViewId, GuidanceEvidence, GuidedBranchCandidate, GuidedBranchRanker,
+    GuidedRankingConfig, OracleGuidance, PlannerEngineId, SemanticCoverageObservation,
+    SemanticCoverageTracker, SemanticDedupDecision,
 };
 
 use super::{ENGINE_NAME, ENGINE_PROTOCOL_VERSION, POLICY_ARTIFACT_ABI_VERSION};
@@ -17,6 +18,10 @@ const PUCT_STATE_FORMAT: &str = "canonical-frontier-puct-planner";
 const PUCT_STATE_FORMAT_VERSION: u32 = 2;
 const PUCT_STATE_SCHEMA_VERSION: u32 = 2;
 const PUCT_POLICY_DEPENDENCY_LOCK_BYTES: &[u8] = b"crucible-canonical-frontier-planner.v6";
+
+const FORMAL_GUIDED_PUCT_ENGINE_NAME: &str = "crucible-formal-guided-puct";
+const FORMAL_GUIDED_PUCT_IMPLEMENTATION_VERSION: u32 = 1;
+const FORMAL_GUIDED_PUCT_DEPENDENCY_LOCK_BYTES: &[u8] = b"crucible-formal-guided-puct-planner.v1";
 
 /// Complete deterministic repository basis for the PUCT-ranked planner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -505,11 +510,60 @@ impl Canonical for PuctCarriedCandidate {
     }
 }
 
+/// Formal-oracle guidance recorded at a parent observation before its child
+/// branch edges are expanded.
+///
+/// Capturing `prior_abstract_visits` and `is_novel_semantic_transition` at the
+/// moment the parent observation completes ensures that the first visit to a
+/// novel cliff state is not penalized as a revisit when its own children are
+/// ranked, while subsequent observations collapsing to the same
+/// `abstract_state_key` carry a strictly positive revisit count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchPointGuidance {
+    /// Latest [`OracleGuidance`] snapshot emitted for the parent observation.
+    pub guidance: OracleGuidance,
+    /// Number of prior visits to `guidance.abstract_state_key` recorded before
+    /// the parent observation was added to [`SemanticCoverageTracker`].
+    pub prior_abstract_visits: u64,
+    /// Whether `(guidance.abstract_state_key, guidance.transition_kind)` was
+    /// novel when the parent observation was recorded.
+    pub is_novel_semantic_transition: bool,
+}
+
+/// Complete deterministic repository basis for [`FormalGuidedPuctPlanner`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormalGuidedPuctPlannerBasis {
+    engine: PlannerEngine,
+    artifact: PolicyArtifact,
+    initial_state: PlannerState,
+}
+
+impl FormalGuidedPuctPlannerBasis {
+    /// Returns the formal-guided PUCT engine descriptor.
+    #[must_use]
+    pub const fn engine(&self) -> &PlannerEngine {
+        &self.engine
+    }
+
+    /// Returns the formal-guided PUCT policy-artifact descriptor.
+    #[must_use]
+    pub const fn artifact(&self) -> &PolicyArtifact {
+        &self.artifact
+    }
+
+    /// Returns the empty portable planner state bound to this engine.
+    #[must_use]
+    pub const fn initial_state(&self) -> &PlannerState {
+        &self.initial_state
+    }
+}
+
 /// Pure PUCT planner augmented with deterministic Lean formal-oracle guidance,
 /// semantic coverage tracking, soft/hard abstract deduplication, and
 /// adversarial seed prioritization.
 ///
-/// When no oracle guidance or adversarial seeds are registered, [`PurePlannerEngine::plan`]
+/// When operating with the [`CanonicalPuctPlanner`] descriptor and no oracle
+/// guidance or adversarial seeds are registered, [`PurePlannerEngine::plan`]
 /// delegates directly to [`CanonicalPuctPlanner`] so unguided runs remain
 /// bit-identical.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -517,10 +571,86 @@ pub struct FormalGuidedPuctPlanner {
     ranker: GuidedBranchRanker,
     coverage: SemanticCoverageTracker,
     guidance_by_edge: BTreeMap<BranchEdgeId, OracleGuidance>,
+    guidance_by_branch_point: BTreeMap<BranchPointId, BranchPointGuidance>,
     adversarial_seeds: Vec<AdversarialSeed>,
 }
 
 impl FormalGuidedPuctPlanner {
+    /// Builds the formal-guided PUCT engine descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] if the descriptor unexpectedly violates
+    /// the planner-engine grammar.
+    pub fn descriptor() -> Result<PlannerEngine, CampaignCodecError> {
+        PlannerEngine::new(
+            FORMAL_GUIDED_PUCT_ENGINE_NAME,
+            FORMAL_GUIDED_PUCT_IMPLEMENTATION_VERSION,
+            ENGINE_PROTOCOL_VERSION,
+            BTreeSet::from([
+                CANONICAL_FRONTIER_OFFERS_CAPABILITY.to_owned(),
+                CANONICAL_FRONTIER_PUCT_CAPABILITY.to_owned(),
+                CANONICAL_FRONTIER_BUDGET_CAPABILITY.to_owned(),
+                CANONICAL_FRONTIER_REQUEST_BUDGET_CAPABILITY.to_owned(),
+            ]),
+        )
+    }
+
+    /// Returns whether `engine` matches the formal-guided PUCT descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] if the fixed descriptor cannot be built.
+    pub fn supports_descriptor(engine: &PlannerEngine) -> Result<bool, CampaignCodecError> {
+        Ok(engine == &Self::descriptor()?)
+    }
+
+    /// Builds the empty portable state for [`Self::descriptor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] if descriptor identity or state encoding
+    /// fails.
+    pub fn initial_state() -> Result<PlannerState, CampaignCodecError> {
+        let engine = Self::descriptor()?;
+        CanonicalPuctPlanner::encode_state(engine.id()?, &CanonicalPuctPlannerState::empty())
+    }
+
+    /// Builds the repository basis for [`FormalGuidedPuctPlanner`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] if the descriptor, artifact, or initial
+    /// state violates its canonical contract.
+    pub fn basis() -> Result<FormalGuidedPuctPlannerBasis, CampaignCodecError> {
+        let engine = Self::descriptor()?;
+        let engine_id = engine.id()?;
+        let artifact = PolicyArtifact::new(
+            engine_id,
+            POLICY_ARTIFACT_ABI_VERSION,
+            Self::dependency_lock_id(),
+            BTreeSet::new(),
+            BTreeMap::new(),
+        )?;
+        Ok(FormalGuidedPuctPlannerBasis {
+            engine,
+            artifact,
+            initial_state: Self::initial_state()?,
+        })
+    }
+
+    pub(crate) fn dependency_lock_id() -> ContentId {
+        ContentId::for_bytes(
+            crucible_store::content_store::ObjectKind::Trace,
+            1,
+            FORMAL_GUIDED_PUCT_DEPENDENCY_LOCK_BYTES,
+        )
+    }
+
+    pub(crate) const fn dependency_lock_bytes() -> &'static [u8] {
+        FORMAL_GUIDED_PUCT_DEPENDENCY_LOCK_BYTES
+    }
+
     /// Creates a guided PUCT planner with the supplied integer ranking and
     /// deduplication configuration.
     #[must_use]
@@ -529,6 +659,7 @@ impl FormalGuidedPuctPlanner {
             ranker: GuidedBranchRanker::new(config),
             coverage: SemanticCoverageTracker::new(),
             guidance_by_edge: BTreeMap::new(),
+            guidance_by_branch_point: BTreeMap::new(),
             adversarial_seeds: Vec::new(),
         }
     }
@@ -576,6 +707,41 @@ impl FormalGuidedPuctPlanner {
         self.guidance_by_edge.insert(edge, guidance);
     }
 
+    /// Records `guidance` from one completed observation into
+    /// [`SemanticCoverageTracker`] and returns both the snapshot-frozen
+    /// [`BranchPointGuidance`] for its child branch points and the active
+    /// [`SemanticDedupDecision`].
+    pub fn record_observation_guidance(
+        &mut self,
+        guidance: &OracleGuidance,
+    ) -> (BranchPointGuidance, SemanticDedupDecision) {
+        let prior_abstract_visits = self.coverage.state_visits(&guidance.abstract_state_key);
+        let is_novel_semantic_transition = self.coverage.is_novel_transition(guidance);
+        let decision = self
+            .ranker
+            .config()
+            .dedup
+            .evaluate(&guidance.abstract_state_key, prior_abstract_visits);
+        let _ = self.coverage.observe(guidance);
+        let snapshot = BranchPointGuidance {
+            guidance: guidance.clone(),
+            prior_abstract_visits,
+            is_novel_semantic_transition,
+        };
+        (snapshot, decision)
+    }
+
+    /// Associates parent-observation [`BranchPointGuidance`] with `branch_point`
+    /// so child offers expanded from that parent inherit its margin urgency,
+    /// fork interest, and deduplication revisit count.
+    pub fn register_branch_point_guidance(
+        &mut self,
+        branch_point: BranchPointId,
+        guidance: BranchPointGuidance,
+    ) {
+        self.guidance_by_branch_point.insert(branch_point, guidance);
+    }
+
     /// Returns the active deterministic [`GuidedBranchRanker`].
     #[must_use]
     pub const fn ranker(&self) -> &GuidedBranchRanker {
@@ -594,6 +760,12 @@ impl FormalGuidedPuctPlanner {
         &self.guidance_by_edge
     }
 
+    /// Returns the per-branch-point [`BranchPointGuidance`] table.
+    #[must_use]
+    pub const fn guidance_by_branch_point(&self) -> &BTreeMap<BranchPointId, BranchPointGuidance> {
+        &self.guidance_by_branch_point
+    }
+
     /// Returns the active oracle-exported [`AdversarialSeed`] slice.
     #[must_use]
     pub fn adversarial_seeds(&self) -> &[AdversarialSeed] {
@@ -605,21 +777,42 @@ impl FormalGuidedPuctPlanner {
         guidance: &crate::PlannerCandidateGuidance,
         score: crate::PuctScore,
     ) -> GuidedBranchCandidate {
-        let oracle_guidance = self.guidance_by_edge.get(&guidance.edge());
-        let (prior_abstract_visits, is_novel_semantic_transition) = match oracle_guidance {
-            Some(entry) => (
-                self.coverage.state_visits(&entry.abstract_state_key),
-                self.coverage.is_novel_transition(entry),
-            ),
-            None => (0, false),
-        };
+        if let Some(edge_guidance) = self.guidance_by_edge.get(&guidance.edge()) {
+            let prior_abstract_visits = self
+                .coverage
+                .state_visits(&edge_guidance.abstract_state_key);
+            let is_novel_semantic_transition = self.coverage.is_novel_transition(edge_guidance);
+            return GuidedBranchCandidate {
+                configuration_id: ConfigurationId::from_hash(guidance.edge().as_hash()),
+                branch_label: candidates::guided_candidate_label(guidance),
+                puct: score,
+                guidance: Some(edge_guidance.clone()),
+                prior_abstract_visits,
+                is_novel_semantic_transition,
+                explicit_seed_id: None,
+            };
+        }
+        if let Some(branch_point_guidance) = self
+            .guidance_by_branch_point
+            .get(&guidance.position().branch_point())
+        {
+            return GuidedBranchCandidate {
+                configuration_id: ConfigurationId::from_hash(guidance.edge().as_hash()),
+                branch_label: candidates::guided_candidate_label(guidance),
+                puct: score,
+                guidance: Some(branch_point_guidance.guidance.clone()),
+                prior_abstract_visits: branch_point_guidance.prior_abstract_visits,
+                is_novel_semantic_transition: branch_point_guidance.is_novel_semantic_transition,
+                explicit_seed_id: None,
+            };
+        }
         GuidedBranchCandidate {
             configuration_id: ConfigurationId::from_hash(guidance.edge().as_hash()),
             branch_label: candidates::guided_candidate_label(guidance),
             puct: score,
-            guidance: oracle_guidance.cloned(),
-            prior_abstract_visits,
-            is_novel_semantic_transition,
+            guidance: None,
+            prior_abstract_visits: 0,
+            is_novel_semantic_transition: false,
             explicit_seed_id: None,
         }
     }
@@ -629,12 +822,18 @@ impl PurePlannerEngine for FormalGuidedPuctPlanner {
     type Error = CampaignCodecError;
 
     fn plan(&mut self, request: &PlannerRequest) -> Result<PlannerEngineOutput, Self::Error> {
-        if self.guidance_by_edge.is_empty() && self.adversarial_seeds.is_empty() {
+        let is_canonical_descriptor = CanonicalPuctPlanner::supports_descriptor(request.engine())?;
+        let is_guided_descriptor = Self::supports_descriptor(request.engine())?;
+        if is_canonical_descriptor
+            && self.guidance_by_edge.is_empty()
+            && self.guidance_by_branch_point.is_empty()
+            && self.adversarial_seeds.is_empty()
+        {
             return CanonicalPuctPlanner.plan(request);
         }
 
         let expected_engine_id = request.engine().id()?;
-        if !CanonicalPuctPlanner::supports_descriptor(request.engine())?
+        if (!is_canonical_descriptor && !is_guided_descriptor)
             || request.invocation().engine() != expected_engine_id
             || request.planner_state().engine() != expected_engine_id
         {

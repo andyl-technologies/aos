@@ -16,27 +16,28 @@ use crate::executor_worker::{
 use crate::{
     AttemptAdmissionValidator, AttemptExecutionContext, AttemptExecutionDisposition,
     AttemptExecutionKey, AttemptExecutionModel, AttemptExecutionProduct,
-    AttemptExecutionReconciliationStep, AttemptResultPreparationError,
-    AttemptResultPreparationFailure, AttemptResultPublicationFailure, AttemptWorkerFailure,
-    CapturedAttemptCheckpoint, CheckpointCompletionOutcome, CheckpointHandoffFailure,
-    CheckpointPublicationOutcome, CheckpointResultAbortError, CheckpointResultAbortToken,
-    CheckpointResultStageOutcome, CompletionValidationFailure, ExactCheckpointStore,
-    ExactCheckpointStoreError, ExecutionCancellation, ExecutionCheckpointRequest, ExecutorCapacity,
-    ExecutorCapacityError, LocalExecutorError, LocalExecutorSupervisor, MemoryAssignmentLedger,
-    PreparedAttemptCheckpoint, PreparedAttemptWorkResult, RepositoryAttemptAdmission,
-    RepositoryAttemptWorker, RepositoryAttemptWorkerError, abort_checkpoint_result,
-    prepare_attempt_result, publish_staged_checkpoint_result,
-    reconcile_published_checkpoint_result, stage_prepared_checkpoint_result,
+    AttemptExecutionReconciliationStep, AttemptExecutionRuntimeBasis,
+    AttemptResultPreparationError, AttemptResultPreparationFailure,
+    AttemptResultPublicationFailure, AttemptWorkerFailure, CapturedAttemptCheckpoint,
+    CheckpointCompletionOutcome, CheckpointHandoffFailure, CheckpointPublicationOutcome,
+    CheckpointResultAbortError, CheckpointResultAbortToken, CheckpointResultStageOutcome,
+    CompletionValidationFailure, ExactCheckpointStore, ExactCheckpointStoreError,
+    ExecutionCancellation, ExecutionCheckpointRequest, ExecutorCapacity, ExecutorCapacityError,
+    LocalExecutorError, LocalExecutorSupervisor, MemoryAssignmentLedger, PreparedAttemptCheckpoint,
+    PreparedAttemptWorkResult, RepositoryAttemptAdmission, RepositoryAttemptWorker,
+    RepositoryAttemptWorkerError, abort_checkpoint_result, prepare_attempt_result,
+    publish_staged_checkpoint_result, reconcile_published_checkpoint_result,
+    stage_prepared_checkpoint_result,
 };
 use crucible_campaign::{
     AssignmentId, AttemptExecutionScope, AttemptResourceLimits, CampaignCodecError,
     CampaignExecutorStore, CampaignHash, CancelAttemptExecutionDisposition,
     CancelAttemptExecutionRequest, CancelAttemptExecutionResponse,
     CheckpointAttemptExecutionDisposition, CheckpointAttemptExecutionRequest,
-    CheckpointAttemptExecutionResponse, DaemonEpoch, ExecutorControlService, ExecutorRejection,
-    ExecutorResumeService, ExecutorService, ExecutorStatusService, GetAttemptExecutionDisposition,
-    GetAttemptExecutionRequest, GetAttemptExecutionResponse, ObservationId,
-    PlannerExecutionSupervisor, PlannerRequest, PurePlannerEngine,
+    CheckpointAttemptExecutionResponse, DaemonEpoch, ExecutionId, ExecutorControlService,
+    ExecutorRejection, ExecutorResumeService, ExecutorService, ExecutorStatusService,
+    GetAttemptExecutionDisposition, GetAttemptExecutionRequest, GetAttemptExecutionResponse,
+    ObservationId, PlannerExecutionSupervisor, PlannerRequest, PurePlannerEngine,
     ResumeAttemptExecutionDisposition, ResumeAttemptExecutionRequest,
     ResumeAttemptExecutionResponse, SubmitAttemptDisposition, SubmitAttemptRequest,
     SubmitAttemptResponse, SupervisedPlannerExecution,
@@ -153,6 +154,54 @@ impl PlannerExecutionSupervisor<crucible_campaign::CanonicalBeamPlanner> for Loc
     }
 }
 
+impl PlannerExecutionSupervisor<super::formal_guidance::SharedFormalGuidedPuctEngine>
+    for LocalPlannerMeter
+{
+    type Error = LocalPlannerMeterError;
+
+    fn execute(
+        &mut self,
+        engine: &mut super::formal_guidance::SharedFormalGuidedPuctEngine,
+        request: &PlannerRequest,
+    ) -> Result<SupervisedPlannerExecution<CampaignCodecError>, Self::Error> {
+        let measured_fuel = u64::try_from(request.invocation().scan_page().positions().len())
+            .ok()
+            .and_then(|positions| positions.checked_add(1))
+            .ok_or(LocalPlannerMeterError::FuelOverflow)?;
+        if measured_fuel > request.invocation().budget().fuel() {
+            return Err(LocalPlannerMeterError::FuelExceeded);
+        }
+        Ok(SupervisedPlannerExecution::new(
+            engine.plan(request),
+            measured_fuel,
+        ))
+    }
+}
+
+impl PlannerExecutionSupervisor<super::formal_guidance::SharedFormalGuidedSearchEngine>
+    for LocalPlannerMeter
+{
+    type Error = LocalPlannerMeterError;
+
+    fn execute(
+        &mut self,
+        engine: &mut super::formal_guidance::SharedFormalGuidedSearchEngine,
+        request: &PlannerRequest,
+    ) -> Result<SupervisedPlannerExecution<CampaignCodecError>, Self::Error> {
+        let measured_fuel = u64::try_from(request.invocation().scan_page().positions().len())
+            .ok()
+            .and_then(|positions| positions.checked_add(1))
+            .ok_or(LocalPlannerMeterError::FuelOverflow)?;
+        if measured_fuel > request.invocation().budget().fuel() {
+            return Err(LocalPlannerMeterError::FuelExceeded);
+        }
+        Ok(SupervisedPlannerExecution::new(
+            engine.plan(request),
+            measured_fuel,
+        ))
+    }
+}
+
 pub(super) struct SynchronousCampaignExecutor<M> {
     store: CampaignExecutorStore,
     exact_retention: Arc<dyn FindingExactRetentionSource>,
@@ -165,6 +214,7 @@ pub(super) struct SynchronousCampaignExecutor<M> {
     assignments: BTreeMap<AssignmentId, CampaignHash>,
     completed: BTreeMap<AttemptExecutionKey, ObservationId>,
     checkpoint_capture: Option<SynchronousCheckpointCapture>,
+    next_execution_ordinal: u64,
 }
 
 type CheckpointCaptureSupervisor =
@@ -248,6 +298,7 @@ impl<M> SynchronousCampaignExecutor<M> {
             assignments: BTreeMap::new(),
             completed: BTreeMap::new(),
             checkpoint_capture: None,
+            next_execution_ordinal: 1,
         }
     }
 
@@ -464,17 +515,36 @@ where
             request.resources(),
         )
         .map_err(SynchronousCampaignExecutorError::Repository)?;
+        let ordinal = self.next_execution_ordinal;
+        self.next_execution_ordinal = self.next_execution_ordinal.saturating_add(1);
+        let derived = CampaignHash::derive(
+            "crucible.daemon.guarded-campaign-run-execution.v1",
+            &ordinal.to_be_bytes(),
+        );
+        let mut execution_bytes = [0u8; 16];
+        execution_bytes[..8].copy_from_slice(&ordinal.to_be_bytes());
+        execution_bytes[8..].copy_from_slice(&derived.as_bytes()[..8]);
+        let execution_id = ExecutionId::from_bytes(execution_bytes)
+            .map_err(SynchronousCampaignExecutorError::Protocol)?;
+        // Each attempt runs as its own execution incarnation so retained
+        // hot-fork template worlds and subsequent attempts each own a distinct
+        // resource-hook slot while still observing campaign-wide cancellation.
+        let attempt_cancellation = self.cancellation.derive_child();
         let context = AttemptExecutionContext::new(
             request.resources(),
             request.retention(),
-            self.cancellation.clone(),
+            attempt_cancellation,
             ExecutionCheckpointRequest::default(),
             request.retention_policy(),
-        );
+        )
+        .with_runtime_basis(AttemptExecutionRuntimeBasis::new(key, execution_id));
         let product = match self.worker.model_mut().execute(&input, &context) {
             Ok(product) => product,
             Err(failure) => {
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                // `execute` returned `Err`, so routers that only arm pending
+                // reconciliation on `Ok` have no pending route to reconcile;
+                // attempt cleanup without masking the underlying execution error.
+                let _ = reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed);
                 return Err(SynchronousCampaignExecutorError::Execution(failure));
             }
         };

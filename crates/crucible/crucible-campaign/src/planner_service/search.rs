@@ -7,7 +7,11 @@
 use std::cmp::Ordering;
 
 use super::*;
-use crate::{GuidanceEvidence, PlannerEngineId};
+use crate::{
+    AdversarialSeed, BranchPointId, GuidanceEvidence, GuidedBranchCandidate, GuidedBranchRanker,
+    GuidedRankingConfig, OracleGuidance, PlannerEngineId, PuctScore, SemanticCoverageTracker,
+    SemanticDedupDecision,
+};
 
 const ENGINE_NAME: &str = "crucible-canonical-search-order";
 const ENGINE_IMPLEMENTATION_VERSION: u32 = 1;
@@ -16,6 +20,9 @@ const STATE_FORMAT: &str = "canonical-search-order-planner";
 const STATE_FORMAT_VERSION: u32 = 1;
 const POLICY_ARTIFACT_ABI_VERSION: u32 = 1;
 const POLICY_DEPENDENCY_LOCK_BYTES: &[u8] = b"crucible-canonical-search-order-planner.v1";
+const FORMAL_GUIDED_SEARCH_ENGINE_NAME: &str = "crucible-formal-guided-search-order";
+const FORMAL_GUIDED_SEARCH_DEPENDENCY_LOCK_BYTES: &[u8] =
+    b"crucible-formal-guided-search-order-planner.v1";
 const PRIORITY_SCORE_DOMAIN: &[u8] = b"crucible.search.strategy.priority.v1";
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
@@ -48,20 +55,19 @@ impl CanonicalSearchStrategy {
         }
     }
 
-    fn compare(self, left: &CarriedSearchCandidate, right: &CarriedSearchCandidate) -> Ordering {
+    fn compare_depth(self, left_depth: u64, right_depth: u64) -> Ordering {
         match self {
-            Self::BreadthFirst => left
-                .depth
-                .cmp(&right.depth)
-                .then_with(|| left.path.cmp(&right.path)),
-            Self::DepthFirst => right
-                .depth
-                .cmp(&left.depth)
-                .then_with(|| left.path.cmp(&right.path)),
-            Self::Priority { seed } => priority_score(seed, left.depth)
-                .cmp(&priority_score(seed, right.depth))
-                .then_with(|| left.path.cmp(&right.path)),
+            Self::BreadthFirst => left_depth.cmp(&right_depth),
+            Self::DepthFirst => right_depth.cmp(&left_depth),
+            Self::Priority { seed } => {
+                priority_score(seed, left_depth).cmp(&priority_score(seed, right_depth))
+            }
         }
+    }
+
+    fn compare(self, left: &CarriedSearchCandidate, right: &CarriedSearchCandidate) -> Ordering {
+        self.compare_depth(left.depth, right.depth)
+            .then_with(|| left.path.cmp(&right.path))
     }
 }
 
@@ -552,6 +558,424 @@ fn decode_hex_nibble(byte: u8) -> Result<u8, CampaignCodecError> {
         _ => Err(CampaignCodecError::InvalidValue {
             reason: "canonical search priority seed contains non-lowercase hexadecimal",
         }),
+    }
+}
+
+/// Complete deterministic repository basis for [`FormalGuidedSearchPlanner`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormalGuidedSearchPlannerBasis {
+    engine: PlannerEngine,
+    artifact: PolicyArtifact,
+    initial_state: PlannerState,
+}
+
+impl FormalGuidedSearchPlannerBasis {
+    /// Returns the formal-guided search engine descriptor.
+    #[must_use]
+    pub const fn engine(&self) -> &PlannerEngine {
+        &self.engine
+    }
+
+    /// Returns the strategy-bound policy artifact.
+    #[must_use]
+    pub const fn artifact(&self) -> &PolicyArtifact {
+        &self.artifact
+    }
+
+    /// Returns the empty portable planner state bound to this engine.
+    #[must_use]
+    pub const fn initial_state(&self) -> &PlannerState {
+        &self.initial_state
+    }
+}
+
+/// Deterministic BFS/DFS/priority graph-search planner augmented with
+/// formal-oracle margin urgency, fork interest, semantic novelty, and
+/// soft/hard abstract-state deduplication.
+///
+/// Candidates are ordered first by the configured [`CanonicalSearchStrategy`]
+/// depth order, then by descending [`GuidedBranchRanker`] priority
+/// (`total_score_micros`, `anchor_score`), and finally by canonical
+/// [`crate::BranchPathId`]. Under [`crate::AbstractDedupMode::Hard`], pruned
+/// candidates are skipped from frontier selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormalGuidedSearchPlanner {
+    strategy: CanonicalSearchStrategy,
+    ranker: GuidedBranchRanker,
+    coverage: SemanticCoverageTracker,
+    guidance_by_branch_point: BTreeMap<BranchPointId, BranchPointGuidance>,
+    adversarial_seeds: Vec<AdversarialSeed>,
+}
+
+impl FormalGuidedSearchPlanner {
+    /// Builds a formal-guided graph-search planner for `strategy` and `config`.
+    #[must_use]
+    pub fn new(strategy: CanonicalSearchStrategy, config: GuidedRankingConfig) -> Self {
+        Self {
+            strategy,
+            ranker: GuidedBranchRanker::new(config),
+            coverage: SemanticCoverageTracker::new(),
+            guidance_by_branch_point: BTreeMap::new(),
+            adversarial_seeds: Vec::new(),
+        }
+    }
+
+    /// Attaches oracle-exported adversarial seeds to this planner.
+    #[must_use]
+    pub fn with_adversarial_seeds(mut self, seeds: Vec<AdversarialSeed>) -> Self {
+        self.adversarial_seeds = seeds;
+        self
+    }
+
+    /// Builds the formal-guided search engine descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] if the fixed descriptor is invalid.
+    pub fn descriptor() -> Result<PlannerEngine, CampaignCodecError> {
+        PlannerEngine::new(
+            FORMAL_GUIDED_SEARCH_ENGINE_NAME,
+            ENGINE_IMPLEMENTATION_VERSION,
+            ENGINE_PROTOCOL_VERSION,
+            BTreeSet::from([
+                CANONICAL_FRONTIER_OFFERS_CAPABILITY.to_owned(),
+                CANONICAL_FRONTIER_BUDGET_CAPABILITY.to_owned(),
+                CANONICAL_FRONTIER_REQUEST_BUDGET_CAPABILITY.to_owned(),
+                CANONICAL_FRONTIER_SEARCH_ORDER_CAPABILITY.to_owned(),
+            ]),
+        )
+    }
+
+    /// Returns whether `engine` matches the formal-guided search descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] if the fixed descriptor cannot be built.
+    pub fn supports_descriptor(engine: &PlannerEngine) -> Result<bool, CampaignCodecError> {
+        Ok(engine == &Self::descriptor()?)
+    }
+
+    /// Builds the exact strategy-bound repository basis for this planner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] if the descriptor, artifact, or initial
+    /// state violates its canonical contract.
+    pub fn basis(
+        strategy: CanonicalSearchStrategy,
+    ) -> Result<FormalGuidedSearchPlannerBasis, CampaignCodecError> {
+        let engine = Self::descriptor()?;
+        let engine_id = engine.id()?;
+        let artifact = PolicyArtifact::new(
+            engine_id,
+            POLICY_ARTIFACT_ABI_VERSION,
+            Self::dependency_lock_id(),
+            BTreeSet::new(),
+            strategy.artifact_arguments(),
+        )?;
+        let initial_state = CanonicalSearchPlanner::initial_state_for_engine(&engine)?;
+        Ok(FormalGuidedSearchPlannerBasis {
+            engine,
+            artifact,
+            initial_state,
+        })
+    }
+
+    pub(crate) fn dependency_lock_id() -> ContentId {
+        ContentId::for_bytes(
+            crucible_store::content_store::ObjectKind::Trace,
+            1,
+            FORMAL_GUIDED_SEARCH_DEPENDENCY_LOCK_BYTES,
+        )
+    }
+
+    pub(crate) const fn dependency_lock_bytes() -> &'static [u8] {
+        FORMAL_GUIDED_SEARCH_DEPENDENCY_LOCK_BYTES
+    }
+
+    /// Records `guidance` from one completed observation into
+    /// [`SemanticCoverageTracker`] and returns both the snapshot-frozen
+    /// [`BranchPointGuidance`] for its child branch points and the active
+    /// [`SemanticDedupDecision`].
+    pub fn record_observation_guidance(
+        &mut self,
+        guidance: &OracleGuidance,
+    ) -> (BranchPointGuidance, SemanticDedupDecision) {
+        let prior_abstract_visits = self.coverage.state_visits(&guidance.abstract_state_key);
+        let is_novel_semantic_transition = self.coverage.is_novel_transition(guidance);
+        let decision = self
+            .ranker
+            .config()
+            .dedup
+            .evaluate(&guidance.abstract_state_key, prior_abstract_visits);
+        let _ = self.coverage.observe(guidance);
+        let snapshot = BranchPointGuidance {
+            guidance: guidance.clone(),
+            prior_abstract_visits,
+            is_novel_semantic_transition,
+        };
+        (snapshot, decision)
+    }
+
+    /// Associates parent-observation [`BranchPointGuidance`] with `branch_point`.
+    pub fn register_branch_point_guidance(
+        &mut self,
+        branch_point: BranchPointId,
+        guidance: BranchPointGuidance,
+    ) {
+        self.guidance_by_branch_point.insert(branch_point, guidance);
+    }
+
+    /// Returns the grow-only [`SemanticCoverageTracker`].
+    #[must_use]
+    pub const fn coverage(&self) -> &SemanticCoverageTracker {
+        &self.coverage
+    }
+
+    fn build_guided_candidate(&self, candidate: &CarriedSearchCandidate) -> GuidedBranchCandidate {
+        let label = format!(
+            "{}:{}:{}",
+            candidate.position.branch_point().as_hash().to_hex(),
+            candidate.position.source().content_id().encode(),
+            candidate.ordinal,
+        );
+        let config_id = ConfigurationId::from_hash(CampaignHash::from_bytes(
+            candidate.path.content_id().digest(),
+        ));
+        if let Some(branch_point_guidance) = self
+            .guidance_by_branch_point
+            .get(&candidate.position.branch_point())
+        {
+            return GuidedBranchCandidate {
+                configuration_id: config_id,
+                branch_label: label,
+                puct: PuctScore::zero(),
+                guidance: Some(branch_point_guidance.guidance.clone()),
+                prior_abstract_visits: branch_point_guidance.prior_abstract_visits,
+                is_novel_semantic_transition: branch_point_guidance.is_novel_semantic_transition,
+                explicit_seed_id: None,
+            };
+        }
+        GuidedBranchCandidate {
+            configuration_id: config_id,
+            branch_label: label,
+            puct: PuctScore::zero(),
+            guidance: None,
+            prior_abstract_visits: 0,
+            is_novel_semantic_transition: false,
+            explicit_seed_id: None,
+        }
+    }
+}
+
+impl PurePlannerEngine for FormalGuidedSearchPlanner {
+    type Error = CampaignCodecError;
+
+    fn plan(&mut self, request: &PlannerRequest) -> Result<PlannerEngineOutput, Self::Error> {
+        let expected_basis = Self::basis(self.strategy)?;
+        let expected_engine = expected_basis.engine().id()?;
+        if request.engine() != expected_basis.engine()
+            || request.policy_artifact() != expected_basis.artifact()
+            || request.invocation().engine() != expected_engine
+            || request.planner_state().engine() != expected_engine
+            || !matches!(
+                request.policy().explorer(),
+                crate::ExplorerPolicy::Exhaustive { .. }
+            )
+        {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "formal-guided search planner engine or strategy basis mismatch",
+            });
+        }
+
+        let view = request.invocation().input_view();
+        let page = request.invocation().scan_page();
+        let prior = CanonicalSearchPlanner::decode_state(request)?;
+        let mut budget_blocked = prior.input_view == Some(view) && prior.budget_blocked;
+        let prior_best = if prior.input_view == Some(view) {
+            if prior.best.as_ref().is_some_and(|candidate| {
+                page.after().is_none_or(|after| candidate.position > after)
+            }) {
+                return Err(CampaignCodecError::InvalidValue {
+                    reason: "formal-guided search planner state exceeds the scan cursor",
+                });
+            }
+            prior.best
+        } else {
+            None
+        };
+
+        let mut candidates_by_label: BTreeMap<String, CarriedSearchCandidate> = BTreeMap::new();
+        let mut guided_candidates = Vec::new();
+        if let Some(carried) = prior_best {
+            let guided = self.build_guided_candidate(&carried);
+            candidates_by_label.insert(guided.branch_label.clone(), carried);
+            guided_candidates.push(guided);
+        }
+
+        let inputs = request.input_bundle().candidate_inputs(request)?;
+        let mut offered_on_page = 0_u64;
+        for (position, input) in inputs {
+            if input
+                .budget
+                .as_ref()
+                .is_some_and(|budget| !budget.request_can_issue())
+            {
+                continue;
+            }
+            if input
+                .budget
+                .as_ref()
+                .is_some_and(|budget| !budget.can_issue())
+            {
+                budget_blocked = true;
+                continue;
+            }
+            let (Some(offer), Some(search)) = (input.offer, input.search) else {
+                continue;
+            };
+            offered_on_page =
+                offered_on_page
+                    .checked_add(1)
+                    .ok_or(CampaignCodecError::LimitExceeded {
+                        limit: "formal-guided-search-planner-eligible-count",
+                    })?;
+            let candidate = CarriedSearchCandidate::from_offer(position, &offer, &search);
+            let guided = self.build_guided_candidate(&candidate);
+            candidates_by_label.insert(guided.branch_label.clone(), candidate);
+            guided_candidates.push(guided);
+        }
+
+        let report = self.ranker.rank(
+            *request.input_view(),
+            &guided_candidates,
+            &self.adversarial_seeds,
+        );
+        let mut best_pair: Option<(&crate::RankedGuidedBranch, &CarriedSearchCandidate)> = None;
+        for ranked in &report.ranked {
+            let Some(carried) = candidates_by_label.get(&ranked.branch_label) else {
+                continue;
+            };
+            let better = match best_pair {
+                None => true,
+                Some((cur_ranked, cur_carried)) => self
+                    .strategy
+                    .compare_depth(carried.depth, cur_carried.depth)
+                    .then_with(|| {
+                        cur_ranked
+                            .total_score_micros
+                            .cmp(&ranked.total_score_micros)
+                    })
+                    .then_with(|| cur_ranked.anchor_score.cmp(&ranked.anchor_score))
+                    .then_with(|| carried.path.cmp(&cur_carried.path))
+                    .is_lt(),
+            };
+            if better {
+                best_pair = Some((ranked, carried));
+            }
+        }
+
+        let winning_branch = best_pair.map(|(ranked, _)| ranked);
+        let best = best_pair.map(|(_, carried)| carried.clone());
+
+        let fuel = u64::try_from(page.positions().len())
+            .ok()
+            .and_then(|positions| positions.checked_add(1))
+            .ok_or(CampaignCodecError::LimitExceeded {
+                limit: "formal-guided-search-planner-fuel",
+            })?;
+        if fuel > request.invocation().budget().fuel() {
+            return Err(CampaignCodecError::LimitExceeded {
+                limit: "formal-guided-search-planner-fuel",
+            });
+        }
+
+        let invocation = request.invocation_id()?;
+        let (next_best, proposal_count, disposition) = if page.complete() {
+            match best {
+                Some(candidate) => {
+                    let proposal = candidate.to_proposal(request, invocation)?;
+                    let selected = candidate.position;
+                    (
+                        Some(candidate),
+                        1,
+                        PlannerProposalDisposition::Issue {
+                            selected,
+                            branch_requests: Vec::new(),
+                            proposals: vec![proposal],
+                        },
+                    )
+                }
+                None => (None, 0, PlannerProposalDisposition::NoWork),
+            }
+        } else {
+            (
+                best,
+                0,
+                PlannerProposalDisposition::ContinueScan {
+                    cursor: crate::PlanningScanCursor::new(view, page.last()),
+                },
+            )
+        };
+        let next_state = CanonicalSearchPlanner::encode_state(
+            expected_engine,
+            &CanonicalSearchPlannerState {
+                input_view: Some(view),
+                best: next_best.clone(),
+                budget_blocked,
+            },
+        )?;
+        let mut terms = BTreeMap::from([
+            (
+                "offered-on-page".to_owned(),
+                i64::try_from(offered_on_page).map_err(|_| CampaignCodecError::LimitExceeded {
+                    limit: "formal-guided-search-planner-evidence",
+                })?,
+            ),
+            ("selected".to_owned(), i64::from(next_best.is_some())),
+            ("budget-blocked".to_owned(), i64::from(budget_blocked)),
+        ]);
+        if let Some(winner) = winning_branch {
+            terms.insert(
+                "formal-guided-total-micros".to_owned(),
+                winner.total_score_micros,
+            );
+            terms.insert(
+                "formal-margin-urgency-micros".to_owned(),
+                i64::try_from(winner.margin_urgency_bonus_micros).map_err(|_| {
+                    CampaignCodecError::LimitExceeded {
+                        limit: "formal-guided-search-planner-evidence",
+                    }
+                })?,
+            );
+            terms.insert(
+                "formal-dedup-penalty-micros".to_owned(),
+                i64::try_from(winner.dedup_penalty_micros).map_err(|_| {
+                    CampaignCodecError::LimitExceeded {
+                        limit: "formal-guided-search-planner-evidence",
+                    }
+                })?,
+            );
+            terms.insert(
+                "formal-anchor-priority".to_owned(),
+                i64::from(winner.anchor_score.to_anchor_priority()),
+            );
+        }
+        let explanation = GuidanceEvidence::new(terms)?;
+        let usage = PlanningUsage {
+            branch_requests: 0,
+            proposals: proposal_count,
+            input_objects: page.input_objects(),
+            input_bytes: page.input_bytes(),
+            fuel,
+        };
+        Ok(PlannerEngineOutput::new(PlannerStepProposal::new(
+            invocation,
+            next_state,
+            usage,
+            explanation,
+            disposition,
+        )?))
     }
 }
 

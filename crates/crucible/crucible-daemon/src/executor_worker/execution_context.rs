@@ -48,6 +48,7 @@ pub struct AttemptExecutionContext {
     cancellation: ExecutionCancellation,
     checkpoint_request: ExecutionCheckpointRequest,
     resume_checkpoint: Option<ExactCheckpointId>,
+    hot_fork_source_configuration: Option<ContentHash>,
     checkpoint_scenario: Option<ContentHash>,
     checkpoint_handoff: Option<ExecutionCheckpointHandoff>,
     pub(super) execution_quanta: ExecutionQuantumBudget,
@@ -68,6 +69,7 @@ impl Clone for AttemptExecutionContext {
             cancellation: self.cancellation.clone(),
             checkpoint_request: self.checkpoint_request.clone(),
             resume_checkpoint: self.resume_checkpoint,
+            hot_fork_source_configuration: self.hot_fork_source_configuration,
             checkpoint_scenario: self.checkpoint_scenario,
             checkpoint_handoff: self.checkpoint_handoff.clone(),
             execution_quanta: self.execution_quanta.clone(),
@@ -132,6 +134,7 @@ impl AttemptExecutionContext {
             cancellation,
             checkpoint_request,
             resume_checkpoint: None,
+            hot_fork_source_configuration: None,
             checkpoint_scenario: None,
             checkpoint_handoff: None,
             execution_quanta: ExecutionQuantumBudget::new(),
@@ -329,6 +332,26 @@ impl AttemptExecutionContext {
     ) -> Self {
         self.resume_checkpoint = checkpoint;
         self
+    }
+
+    /// Selects a retained ancestor source configuration for hot-fork checkout.
+    ///
+    /// When present, hot-fork lookup checks out this verified prefix anchor
+    /// instead of the attempt's direct start configuration, and the runner
+    /// deterministically replays only the remaining suffix decisions.
+    #[must_use]
+    pub(crate) const fn with_hot_fork_source_configuration(
+        mut self,
+        configuration: Option<ContentHash>,
+    ) -> Self {
+        self.hot_fork_source_configuration = configuration;
+        self
+    }
+
+    /// Returns the explicit ancestor configuration selected for hot-fork checkout.
+    #[must_use]
+    pub(crate) const fn hot_fork_source_configuration(&self) -> Option<ContentHash> {
+        self.hot_fork_source_configuration
     }
 
     /// Attaches the durable initial-source or later-resume certificate.

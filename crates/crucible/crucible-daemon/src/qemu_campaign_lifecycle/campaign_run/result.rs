@@ -139,6 +139,8 @@ where
             observation_evidence,
             replay_closure,
             supplemental_finding: accepted.supplemental_finding,
+            formal_guidance: accepted.formal_guidance,
+            formal_oracle_violations: accepted.formal_oracle_violations,
             timeout,
         });
     }

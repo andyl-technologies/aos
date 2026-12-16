@@ -1249,4 +1249,92 @@ state = "crashed"
             vec![String::from("data-disk=/tmp/disk.ext4")]
         );
     }
+
+    #[test]
+    fn scenario_seal_and_validate_round_trips_human_readable_selectables() {
+        let mut unsealed =
+            sample_unsealed_toml().replace("white_box = \"disabled\"", "white_box = \"enabled\"");
+        unsealed.push_str(
+            r#"
+[[selectable]]
+node = "node-a"
+name = "app.fast_path"
+kind = "bool"
+default = false
+
+[[selectable]]
+node = "node-a"
+name = "app.retry_limit"
+kind = "u64"
+required = true
+min = 1
+max = 5
+default = 2
+unit = "attempts"
+
+[[selectable]]
+node = "node-b"
+name = "app.skew_ms"
+kind = "i64"
+min = -10
+max = 10
+step = 5
+default = 0
+unit = "ms"
+
+[[selectable]]
+node = "node-b"
+name = "app.mode"
+kind = "discrete"
+alternatives = ["fast", "safe"]
+default = "safe"
+"#,
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let draft_path = dir.path().join("draft-selectables.toml");
+        let sealed_path = dir.path().join("sealed-selectables.toml");
+        fs::write(&draft_path, &unsealed).expect("write draft");
+
+        let mut stdout = Vec::new();
+        execute_scenario_seal(
+            &ScenarioSealArgs {
+                input: draft_path,
+                out: Some(sealed_path.clone()),
+                ..ScenarioSealArgs::default()
+            },
+            None,
+            &mut io::empty(),
+            &mut stdout,
+        )
+        .expect("crucible scenario seal must compile human-readable selectables");
+
+        let sealed_text = fs::read_to_string(&sealed_path).expect("read sealed output");
+        assert!(
+            sealed_text.contains("canonical_hex"),
+            "sealed scenario TOML must emit canonical_hex selectables"
+        );
+        assert!(
+            !sealed_text.contains("kind = \"discrete\""),
+            "sealed scenario TOML must not retain unsealed selectable authoring fields"
+        );
+
+        let report = execute_scenario_validate(
+            &ScenarioValidateArgs { input: sealed_path },
+            OutputFormat::Json,
+            &mut io::empty(),
+        )
+        .expect("crucible scenario validate must accept sealed human-readable selectables");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&report).expect("validate report JSON");
+        assert_eq!(parsed["valid"], serde_json::Value::Bool(true));
+
+        let form = crucible_engine::ScenarioDefForm::from_canonical_toml(&sealed_text)
+            .expect("sealed scenario parses canonically");
+        assert_eq!(form.selectables().declarations().len(), 4);
+        assert!(form.selectables().declaration("app.fast_path").is_some());
+        assert!(form.selectables().declaration("app.retry_limit").is_some());
+        assert!(form.selectables().declaration("app.skew_ms").is_some());
+        assert!(form.selectables().declaration("app.mode").is_some());
+    }
 }

@@ -2538,3 +2538,713 @@ fn try_selectable_campaign_with_store(
     let runner = QemuFreshExecutionRunner::new(factory, QemuFreshModeledDriver);
     run_guarded_default_campaign_with_store(request, runner, evidence, blobs, refs)
 }
+
+struct TwoStageSelectableLifecycle {
+    node: NodeId,
+    event_log: EventLog,
+    stage: u8,
+    selection_pending: bool,
+    frontier: VirtualTime,
+    completed_quanta: u64,
+    terminal_driven: bool,
+}
+
+impl TwoStageSelectableLifecycle {
+    fn stage_request(&self) -> Option<crucible_qemu_host::QemuNodeSelectablePendingRequest> {
+        let (request_id, name, site, tick) = match self.stage {
+            0 => (1, "product.stage1", "stage1-epoch", 10),
+            1 => (2, "product.stage2", "stage2-epoch", 20),
+            _ => return None,
+        };
+        let request = SelectionRequest::new(request_id, name, site, None, 256)
+            .expect("two-stage selection request");
+        Some(
+            crucible_qemu_host::QemuNodeSelectablePendingRequest::from_test_parts(
+                self.node.clone(),
+                SelectablePlanPendingRequest::new(request, tick, tick * 50, 0, 0x1000),
+            ),
+        )
+    }
+}
+
+impl QemuFreshAttemptLifecycleOwner for TwoStageSelectableLifecycle {
+    fn enable_signal_fault_campaign_promotion(&mut self) {}
+
+    fn set_attempt_stop_frontier(
+        &mut self,
+        _frontier: Option<crucible_engine::VirtualTime>,
+    ) -> Result<(), SchedulerError> {
+        Ok(())
+    }
+
+    fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError> {
+        self.completed_quanta = self.completed_quanta.saturating_add(1);
+        self.frontier = VirtualTime {
+            ticks: self.completed_quanta * 10,
+        };
+        if self.stage < 2 {
+            self.selection_pending = true;
+        } else {
+            self.terminal_driven = true;
+        }
+        let append = self
+            .event_log
+            .append_observable_events([ObservableEvent::guest_marker(
+                Icount {
+                    retired: self.frontier.ticks,
+                },
+                self.node.clone(),
+                MarkerId::from_name(format!("two-stage-q{}", self.completed_quanta)),
+            )])?;
+        Ok(QuantumOutcome {
+            configuration: request.configuration,
+            frontier: self.frontier,
+            advanced_node: None,
+            resolved_events: Vec::new(),
+            decisions: Vec::new(),
+            discovered_choices: Vec::new(),
+            event_log_entries: append.entries,
+            event_log_segment_bytes: append.segment_bytes,
+            event_log_segment_text: append.segment_text,
+            event_log_segment_hash: append.segment_hash,
+            event_log_offset: append.offset,
+            scheduler_quiescence: None,
+        })
+    }
+
+    fn completed_quanta(&self) -> u64 {
+        self.completed_quanta
+    }
+
+    fn terminal_verdict_for_stop(&mut self) -> Option<QuantumTerminalVerdict> {
+        self.terminal_driven
+            .then_some(QuantumTerminalVerdict::Passed)
+    }
+
+    fn prepare_terminal_checkpoint(
+        &mut self,
+        _cause: crucible_engine::CheckpointTerminalCause,
+    ) -> Result<(), SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("two-stage fixture has no terminal checkpoint"),
+        })
+    }
+
+    fn exact_checkpoint_ready(&mut self) -> Result<bool, SchedulerError> {
+        Ok(false)
+    }
+
+    fn drain_pending_selectable_requests(
+        &mut self,
+    ) -> Result<Vec<crucible_qemu_host::QemuNodeSelectablePendingRequest>, SchedulerError> {
+        if !self.selection_pending {
+            return Ok(Vec::new());
+        }
+        self.selection_pending = false;
+        Ok(self.stage_request().into_iter().collect())
+    }
+
+    fn apply_selectable_reply(
+        &mut self,
+        _parent: &crucible_engine::Configuration,
+        _decision: crucible_engine::SelectionDecision,
+        _selected: &crucible_engine::Configuration,
+        _pending: &crucible_qemu_host::QemuNodeSelectablePendingRequest,
+        reply: &crucible_qemu_protocol::SelectionReply,
+    ) -> Result<Vec<crucible_engine::SchedulerEventLogEntry>, SchedulerError> {
+        if reply.selected_value().is_none() {
+            return Err(SchedulerError::BoundaryViolation {
+                message: String::from("two-stage fixture received empty selection reply"),
+            });
+        }
+        self.stage = self.stage.saturating_add(1);
+        Ok(Vec::new())
+    }
+
+    fn capture_attempt_checkpoint(
+        &mut self,
+        _context: &AttemptExecutionContext,
+    ) -> Result<CapturedAttemptCheckpoint, SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("two-stage fixture has no checkpoint authority"),
+        })
+    }
+
+    fn replay_launch_profiles(
+        &self,
+    ) -> Result<Vec<crate::ProductionVmNodeReplayLaunchProfile>, SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("two-stage fixture has no replay launch profiles"),
+        })
+    }
+
+    fn fault_evidence_snapshot(&self) -> Result<ProductionFaultEvidenceSnapshot, SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("two-stage fixture has no fault evidence"),
+        })
+    }
+
+    fn pending_network_output_count(&self) -> usize {
+        0
+    }
+
+    fn sample_fingerprint(&mut self, node: NodeId) -> Result<FingerprintSample, SchedulerError> {
+        assert_eq!(node, self.node);
+        Ok(FingerprintSample {
+            node,
+            at: self.frontier,
+            fingerprint: ExecutionFingerprint {
+                hash: ContentHash::from_bytes(b"two-stage-selectable-fingerprint"),
+            },
+        })
+    }
+
+    fn prepare_terminal_fingerprints(&mut self) -> Result<(), SchedulerError> {
+        Ok(())
+    }
+
+    fn resolved_effect_trace(&self) -> Result<Option<Vec<u8>>, SchedulerError> {
+        Ok(None)
+    }
+
+    fn shutdown(&mut self) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+        Ok(Vec::new())
+    }
+}
+
+struct TwoStageSelectableLifecycleFactory {
+    node: NodeId,
+    starts: Arc<AtomicUsize>,
+}
+
+impl QemuFreshAttemptLifecycleFactory for TwoStageSelectableLifecycleFactory {
+    type Lifecycle = TwoStageSelectableLifecycle;
+    type Error = io::Error;
+
+    fn start_fresh_lifecycle(
+        &mut self,
+        _scenario: &ScenarioDef,
+        _source: &ScenarioDefForm,
+        _start: &Configuration,
+        _signal_fault_replay: &crucible_engine::SignalFaultCampaignReplayPlan,
+        _context: &AttemptExecutionContext,
+    ) -> Result<Self::Lifecycle, AttemptWorkerFailure<Self::Error>> {
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        Ok(TwoStageSelectableLifecycle {
+            node: self.node.clone(),
+            event_log: EventLog::new(),
+            stage: 0,
+            selection_pending: false,
+            frontier: VirtualTime::default(),
+            completed_quanta: 0,
+            terminal_driven: false,
+        })
+    }
+}
+
+fn two_stage_selectable_request() -> (GuardedDefaultCampaignRunRequest, NodeId) {
+    let node = NodeId {
+        name: String::from("guarded-two-stage-node"),
+    };
+    let world = World::from_nodes(vec![WorldNode {
+        id: node.clone(),
+        arch: NodeTemplate::DEFAULT_ARCH,
+        memory_mib: 128,
+        cmdline: String::from("guarded-two-stage-test"),
+        ready_point: ReadyPoint::FixedIcount {
+            icount: Icount { retired: 1 },
+        },
+        white_box: WhiteBoxPolicy::Enabled,
+        smp_vcpus: NodeTemplate::DEFAULT_SMP_VCPUS,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    }])
+    .expect("two-stage world");
+    let stage1_domain = ChoiceDomain::Integer(
+        IntegerDomain::new(
+            1,
+            IntegerRepresentation::Unsigned64,
+            IntegerValue::Unsigned(0),
+            IntegerValue::Unsigned(2),
+            1,
+            None,
+            ExactRational::new(1, 1).expect("unit scale"),
+            Vec::new(),
+        )
+        .expect("stage1 integer domain"),
+    );
+    let stage2_domain =
+        ChoiceDomain::Boolean(BooleanDomain::new(1).expect("stage2 boolean domain"));
+    let stage1 = SelectableDeclaration::new(
+        "product.stage1",
+        ChoiceSource::Guest {
+            node: node.name.clone(),
+            protocol_version: u32::from(crucible_qemu_protocol::SELECTABLE_PROTOCOL_VERSION),
+        },
+        stage1_domain,
+        ChoiceValue::Integer(IntegerValue::Unsigned(0)),
+        ChoiceClassContext::new(BTreeSet::new()).expect("stage1 class"),
+        BTreeSet::from([String::from("stage1")]),
+        true,
+    )
+    .expect("stage1 declaration");
+    let stage2 = SelectableDeclaration::new(
+        "product.stage2",
+        ChoiceSource::Guest {
+            node: node.name.clone(),
+            protocol_version: u32::from(crucible_qemu_protocol::SELECTABLE_PROTOCOL_VERSION),
+        },
+        stage2_domain,
+        ChoiceValue::Boolean(false),
+        ChoiceClassContext::new(BTreeSet::new()).expect("stage2 class"),
+        BTreeSet::from([String::from("stage2")]),
+        true,
+    )
+    .expect("stage2 declaration");
+    let selectables = ScenarioSelectables::new(
+        &world,
+        ScenarioSelectableLimits::new(4, 8, 16, 32).expect("two-stage limits"),
+        vec![stage1, stage2],
+    )
+    .expect("two-stage selectables");
+    let seed = Seed::from_u64(0x7477_6f5f_7374_6167);
+    let scenario =
+        ScenarioDefForm::from_components(&world, &Plan::empty(), &Properties::empty(), seed)
+            .expect("two-stage scenario")
+            .with_selectables(selectables)
+            .expect("attach two-stage selectables");
+    let host = LinuxQemuAttemptHostConfig::new(
+        "/sys/fs/cgroup/crucible-two-stage-test",
+        "/tmp/crucible-two-stage-test",
+        "two-stage-test",
+        1,
+        1,
+        65_531,
+        65_531,
+        16,
+        1_024,
+        Duration::from_secs(1),
+    )
+    .expect("two-stage host");
+    let resources = AttemptResourceLimits::new(1, 256 * 1024 * 1024, 1024 * 1024 * 1024, 10_000)
+        .expect("two-stage resources");
+    let lifecycle =
+        ProductionVmLifecycleConfig::new("qemu", "plugin", "kernel", "root", "run-state");
+
+    (
+        GuardedDefaultCampaignRunRequest::new(
+            scenario,
+            seed,
+            "two-stage-engine-test",
+            "two-stage-qemu-test",
+            lifecycle,
+            host,
+            resources,
+        ),
+        node,
+    )
+}
+
+fn run_two_stage_campaign(
+    request: GuardedDefaultCampaignRunRequest,
+    node: NodeId,
+) -> GuardedDefaultCampaignRun {
+    let starts = Arc::new(AtomicUsize::new(0));
+    let (factory, evidence) = QemuObservedFreshAttemptLifecycleFactory::with_evidence(
+        TwoStageSelectableLifecycleFactory { node, starts },
+    );
+    let runner = QemuFreshExecutionRunner::new(factory, QemuFreshModeledDriver);
+    run_guarded_default_campaign_with_runner(request, runner, evidence)
+        .expect("two-stage guarded campaign should complete")
+}
+
+fn stage1_choice_index(configuration: &Configuration) -> Option<u64> {
+    let first = configuration.schedule.decisions().first()?;
+    let Decision::Selection(decision) = first else {
+        return None;
+    };
+    let decoded = decision.selection().ok()?;
+    let ChoiceValue::Integer(IntegerValue::Unsigned(value)) = decoded.value() else {
+        return None;
+    };
+    Some(*value)
+}
+
+fn selection_depth(configuration: &Configuration) -> usize {
+    configuration
+        .schedule
+        .decisions()
+        .iter()
+        .filter(|decision| matches!(decision, Decision::Selection(_)))
+        .count()
+}
+
+struct ScriptedFormalOracleEvaluator {
+    mode: crucible_session::FormalOracleMode,
+    dedup_mode: crucible_campaign::AbstractDedupMode,
+    violating_stage1_branches: BTreeSet<u64>,
+    resets: Arc<AtomicUsize>,
+}
+
+impl ScriptedFormalOracleEvaluator {
+    fn new(
+        mode: crucible_session::FormalOracleMode,
+        dedup_mode: crucible_campaign::AbstractDedupMode,
+        violating_stage1_branches: BTreeSet<u64>,
+    ) -> Self {
+        Self {
+            mode,
+            dedup_mode,
+            violating_stage1_branches,
+            resets: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl GuardedCampaignFormalOracleEvaluator for ScriptedFormalOracleEvaluator {
+    fn lineage_pin(&self) -> Option<crucible_campaign::FormalOracleLineagePin> {
+        crucible_campaign::FormalOracleLineagePin::new(
+            "blake3:scripted-formal-oracle-test",
+            vec![crucible_campaign::ChannelRequirement::channel_only(
+                crucible_campaign::TraceChannel::GUEST_MARKERS,
+            )],
+            self.dedup_mode,
+        )
+        .ok()
+    }
+
+    fn mode(&self) -> crucible_session::FormalOracleMode {
+        self.mode
+    }
+
+    fn dedup_mode(&self) -> crucible_campaign::AbstractDedupMode {
+        self.dedup_mode
+    }
+
+    fn clear_trace_sink(&self) {
+        self.resets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn evaluate_attempt(
+        &self,
+        configuration: &Configuration,
+        quantum_index: u64,
+    ) -> Result<GuardedCampaignFormalOracleOutcome, GuardedCampaignFormalOracleError> {
+        let depth = selection_depth(configuration);
+        let branch = stage1_choice_index(configuration);
+        let guidance = match (depth, branch) {
+            (0, _) => crucible_campaign::OracleGuidance {
+                abstract_state_key: String::from("stage=root"),
+                transition_kind: String::from("init"),
+                margins: BTreeMap::from([(String::from("bdp_headroom"), 1_000)]),
+                fork_interest: crucible_campaign::ForkInterest {
+                    priority: 100,
+                    tags: vec![String::from("root")],
+                    recommended_anchor: false,
+                },
+                causally_relevant_seqs: vec![0],
+            },
+            // Branch 1 is close to an invariant cliff (`margin = 2`, high fork priority).
+            (1, Some(1)) => crucible_campaign::OracleGuidance {
+                abstract_state_key: String::from("stage=d1|state=cliff"),
+                transition_kind: String::from("enter_cliff"),
+                margins: BTreeMap::from([(String::from("bdp_headroom"), 2)]),
+                fork_interest: crucible_campaign::ForkInterest {
+                    priority: 950,
+                    tags: vec![String::from("near_bdp_cliff")],
+                    recommended_anchor: true,
+                },
+                causally_relevant_seqs: vec![0, 1],
+            },
+            // Branches 0 and 2 both collapse to the same idle abstract state key!
+            (1, Some(0 | 2)) => crucible_campaign::OracleGuidance {
+                abstract_state_key: String::from("stage=d1|state=idle"),
+                transition_kind: String::from("idle_wait"),
+                margins: BTreeMap::from([(String::from("bdp_headroom"), 5_000)]),
+                fork_interest: crucible_campaign::ForkInterest {
+                    priority: 10,
+                    tags: vec![String::from("idle")],
+                    recommended_anchor: false,
+                },
+                causally_relevant_seqs: vec![0, 1],
+            },
+            _ => crucible_campaign::OracleGuidance {
+                abstract_state_key: format!("stage=d{depth}|branch={branch:?}"),
+                transition_kind: String::from("leaf"),
+                margins: BTreeMap::from([(String::from("bdp_headroom"), 500)]),
+                fork_interest: crucible_campaign::ForkInterest {
+                    priority: 50,
+                    tags: Vec::new(),
+                    recommended_anchor: false,
+                },
+                causally_relevant_seqs: vec![0, 1, 2],
+            },
+        };
+
+        let mut violations = Vec::new();
+        if depth == 1
+            && let Some(b) = branch
+            && self.violating_stage1_branches.contains(&b)
+        {
+            violations.push(crucible_session::FormalOracleViolation {
+                oracle_id: String::from("test/scripted-workload-oracle"),
+                oracle_digest: String::from("blake3:scripted-formal-oracle-test"),
+                quantum_index,
+                step_index: 1,
+                machine: String::from("scripted"),
+                invariant: String::from("bdp_safety_bound"),
+                failed_guard: format!("branch_{b}_breached_bound"),
+                reason: format!("branch {b} violated bdp_safety_bound"),
+                causal_event_seqs: vec![0, 1],
+                state: serde_json::json!({ "branch": b }),
+            });
+        }
+
+        Ok(GuardedCampaignFormalOracleOutcome {
+            evaluated_events: depth + 1,
+            guidance: Some(guidance),
+            violations,
+        })
+    }
+}
+
+#[test]
+fn formal_guided_exploration_prioritizes_cliff_over_idle_and_soft_dedup_never_prunes() {
+    for strategy in [
+        GuardedCampaignExplorationStrategy::CoverageGuided,
+        GuardedCampaignExplorationStrategy::BreadthFirst,
+    ] {
+        let (request, node) = two_stage_selectable_request();
+        let exploration =
+            GuardedCampaignExploration::new(16, None, false, strategy).expect("guided exploration");
+        let evaluator = Arc::new(ScriptedFormalOracleEvaluator::new(
+            crucible_session::FormalOracleMode::Observe,
+            crucible_campaign::AbstractDedupMode::Soft,
+            BTreeSet::new(),
+        ));
+        let request = request
+            .with_exploration(exploration)
+            .with_formal_oracle_evaluator(evaluator);
+
+        let completed = run_two_stage_campaign(request, node);
+
+        // 1 root + 3 depth-1 + 6 depth-2 = 10 states; Soft dedup must never prune any concrete state.
+        assert_eq!(completed.observations().len(), 10);
+        assert_eq!(
+            completed.exploration_completion(),
+            Some(GuardedCampaignExplorationCompletion::Exhausted)
+        );
+        assert!(
+            completed
+                .observations()
+                .iter()
+                .all(|obs| obs.formal_guidance().is_some()),
+            "every observation must retain its captured formal guidance snapshot"
+        );
+
+        // Inspect the order in which depth-2 children were expanded:
+        // Branch 1 (cliff) must be expanded strictly before Branch 0 (novel idle),
+        // which must be expanded strictly before Branch 2 (revisited idle under soft dedup).
+        let depth2_parent_branches: Vec<u64> = completed
+            .observations()
+            .iter()
+            .filter(|obs| selection_depth(obs.configuration()) == 2)
+            .filter_map(|obs| stage1_choice_index(obs.configuration()))
+            .collect();
+        assert_eq!(depth2_parent_branches.len(), 6);
+        let first_cliff = depth2_parent_branches
+            .iter()
+            .position(|&b| b == 1)
+            .expect("cliff branch must be expanded");
+        let first_novel_idle = depth2_parent_branches
+            .iter()
+            .position(|&b| b == 0)
+            .expect("novel idle branch must be expanded");
+        let first_revisited_idle = depth2_parent_branches
+            .iter()
+            .position(|&b| b == 2)
+            .expect("revisited idle branch must still be expanded under soft dedup");
+        assert!(
+            first_cliff < first_novel_idle,
+            "cliff branch must be expanded before idle branch for {strategy:?}: {depth2_parent_branches:?}"
+        );
+        assert!(
+            first_novel_idle < first_revisited_idle,
+            "novel idle branch must be expanded before revisited idle branch under soft dedup for {strategy:?}: {depth2_parent_branches:?}"
+        );
+    }
+}
+
+#[test]
+fn formal_guided_exploration_hard_dedup_skips_expanding_revisited_abstract_states() {
+    for strategy in [
+        GuardedCampaignExplorationStrategy::CoverageGuided,
+        GuardedCampaignExplorationStrategy::BreadthFirst,
+    ] {
+        let (request, node) = two_stage_selectable_request();
+        let exploration = GuardedCampaignExploration::new(16, None, false, strategy)
+            .expect("hard-dedup exploration");
+        let evaluator = Arc::new(ScriptedFormalOracleEvaluator::new(
+            crucible_session::FormalOracleMode::Observe,
+            crucible_campaign::AbstractDedupMode::Hard,
+            BTreeSet::new(),
+        ));
+        let request = request
+            .with_exploration(exploration)
+            .with_formal_oracle_evaluator(evaluator);
+
+        let completed = run_two_stage_campaign(request, node);
+
+        // Branch 2 revisits `stage=d1|state=idle`, so hard dedup skips expanding its depth-2 subtree:
+        // 1 root + 3 depth-1 + 4 depth-2 (branches 0 & 1 only) = 8 observations, 3 branch acceptances.
+        assert_eq!(completed.observations().len(), 8);
+        assert_eq!(completed.branch_acceptances().len(), 3);
+        assert_eq!(
+            completed.exploration_completion(),
+            Some(GuardedCampaignExplorationCompletion::Exhausted)
+        );
+
+        let depth2_parent_branches: Vec<u64> = completed
+            .observations()
+            .iter()
+            .filter(|obs| selection_depth(obs.configuration()) == 2)
+            .filter_map(|obs| stage1_choice_index(obs.configuration()))
+            .collect();
+        assert_eq!(depth2_parent_branches.len(), 4);
+        assert!(
+            !depth2_parent_branches.contains(&2),
+            "hard dedup must skip expanding revisited branch 2 for {strategy:?}: {depth2_parent_branches:?}"
+        );
+        assert_eq!(
+            depth2_parent_branches[0], 1,
+            "cliff branch 1 must still expand first under hard dedup for {strategy:?}: {depth2_parent_branches:?}"
+        );
+    }
+}
+
+#[test]
+fn formal_oracle_violations_honor_oracle_mode_and_on_violation_stop_vs_collect() {
+    let violating = BTreeSet::from([0_u64, 1_u64]);
+
+    // 1. FailClosed + stop_on_finding = true stops at the first violating observation.
+    let (stop_req, stop_node) = two_stage_selectable_request();
+    let stop_exploration = GuardedCampaignExploration::new(
+        16,
+        None,
+        true,
+        GuardedCampaignExplorationStrategy::CoverageGuided,
+    )
+    .expect("stop exploration");
+    let stop_run = run_two_stage_campaign(
+        stop_req
+            .with_exploration(stop_exploration)
+            .with_formal_oracle_evaluator(Arc::new(ScriptedFormalOracleEvaluator::new(
+                crucible_session::FormalOracleMode::FailClosed,
+                crucible_campaign::AbstractDedupMode::Soft,
+                violating.clone(),
+            ))),
+        stop_node,
+    );
+    assert_eq!(
+        stop_run.exploration_completion(),
+        Some(GuardedCampaignExplorationCompletion::Finding)
+    );
+    let stop_violation_obs: Vec<_> = stop_run
+        .observations()
+        .iter()
+        .filter(|obs| !obs.formal_oracle_violations().is_empty())
+        .collect();
+    assert_eq!(stop_violation_obs.len(), 1);
+    assert_eq!(
+        stop_violation_obs[0].formal_oracle_violations()[0].invariant,
+        "bdp_safety_bound"
+    );
+
+    // 2. FailClosed + stop_on_finding = false (`collect`) collects both violating observations.
+    let (collect_req, collect_node) = two_stage_selectable_request();
+    let collect_exploration = GuardedCampaignExploration::new(
+        16,
+        None,
+        false,
+        GuardedCampaignExplorationStrategy::CoverageGuided,
+    )
+    .expect("collect exploration");
+    let collect_run = run_two_stage_campaign(
+        collect_req
+            .with_exploration(collect_exploration)
+            .with_formal_oracle_evaluator(Arc::new(ScriptedFormalOracleEvaluator::new(
+                crucible_session::FormalOracleMode::FailClosed,
+                crucible_campaign::AbstractDedupMode::Soft,
+                violating.clone(),
+            ))),
+        collect_node,
+    );
+    assert_eq!(
+        collect_run.exploration_completion(),
+        Some(GuardedCampaignExplorationCompletion::Exhausted)
+    );
+    let collect_violation_obs: Vec<_> = collect_run
+        .observations()
+        .iter()
+        .filter(|obs| !obs.formal_oracle_violations().is_empty())
+        .collect();
+    assert_eq!(collect_violation_obs.len(), 2);
+
+    // 3. Observe + stop_on_finding = true records violations without halting early.
+    let (observe_req, observe_node) = two_stage_selectable_request();
+    let observe_exploration = GuardedCampaignExploration::new(
+        16,
+        None,
+        true,
+        GuardedCampaignExplorationStrategy::CoverageGuided,
+    )
+    .expect("observe exploration");
+    let observe_run = run_two_stage_campaign(
+        observe_req
+            .with_exploration(observe_exploration)
+            .with_formal_oracle_evaluator(Arc::new(ScriptedFormalOracleEvaluator::new(
+                crucible_session::FormalOracleMode::Observe,
+                crucible_campaign::AbstractDedupMode::Soft,
+                violating,
+            ))),
+        observe_node,
+    );
+    assert_eq!(
+        observe_run.exploration_completion(),
+        Some(GuardedCampaignExplorationCompletion::Exhausted)
+    );
+    let observe_violation_obs: Vec<_> = observe_run
+        .observations()
+        .iter()
+        .filter(|obs| !obs.formal_oracle_violations().is_empty())
+        .collect();
+    assert_eq!(observe_violation_obs.len(), 2);
+}
+
+#[test]
+fn unguided_exploration_is_bit_identical_without_formal_oracle() {
+    for strategy in [
+        GuardedCampaignExplorationStrategy::CoverageGuided,
+        GuardedCampaignExplorationStrategy::BreadthFirst,
+    ] {
+        let (req_a, node_a) = two_stage_selectable_request();
+        let (req_b, node_b) = two_stage_selectable_request();
+        let exploration = GuardedCampaignExploration::new(16, None, false, strategy)
+            .expect("unguided exploration");
+        let run_a = run_two_stage_campaign(req_a.with_exploration(exploration), node_a);
+        let run_b = run_two_stage_campaign(req_b.with_exploration(exploration), node_b);
+
+        assert_eq!(run_a.final_snapshot(), run_b.final_snapshot());
+        assert_eq!(run_a.branch_acceptances(), run_b.branch_acceptances());
+        let ids_a: Vec<_> = run_a.observations().iter().map(|o| o.id()).collect();
+        let ids_b: Vec<_> = run_b.observations().iter().map(|o| o.id()).collect();
+        assert_eq!(ids_a, ids_b);
+        assert!(
+            run_a
+                .observations()
+                .iter()
+                .all(|o| o.formal_guidance().is_none() && o.formal_oracle_violations().is_empty())
+        );
+    }
+}

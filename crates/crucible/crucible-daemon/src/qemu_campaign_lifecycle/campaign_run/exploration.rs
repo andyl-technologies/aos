@@ -20,6 +20,10 @@ use crucible_campaign::{
 use crucible_engine::Seed;
 
 use super::executor::{LocalPlannerMeter, LocalPlannerMeterError};
+use super::formal_guidance::{
+    GuardedCampaignFormalOracleEvaluator, SharedFormalGuidedPlanner, SharedFormalGuidedPuctEngine,
+    SharedFormalGuidedSearchEngine,
+};
 use super::{DEFAULT_RUN_PLANNER_SCAN, GuardedDefaultCampaignRunError};
 
 type AuthorizedSearchPlanner =
@@ -28,6 +32,10 @@ type AuthorizedPuctPlanner =
     AuthorizedPlannerService<crucible_campaign::CanonicalPuctPlanner, LocalPlannerMeter>;
 type AuthorizedBeamPlanner =
     AuthorizedPlannerService<crucible_campaign::CanonicalBeamPlanner, LocalPlannerMeter>;
+type AuthorizedFormalGuidedSearchPlanner =
+    AuthorizedPlannerService<SharedFormalGuidedSearchEngine, LocalPlannerMeter>;
+type AuthorizedFormalGuidedPuctPlanner =
+    AuthorizedPlannerService<SharedFormalGuidedPuctEngine, LocalPlannerMeter>;
 
 pub(super) type LocalCampaignPlannerServiceError =
     AuthorizedPlannerServiceError<CampaignCodecError, LocalPlannerMeterError>;
@@ -234,6 +242,8 @@ pub(super) enum LocalCampaignPlannerService {
     Search(AuthorizedSearchPlanner),
     Puct(AuthorizedPuctPlanner),
     Beam(AuthorizedBeamPlanner),
+    FormalGuidedSearch(AuthorizedFormalGuidedSearchPlanner),
+    FormalGuidedPuct(AuthorizedFormalGuidedPuctPlanner),
 }
 
 impl PlannerService for LocalCampaignPlannerService {
@@ -244,6 +254,12 @@ impl PlannerService for LocalCampaignPlannerService {
             (Self::Search(service), ExplorerPolicy::Exhaustive { .. }) => service.plan(request),
             (Self::Puct(service), ExplorerPolicy::TreeSearch { .. }) => service.plan(request),
             (Self::Beam(service), ExplorerPolicy::Beam { .. }) => service.plan(request),
+            (Self::FormalGuidedSearch(service), ExplorerPolicy::Exhaustive { .. }) => {
+                service.plan(request)
+            }
+            (Self::FormalGuidedPuct(service), ExplorerPolicy::TreeSearch { .. }) => {
+                service.plan(request)
+            }
             _ => Err(AuthorizedPlannerServiceError::InvalidOutput(
                 CampaignCodecError::InvalidValue {
                     reason: "local campaign explorer policy changed after planner attachment",
@@ -331,7 +347,14 @@ where
 pub(super) fn local_campaign_planner<E>(
     repository: &std::sync::Arc<CampaignRepository>,
     exploration: Option<GuardedCampaignExploration>,
-) -> Result<CampaignPlannerDriver<LocalCampaignPlannerService>, GuardedDefaultCampaignRunError<E>>
+    formal_oracle: Option<&dyn GuardedCampaignFormalOracleEvaluator>,
+) -> Result<
+    (
+        CampaignPlannerDriver<LocalCampaignPlannerService>,
+        Option<SharedFormalGuidedPlanner>,
+    ),
+    GuardedDefaultCampaignRunError<E>,
+>
 where
     E: Error + 'static,
 {
@@ -339,50 +362,94 @@ where
         .map_err(GuardedDefaultCampaignRunError::Codec)?;
     let planner_kind =
         LocalCampaignPlannerKind::from(exploration.map(GuardedCampaignExploration::strategy));
-    let (engine, artifact, initial_state, service) = match planner_kind {
-        LocalCampaignPlannerKind::Search(strategy) => {
-            let basis = repository
-                .publish_canonical_search_planner_basis(strategy)
-                .map_err(GuardedDefaultCampaignRunError::Repository)?;
-            (
-                basis.engine().clone(),
-                basis.artifact().clone(),
-                basis.initial_state().clone(),
-                LocalCampaignPlannerService::Search(AuthorizedPlannerService::new(
-                    crucible_campaign::CanonicalSearchPlanner::new(strategy),
-                    LocalPlannerMeter,
-                )),
-            )
-        }
-        LocalCampaignPlannerKind::Puct => {
-            let basis = repository
-                .publish_canonical_puct_planner_basis()
-                .map_err(GuardedDefaultCampaignRunError::Repository)?;
-            (
-                basis.engine().clone(),
-                basis.artifact().clone(),
-                basis.initial_state().clone(),
-                LocalCampaignPlannerService::Puct(AuthorizedPlannerService::new(
-                    crucible_campaign::CanonicalPuctPlanner,
-                    LocalPlannerMeter,
-                )),
-            )
-        }
-        LocalCampaignPlannerKind::Beam => {
-            let basis = repository
-                .publish_canonical_beam_planner_basis()
-                .map_err(GuardedDefaultCampaignRunError::Repository)?;
-            (
-                basis.engine().clone(),
-                basis.artifact().clone(),
-                basis.initial_state().clone(),
-                LocalCampaignPlannerService::Beam(AuthorizedPlannerService::new(
-                    crucible_campaign::CanonicalBeamPlanner,
-                    LocalPlannerMeter,
-                )),
-            )
-        }
-    };
+    let (engine, artifact, initial_state, service, shared_guided) =
+        match (planner_kind, formal_oracle) {
+            (LocalCampaignPlannerKind::Search(strategy), None) => {
+                let basis = repository
+                    .publish_canonical_search_planner_basis(strategy)
+                    .map_err(GuardedDefaultCampaignRunError::Repository)?;
+                (
+                    basis.engine().clone(),
+                    basis.artifact().clone(),
+                    basis.initial_state().clone(),
+                    LocalCampaignPlannerService::Search(AuthorizedPlannerService::new(
+                        crucible_campaign::CanonicalSearchPlanner::new(strategy),
+                        LocalPlannerMeter,
+                    )),
+                    None,
+                )
+            }
+            (LocalCampaignPlannerKind::Search(strategy), Some(oracle)) => {
+                let basis = repository
+                    .publish_formal_guided_search_planner_basis(strategy)
+                    .map_err(GuardedDefaultCampaignRunError::Repository)?;
+                let config =
+                    crucible_campaign::GuidedRankingConfig::for_dedup_mode(oracle.dedup_mode());
+                let guided = crucible_campaign::FormalGuidedSearchPlanner::new(strategy, config)
+                    .with_adversarial_seeds(oracle.adversarial_seeds().to_vec());
+                let (shared_engine, handle) = SharedFormalGuidedSearchEngine::new(guided);
+                (
+                    basis.engine().clone(),
+                    basis.artifact().clone(),
+                    basis.initial_state().clone(),
+                    LocalCampaignPlannerService::FormalGuidedSearch(AuthorizedPlannerService::new(
+                        shared_engine,
+                        LocalPlannerMeter,
+                    )),
+                    Some(SharedFormalGuidedPlanner::Search(handle)),
+                )
+            }
+            (LocalCampaignPlannerKind::Puct, None) => {
+                let basis = repository
+                    .publish_canonical_puct_planner_basis()
+                    .map_err(GuardedDefaultCampaignRunError::Repository)?;
+                (
+                    basis.engine().clone(),
+                    basis.artifact().clone(),
+                    basis.initial_state().clone(),
+                    LocalCampaignPlannerService::Puct(AuthorizedPlannerService::new(
+                        crucible_campaign::CanonicalPuctPlanner,
+                        LocalPlannerMeter,
+                    )),
+                    None,
+                )
+            }
+            (LocalCampaignPlannerKind::Puct, Some(oracle)) => {
+                let basis = repository
+                    .publish_formal_guided_puct_planner_basis()
+                    .map_err(GuardedDefaultCampaignRunError::Repository)?;
+                let config =
+                    crucible_campaign::GuidedRankingConfig::for_dedup_mode(oracle.dedup_mode());
+                let guided = crucible_campaign::FormalGuidedPuctPlanner::new(config)
+                    .with_adversarial_seeds(oracle.adversarial_seeds().to_vec());
+                let (shared_engine, handle) = SharedFormalGuidedPuctEngine::new(guided);
+                (
+                    basis.engine().clone(),
+                    basis.artifact().clone(),
+                    basis.initial_state().clone(),
+                    LocalCampaignPlannerService::FormalGuidedPuct(AuthorizedPlannerService::new(
+                        shared_engine,
+                        LocalPlannerMeter,
+                    )),
+                    Some(SharedFormalGuidedPlanner::Puct(handle)),
+                )
+            }
+            (LocalCampaignPlannerKind::Beam, _) => {
+                let basis = repository
+                    .publish_canonical_beam_planner_basis()
+                    .map_err(GuardedDefaultCampaignRunError::Repository)?;
+                (
+                    basis.engine().clone(),
+                    basis.artifact().clone(),
+                    basis.initial_state().clone(),
+                    LocalCampaignPlannerService::Beam(AuthorizedPlannerService::new(
+                        crucible_campaign::CanonicalBeamPlanner,
+                        LocalPlannerMeter,
+                    )),
+                    None,
+                )
+            }
+        };
     let planner = CampaignPlannerDriver::new(
         std::sync::Arc::clone(repository),
         PlannerClient::new(service),
@@ -393,11 +460,12 @@ where
         planning_budget,
     )
     .map_err(GuardedDefaultCampaignRunError::PlannerConfiguration)?;
-    Ok(match planner_kind {
+    let planner = match planner_kind {
         LocalCampaignPlannerKind::Search(_) => planner.require_exhaustive_policy(),
         LocalCampaignPlannerKind::Puct => planner.require_tree_search_policy(),
         LocalCampaignPlannerKind::Beam => planner.require_beam_policy(),
-    })
+    };
+    Ok((planner, shared_guided))
 }
 
 pub(super) fn publish_all_candidates_generator(

@@ -968,6 +968,15 @@ impl<'a> QemuAttemptContinuation<'a> {
     }
 }
 
+/// Disposition after attempting to promote a settled `NextChoice` lifecycle
+/// into a campaign hot-fork source world instead of shutting it down.
+pub(crate) enum QemuDecisionPointPromotion<L> {
+    /// The lifecycle was consumed and staged as a retained hot-fork source world.
+    Promoted,
+    /// Promotion was declined or ineligible; the unchanged lifecycle must shut down normally.
+    Declined(L),
+}
+
 /// Factory for one guarded scenario-genesis lifecycle used by the campaign runner.
 pub(crate) trait QemuFreshAttemptLifecycleFactory {
     /// Exact lifecycle owner created for one attempt.
@@ -1019,4 +1028,32 @@ pub(crate) trait QemuFreshAttemptLifecycleFactory {
         signal_fault_replay: &crucible_engine::SignalFaultCampaignReplayPlan,
         context: &AttemptExecutionContext,
     ) -> Result<Self::Lifecycle, AttemptWorkerFailure<Self::Error>>;
+
+    /// Attempts to promote a settled `NextChoice` lifecycle into a retained
+    /// hot-fork source world instead of tearing down its QEMU processes.
+    ///
+    /// Default implementations decline and return `lifecycle` unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] if evidence completion fails after promotion.
+    fn try_promote_decision_point(
+        &mut self,
+        lifecycle: Self::Lifecycle,
+        _input: &CrucibleAttemptExecution,
+        _context: &AttemptExecutionContext,
+        _configuration: &Configuration,
+    ) -> Result<QemuDecisionPointPromotion<Self::Lifecycle>, SchedulerError> {
+        Ok(QemuDecisionPointPromotion::Declined(lifecycle))
+    }
+
+    /// Reconciles any staged decision-point promotion after durable publication.
+    fn reconcile_promoted_decision_point(
+        &mut self,
+        _disposition: crate::AttemptExecutionDisposition,
+    ) {
+    }
+
+    /// Retires any un-reconciled staged decision-point promotion on quarantine or drop.
+    fn quarantine_promoted_decision_point(&mut self) {}
 }

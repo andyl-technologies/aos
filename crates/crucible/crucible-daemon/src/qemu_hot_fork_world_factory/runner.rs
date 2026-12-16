@@ -20,6 +20,11 @@ pub(crate) enum QemuHotForkWorldExecutionAttempt {
     Executed(CrucibleExecutionOutcome),
 }
 
+enum PendingHotForkExecution<L> {
+    Lifecycle(L),
+    Promoted,
+}
+
 /// Production whole-world runner with publication-ordered source recovery.
 pub struct QemuHotForkWorldExecutionRunner<F, D>
 where
@@ -27,7 +32,7 @@ where
 {
     factory: F,
     driver: D,
-    pending: Option<F::Lifecycle>,
+    pending: Option<PendingHotForkExecution<F::Lifecycle>>,
 }
 
 impl<F, D> QemuHotForkWorldExecutionRunner<F, D>
@@ -46,8 +51,14 @@ where
 
     /// Transfers a pending retained world to the factory's quarantine owner.
     pub(crate) fn quarantine_pending_execution(&mut self) {
-        if let Some(lifecycle) = self.pending.take() {
-            self.factory.quarantine(lifecycle);
+        match self.pending.take() {
+            Some(PendingHotForkExecution::Lifecycle(lifecycle)) => {
+                self.factory.quarantine(lifecycle);
+            }
+            Some(PendingHotForkExecution::Promoted) => {
+                self.factory.quarantine_promoted_decision_point();
+            }
+            None => {}
         }
     }
 }
@@ -73,6 +84,8 @@ pub enum QemuHotForkWorldExecutionRunnerError<F, D> {
     CheckpointCapture(SchedulerError),
     /// Exact terminal execution fingerprint capture failed before teardown.
     TerminalFingerprintCapture(SchedulerError),
+    /// Reading the live runtime's canonical resolved-effect trace failed.
+    ResolvedEffectTraceCapture(SchedulerError),
     /// Durable checkpoint handoff failed.
     CheckpointHandoff(CheckpointHandoffFailure),
     /// Final drain or adopted-node cleanup failed.
@@ -128,6 +141,12 @@ impl<F: std::fmt::Display, D: std::fmt::Display> std::fmt::Display
                     "capture production hot-fork terminal fingerprints: {error}"
                 )
             }
+            Self::ResolvedEffectTraceCapture(error) => {
+                write!(
+                    formatter,
+                    "capture production hot-fork resolved-effect trace: {error}"
+                )
+            }
             Self::CheckpointHandoff(error) => {
                 write!(formatter, "handoff production hot-fork checkpoint: {error}")
             }
@@ -163,6 +182,7 @@ where
             Self::Start(error)
             | Self::CheckpointCapture(error)
             | Self::TerminalFingerprintCapture(error)
+            | Self::ResolvedEffectTraceCapture(error)
             | Self::Cleanup(error) => Some(error),
             Self::Driver(error) => Some(error),
             Self::CheckpointHandoff(error) => Some(error),
@@ -239,7 +259,7 @@ where
                 AttemptWorkerFailure::Terminal(QemuHotForkWorldExecutionRunnerError::Start(error))
             })
             .and_then(|materialization| {
-                let (source, target) = match input.start() {
+                let (default_source, target) = match input.start() {
                     crate::CrucibleResolvedAttemptStart::Discover { configuration } => {
                         (configuration, configuration)
                     }
@@ -251,11 +271,35 @@ where
                         (boundary, boundary)
                     }
                 };
+                let source = match (
+                    context.hot_fork_source_configuration(),
+                    materialization.restored_configuration(),
+                ) {
+                    (Some(_), Some(restored)) => {
+                        let prefix_matches = restored.def == target.def
+                            && restored.schedule.len() <= target.schedule.len()
+                            && target.schedule.decisions()[..restored.schedule.len()]
+                                == restored.schedule.decisions()[..];
+                        if !prefix_matches {
+                            return Err(AttemptWorkerFailure::Terminal(
+                                QemuHotForkWorldExecutionRunnerError::Start(
+                                    SchedulerError::BoundaryViolation {
+                                        message: String::from(
+                                            "hot-fork source configuration is not a prefix of the target attempt start",
+                                        ),
+                                    },
+                                ),
+                            ));
+                        }
+                        restored.clone()
+                    }
+                    _ => default_source.clone(),
+                };
                 let materialization =
                     crate::qemu_campaign_lifecycle::materialize_start_from::<F::Error, D::Error>(
                         &mut lifecycle,
                         input,
-                        source.clone(),
+                        source,
                         target,
                         context,
                         materialization,
@@ -312,21 +356,69 @@ where
                 .map(|()| pending)
                 .map_err(map_hot_fork_terminal_fingerprint_capture_failure)
         });
-        let cleanup = lifecycle.shutdown();
+        let captured_trace = if matches!(&driven, Ok(HotForkRunnerResult::Observation(_))) {
+            lifecycle.resolved_effect_trace()
+        } else {
+            Ok(None)
+        };
+        let promotion_configuration = match &driven {
+            Ok(HotForkRunnerResult::Observation(pending))
+                if captured_trace.is_ok()
+                    && !context.cancellation().is_canceled()
+                    && lifecycle.exact_checkpoint_ready().unwrap_or(false) =>
+            {
+                self.driver.promotable_decision_point(pending).cloned()
+            }
+            _ => None,
+        };
+        let (pending_execution, cleanup) = if let Some(decision_config) = promotion_configuration {
+            match self.factory.try_promote_decision_point(
+                lifecycle,
+                input,
+                context,
+                &decision_config,
+            ) {
+                Ok(crate::qemu_campaign_lifecycle::QemuDecisionPointPromotion::Promoted) => {
+                    (Some(PendingHotForkExecution::Promoted), Ok(Vec::new()))
+                }
+                Ok(crate::qemu_campaign_lifecycle::QemuDecisionPointPromotion::Declined(
+                    mut lifecycle,
+                )) => {
+                    let cleanup = lifecycle.shutdown();
+                    (Some(PendingHotForkExecution::Lifecycle(lifecycle)), cleanup)
+                }
+                Err(error) => (None, Err(error)),
+            }
+        } else {
+            let cleanup = lifecycle.shutdown();
+            (Some(PendingHotForkExecution::Lifecycle(lifecycle)), cleanup)
+        };
+        let quarantine_execution =
+            |factory: &mut F, execution: Option<PendingHotForkExecution<F::Lifecycle>>| {
+                match execution {
+                    Some(PendingHotForkExecution::Lifecycle(lifecycle)) => {
+                        factory.quarantine(lifecycle);
+                    }
+                    Some(PendingHotForkExecution::Promoted) => {
+                        factory.quarantine_promoted_decision_point();
+                    }
+                    None => {}
+                }
+            };
         let (pending, final_events) = match (driven, cleanup) {
             (Ok(pending), Ok(events)) => (pending, events),
             (Err(failure), Ok(_)) => {
-                self.factory.quarantine(lifecycle);
+                quarantine_execution(&mut self.factory, pending_execution);
                 return Err(failure);
             }
             (Ok(_), Err(cleanup)) => {
-                self.factory.quarantine(lifecycle);
+                quarantine_execution(&mut self.factory, pending_execution);
                 return Err(AttemptWorkerFailure::Terminal(
                     QemuHotForkWorldExecutionRunnerError::Cleanup(cleanup),
                 ));
             }
             (Err(failure), Err(cleanup)) => {
-                self.factory.quarantine(lifecycle);
+                quarantine_execution(&mut self.factory, pending_execution);
                 return Err(AttemptWorkerFailure::Terminal(
                     QemuHotForkWorldExecutionRunnerError::CleanupAfterRunner {
                         failure: Box::new(failure.into_error()),
@@ -335,12 +427,24 @@ where
                 ));
             }
         };
+        let resolved_effect_trace = match captured_trace {
+            Ok(trace) => trace,
+            Err(error) => {
+                quarantine_execution(&mut self.factory, pending_execution);
+                return Err(AttemptWorkerFailure::Terminal(
+                    QemuHotForkWorldExecutionRunnerError::ResolvedEffectTraceCapture(error),
+                ));
+            }
+        };
         let product = match pending {
             HotForkRunnerResult::Observation(pending) => {
-                match self.driver.seal(pending, final_events) {
+                match self
+                    .driver
+                    .seal_with_trace(pending, final_events, resolved_effect_trace)
+                {
                     Ok(product) => product,
                     Err(failure) => {
-                        self.factory.quarantine(lifecycle);
+                        quarantine_execution(&mut self.factory, pending_execution);
                         return Err(map_hot_fork_driver_failure(failure));
                     }
                 }
@@ -349,7 +453,7 @@ where
                 AttemptExecutionProduct::exact_checkpoint(checkpoint)
             }
         };
-        self.pending = Some(lifecycle);
+        self.pending = pending_execution;
         Ok(QemuHotForkWorldExecutionAttempt::Executed(
             CrucibleExecutionOutcome::new(product, CrucibleMaterializationTier::HotFork),
         ))
@@ -366,32 +470,40 @@ where
         &mut self,
         disposition: AttemptExecutionDisposition,
     ) -> Result<AttemptExecutionReconciliationStep, HotForkWorldRunnerFailure<F, D>> {
-        let Some(mut lifecycle) = self.pending.take() else {
+        let Some(pending) = self.pending.take() else {
             return Err(AttemptWorkerFailure::Terminal(
                 QemuHotForkWorldExecutionRunnerError::NoPendingReconciliation,
             ));
         };
-        match lifecycle.reconcile_execution_disposition(disposition) {
-            Ok(AttemptExecutionReconciliationStep::Progressed) => {
-                self.pending = Some(lifecycle);
-                Ok(AttemptExecutionReconciliationStep::Progressed)
-            }
-            Ok(AttemptExecutionReconciliationStep::Complete) => {
-                match self.factory.recover(lifecycle) {
-                    Ok(()) => Ok(AttemptExecutionReconciliationStep::Complete),
-                    Err(lifecycle) => {
+        match pending {
+            PendingHotForkExecution::Lifecycle(mut lifecycle) => {
+                match lifecycle.reconcile_execution_disposition(disposition) {
+                    Ok(AttemptExecutionReconciliationStep::Progressed) => {
+                        self.pending = Some(PendingHotForkExecution::Lifecycle(lifecycle));
+                        Ok(AttemptExecutionReconciliationStep::Progressed)
+                    }
+                    Ok(AttemptExecutionReconciliationStep::Complete) => {
+                        match self.factory.recover(lifecycle) {
+                            Ok(()) => Ok(AttemptExecutionReconciliationStep::Complete),
+                            Err(lifecycle) => {
+                                self.factory.quarantine(lifecycle);
+                                Err(AttemptWorkerFailure::Terminal(
+                                    QemuHotForkWorldExecutionRunnerError::SourceRecovery,
+                                ))
+                            }
+                        }
+                    }
+                    Err(error) => {
                         self.factory.quarantine(lifecycle);
                         Err(AttemptWorkerFailure::Terminal(
-                            QemuHotForkWorldExecutionRunnerError::SourceRecovery,
+                            QemuHotForkWorldExecutionRunnerError::Reconciliation(error),
                         ))
                     }
                 }
             }
-            Err(error) => {
-                self.factory.quarantine(lifecycle);
-                Err(AttemptWorkerFailure::Terminal(
-                    QemuHotForkWorldExecutionRunnerError::Reconciliation(error),
-                ))
+            PendingHotForkExecution::Promoted => {
+                self.factory.reconcile_promoted_decision_point(disposition);
+                Ok(AttemptExecutionReconciliationStep::Complete)
             }
         }
     }

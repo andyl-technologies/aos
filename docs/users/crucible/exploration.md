@@ -57,6 +57,32 @@ first-class guest asset flags (`--kernel`, `--root-image`, `--node-root-image`,
 etc.) to override boot images; see
 [Execution isolation](running.md#execution-isolation-non-root-default-vs-opt-in-guarded).
 
+### Hot-forking during search
+
+Local `crucible search` accelerates branch expansion automatically using the
+same whole-world copy-on-write hot-fork machinery as packaged campaigns:
+
+- **Post-boot (`setup-complete`) template worlds.** After guests finish booting
+  and signal `crucible-guest setup-complete`, Crucible captures a live paused
+  post-boot template world so explored branches do not re-boot Linux from cold
+  genesis.
+- **Decision-point (`NextChoice`) hot-fork anchors.** As search reaches choice
+  boundaries (guest selectables or fault decisions), promoted decision-point
+  worlds retained in the `HotForkAnchorCatalog` let sibling branches fork
+  directly from that decision point with copy-on-write RAM and branch-private
+  overlays instead of replaying earlier decisions from boot.
+- **Transparent fallback and bit-exact determinism.** Hot-forking is strictly a
+  performance acceleration. If a decision-point anchor is not promoted yet,
+  Crucible forks from the post-boot template (replaying only the short
+  post-boot decision prefix) or falls back to cold replay from genesis. State
+  identity, canonical event traces, findings, and `.crucible` reproduction
+  artifacts are bit-identical either way.
+
+This works out of the box in non-root local mode as well as in packaged
+campaign daemon deployments; see
+[Hot-fork acceleration](campaigns.md#hot-fork-acceleration) and
+[Hot fork and exact checkpoints](../../engineering/crucible/campaigns/hot-fork-and-checkpoints.md).
+
 ## Coverage-guided fuzzing
 
 `fuzz` samples a `ScenarioFamily`, runs concrete pinned scenarios, and feeds
@@ -97,19 +123,26 @@ non-root by default, and accepts the first-class guest asset flags.
 
 ## Semantic deduplication and formal oracles
 
-When a workload oracle speaking `crucible.formal-oracle.v1` advertises
-`"supports_guidance": true` (such as `bin/spatial-pacing-oracle` or a custom
-oracle built with the `Crucible.Workload` SDK), it emits deterministic
-exploration metadata on every accepted step:
+Rather than searching the schedule space blindly, you can attach a Lean 4
+workload model of your application's **intended behavior** built with
+`Crucible.Workload.Guidance` (such as `bin/spatial-pacing-oracle` or a custom
+oracle speaking `crucible.formal-oracle.v1`). When an attached oracle
+advertises `"supports_guidance": true`, it emits deterministic exploration
+metadata on every accepted step that steers `crucible search` straight toward
+invariant cliffs and identifies high-value hot-fork anchors:
 
-- **`abstract_state_key`** — a canonical summary of the workload's abstract
-  state (for example link state, inflight bucket, queue depths, and fault
-  status);
-- **`margins`** — signed headroom to each proven invariant boundary;
-- **`fork_interest`** — deterministic priority, tags, and recommended fork
-  anchors near invariant cliffs; and
-- **`adversarial_seeds`** — queryable observation prefixes that drive the
-  workload straight onto high-interest boundaries.
+- **`abstract_state_key`** — a canonical summary of the workload's intended
+  abstract state (for example link state, inflight bucket, queue depths, and
+  fault status) used to recognize equivalent abstract states across concrete
+  branches;
+- **`margins`** — signed headroom to each proven invariant boundary, letting
+  guided search prioritize branches whose headroom is shrinking toward zero;
+- **`fork_interest`** — deterministic priority, tags, and
+  `fork_interest.recommended_anchor` flags that identify cliff boundaries where
+  promoting a decision-point hot-fork anchor gives the highest branching
+  payoff; and
+- **`adversarial_seeds`** — queryable deterministic observation prefixes that
+  drive the workload straight onto high-interest boundaries.
 
 Use `--abstract-dedup <soft|hard>` (default `soft`) to control how guided
 exploration reacts when a branch revisits a previously seen
@@ -127,18 +160,26 @@ exploration reacts when a branch revisits a previously seen
 ```sh
 ./result/bin/crucible \
   --seed 0x2a \
-  run scenario.toml \
+  search scenario.toml \
+  --strategy guided \
+  --max-depth 64 \
+  --max-states 256 \
+  --on-violation collect \
   --workload-oracle ./result/bin/spatial-pacing-oracle \
-  --oracle-mode observe \
+  --oracle-mode fail-closed \
   --abstract-dedup soft
 ```
+
+Switch to `--abstract-dedup hard` when you want `search` to spend a tight
+`--max-states` budget exploring distinct abstract states rather than revisiting
+concrete variants of the same abstract key.
 
 Live formal oracle flags (`--formal-model`, `--workload-oracle`,
 `--trace-profile`, `--trace-enable`, `--trace-disable`, `--oracle-mode`,
 `--oracle-encoding`, and `--abstract-dedup`) are accepted on local `run`,
-`replay`, `debug`, `campaign replay`, and `campaign debug` invocations. To
-audit a completed campaign DAG, `Fat == Thin` tape equivalence, and `CRUCOBJE`
-content-store closure offline with zero host provisioning, run
+`search`, `replay`, `debug`, `campaign replay`, and `campaign debug`
+invocations. To audit a completed campaign DAG, `Fat == Thin` tape equivalence,
+and `CRUCOBJE` content-store closure offline with zero host provisioning, run
 `crucible-model diff-campaign <MANIFEST_OR_DIR | ->`. See
 [Formal verification](formal-verification.md) and
 [Formal oracle options](reference-cli.md#formal-oracle-options).

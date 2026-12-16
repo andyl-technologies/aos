@@ -123,6 +123,42 @@ fork when needed. The branch remains
 excluded from campaign replay-oracle and seed/scenario/schedule reproduction
 artifacts.
 
+## Hot-fork acceleration
+
+Exploring a multi-VM Linux scenario by booting every branch from cold genesis
+spends most of its budget on repeated kernel and userspace initialization.
+Crucible accelerates both lazy campaigns and local `crucible search` with
+whole-world copy-on-write **hot-forking**:
+
+- **Post-boot (`setup-complete`) template worlds.** Once every guest finishes
+  initialization and signals `crucible-guest setup-complete`, Crucible pauses
+  the world at an exact instruction-count boundary, freezes its writable disk
+  bases, and retains a live paused post-boot template. Explored branches fork
+  directly from this post-boot template with copy-on-write RAM, branch-private
+  block overlays, fresh private control and shared-memory ring channels, and a
+  cloned host continuation instead of re-booting Linux from cold genesis.
+- **Decision-point (`NextChoice`) hot-fork anchors.** As exploration reaches
+  choice boundaries (guest selectables or fault decisions), Crucible can promote
+  settled decision-point worlds into the `HotForkAnchorCatalog`, indexed by
+  scenario, seed, and schedule prefix. Sibling branches then fork directly from
+  the deepest matching ancestor decision point rather than replaying earlier
+  decisions from boot.
+- **Transparent fallback and bit-exact determinism.** Hot-forking is strictly a
+  performance acceleration and never enters configuration identity or evidence.
+  When a decision-point anchor is not promoted yet (or has been demoted under
+  host memory pressure), Crucible forks from the post-boot template and replays
+  only the short post-boot decision prefix, or falls back to exact-checkpoint
+  restore or cold thin replay from genesis. The resulting state identity,
+  canonical event traces, findings, and `.crucible` reproduction artifacts are
+  bit-identical regardless of which realization tier executed the attempt.
+
+Hot-fork acceleration works out of the box in the default unprivileged non-root
+local mode (including local `crucible search`) as well as in packaged campaign
+daemon deployments (`crucible serve --campaign-packaged-executor`). See
+[Hot-forking during search](exploration.md#hot-forking-during-search) and the
+engineering design in
+[Hot fork and exact checkpoints](../../engineering/crucible/campaigns/hot-fork-and-checkpoints.md).
+
 ## Recovery rules
 
 - Preserve the campaign state directory and every configured immutable leaf as

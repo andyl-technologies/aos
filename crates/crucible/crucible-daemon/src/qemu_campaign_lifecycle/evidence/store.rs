@@ -138,13 +138,48 @@ impl QemuAttemptExecutionEvidence {
             .map_err(|_| evidence_poisoned())
     }
 
-    pub(super) fn reset(&self) -> Result<(), SchedulerError> {
+    pub(in super::super) fn reset(&self) -> Result<(), SchedulerError> {
         let mut snapshot = self.snapshot.lock().map_err(|_| evidence_poisoned())?;
         *snapshot = QemuAttemptExecutionEvidenceSnapshot::default();
         Ok(())
     }
 
-    pub(super) fn record(
+    /// Seeds retained evidence with the authenticated prefix of a resumed or
+    /// hot-forked lifecycle so cumulative frontier, quanta, and event logs match
+    /// an equivalent cold replay from scenario genesis.
+    pub(crate) fn seed_prefix(
+        &self,
+        quanta: u64,
+        frontier: crucible_engine::VirtualTime,
+        entries: &[SchedulerEventLogEntry],
+    ) -> Result<(), SchedulerError> {
+        if quanta == 0 && frontier.ticks == 0 && entries.is_empty() {
+            return Ok(());
+        }
+        let mut snapshot = self.snapshot.lock().map_err(|_| evidence_poisoned())?;
+        append_event_entries(&mut snapshot, entries)?;
+        snapshot.quanta = quanta;
+        snapshot.frontier = frontier;
+        if quanta > 0 {
+            snapshot.latest_quantum_start_events = Some(snapshot.event_log_entries.len() as u64);
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            if matches!(entry.source(), EventSource::Engine)
+                && let SchedulerEventLogPayload::Observable(
+                    ObservableEventPayload::AssertionStateChanged { name, state },
+                ) = entry.payload()
+                && *state == AssertionPhase::Violated
+            {
+                snapshot
+                    .assertion_violation_quantum_starts
+                    .entry(name.name.clone())
+                    .or_insert(index as u64);
+            }
+        }
+        Ok(())
+    }
+
+    pub(in super::super) fn record(
         &self,
         quanta: u64,
         frontier: crucible_engine::VirtualTime,
@@ -291,7 +326,7 @@ impl QemuAttemptExecutionEvidence {
         Ok(())
     }
 
-    pub(super) fn complete(
+    pub(in super::super) fn complete(
         &self,
         entries: &[SchedulerEventLogEntry],
         resolved_effect_trace: Option<Vec<u8>>,

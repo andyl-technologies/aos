@@ -1,6 +1,7 @@
 //! Campaign repository bootstrap, guarded host wiring, and initial replay validation.
 
 use super::*;
+use crate::qemu_hot_fork_world_factory::AttemptWorkerFailureExt;
 
 /// Executes one guarded scenario-default path through shared campaign ownership.
 ///
@@ -14,7 +15,131 @@ pub fn run_guarded_default_campaign(
 ) -> Result<GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError> {
     let host = AttemptHostResourceFactory::open(request.host.clone())
         .map_err(GuardedDefaultCampaignRunError::Host)?;
-    run_guarded_default_campaign_with_host(request, host)
+    run_guarded_default_campaign_with_hot_fork_host(request, host)
+}
+
+pub(in super::super) fn run_guarded_default_campaign_with_hot_fork_host<H>(
+    request: GuardedDefaultCampaignRunRequest,
+    host: H,
+) -> Result<GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError>
+where
+    H: QemuAttemptHostResourceFactory + QemuAttemptSelectedHostResourceFactory,
+    H::Owner: crucible_qemu_host::QemuHotForkChildProcessOwner<
+            Authority = crucible_qemu_host::LinuxQemuHotForkChildProcessAuthority,
+        > + Send
+        + 'static,
+{
+    validate_initial_replay(&request)?;
+    validate_resume_source(&request)?;
+    validate_fresh_qemu_scenario_resources(&request.scenario, request.resources)
+        .map_err(GuardedDefaultCampaignRunError::Resource)?;
+
+    let repository = Arc::new(CampaignRepository::new(
+        Arc::new(MemoryBlobBackend::new(
+            "guarded-campaign-run-campaign",
+            DEFAULT_RUN_REPOSITORY_BYTES,
+        )),
+        Arc::new(MemoryRefBackend::new()),
+    ));
+    let store = CampaignExecutorStore::new(Arc::clone(&repository));
+    let checkpoints = campaign_run_exact_checkpoint_store(&request)?;
+    let exact_retention = Arc::new(CampaignRunFindingExactRetentionSource::new(
+        store.clone(),
+        Arc::clone(&checkpoints),
+    ));
+
+    let host = SharedQemuAttemptHostResourceFactory::new(host);
+    let supplemental_oracle = request.supplemental_finding_oracle.clone();
+    let (main, execution_evidence, mut hot_fork_teardown) = hot_fork::build_campaign_main_runner(
+        &request,
+        Arc::clone(&repository),
+        store.clone(),
+        Arc::clone(&checkpoints),
+        Arc::clone(&exact_retention)
+            as Arc<dyn crate::automatic_finding_runner::FindingExactRetentionSource>,
+        host.clone(),
+        supplemental_oracle.clone(),
+    );
+    let replay_production = QemuAttemptProductionVmLifecycleFactory::new(
+        request.lifecycle.clone(),
+        ComposedQemuAttemptResourceGuardFactory::new(host),
+    )
+    .with_terminal_checkpoints(checkpoints);
+    let (replay_lifecycles, replay_evidence) =
+        QemuObservedFreshAttemptLifecycleFactory::with_evidence(replay_production);
+    let replay_capture = crate::automatic_finding_runner::QemuFindingReplayCaptureProducer::new(
+        request.lifecycle.clone(),
+        replay_evidence,
+        crucible_campaign::MAX_FINDING_REPLAY_PUBLICATION_STATIC_BYTES,
+    );
+    let replay = QemuFreshExecutionRunner::new(
+        replay_lifecycles,
+        QemuFreshSupplementalModeledDriver::new(supplemental_oracle),
+    )
+    .with_finding_replay_capture(replay_capture);
+
+    let mut runner = AutomaticFindingExecutionRunner::new(
+        store,
+        Arc::clone(&exact_retention)
+            as Arc<dyn crate::automatic_finding_runner::FindingExactRetentionSource>,
+        main,
+        replay,
+    )
+    .with_exact_failure_evidence(execution_evidence.clone());
+    if request.verify_determinism_findings {
+        runner = runner.with_determinism_finding_verification();
+    }
+    if request.skip_finding_minimization {
+        runner = runner.without_finding_minimization();
+    }
+
+    let result = run_guarded_default_campaign_with_repository(
+        request,
+        runner,
+        execution_evidence,
+        repository,
+        exact_retention,
+    );
+    hot_fork_teardown.orderly_shutdown();
+    result
+}
+
+struct FreshOnlyMainRunner<R>(R);
+
+impl<R> CrucibleExecutionRunner for FreshOnlyMainRunner<R>
+where
+    R: CrucibleExecutionRunner<
+        Error = QemuFreshExecutionRunnerError<
+            QemuObservedFreshAttemptLifecycleFactoryError<QemuAttemptProductionVmLifecycleError>,
+            QemuFreshModeledDriverError,
+        >,
+    >,
+{
+    type Error = GuardedDefaultCampaignMainRunnerError;
+
+    fn execute(
+        &mut self,
+        input: &crate::CrucibleAttemptExecution,
+        context: &crate::AttemptExecutionContext,
+    ) -> Result<crate::CrucibleExecutionOutcome, crate::AttemptWorkerFailure<Self::Error>> {
+        self.0
+            .execute(input, context)
+            .map_err(|failure| failure.map(GuardedDefaultCampaignMainRunnerError::Fresh))
+    }
+
+    fn reconcile_execution(
+        &mut self,
+        disposition: crate::AttemptExecutionDisposition,
+    ) -> Result<crate::AttemptExecutionReconciliationStep, crate::AttemptWorkerFailure<Self::Error>>
+    {
+        self.0
+            .reconcile_execution(disposition)
+            .map_err(|failure| failure.map(GuardedDefaultCampaignMainRunnerError::Fresh))
+    }
+
+    fn quarantine_pending_execution(&mut self) {
+        self.0.quarantine_pending_execution();
+    }
 }
 
 pub(in super::super) fn run_guarded_default_campaign_with_host<H>(
@@ -55,15 +180,16 @@ where
     let supplemental_oracle = request.supplemental_finding_oracle.clone();
     let main_driver = QemuFreshSupplementalModeledDriver::new(supplemental_oracle.clone());
     let main = QemuFreshExecutionRunner::new(lifecycle_factory, main_driver);
+    let replay_lifecycle = request.lifecycle.clone().without_formal_sink();
     let replay_production = QemuAttemptProductionVmLifecycleFactory::new(
-        request.lifecycle.clone(),
+        replay_lifecycle.clone(),
         ComposedQemuAttemptResourceGuardFactory::new(host),
     )
     .with_terminal_checkpoints(Arc::clone(&checkpoints));
     let (replay_lifecycles, replay_evidence) =
         QemuObservedFreshAttemptLifecycleFactory::with_evidence(replay_production);
     let replay_capture = crate::automatic_finding_runner::QemuFindingReplayCaptureProducer::new(
-        request.lifecycle.clone(),
+        replay_lifecycle,
         replay_evidence,
         crucible_campaign::MAX_FINDING_REPLAY_PUBLICATION_STATIC_BYTES,
     );
@@ -73,8 +199,10 @@ where
     )
     .with_finding_replay_capture(replay_capture);
 
-    let main = main.with_terminal_exact_retention_source(Arc::clone(&exact_retention)
-        as Arc<dyn crate::automatic_finding_runner::FindingExactRetentionSource>);
+    let main = FreshOnlyMainRunner(
+        main.with_terminal_exact_retention_source(Arc::clone(&exact_retention)
+            as Arc<dyn crate::automatic_finding_runner::FindingExactRetentionSource>),
+    );
     let mut runner = AutomaticFindingExecutionRunner::new(
         store,
         Arc::clone(&exact_retention)
@@ -337,7 +465,11 @@ where
             .map_err(GuardedDefaultCampaignRunError::ExecutorCapacity)?,
         None => executor_service,
     };
-    let planner = local_campaign_planner(&repository, request.exploration)?;
+    let (planner, formal_planner) = local_campaign_planner(
+        &repository,
+        request.exploration,
+        request.formal_oracle.as_deref(),
+    )?;
     let executor = CampaignExecutorDriver::new(
         Arc::clone(&repository),
         crucible_campaign::ExecutorClient::new(executor_service),
@@ -398,6 +530,8 @@ where
             scenario_content,
             executor_store: &store,
             supplemental_finding_oracle: request.supplemental_finding_oracle.as_deref(),
+            formal_oracle: request.formal_oracle.as_deref(),
+            formal_planner,
         },
         vec![created_state, running_state],
         watch_frames,
@@ -476,7 +610,7 @@ where
         schedule: request.initial_schedule.clone(),
     }
     .id();
-    CampaignLineage::new(
+    let lineage = CampaignLineage::new(
         scenario,
         scenario_content,
         crucible_campaign::ConfigurationId::from_hash(CampaignHash::from_bytes(genesis.bytes)),
@@ -496,7 +630,17 @@ where
         encoded.payload_schema(),
         crate::EXACT_CHECKPOINT_ROOT_SCHEMA_VERSION,
     )
-    .map_err(GuardedDefaultCampaignRunError::Codec)
+    .map_err(GuardedDefaultCampaignRunError::Codec)?;
+    if let Some(pin) = request
+        .formal_oracle
+        .as_deref()
+        .and_then(GuardedCampaignFormalOracleEvaluator::lineage_pin)
+    {
+        return lineage
+            .with_formal_oracle(pin)
+            .map_err(GuardedDefaultCampaignRunError::Codec);
+    }
+    Ok(lineage)
 }
 
 pub(super) fn validate_initial_replay<E>(

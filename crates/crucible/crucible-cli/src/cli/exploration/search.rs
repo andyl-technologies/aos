@@ -9,6 +9,10 @@ pub(crate) fn run_local_double_search_workflow(
     ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
     plan: &SearchDriverPlan,
 ) -> Result<BackendCommandOutcome, CliError> {
+    plan.formal_oracle.validate_static()?;
+    if plan.formal_oracle.has_attached_oracles() {
+        let _resolved = plan.formal_oracle.spawn_and_resolve()?;
+    }
     let scenario = plan.scenario.scenario_def().clone();
     let root = crucible_engine::Configuration::genesis(scenario.clone());
     let mut graph = save_validation_graph(&scenario)?;

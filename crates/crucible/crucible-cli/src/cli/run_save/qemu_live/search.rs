@@ -8,10 +8,81 @@ use crucible_daemon::qemu_campaign_lifecycle::{
     GuardedCampaignExploration, GuardedCampaignExplorationCompletion,
     GuardedCampaignExplorationStrategy, GuardedCampaignFindingOracle,
     GuardedCampaignFindingOracleError, GuardedCampaignFindingOracleEvaluation,
-    GuardedCampaignFindingOracleSource, GuardedCampaignTimeoutEvidence,
-    GuardedDefaultCampaignObservation, GuardedDefaultCampaignRun, GuardedDefaultCampaignRunRequest,
-    run_guarded_default_campaign,
+    GuardedCampaignFindingOracleSource, GuardedCampaignFormalOracleError,
+    GuardedCampaignFormalOracleEvaluator, GuardedCampaignFormalOracleOutcome,
+    GuardedCampaignTimeoutEvidence, GuardedDefaultCampaignObservation, GuardedDefaultCampaignRun,
+    GuardedDefaultCampaignRunRequest, run_guarded_default_campaign,
 };
+
+struct CliSearchFormalOracleAttachment {
+    sink: Arc<crucible_session::SessionFormalTraceSink>,
+    evaluator: Arc<CliSearchFormalOracleEvaluator>,
+}
+
+impl CliSearchFormalOracleAttachment {
+    fn from_args(args: &FormalOracleArgs) -> Result<Option<Self>, CliError> {
+        args.validate_static()?;
+        if !args.has_attached_oracles() {
+            return Ok(None);
+        }
+        let resolved = Arc::new(args.spawn_and_resolve()?);
+        let sink = resolved.new_shared_sink();
+        let lineage_pin = resolved.lineage_pin()?;
+        let adversarial_seeds = resolved.query_adversarial_seeds()?;
+        let evaluator = Arc::new(CliSearchFormalOracleEvaluator {
+            resolved,
+            sink: Arc::clone(&sink),
+            lineage_pin,
+            adversarial_seeds,
+        });
+        Ok(Some(Self { sink, evaluator }))
+    }
+}
+
+struct CliSearchFormalOracleEvaluator {
+    resolved: Arc<ResolvedFormalOracles>,
+    sink: Arc<crucible_session::SessionFormalTraceSink>,
+    lineage_pin: Option<crucible_campaign::FormalOracleLineagePin>,
+    adversarial_seeds: Vec<crucible_campaign::AdversarialSeed>,
+}
+
+impl GuardedCampaignFormalOracleEvaluator for CliSearchFormalOracleEvaluator {
+    fn lineage_pin(&self) -> Option<crucible_campaign::FormalOracleLineagePin> {
+        self.lineage_pin.clone()
+    }
+
+    fn mode(&self) -> crucible_session::FormalOracleMode {
+        self.resolved.mode()
+    }
+
+    fn dedup_mode(&self) -> crucible_campaign::AbstractDedupMode {
+        self.resolved.dedup_mode()
+    }
+
+    fn adversarial_seeds(&self) -> &[crucible_campaign::AdversarialSeed] {
+        &self.adversarial_seeds
+    }
+
+    fn clear_trace_sink(&self) {
+        let _ = self.sink.drain();
+    }
+
+    fn evaluate_attempt(
+        &self,
+        _configuration: &crucible_engine::Configuration,
+        quantum_index: u64,
+    ) -> Result<GuardedCampaignFormalOracleOutcome, GuardedCampaignFormalOracleError> {
+        let (evaluated_events, guidance, violations) = self
+            .resolved
+            .reset_and_evaluate_attempt(&self.sink, quantum_index)
+            .map_err(|error| GuardedCampaignFormalOracleError::new(error.to_string()))?;
+        Ok(GuardedCampaignFormalOracleOutcome {
+            evaluated_events,
+            guidance,
+            violations,
+        })
+    }
+}
 
 enum QemuSearchSupplementalOracleSource {
     Named(SearchScheduleNamedTruthsPlan),
@@ -244,26 +315,25 @@ pub(crate) fn run_local_qemu_search_workflow(
     ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
     plan: &SearchDriverPlan,
 ) -> Result<BackendCommandOutcome, CliError> {
+    let formal_oracle = CliSearchFormalOracleAttachment::from_args(&plan.formal_oracle)?;
     let store = crucible_engine::LocalDagStore::new(plan.store_root.clone());
     let mutation_plans = crucible_engine::materialize_search_plans(
         plan.scenario.scenario_form().plan().fault_signals(),
         &store,
     )
     .map_err(|error| backend_error(format!("materialize fault search candidates: {error}")))?;
-    if !mutation_plans.is_empty() {
-        return run_local_qemu_mutation_search_workflow(
-            thin_plan,
-            backend_plan,
-            ergonomics_plan,
-            plan,
-            mutation_plans,
-        );
-    }
-
-    let mut execution = run_local_qemu_search_scenario(
+    let context = QemuSearchDispatchContext {
         thin_plan,
         backend_plan,
         ergonomics_plan,
+        formal_oracle: formal_oracle.as_ref(),
+    };
+    if !mutation_plans.is_empty() {
+        return run_local_qemu_mutation_search_workflow(&context, plan, mutation_plans);
+    }
+
+    let mut execution = run_local_qemu_search_scenario(
+        &context,
         plan,
         plan.scenario.scenario_form(),
         plan.max_states,
@@ -309,15 +379,26 @@ impl MutationSearchBudget {
     }
 }
 
+struct QemuSearchDispatchContext<'a> {
+    thin_plan: &'a CliThinWrapperPlan,
+    backend_plan: &'a BackendSelectionPlan,
+    ergonomics_plan: Option<&'a DeterminismErgonomicsPlan>,
+    formal_oracle: Option<&'a CliSearchFormalOracleAttachment>,
+}
+
 fn run_local_qemu_search_scenario(
-    thin_plan: &CliThinWrapperPlan,
-    backend_plan: &BackendSelectionPlan,
-    ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
+    context: &QemuSearchDispatchContext<'_>,
     plan: &SearchDriverPlan,
     scenario: &crucible_engine::ScenarioDefForm,
     maximum_states: u64,
     mutation: Option<&crucible_engine::MaterializedSearchPlan>,
 ) -> Result<QemuSearchExecution, CliError> {
+    let QemuSearchDispatchContext {
+        thin_plan,
+        backend_plan,
+        ergonomics_plan,
+        formal_oracle,
+    } = *context;
     let backend = backend_plan
         .resolved_backend
         .as_ref()
@@ -338,7 +419,7 @@ fn run_local_qemu_search_scenario(
         resolve_cli_attempt_deployment(plan.campaign_deployment.as_deref(), &plan.artifact_dir)?;
     let run_ceiling_ticks = resolved_search_run_ceiling_ticks(plan, scenario);
     let quantum_limit = resolved_search_quantum_limit(plan);
-    let lifecycle = crucible_daemon::with_production_qemu_coverage(
+    let mut lifecycle = crucible_daemon::with_production_qemu_coverage(
         production_qemu_lifecycle_config(backend, &plan.guest_assets, &deployment.run_state_root)?,
         coverage,
     )
@@ -346,6 +427,11 @@ fn run_local_qemu_search_scenario(
     .with_quantum_budget(quantum_limit)
     .with_world_artifacts(lifecycle_artifacts.clone())
     .with_signal_artifacts(lifecycle_artifacts);
+    if let Some(attachment) = formal_oracle {
+        lifecycle = lifecycle.with_formal_sink(
+            Arc::clone(&attachment.sink) as Arc<dyn crucible_engine::FormalEventSink>
+        );
+    }
     let verify_determinism_findings = deployment.verify_determinism_findings;
     if deployment.resources.maximum_execution_quanta() < quantum_limit {
         return Err(backend_error(format!(
@@ -389,6 +475,12 @@ fn run_local_qemu_search_scenario(
     request = apply_guarded_campaign_determinism_policy(request, verify_determinism_findings);
     if let Some(oracle) = QemuSearchSupplementalOracle::from_plan(plan)? {
         request = request.with_supplemental_finding_oracle(Box::new(oracle));
+    }
+    if let Some(attachment) = formal_oracle {
+        request =
+            request
+                .with_formal_oracle_evaluator(Arc::clone(&attachment.evaluator)
+                    as Arc<dyn GuardedCampaignFormalOracleEvaluator>);
     }
     let campaign = run_guarded_default_campaign(request)
         .map_err(|error| campaign_search_error("execute shared campaign search", error))?;
@@ -543,6 +635,42 @@ fn campaign_search_outcome(
             ),
         });
     }
+    if plan.formal_oracle.has_attached_oracles() {
+        for observation in campaign.observations() {
+            if let Some(guidance) = observation.formal_guidance() {
+                let urgency = crucible_campaign::margin_urgency_score(&guidance.margins);
+                outcome.canonical_log.push(CanonicalLogEntry {
+                    sequence: outcome.canonical_log.len() as u64,
+                    virtual_time_ticks: observation.virtual_time_ticks(),
+                    node: String::from("formal-oracle"),
+                    kind: String::from("search_formal_guidance"),
+                    summary: format!(
+                        "observation={} abstract_state_key={} transition_kind={} margin_urgency={} fork_priority={} recommended_anchor={}",
+                        observation.id(),
+                        guidance.abstract_state_key,
+                        guidance.transition_kind,
+                        urgency,
+                        guidance.fork_interest.priority,
+                        guidance.fork_interest.recommended_anchor,
+                    ),
+                });
+            }
+            for violation in observation.formal_oracle_violations() {
+                outcome.canonical_log.push(CanonicalLogEntry {
+                    sequence: outcome.canonical_log.len() as u64,
+                    virtual_time_ticks: observation.virtual_time_ticks(),
+                    node: String::from("formal-oracle"),
+                    kind: String::from("search_formal_oracle_violation"),
+                    summary: format!(
+                        "observation={} label={} reason={}",
+                        observation.id(),
+                        violation.canonical_label(),
+                        violation.reason,
+                    ),
+                });
+            }
+        }
+    }
     outcome.canonical_log_digest = canonical_log_digest(&outcome.canonical_log);
     append_qemu_control_plane_execution_proof(&mut outcome, backend, "search-campaign");
     Ok(QemuSearchExecution {
@@ -555,9 +683,7 @@ fn campaign_search_outcome(
 }
 
 fn run_local_qemu_mutation_search_workflow(
-    thin_plan: &CliThinWrapperPlan,
-    backend_plan: &BackendSelectionPlan,
-    ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
+    context: &QemuSearchDispatchContext<'_>,
     plan: &SearchDriverPlan,
     mutation_plans: Vec<crucible_engine::MaterializedSearchPlan>,
 ) -> Result<BackendCommandOutcome, CliError> {
@@ -585,9 +711,7 @@ fn run_local_qemu_mutation_search_workflow(
         let mut materialized_driver = plan.clone();
         materialized_driver.scenario = plan.scenario.with_form(form.clone());
         let execution = run_local_qemu_search_scenario(
-            thin_plan,
-            backend_plan,
-            ergonomics_plan,
+            context,
             &materialized_driver,
             &form,
             case_budget,
@@ -706,7 +830,12 @@ fn campaign_search_finding(
 ) -> Result<Option<QemuSearchFinding>, CliError> {
     let mut outcome = accepted_observation_outcome(accepted);
     let supplemental = accepted.supplemental_finding();
-    if supplemental.is_some() {
+    let formal_oracle_violation = match plan.formal_oracle.oracle_mode.oracle_mode() {
+        crucible_session::FormalOracleMode::FailClosed
+        | crucible_session::FormalOracleMode::Break => accepted.formal_oracle_violations().first(),
+        crucible_session::FormalOracleMode::Observe => None,
+    };
+    if supplemental.is_some() || formal_oracle_violation.is_some() {
         outcome = OutcomeKind::Failed;
     }
     if !matches!(
@@ -748,9 +877,15 @@ fn campaign_search_finding(
             Ok(finding)
         })
         .transpose()?;
-    let fingerprint = match &supplemental_assertion {
-        Some(finding) => finding.fingerprint(),
-        None => {
+    let coverage = crucible_engine::EventLogCoverageFeedback::from_event_log(
+        accepted.evidence().event_log_entries(),
+    );
+    let fingerprint = match (&supplemental_assertion, formal_oracle_violation) {
+        (Some(finding), _) => finding.fingerprint(),
+        (None, Some(violation)) => violation
+            .to_failure_signature(coverage.fingerprint())
+            .content_hash(),
+        (None, None) => {
             let failure_material = match timeout {
                 Some(timeout) => timeout_failure_material(
                     timeout.budget_kind(),
@@ -777,9 +912,6 @@ fn campaign_search_finding(
     )
     .map_err(|error| backend_error(format!("capture campaign search finding: {error}")))?;
     let event_frames = accepted_event_frames(accepted);
-    let coverage = crucible_engine::EventLogCoverageFeedback::from_event_log(
-        accepted.evidence().event_log_entries(),
-    );
     let evidence = if let Some(timeout) = timeout {
         let timeout = crucible_engine::FailureTimeoutRecord::new(
             timeout.budget_kind(),
@@ -802,13 +934,25 @@ fn campaign_search_finding(
     } else if outcome == OutcomeKind::Crashed {
         None
     } else {
-        let violation = match supplemental_assertion {
-            Some(finding) => {
+        let violation = match (supplemental_assertion, formal_oracle_violation) {
+            (Some(finding), _) => {
                 let mut violation = finding.into_violation();
                 violation.reproduction_artifact = reproduction_artifact.artifact.id();
                 violation
             }
-            None => property_violation_from_frames(
+            (None, Some(oracle_violation)) => property_violation_from_frames(
+                plan.scenario.scenario_form(),
+                &event_frames,
+                reproduction_artifact.artifact.id(),
+            )
+            .unwrap_or_else(|_| {
+                formal_oracle_host_assertion_violation(
+                    oracle_violation,
+                    accepted.evidence().frontier(),
+                    reproduction_artifact.artifact.id(),
+                )
+            }),
+            (None, None) => property_violation_from_frames(
                 plan.scenario.scenario_form(),
                 &event_frames,
                 reproduction_artifact.artifact.id(),
@@ -843,6 +987,30 @@ fn campaign_search_finding(
             .map(ToOwned::to_owned),
         replay_closure: accepted.replay_closure().clone(),
     }))
+}
+
+fn formal_oracle_host_assertion_violation(
+    violation: &crucible_session::FormalOracleViolation,
+    frontier: crucible_engine::VirtualTime,
+    reproduction_artifact: crucible_engine::ContentHash,
+) -> crucible_engine::HostAssertionViolation {
+    crucible_engine::HostAssertionViolation {
+        assertion: crucible_engine::AssertionId::from_name(format!(
+            "formal-oracle:{}:{}",
+            violation.oracle_id, violation.invariant
+        )),
+        message: format!(
+            "formal oracle `{}` violated `{}` ({}): {}",
+            violation.oracle_id, violation.invariant, violation.failed_guard, violation.reason
+        ),
+        quantifier: crucible_engine::AssertionQuantifierKind::Always,
+        event_kind: String::from("formal_oracle_violation"),
+        at_icount: None,
+        at_virtual_time: frontier,
+        node: None,
+        detail: violation.canonical_label(),
+        reproduction_artifact,
+    }
 }
 
 fn accepted_terminal_fingerprints(
@@ -1119,6 +1287,7 @@ mod tests {
             delegates_policy_to_advanced_engine: true,
             opportunistic_replay_oracle_sampling: true,
             counterexamples_are_self_contained: true,
+            formal_oracle: FormalOracleArgs::default(),
             guest_assets: GuestAssetOverrides::default(),
         };
 
@@ -1190,6 +1359,7 @@ mod tests {
             delegates_policy_to_advanced_engine: true,
             opportunistic_replay_oracle_sampling: true,
             counterexamples_are_self_contained: true,
+            formal_oracle: FormalOracleArgs::default(),
             guest_assets: GuestAssetOverrides::default(),
         };
         let fingerprint = crucible_engine::ContentHash::from_canonical_material(
@@ -1310,6 +1480,77 @@ mod tests {
             outcome.artifact_digest,
             content_address_bytes(&artifact_bytes)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_search_unprivileged_deployment_handles_exploration_fallback_without_root()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::TempDir::new()?;
+        let artifact_dir = temp.path().join("artifacts");
+        std::fs::create_dir_all(&artifact_dir)?;
+
+        let deployment = resolve_cli_attempt_deployment(None, &artifact_dir)?;
+        assert!(matches!(
+            deployment.host,
+            crucible_daemon::QemuAttemptHostConfig::Unprivileged(_)
+        ));
+
+        let node = crucible_engine::WorldNode {
+            id: crucible_engine::NodeId {
+                name: String::from("node-0"),
+            },
+            arch: crucible_engine::VmArchitecture::X86_64,
+            memory_mib: 256,
+            cmdline: String::from("console=ttyS0"),
+            kernel: None,
+            initrd: None,
+            root_image: None,
+            smp_vcpus: crucible_engine::NodeTemplate::DEFAULT_SMP_VCPUS,
+            ready_point: crucible_engine::ReadyPoint::AgentSignal,
+            white_box: crucible_engine::WhiteBoxPolicy::Enabled,
+        };
+        let world = crucible_engine::World::from_nodes(vec![node])?;
+        let scenario = crucible_engine::ScenarioDefForm::from_components(
+            &world,
+            &crucible_engine::Plan::empty(),
+            &crucible_engine::Properties::empty(),
+            crucible_engine::Seed::from_u64(0x5ea1_c401),
+        )?;
+        let lifecycle = crucible_daemon::ProductionVmLifecycleConfig::new(
+            temp.path().join("missing-qemu-system-x86_64"),
+            temp.path().join("missing-libcrucible_plugin.so"),
+            temp.path().join("missing-kernel"),
+            temp.path().join("missing-root.ext4"),
+            deployment.run_state_root.clone(),
+        )
+        .with_run_ceiling_ticks(1_000_000)
+        .with_quantum_budget(8);
+        let exploration = GuardedCampaignExploration::new(
+            4,
+            Some(2),
+            true,
+            GuardedCampaignExplorationStrategy::BreadthFirst,
+        )?;
+        let request = GuardedDefaultCampaignRunRequest::new(
+            scenario.clone(),
+            scenario.scenario_def().seed(),
+            env!("CARGO_PKG_VERSION"),
+            content_address_bytes(b"test-unprivileged-search-qemu"),
+            lifecycle,
+            deployment.host,
+            deployment.resources,
+        )
+        .with_exploration(exploration);
+
+        // Unauthenticated dummy QEMU paths fall back cleanly to the fresh runner
+        // (never panicking or requiring root/cgroups) and surface the missing binary error.
+        let error = run_guarded_default_campaign(request)
+            .expect_err("missing dummy QEMU binary must fail cleanly");
+        assert!(matches!(
+            error,
+            crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunError::Supervisor(_)
+        ));
         Ok(())
     }
 }

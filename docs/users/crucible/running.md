@@ -148,7 +148,7 @@ mount. See [Custom workloads](custom-workloads.md) and the
 [command-line reference](reference-cli.md#guest-asset-and-run-state-options).
 
 To attach live Lean 4 or custom `crucible.formal-oracle.v1` invariant checkers
-to local `run`, `replay`, or `debug` invocations (`--formal-model`,
+to local `run`, `search`, `replay`, or `debug` invocations (`--formal-model`,
 `--workload-oracle`), see [Formal verification](formal-verification.md).
 
 ## Seed resolution

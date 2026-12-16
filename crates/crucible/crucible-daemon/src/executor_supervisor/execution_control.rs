@@ -1,5 +1,7 @@
 //! Checkpoint handoff and execution cancellation control.
 
+use std::sync::Weak;
+
 use super::*;
 
 #[cfg(test)]
@@ -70,6 +72,7 @@ pub(crate) trait ExecutionCancellationHook: fmt::Debug + Send + Sync {
 pub(super) struct ExecutionCancellationState {
     canceled: AtomicBool,
     hook: Mutex<Option<Arc<dyn ExecutionCancellationHook>>>,
+    children: Mutex<Vec<Weak<ExecutionCancellationState>>>,
 }
 
 impl fmt::Debug for ExecutionCancellationState {
@@ -125,10 +128,34 @@ impl ExecutionCancellation {
         Arc::ptr_eq(&self.state, &other.state)
     }
 
+    /// Derives a fresh child execution incarnation linked to this signal.
+    ///
+    /// Canceling this parent signal cascades sticky cancellation to every live
+    /// child incarnation, while each child retains its own independent resource
+    /// hook slot so retained hot-fork template worlds and subsequent attempts
+    /// do not collide on a single hook registration.
+    #[must_use]
+    pub(crate) fn derive_child(&self) -> Self {
+        let child = Self::default();
+        let canceled = {
+            let mut children = match self.state.children.lock() {
+                Ok(children) => children,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            children.retain(|entry| entry.strong_count() > 0);
+            children.push(Arc::downgrade(&child.state));
+            self.is_canceled()
+        };
+        if canceled {
+            child.cancel();
+        }
+        child
+    }
+
     /// Requests sticky cancellation for this execution incarnation.
     ///
-    /// Registered process-resource hooks are signaled before this method
-    /// returns. Repeated requests are idempotent.
+    /// Registered process-resource hooks and derived child incarnations are
+    /// signaled before this method returns. Repeated requests are idempotent.
     pub fn cancel(&self) {
         self.state.canceled.store(true, Ordering::Release);
         let hook = match self.state.hook.lock() {
@@ -137,6 +164,22 @@ impl ExecutionCancellation {
         };
         if let Some(hook) = hook {
             hook.signal();
+        }
+        let children: Vec<Self> = {
+            let mut registered = match self.state.children.lock() {
+                Ok(registered) => registered,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let live: Vec<Self> = registered
+                .iter()
+                .filter_map(Weak::upgrade)
+                .map(|state| Self { state })
+                .collect();
+            registered.retain(|entry| entry.strong_count() > 0);
+            live
+        };
+        for child in children {
+            child.cancel();
         }
     }
 

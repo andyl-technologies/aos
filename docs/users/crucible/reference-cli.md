@@ -94,11 +94,12 @@ See [Execution isolation](running.md#execution-isolation-non-root-default-vs-opt
 
 ### Formal oracle options
 
-These options are flattened onto `run`, `replay`, `debug`, `campaign replay`,
-and `campaign debug`. Attaching local sidecars (`--formal-model` or
-`--workload-oracle`) is rejected when combined with a remote `--daemon` target.
-See [Formal verification](formal-verification.md) for the 15 built-in model
-names, channel catalog, and `crucible.formal-oracle.v1` protocol.
+These options are flattened onto `run`, `search`, `replay`, `debug`,
+`campaign replay`, and `campaign debug`. Attaching local sidecars
+(`--formal-model` or `--workload-oracle`) is rejected when combined with a
+remote `--daemon` target. See [Formal verification](formal-verification.md) for
+the 15 built-in model names, channel catalog, and `crucible.formal-oracle.v1`
+protocol.
 
 | Option | Accepted value and default | Meaning |
 | --- | --- | --- |
@@ -288,6 +289,7 @@ recipe, a non-genesis initial schedule, or a non-`stopped` terminal outcome.
 | `--schedule-named-truths <path>` | Optional | Load schedule-named assertion truth data. |
 | `--retained-evidence <path>` | Optional | Load authenticated backend-retained assertion evidence. |
 | Guest assets & run-state | Optional | Accepts all [guest asset and run-state options](#guest-asset-and-run-state-options). |
+| Formal oracles | Optional | Accepts all [formal oracle options](#formal-oracle-options) (local searches; rejected with `--daemon`). |
 
 Search policy values:
 
@@ -295,7 +297,7 @@ Search policy values:
 | --- | --- |
 | `--strategy bfs` | Expand the shallowest frontier first. |
 | `--strategy dfs` | Follow a frontier deeply before returning to siblings. |
-| `--strategy guided` | Use coverage feedback to prioritize frontiers. |
+| `--strategy guided` | Use coverage feedback—and formal-oracle guidance when attached—to prioritize frontiers. |
 | `--on-violation stop` | Stop after the first counterexample. |
 | `--on-violation collect` | Continue exploring within the configured budget and retain every distinct property or timeout finding. |
 

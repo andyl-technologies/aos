@@ -91,6 +91,35 @@ fn execution_cancellation_wait_fails_closed_after_poison() {
 }
 
 #[test]
+fn derived_child_cancellations_keep_independent_hooks_and_cascade_from_parent() {
+    let parent = ExecutionCancellation::default();
+    let first = parent.derive_child();
+    let second = parent.derive_child();
+
+    assert!(!parent.same_incarnation(&first));
+    assert!(!first.same_incarnation(&second));
+
+    let first_observer = first
+        .observer_for_test()
+        .expect("install first child observer");
+    let second_observer = second
+        .observer_for_test()
+        .expect("install second child observer");
+
+    first.cancel_for_test();
+    assert!(first_observer.wait_for_cancellation(Duration::ZERO));
+    assert!(!second.is_canceled());
+    assert!(!parent.is_canceled());
+
+    parent.cancel_for_test();
+    assert!(second.is_canceled());
+    assert!(second_observer.wait_for_cancellation(Duration::ZERO));
+
+    let late_child = parent.derive_child();
+    assert!(late_child.is_canceled());
+}
+
+#[test]
 fn exact_replay_running_dedup_and_capacity_are_bounded() {
     let epoch = daemon_epoch(0x21);
     let capacity = ExecutorCapacity::new(1, 2, 4096, 8192, 64).expect("capacity");

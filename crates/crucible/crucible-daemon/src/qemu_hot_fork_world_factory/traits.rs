@@ -59,6 +59,34 @@ pub trait QemuHotForkWorldLifecycleFactory {
 
     /// Transfers an incomplete lifecycle to process-lifetime quarantine.
     fn quarantine(&mut self, lifecycle: Self::Lifecycle);
+
+    /// Attempts to promote a settled `NextChoice` hot-fork child lifecycle into
+    /// a descendant template instead of shutting it down.
+    ///
+    /// Default implementations decline and return `lifecycle` unchanged so
+    /// ordinary teardown and source recovery proceed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] if evidence completion fails after promotion.
+    fn try_promote_decision_point(
+        &mut self,
+        lifecycle: Self::Lifecycle,
+        _input: &CrucibleAttemptExecution,
+        _context: &AttemptExecutionContext,
+        _configuration: &crucible_engine::Configuration,
+    ) -> Result<
+        crate::qemu_campaign_lifecycle::QemuDecisionPointPromotion<Self::Lifecycle>,
+        SchedulerError,
+    > {
+        Ok(crate::qemu_campaign_lifecycle::QemuDecisionPointPromotion::Declined(lifecycle))
+    }
+
+    /// Reconciles any staged descendant promotion after durable publication.
+    fn reconcile_promoted_decision_point(&mut self, _disposition: AttemptExecutionDisposition) {}
+
+    /// Retires any un-reconciled staged descendant promotion on quarantine or drop.
+    fn quarantine_promoted_decision_point(&mut self) {}
 }
 
 /// Runner-owned operations beyond ordinary modeled lifecycle execution.
@@ -159,6 +187,17 @@ where
         Ok(match started {
             QemuHotForkWorldLifecycleStart::Declined => QemuHotForkWorldLifecycleStart::Declined,
             QemuHotForkWorldLifecycleStart::Started(lifecycle) => {
+                if let Ok(materialization) = lifecycle.start_materialization() {
+                    let (event_log, _, completed_quanta, frontier, _, _) =
+                        materialization.into_parts();
+                    self.evidence()
+                        .seed_prefix(completed_quanta, frontier, &event_log)
+                        .map_err(|error| {
+                            AttemptWorkerFailure::Terminal(
+                                QemuObservedFreshAttemptLifecycleFactoryError::Evidence(error),
+                            )
+                        })?;
+                }
                 QemuHotForkWorldLifecycleStart::Started(self.observe(lifecycle, fingerprint_nodes))
             }
         })
@@ -175,6 +214,49 @@ where
     fn quarantine(&mut self, lifecycle: Self::Lifecycle) {
         let (lifecycle, _, _) = lifecycle.into_recovery_parts();
         self.inner_mut().quarantine(lifecycle);
+    }
+
+    fn try_promote_decision_point(
+        &mut self,
+        mut lifecycle: Self::Lifecycle,
+        input: &CrucibleAttemptExecution,
+        context: &AttemptExecutionContext,
+        configuration: &crucible_engine::Configuration,
+    ) -> Result<
+        crate::qemu_campaign_lifecycle::QemuDecisionPointPromotion<Self::Lifecycle>,
+        SchedulerError,
+    > {
+        let resolved_effect_trace = lifecycle.lifecycle().resolved_effect_trace()?;
+        let terminal_fingerprints = lifecycle.take_staged_terminal_fingerprints();
+        let (inner, fingerprint_nodes, evidence) = lifecycle.into_recovery_parts();
+        match self
+            .inner_mut()
+            .try_promote_decision_point(inner, input, context, configuration)?
+        {
+            crate::qemu_campaign_lifecycle::QemuDecisionPointPromotion::Promoted => {
+                QemuObservedFreshAttemptLifecycle::<F::Lifecycle>::complete_evidence_for_promotion(
+                    &evidence,
+                    resolved_effect_trace,
+                    terminal_fingerprints,
+                )?;
+                Ok(crate::qemu_campaign_lifecycle::QemuDecisionPointPromotion::Promoted)
+            }
+            crate::qemu_campaign_lifecycle::QemuDecisionPointPromotion::Declined(inner) => {
+                let mut observed =
+                    QemuObservedFreshAttemptLifecycle::new(inner, fingerprint_nodes, evidence);
+                observed.restore_staged_terminal_fingerprints(terminal_fingerprints);
+                Ok(crate::qemu_campaign_lifecycle::QemuDecisionPointPromotion::Declined(observed))
+            }
+        }
+    }
+
+    fn reconcile_promoted_decision_point(&mut self, disposition: AttemptExecutionDisposition) {
+        self.inner_mut()
+            .reconcile_promoted_decision_point(disposition);
+    }
+
+    fn quarantine_promoted_decision_point(&mut self) {
+        self.inner_mut().quarantine_promoted_decision_point();
     }
 }
 
@@ -246,6 +328,11 @@ where
     ) -> Self {
         self.auxiliary_resources = Some(auxiliary_resources);
         self
+    }
+
+    /// Borrows the underlying source-world provider mutably.
+    pub(crate) fn sources_mut(&mut self) -> &mut S {
+        &mut self.sources
     }
 }
 
