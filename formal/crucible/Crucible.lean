@@ -86,6 +86,7 @@ import Crucible.Vm.RamPaging
 import Crucible.Vm.Registration
 import Crucible.Vm.RrBoundary
 import Crucible.Vm.RrMachine
+import Crucible.Vm.RrQuantumWake
 import Crucible.Workload
 import Crucible.Workload.Env
 import Crucible.Workload.Guidance
@@ -347,6 +348,11 @@ privilege and license boundaries.
   preemption mailbox, deterministic IPI delivery boundary arithmetic, rational CPU
   service capacity discipline, hangs/watchdogs, node lifecycle state policies, and
   weakened counterexamples.
+* `Crucible.Vm.RrQuantumWake` — single-threaded RR quantum-wake and `halt_cond` /
+  `idle_wait` rendezvous, proving single-cycle wake across all three sleep
+  primitives, pending control-boundary preservation in `qemu_plugin_wake_fd_read()`,
+  and pre-fix counterexamples for unbounded `halt_cond` stranding and pending
+  control-boundary bypass.
 * `Crucible.Vm.ClockModel` — architectural x86 TSC / AArch64 CNTVCT projections,
   closed 9-source clock families, 6-mutation transforms, bounded wander, monotonicity
   policies, overdue timer resolution, source transitions, and weakened counterexample.
