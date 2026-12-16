@@ -140,7 +140,7 @@ impl ExecutionLimitOverrides {
             config = config.with_completion_timeout(timeout);
         }
         if let Some(timeout) = self.qmp_timeout {
-            config = config.with_qmp(crucible_qemu_host::QmpClientConfig::from_timeout(timeout));
+            config = config.with_qmp(crucible_daemon::QmpClientConfig::from_timeout(timeout));
         }
         if let Some(capacity) = self.queue_capacity {
             config = config.with_queue_capacity(capacity);

@@ -650,6 +650,8 @@ pub use vm_lifecycle::{
     build_streaming_production_checkpoint_codec_fixture,
 };
 #[cfg(target_os = "linux")]
+pub use crucible_qemu_host::QmpClientConfig;
+#[cfg(target_os = "linux")]
 pub use vm_lifecycle::{
     BoundedSchedulerPreemptionEvidence, BoundedSchedulerPreemptionEvidenceSnapshot,
     DEFAULT_COMPLETION_TIMEOUT, DEFAULT_MAX_RUN_STATE_BYTES, DEFAULT_MAX_TRIGGER_SETTLE_BATCHES,

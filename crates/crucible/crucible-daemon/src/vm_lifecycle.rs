@@ -66,8 +66,10 @@ mod assets;
 use assets::production_kernel_cmdline_prefix;
 #[cfg(target_os = "linux")]
 use assets::validate_hot_fork_guest_assets_with_authenticated_boot;
+#[cfg(any(test, feature = "test-support"))]
+use assets::resolve_guest_assets_for_vm;
 use assets::{
-    ProductionVmGuestAssets, ResolvedVmGuestAssets, resolve_guest_assets_for_vm,
+    ProductionVmGuestAssets, ResolvedVmGuestAssets,
     resolve_guest_assets_for_vm_with_authenticated_root, validate_guest_assets_and_hash_root,
     validate_node_guest_asset_keys,
 };

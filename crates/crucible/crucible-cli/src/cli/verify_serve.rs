@@ -9,8 +9,10 @@ pub(super) use artifact_capture::*;
 #[path = "verify_serve/packaged_executor.rs"]
 mod packaged_executor;
 
+#[cfg(test)]
+pub(crate) use packaged_executor::load_cli_attempt_deployment;
 pub(crate) use packaged_executor::{
-    default_run_state_root, load_cli_attempt_deployment, resolve_cli_attempt_deployment,
+    default_run_state_root, resolve_cli_attempt_deployment,
     resolve_cli_attempt_deployment_with_overrides, resolve_optional_campaign_deployment_path,
 };
 
