@@ -1770,13 +1770,13 @@ impl Database {
                    AND (CAST(?5 AS BIGINT) IS NULL OR EXISTS (
                      SELECT 1 FROM domains domain
                       WHERE domain.id = ?5 AND domain.owner_scope_key = ?3))
-                   AND (CAST(?6 AS BIGINT) IS NULL OR EXISTS (
+                   AND (CAST(?6 AS VARCHAR) IS NULL OR EXISTS (
                      SELECT 1 FROM endpoint_route_scopes grant_row
                       WHERE grant_row.endpoint_id = ?6
                         AND grant_row.endpoint_generation = ?7
                         AND grant_row.consumer_scope_key = ?3
                         AND grant_row.state = 'active'))
-                   AND (CAST(?8 AS BIGINT) IS NULL OR EXISTS (
+                   AND (CAST(?8 AS VARCHAR) IS NULL OR EXISTS (
                      SELECT 1 FROM gateway_revision_route_scopes grant_row
                       WHERE grant_row.gateway_id = ?8 AND grant_row.generation = ?9
                         AND grant_row.consumer_scope_key = ?3
