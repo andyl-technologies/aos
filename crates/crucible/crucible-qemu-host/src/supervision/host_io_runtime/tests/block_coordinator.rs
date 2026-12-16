@@ -287,11 +287,24 @@ fn advance_poll_wakes_parked_guest_while_pinned_block_io_awaits_deadline()
     wake_notifications.read_exact(&mut buf)?;
     assert_eq!(u64::from_ne_bytes(buf), 1);
 
-    plugin.node_slot(0)?.clear_device_io_active();
     plugin.node_slot(0)?.publish_reached_icount(10_000_000)?;
-    // Acknowledge the completed-quantum control boundary requested by the host
-    // after device work completed during the advance.
-    for _ in 0..200 {
+    // Drain the delivered block response from `pair.second`, clear
+    // `device_io_active`, and acknowledge the completed-quantum control
+    // boundary requested by the host after device work completed during the
+    // advance.
+    for _ in 0..500 {
+        {
+            let pair = plugin.node_directed_ring_pair_mut(
+                0,
+                0,
+                crucible_qemu_shmem::SLOT_BLK_IO as u32,
+                crucible_qemu_shmem::SLOT_BLK_IO as u32,
+                0,
+            )?;
+            if pair.second.header.dequeue(pair.second.entries)?.is_some() {
+                plugin.node_slot(0)?.clear_device_io_active();
+            }
+        }
         let snapshot = plugin.node_slot(0)?.snapshot();
         if snapshot.control_boundary_ack & 1 == 0 {
             plugin

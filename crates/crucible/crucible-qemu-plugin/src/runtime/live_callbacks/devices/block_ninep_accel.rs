@@ -8,6 +8,7 @@ pub(in crate::runtime::live_callbacks) struct LiveDeviceCallbackState {
     pub(super) block_rings: LiveDirectedRingPair,
     pub(super) block_tokens: BTreeMap<BlockRequestIdentity, BlockRequestToken>,
     pub(super) block_completed: BTreeMap<BlockRequestIdentity, CompletedBlockEntry>,
+    pub(super) block_completed_pending: Arc<AtomicUsize>,
     pub(super) block_reissue_preserve: BTreeSet<BlockRequestIdentity>,
     pub(super) pending_block_event: Option<PendingBlockTransportEvent>,
     pub(super) ninep: PluginNinePIo,
@@ -473,10 +474,15 @@ impl LiveDeviceCallbackState {
                     request_id,
                 });
             };
-            let response = self
+            let completed = self
                 .block
                 .complete_buffered_response(&mut self.freeze, slot, entry.token, entry.response)
-                .map_err(|source| LiveDeviceCallbackError::Block { source })?;
+                .map_err(|source| LiveDeviceCallbackError::Block { source });
+            // Release the buffered-completion hold after `complete_buffered_response`
+            // settles (whether it succeeded or failed) so the atomic counter never
+            // diverges from `block_completed.len()`.
+            self.block_completed_pending.fetch_sub(1, Ordering::Release);
+            let response = completed?;
             return self.finish_completed_block_response(identity, response, output);
         }
 
@@ -530,6 +536,12 @@ impl LiveDeviceCallbackState {
                         return self.poll_block_direct(slot, current_icount, identity, output);
                     };
 
+                    // Publish the buffered-completion hold before advancing
+                    // `block_inbound_ring.read_index`. Readers check the inbound
+                    // ring before acquire-loading `block_completed_pending`, so
+                    // they cannot observe an empty ring while this response is
+                    // still awaiting delivery to its owning coroutine.
+                    self.block_completed_pending.fetch_add(1, Ordering::Release);
                     let dequeue = {
                         let inbound = self.block_rings.inbound.block_inbound();
                         self.block.dequeue_out_of_order_response(
@@ -543,6 +555,7 @@ impl LiveDeviceCallbackState {
 
                     match dequeue {
                         Ok(BufferedBlockDequeue::NotReady) => {
+                            self.block_completed_pending.fetch_sub(1, Ordering::Release);
                             self.block_tokens.insert(head_identity, other_token);
                             return Ok(QEMU_PLUGIN_BLOCK_POLL_PENDING);
                         }
@@ -558,6 +571,7 @@ impl LiveDeviceCallbackState {
                                 )
                                 .is_some()
                             {
+                                self.block_completed_pending.fetch_sub(1, Ordering::Release);
                                 return Err(LiveDeviceCallbackError::DuplicateBlockResponse {
                                     epoch: head_identity.epoch(),
                                     request_id: head_identity.request_id(),
@@ -565,6 +579,7 @@ impl LiveDeviceCallbackState {
                             }
                         }
                         Err(source) => {
+                            self.block_completed_pending.fetch_sub(1, Ordering::Release);
                             self.block_tokens.insert(head_identity, other_token);
                             return Err(LiveDeviceCallbackError::Block { source });
                         }

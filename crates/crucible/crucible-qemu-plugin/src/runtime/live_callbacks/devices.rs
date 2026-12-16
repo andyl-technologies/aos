@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::raw::{c_int, c_void};
-use std::sync::{MutexGuard, TryLockError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, MutexGuard, TryLockError};
 
 use crucible_qemu_shmem::{
     ACCELERATOR_STATUS_CANCELLED, AcceleratorClass, AcceleratorEntry,

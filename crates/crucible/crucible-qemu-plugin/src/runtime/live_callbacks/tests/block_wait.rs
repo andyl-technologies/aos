@@ -225,6 +225,63 @@ fn live_block_wait_retries_while_any_vcpu_is_running_or_dispatchable() {
 }
 
 #[test]
+fn live_block_wait_defers_while_inbound_response_or_demux_buffer_is_pending() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 1000, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    slot.store_device_completion_deadline_tick(300);
+
+    let block_inbound_ring = RingHeader::new();
+    let mut inbound_entries = vec![FrameEntry::default(); 2];
+    let frame = FrameEntry::new(0, 1, 1, b"resp")
+        .unwrap_or_else(|error| panic!("inbound frame should build: {error}"));
+    block_inbound_ring
+        .enqueue(&mut inbound_entries, &frame)
+        .unwrap_or_else(|error| panic!("inbound frame should enqueue: {error}"));
+
+    let mut state = test_live_state(48, 1, 0, &slot)
+        .unwrap_or_else(|error| panic!("live callback state should build: {error}"));
+    state.block_inbound_ring = Some(StableRingHeaderHandle::new(NonNull::from(
+        &block_inbound_ring,
+    )));
+    park_every_vcpu(&state);
+    TEST_CLOCK_DEADLINE_PS.set(-1);
+    LAST_QUEUED_ADVANCE_TICK.set(-1);
+
+    // Unconsumed inbound ring frame suppresses advancing to the later slot deadline.
+    state.on_block_wait(0).unwrap_or_else(|error| {
+        panic!("block wait should defer on non-empty inbound ring: {error}")
+    });
+    assert_eq!(LAST_QUEUED_ADVANCE_TICK.get(), -1);
+    assert!(!state.idle_advance_is_pending());
+
+    // Simulate out-of-order demux: publish `block_completed_pending` before dequeuing.
+    state
+        .block_completed_pending
+        .fetch_add(1, Ordering::Release);
+    let _dequeued = block_inbound_ring
+        .dequeue(&inbound_entries)
+        .unwrap_or_else(|error| panic!("inbound frame should dequeue: {error}"));
+    state.on_block_wait(0).unwrap_or_else(|error| {
+        panic!("block wait should defer while demux buffer holds entry: {error}")
+    });
+    assert_eq!(LAST_QUEUED_ADVANCE_TICK.get(), -1);
+    assert!(!state.idle_advance_is_pending());
+
+    // Clearing the buffered completion allows the waiter to arm the later deadline.
+    state
+        .block_completed_pending
+        .fetch_sub(1, Ordering::Release);
+    state.on_block_wait(0).unwrap_or_else(|error| {
+        panic!("block wait should arm once pending responses drain: {error}")
+    });
+    assert_eq!(LAST_QUEUED_ADVANCE_TICK.get(), 300);
+    assert!(state.idle_advance_is_pending());
+}
+
+#[test]
 fn zero_length_advance_retains_idle_boundary_and_device_deadline_rounds_up() {
     let slot = NodeSlot::new(KIND_VM);
     let ceiling = authorize_advance_ceiling(0, 500, None)
