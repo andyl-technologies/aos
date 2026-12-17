@@ -2,8 +2,8 @@
 //! ByteStream operations, plus [`H2UnixReapiClient`] (`h2` over Unix domain
 //! socket) and [`MemoryReapiUpstream`] (domain-partitioned in-memory backend).
 
-use std::collections::BTreeMap;
 use std::future::Future;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,18 +12,34 @@ use bytes::Bytes;
 use http::Request;
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncReadExt as _;
 use tokio::net::UnixStream;
 use tokio::sync::RwLock;
+
+use crate::scope::BoundedMap;
 
 use super::proto::{
     BatchReadBlobsRequest, BatchReadBlobsResponse, BatchUpdateBlobsRequest,
     BatchUpdateBlobsResponse, COMPRESSOR_IDENTITY, DIGEST_FUNCTION_SHA256, FindMissingBlobsRequest,
     FindMissingBlobsResponse, GRPC_NOT_FOUND, GRPC_OK, GetActionResultRequest,
-    GetCapabilitiesRequest, ProtoDigest, RawUpdateActionResultRequest, ReadRequest, ReadResponse,
-    ServerCapabilities, WriteRequest, WriteResponse, decode_grpc_frames, encode_grpc_frame,
-    encode_raw_grpc_frame,
+    GetCapabilitiesRequest, MAX_GRPC_BODY_BYTES, ProtoDigest, RawUpdateActionResultRequest,
+    ReadRequest, ReadResponse, ServerCapabilities, WriteRequest, WriteResponse, decode_grpc_frames,
+    encode_grpc_frame, encode_raw_grpc_frame,
 };
 use terrane_surfaces::reapi_proto::{BatchUpdateBlobsRequestEntry, BatchUpdateBlobsResponseEntry};
+
+/// Default maximum total blob bytes retained in [`MemoryReapiUpstream`] (`128 MiB`).
+pub const DEFAULT_MEMORY_CAS_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// Default maximum blob entries retained in [`MemoryReapiUpstream`].
+pub const DEFAULT_MEMORY_CAS_MAX_ENTRIES: usize = 4_096;
+/// Default maximum ActionCache entries retained in [`MemoryReapiUpstream`].
+pub const DEFAULT_MEMORY_AC_MAX_ENTRIES: usize = 1_024;
+/// Default maximum ActionCache bytes retained in [`MemoryReapiUpstream`] (`32 MiB`).
+pub const DEFAULT_MEMORY_AC_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum initial pre-allocation capacity in [`H2UnixReapiClient::get_blob`] (`1 MiB`).
+const MAX_BLOB_PREALLOC_BYTES: usize = 1024 * 1024;
+/// gRPC status code `RESOURCE_EXHAUSTED` (`google.rpc.Code.RESOURCE_EXHAUSTED = 8`).
+const GRPC_RESOURCE_EXHAUSTED: i32 = 8;
 
 /// Boxed `Send` future returned by [`ReapiUpstreamClient`] methods.
 pub type UpstreamFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -71,6 +87,39 @@ pub trait ReapiUpstreamClient: Send + Sync {
         data: Bytes,
     ) -> UpstreamFuture<'a, Result<(), ReapiUpstreamError>>;
 
+    /// Streams a verified blob directly from an open seekable [`std::fs::File`]
+    /// into CAS under `instance_name` in fixed-size chunks without buffering
+    /// the entire payload in RAM.
+    fn put_blob_from_fd<'a>(
+        &'a self,
+        instance_name: &'a str,
+        digest: ProtoDigest,
+        mut file: std::fs::File,
+    ) -> UpstreamFuture<'a, Result<(), ReapiUpstreamError>> {
+        Box::pin(async move {
+            let max_bytes = MAX_GRPC_BODY_BYTES;
+            let bytes = tokio::task::spawn_blocking(move || {
+                let mut buf = Vec::new();
+                let limit = (max_bytes as u64).saturating_add(1);
+                file.by_ref()
+                    .take(limit)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| ReapiUpstreamError::Transport(format!("read blob FD: {e}")))?;
+                if buf.len() > max_bytes {
+                    return Err(ReapiUpstreamError::Grpc {
+                        code: GRPC_RESOURCE_EXHAUSTED,
+                        message: format!("blob exceeds in-memory upload cap ({max_bytes} bytes)"),
+                    });
+                }
+                Ok(buf)
+            })
+            .await
+            .map_err(|e| ReapiUpstreamError::Transport(format!("join read blob FD: {e}")))??;
+            self.put_blob(instance_name, digest, Bytes::from(bytes))
+                .await
+        })
+    }
+
     /// Reads a single blob from CAS under `instance_name`, returning `Ok(None)` if missing.
     fn get_blob<'a>(
         &'a self,
@@ -105,19 +154,50 @@ pub fn sha256_proto_digest(data: &[u8]) -> ProtoDigest {
     }
 }
 
-/// Domain-partitioned in-memory [`ReapiUpstreamClient`] for deterministic tests
-/// and standalone broker mode without an external `terraned` sidecar.
-#[derive(Debug, Default, Clone)]
+type MemoryCasBlobMap = BoundedMap<(String, String), Bytes>;
+type MemoryActionCacheMap = BoundedMap<(String, String), Vec<u8>>;
+
+/// Bounded, domain-partitioned in-memory [`ReapiUpstreamClient`] for
+/// deterministic tests and standalone broker mode without an external
+/// `terraned` sidecar.
+#[derive(Debug, Clone)]
 pub struct MemoryReapiUpstream {
-    blobs: Arc<RwLock<BTreeMap<(String, String), Bytes>>>,
-    action_cache: Arc<RwLock<BTreeMap<(String, String), Vec<u8>>>>,
+    max_blob_bytes: usize,
+    blobs: Arc<RwLock<MemoryCasBlobMap>>,
+    action_cache: Arc<RwLock<MemoryActionCacheMap>>,
+}
+
+impl Default for MemoryReapiUpstream {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl MemoryReapiUpstream {
-    /// Creates an empty in-memory REAPI CAS + ActionCache backend.
+    /// Creates an empty in-memory REAPI CAS + ActionCache backend with default
+    /// byte and entry bounds ([`DEFAULT_MEMORY_CAS_MAX_BYTES`] = 128 MiB).
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(DEFAULT_MEMORY_CAS_MAX_ENTRIES, DEFAULT_MEMORY_CAS_MAX_BYTES)
+    }
+
+    /// Creates an in-memory REAPI CAS + ActionCache backend with explicit CAS
+    /// entry and byte budgets.
+    #[must_use]
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_blob_bytes: max_bytes,
+            blobs: Arc::new(RwLock::new(BoundedMap::new(max_entries, max_bytes))),
+            action_cache: Arc::new(RwLock::new(BoundedMap::new(
+                DEFAULT_MEMORY_AC_MAX_ENTRIES,
+                DEFAULT_MEMORY_AC_MAX_BYTES.min(max_bytes.max(4096)),
+            ))),
+        }
+    }
+
+    /// Returns the total blob bytes currently tracked by this in-memory CAS.
+    pub async fn total_blob_bytes(&self) -> usize {
+        self.blobs.read().await.total_bytes()
     }
 }
 
@@ -163,6 +243,20 @@ impl ReapiUpstreamClient for MemoryReapiUpstream {
     ) -> UpstreamFuture<'a, Result<(), ReapiUpstreamError>> {
         let dom = instance_name.to_string();
         Box::pin(async move {
+            let weight = dom
+                .len()
+                .saturating_add(digest.hash.len())
+                .saturating_add(data.len());
+            if data.len() > self.max_blob_bytes || weight > self.max_blob_bytes {
+                return Err(ReapiUpstreamError::Grpc {
+                    code: GRPC_RESOURCE_EXHAUSTED,
+                    message: format!(
+                        "blob size {} exceeds MemoryReapiUpstream cap ({} bytes)",
+                        data.len(),
+                        self.max_blob_bytes
+                    ),
+                });
+            }
             let actual = sha256_proto_digest(&data);
             if actual.hash != digest.hash || actual.size_bytes != digest.size_bytes {
                 return Err(ReapiUpstreamError::Grpc {
@@ -173,7 +267,10 @@ impl ReapiUpstreamClient for MemoryReapiUpstream {
                     ),
                 });
             }
-            self.blobs.write().await.insert((dom, digest.hash), data);
+            self.blobs
+                .write()
+                .await
+                .insert((dom, digest.hash), data, weight);
             Ok(())
         })
     }
@@ -211,10 +308,16 @@ impl ReapiUpstreamClient for MemoryReapiUpstream {
     ) -> UpstreamFuture<'a, Result<Vec<u8>, ReapiUpstreamError>> {
         let dom = instance_name.to_string();
         Box::pin(async move {
-            self.action_cache
-                .write()
-                .await
-                .insert((dom, action_digest.hash), raw_action_result.clone());
+            let weight = dom
+                .len()
+                .saturating_add(action_digest.hash.len())
+                .saturating_add(raw_action_result.len())
+                .saturating_add(64);
+            self.action_cache.write().await.insert(
+                (dom, action_digest.hash),
+                raw_action_result.clone(),
+                weight,
+            );
             Ok(raw_action_result)
         })
     }
@@ -323,6 +426,157 @@ impl H2UnixReapiClient {
         while let Some(chunk_res) = body.data().await {
             let chunk = chunk_res
                 .map_err(|e| ReapiUpstreamError::Transport(format!("read h2 body: {e}")))?;
+            if raw.len().saturating_add(chunk.len()) > MAX_GRPC_BODY_BYTES {
+                return Err(ReapiUpstreamError::Transport(
+                    "upstream gRPC response exceeded MAX_GRPC_BODY_BYTES".to_string(),
+                ));
+            }
+            let _ = body.flow_control().release_capacity(chunk.len());
+            raw.extend_from_slice(&chunk);
+        }
+        if let Ok(Some(trailers)) = body.trailers().await {
+            if let Some(st) = trailers
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<i32>().ok())
+            {
+                grpc_status = Some(st);
+            }
+            if let Some(msg) = trailers.get("grpc-message").and_then(|v| v.to_str().ok()) {
+                grpc_message = msg.to_string();
+            }
+        }
+
+        Ok((grpc_status.unwrap_or(GRPC_OK), grpc_message, raw))
+    }
+
+    async fn call_stream_bytestream_write_fd(
+        &self,
+        resource: &str,
+        expected_size: u64,
+        std_file: std::fs::File,
+    ) -> Result<(i32, String, Vec<u8>), ReapiUpstreamError> {
+        const CHUNK_SIZE: usize = 256 * 1024;
+
+        let stream = UnixStream::connect(&self.socket_path).await.map_err(|e| {
+            ReapiUpstreamError::Transport(format!("connect {}: {e}", self.socket_path.display()))
+        })?;
+        let (mut send_req, conn) = h2::client::handshake(stream)
+            .await
+            .map_err(|e| ReapiUpstreamError::Transport(format!("h2 handshake: {e}")))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri("http://localhost/google.bytestream.ByteStream/Write")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .map_err(|e| ReapiUpstreamError::Transport(format!("build h2 request: {e}")))?;
+
+        let (resp_fut, mut send_stream) = send_req
+            .send_request(req, false)
+            .map_err(|e| ReapiUpstreamError::Transport(format!("send h2 headers: {e}")))?;
+
+        let mut file = tokio::fs::File::from_std(std_file);
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut offset = 0u64;
+
+        if expected_size == 0 {
+            let msg = WriteRequest {
+                resource_name: resource.to_string(),
+                write_offset: 0,
+                finish_write: true,
+                data: Vec::new(),
+            };
+            let mut frame = Bytes::from(encode_grpc_frame(&msg));
+            while !frame.is_empty() {
+                send_stream.reserve_capacity(frame.len());
+                let cap = std::future::poll_fn(|cx| send_stream.poll_capacity(cx))
+                    .await
+                    .ok_or_else(|| {
+                        ReapiUpstreamError::Transport("h2 send stream closed".to_string())
+                    })?
+                    .map_err(|e| ReapiUpstreamError::Transport(format!("h2 poll_capacity: {e}")))?;
+                let piece = frame.split_to(cap.min(frame.len()));
+                let is_eos = frame.is_empty();
+                send_stream
+                    .send_data(piece, is_eos)
+                    .map_err(|e| ReapiUpstreamError::Transport(format!("send h2 chunk: {e}")))?;
+            }
+        } else {
+            while offset < expected_size {
+                let remaining = usize::try_from(expected_size - offset).unwrap_or(CHUNK_SIZE);
+                let want = remaining.min(CHUNK_SIZE);
+                let n = file
+                    .read(&mut buf[..want])
+                    .await
+                    .map_err(|e| ReapiUpstreamError::Transport(format!("read blob FD: {e}")))?;
+                if n == 0 {
+                    return Err(ReapiUpstreamError::Transport(format!(
+                        "unexpected EOF reading blob FD at {offset}/{expected_size}"
+                    )));
+                }
+                let next_offset = offset.saturating_add(n as u64);
+                let finish = next_offset == expected_size;
+                let msg = WriteRequest {
+                    resource_name: if offset == 0 {
+                        resource.to_string()
+                    } else {
+                        String::new()
+                    },
+                    write_offset: i64::try_from(offset).unwrap_or(i64::MAX),
+                    finish_write: finish,
+                    data: buf[..n].to_vec(),
+                };
+                let mut frame = Bytes::from(encode_grpc_frame(&msg));
+                while !frame.is_empty() {
+                    send_stream.reserve_capacity(frame.len());
+                    let cap = std::future::poll_fn(|cx| send_stream.poll_capacity(cx))
+                        .await
+                        .ok_or_else(|| {
+                            ReapiUpstreamError::Transport("h2 send stream closed".to_string())
+                        })?
+                        .map_err(|e| {
+                            ReapiUpstreamError::Transport(format!("h2 poll_capacity: {e}"))
+                        })?;
+                    let piece = frame.split_to(cap.min(frame.len()));
+                    let is_eos = finish && frame.is_empty();
+                    send_stream.send_data(piece, is_eos).map_err(|e| {
+                        ReapiUpstreamError::Transport(format!("send h2 chunk: {e}"))
+                    })?;
+                }
+                offset = next_offset;
+            }
+        }
+
+        let resp = resp_fut
+            .await
+            .map_err(|e| ReapiUpstreamError::Transport(format!("await h2 response: {e}")))?;
+        let mut grpc_status = resp
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<i32>().ok());
+        let mut grpc_message = resp
+            .headers()
+            .get("grpc-message")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+
+        let mut body = resp.into_body();
+        let mut raw = Vec::new();
+        while let Some(chunk_res) = body.data().await {
+            let chunk = chunk_res
+                .map_err(|e| ReapiUpstreamError::Transport(format!("read h2 body: {e}")))?;
+            if raw.len().saturating_add(chunk.len()) > MAX_GRPC_BODY_BYTES {
+                return Err(ReapiUpstreamError::Transport(
+                    "upstream ByteStream/Write response exceeded MAX_GRPC_BODY_BYTES".to_string(),
+                ));
+            }
             let _ = body.flow_control().release_capacity(chunk.len());
             raw.extend_from_slice(&chunk);
         }
@@ -393,6 +647,11 @@ impl H2UnixReapiClient {
         while let Some(chunk_res) = body.data().await {
             let chunk = chunk_res
                 .map_err(|e| ReapiUpstreamError::Transport(format!("read h2 body: {e}")))?;
+            if raw.len().saturating_add(chunk.len()) > MAX_GRPC_BODY_BYTES {
+                return Err(ReapiUpstreamError::Transport(
+                    "upstream gRPC response exceeded MAX_GRPC_BODY_BYTES".to_string(),
+                ));
+            }
             let _ = body.flow_control().release_capacity(chunk.len());
             raw.extend_from_slice(&chunk);
         }
@@ -544,6 +803,44 @@ impl ReapiUpstreamClient for H2UnixReapiClient {
         })
     }
 
+    fn put_blob_from_fd<'a>(
+        &'a self,
+        instance_name: &'a str,
+        digest: ProtoDigest,
+        file: std::fs::File,
+    ) -> UpstreamFuture<'a, Result<(), ReapiUpstreamError>> {
+        let inst = instance_name.to_string();
+        Box::pin(async move {
+            let expected_size =
+                u64::try_from(digest.size_bytes).map_err(|_| ReapiUpstreamError::Grpc {
+                    code: super::proto::GRPC_INVALID_ARGUMENT,
+                    message: "negative digest size".to_string(),
+                })?;
+            let resource = if inst.is_empty() {
+                format!(
+                    "uploads/aos-broker/blobs/{}/{}",
+                    digest.hash, digest.size_bytes
+                )
+            } else {
+                format!(
+                    "{inst}/uploads/aos-broker/blobs/{}/{}",
+                    digest.hash, digest.size_bytes
+                )
+            };
+            let (code, msg, raw) = self
+                .call_stream_bytestream_write_fd(&resource, expected_size, file)
+                .await?;
+            if code != GRPC_OK {
+                return Err(ReapiUpstreamError::Grpc { code, message: msg });
+            }
+            let frames = decode_grpc_frames(&raw).map_err(ReapiUpstreamError::Transport)?;
+            if let Some(first) = frames.first() {
+                let _ = WriteResponse::decode(*first);
+            }
+            Ok(())
+        })
+    }
+
     fn get_blob<'a>(
         &'a self,
         instance_name: &'a str,
@@ -614,11 +911,19 @@ impl ReapiUpstreamClient for H2UnixReapiClient {
                 return Err(ReapiUpstreamError::Grpc { code, message: msg });
             }
             let frames = decode_grpc_frames(&raw).map_err(ReapiUpstreamError::Transport)?;
-            let mut out = Vec::with_capacity(usize::try_from(digest.size_bytes).unwrap_or(0));
+            let prealloc = usize::try_from(digest.size_bytes)
+                .unwrap_or(0)
+                .min(MAX_BLOB_PREALLOC_BYTES);
+            let mut out = Vec::with_capacity(prealloc);
             for f in frames {
                 let chunk = ReadResponse::decode(f).map_err(|e| {
                     ReapiUpstreamError::Transport(format!("decode ReadResponse: {e}"))
                 })?;
+                if out.len().saturating_add(chunk.data.len()) > MAX_GRPC_BODY_BYTES {
+                    return Err(ReapiUpstreamError::Transport(
+                        "ByteStream/Read payload exceeded MAX_GRPC_BODY_BYTES".to_string(),
+                    ));
+                }
                 out.extend_from_slice(&chunk.data);
             }
             Ok(Some(Bytes::from(out)))

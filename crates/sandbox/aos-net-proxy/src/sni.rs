@@ -100,8 +100,10 @@ pub fn parse_client_hello_sni(buf: &[u8]) -> SniParseOutcome {
                 continue;
             }
             // Enforce exact framing: no trailing bytes or coalesced second handshake
-            // message inside the reassembled ClientHello record(s).
-            if hs.len() != total {
+            // message inside the reassembled ClientHello record(s), and no unexpected
+            // trailing bytes after the TLS ClientHello record(s) (prevents fake
+            // ClientHello + cleartext smuggling in pipelined CONNECT payloads).
+            if hs.len() != total || off != buf.len() {
                 return SniParseOutcome::NotTlsClientHello;
             }
             break;

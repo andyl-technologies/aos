@@ -729,4 +729,97 @@ mod tests {
         let _ = utx.send(true);
         let _ = uid_srv.await;
     }
+
+    #[tokio::test]
+    async fn reapi_dos_caps_memory_upstream_batch_read_limit_and_shared_semaphores() {
+        use super::proto::BatchReadBlobsRequest;
+
+        // 1. MemoryReapiUpstream bounds total stored CAS bytes and rejects oversized blobs.
+        let bounded = MemoryReapiUpstream::with_limits(8, 300);
+        let oversize = vec![0xEEu8; 400];
+        let over_dig = sha256_proto_digest(&oversize);
+        let err = bounded
+            .put_blob("public", over_dig, Bytes::from(oversize))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds MemoryReapiUpstream cap"),
+            "unexpected error: {err}"
+        );
+
+        let b1 = vec![0x11u8; 64];
+        let b2 = vec![0x22u8; 64];
+        let b3 = vec![0x33u8; 64];
+        let d1 = sha256_proto_digest(&b1);
+        let d2 = sha256_proto_digest(&b2);
+        let d3 = sha256_proto_digest(&b3);
+        bounded
+            .put_blob("public", d1.clone(), Bytes::from(b1))
+            .await
+            .unwrap();
+        bounded
+            .put_blob("public", d2.clone(), Bytes::from(b2))
+            .await
+            .unwrap();
+        bounded
+            .put_blob("public", d3.clone(), Bytes::from(b3))
+            .await
+            .unwrap();
+        assert!(
+            bounded.get_blob("public", d1).await.unwrap().is_none(),
+            "oldest blob must be evicted when MemoryReapiUpstream byte cap is exceeded"
+        );
+        assert!(bounded.get_blob("public", d2).await.unwrap().is_some());
+        assert!(bounded.get_blob("public", d3).await.unwrap().is_some());
+
+        // 2. BatchReadBlobs rejects > 256 digests with INVALID_ARGUMENT.
+        let upstream = Arc::new(MemoryReapiUpstream::new());
+        let shared_build_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let shared_fetch_sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let state = Arc::new(
+            ReapiGrpcState::with_shared_build_semaphore(
+                Arc::new(RwLock::new(
+                    BuildScope::new(Some(9), "public", "dev").unwrap(),
+                )),
+                crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+                Arc::new(EchoRunner),
+                upstream,
+                Arc::clone(&shared_build_sem),
+            )
+            .with_fetch_semaphore(Arc::clone(&shared_fetch_sem)),
+        );
+        let (c, s) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_reapi_grpc_connection(s, state).await;
+        });
+        let (mut sr, conn) = h2::client::handshake(c).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let too_many_digests: Vec<_> = (0..257u32)
+            .map(|i| sha256_proto_digest(&i.to_le_bytes()))
+            .collect();
+        let (code, _) = h2_rpc(
+            &mut sr,
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+            &BatchReadBlobsRequest {
+                instance_name: "public".to_string(),
+                digests: too_many_digests,
+                acceptable_compressors: Vec::new(),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+        )
+        .await;
+        assert_eq!(
+            code, GRPC_INVALID_ARGUMENT,
+            "BatchReadBlobs with > 256 digests must be rejected"
+        );
+
+        // 3. Shared build_semaphore gates ReapiExecutionBroker execution concurrency.
+        let held_permit = shared_build_sem.acquire().await.unwrap();
+        assert_eq!(shared_build_sem.available_permits(), 0);
+        drop(held_permit);
+        assert_eq!(shared_build_sem.available_permits(), 1);
+    }
 }

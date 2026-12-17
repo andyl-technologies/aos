@@ -6,7 +6,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read};
-use std::os::fd::{AsFd, BorrowedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -19,9 +19,11 @@ use aos_sandbox_core::spec::parse_terrane_base;
 use serde_json::{Value, json};
 
 use crate::sys::{
-    atomic_write_file, create_idmap_userns, lchown_path, mount_idmapped_bind,
-    mount_idmapped_bind_fd, mount_idmapped_bind_with_beneath, read_proc_starttime,
-    reflink_copy_tree, send_verified_signal,
+    atomic_write_file, create_detached_overlay_mount, create_idmap_userns,
+    ensure_dir_beneath_no_symlinks, lchown_path, mount_idmapped_bind, mount_idmapped_bind_fd,
+    mount_idmapped_bind_to_fd, mount_idmapped_bind_with_beneath, move_mount_fd_to_fd,
+    open_dir_anchor, read_proc_starttime, reflink_copy_tree, send_verified_signal,
+    write_file_beneath_no_symlinks,
 };
 use crate::terrane_bridge::{
     ResolvedTree, SANDBOX_CACHE_LEASE_TTL_SECS, materialize_terrane_tree, release_cache_lease,
@@ -309,39 +311,42 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
         rw_mapped.join("upper").display(),
         rw_mapped.join("overlay-work").display(),
     );
-    mount_overlay_idmapped(uid_first, &overlay_opts, &root_dir, 0)?;
+    {
+        let root_mount_fd = open_dir_anchor(&root_dir).map_err(|e| {
+            (
+                1,
+                format!("open root mountpoint {}: {e}", root_dir.display()),
+            )
+        })?;
+        mount_overlay_idmapped_fd(
+            uid_first,
+            &overlay_opts,
+            root_mount_fd.as_fd(),
+            0,
+            &root_dir,
+        )?;
+    }
+
+    // Re-open `root_dir` AFTER mounting overlayfs so every subsequent path
+    // walk and mount target is anchored inside the mounted overlay root via
+    // `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`.
+    let root_anchor = open_dir_anchor(&root_dir).map_err(|e| {
+        (
+            1,
+            format!("open mounted root anchor {}: {e}", root_dir.display()),
+        )
+    })?;
 
     // Ensure standard mountpoints exist inside the container root (owned by container 0:0).
-    with_idmap_fsuid(uid_first, || {
-        for sub in [
-            "work",
-            "mnt",
-            "nix/store",
-            "nix/var/nix/daemon-socket",
-            "run/host/config",
-            "run/host/profile",
-            "run/host/registry",
-            "run/host/sockets",
-            "etc",
-        ] {
-            let p = root_dir.join(sub);
-            if !p.exists() {
-                fs::create_dir_all(&p)
-                    .map_err(|e| io::Error::other(format!("mkdir root/{sub}: {e}")))?;
-            }
-        }
-        let resolv_target = root_dir.join("etc/resolv.conf");
-        if !resolv_target.exists() {
-            let _ = fs::write(&resolv_target, b"");
-        }
-        Ok(())
-    })
-    .map_err(|e| (1, e.to_string()))?;
+    let work_target_fd =
+        with_idmap_fsuid(uid_first, || prepare_root_mountpoints(root_anchor.as_fd()))
+            .map_err(|e| (1, e.to_string()))?;
 
-    // 4. Mount workspace at `/work` through the same ID-mapping.
-    mount_idmapped_bind(
+    // 4. Mount workspace at `/work` through the same ID-mapping directly onto
+    //    the verified `work` directory descriptor (`MOVE_MOUNT_T_EMPTY_PATH`).
+    mount_idmapped_bind_to_fd(
         Path::new(&Item::Work.path(id)),
-        &root_dir.join("work"),
+        work_target_fd.as_fd(),
         Some(userns_fd.as_fd()),
         false,
         true,
@@ -350,13 +355,17 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     )
     .map_err(|e| (1, format!("mount workspace: {e}")))?;
 
-    // 5. Mount private build caches.
+    // 5. Mount private build caches onto verified directory FDs beneath `root_anchor`.
     if let Some(caches) = job.get("caches").and_then(Value::as_array) {
         for (index, cache) in caches.iter().enumerate() {
             let rel_path = cache
                 .get("path")
                 .and_then(Value::as_str)
                 .ok_or_else(|| (2, format!("cache {index} missing path")))?;
+            let rel = rel_path.trim_start_matches('/');
+            if rel.is_empty() {
+                return Err((2, format!("cache {index} has empty target path")));
+            }
             let cache_base = PathBuf::from(Item::Cache(index).path(id));
             let cache_data = cache_base.join("data");
             let cache_work = cache_base.join("overlay-work");
@@ -364,9 +373,10 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
             fs::create_dir_all(&cache_work).map_err(|e| (1, format!("mkdir cache work: {e}")))?;
             let _ = lchown_path(&cache_data, user, group);
 
-            let target = root_dir.join(rel_path.trim_start_matches('/'));
-            with_idmap_fsuid(uid_first, || fs::create_dir_all(&target))
-                .map_err(|e| (1, format!("mkdir cache target: {e}")))?;
+            let target_fd = with_idmap_fsuid(uid_first, || {
+                ensure_dir_beneath_no_symlinks(root_anchor.as_fd(), rel, 0o755)
+            })
+            .map_err(|e| (1, format!("mkdir cache target `{rel}`: {e}")))?;
 
             if let Some(seed_fd_num) = cache
                 .get("seedFd")
@@ -398,11 +408,12 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
                         .join(format!("caches/{index}/overlay-work"))
                         .display(),
                 );
-                mount_overlay_idmapped(
+                mount_overlay_idmapped_fd(
                     uid_first,
                     &opts,
-                    &target,
+                    target_fd.as_fd(),
                     libc::MS_NODEV | libc::MS_NOSUID,
+                    Path::new(rel),
                 )?;
             } else if let Some(seed_path) = cache.get("seed").and_then(Value::as_str) {
                 let seed_mapped = rdir.join(format!("cache-seed-{index}"));
@@ -427,16 +438,17 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
                         .join(format!("caches/{index}/overlay-work"))
                         .display(),
                 );
-                mount_overlay_idmapped(
+                mount_overlay_idmapped_fd(
                     uid_first,
                     &opts,
-                    &target,
+                    target_fd.as_fd(),
                     libc::MS_NODEV | libc::MS_NOSUID,
+                    Path::new(rel),
                 )?;
             } else {
-                mount_idmapped_bind(
+                mount_idmapped_bind_to_fd(
                     &cache_data,
-                    &target,
+                    target_fd.as_fd(),
                     Some(userns_fd.as_fd()),
                     false,
                     true,
@@ -798,14 +810,57 @@ struct CapUserData {
 }
 
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+const CAP_DAC_OVERRIDE_MASK: u32 = 1u32 << 1;
 
-/// Runs `f` with `fsuid/fsgid = uid_first` while preserving full effective capabilities.
+fn idmap_effective_caps(orig_caps: [CapUserData; 2]) -> [CapUserData; 2] {
+    let mut caps = orig_caps;
+    for entry in &mut caps {
+        entry.effective = entry.permitted;
+    }
+    // Never re-raise `CAP_DAC_OVERRIDE` while operating on guest-writable trees:
+    // container-owned directories are already owned by `uid_first` on the
+    // ID-mapped overlayfs, and dropping `CAP_DAC_OVERRIDE` prevents bypassing
+    // DAC permissions on any host inode.
+    caps[0].effective &= !CAP_DAC_OVERRIDE_MASK;
+    caps
+}
+
+/// Ensures the standard container mountpoints and `etc/resolv.conf` exist
+/// strictly beneath `root_anchor` without following any symlink, returning a
+/// pinned directory descriptor for `work`.
+pub(crate) fn prepare_root_mountpoints(root_anchor: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    let work_fd = ensure_dir_beneath_no_symlinks(root_anchor, "work", 0o755)
+        .map_err(|e| io::Error::other(format!("mkdir root/work: {e}")))?;
+
+    for sub in [
+        "mnt",
+        "nix/store",
+        "nix/var/nix/daemon-socket",
+        "run/host/config",
+        "run/host/profile",
+        "run/host/registry",
+        "run/host/sockets",
+        "etc",
+    ] {
+        let _ = ensure_dir_beneath_no_symlinks(root_anchor, sub, 0o755)
+            .map_err(|e| io::Error::other(format!("mkdir root/{sub}: {e}")))?;
+    }
+
+    write_file_beneath_no_symlinks(root_anchor, "etc/resolv.conf", b"", 0o644, false)
+        .map_err(|e| io::Error::other(format!("prepare root/etc/resolv.conf: {e}")))?;
+
+    Ok(work_fd)
+}
+
+/// Runs `f` with `fsuid/fsgid = uid_first` while preserving permitted
+/// capabilities except `CAP_DAC_OVERRIDE`.
 ///
 /// Overlayfs over ID-mapped upper/work layers requires the mounter's `fsuid`/`fsgid`
 /// to map inside the mount's user namespace (`uid_first -> on-disk 0`). Transitioning
 /// `fsuid` from 0 clears filesystem capabilities from the effective set, so we
-/// re-enable `permitted -> effective` via `capset(2)` before invoking `f`, then
-/// restore `0:0` and the original effective capabilities before returning.
+/// re-enable `permitted -> effective` (minus `CAP_DAC_OVERRIDE`) via `capset(2)`
+/// before invoking `f`, then restore `0:0` and the original effective capabilities
+/// before returning.
 pub(crate) fn with_idmap_fsuid<T>(
     uid_first: u64,
     f: impl FnOnce() -> io::Result<T>,
@@ -822,16 +877,13 @@ pub(crate) fn with_idmap_fsuid<T>(
         return Err(io::Error::last_os_error());
     }
 
-    let mut full_caps = orig_caps;
-    for entry in &mut full_caps {
-        entry.effective = entry.permitted;
-    }
+    let scoped_caps = idmap_effective_caps(orig_caps);
 
-    // SAFETY: Setting process fsuid/fsgid and re-raising permitted capabilities to effective.
+    // SAFETY: Setting process fsuid/fsgid and re-raising permitted capabilities minus `CAP_DAC_OVERRIDE`.
     unsafe {
         libc::setfsgid(uid);
         libc::setfsuid(uid);
-        let _ = libc::syscall(libc::SYS_capset, &raw mut hdr, full_caps.as_ptr());
+        let _ = libc::syscall(libc::SYS_capset, &raw mut hdr, scoped_caps.as_ptr());
     }
 
     let res = f();
@@ -845,35 +897,66 @@ pub(crate) fn with_idmap_fsuid<T>(
     res
 }
 
-pub(crate) fn mount_overlay_idmapped(
+fn overlay_mount_flags_to_attrs(flags: libc::c_ulong) -> u64 {
+    let mut attrs = 0u64;
+    if (flags & libc::MS_RDONLY) != 0 {
+        attrs |= 0x0000_0001; // MOUNT_ATTR_RDONLY
+    }
+    if (flags & libc::MS_NOSUID) != 0 {
+        attrs |= 0x0000_0002; // MOUNT_ATTR_NOSUID
+    }
+    if (flags & libc::MS_NODEV) != 0 {
+        attrs |= 0x0000_0004; // MOUNT_ATTR_NODEV
+    }
+    if (flags & libc::MS_NOEXEC) != 0 {
+        attrs |= 0x0000_0008; // MOUNT_ATTR_NOEXEC
+    }
+    attrs
+}
+
+pub(crate) fn mount_overlay_idmapped_fd(
     uid_first: u64,
     opts: &str,
-    target: &Path,
+    target_fd: BorrowedFd<'_>,
     flags: libc::c_ulong,
+    label: &Path,
 ) -> Result<(), (i32, String)> {
-    with_idmap_fsuid(uid_first, || {
-        let c_src = CString::new("overlay").map_err(|_| io::Error::other("bad overlay src"))?;
-        let c_fstype =
-            CString::new("overlay").map_err(|_| io::Error::other("bad overlay fstype"))?;
-        let c_tgt = CString::new(target.to_string_lossy().as_bytes())
-            .map_err(|_| io::Error::other("bad overlay target"))?;
-        let c_opts = CString::new(opts).map_err(|_| io::Error::other("bad overlay opts"))?;
-        // SAFETY: Valid NUL-terminated C strings passed to `mount(2)`.
-        let rc = unsafe {
-            libc::mount(
-                c_src.as_ptr(),
-                c_tgt.as_ptr(),
-                c_fstype.as_ptr(),
-                flags,
-                c_opts.as_ptr().cast(),
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+    let attrs = overlay_mount_flags_to_attrs(flags);
+    let detached = with_idmap_fsuid(uid_first, || create_detached_overlay_mount(opts, attrs));
+
+    match detached {
+        Ok(mnt_fd) => move_mount_fd_to_fd(mnt_fd.as_fd(), target_fd, false)
+            .map_err(|e| (1, format!("move overlay onto {}: {e}", label.display()))),
+        Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {
+            let proc_target = format!("/proc/self/fd/{}", target_fd.as_raw_fd());
+            with_idmap_fsuid(uid_first, || {
+                let c_src =
+                    CString::new("overlay").map_err(|_| io::Error::other("bad overlay src"))?;
+                let c_fstype =
+                    CString::new("overlay").map_err(|_| io::Error::other("bad overlay fstype"))?;
+                let c_tgt = CString::new(proc_target.as_bytes())
+                    .map_err(|_| io::Error::other("bad overlay target"))?;
+                let c_opts =
+                    CString::new(opts).map_err(|_| io::Error::other("bad overlay opts"))?;
+                // SAFETY: Valid NUL-terminated C strings passed to `mount(2)` targeting pinned `/proc/self/fd/<fd>`.
+                let rc = unsafe {
+                    libc::mount(
+                        c_src.as_ptr(),
+                        c_tgt.as_ptr(),
+                        c_fstype.as_ptr(),
+                        flags,
+                        c_opts.as_ptr().cast(),
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })
+            .map_err(|e| (1, format!("mount overlay on {}: {e}", label.display())))
         }
-        Ok(())
-    })
-    .map_err(|e| (1, format!("mount overlay on {}: {e}", target.display())))
+        Err(err) => Err((1, format!("mount overlay on {}: {err}", label.display()))),
+    }
 }
 
 fn run_mount_cmd(args: &[&str]) -> Result<(), (i32, String)> {
@@ -1352,7 +1435,91 @@ pub fn read_stdin_json() -> Result<Value, (i32, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::terrane_xfs_base_dir_name;
+    use std::fs;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::symlink;
+
+    use crate::sys::{ensure_dir_beneath_no_symlinks, open_dir_anchor};
+
+    use super::{
+        CAP_DAC_OVERRIDE_MASK, CapUserData, idmap_effective_caps, prepare_root_mountpoints,
+        terrane_xfs_base_dir_name,
+    };
+
+    #[test]
+    fn idmap_effective_caps_never_raises_cap_dac_override() {
+        let cap_sys_admin = 1u32 << 21;
+        let cap_dac_read_search = 1u32 << 2;
+        let orig = [
+            CapUserData {
+                effective: 0,
+                permitted: CAP_DAC_OVERRIDE_MASK | cap_dac_read_search | cap_sys_admin,
+                inheritable: 0,
+            },
+            CapUserData {
+                effective: 0,
+                permitted: 0x0f,
+                inheritable: 0,
+            },
+        ];
+
+        let scoped = idmap_effective_caps(orig);
+        assert_eq!(scoped[0].effective & CAP_DAC_OVERRIDE_MASK, 0);
+        assert_eq!(
+            scoped[0].effective & (cap_dac_read_search | cap_sys_admin),
+            cap_dac_read_search | cap_sys_admin
+        );
+        assert_eq!(scoped[1].effective, 0x0f);
+    }
+
+    #[test]
+    fn prepare_root_mountpoints_rejects_symlinks_in_upper_before_touching_host() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host_dir = tmp.path().join("host-etc");
+        fs::create_dir_all(&host_dir).expect("mkdir host-etc");
+        let host_resolv = host_dir.join("resolv.conf");
+        fs::write(&host_resolv, b"nameserver 1.1.1.1\n").expect("write host resolv");
+
+        // 1. Symlinked `etc` in guest-writable upper rejects before creating/writing anything in `host-etc`.
+        let upper_etc_link = tmp.path().join("upper-etc-link");
+        fs::create_dir_all(&upper_etc_link).expect("mkdir upper");
+        symlink(&host_dir, upper_etc_link.join("etc")).expect("symlink etc");
+        let anchor = open_dir_anchor(&upper_etc_link).expect("open anchor");
+        assert!(prepare_root_mountpoints(anchor.as_fd()).is_err());
+        assert_eq!(
+            fs::read(&host_resolv).expect("read host resolv"),
+            b"nameserver 1.1.1.1\n"
+        );
+
+        // 2. Symlinked `etc/resolv.conf` rejects without modifying host file.
+        let upper_resolv_link = tmp.path().join("upper-resolv-link");
+        fs::create_dir_all(upper_resolv_link.join("etc")).expect("mkdir upper/etc");
+        symlink(&host_resolv, upper_resolv_link.join("etc/resolv.conf")).expect("symlink resolv");
+        let anchor = open_dir_anchor(&upper_resolv_link).expect("open anchor");
+        assert!(prepare_root_mountpoints(anchor.as_fd()).is_err());
+        assert_eq!(
+            fs::read(&host_resolv).expect("read host resolv"),
+            b"nameserver 1.1.1.1\n"
+        );
+
+        // 3. Symlinked `work` or cache target rejects before mountpoint preparation.
+        let upper_work_link = tmp.path().join("upper-work-link");
+        fs::create_dir_all(&upper_work_link).expect("mkdir upper");
+        symlink(&host_dir, upper_work_link.join("work")).expect("symlink work");
+        let anchor = open_dir_anchor(&upper_work_link).expect("open anchor");
+        assert!(prepare_root_mountpoints(anchor.as_fd()).is_err());
+        assert!(ensure_dir_beneath_no_symlinks(anchor.as_fd(), "work/cache", 0o755).is_err());
+        assert!(!host_dir.join("cache").exists());
+
+        // 4. Clean upper directory succeeds and creates all expected mountpoints.
+        let clean_upper = tmp.path().join("upper-clean");
+        fs::create_dir_all(&clean_upper).expect("mkdir clean upper");
+        let anchor = open_dir_anchor(&clean_upper).expect("open anchor");
+        let _work_fd = prepare_root_mountpoints(anchor.as_fd()).expect("clean mountpoints");
+        assert!(clean_upper.join("work").is_dir());
+        assert!(clean_upper.join("nix/store").is_dir());
+        assert!(clean_upper.join("etc/resolv.conf").is_file());
+    }
 
     #[test]
     fn terrane_xfs_base_dir_name_isolates_domains_and_validates_inputs() {
