@@ -274,16 +274,40 @@ pub fn encode_reapi_blob_meta(content_ref: &ContentRef) -> Option<Vec<u8>> {
     cbor_encode(&CborValue::Array(vec![content_to_cbor(content_ref)])).ok()
 }
 
-/// Decodes a `ns = "reapi-cas"` blob `metadata` payload (`[contentValue(ref)]`)
-/// (`Terrane.Cache.Reapi.reapiBlobMetaLayout`).
+/// Encodes a `ns = "reapi-cas"` blob `metadata` payload carrying its logical
+/// byte size (`[contentValue(ref), uint(size)]`).
 #[must_use]
-pub fn decode_reapi_blob_meta(bytes: &[u8]) -> Option<ContentRef> {
+pub fn encode_reapi_blob_meta_with_size(content_ref: &ContentRef, size: u64) -> Option<Vec<u8>> {
+    cbor_encode(&CborValue::Array(vec![
+        content_to_cbor(content_ref),
+        CborValue::Uint(size),
+    ]))
+    .ok()
+}
+
+/// Decodes a `ns = "reapi-cas"` blob `metadata` payload along with its optional
+/// logical byte size (accepting both 1-element legacy and 2-element sized forms).
+#[must_use]
+pub fn decode_reapi_blob_meta_with_size(bytes: &[u8]) -> Option<(ContentRef, Option<u64>)> {
     let val = cbor_decode(bytes).ok()?;
     let items = val.as_array()?;
-    if items.len() != 1 {
+    if !matches!(items.len(), 1..=2) {
         return None;
     }
-    content_from_cbor(&items[0]).ok()
+    let cref = content_from_cbor(&items[0]).ok()?;
+    let size = if items.len() == 2 {
+        Some(items[1].as_uint()?)
+    } else {
+        None
+    };
+    Some((cref, size))
+}
+
+/// Decodes a `ns = "reapi-cas"` blob `metadata` payload (`[contentValue(ref)]`
+/// or `[contentValue(ref), uint(size)]`) (`Terrane.Cache.Reapi.reapiBlobMetaLayout`).
+#[must_use]
+pub fn decode_reapi_blob_meta(bytes: &[u8]) -> Option<ContentRef> {
+    decode_reapi_blob_meta_with_size(bytes).map(|(cref, _)| cref)
 }
 
 /// Encodes a `ns = "reapi-ac"` `ActionResult` `metadata` payload
@@ -293,11 +317,63 @@ pub fn encode_reapi_action_meta(content_ref: &ContentRef) -> Option<Vec<u8>> {
     encode_reapi_blob_meta(content_ref)
 }
 
+/// Encodes a `ns = "reapi-ac"` `ActionResult` `metadata` payload carrying its
+/// serialized size and the catalog keys (`<alg>:<hex>`) of referenced CAS blobs
+/// (`[contentValue(ref), uint(size), [bytes(cas_key), ...]]`).
+#[must_use]
+pub fn encode_reapi_action_meta_with_details(
+    content_ref: &ContentRef,
+    size: u64,
+    cas_keys: &[Vec<u8>],
+) -> Option<Vec<u8>> {
+    cbor_encode(&CborValue::Array(vec![
+        content_to_cbor(content_ref),
+        CborValue::Uint(size),
+        CborValue::Array(
+            cas_keys
+                .iter()
+                .map(|k| CborValue::Bytes(k.clone()))
+                .collect(),
+        ),
+    ]))
+    .ok()
+}
+
+/// Decodes a `ns = "reapi-ac"` `ActionResult` `metadata` payload along with its
+/// optional byte size and referenced CAS catalog keys (accepting 1-, 2-, or
+/// 3-element canonical CBOR arrays).
+#[must_use]
+pub fn decode_reapi_action_meta_details(
+    bytes: &[u8],
+) -> Option<(ContentRef, Option<u64>, Vec<Vec<u8>>)> {
+    let val = cbor_decode(bytes).ok()?;
+    let items = val.as_array()?;
+    if !matches!(items.len(), 1..=3) {
+        return None;
+    }
+    let cref = content_from_cbor(&items[0]).ok()?;
+    let size = if items.len() >= 2 {
+        Some(items[1].as_uint()?)
+    } else {
+        None
+    };
+    let cas_keys = if items.len() == 3 {
+        items[2]
+            .as_array()?
+            .iter()
+            .map(|v| v.as_bytes().map(Vec::from))
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    Some((cref, size, cas_keys))
+}
+
 /// Decodes a `ns = "reapi-ac"` `ActionResult` `metadata` payload
-/// (`[contentValue(ref)]`) (`Terrane.Cache.Reapi.reapiActionMetaLayout`).
+/// (`Terrane.Cache.Reapi.reapiActionMetaLayout`).
 #[must_use]
 pub fn decode_reapi_action_meta(bytes: &[u8]) -> Option<ContentRef> {
-    decode_reapi_blob_meta(bytes)
+    decode_reapi_action_meta_details(bytes).map(|(cref, _, _)| cref)
 }
 
 /// Observable CAS + ActionCache state (`Terrane.Cache.Reapi.Store`).

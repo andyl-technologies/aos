@@ -9,11 +9,13 @@
 //! so production BLAKE3/CBOR and symbolic conformance-test codecs share the
 //! exact same verified implementation.
 
+use std::io::{Read, Write};
+
 use terrane_cbor::{CborError, CborValue, decode as cbor_decode, encode as cbor_encode};
 use thiserror::Error;
 
 use crate::base::{ContentRef, Digest, Kind};
-use crate::chunker::ChunkerProfile;
+use crate::chunker::{ChunkerProfile, StreamingChunker};
 use crate::ident::object_id;
 
 /// Failure returned when storing, encoding, decoding, or reading file content.
@@ -65,6 +67,10 @@ pub enum ContentError {
     /// Underlying CBOR codec failure.
     #[error("CBOR codec error: {0}")]
     Cbor(#[from] CborError),
+
+    /// Streaming reader, writer, or emit callback failure.
+    #[error("streaming I/O error: {0}")]
+    Io(String),
 }
 
 /// Abstract domain-separated hash function (`Terrane.Hash`).
@@ -537,6 +543,149 @@ where
     }
 }
 
+/// Streams bytes from `reader`, cuts them incrementally with [`StreamingChunker`],
+/// emits each content object (`Kind::Chunk` and, when chunked, `Kind::Manifest`)
+/// to `emit` without buffering the full file in RAM, and returns
+/// `(content_ref, total_bytes)`.
+///
+/// Produces the exact same [`ContentRef`] and object set as [`store`] while
+/// holding at most one chunk (`<= profile.max()`) in memory at a time.
+///
+/// # Errors
+///
+/// Returns [`ContentError::Io`] on stream read or emit failure,
+/// [`ContentError::SizeOverflow`] if total length overflows `u64`, or any
+/// manifest encoding error from `codec`.
+pub fn store_stream<H, C, R, F>(
+    profile: &ChunkerProfile,
+    hash: &H,
+    codec: &C,
+    mut reader: R,
+    mut emit: F,
+) -> Result<(ContentRef<H::Digest>, u64), ContentError>
+where
+    H: HashFn,
+    C: ManifestCodec<H::Digest>,
+    R: Read,
+    F: FnMut(ContentObject<H::Digest>) -> Result<(), ContentError>,
+{
+    let mut chunker = StreamingChunker::new(profile);
+    let mut entries: Vec<(H::Digest, u64)> = Vec::new();
+    let mut total_size = 0u64;
+    let mut scratch = vec![0u8; 64 * 1024];
+
+    let mut handle_chunk = |chunk: Vec<u8>| -> Result<(), ContentError> {
+        let len = u64::try_from(chunk.len()).map_err(|_| ContentError::SizeOverflow)?;
+        total_size = total_size
+            .checked_add(len)
+            .ok_or(ContentError::SizeOverflow)?;
+        let obj = ContentObject::of(hash, Kind::Chunk, chunk);
+        entries.push((obj.id.clone(), len));
+        emit(obj)
+    };
+
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                chunker.try_push(&scratch[..n], &mut handle_chunk)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(ContentError::Io(err.to_string())),
+        }
+    }
+    chunker.try_finish(&mut handle_chunk)?;
+
+    let min_u64 = u64::try_from(profile.min()).map_err(|_| ContentError::SizeOverflow)?;
+    if entries.len() == 1 && total_size <= min_u64 {
+        let (id, _) = entries.pop().ok_or(ContentError::InvalidManifestShape)?;
+        return Ok((ContentRef::Inline(id), total_size));
+    }
+
+    let manifest = Manifest {
+        size: total_size,
+        chunks: entries,
+    };
+    let manifest_bytes = codec.encode(&manifest)?;
+    let manifest_obj = ContentObject::of(hash, Kind::Manifest, manifest_bytes);
+    let manifest_id = manifest_obj.id.clone();
+    emit(manifest_obj)?;
+    Ok((ContentRef::Chunked(manifest_id), total_size))
+}
+
+/// Streams a verified file referenced by `content_ref` into `writer` one chunk
+/// at a time, verifying every digest, declared length, and canonical FastCDC
+/// chunk boundary without buffering the full file in RAM.
+///
+/// Returns the exact total number of bytes written.
+///
+/// # Errors
+///
+/// Returns [`ContentError`] if any object is missing, corrupt, non-canonical,
+/// or if writing to `writer` fails.
+pub fn read_stream<H, C, F, W>(
+    profile: &ChunkerProfile,
+    hash: &H,
+    codec: &C,
+    mut fetch: F,
+    content_ref: &ContentRef<H::Digest>,
+    writer: &mut W,
+) -> Result<u64, ContentError>
+where
+    H: HashFn,
+    C: ManifestCodec<H::Digest>,
+    F: FnMut(&H::Digest) -> Option<Vec<u8>>,
+    W: Write,
+{
+    match content_ref {
+        ContentRef::Inline(id) => {
+            let body = fetch_verified(hash, &mut fetch, Kind::Chunk, id)?;
+            if body.len() > profile.min() {
+                return Err(ContentError::InlineTooLarge {
+                    len: body.len(),
+                    min: profile.min(),
+                });
+            }
+            writer
+                .write_all(&body)
+                .map_err(|err| ContentError::Io(err.to_string()))?;
+            u64::try_from(body.len()).map_err(|_| ContentError::SizeOverflow)
+        }
+        ContentRef::Chunked(id) => {
+            let manifest_body = fetch_verified(hash, &mut fetch, Kind::Manifest, id)?;
+            let manifest = codec.decode(&manifest_body)?;
+            if !manifest.shaped(profile) {
+                return Err(ContentError::InvalidManifestShape);
+            }
+
+            let last_idx = manifest.chunks.len().saturating_sub(1);
+            for (idx, (chunk_id, chunk_len)) in manifest.chunks.iter().enumerate() {
+                let chunk = fetch_chunk(hash, &mut fetch, chunk_id, *chunk_len)?;
+
+                if idx < last_idx {
+                    if profile.cut_point(&chunk) != Some(chunk.len()) {
+                        return Err(ContentError::NonCanonicalChunking);
+                    }
+                } else {
+                    if last_idx > 0 && chunk.is_empty() {
+                        return Err(ContentError::NonCanonicalChunking);
+                    }
+                    let last_cut = profile.cut_point(&chunk);
+                    if last_cut.is_some() && last_cut != Some(chunk.len()) {
+                        return Err(ContentError::NonCanonicalChunking);
+                    }
+                }
+
+                writer
+                    .write_all(&chunk)
+                    .map_err(|err| ContentError::Io(err.to_string()))?;
+            }
+
+            Ok(manifest.size)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -675,5 +824,63 @@ mod tests {
         assert_eq!(fetched, Ok(payload));
         assert_eq!(read_counter.manifest_hashes.get(), 1);
         assert_eq!(read_counter.chunk_hashes.get(), chunk_count);
+    }
+
+    #[test]
+    fn store_stream_and_read_stream_match_in_memory_store_and_read() {
+        let Ok(profile) = ChunkerProfile::new(
+            8,
+            16,
+            32,
+            0x0000_0000_0003_0000,
+            0x0000_0000_0001_0000,
+            production_gear_table(),
+        ) else {
+            panic!("profile");
+        };
+
+        for len in [0usize, 1, 7, 8, 9, 16, 32, 33, 250] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+            let Ok((expected_ref, expected_objs)) =
+                store(&profile, &ProductionHash, &CborManifestCodec, &payload)
+            else {
+                panic!("in-memory store len={len}");
+            };
+
+            let mut streamed_map: BTreeMap<Digest, Vec<u8>> = BTreeMap::new();
+            let Ok((stream_ref, total)) = store_stream(
+                &profile,
+                &ProductionHash,
+                &CborManifestCodec,
+                std::io::Cursor::new(&payload),
+                |obj| {
+                    streamed_map.insert(obj.id, obj.body);
+                    Ok(())
+                },
+            ) else {
+                panic!("stream store len={len}");
+            };
+
+            assert_eq!(total, len as u64);
+            assert_eq!(stream_ref, expected_ref);
+
+            let expected_map: BTreeMap<Digest, Vec<u8>> =
+                expected_objs.into_iter().map(|o| (o.id, o.body)).collect();
+            assert_eq!(streamed_map, expected_map);
+
+            let mut out = Vec::new();
+            let Ok(read_bytes) = read_stream(
+                &profile,
+                &ProductionHash,
+                &CborManifestCodec,
+                |id| streamed_map.get(id).cloned(),
+                &stream_ref,
+                &mut out,
+            ) else {
+                panic!("read_stream len={len}");
+            };
+            assert_eq!(read_bytes, len as u64);
+            assert_eq!(out, payload);
+        }
     }
 }

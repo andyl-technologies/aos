@@ -45,6 +45,7 @@ CLI_DEPS = [
     "thiserror",
     "tokio",
     "url",
+    "zeroize",
 ])
 
 rust_library(

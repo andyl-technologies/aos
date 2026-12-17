@@ -42,13 +42,24 @@ use aws_sdk_s3::config::{
     Intercept, Region, RequestChecksumCalculation, ResponseChecksumValidation, RuntimeComponents,
 };
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
-use aws_sdk_s3::primitives::ByteStream;
-use bytes::Bytes;
+use aws_sdk_s3::primitives::ByteStream as S3ByteStream;
+use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+use bytes::{Bytes, BytesMut};
+use futures_util::{StreamExt as _, TryStreamExt as _};
+use tokio_util::io::ReaderStream;
 
-use crate::backend::ObjectStore;
+use crate::backend::{ByteStream, ObjectStore};
 use crate::error::StoreError;
 use crate::http_date::parse_http_date;
-use crate::model::{CreateOutcome, GetResult, HeadResult, ListEntry, SwapOutcome};
+use crate::model::{CreateOutcome, GetResult, HeadResult, ListEntry, ListPage, SwapOutcome};
+
+/// Threshold above which [`S3Store::create_stream`] switches from single-shot
+/// conditional `PutObject` to S3 Multipart Upload (8 MiB; minimum S3 part size
+/// is 5 MiB).
+const S3_MULTIPART_PART_BYTES: usize = 8 * 1024 * 1024;
+
+/// Streaming read buffer size (64 KiB) for [`S3Store::get_stream`].
+const S3_STREAM_READ_BUF: usize = 64 * 1024;
 
 /// Default Google Cloud Storage XML API (S3 interoperability) endpoint URL.
 pub const GCS_XML_ENDPOINT: &str = "https://storage.googleapis.com";
@@ -648,6 +659,378 @@ impl ObjectStore for S3Store {
         }))
     }
 
+    async fn get_stream(&self, key: &str) -> Result<Option<(HeadResult, ByteStream)>, StoreError> {
+        let capture = ResponseCapture::new();
+        let full_key = self.full_key(key);
+        let result = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .customize()
+            .interceptor(ResponseCaptureInterceptor {
+                capture: capture.clone(),
+            })
+            .send()
+            .await;
+
+        let output = match result {
+            Ok(out) => out,
+            Err(err) if is_not_found(&err) => return Ok(None),
+            Err(err) => return Err(format_s3_error("GetObject(stream)", &err)),
+        };
+
+        let store_now = capture.require_store_now()?;
+        let modified = output
+            .last_modified()
+            .and_then(|dt| u64::try_from(dt.secs()).ok())
+            .ok_or_else(|| StoreError::InvalidResponse {
+                message: format!(
+                    "S3 `GetObject(stream)` response for `{key}` missing valid Last-Modified"
+                ),
+            })?;
+        let size = output
+            .content_length()
+            .and_then(|len| u64::try_from(len).ok())
+            .unwrap_or(0);
+        let etag = self.resolve_tag(&capture, output.e_tag(), "GetObject(stream)")?;
+        let head = HeadResult {
+            size,
+            etag,
+            created: modified,
+            modified,
+            store_now,
+        };
+        let reader = output.body.into_async_read();
+        let stream =
+            ReaderStream::with_capacity(reader, S3_STREAM_READ_BUF).map_err(StoreError::Io);
+        Ok(Some((head, Box::pin(stream))))
+    }
+
+    async fn get_range_stream(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<ByteStream>, StoreError> {
+        if len == 0 {
+            return Ok(self
+                .head(key)
+                .await?
+                .map(|_| Box::pin(futures_util::stream::empty()) as ByteStream));
+        }
+        let end = offset.saturating_add(len.saturating_sub(1));
+        let range_header = format!("bytes={offset}-{end}");
+        let full_key = self.full_key(key);
+        let result = self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .range(range_header)
+            .send()
+            .await;
+
+        let output = match result {
+            Ok(out) => out,
+            Err(err) if is_not_found(&err) => return Ok(None),
+            Err(err)
+                if err
+                    .raw_response()
+                    .is_some_and(|raw| raw.status().as_u16() == 416) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(format_s3_error("GetObject(range stream)", &err)),
+        };
+
+        let reader = output.body.into_async_read();
+        let stream =
+            ReaderStream::with_capacity(reader, S3_STREAM_READ_BUF).map_err(StoreError::Io);
+        Ok(Some(Box::pin(stream)))
+    }
+
+    async fn create_stream(
+        &self,
+        key: &str,
+        content_len: u64,
+        mut body: ByteStream,
+    ) -> Result<CreateOutcome, StoreError> {
+        if content_len <= S3_MULTIPART_PART_BYTES as u64 {
+            let cap = usize::try_from(content_len).unwrap_or(0);
+            let mut buf = BytesMut::with_capacity(cap);
+            let mut received = 0u64;
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk?;
+                received = received.checked_add(chunk.len() as u64).ok_or_else(|| {
+                    StoreError::InvalidResponse {
+                        message: "S3 create_stream length overflow".to_owned(),
+                    }
+                })?;
+                if received > content_len {
+                    return Err(StoreError::InvalidResponse {
+                        message: "S3 create_stream exceeded declared content_len".to_owned(),
+                    });
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            if received != content_len {
+                return Err(StoreError::InvalidResponse {
+                    message: format!(
+                        "S3 create_stream received {received} bytes, expected {content_len}"
+                    ),
+                });
+            }
+            return self.create(key, buf.freeze()).await;
+        }
+
+        // Multipart upload for large streams (> 8 MiB) with conditional
+        // create-if-absent enforced on CompleteMultipartUpload.
+        let full_key = self.full_key(key);
+        let initiated = self
+            .client
+            .create_multipart_upload()
+            .bucket(&self.bucket)
+            .key(&full_key)
+            .send()
+            .await
+            .map_err(|err| format_s3_error("CreateMultipartUpload", &err))?;
+        let upload_id = initiated
+            .upload_id()
+            .ok_or_else(|| StoreError::InvalidResponse {
+                message: "CreateMultipartUpload response missing upload_id".to_owned(),
+            })?
+            .to_owned();
+
+        let mut completed_parts: Vec<CompletedPart> = Vec::new();
+        let mut part_buf = BytesMut::with_capacity(S3_MULTIPART_PART_BYTES);
+        let mut part_number: i32 = 1;
+        let mut total_received: u64 = 0;
+
+        let upload_res: Result<(), StoreError> = async {
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk?;
+                total_received = total_received
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| StoreError::InvalidResponse {
+                        message: "S3 multipart length overflow".to_owned(),
+                    })?;
+                if total_received > content_len {
+                    return Err(StoreError::InvalidResponse {
+                        message: "S3 multipart stream exceeded declared content_len".to_owned(),
+                    });
+                }
+                part_buf.extend_from_slice(&chunk);
+
+                while part_buf.len() >= S3_MULTIPART_PART_BYTES {
+                    let piece = part_buf.split_to(S3_MULTIPART_PART_BYTES).freeze();
+                    let uploaded = self
+                        .client
+                        .upload_part()
+                        .bucket(&self.bucket)
+                        .key(&full_key)
+                        .upload_id(&upload_id)
+                        .part_number(part_number)
+                        .body(S3ByteStream::from(piece))
+                        .send()
+                        .await
+                        .map_err(|err| format_s3_error("UploadPart", &err))?;
+                    let etag = require_etag(uploaded.e_tag(), "UploadPart")?;
+                    completed_parts.push(
+                        CompletedPart::builder()
+                            .part_number(part_number)
+                            .e_tag(etag)
+                            .build(),
+                    );
+                    part_number = part_number.checked_add(1).ok_or_else(|| {
+                        StoreError::InvalidResponse {
+                            message: "S3 multipart part number overflow".to_owned(),
+                        }
+                    })?;
+                }
+            }
+
+            if total_received != content_len {
+                return Err(StoreError::InvalidResponse {
+                    message: format!(
+                        "S3 multipart stream received {total_received} bytes, expected {content_len}"
+                    ),
+                });
+            }
+
+            if !part_buf.is_empty() {
+                let piece = part_buf.freeze();
+                let uploaded = self
+                    .client
+                    .upload_part()
+                    .bucket(&self.bucket)
+                    .key(&full_key)
+                    .upload_id(&upload_id)
+                    .part_number(part_number)
+                    .body(S3ByteStream::from(piece))
+                    .send()
+                    .await
+                    .map_err(|err| format_s3_error("UploadPart(final)", &err))?;
+                let etag = require_etag(uploaded.e_tag(), "UploadPart(final)")?;
+                completed_parts.push(
+                    CompletedPart::builder()
+                        .part_number(part_number)
+                        .e_tag(etag)
+                        .build(),
+                );
+            }
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = upload_res {
+            let _ = self
+                .client
+                .abort_multipart_upload()
+                .bucket(&self.bucket)
+                .key(&full_key)
+                .upload_id(&upload_id)
+                .send()
+                .await;
+            return Err(err);
+        }
+
+        let capture = ResponseCapture::new();
+        let no_retry = aws_sdk_s3::Config::builder().retry_config(RetryConfig::disabled());
+        let completed = CompletedMultipartUpload::builder()
+            .set_parts(Some(completed_parts))
+            .build();
+        let complete_res = if self.gcs_interop {
+            self.client
+                .complete_multipart_upload()
+                .bucket(&self.bucket)
+                .key(&full_key)
+                .upload_id(&upload_id)
+                .multipart_upload(completed)
+                .customize()
+                .config_override(no_retry)
+                .mutate_request(|req| {
+                    req.headers_mut().insert("x-goog-if-generation-match", "0");
+                })
+                .interceptor(ResponseCaptureInterceptor {
+                    capture: capture.clone(),
+                })
+                .send()
+                .await
+        } else {
+            self.client
+                .complete_multipart_upload()
+                .bucket(&self.bucket)
+                .key(&full_key)
+                .upload_id(&upload_id)
+                .if_none_match("*")
+                .multipart_upload(completed)
+                .customize()
+                .config_override(no_retry)
+                .interceptor(ResponseCaptureInterceptor {
+                    capture: capture.clone(),
+                })
+                .send()
+                .await
+        };
+
+        match complete_res {
+            Ok(output) => {
+                let etag = self.resolve_tag(&capture, output.e_tag(), "CompleteMultipartUpload")?;
+                let store_now = capture.require_store_now()?;
+                Ok(CreateOutcome::Created { etag, store_now })
+            }
+            Err(err) if is_conditional_conflict(&err) => {
+                let _ = self
+                    .client
+                    .abort_multipart_upload()
+                    .bucket(&self.bucket)
+                    .key(&full_key)
+                    .upload_id(&upload_id)
+                    .send()
+                    .await;
+                Ok(CreateOutcome::Taken)
+            }
+            Err(err) => {
+                let _ = self
+                    .client
+                    .abort_multipart_upload()
+                    .bucket(&self.bucket)
+                    .key(&full_key)
+                    .upload_id(&upload_id)
+                    .send()
+                    .await;
+                Err(format_s3_error("CompleteMultipartUpload", &err))
+            }
+        }
+    }
+
+    async fn list_prefix_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        max_keys: usize,
+    ) -> Result<ListPage, StoreError> {
+        let full_prefix = self.full_key(prefix);
+        let limit = i32::try_from(max_keys.clamp(1, 1000)).unwrap_or(1000);
+        let mut req = self
+            .client
+            .list_objects_v2()
+            .bucket(&self.bucket)
+            .prefix(&full_prefix)
+            .max_keys(limit);
+        if let Some(token) = cursor {
+            req = req.continuation_token(token);
+        }
+
+        let output = req
+            .send()
+            .await
+            .map_err(|err| format_s3_error("ListObjectsV2(page)", &err))?;
+
+        let mut entries = Vec::new();
+        for obj in output.contents() {
+            if let Some(raw_key) = obj.key()
+                && let Some(logical_key) = self.strip_prefix(raw_key)
+            {
+                let size = obj.size().and_then(|s| u64::try_from(s).ok()).unwrap_or(0);
+                let modified = obj
+                    .last_modified()
+                    .and_then(|dt| u64::try_from(dt.secs()).ok())
+                    .ok_or_else(|| StoreError::InvalidResponse {
+                        message: format!(
+                            "ListObjectsV2 entry `{logical_key}` missing valid LastModified timestamp"
+                        ),
+                    })?;
+                entries.push(ListEntry {
+                    key: logical_key.to_owned(),
+                    size,
+                    modified,
+                });
+            }
+        }
+        entries.sort();
+
+        let next_cursor = if output.is_truncated().unwrap_or(false) {
+            let next = output
+                .next_continuation_token()
+                .filter(|token| !token.is_empty())
+                .ok_or_else(|| StoreError::InvalidResponse {
+                    message:
+                        "ListObjectsV2(page) set IsTruncated=true without NextContinuationToken"
+                            .to_owned(),
+                })?;
+            Some(next.to_owned())
+        } else {
+            None
+        };
+
+        Ok(ListPage {
+            entries,
+            next_cursor,
+        })
+    }
+
     async fn get_range(
         &self,
         key: &str,
@@ -746,7 +1129,7 @@ impl ObjectStore for S3Store {
                 .put_object()
                 .bucket(&self.bucket)
                 .key(&full_key)
-                .body(ByteStream::from(value))
+                .body(S3ByteStream::from(value))
                 .customize()
                 .config_override(no_retry)
                 .mutate_request(|req| {
@@ -763,7 +1146,7 @@ impl ObjectStore for S3Store {
                 .bucket(&self.bucket)
                 .key(&full_key)
                 .if_none_match("*")
-                .body(ByteStream::from(value))
+                .body(S3ByteStream::from(value))
                 .customize()
                 .config_override(no_retry)
                 .interceptor(ResponseCaptureInterceptor {
@@ -814,7 +1197,7 @@ impl ObjectStore for S3Store {
                 .put_object()
                 .bucket(&self.bucket)
                 .key(&full_key)
-                .body(ByteStream::from(value))
+                .body(S3ByteStream::from(value))
                 .customize()
                 .config_override(no_retry)
                 .mutate_request(move |req| {
@@ -832,7 +1215,7 @@ impl ObjectStore for S3Store {
                 .bucket(&self.bucket)
                 .key(&full_key)
                 .if_match(expected_etag)
-                .body(ByteStream::from(value))
+                .body(S3ByteStream::from(value))
                 .customize()
                 .config_override(no_retry)
                 .interceptor(ResponseCaptureInterceptor {

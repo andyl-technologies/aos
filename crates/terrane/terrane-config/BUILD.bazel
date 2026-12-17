@@ -26,16 +26,24 @@ rust_library(
         "//crates/terrane/terrane-core:terrane_core",
         "//crates/terrane/terrane-format:terrane_format",
     ] + aos_crates_deps([
+        "rustix",
         "serde",
         "serde_json",
         "thiserror",
+        "tokio",
         "toml",
+        "tracing",
+        "tracing-subscriber",
+        "zeroize",
     ]),
 )
 
 rust_test(
     name = "terrane_config_test",
     crate = ":terrane_config",
+    deps = aos_crates_deps([
+        "tempfile",
+    ]),
 )
 
 aos_rust_clippy(

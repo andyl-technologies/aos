@@ -19,6 +19,7 @@ pub mod model;
 
 pub use fs::{
     CheckoutError, execute_checkout, execute_checkout_streaming, probe_target, scan_directory,
+    scan_directory_streaming,
 };
 pub use model::{
     CheckoutOp, DIR_MODE, EXEC_MODE, FILE_MODE, Found, Refusal, Target, executable_bit, file_mode,

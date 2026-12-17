@@ -12,11 +12,14 @@ aws-config.workspace = true
 aws-credential-types.workspace = true
 aws-sdk-s3.workspace = true
 aws-types.workspace = true
+base64.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 http.workspace = true
+lru.workspace = true
 reqwest.workspace = true
 rustix = { workspace = true, features = ["fs", "rand", "time"] }
 serde.workspace = true
@@ -29,8 +32,11 @@ terrane-pack = { path = "../terrane-pack" }
 terrane-wire.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

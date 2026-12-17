@@ -60,7 +60,6 @@ use terrane_catalog::wal::{
     Watermark, attribute_segment, domain_hash, scan_writer_slots, segment_hash, validate_segment,
 };
 use terrane_core::base::Digest;
-use terrane_core::ident::hex_decode;
 use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, NONCE_BYTES, StoreKey};
@@ -203,34 +202,42 @@ impl CompactorKeys {
     }
 }
 
-/// Loads a 32-byte Ed25519 secret seed from `path` (accepts either raw 32 bytes
-/// or trimmed 64-character hex text).
+impl Drop for CompactorKeys {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.snapshot_seed.zeroize();
+        self.timestamp_seed.zeroize();
+    }
+}
+
+/// Loads a 32-byte Ed25519 secret seed from `path`, enforcing
+/// `O_NOFOLLOW | O_CLOEXEC`, regular file type, and mode `0600`
+/// (`(mode & 0o077) == 0`). Accepts either raw 32 bytes or trimmed 64-character
+/// hex text.
 ///
 /// # Errors
 ///
 /// Returns [`CompactError::Io`] on read failure or [`CompactError::InvalidConfig`]
-/// if the file does not contain a valid 32-byte seed.
+/// if the file has insecure permissions, is not a regular file, or does not
+/// contain a valid 32-byte seed.
 pub fn load_ed25519_seed(path: &Path) -> Result<[u8; 32], CompactError> {
-    let raw = std::fs::read(path)?;
-    if raw.len() == 32 {
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&raw);
-        return Ok(seed);
-    }
-    if let Ok(text) = std::str::from_utf8(&raw) {
-        let trimmed = text.trim();
-        if trimmed.len() == 64
-            && let Ok(decoded) = hex_decode(trimmed)
-            && decoded.len() == 32
-        {
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(&decoded);
-            return Ok(seed);
+    use terrane_config::secret::{SecretError, SecretSeed};
+
+    let seed = SecretSeed::load_ed25519_file(path).map_err(|err| match err {
+        SecretError::Io(io_err) => CompactError::Io(io_err),
+        SecretError::InsecurePermissions { .. } => CompactError::InvalidConfig {
+            reason: "refusing Ed25519 key file with insecure permissions (expected mode 0600)",
+        },
+        SecretError::NotRegularFile => CompactError::InvalidConfig {
+            reason: "refusing non-regular Ed25519 key file",
+        },
+        SecretError::InvalidSeedFormat | SecretError::FileTooLarge | SecretError::InvalidPath => {
+            CompactError::InvalidConfig {
+                reason: "Ed25519 key file must contain 32 raw bytes or 64 hex characters",
+            }
         }
-    }
-    Err(CompactError::InvalidConfig {
-        reason: "Ed25519 key file must contain 32 raw bytes or 64 hex characters",
-    })
+    })?;
+    Ok(*seed.as_bytes())
 }
 
 /// Configuration for [`Compactor`].

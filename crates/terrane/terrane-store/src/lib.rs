@@ -26,6 +26,15 @@
 //! - [`s3`]: `aws-sdk-s3` [`S3Store`] supporting S3, GCS (`gs://` via
 //!   [`S3Config::for_gcs`]), R2, and MinIO, mapping both HTTP `412` and `409`
 //!   to conditional-write conflicts and capturing HTTP `Date:` into `store_now`.
+//! - [`gcs`]: native Google Cloud Storage JSON API [`GcsJsonStore`] with
+//!   keyless OAuth2 / ADC / GCE Metadata / Workload Identity Federation
+//!   ([`GcsTokenSource`]) and resumable streaming uploads.
+//! - [`fenced_lease`]: generic monotonic `CLOCK_BOOTTIME` [`FencedLease`]
+//!   guard shared by `terrane-compact` and `terrane-gc`.
+//! - [`client`]: demand-driven [`CatalogClient`], bounded [`ByteBudgetLru`],
+//!   and ranged verified [`DemandPackReader`].
+//! - [`writer`]: streaming FastCDC [`StreamingPackWriter`] and CAS-retrying
+//!   [`WalPublisher`].
 //! - [`http`]: authenticated [`HttpGatewayClient`] for `terraned`, re-signing
 //!   every request and retry with a fresh `(timestamp, nonce)`.
 
@@ -34,9 +43,12 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 pub mod backend;
+pub mod client;
 pub mod clock;
 pub mod error;
+pub mod fenced_lease;
 pub mod fs;
+pub mod gcs;
 pub mod http;
 pub mod http_date;
 pub mod memory;
@@ -44,17 +56,30 @@ pub mod model;
 pub mod probe;
 pub mod s3;
 pub mod scoped;
+pub mod writer;
 
-pub use backend::{ObjectStore, TypedStore};
+pub use backend::{ByteStream, ObjectStore, TypedStore};
+pub use client::{
+    ByteBudgetLru, CatalogClient, CatalogClientConfig, DEFAULT_HOTCACHE_SHARD_CACHE_BYTES,
+    DEFAULT_INDEX_CACHE_BYTES, DEFAULT_OBJECT_CACHE_BYTES, DEFAULT_PACK_DIR_SHARD_CACHE_BYTES,
+    DEFAULT_PACK_RANGE_CACHE_BYTES, DemandPackReader, LocatedObject, ResolvedDomainCatalog,
+};
 pub use clock::{Clock, CounterNonceSource, ManualClock, NonceSource, OsNonceSource, SystemClock};
 pub use ed25519_dalek;
 pub use error::StoreError;
+pub use fenced_lease::{FencedLease, FencedLeaseError, LeaseTiming, sample_boottime_before_rpc};
 pub use fs::FsStore;
+pub use gcs::{
+    AdcTokenSource, DEFAULT_GCS_RESUMABLE_CHUNK_BYTES, GCE_METADATA_ENDPOINT, GCS_DEFAULT_SCOPE,
+    GCS_JSON_ENDPOINT, GCS_RESUMABLE_QUANTUM_BYTES, GOOGLE_OAUTH2_TOKEN_URL,
+    GceMetadataTokenSource, GcsJsonConfig, GcsJsonStore, GcsTokenSource, StaticGcsTokenSource,
+    default_gcs_token_source, parse_rfc3339_secs,
+};
 pub use http::{HttpGatewayClient, PackPutOutcome, WalAppendOutcome, WalPackPutOutcome};
 pub use http_date::{format_http_date, parse_http_date};
 pub use memory::{MemoryBucket, UnconditionalBucket};
 pub use model::{
-    CreateOutcome, GetResult, HeadResult, ListEntry, OpenMode, StoreOp, SwapOutcome,
+    CreateOutcome, GetResult, HeadResult, ListEntry, ListPage, OpenMode, StoreOp, SwapOutcome,
     key_class_permits,
 };
 pub use probe::{
@@ -77,3 +102,7 @@ pub use terrane_format;
 pub use terrane_pack;
 pub use terrane_wire;
 pub use url;
+pub use writer::{
+    MAX_WAL_PUBLISH_RETRIES, ObjectExistsCheck, PublishedWalSegment, StreamingPackWriter,
+    UploadedDeltaPack, WalPublisher,
+};

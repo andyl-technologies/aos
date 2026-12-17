@@ -110,7 +110,7 @@ pub struct HeadResult {
     pub store_now: u64,
 }
 
-/// One key entry returned by `list_prefix`.
+/// One key entry returned by `list_prefix` or `list_prefix_page`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ListEntry {
     /// Canonical store key string.
@@ -119,6 +119,16 @@ pub struct ListEntry {
     pub size: u64,
     /// Store clock seconds when the entry was last modified.
     pub modified: u64,
+}
+
+/// One bounded page of entries returned by [`crate::backend::ObjectStore::list_prefix_page`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListPage {
+    /// Keys in this page, sorted lexicographically by key.
+    pub entries: Vec<ListEntry>,
+    /// Opaque pagination cursor to supply on the next `list_prefix_page` call,
+    /// or `None` when the listing is complete.
+    pub next_cursor: Option<String>,
 }
 
 /// Outcome of a conditional create-if-absent request (`create`).
