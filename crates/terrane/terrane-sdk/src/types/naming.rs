@@ -1,5 +1,5 @@
 //! Validated naming types: [`Domain`], [`RefName`], [`Namespace`],
-//! [`CacheNamespace`], [`WriterId`], [`EntryPath`], and [`EndpointUrl`].
+//! [`CacheNamespace`], [`WriterId`], [`EntryPath`], and `EndpointUrl`.
 //!
 //! Every type validates its grammar on construction so downstream SDK calls
 //! cannot pass malformed path segments, reserved namespaces, or insecure
@@ -12,9 +12,12 @@ use terrane_core::base::{EntryName, valid_name};
 use terrane_core::refs::{RefName as CoreRefName, RefSpace};
 use terrane_format::domain::Domain as FormatDomain;
 use terrane_format::keys::{valid_catalog_namespace, valid_writer_name};
+#[cfg(feature = "auth")]
 use url::{Host, Url};
 
-use crate::error::{Error, ErrorKind, Result};
+#[cfg(feature = "auth")]
+use crate::error::ErrorKind;
+use crate::error::{Error, Result};
 
 /// Built-in Terrane catalog namespaces reserved by the protocol and refused by
 /// [`CacheNamespace::parse`].
@@ -58,7 +61,7 @@ impl Domain {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidInput`] if `name` violates private domain rules.
+    /// Returns [`crate::ErrorKind::InvalidInput`] if `name` violates private domain rules.
     pub fn private(name: impl AsRef<str>) -> Result<Self> {
         let name = name.as_ref();
         FormatDomain::private_from_str(name).map_err(|err| {
@@ -73,7 +76,7 @@ impl Domain {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidInput`] if `text` is neither `"public"` nor
+    /// Returns [`crate::ErrorKind::InvalidInput`] if `text` is neither `"public"` nor
     /// a valid `"private/<name>"`.
     pub fn parse(text: &str) -> Result<Self> {
         if text == "public" {
@@ -115,6 +118,7 @@ impl Domain {
         target.is_public() || self == target
     }
 
+    #[allow(dead_code)]
     pub(crate) fn to_format(&self) -> FormatDomain {
         match &self.inner {
             DomainInner::Public => FormatDomain::Public,
@@ -190,7 +194,7 @@ impl RefName {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidInput`] if `text` does not start with
+    /// Returns [`crate::ErrorKind::InvalidInput`] if `text` does not start with
     /// `heads/`, `tags/`, or `jobs/` or contains invalid path components.
     pub fn parse(text: &str) -> Result<Self> {
         let inner = CoreRefName::parse(text)
@@ -221,6 +225,17 @@ impl RefName {
     #[must_use]
     pub const fn is_job(&self) -> bool {
         matches!(self.inner.space(), RefSpace::Jobs)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn to_core(&self) -> &CoreRefName {
+        &self.inner
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_core(inner: CoreRefName) -> Self {
+        let rendered = inner.render().into_boxed_str();
+        Self { rendered, inner }
     }
 }
 
@@ -282,7 +297,7 @@ impl Namespace {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidInput`] if `text` fails Terrane catalog
+    /// Returns [`crate::ErrorKind::InvalidInput`] if `text` fails Terrane catalog
     /// namespace rules (invalid UTF-8 protocol name, `*`, `**`, or `_manifest`).
     pub fn parse(text: &str) -> Result<Self> {
         if !valid_catalog_namespace(text.as_bytes()) {
@@ -374,7 +389,7 @@ impl CacheNamespace {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidInput`] if `text` is not a valid catalog
+    /// Returns [`crate::ErrorKind::InvalidInput`] if `text` is not a valid catalog
     /// namespace or matches one of [`RESERVED_BUILT_IN_NAMESPACES`].
     pub fn parse(text: &str) -> Result<Self> {
         if RESERVED_BUILT_IN_NAMESPACES.contains(&text) {
@@ -474,7 +489,7 @@ impl WriterId {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidInput`] if `text` fails WAL writer naming
+    /// Returns [`crate::ErrorKind::InvalidInput`] if `text` fails WAL writer naming
     /// rules (empty, > 255 bytes, control chars, `/`, NUL, `.`, `..`, `*`, `**`).
     pub fn parse(text: &str) -> Result<Self> {
         if !valid_writer_name(text.as_bytes()) {
@@ -567,7 +582,7 @@ impl EntryPath {
     ///
     /// # Errors
     ///
-    /// Returns [`ErrorKind::InvalidInput`] if any path component is empty,
+    /// Returns [`crate::ErrorKind::InvalidInput`] if any path component is empty,
     /// `.`, `..`, contains NUL, or exceeds 255 bytes.
     pub fn parse(text: &str) -> Result<Self> {
         if text.is_empty() {
@@ -607,6 +622,30 @@ impl EntryPath {
                     .map_err(|err| Error::invalid_input(format!("invalid entry name: {err}")))
             })
             .collect()
+    }
+
+    /// Converts this path into raw byte segments.
+    #[allow(dead_code)]
+    pub(crate) fn to_raw_segments(&self) -> Vec<Vec<u8>> {
+        self.components
+            .iter()
+            .map(|part| part.as_bytes().to_vec())
+            .collect()
+    }
+
+    /// Constructs an [`EntryPath`] from raw UTF-8 path segments.
+    #[allow(dead_code)]
+    pub(crate) fn from_raw_segments(segments: &[Vec<u8>]) -> Result<Self> {
+        let mut components = Vec::with_capacity(segments.len());
+        for seg in segments {
+            if !valid_name(seg) {
+                return Err(Error::invalid_input("invalid entry path segment"));
+            }
+            let text = std::str::from_utf8(seg)
+                .map_err(|_| Error::invalid_input("non-UTF-8 entry path segment"))?;
+            components.push(text.into());
+        }
+        Ok(Self { components })
     }
 }
 
@@ -656,6 +695,7 @@ impl<'de> serde::Deserialize<'de> for EntryPath {
     }
 }
 
+#[cfg(feature = "auth")]
 /// Validated HTTP(S) endpoint URL enforcing transport security by default.
 ///
 /// [`EndpointUrl::parse`] requires `https://` for every non-loopback host,
@@ -673,6 +713,7 @@ pub struct EndpointUrl {
     is_loopback: bool,
 }
 
+#[cfg(feature = "auth")]
 impl EndpointUrl {
     /// Parses an endpoint URL, requiring `https://` unless the host is loopback.
     ///
@@ -773,6 +814,7 @@ impl EndpointUrl {
     }
 }
 
+#[cfg(feature = "auth")]
 fn url_is_loopback(url: &Url) -> bool {
     match url.host() {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
@@ -786,18 +828,21 @@ fn url_is_loopback(url: &Url) -> bool {
     }
 }
 
+#[cfg(feature = "auth")]
 impl fmt::Display for EndpointUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.canonical)
     }
 }
 
+#[cfg(feature = "auth")]
 impl fmt::Debug for EndpointUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "EndpointUrl({})", self.canonical)
     }
 }
 
+#[cfg(feature = "auth")]
 impl FromStr for EndpointUrl {
     type Err = Error;
 
@@ -806,13 +851,14 @@ impl FromStr for EndpointUrl {
     }
 }
 
+#[cfg(feature = "auth")]
 impl AsRef<str> for EndpointUrl {
     fn as_ref(&self) -> &str {
         &self.canonical
     }
 }
 
-#[cfg(feature = "serde")]
+#[cfg(all(feature = "auth", feature = "serde"))]
 impl serde::Serialize for EndpointUrl {
     fn serialize<S: serde::Serializer>(
         &self,
@@ -822,7 +868,7 @@ impl serde::Serialize for EndpointUrl {
     }
 }
 
-#[cfg(feature = "serde")]
+#[cfg(all(feature = "auth", feature = "serde"))]
 impl<'de> serde::Deserialize<'de> for EndpointUrl {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
@@ -866,6 +912,7 @@ mod tests {
         assert!(CacheNamespace::parse("bad/ns").is_err());
     }
 
+    #[cfg(feature = "auth")]
     #[test]
     fn endpoint_url_enforces_https_unless_loopback() {
         assert!(EndpointUrl::parse("https://terrane.example.com/gw/").is_ok());

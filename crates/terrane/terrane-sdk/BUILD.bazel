@@ -11,23 +11,47 @@ PACKAGE = aos_rust_package(
     version = "0.1.0",
     license_expression = "Apache-2.0",
     license_domain = "apache-host",
-    description = "Ergonomic, capability-safe Rust SDK for Terrane stores, gateways, streaming I/O, and deterministic test support",
+    description = "Ergonomic, capability-safe Rust SDK for Terrane stores, gateways, streaming I/O, host cache, trees, mounts, surfaces, and deterministic test support",
 )
 
-TYPES_INTERNAL_DEPS = [
-    "//crates/terrane/terrane-authz:terrane_authz",
-    "//crates/terrane/terrane-catalog:terrane_catalog",
+# Minimal network-less, tokio-less, auth-less base dependencies.
+BASE_INTERNAL_DEPS = [
     "//crates/terrane/terrane-cbor:terrane_cbor",
     "//crates/terrane/terrane-core:terrane_core",
     "//crates/terrane/terrane-format:terrane_format",
 ]
 
-TYPES_CRATE_DEPS = [
+BASE_CRATE_DEPS = [
     "blake3",
+]
+
+# Network-less, tokio-less host-cache + structural-index dependencies
+# (ZERO tokio, ZERO reqwest, ZERO ed25519-dalek, ZERO terrane-store, ZERO terrane-authz).
+HOST_CACHE_INTERNAL_DEPS = [
+    "//crates/linux/aos-linux-fsverity:aos_linux_fsverity",
+    "//crates/terrane/terrane-host-ipc:terrane_host_ipc",
+    "//crates/terrane/terrane-index:terrane_index",
+]
+
+HOST_CACHE_CRATE_DEPS = [
+    "rustix",
+]
+
+AUTH_INTERNAL_DEPS = [
+    "//crates/terrane/terrane-authz:terrane_authz",
+    "//crates/terrane/terrane-catalog:terrane_catalog",
+]
+
+AUTH_CRATE_DEPS = [
     "ed25519-dalek",
-    "serde",
     "url",
     "zeroize",
+]
+
+TYPES_INTERNAL_DEPS = BASE_INTERNAL_DEPS + AUTH_INTERNAL_DEPS
+
+TYPES_CRATE_DEPS = BASE_CRATE_DEPS + AUTH_CRATE_DEPS + [
+    "serde",
 ]
 
 RUNTIME_INTERNAL_DEPS = [
@@ -43,11 +67,21 @@ RUNTIME_CRATE_DEPS = [
     "tokio-util",
 ]
 
+EXTRA_FEATURES_INTERNAL_DEPS = HOST_CACHE_INTERNAL_DEPS + [
+    "//crates/terrane/terrane-checkout:terrane_checkout",
+    "//crates/terrane/terrane-mount:terrane_mount",
+    "//crates/terrane/terrane-nar:terrane_nar",
+    "//crates/terrane/terrane-surfaces:terrane_surfaces",
+]
+
 rust_library(
     name = "terrane_sdk_types",
     crate_name = "terrane_sdk",
     srcs = glob(["src/**/*.rs"]),
-    crate_features = ["serde"],
+    crate_features = [
+        "auth",
+        "serde",
+    ],
     crate_root = "src/lib.rs",
     lint_config = "//tools/bazel/rules:workspace_lints",
     package = PACKAGE,
@@ -55,10 +89,27 @@ rust_library(
 )
 
 rust_library(
+    name = "terrane_sdk_host_cache",
+    crate_name = "terrane_sdk",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = [
+        "host-cache",
+        "index",
+    ],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = BASE_INTERNAL_DEPS + HOST_CACHE_INTERNAL_DEPS + aos_crates_deps(
+        BASE_CRATE_DEPS + HOST_CACHE_CRATE_DEPS,
+    ),
+)
+
+rust_library(
     name = "terrane_sdk",
     crate_name = "terrane_sdk",
     srcs = glob(["src/**/*.rs"]),
     crate_features = [
+        "auth",
         "gateway",
         "serde",
     ],
@@ -77,15 +128,22 @@ rust_library(
     crate_name = "terrane_sdk",
     srcs = glob(["src/**/*.rs"]),
     crate_features = [
+        "auth",
         "gateway",
         "direct-fs",
+        "trees",
+        "host-cache",
+        "index",
+        "mount",
+        "surfaces",
+        "archive",
         "serde",
     ],
     crate_root = "src/lib.rs",
     lint_config = "//tools/bazel/rules:workspace_lints",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
-    deps = TYPES_INTERNAL_DEPS + RUNTIME_INTERNAL_DEPS + [
+    deps = TYPES_INTERNAL_DEPS + RUNTIME_INTERNAL_DEPS + EXTRA_FEATURES_INTERNAL_DEPS + [
         "//crates/terrane/terrane-store:terrane_store_local",
         "//crates/terrane/terrane-wire:terrane_wire",
     ] + aos_crates_deps(TYPES_CRATE_DEPS + RUNTIME_CRATE_DEPS),
@@ -96,19 +154,26 @@ rust_library(
     crate_name = "terrane_sdk",
     srcs = glob(["src/**/*.rs"]),
     crate_features = [
+        "auth",
         "full",
         "gateway",
         "direct-all",
         "direct-fs",
         "direct-s3",
         "direct-gcs",
+        "trees",
+        "host-cache",
+        "index",
+        "mount",
+        "surfaces",
+        "archive",
         "serde",
     ],
     crate_root = "src/lib.rs",
     lint_config = "//tools/bazel/rules:workspace_lints",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
-    deps = TYPES_INTERNAL_DEPS + RUNTIME_INTERNAL_DEPS + [
+    deps = TYPES_INTERNAL_DEPS + RUNTIME_INTERNAL_DEPS + EXTRA_FEATURES_INTERNAL_DEPS + [
         "//crates/terrane/terrane-store:terrane_store",
         "//crates/terrane/terrane-wire:terrane_wire",
     ] + aos_crates_deps(TYPES_CRATE_DEPS + RUNTIME_CRATE_DEPS),
@@ -120,12 +185,19 @@ rust_library(
     crate_name = "terrane_sdk",
     srcs = glob(["src/**/*.rs"]),
     crate_features = [
+        "auth",
         "full",
         "gateway",
         "direct-all",
         "direct-fs",
         "direct-s3",
         "direct-gcs",
+        "trees",
+        "host-cache",
+        "index",
+        "mount",
+        "surfaces",
+        "archive",
         "serde",
         "test-support",
     ],
@@ -133,10 +205,12 @@ rust_library(
     lint_config = "//tools/bazel/rules:workspace_lints",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
-    deps = TYPES_INTERNAL_DEPS + RUNTIME_INTERNAL_DEPS + [
+    deps = TYPES_INTERNAL_DEPS + RUNTIME_INTERNAL_DEPS + EXTRA_FEATURES_INTERNAL_DEPS + [
         "//crates/terrane/terrane-store:terrane_store",
         "//crates/terrane/terrane-wire:terrane_wire",
-    ] + aos_crates_deps(TYPES_CRATE_DEPS + RUNTIME_CRATE_DEPS),
+    ] + aos_crates_deps(TYPES_CRATE_DEPS + RUNTIME_CRATE_DEPS + [
+        "tempfile",
+    ]),
 )
 
 rust_test(
@@ -164,11 +238,35 @@ rust_test(
     ]),
 )
 
+rust_test(
+    name = "sdk_pr3_features_test",
+    srcs = ["tests/sdk_pr3_features.rs"],
+    crate_features = [
+        "full",
+        "trees",
+        "host-cache",
+        "index",
+        "mount",
+        "surfaces",
+        "archive",
+        "serde",
+        "test-support",
+    ],
+    edition = "2024",
+    deps = [
+        ":terrane_sdk_test_support",
+    ] + aos_crates_deps([
+        "tempfile",
+        "tokio",
+    ]),
+)
+
 aos_rust_clippy(
     name = "terrane_sdk_clippy",
     testonly = True,
     deps = [
         ":terrane_sdk_types",
+        ":terrane_sdk_host_cache",
         ":terrane_sdk",
         ":terrane_sdk_local",
         ":terrane_sdk_full",

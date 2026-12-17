@@ -197,6 +197,7 @@ impl Error {
         Self::new(ErrorKind::InvalidInput, message)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn invalid_config(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::InvalidConfig, message)
     }

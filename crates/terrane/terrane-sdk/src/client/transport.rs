@@ -22,6 +22,10 @@ use futures_util::StreamExt as _;
 #[cfg(feature = "gateway")]
 use futures_util::stream;
 use terrane_catalog::WalEntry;
+use terrane_catalog::provenance::{
+    Selector as CatalogSelector, Tier as CatalogTier, Variant as CatalogVariantRaw,
+};
+use terrane_catalog::recall::RecallSet;
 use terrane_catalog::wal::EntryKind;
 #[cfg(feature = "gateway")]
 use terrane_catalog::wal::{
@@ -32,8 +36,9 @@ use terrane_core::chunker::ChunkerProfile;
 use terrane_core::content::{CborManifestCodec, ManifestCodec as _};
 #[cfg(feature = "gateway")]
 use terrane_core::ident::{hex_encode, object_id};
-#[cfg(feature = "gateway")]
-use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme as _};
+use terrane_format::commit::{
+    Ed25519StrictScheme, SignatureScheme as _, StoredCommit, commit_id, encode_commit, sign_commit,
+};
 use terrane_format::domain::Domain as FormatDomain;
 use terrane_format::keys::{CatalogKey, StoreKey};
 use terrane_format::records::StoreRecord;
@@ -56,7 +61,7 @@ use tokio::sync::OnceCell;
 use crate::error::{Error, ErrorKind, Result, RetryAdvice};
 use crate::io::{BlobChunk, BlobReader, ChunkStream};
 use crate::types::crypto::Credentials;
-use crate::types::ids::{BlobId, CatalogId, ObjectDigest, ObjectKind, PackId};
+use crate::types::ids::{BlobId, CatalogId, CommitId, ObjectDigest, ObjectKind, PackId, TreeId};
 use crate::types::naming::{Domain, Namespace, WriterId};
 use crate::types::provenance::{
     AdminCapability, RecallRequest, ScopedLabel, Selector, SignedEndorsement, WriteCapability,
@@ -366,6 +371,21 @@ pub(crate) trait ReadTransport: Send + Sync {
         limit: usize,
         selector: Option<&Selector>,
     ) -> Result<CatalogScanPage>;
+
+    #[allow(dead_code)]
+    fn effective_catalog_selector(&self, selector: Option<&Selector>) -> CatalogSelector;
+
+    #[allow(dead_code)]
+    async fn load_raw_catalog_variants(
+        &self,
+        domain: &Domain,
+        namespace: &[u8],
+        key: &[u8],
+        selector: Option<&Selector>,
+    ) -> Result<(Vec<CatalogVariantRaw>, RecallSet)>;
+
+    #[allow(dead_code)]
+    async fn load_recall_set(&self, domain: &Domain) -> Result<RecallSet>;
 }
 
 pub(crate) enum WriteSessionBackend {
@@ -407,6 +427,70 @@ pub(crate) trait WriteTransport: Send + Sync {
     ) -> Result<u64>;
 
     async fn recall_global(&self, admin: &AdminCapability, recall: &RecallRequest) -> Result<u64>;
+
+    #[allow(dead_code)]
+    fn build_signed_commit(
+        &self,
+        writer_id: &WriterId,
+        tree_id: TreeId,
+        parents: Vec<CommitId>,
+        author: &str,
+        message: &str,
+        time: Option<u64>,
+    ) -> Result<(CommitId, Vec<u8>)>;
+}
+
+#[allow(dead_code)]
+pub(crate) fn build_signed_commit_with_credentials(
+    creds: &Credentials,
+    tree_id: TreeId,
+    parents: Vec<CommitId>,
+    author: &str,
+    message: &str,
+    time: u64,
+) -> Result<(CommitId, Vec<u8>)> {
+    let token_id = creds.token_id()?;
+    let unsigned = StoredCommit {
+        tree: tree_id.to_core(),
+        parents: parents.into_iter().map(CommitId::to_core).collect(),
+        author: author.to_owned(),
+        time,
+        message: message.to_owned(),
+        token: token_id.to_core(),
+        signer: Vec::new(),
+        signature: Vec::new(),
+    };
+    let secret = creds.holder_key().as_dalek().to_bytes();
+    let signed = sign_commit(&Ed25519StrictScheme, &secret, &unsigned).map_err(|err| {
+        Error::new(ErrorKind::Internal, format!("sign commit: {err}"))
+            .with_operation("stage_signed_commit")
+    })?;
+    let cid = commit_id(&signed).map_err(|err| {
+        Error::new(ErrorKind::Internal, format!("compute commit ID: {err}"))
+            .with_operation("stage_signed_commit")
+    })?;
+    let encoded = encode_commit(&signed).map_err(|err| {
+        Error::new(ErrorKind::Internal, format!("encode commit: {err}"))
+            .with_operation("stage_signed_commit")
+    })?;
+    Ok((CommitId::from_core(cid), encoded))
+}
+
+#[cfg(feature = "gateway")]
+#[allow(dead_code)]
+fn permissive_catalog_selector() -> CatalogSelector {
+    CatalogSelector {
+        required_local: Vec::new(),
+        tiers: vec![CatalogTier {
+            name: b"default".to_vec(),
+            priority: 1,
+            required_labels: Vec::new(),
+            allow_fallback_on_miss: false,
+            allow_fallback_on_recall: false,
+        }],
+        freshness: terrane_catalog::recall::FreshnessMode::Monotonic,
+        local_floor_seq: 0,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -782,6 +866,66 @@ impl ReadTransport for DirectReadTransport {
             next_after,
         })
     }
+
+    fn effective_catalog_selector(&self, selector: Option<&Selector>) -> CatalogSelector {
+        self.effective_selector(selector).to_catalog()
+    }
+
+    async fn load_raw_catalog_variants(
+        &self,
+        domain: &Domain,
+        namespace: &[u8],
+        key: &[u8],
+        selector: Option<&Selector>,
+    ) -> Result<(Vec<CatalogVariantRaw>, RecallSet)> {
+        let state = self.resolve_verified(domain, "resolve_ref").await?;
+        let sel = self.effective_selector(selector).to_catalog();
+        // Enforce selector freshness policy before reading raw records.
+        let _ = self
+            .catalog
+            .get_filtered_variants_in_state(&state, namespace, key, &sel)
+            .await
+            .map_err(|err| Error::from_store_error("resolve_ref", Some(domain.to_string()), err))?;
+        let records = self
+            .catalog
+            .get_all_records_in_state(&state, namespace, key)
+            .await
+            .map_err(|err| Error::from_store_error("resolve_ref", Some(domain.to_string()), err))?;
+        let variants = records
+            .iter()
+            .map(|rec| {
+                let ev = &rec.val;
+                let labels = ev
+                    .origin_claims
+                    .iter()
+                    .map(|(k, v)| terrane_catalog::provenance::ScopedLabel {
+                        scope: terrane_catalog::provenance::TrustScope::Origin,
+                        key: k.clone(),
+                        value: v.clone(),
+                    })
+                    .collect();
+                CatalogVariantRaw {
+                    ns: rec.rkey.ns.clone(),
+                    key: rec.rkey.key.clone(),
+                    variant_id: rec.rkey.variant_id,
+                    content_id: ev.content_id,
+                    unsigned_payload_hash: ev.unsigned_payload_hash,
+                    writer_token_id: ev.writer_token_id,
+                    raw_signature: Vec::new(),
+                    labels,
+                    attested_at: ev.attested_at,
+                    metadata: ev.metadata.clone(),
+                    kind: ev.kind,
+                }
+            })
+            .collect();
+        Ok((variants, state.recalls))
+    }
+
+    async fn load_recall_set(&self, domain: &Domain) -> Result<RecallSet> {
+        let state = self.resolve_verified(domain, "load_recalls").await?;
+        Ok(state.recalls)
+    }
 }
 
 struct DirectDedupCheck {
@@ -1025,6 +1169,20 @@ impl WriteTransport for DirectWriteTransport {
             CreateOutcome::Created { store_now, .. } => Ok(store_now),
             CreateOutcome::Taken => Ok(self.clock.realtime_secs()),
         }
+    }
+
+    fn build_signed_commit(
+        &self,
+        writer_id: &WriterId,
+        tree_id: TreeId,
+        parents: Vec<CommitId>,
+        author: &str,
+        message: &str,
+        time: Option<u64>,
+    ) -> Result<(CommitId, Vec<u8>)> {
+        let creds = self.write_cap.credentials_for(writer_id);
+        let ts = time.unwrap_or_else(|| self.clock.realtime_secs());
+        build_signed_commit_with_credentials(creds, tree_id, parents, author, message, ts)
     }
 }
 
@@ -1687,6 +1845,51 @@ impl ReadTransport for Arc<GatewayReadTransport> {
             next_after,
         })
     }
+
+    fn effective_catalog_selector(&self, selector: Option<&Selector>) -> CatalogSelector {
+        self.effective_selector(selector)
+            .unwrap_or_else(permissive_catalog_selector)
+    }
+
+    async fn load_raw_catalog_variants(
+        &self,
+        domain: &Domain,
+        namespace: &[u8],
+        key: &[u8],
+        selector: Option<&Selector>,
+    ) -> Result<(Vec<CatalogVariantRaw>, RecallSet)> {
+        let sel = self.effective_selector(selector);
+        let fmt_dom = domain.to_format();
+        let Some((rows, _)) = self
+            .http
+            .catalog_get_all(&fmt_dom, namespace, key, sel.as_ref())
+            .await
+            .map_err(|err| Error::from_store_error("resolve_ref", Some(domain.to_string()), err))?
+        else {
+            return Ok((Vec::new(), RecallSet::empty()));
+        };
+        let variants = rows
+            .into_iter()
+            .map(|row| CatalogVariantRaw {
+                ns: namespace.to_vec(),
+                key: key.to_vec(),
+                variant_id: row.variant_id,
+                content_id: row.content_id,
+                unsigned_payload_hash: Digest::ZERO,
+                writer_token_id: Digest::ZERO,
+                raw_signature: Vec::new(),
+                labels: row.labels,
+                attested_at: row.attested_at,
+                metadata: row.metadata,
+                kind: row.kind,
+            })
+            .collect();
+        Ok((variants, RecallSet::empty()))
+    }
+
+    async fn load_recall_set(&self, _domain: &Domain) -> Result<RecallSet> {
+        Ok(RecallSet::empty())
+    }
 }
 
 #[cfg(feature = "gateway")]
@@ -2057,6 +2260,23 @@ impl WriteTransport for Arc<GatewayWriteTransport> {
             .await
             .map_err(|err| Error::from_store_error("recall_global", None, err))
     }
+
+    fn build_signed_commit(
+        &self,
+        writer_id: &WriterId,
+        tree_id: TreeId,
+        parents: Vec<CommitId>,
+        author: &str,
+        message: &str,
+        time: Option<u64>,
+    ) -> Result<(CommitId, Vec<u8>)> {
+        let creds = match &self.write_cap {
+            Some(cap) => cap.credentials_for(writer_id),
+            None => &self.credentials,
+        };
+        let ts = time.unwrap_or_else(|| self.clock.realtime_secs());
+        build_signed_commit_with_credentials(creds, tree_id, parents, author, message, ts)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2232,6 +2452,41 @@ impl ReadTransport for HybridReadTransport {
                     .catalog_scan_page(domain, namespace, prefix, after, limit, selector)
                     .await
             }
+        }
+    }
+
+    fn effective_catalog_selector(&self, selector: Option<&Selector>) -> CatalogSelector {
+        match self.consistency {
+            ReadConsistency::EventualDirect => self.direct.effective_catalog_selector(selector),
+            ReadConsistency::StrongViaGateway => self.gateway.effective_catalog_selector(selector),
+        }
+    }
+
+    async fn load_raw_catalog_variants(
+        &self,
+        domain: &Domain,
+        namespace: &[u8],
+        key: &[u8],
+        selector: Option<&Selector>,
+    ) -> Result<(Vec<CatalogVariantRaw>, RecallSet)> {
+        match self.consistency {
+            ReadConsistency::EventualDirect => {
+                self.direct
+                    .load_raw_catalog_variants(domain, namespace, key, selector)
+                    .await
+            }
+            ReadConsistency::StrongViaGateway => {
+                self.gateway
+                    .load_raw_catalog_variants(domain, namespace, key, selector)
+                    .await
+            }
+        }
+    }
+
+    async fn load_recall_set(&self, domain: &Domain) -> Result<RecallSet> {
+        match self.consistency {
+            ReadConsistency::EventualDirect => self.direct.load_recall_set(domain).await,
+            ReadConsistency::StrongViaGateway => self.gateway.load_recall_set(domain).await,
         }
     }
 }

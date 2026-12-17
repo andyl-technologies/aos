@@ -4,12 +4,52 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 publish = false
-description = "Ergonomic, capability-safe Rust SDK for Terrane stores, gateways, streaming I/O, and deterministic test support"
+description = "Ergonomic, capability-safe Rust SDK for Terrane stores, gateways, streaming I/O, host cache, trees, mounts, surfaces, and deterministic test support"
 
 [features]
 default = ["gateway", "serde"]
+auth = [
+    "dep:ed25519-dalek",
+    "dep:terrane-authz",
+    "dep:terrane-catalog",
+    "dep:url",
+    "dep:zeroize",
+]
 serde = ["dep:serde"]
+index = [
+    "dep:aos-linux-fsverity",
+    "dep:rustix",
+    "dep:terrane-index",
+]
+host-cache = [
+    "dep:aos-linux-fsverity",
+    "dep:rustix",
+    "dep:terrane-host-ipc",
+]
+mount = [
+    "dep:rustix",
+    "dep:terrane-mount",
+]
+archive = [
+    "dep:terrane-checkout",
+    "dep:terrane-pack",
+]
+trees = [
+    "auth",
+    "index",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:terrane-checkout",
+    "dep:terrane-pack",
+    "dep:tokio",
+]
+surfaces = [
+    "auth",
+    "dep:terrane-nar",
+    "dep:terrane-surfaces",
+]
 gateway = [
+    "auth",
     "dep:async-trait",
     "dep:bytes",
     "dep:futures-util",
@@ -23,6 +63,7 @@ gateway = [
     "dep:tokio-util",
 ]
 direct-fs = [
+    "auth",
     "dep:async-trait",
     "dep:bytes",
     "dep:futures-util",
@@ -35,6 +76,7 @@ direct-fs = [
     "dep:tokio-util",
 ]
 direct-s3 = [
+    "auth",
     "dep:async-trait",
     "dep:bytes",
     "dep:futures-util",
@@ -47,6 +89,7 @@ direct-s3 = [
     "dep:tokio-util",
 ]
 direct-gcs = [
+    "auth",
     "dep:async-trait",
     "dep:bytes",
     "dep:futures-util",
@@ -60,10 +103,12 @@ direct-gcs = [
 ]
 direct-all = ["direct-fs", "direct-s3", "direct-gcs"]
 test-support = [
+    "auth",
     "dep:async-trait",
     "dep:bytes",
     "dep:futures-util",
     "dep:rustix",
+    "dep:tempfile",
     "dep:terrane-config",
     "dep:terrane-pack",
     "dep:terrane-store",
@@ -71,29 +116,47 @@ test-support = [
     "dep:tokio",
     "dep:tokio-util",
 ]
-full = ["gateway", "direct-all", "serde"]
+full = [
+    "gateway",
+    "direct-all",
+    "trees",
+    "host-cache",
+    "index",
+    "mount",
+    "surfaces",
+    "archive",
+    "serde",
+]
 
 [dependencies]
+aos-linux-fsverity = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 blake3.workspace = true
 bytes = { workspace = true, optional = true }
-ed25519-dalek.workspace = true
+ed25519-dalek = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["fs", "rand"], optional = true }
 serde = { workspace = true, optional = true }
-terrane-authz.workspace = true
-terrane-catalog.workspace = true
+tempfile = { workspace = true, optional = true }
+terrane-authz = { workspace = true, optional = true }
+terrane-catalog = { workspace = true, optional = true }
 terrane-cbor.workspace = true
+terrane-checkout = { workspace = true, optional = true }
 terrane-config = { workspace = true, optional = true }
 terrane-core.workspace = true
 terrane-format.workspace = true
+terrane-host-ipc = { workspace = true, optional = true }
+terrane-index = { workspace = true, optional = true }
+terrane-mount = { workspace = true, optional = true }
+terrane-nar = { workspace = true, optional = true }
 terrane-pack = { path = "../terrane-pack", optional = true }
 terrane-store = { path = "../terrane-store", default-features = false, optional = true }
+terrane-surfaces = { workspace = true, optional = true }
 terrane-wire = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
-url.workspace = true
-zeroize.workspace = true
+url = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json.workspace = true
