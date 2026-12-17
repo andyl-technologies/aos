@@ -10,6 +10,7 @@
 //!
 //! - [`oci_final`] — bounded External OCI final-body routing and streaming PATCH
 //!   bridging.
+//! - [`oci_projection`] — authenticated storage-side OCI metadata readback.
 //! - [`oci_upload`] — OCI manifest puts, chunk appends, upload session creation,
 //!   and upload finalization.
 //! - [`proxy`] — signed origin forwarding, storage byte delivery, and bounded
@@ -20,6 +21,7 @@
 //!   upload-phase request helpers.
 
 mod oci_final;
+mod oci_projection;
 mod oci_upload;
 mod proxy;
 mod storage_work;
@@ -197,6 +199,9 @@ pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Re
         || path == aos_hub_db::direct_upload::DIRECT_AUTHORITY_LOOKUP_PATH
     {
         return crate::direct_guard::fetch(request, env).await;
+    }
+    if path == aos_hub_db::oci_projection::guard::OCI_PROJECTION_PATH {
+        return oci_projection::project_oci_document(request, env).await;
     }
     if path.starts_with("/_internal/storage/") {
         return Response::error("not found", 404);
