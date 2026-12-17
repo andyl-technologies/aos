@@ -545,15 +545,17 @@ pub(crate) fn local_double_search_counterexample_fields(
 
 pub(crate) fn local_double_search_status(
     discovered_failures: bool,
-    exhausted: bool,
-    on_violation: SearchOnViolationArg,
+    _exhausted: bool,
+    _on_violation: SearchOnViolationArg,
 ) -> BackendCommandStatus {
     if discovered_failures {
         return BackendCommandStatus::Failed;
     }
-    if !exhausted && on_violation == SearchOnViolationArg::Stop {
-        return BackendCommandStatus::Timeout;
-    }
+    // Budget-bounded completion (`--max-states` / `--max-depth`) with zero
+    // discovered failures passes cleanly; `budget_exhausted=true` records that
+    // the search stopped at its exploration bound rather than exhausting the
+    // full state space. Genuine attempt timeouts are reported via
+    // `report.timeout_findings` above with a reproduction artifact.
     BackendCommandStatus::Passed
 }
 

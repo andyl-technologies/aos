@@ -837,7 +837,7 @@ pub(super) fn cli_search_fuzz_workflow_executes_local_double_search() -> Result<
 {
     assert_eq!(
         local_double_search_status(false, false, SearchOnViolationArg::Stop),
-        BackendCommandStatus::Timeout
+        BackendCommandStatus::Passed
     );
     assert_eq!(
         local_double_search_status(false, false, SearchOnViolationArg::Collect),
@@ -845,6 +845,10 @@ pub(super) fn cli_search_fuzz_workflow_executes_local_double_search() -> Result<
     );
     assert_eq!(
         local_double_search_status(true, false, SearchOnViolationArg::Collect),
+        BackendCommandStatus::Failed
+    );
+    assert_eq!(
+        local_double_search_status(true, false, SearchOnViolationArg::Stop),
         BackendCommandStatus::Failed
     );
 
@@ -889,7 +893,7 @@ pub(super) fn cli_search_fuzz_workflow_executes_local_double_search() -> Result<
     let frontier_root =
         crucible_engine::Configuration::genesis(frontier_plan.scenario.scenario_def().clone());
     let mut frontier_graph = search_frontier_graph(frontier_plan.scenario.scenario_form())?;
-    let timeout_outcome = run_local_double_search_workflow_with_graph(
+    let bounded_outcome = run_local_double_search_workflow_with_graph(
         &plan_cli_invocation(&frontier_cli),
         &frontier_backend,
         None,
@@ -897,20 +901,27 @@ pub(super) fn cli_search_fuzz_workflow_executes_local_double_search() -> Result<
         &frontier_root,
         &mut frontier_graph,
     )?;
-    assert_eq!(timeout_outcome.status, BackendCommandStatus::Timeout);
-    assert_eq!(timeout_outcome.exit_code, 2);
+    assert_eq!(bounded_outcome.status, BackendCommandStatus::Passed);
+    assert_eq!(bounded_outcome.exit_code, 0);
     assert!(
-        timeout_outcome
+        bounded_outcome
             .stdout
             .iter()
-            .any(|line| line.contains("budget_exhausted=true")
+            .any(|line| line.contains("exhausted=false")
+                && line.contains("budget_exhausted=true")
+                && line.contains("failures=0")
                 && line.contains("replay_oracle_considered=1")
                 && line.contains("replay_oracle_sampled=1")
-                && line.contains("status=timeout"))
+                && line.contains("status=passed"))
     );
-    assert!(timeout_outcome.canonical_log.iter().any(|entry| {
-        entry.kind == "search_strategy_run" && entry.summary.contains("status=timeout")
+    assert!(bounded_outcome.canonical_log.iter().any(|entry| {
+        entry.kind == "search_strategy_run"
+            && entry.summary.contains("budget_exhausted=true")
+            && entry.summary.contains("status=passed")
     }));
+    // Budget-bounded search with zero failures must emit cleanly without
+    // demanding a reproduction artifact.
+    emit_backend_command_output(&frontier_cli, &bounded_outcome)?;
 
     let artifact_dir = temp.path().join("search-counterexamples");
     let failure_cli = Cli::parse_from([

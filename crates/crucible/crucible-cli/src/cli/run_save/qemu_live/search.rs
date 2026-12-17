@@ -1618,4 +1618,141 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn budget_bounded_search_with_zero_failures_passes_without_reproduction_artifact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::TempDir::new()?;
+        let store_root = temp.path().join("store");
+        let artifact_dir = temp.path().join("artifacts");
+        let scenario = crucible_engine::happy_path_scenario()?.scenario;
+        let configuration = crucible_engine::Configuration::genesis(scenario.scenario_def());
+        let scenario_ref = RunScenarioRef::BuiltInExample {
+            name: String::from("happy-path"),
+            scenario: scenario.scenario_def(),
+            form: scenario,
+        };
+        let plan = SearchDriverPlan {
+            campaign_deployment: None,
+            scenario: scenario_ref,
+            strategy_arg: SearchStrategyArg::Bfs,
+            engine_strategy: crucible_engine::SearchStrategy::BreadthFirst,
+            max_depth: Some(2),
+            max_states: 4,
+            max_virtual_time: None,
+            max_virtual_time_ticks: None,
+            max_quanta: None,
+            budget: crucible_engine::SearchBudget::new(4),
+            on_violation: SearchOnViolationArg::Stop,
+            explicit_on_violation: false,
+            store_root: store_root.clone(),
+            artifact_dir: artifact_dir.clone(),
+            findings_out: None,
+            schedule_named_truths: None,
+            retained_evidence: None,
+            delegates_policy_to_advanced_engine: true,
+            opportunistic_replay_oracle_sampling: true,
+            counterexamples_are_self_contained: true,
+            formal_oracle: FormalOracleArgs::default(),
+            guest_assets: GuestAssetOverrides::default(),
+            execution_limits: ExecutionLimitOverrides::default(),
+            campaign_limits: crucible_daemon::GuardedCampaignRunLimits::default(),
+            resource_limits: UnprivilegedResourceOverrides::default(),
+        };
+        let backend_plan = BackendSelectionPlan {
+            subcommand: CliSubcommand::Search,
+            target: BackendExecutionTarget::Local,
+            requested_backend: Backend::Qemu,
+            resolved_backend: Some(ResolvedLocalBackend::Qemu {
+                qemu: PathBuf::from("/nix/store/test-qemu/bin/qemu-system-x86_64"),
+                plugin: PathBuf::from("/nix/store/test-plugin/lib/libcrucible_qemu_plugin.so"),
+                qemu_build_id: content_address_bytes(b"test-qemu-build"),
+                qemu_atomic_patch_hash: content_address_bytes(b"test-patch-hash"),
+                plugin_abi: String::from("crucible-plugin-v1"),
+                shmem_abi_version: String::from("crucible-shmem-v1"),
+                qemu_source: QemuDiscoverySource::Flag,
+                plugin_source: QemuDiscoverySource::Flag,
+            }),
+            reason: BackendSelectionReason::ExplicitQemu,
+            daemon: None,
+            daemon_security: None,
+            remote_uses_control_api: false,
+            local_uses_simulation_backend: true,
+            local_remote_equivalence_contract: true,
+        };
+        let thin_plan = CliThinWrapperPlan {
+            subcommand: CliSubcommand::Search,
+            session_commands: Vec::new(),
+            api_calls: Vec::new(),
+            delegated_drivers: Vec::new(),
+            state_references: Vec::new(),
+        };
+
+        let mut bounded_outcome = backend_command_outcome(&thin_plan, &backend_plan, None);
+        let bounded_report = LocalDoubleSearchReport {
+            root: configuration.id(),
+            expansions: 3,
+            explored: 4,
+            failures: 0,
+            property_findings: 0,
+            timeout_findings: 0,
+            crash_findings: 0,
+            exhausted: false,
+            failure_oracle: String::from("campaign-property-verdicts"),
+            schedule_named_truths: String::from("none"),
+            schedule_named_truths_digest: String::from("none"),
+            retained_evidence: String::from("none"),
+            retained_evidence_digest: String::from("none"),
+            counterexample: None,
+            replay_oracle_sampling: String::from("none"),
+            replay_oracle_considered: 0,
+            replay_oracle_sampled: 0,
+            replay_oracle_skipped: 0,
+        };
+        apply_local_double_search_report(&mut bounded_outcome, &plan, &bounded_report);
+        attach_qemu_findings_outputs(
+            &mut bounded_outcome,
+            &store_root,
+            &artifact_dir,
+            None,
+            Vec::new(),
+            Vec::new(),
+        )?;
+
+        assert_eq!(bounded_outcome.status, BackendCommandStatus::Passed);
+        assert_eq!(bounded_outcome.exit_code, 0);
+        assert!(bounded_outcome.reproduction_artifact.is_none());
+        let line = bounded_outcome
+            .stdout
+            .iter()
+            .find(|line| line.starts_with("search-run\t"))
+            .expect("budget-bounded search must emit a search-run line");
+        assert!(line.contains("exhausted=false"));
+        assert!(line.contains("budget_exhausted=true"));
+        assert!(line.contains("failures=0"));
+        assert!(line.contains("status=passed"));
+
+        let cli = Cli::parse_from([
+            String::from("crucible"),
+            String::from("--quiet"),
+            String::from("--artifact-dir"),
+            artifact_dir.display().to_string(),
+            String::from("search"),
+            String::from("happy-path"),
+            String::from("--max-states"),
+            String::from("4"),
+        ]);
+        emit_backend_command_output(&cli, &bounded_outcome)?;
+
+        let mut timeout_outcome = backend_command_outcome(&thin_plan, &backend_plan, None);
+        let timeout_report = LocalDoubleSearchReport {
+            failures: 1,
+            timeout_findings: 1,
+            ..bounded_report
+        };
+        apply_local_double_search_report(&mut timeout_outcome, &plan, &timeout_report);
+        assert_eq!(timeout_outcome.status, BackendCommandStatus::Timeout);
+        assert_eq!(timeout_outcome.exit_code, 2);
+        Ok(())
+    }
 }
