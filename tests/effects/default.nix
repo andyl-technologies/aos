@@ -77,6 +77,7 @@
     runtimeDependencyBindings = import ./runtime-dependency-bindings.nix {inherit lib pkgs;};
     qualificationIdentity = import ./qualification-identity.nix {inherit pkgs;};
     configurationLower = import ./configuration-lower.nix {inherit lib pkgs;};
+    terraneModule = import ./terrane-module.nix;
   };
   helpers = import ../../lib/testing/helpers.nix;
 in

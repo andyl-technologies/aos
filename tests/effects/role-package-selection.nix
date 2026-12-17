@@ -1,7 +1,7 @@
 ##! Projects conditional role requirements before admitting workload modules.
 let
   lib = import ../../lib {system = "x86_64-linux";};
-  evaluate = configuration:
+  evaluateApm = configuration:
     (lib.evalModules {
       inherit lib;
       enforceRuntimeDeclarations = false;
@@ -20,8 +20,12 @@ let
     })
     .config
     .aos
-    .apm
-    .desiredPackages;
+    .apm;
+  evaluate = configuration: (evaluateApm configuration).desiredPackages;
+  rejectsExtraCaches = caches: let
+    attempted = builtins.tryEval (builtins.deepSeq (evaluateApm {aos.apm.extraCaches = caches;}).extraCaches true);
+  in
+    !attempted.success;
   expected = ["openssh" "chrony"];
 in {
   disabledRolesDoNotAdmitWorkloads = evaluate {} == [];
@@ -46,4 +50,25 @@ in {
       aos.boot.stage = "initrd";
     }
     == [];
+  extraCachesDefaultEmpty = (evaluateApm {}).extraCaches == [];
+  extraCachesPreservePriorityOrder =
+    (evaluateApm {
+      aos.apm.extraCaches = [
+        "http://10.0.0.1:8080/cache"
+        "https://mirror.internal.example/aos"
+        "http://[::1]:9000/local"
+      ];
+    })
+    .extraCaches
+    == [
+      "http://10.0.0.1:8080/cache"
+      "https://mirror.internal.example/aos"
+      "http://[::1]:9000/local"
+    ];
+  extraCachesRejectNonHttpAndMalformedUrls =
+    rejectsExtraCaches ["file:///tmp/cache"]
+    && rejectsExtraCaches ["s3://bucket/cache"]
+    && rejectsExtraCaches ["https://user:pass@mirror.example/cache"]
+    && rejectsExtraCaches ["https://mirror.example/cache#frag"]
+    && rejectsExtraCaches ["https://mirror.example/a b"];
 }

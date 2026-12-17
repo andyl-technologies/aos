@@ -32,6 +32,7 @@
     trusted_config_keys =
       lib.mapAttrsToList (operator: keys: {
         kind = "immutable-file";
+        operator_id = operator;
         path = builtins.toString (builtins.toFile "aos-metadata-trust-${builtins.hashString "sha256" operator}.pub" (keyFileContent keys));
         content_sha256 = "sha256:${builtins.hashString "sha256" (keyFileContent keys)}";
       })

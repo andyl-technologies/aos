@@ -75,6 +75,7 @@ in {
     trust_mode = field (lib.types.enum ["platform" "signed"]) "Required metadata trust policy.";
     trusted_config_keys = field (lib.types.listOf (moduleType {
       kind = field (lib.types.enum ["immutable-file"]) "Immutable trust anchor selection.";
+      operator_id = field lib.types.nonEmptyStr "Operator identifier bound to every key line in this trust anchor file.";
       path = field lib.types.str "Immutable trust anchor file.";
       content_sha256 = field lib.types.str "Digest of the exact trust anchor bytes.";
     })) "Configuration signature verification anchors.";

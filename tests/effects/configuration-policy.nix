@@ -38,6 +38,14 @@ let
               default = null;
             };
           };
+          options.aos.profiles.canonicalRelease.enable = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+          };
+          options.aos.security.level = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+          };
         }
         configuration
       ];
@@ -74,12 +82,40 @@ let
       rootOwnerSigners = ["release-provenance"];
     };
   };
+  renderer = import ../../modules/base/_apm-registry-renderer.nix {inherit lib;};
+  loopbackRegistry = evaluate {
+    aos.apm.registries.loopback4 = {
+      url = "http://127.0.0.1:8080/aos";
+      trustKeys = ["loopback4:Ed25519:QUJDREVGR0g="];
+    };
+    aos.apm.registries.loopback6 = {
+      url = "http://[::1]:8080/aos";
+      trustKeys = ["loopback6:Ed25519:QUJDREVGR0g="];
+    };
+  };
+  unsignedDev = evaluate {
+    aos.apm.registries.dev = {
+      url = "https://registry.example/dev";
+      trustKeys = ["dev:Ed25519:QUJDREVGR0g="];
+      required = false;
+    };
+  };
+  escapedInjectionToml = renderer.registryToml "injected" {
+    url = "https://registry.example/a\"\n[registry.signing]\nrequired = false";
+    channel = "stable";
+    trustKeys = ["injected:Ed25519:QUJDREVGR0g="];
+    rootOwnerSigners = [];
+    required = true;
+    priority = 50;
+    caches = [];
+    sbDbCerts = [];
+  };
 in {
   retainedNativePolicy = assert retained.config.aos.metadata.storageProvisioning.authorizationConfiguration == policy;
   assert assertionsPass retained; true;
   platformTrustDefault = assert default.config.aos.config.evalAtBoot.trust == "platform"; assert default.config.aos.metadata.storageProvisioning.authorizationConfiguration.trust_mode == "platform"; true;
   signedPolicy = assert assertionsPass valid; assert policy.trust_mode == "signed"; true;
-  exactNativeAnchor = assert builtins.readFile anchor.path == "${key}\n"; assert anchor.content_sha256 == "sha256:${builtins.hashString "sha256" "${key}\n"}"; true;
+  exactNativeAnchor = assert anchor.operator_id == "ops"; assert builtins.readFile anchor.path == "${key}\n"; assert anchor.content_sha256 == "sha256:${builtins.hashString "sha256" "${key}\n"}"; true;
   originalAnchorProjection = assert valid.config.environment.etc."apm/trusted-config-keys.d/ops.pub".text == "${key}\n"; true;
   malformedKeyRejected = assert rejects {aos.apm.configKeys.ops = ["not-a-key"];}; true;
   mismatchedOperatorRejected = assert rejects {aos.apm.configKeys.ops = ["other:Ed25519:QUJDREVGR0g="];}; true;
@@ -92,6 +128,43 @@ in {
     aos.apm.registries."../foreign" = {
       url = "https://registry.example/aos";
       trustKeys = ["../foreign:Ed25519:QUJDREVGR0g="];
+    };
+  }; true;
+  loopbackRegistryUrlsAccepted = assert assertionsPass loopbackRegistry; true;
+  remoteHttpRegistryUrlRejected = assert rejects {
+    aos.apm.registries.insecure = {
+      url = "http://registry.example/aos";
+      trustKeys = ["insecure:Ed25519:QUJDREVGR0g="];
+    };
+  }; true;
+  fileRegistryUrlRejected = assert rejects {
+    aos.apm.registries.local = {
+      url = "file:///tmp/registry";
+      trustKeys = ["local:Ed25519:QUJDREVGR0g="];
+    };
+  }; true;
+  tomlInjectionRegistryUrlRejected = assert rejects {
+    aos.apm.registries.evil = {
+      url = "https://registry.example/a\"\nrequired = false";
+      trustKeys = ["evil:Ed25519:QUJDREVGR0g="];
+    };
+  }; true;
+  registryTomlEscapesUrlAsJson = assert lib.hasInfix ''url = "https://registry.example/a\"\n[registry.signing]\nrequired = false"'' escapedInjectionToml; true;
+  unsignedRegistryAllowedInNonHardened = assert assertionsPass unsignedDev; true;
+  unsignedRegistryRejectedInCanonicalRelease = assert rejects {
+    aos.profiles.canonicalRelease.enable = true;
+    aos.apm.registries.dev = {
+      url = "https://registry.example/dev";
+      trustKeys = ["dev:Ed25519:QUJDREVGR0g="];
+      required = false;
+    };
+  }; true;
+  unsignedRegistryRejectedInHardened = assert rejects {
+    aos.security.level = "hardened";
+    aos.apm.registries.dev = {
+      url = "https://registry.example/dev";
+      trustKeys = ["dev:Ed25519:QUJDREVGR0g="];
+      required = false;
     };
   }; true;
   noUnadmittedLibraryAuthority = assert !((lib.submoduleOptions valid.config.aos.abilities.metadata.operations.authorize.input.options.configuration.type []) ? base_library); true;

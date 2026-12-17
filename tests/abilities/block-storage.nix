@@ -34,6 +34,7 @@
               trusted_config_keys = [
                 {
                   kind = "immutable-file";
+                  operator_id = "operator";
                   path = anchor;
                   content_sha256 = "sha256:${builtins.concatStringsSep "" (builtins.genList (_: "0") 64)}";
                 }

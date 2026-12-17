@@ -1,8 +1,8 @@
 #!@bash@/bin/bash
 set -euo pipefail
 
-if [ "$#" -ne 4 ]; then
-  echo "usage: aos-var-crypt PCR_PUBLIC_KEY SIGNED_PCRS PINNED_PCRS RECOVERY_KEY_PATH" >&2
+if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then
+  echo "usage: aos-var-crypt PCR_PUBLIC_KEY SIGNED_PCRS PINNED_PCRS RECOVERY_KEY_PATH [ALLOW_SETUP_MODE]" >&2
   exit 2
 fi
 
@@ -12,6 +12,14 @@ pub=$1
 signed_pcrs=$2
 pinned_pcrs=$3
 var_recovery_key=$4
+case "${5:-1}" in
+  1|true) allow_setup_mode=1 ;;
+  0|false) allow_setup_mode=0 ;;
+  *)
+    echo "aos-var-crypt: invalid ALLOW_SETUP_MODE '${5}' (expected 0, 1, false, or true)" >&2
+    exit 2
+    ;;
+esac
 enroll=@systemd@/bin/systemd-cryptenroll
 csetup=@systemd@/lib/systemd/systemd-cryptsetup
 cs=@cryptsetup@/sbin/cryptsetup
@@ -165,6 +173,10 @@ handle_volume() {
 
   fs_type=$("$blkid" -p -s TYPE -o value "$dev" 2>/dev/null || true)
   if [ "$sb" != "1" ]; then
+    if [ "$allow_setup_mode" != "1" ]; then
+      klog "refusing plaintext Setup Mode for $name: Secure Boot is not enforcing (sb=$sb) and allowSetupMode is disabled"
+      exit 1
+    fi
     if [ "$name" != var ]; then
       klog "SB not enforcing yet — $name stays raw until the first enforcing boot"
       return 0

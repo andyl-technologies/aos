@@ -43,7 +43,11 @@
     trustedKeys
     trustedSbCerts
     trustKeyPattern
+    validRegistryUrl
     ;
+  requireRegistrySigning =
+    (config.aos.profiles.canonicalRelease.enable or false)
+    || (config.aos.security.level or null) == "hardened";
 in {
   imports = lib.optional (!packageModulesAvailable) ../../pkgs/tools/_aos-metadata-provider/policy.nix;
   options.aos.apm.registries = lib.mkOption {
@@ -73,6 +77,23 @@ in {
               message = ''
                 aos.apm.registries.${name}: registry names must match
                 ${registryNamePattern} (ASCII letters, digits, '-' and '_').
+              '';
+            }
+            {
+              assertion = validRegistryUrl registry.url;
+              message = ''
+                aos.apm.registries.${name}: url '${registry.url}' must be a clean
+                https:// URL or loopback http://127.0.0.1 / http://[::1] URL
+                without credentials, fragments, quotes, whitespace, or control
+                characters.
+              '';
+            }
+            {
+              assertion = !requireRegistrySigning || registry.required;
+              message = ''
+                aos.apm.registries.${name}: signing.required cannot be false when
+                aos.profiles.canonicalRelease.enable or aos.security.level = "hardened"
+                is active.
               '';
             }
           ]
