@@ -12,21 +12,27 @@ axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
+futures-util.workspace = true
 http.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
 hyper-util.workspace = true
+lru.workspace = true
 prost.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 terrane-authz.workspace = true
 terrane-catalog.workspace = true
 terrane-config.workspace = true
 terrane-core.workspace = true
 terrane-edge.workspace = true
 terrane-format.workspace = true
+terrane-nar.workspace = true
 terrane-pack = { path = "../terrane-pack" }
 terrane-store.workspace = true
 terrane-surfaces.workspace = true
@@ -44,8 +50,6 @@ h2 = "0.4"
 lzma-rs.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
-tempfile.workspace = true
-terrane-nar.workspace = true
 url.workspace = true
 
 [lints]

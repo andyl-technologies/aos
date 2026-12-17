@@ -10,12 +10,12 @@ mod codec;
 mod serve;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use terrane_authz::{
-    Envelope, Proof, ReplayCache, Token, WireScheme, authorize, encode_token, well_formed,
-    within_limits,
+    Envelope, Proof, ReplayCache, ReplayTracker, Token, WireScheme, authorize, encode_token,
+    well_formed, within_limits,
 };
 use terrane_catalog::{
     Budget, Endorsement, EntryKind, GENESIS_HASH, Hotcache, ListedWalObject, Manifest,
@@ -572,16 +572,35 @@ impl GatewayShelf {
     /// (`Terrane.Wire.Gateway.Shelf.view`).
     #[must_use]
     pub fn to_domain_shelf(&self, live_only: bool) -> DomainShelf<Digest> {
+        let dead_main: BTreeSet<(Digest, [u8; NONCE_BYTES])> = if live_only {
+            self.tombstones
+                .iter()
+                .map(|((id, nonce), _, _)| (*id, *nonce))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let dead_wal: BTreeSet<(&[u8], Digest, [u8; NONCE_BYTES])> = if live_only {
+            self.wal_tombstones
+                .iter()
+                .map(|(w, id, nonce, _)| (w.as_slice(), *id, *nonce))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
         let mut packs: Vec<(Digest, Vec<Digest>)> = self
             .packs
             .iter()
-            .filter(|((id, nonce), _)| !live_only || self.is_live(id, nonce))
+            .filter(|((id, nonce), _)| !live_only || !dead_main.contains(&(*id, *nonce)))
             .map(|((id, _), idx)| (*id, idx.rows.iter().map(|row| row.id).collect()))
             .collect();
         packs.extend(
             self.wal_packs
                 .iter()
-                .filter(|((w, id, nonce), _)| !live_only || !self.wal_pack_tombstoned(w, id, nonce))
+                .filter(|((w, id, nonce), _)| {
+                    !live_only || !dead_wal.contains(&(w.as_slice(), *id, *nonce))
+                })
                 .map(|((_, id, _), idx)| (*id, idx.rows.iter().map(|row| row.id).collect())),
         );
 
@@ -1005,6 +1024,16 @@ pub trait GatewayReader {
     fn max_freshness_clock_skew_secs(&self) -> u64 {
         0
     }
+
+    /// Optional fast-path membership probe for `POST /v1/<domain>/has`.
+    ///
+    /// Runtime daemons that maintain an incremental live-object index per
+    /// domain override this to answer membership checks in `O(|ids| log N)`
+    /// without rebuilding a full-domain `BTreeSet<Digest>` on every request.
+    /// Returning `None` falls back to scanning the domain's [`GatewayShelf`].
+    fn has_objects(&self, _domain: &Domain, _ids: &[Option<Digest>]) -> Option<Vec<bool>> {
+        None
+    }
 }
 
 /// Full read-write gateway configuration interface (`Terrane.Wire.Gateway.Config`).
@@ -1220,6 +1249,70 @@ pub fn handle_with_external_replay<C: GatewayConfig>(
     request: &GatewayRequest,
 ) -> (GatewayResponse, Vec<Effect>) {
     handle_with_replay_mut(config, store, backing, replay, now, request)
+}
+
+/// Executes a gateway request against an immutable `&GatewayStore` and any
+/// concurrent [`ReplayTracker`] (such as `ShardedReplayCache`) without taking
+/// an exclusive lock over the store or a single global replay mutex.
+#[must_use]
+pub fn handle_with_replay_tracker<C: GatewayConfig, R: ReplayTracker>(
+    config: &C,
+    store: &GatewayStore,
+    backing: Option<&GatewayStore>,
+    replay: &mut R,
+    now: u64,
+    request: &GatewayRequest,
+) -> (GatewayResponse, Vec<Effect>) {
+    let Some(route) = Route::parse(request.method, &request.path, &request.query) else {
+        return (GatewayResponse::absent(), Vec::new());
+    };
+
+    if route == Route::Store {
+        return (
+            GatewayResponse {
+                outcome: Outcome::Ok,
+                body: GatewayBody::Info(config.store_info().to_vec()),
+            },
+            Vec::new(),
+        );
+    }
+
+    let Some(proof_ref) = request.proof.as_ref() else {
+        return (GatewayResponse::absent(), Vec::new());
+    };
+    if !replay.accepts(now, proof_ref.timestamp, &proof_ref.nonce) {
+        return (GatewayResponse::absent(), Vec::new());
+    }
+    let Some((token, proof)) = authenticate_read(config, store, backing, now, request, &route)
+    else {
+        return (GatewayResponse::absent(), Vec::new());
+    };
+    if !replay.accept_and_record(now, proof.timestamp, proof.nonce.clone()) {
+        return (GatewayResponse::absent(), Vec::new());
+    }
+
+    let readable = token.readable_domains();
+
+    match &route {
+        Route::PackPut(domain, pack) => serve::serve_pack_put(
+            config, &readable, store, backing, now, request, domain, *pack,
+        ),
+        Route::WalAppend(domain, writer) => serve::serve_wal_append(
+            config, &readable, store, backing, now, &token, &proof, request, &route, domain, writer,
+        ),
+        Route::WalPackPut(domain, writer, pack) => serve::serve_wal_pack_put(
+            config, &readable, store, backing, now, &token, request, domain, writer, *pack,
+        ),
+        Route::Endorse(domain) => serve::serve_endorse(config, now, request, domain),
+        Route::Recall(domain) => serve::serve_recall(config, now, &proof, request, domain),
+        Route::GlobalRecall => serve::serve_global_recall(config, now, &proof, request),
+        other => (
+            serve_read(
+                config, &readable, store, backing, now, &token, &proof, request, other,
+            ),
+            Vec::new(),
+        ),
+    }
 }
 
 fn handle_with_replay_mut<C: GatewayConfig>(

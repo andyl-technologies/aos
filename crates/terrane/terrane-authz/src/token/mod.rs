@@ -52,7 +52,11 @@ pub use self::codec::{
     parse_authorization_header_within_limits, parse_selector_header_bytes, request_to_cbor,
     root_from_cbor_strict, root_to_cbor, token_from_cbor, token_to_cbor,
 };
-pub use self::replay::{DEFAULT_MAX_REPLAY_ENTRIES, ReplayCache, SKEW_SECONDS, fresh};
+pub use self::replay::{
+    DEFAULT_MAX_REPLAY_ENTRIES, DEFAULT_SHARDED_REPLAY_ENTRIES, MAX_FUTURE_SKEW_SECS,
+    REPLAY_SHARD_COUNT, ReplayCache, ReplayTracker, SKEW_SECONDS, ShardedReplayCache, fresh,
+    fresh_with_future_skew,
+};
 use crate::authz::{
     AuthzRequest, Block, Caveat, Grant, Preimage, RootBlock, Token, TokenSignatureScheme,
 };

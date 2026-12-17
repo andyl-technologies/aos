@@ -1,12 +1,12 @@
-//! Durable immutable object-store effect execution, unified WAL/delta-pack
-//! protocol-surface persistence, and authenticated `ns = "access"` LRU touch
-//! emission for `terraned`.
+//! Durable immutable object-store effect execution, direct-delta streaming
+//! WAL/delta-pack protocol-surface persistence, and authenticated
+//! `ns = "access"` LRU touch emission for `terraned`.
 //!
 //! Every write emitted by `terraned` is strictly create-if-absent
 //! (`StoreOperation::{Create, CreateWal, CreateCatalog}`) — no mutable CAS
 //! swaps or deletes are ever issued by the gateway.
 
-use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use ed25519_dalek::{Signer as _, SigningKey};
@@ -15,43 +15,29 @@ use terrane_authz::{
     wal_ref_path,
 };
 use terrane_catalog::{
-    ACCESS_NAMESPACE, AccessTouch, EntryKind, GENESIS_HASH, SegmentHeader, WalEntry, WalSegment,
+    ACCESS_NAMESPACE, AccessTouch, EntryKind, SegmentHeader, WalEntry, WalSegment,
     authorizes_entry, merkle_root, segment_preimage,
 };
-use terrane_core::base::{ContentRef, Digest, Kind};
-use terrane_core::ident::object_id;
+use terrane_core::base::{Digest, Kind};
 use terrane_format::domain::Domain;
-use terrane_format::keys::{NONCE_BYTES, StoreKey};
-use terrane_format::manifest::store_file;
+use terrane_format::keys::StoreKey;
 use terrane_format::wal_keys::WalKey;
-use terrane_pack::{HardenedZstdCodec, PackBody, PackVerifier, SEAL_AT, close_pack};
+use terrane_pack::{HardenedZstdCodec, PackIndex};
 use terrane_store::backend::{ObjectStore as _, TypedStore};
-use terrane_store::clock::NonceSource;
+use terrane_store::error::StoreError;
 use terrane_store::model::CreateOutcome;
-use terrane_surfaces::actions::{
-    ACTIONS_NAMESPACE, actions_key, encode_actions_meta, mk_actions_tombstone_entry,
-};
-use terrane_surfaces::nix::{NIX_NAMESPACE, NixBindingPayload, mk_nix_wal_meta};
-use terrane_surfaces::oci::{
-    BlobMeta, OCI_NAMESPACE, blob_key, encode_blob_meta, encode_manifest_meta,
-    encode_referrer_meta, encode_tag_meta, manifest_key, mk_oci_wal_entry, oci_blob_content_id,
-    oci_manifest_content_id, oci_referrer_content_id, oci_tag_content_id, referrer_key, tag_key,
-};
-use terrane_surfaces::reapi::{
-    BlobDigest, REAPI_AC_NAMESPACE, REAPI_CAS_NAMESPACE, action_key, encode_reapi_action_meta,
-    encode_reapi_blob_meta,
-};
+use terrane_store::writer::{ObjectExistsCheck, StreamingPackWriter, UploadedDeltaPack};
 use terrane_wire::errors::Outcome;
-use terrane_wire::gateway::{Effect, GatewayStore, StoreOperation};
+use terrane_wire::gateway::{Effect, StoreOperation};
 
-use crate::surfaces::{SurfaceId, SurfaceRollback};
+use crate::surfaces::SurfaceId;
 
-use super::state::PackLruCache;
-use super::{DynStore, TerranedState};
+use super::state::{ObjectIndex, PackLruCache};
+use super::{DynStore, TerranedService, TerranedState};
 
 /// Maximum retry attempts for surface WAL writes after a concurrent
 /// `(writer, seq)` `CreateOutcome::Taken` conflict.
-pub(super) const MAX_SURFACE_WAL_RETRIES: usize = 4;
+pub(super) const MAX_SURFACE_WAL_RETRIES: usize = 8;
 
 /// Failure returned by [`persist_effects`], tracking how many leading effects
 /// were already created in the backing store.
@@ -83,123 +69,6 @@ pub(super) fn writer_id_for_token(token: &Token, default_writer: &[u8]) -> Vec<u
         }
     }
     default_writer.to_vec()
-}
-
-fn live_object_ids_in_domain(store: &GatewayStore, domain: &Domain) -> BTreeSet<Digest> {
-    let mut ids = BTreeSet::new();
-    if let Some(shelf) = store.get_shelf(domain) {
-        for ((pack_id, nonce), index) in &shelf.packs {
-            if shelf.is_live(pack_id, nonce) {
-                for row in &index.rows {
-                    ids.insert(row.id);
-                }
-            }
-        }
-        for ((writer, pack_id, nonce), index) in &shelf.wal_packs {
-            if !shelf.wal_pack_tombstoned(writer, pack_id, nonce) {
-                for row in &index.rows {
-                    ids.insert(row.id);
-                }
-            }
-        }
-    }
-    ids
-}
-
-fn store_blob_into_bodies(
-    raw: &[u8],
-    existing_objects: &mut BTreeSet<Digest>,
-    chunk_bodies: &mut Vec<PackBody>,
-    meta_bodies: &mut Vec<PackBody>,
-) -> Result<ContentRef, &'static str> {
-    let (cref, objects) = store_file(raw).map_err(|_| "failed to chunk surface payload")?;
-    for obj in objects {
-        if !existing_objects.insert(obj.id) {
-            continue;
-        }
-        match obj.kind {
-            Kind::Chunk => chunk_bodies.push(PackBody::store_raw(Kind::Chunk, obj.body)),
-            Kind::Manifest => meta_bodies.push(PackBody::store_raw(Kind::Manifest, obj.body)),
-            _ => {}
-        }
-    }
-    Ok(cref)
-}
-
-fn seal_bodies_into_wal_packs(
-    domain: &Domain,
-    writer: &[u8],
-    bodies: Vec<PackBody>,
-    nonces: &dyn NonceSource,
-    codec: &HardenedZstdCodec,
-    effects: &mut Vec<Effect>,
-    delta_packs_out: &mut Vec<(Digest, Vec<u8>)>,
-) -> Result<(), &'static str> {
-    if bodies.is_empty() {
-        return Ok(());
-    }
-    let mut batch: Vec<PackBody> = Vec::new();
-    let mut batch_bytes: u64 = 0;
-
-    for body in bodies {
-        let len = body.stored.len() as u64;
-        if !batch.is_empty() && batch_bytes.saturating_add(len) >= SEAL_AT {
-            let sealed = std::mem::take(&mut batch);
-            batch_bytes = 0;
-            push_wal_delta_pack(
-                domain,
-                writer,
-                sealed,
-                nonces,
-                codec,
-                effects,
-                delta_packs_out,
-            )?;
-        }
-        batch_bytes = batch_bytes.saturating_add(len);
-        batch.push(body);
-    }
-
-    if !batch.is_empty() {
-        push_wal_delta_pack(
-            domain,
-            writer,
-            batch,
-            nonces,
-            codec,
-            effects,
-            delta_packs_out,
-        )?;
-    }
-    Ok(())
-}
-
-fn push_wal_delta_pack(
-    domain: &Domain,
-    writer: &[u8],
-    bodies: Vec<PackBody>,
-    nonces: &dyn NonceSource,
-    codec: &HardenedZstdCodec,
-    effects: &mut Vec<Effect>,
-    delta_packs_out: &mut Vec<(Digest, Vec<u8>)>,
-) -> Result<(), &'static str> {
-    let pack_bytes = close_pack(bodies).ok_or("failed to close surface delta pack")?;
-    let pack_id = object_id(Kind::Pack, &pack_bytes);
-    let pack_index = PackVerifier::verify(pack_id, &pack_bytes, codec)
-        .map_err(|_| "surface delta pack invalid")?;
-    let nonce: [u8; NONCE_BYTES] = nonces
-        .next_nonce()
-        .map_err(|_| "failed to allocate surface delta pack nonce")?;
-    delta_packs_out.push((pack_id, nonce.to_vec()));
-    effects.push(Effect::PutWalPack {
-        domain: domain.clone(),
-        writer: writer.to_vec(),
-        pack: pack_id,
-        nonce,
-        bytes: pack_bytes,
-        index: pack_index,
-    });
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -251,411 +120,228 @@ fn sign_wal_segment_effect(
     })
 }
 
-/// Converts a protocol-surface mutation (captured as `rollback` vs current
-/// state in `state.surfaces`) into immutable [`Effect::PutWalPack`] +
-/// [`Effect::PutWal`] operations targeting `target_domain` and signed by the
-/// exposure's [`TokenBundle`].
-///
-/// Any `prior_delta_packs` already uploaded by an earlier retry attempt that
-/// conflicted on `PutWal` are preserved in the signed `SegmentHeader::delta_packs`
-/// so GC and readers still track those WAL delta packs.
-///
-/// Fails closed if the exposure has no valid [`TokenBundle`] configured or if
-/// the bundle does not authorize WAL writes to `target_domain`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_surface_wal_effects(
-    state: &TerranedState,
-    catalog_id: &[u8],
-    surface: SurfaceId,
-    target_domain: &Domain,
-    rollback: &SurfaceRollback,
-    prior_delta_packs: &[(Digest, Vec<u8>)],
-    now: u64,
-    nonces: &dyn NonceSource,
-) -> Result<Vec<Effect>, &'static str> {
-    let domain = target_domain.clone();
-    let bundle = state
-        .surfaces
-        .exposure_bundle_for_domain(surface, &domain)
-        .ok_or("missing TokenBundle for writable surface exposure")?;
-    let writer = writer_id_for_token(&bundle.token, surface.default_writer_name());
-
-    let wal_authz = AuthzRequest {
-        domain: domain.clone(),
-        ref_name: Some(wal_ref_path(&writer)),
-        verb: Verb::Commit,
-    };
-    if !bundle.token.scope().permits(now, &wal_authz) {
-        return Err("exposure TokenBundle does not authorize WAL writes for target domain");
-    }
-
-    let shelf = state.gateway.store.shelf(&domain);
-    let (next_seq, prev_wal_hash) = shelf
-        .catalog
-        .wal_next_expected(&writer)
-        .ok_or("surface WAL writer stream is inconsistent or gapped")?;
-    let base_l1_epoch = shelf.catalog.manifest.as_ref().map_or(0, |m| m.seq);
-
-    let mut existing_objects = live_object_ids_in_domain(&state.gateway.store, &domain);
-    let mut chunk_bodies = Vec::new();
-    let mut meta_bodies = Vec::new();
-    let mut entries = Vec::new();
-
-    match surface {
-        SurfaceId::Nix => {
-            let prev = rollback
-                .prev_nix_state
-                .as_ref()
-                .ok_or("missing previous nix state")?;
-            let curr = &state.surfaces.nix_state;
-            for entry in &curr.entries {
-                let prev_match = prev
-                    .entries
-                    .iter()
-                    .find(|p| p.store_path.hash == entry.store_path.hash);
-                if prev_match == Some(entry) {
-                    continue;
-                }
-                if entry.deleted {
-                    entries.push(WalEntry {
-                        ns: NIX_NAMESPACE.to_vec(),
-                        key: entry.store_path.hash.clone(),
-                        content_id: GENESIS_HASH,
-                        metadata: Vec::new(),
-                        attested_at: entry.deleted_at.unwrap_or(now),
-                        kind: EntryKind::Tombstone,
-                    });
-                } else {
-                    let nar_bytes = curr
-                        .nars_by_content
-                        .iter()
-                        .find(|(cid, _)| *cid == entry.content_id)
-                        .map(|(_, bytes)| bytes.as_slice())
-                        .ok_or("missing NAR bytes for committed Nix entry")?;
-                    let nar_ref = store_blob_into_bodies(
-                        nar_bytes,
-                        &mut existing_objects,
-                        &mut chunk_bodies,
-                        &mut meta_bodies,
-                    )?;
-                    let payload = NixBindingPayload {
-                        store_path: entry.store_path.clone(),
-                        narinfo: entry.narinfo.clone(),
-                        refs: entry.refs.clone(),
-                        nar_content_ref: nar_ref,
-                    };
-                    let payload_bytes = payload
-                        .encode()
-                        .map_err(|_| "failed to encode NixBindingPayload")?;
-                    let _payload_ref = store_blob_into_bodies(
-                        &payload_bytes,
-                        &mut existing_objects,
-                        &mut chunk_bodies,
-                        &mut meta_bodies,
-                    )?;
-                    let meta =
-                        mk_nix_wal_meta(&entry.store_path, &entry.narinfo, &entry.refs, nar_ref);
-                    entries.push(WalEntry {
-                        ns: NIX_NAMESPACE.to_vec(),
-                        key: entry.store_path.hash.clone(),
-                        content_id: entry.content_id,
-                        metadata: meta,
-                        attested_at: now,
-                        kind: EntryKind::Live,
-                    });
-                }
-            }
-        }
-        SurfaceId::Reapi => {
-            let prev = rollback
-                .prev_reapi_state
-                .as_ref()
-                .ok_or("missing previous reapi state")?;
-            let curr = match rollback.reapi_domain_key.as_deref() {
-                None => &state.surfaces.reapi_state,
-                Some(dom) => state
-                    .surfaces
-                    .reapi_domain_states
-                    .get(dom)
-                    .ok_or("missing current reapi domain state")?,
-            };
-            for ((alg, hash), bytes) in &curr.cas_blobs {
-                if prev.cas_blobs.get(&(*alg, hash.clone())) == Some(bytes) {
-                    continue;
-                }
-                let cref = store_blob_into_bodies(
-                    bytes,
-                    &mut existing_objects,
-                    &mut chunk_bodies,
-                    &mut meta_bodies,
-                )?;
-                let meta =
-                    encode_reapi_blob_meta(&cref).ok_or("failed to encode REAPI blob metadata")?;
-                let key = action_key(&BlobDigest {
-                    alg: *alg,
-                    hash: hash.clone(),
-                    size: bytes.len() as u64,
-                });
-                entries.push(WalEntry {
-                    ns: REAPI_CAS_NAMESPACE.to_vec(),
-                    key,
-                    content_id: terrane_surfaces::reapi::cas_blob_content_id(bytes),
-                    metadata: meta,
-                    attested_at: now,
-                    kind: EntryKind::Live,
-                });
-            }
-            for ((alg, hash, size), bytes) in &curr.ac_results {
-                if prev.ac_results.get(&(*alg, hash.clone(), *size)) == Some(bytes) {
-                    continue;
-                }
-                let cref = store_blob_into_bodies(
-                    bytes,
-                    &mut existing_objects,
-                    &mut chunk_bodies,
-                    &mut meta_bodies,
-                )?;
-                let meta = encode_reapi_action_meta(&cref)
-                    .ok_or("failed to encode REAPI action metadata")?;
-                let key = action_key(&BlobDigest {
-                    alg: *alg,
-                    hash: hash.clone(),
-                    size: *size,
-                });
-                entries.push(WalEntry {
-                    ns: REAPI_AC_NAMESPACE.to_vec(),
-                    key,
-                    content_id: terrane_surfaces::reapi::action_result_content_id(bytes),
-                    metadata: meta,
-                    attested_at: now,
-                    kind: EntryKind::Live,
-                });
-            }
-        }
-        SurfaceId::Oci => {
-            let prev = rollback
-                .prev_oci_state
-                .as_ref()
-                .ok_or("missing previous oci state")?;
-            let curr = &state.surfaces.oci_state;
-
-            for (hash, bytes) in &curr.blobs {
-                if prev.blobs.get(hash) == Some(bytes) {
-                    continue;
-                }
-                let cref = store_blob_into_bodies(
-                    bytes,
-                    &mut existing_objects,
-                    &mut chunk_bodies,
-                    &mut meta_bodies,
-                )?;
-                let meta = encode_blob_meta(&BlobMeta {
-                    size: bytes.len() as u64,
-                    content_ref: cref,
-                })
-                .ok_or("failed to encode OCI blob metadata")?;
-                entries.push(mk_oci_wal_entry(
-                    &blob_key(hash),
-                    oci_blob_content_id(bytes),
-                    meta,
-                    now,
-                ));
-            }
-            for hash in prev.blobs.keys() {
-                if !curr.blobs.contains_key(hash) {
-                    entries.push(WalEntry {
-                        ns: OCI_NAMESPACE.to_vec(),
-                        key: blob_key(hash),
-                        content_id: GENESIS_HASH,
-                        metadata: Vec::new(),
-                        attested_at: now,
-                        kind: EntryKind::Tombstone,
-                    });
-                }
-            }
-
-            for ((repo, digest), (bytes, mmeta)) in &curr.manifests {
-                if prev.manifests.get(&(repo.clone(), digest.clone()))
-                    == Some(&(bytes.clone(), mmeta.clone()))
-                {
-                    continue;
-                }
-                let cref = store_blob_into_bodies(
-                    bytes,
-                    &mut existing_objects,
-                    &mut chunk_bodies,
-                    &mut meta_bodies,
-                )?;
-                let mut stored_meta = mmeta.clone();
-                stored_meta.content_ref = cref;
-                let meta = encode_manifest_meta(&stored_meta)
-                    .ok_or("failed to encode OCI manifest metadata")?;
-                entries.push(mk_oci_wal_entry(
-                    &manifest_key(repo, digest),
-                    oci_manifest_content_id(bytes),
-                    meta,
-                    now,
-                ));
-            }
-            for (repo, digest) in prev.manifests.keys() {
-                if !curr.manifests.contains_key(&(repo.clone(), digest.clone())) {
-                    entries.push(WalEntry {
-                        ns: OCI_NAMESPACE.to_vec(),
-                        key: manifest_key(repo, digest),
-                        content_id: GENESIS_HASH,
-                        metadata: Vec::new(),
-                        attested_at: now,
-                        kind: EntryKind::Tombstone,
-                    });
-                }
-            }
-
-            for ((repo, tag), digest) in &curr.tags {
-                if prev.tags.get(&(repo.clone(), tag.clone())) == Some(digest) {
-                    continue;
-                }
-                let meta = encode_tag_meta(digest);
-                entries.push(mk_oci_wal_entry(
-                    &tag_key(repo, tag),
-                    oci_tag_content_id(digest),
-                    meta,
-                    now,
-                ));
-            }
-            for (repo, tag) in prev.tags.keys() {
-                if !curr.tags.contains_key(&(repo.clone(), tag.clone())) {
-                    entries.push(WalEntry {
-                        ns: OCI_NAMESPACE.to_vec(),
-                        key: tag_key(repo, tag),
-                        content_id: GENESIS_HASH,
-                        metadata: Vec::new(),
-                        attested_at: now,
-                        kind: EntryKind::Tombstone,
-                    });
-                }
-            }
-
-            for ((repo, subject, ref_digest), rmeta) in &curr.referrers {
-                if prev
-                    .referrers
-                    .get(&(repo.clone(), subject.clone(), ref_digest.clone()))
-                    == Some(rmeta)
-                {
-                    continue;
-                }
-                let meta = encode_referrer_meta(rmeta);
-                entries.push(mk_oci_wal_entry(
-                    &referrer_key(repo, subject, ref_digest),
-                    oci_referrer_content_id(&meta),
-                    meta,
-                    now,
-                ));
-            }
-            for (repo, subject, ref_digest) in prev.referrers.keys() {
-                if !curr.referrers.contains_key(&(
-                    repo.clone(),
-                    subject.clone(),
-                    ref_digest.clone(),
-                )) {
-                    entries.push(WalEntry {
-                        ns: OCI_NAMESPACE.to_vec(),
-                        key: referrer_key(repo, subject, ref_digest),
-                        content_id: GENESIS_HASH,
-                        metadata: Vec::new(),
-                        attested_at: now,
-                        kind: EntryKind::Tombstone,
-                    });
-                }
-            }
-        }
-        SurfaceId::Actions => {
-            let prev = rollback
-                .prev_actions_state
-                .as_ref()
-                .ok_or("missing previous actions state")?;
-            let curr = &state.surfaces.actions_state;
-            for ((version, norm_key), (archive, stamp)) in &curr.entries {
-                if prev.entries.get(&(version.clone(), norm_key.clone()))
-                    == Some(&(archive.clone(), *stamp))
-                {
-                    continue;
-                }
-                let cref = store_blob_into_bodies(
-                    archive,
-                    &mut existing_objects,
-                    &mut chunk_bodies,
-                    &mut meta_bodies,
-                )?;
-                let meta = encode_actions_meta(&cref).ok_or("failed to encode Actions metadata")?;
-                entries.push(WalEntry {
-                    ns: ACTIONS_NAMESPACE.to_vec(),
-                    key: actions_key(version, norm_key),
-                    content_id: terrane_surfaces::actions::actions_archive_content_id(archive),
-                    metadata: meta,
-                    attested_at: *stamp,
-                    kind: EntryKind::Live,
-                });
-            }
-            for (version, norm_key) in prev.entries.keys() {
-                if !curr
-                    .entries
-                    .contains_key(&(version.clone(), norm_key.clone()))
-                {
-                    entries.push(mk_actions_tombstone_entry(version, norm_key, now));
-                }
-            }
-        }
-    }
-
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
-    if !entries
-        .iter()
-        .all(|entry| authorizes_entry(&domain, now, &bundle.token, entry))
-    {
-        return Err("exposure TokenBundle does not authorize catalog entries for target domain");
-    }
-
-    let codec = HardenedZstdCodec::default();
-    let mut effects = Vec::new();
-    let mut delta_packs = prior_delta_packs.to_vec();
-    seal_bodies_into_wal_packs(
-        &domain,
-        &writer,
-        chunk_bodies,
-        nonces,
-        &codec,
-        &mut effects,
-        &mut delta_packs,
-    )?;
-    seal_bodies_into_wal_packs(
-        &domain,
-        &writer,
-        meta_bodies,
-        nonces,
-        &codec,
-        &mut effects,
-        &mut delta_packs,
-    )?;
-
-    let wal_effect = sign_wal_segment_effect(
-        catalog_id,
-        &domain,
-        writer,
-        bundle,
-        base_l1_epoch,
-        next_seq,
-        prev_wal_hash,
-        delta_packs,
-        entries,
-    )?;
-    effects.push(wal_effect);
-    Ok(effects)
+/// Incremental `ObjectExistsCheck` backed by `state.live_object_ids[domain]`
+/// so [`StreamingPackWriter`] deduplicates already-stored chunks in O(log N)
+/// without rebuilding full-domain sets or acquiring an exclusive write lock.
+struct DomainLiveObjectDedup {
+    service: TerranedService,
+    domain: Domain,
 }
 
-/// Builds one signed `ns = "access"` LRU touch WAL segment effect using the
-/// gateway's configured `access_touch_bundle`.
+#[async_trait::async_trait]
+impl ObjectExistsCheck for DomainLiveObjectDedup {
+    async fn exists(&self, _kind: Kind, id: Digest) -> Result<bool, StoreError> {
+        let state = self.service.inner.state.read().await;
+        Ok(state.domain_has_object(&self.domain, &id))
+    }
+}
+
+impl TerranedService {
+    /// Resolves and authorizes the exposure [`TokenBundle`] and WAL writer ID
+    /// for `(surface, domain)` at time `now` without taking a write lock.
+    pub(crate) async fn resolve_surface_writer(
+        &self,
+        surface: SurfaceId,
+        domain: &Domain,
+        now: u64,
+    ) -> Result<(TokenBundle, Vec<u8>), &'static str> {
+        let bundle = {
+            let state = self.inner.state.read().await;
+            state
+                .surfaces
+                .exposure_bundle_for_domain(surface, domain)
+                .cloned()
+                .ok_or("missing TokenBundle for writable surface exposure")?
+        };
+        let writer = writer_id_for_token(&bundle.token, surface.default_writer_name());
+        let wal_authz = AuthzRequest {
+            domain: domain.clone(),
+            ref_name: Some(wal_ref_path(&writer)),
+            verb: Verb::Commit,
+        };
+        if !bundle.token.scope().permits(now, &wal_authz) {
+            return Err("exposure TokenBundle does not authorize WAL writes for target domain");
+        }
+        Ok((bundle, writer))
+    }
+
+    /// Creates a [`StreamingPackWriter`] for `(domain, writer)` wired to
+    /// incremental O(log N) chunk deduplication against `state.live_object_ids`.
+    pub(crate) fn open_surface_pack_writer(
+        &self,
+        domain: &Domain,
+        writer: Vec<u8>,
+    ) -> StreamingPackWriter<DynStore> {
+        let dedup: Arc<dyn ObjectExistsCheck> = Arc::new(DomainLiveObjectDedup {
+            service: self.clone(),
+            domain: domain.clone(),
+        });
+        StreamingPackWriter::new(
+            Arc::new(self.inner.store.backend().clone()),
+            Arc::clone(&self.inner.nonces),
+            domain.clone(),
+            writer,
+        )
+        .with_dedup(dedup)
+    }
+
+    /// Publishes an exact delta of [`WalEntry`] records alongside already-uploaded
+    /// delta packs `(UploadedDeltaPack, PackIndex)` under ONLY the per-`(domain, writer)`
+    /// persistence lock, retrying CAS `Taken` conflicts while preserving all
+    /// uploaded `delta_packs` across retries.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn publish_surface_delta(
+        &self,
+        domain: &Domain,
+        bundle: &TokenBundle,
+        writer: &[u8],
+        entries: Vec<WalEntry>,
+        uploaded_packs: Vec<(UploadedDeltaPack, PackIndex)>,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        if entries.is_empty() && uploaded_packs.is_empty() {
+            return Ok(());
+        }
+        let catalog_id = self.inner.config.catalog_id();
+
+        // Register already-uploaded delta packs in local metadata state first
+        // so even if a WAL append later conflicts and retries, readers and
+        // subsequent dedup checks see them immediately.
+        if !uploaded_packs.is_empty() {
+            let mut state = self.inner.state.write().await;
+            register_uploaded_delta_packs(&mut state, domain, writer, &uploaded_packs);
+            self.inner.metrics.sync_public_gauges(&state);
+        }
+
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        for entry in &entries {
+            if !authorizes_entry(domain, now, &bundle.token, entry) {
+                return Err("exposure TokenBundle does not authorize surface WAL entry");
+            }
+        }
+
+        let delta_pack_refs: Vec<(Digest, Vec<u8>)> = uploaded_packs
+            .iter()
+            .map(|(up, _)| (up.pack_id, up.nonce.to_vec()))
+            .collect();
+
+        let lock = self.persist_lock(domain, writer);
+
+        for attempt in 0..MAX_SURFACE_WAL_RETRIES {
+            let _persist_guard = lock.lock().await;
+            let wal_effect = {
+                let state = self.inner.state.read().await;
+                let shelf = state.gateway.store.shelf(domain);
+                let (next_seq, prev_wal_hash) = shelf
+                    .catalog
+                    .wal_next_expected(writer)
+                    .ok_or("surface WAL writer stream is inconsistent or gapped")?;
+                let base_l1_epoch = shelf.catalog.manifest.as_ref().map_or(0, |m| m.seq);
+                sign_wal_segment_effect(
+                    &catalog_id,
+                    domain,
+                    writer.to_vec(),
+                    bundle,
+                    base_l1_epoch,
+                    next_seq,
+                    prev_wal_hash,
+                    delta_pack_refs.clone(),
+                    entries.clone(),
+                )?
+            };
+
+            let effects = [wal_effect];
+            match persist_effects(&self.inner.store, &effects).await {
+                Ok(()) => {
+                    let mut state = self.inner.state.write().await;
+                    let mut pack_cache = self
+                        .inner
+                        .pack_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut object_index = self
+                        .inner
+                        .object_index
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    apply_effects_to_state(
+                        &mut state,
+                        &mut pack_cache,
+                        &mut object_index,
+                        now,
+                        &effects,
+                    );
+                    self.inner.metrics.sync_public_gauges(&state);
+                    self.inner
+                        .metrics
+                        .set_pack_cache_bytes(pack_cache.total_bytes());
+                    return Ok(());
+                }
+                Err(err) if err.outcome == Outcome::Conflict => {
+                    drop(_persist_guard);
+                    self.inner.metrics.inc_wal_publish_retry();
+                    if let Err(refresh_err) = self.refresh_from_store().await {
+                        tracing::warn!(
+                            error = %refresh_err,
+                            attempt,
+                            "store refresh after surface WAL CAS conflict failed"
+                        );
+                    }
+                    if attempt + 1 < MAX_SURFACE_WAL_RETRIES {
+                        continue;
+                    }
+                    return Err("surface WAL CAS conflict persisted after retries");
+                }
+                Err(_) => return Err("failed to persist surface WAL segment"),
+            }
+        }
+
+        Err("exhausted surface WAL publish retries")
+    }
+}
+
+fn register_uploaded_delta_packs(
+    state: &mut TerranedState,
+    domain: &Domain,
+    writer: &[u8],
+    uploaded_packs: &[(UploadedDeltaPack, PackIndex)],
+) {
+    state.local_write_epoch = state.local_write_epoch.saturating_add(1);
+    let write_epoch = state.local_write_epoch;
+    state.known_domains.insert(domain.clone());
+    for (up, index) in uploaded_packs {
+        let shelf = state.gateway.store.shelf_mut(domain.clone());
+        if !shelf
+            .wal_packs
+            .iter()
+            .any(|((w, pid, n), _)| w.as_slice() == writer && *pid == up.pack_id && *n == up.nonce)
+        {
+            shelf
+                .wal_packs
+                .insert(0, ((writer.to_vec(), up.pack_id, up.nonce), index.clone()));
+        }
+        state.insert_pack_location(
+            domain.clone(),
+            up.pack_id,
+            up.pack_key.clone(),
+            up.pack_bytes,
+        );
+        state.index_live_pack_rows(domain, up.pack_id, &up.pack_key, index);
+        state
+            .local_added_wal_packs
+            .insert((domain.clone(), writer.to_vec(), up.pack_id), write_epoch);
+        state
+            .local_added_pack_keys
+            .insert(up.pack_key.clone(), write_epoch);
+    }
+}
+
+/// Builds a signed `ns = "access"` WAL segment effect recording `touches`
+/// for `domain` under `bundle`, failing closed if `bundle` does not authorize
+/// both `wal/<writer>` and `ns = "access"` entries.
 pub(super) fn build_access_touch_effect(
     state: &TerranedState,
     catalog_id: &[u8],
@@ -668,35 +354,43 @@ pub(super) fn build_access_touch_effect(
         return Ok(None);
     }
     let writer = writer_id_for_token(&bundle.token, b"access-touch");
+    let wal_authz = AuthzRequest {
+        domain: domain.clone(),
+        ref_name: Some(wal_ref_path(&writer)),
+        verb: Verb::Commit,
+    };
+    if !bundle.token.scope().permits(now, &wal_authz) {
+        return Err("access touch TokenBundle does not authorize WAL writes");
+    }
+
     let shelf = state.gateway.store.shelf(domain);
     let (next_seq, prev_wal_hash) = shelf
         .catalog
         .wal_next_expected(&writer)
-        .ok_or("access-touch WAL writer stream is inconsistent")?;
+        .ok_or("access touch WAL writer stream is inconsistent or gapped")?;
     let base_l1_epoch = shelf.catalog.manifest.as_ref().map_or(0, |m| m.seq);
 
     let mut entries = Vec::with_capacity(touches.len());
     for touch in touches {
-        if !touch.is_well_formed() {
-            continue;
-        }
-        let key = touch
-            .access_key()
-            .map_err(|_| "failed to derive access touch key")?;
+        let mut key = Vec::with_capacity(touch.target_ns.len() + 1 + touch.target_key.len());
+        key.extend_from_slice(&touch.target_ns);
+        key.push(b'/');
+        key.extend_from_slice(&touch.target_key);
         let metadata = touch
             .encode()
-            .map_err(|_| "failed to encode access touch metadata")?;
-        entries.push(WalEntry {
+            .map_err(|_| "failed to encode AccessTouch metadata")?;
+        let entry = WalEntry {
             ns: ACCESS_NAMESPACE.to_vec(),
             key,
-            content_id: GENESIS_HASH,
+            content_id: touch.target_variant_id,
             metadata,
-            attested_at: now,
+            attested_at: touch.last_used,
             kind: EntryKind::Live,
-        });
-    }
-    if entries.is_empty() {
-        return Ok(None);
+        };
+        if !authorizes_entry(domain, now, &bundle.token, &entry) {
+            return Err("access touch TokenBundle does not authorize ns=access entry");
+        }
+        entries.push(entry);
     }
 
     let effect = sign_wal_segment_effect(
@@ -713,19 +407,84 @@ pub(super) fn build_access_touch_effect(
     Ok(Some(effect))
 }
 
-/// Applies persisted immutable [`Effect`]s to in-memory [`TerranedState`] and
-/// the bounded [`PackLruCache`].
+/// Persists immutable [`Effect`]s sequentially via create-if-absent store calls.
+///
+/// Never holds any `state` lock while performing object-store I/O.
+pub(super) async fn persist_effects(
+    store: &TypedStore<DynStore>,
+    effects: &[Effect],
+) -> Result<(), PersistError> {
+    let backend = store.backend();
+    for (idx, effect) in effects.iter().enumerate() {
+        let ops = effect.operations().map_err(|_| PersistError {
+            outcome: Outcome::Unavailable(5),
+            applied_count: idx,
+        })?;
+        for op in ops {
+            let outcome = match op {
+                StoreOperation::Create { key, value } => {
+                    store.create(&key, Bytes::from(value)).await
+                }
+                StoreOperation::CreateWal { key, value } => {
+                    let rendered = key.render().map_err(|_| PersistError {
+                        outcome: Outcome::Unavailable(5),
+                        applied_count: idx,
+                    })?;
+                    backend.create(&rendered, Bytes::from(value)).await
+                }
+                StoreOperation::CreateCatalog { key, value } => {
+                    let rendered = key.render().map_err(|_| PersistError {
+                        outcome: Outcome::Unavailable(5),
+                        applied_count: idx,
+                    })?;
+                    backend.create(&rendered, Bytes::from(value)).await
+                }
+            };
+            match outcome {
+                Ok(CreateOutcome::Created { .. }) => {}
+                Ok(CreateOutcome::Taken) => {
+                    // Concurrent writer already occupied this immutable slot.
+                    // For content-addressed recalls/endorsements this is idempotent;
+                    // for sequential WAL segments or packs it surfaces Conflict.
+                    match effect {
+                        Effect::PutEndorsement { .. }
+                        | Effect::PutRecall { .. }
+                        | Effect::PutGlobalRecall { .. } => {}
+                        _ => {
+                            return Err(PersistError {
+                                outcome: Outcome::Conflict,
+                                applied_count: idx,
+                            });
+                        }
+                    }
+                }
+                Err(_) => {
+                    return Err(PersistError {
+                        outcome: Outcome::Unavailable(5),
+                        applied_count: idx,
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies already-persisted [`Effect`]s into in-memory [`TerranedState`],
+/// `pack_cache`, and bounded `object_index`.
 pub(super) fn apply_effects_to_state(
     state: &mut TerranedState,
     pack_cache: &mut PackLruCache,
+    object_index: &mut ObjectIndex,
     now: u64,
     effects: &[Effect],
 ) {
     let codec = HardenedZstdCodec::default();
+    if !effects.is_empty() {
+        state.local_write_epoch = state.local_write_epoch.saturating_add(1);
+    }
+    let write_epoch = state.local_write_epoch;
     for effect in effects {
-        if let Some(domain) = effect.domain() {
-            state.known_domains.insert(domain.clone());
-        }
         state.gateway.store.apply(now, effect);
         match effect {
             Effect::PutPack {
@@ -733,9 +492,10 @@ pub(super) fn apply_effects_to_state(
                 pack,
                 nonce,
                 bytes,
-                ..
+                index,
             } => {
-                state.local_write_epoch = state.local_write_epoch.saturating_add(1);
+                state.known_domains.insert(domain.clone());
+                object_index.index_pack_bytes(bytes, &codec);
                 if let Ok(key) = (StoreKey::Pack {
                     domain: domain.clone(),
                     id: *pack,
@@ -743,16 +503,19 @@ pub(super) fn apply_effects_to_state(
                 })
                 .render()
                 {
-                    state
-                        .local_added_pack_keys
-                        .insert(key.clone(), state.local_write_epoch);
-                    state.insert_pack_location(domain.clone(), *pack, key, bytes.len() as u64);
+                    state.insert_pack_location(
+                        domain.clone(),
+                        *pack,
+                        key.clone(),
+                        bytes.len() as u64,
+                    );
+                    state.index_live_pack_rows(domain, *pack, &key, index);
+                    state.local_added_pack_keys.insert(key, write_epoch);
                 }
                 pack_cache.insert((domain.clone(), *pack), Bytes::from(bytes.clone()));
-                state.index.index_pack_bytes(bytes, &codec);
                 state
                     .local_added_packs
-                    .insert((domain.clone(), *pack), state.local_write_epoch);
+                    .insert((domain.clone(), *pack), write_epoch);
             }
             Effect::PutWalPack {
                 domain,
@@ -760,9 +523,10 @@ pub(super) fn apply_effects_to_state(
                 pack,
                 nonce,
                 bytes,
-                ..
+                index,
             } => {
-                state.local_write_epoch = state.local_write_epoch.saturating_add(1);
+                state.known_domains.insert(domain.clone());
+                object_index.index_pack_bytes(bytes, &codec);
                 if let Ok(key) = (WalKey::DeltaPack {
                     domain: domain.clone(),
                     writer: writer.clone(),
@@ -771,17 +535,19 @@ pub(super) fn apply_effects_to_state(
                 })
                 .render()
                 {
-                    state
-                        .local_added_pack_keys
-                        .insert(key.clone(), state.local_write_epoch);
-                    state.insert_pack_location(domain.clone(), *pack, key, bytes.len() as u64);
+                    state.insert_pack_location(
+                        domain.clone(),
+                        *pack,
+                        key.clone(),
+                        bytes.len() as u64,
+                    );
+                    state.index_live_pack_rows(domain, *pack, &key, index);
+                    state.local_added_pack_keys.insert(key, write_epoch);
                 }
                 pack_cache.insert((domain.clone(), *pack), Bytes::from(bytes.clone()));
-                state.index.index_pack_bytes(bytes, &codec);
-                state.local_added_wal_packs.insert(
-                    (domain.clone(), writer.clone(), *pack),
-                    state.local_write_epoch,
-                );
+                state
+                    .local_added_wal_packs
+                    .insert((domain.clone(), writer.clone(), *pack), write_epoch);
             }
             Effect::PutWal {
                 domain,
@@ -789,71 +555,19 @@ pub(super) fn apply_effects_to_state(
                 seq,
                 ..
             } => {
-                state.local_write_epoch = state.local_write_epoch.saturating_add(1);
-                state.local_added_wals.insert(
-                    (domain.clone(), writer.clone(), *seq),
-                    state.local_write_epoch,
-                );
+                state.known_domains.insert(domain.clone());
+                state
+                    .local_added_wals
+                    .insert((domain.clone(), writer.clone(), *seq), write_epoch);
             }
-            Effect::PutEndorsement { .. } | Effect::PutRecall { .. } => {}
+            Effect::PutEndorsement { domain, .. } | Effect::PutRecall { domain, .. } => {
+                state.known_domains.insert(domain.clone());
+            }
             Effect::PutGlobalRecall { entry } => {
-                state.global_recalls.entries.insert(0, entry.clone());
-            }
-        }
-    }
-}
-
-/// Persists all immutable [`Effect`]s to `store` using strict create-if-absent
-/// (`If-None-Match: *`) semantics with no state lock held.
-pub(super) async fn persist_effects(
-    store: &TypedStore<DynStore>,
-    effects: &[Effect],
-) -> Result<(), PersistError> {
-    for (idx, effect) in effects.iter().enumerate() {
-        let make_err = |outcome: Outcome| PersistError {
-            outcome,
-            applied_count: idx,
-        };
-        let ops = effect
-            .operations()
-            .map_err(|_| make_err(Outcome::Unavailable(5)))?;
-        for op in ops {
-            if !op.is_allowed() {
-                return Err(make_err(Outcome::Unavailable(5)));
-            }
-            match op {
-                StoreOperation::Create { key, value } => {
-                    let _ = store
-                        .create(&key, Bytes::from(value))
-                        .await
-                        .map_err(|_| make_err(Outcome::Unavailable(5)))?;
-                }
-                StoreOperation::CreateWal { key, value } => {
-                    let is_segment = matches!(key, WalKey::Segment { .. });
-                    let rendered = key
-                        .render()
-                        .map_err(|_| make_err(Outcome::Unavailable(5)))?;
-                    let outcome = store
-                        .backend()
-                        .create(&rendered, Bytes::from(value))
-                        .await
-                        .map_err(|_| make_err(Outcome::Unavailable(5)))?;
-                    if is_segment && outcome == CreateOutcome::Taken {
-                        return Err(make_err(Outcome::Conflict));
-                    }
-                }
-                StoreOperation::CreateCatalog { key, value } => {
-                    let rendered = key
-                        .render()
-                        .map_err(|_| make_err(Outcome::Unavailable(5)))?;
-                    let _ = store
-                        .backend()
-                        .create(&rendered, Bytes::from(value))
-                        .await
-                        .map_err(|_| make_err(Outcome::Unavailable(5)))?;
+                if !state.global_recalls.entries.contains(entry) {
+                    state.global_recalls.entries.push(entry.clone());
                 }
             }
         }
     }
-    Ok(())
 }
