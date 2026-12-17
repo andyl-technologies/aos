@@ -1,5 +1,6 @@
 import Sandbox.Text
 import Sandbox.Relation
+import Sandbox.Spec
 
 /-!
 # Confinement
@@ -60,10 +61,28 @@ def droppedCaps : List Text :=
   [t!"CAP_AUDIT_CONTROL", t!"CAP_AUDIT_WRITE", t!"CAP_SYS_BOOT", t!"CAP_MKNOD", t!"CAP_NET_RAW",
    t!"CAP_NET_BROADCAST", t!"CAP_LINUX_IMMUTABLE", t!"CAP_SYS_TTY_CONFIG"]
 
+/-- Additional capabilities dropped for direct-PID-1 ephemeral build workers
+(`InitMode.ephemeral`), which do not run guest systemd or nested containers. -/
+def ephemeralExtraDroppedCaps : List Text :=
+  [t!"CAP_SYS_ADMIN", t!"CAP_SYS_PTRACE", t!"CAP_SYS_RESOURCE", t!"CAP_SETFCAP", t!"CAP_SYS_CHROOT"]
+
+/-- Capabilities dropped via `--drop-capability=` for ephemeral workers. -/
+def ephemeralDroppedCaps : List Text :=
+  droppedCaps ++ ephemeralExtraDroppedCaps
+
+/-- Capabilities dropped for the given `InitMode`. -/
+def droppedCapsFor : Spec.InitMode → List Text
+  | .systemd => droppedCaps
+  | .ephemeral => ephemeralDroppedCaps
+
 /-- The bounding set of every process in a sandbox. Each is scoped to the
 sandbox's user namespace. -/
 def keptCaps : List Text :=
   nspawnCaps.filter fun cap => !droppedCaps.contains cap
+
+/-- The bounding set of every process in an ephemeral build worker. -/
+def ephemeralKeptCaps : List Text :=
+  nspawnCaps.filter fun cap => !ephemeralDroppedCaps.contains cap
 
 /-- Capabilities no sandbox process may ever hold in its bounding set. -/
 def forbiddenCaps : List Text :=
@@ -76,10 +95,20 @@ def forbiddenCaps : List Text :=
 no dead entry. -/
 theorem dropped_default : ∀ cap ∈ droppedCaps, cap ∈ nspawnCaps := by decide
 
+/-- Every ephemeral dropped capability is one nspawn would have kept. -/
+theorem ephemeral_dropped_default : ∀ cap ∈ ephemeralDroppedCaps, cap ∈ nspawnCaps := by decide
+
 /-- The bounding set holds no forbidden capability. -/
 theorem kept_safe : ∀ cap ∈ forbiddenCaps, cap ∉ keptCaps := by decide
 
+/-- The ephemeral bounding set holds no forbidden capability and excludes every
+extra dropped capability. -/
+theorem ephemeral_kept_safe :
+    (∀ cap ∈ forbiddenCaps, cap ∉ ephemeralKeptCaps) ∧
+      (∀ cap ∈ ephemeralExtraDroppedCaps, cap ∉ ephemeralKeptCaps) := by decide
+
 example : keptCaps.length = 18 := by decide
+example : ephemeralKeptCaps.length = 13 := by decide
 
 /-! ## System calls and sockets -/
 
@@ -93,10 +122,34 @@ def deniedSyscalls : List Text :=
   [t!"io_uring_setup", t!"io_uring_enter", t!"io_uring_register", t!"userfaultfd", t!"add_key",
    t!"keyctl", t!"request_key"]
 
+/-- Additional system calls denied for direct-PID-1 ephemeral build workers. -/
+def ephemeralExtraDeniedSyscalls : List Text :=
+  [t!"unshare", t!"setns", t!"bpf", t!"perf_event_open", t!"ptrace", t!"mount", t!"fsopen",
+   t!"fsmount", t!"move_mount", t!"open_tree"]
+
+/-- System calls removed from nspawn's allow list for ephemeral workers. -/
+def ephemeralDeniedSyscalls : List Text :=
+  deniedSyscalls ++ ephemeralExtraDeniedSyscalls
+
+/-- System calls denied for the given `InitMode`. -/
+def deniedSyscallsFor : Spec.InitMode → List Text
+  | .systemd => deniedSyscalls
+  | .ephemeral => ephemeralDeniedSyscalls
+
 /-- The socket families a sandbox may create
 (`--restrict-address-families=`). -/
 def families : List Text :=
   [t!"AF_UNIX", t!"AF_INET", t!"AF_INET6", t!"AF_NETLINK"]
+
+/-- The socket families an ephemeral build worker may create (all `AF_NETLINK`
+families blocked). -/
+def ephemeralFamilies : List Text :=
+  [t!"AF_UNIX", t!"AF_INET", t!"AF_INET6"]
+
+/-- Socket families allowed for the given `InitMode`. -/
+def familiesFor : Spec.InitMode → List Text
+  | .systemd => families
+  | .ephemeral => ephemeralFamilies
 
 /-- A rule of the filter `aos-sbx-init` installs. Each fails the call with
 `EPERM`; everything else is allowed, because nspawn's filter already
@@ -191,7 +244,17 @@ theorem step_hardened {init init' : Init} {event : Event} (h : step init event =
 device node list contain no duplicates. -/
 theorem profile_lists_nodup :
     deniedSyscalls.Nodup ∧ families.Nodup ∧ initRules.Nodup ∧ devices.Nodup ∧
-      keptCaps.Nodup ∧ droppedCaps.Nodup := by decide
+      keptCaps.Nodup ∧ droppedCaps.Nodup ∧
+      ephemeralDeniedSyscalls.Nodup ∧ ephemeralFamilies.Nodup ∧
+      ephemeralKeptCaps.Nodup ∧ ephemeralDroppedCaps.Nodup := by decide
+
+/-- Ephemeral confinement strictly tightens systemd confinement: every standard
+dropped cap and denied syscall remains blocked, and `AF_NETLINK` is removed. -/
+theorem ephemeral_hardening_tighter :
+    (∀ cap ∈ droppedCaps, cap ∈ ephemeralDroppedCaps) ∧
+      (∀ sc ∈ deniedSyscalls, sc ∈ ephemeralDeniedSyscalls) ∧
+      (∀ fam ∈ ephemeralFamilies, fam ∈ families) ∧
+      t!"AF_NETLINK" ∉ ephemeralFamilies := by decide
 
 /-- The host sysctl profile disables legacy `TIOCSTI` injection and
 unprivileged eBPF, and restricts `dmesg` and kernel pointer exposure. -/

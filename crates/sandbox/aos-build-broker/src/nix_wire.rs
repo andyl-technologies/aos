@@ -23,7 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -32,7 +32,7 @@ use std::sync::Arc;
 use aos_net_proxy::{FetchHashAlg, FetchMode, FetchProxyClient, FetchRequestContext};
 use aos_sandbox_core::net_proxy::offline_network;
 use aos_sandbox_core::spec::{Network, Spec, valid_store_path};
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha256, Sha512};
 use terrane_nar::{Lit, base32};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -40,12 +40,12 @@ use tokio::net::UnixListener;
 use tokio::sync::{RwLock, Semaphore, watch};
 
 use crate::drv::{
-    Derivation, DrvOutput, extract_store_path_root, plan_ephemeral_build_spec_attenuated,
-    valid_output_name,
+    Derivation, DrvOutput, MAX_DRV_ATERM_BYTES, extract_store_path_root,
+    plan_ephemeral_build_spec_attenuated, valid_output_name,
 };
-use crate::promote::{serialize_canonical_nar, verify_fod_hash};
+use crate::promote::parse_expected_digest;
 use crate::scope::{
-    BoundedMap, BuildScope, ScopeError, ScopedPathInfo, SessionStoreEntry, UidRange,
+    BoundedMap, BuildScope, ScopeError, ScopedPathInfo, SessionStoreEntry, UidRange, domain_join,
 };
 
 /// Client-to-daemon handshake magic (`"nixc"` in little-endian).
@@ -105,6 +105,13 @@ const MAX_CATALOG_CACHE_ENTRIES: usize = 1_024;
 
 /// Maximum cumulative metadata bytes retained in `NixWorkerState::catalog_cache` (`64 MiB`).
 const MAX_CATALOG_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default maximum concurrent live upstream fetches (`builtin:fetchurl` and
+/// REAPI `RemoteAsset/FetchBlob`) across the broker.
+pub const DEFAULT_MAX_CONCURRENT_FETCHES: usize = 16;
+
+/// Streaming chunk size used when hashing or publishing `fetch.sock` FDs (`256 KiB`).
+const FETCH_FD_STREAM_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Supported Nix worker wire protocol opcodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -356,6 +363,131 @@ pub fn make_fod_store_path(
     let inner: [u8; 32] =
         Sha256::digest(format!("fixed:out:{hash_algo}:{digest_hex}:").as_bytes()).into();
     Ok(make_nix_store_path("output:out", &hex::encode(inner), name))
+}
+
+/// Extracts `<name>` from a valid Nix derivation store path
+/// `/nix/store/<32-nixbase32>-<name>.drv`.
+///
+/// # Errors
+///
+/// Returns an error string if `drv_path` is not a valid `.drv` store path.
+pub fn extract_drv_name(drv_path: &str) -> Result<&str, String> {
+    if !valid_store_path(drv_path) {
+        return Err(format!("invalid derivation store path `{drv_path}`"));
+    }
+    let rest = drv_path
+        .strip_prefix("/nix/store/")
+        .ok_or_else(|| format!("derivation path `{drv_path}` missing `/nix/store/` prefix"))?;
+    let name_with_ext = rest
+        .get(33..)
+        .ok_or_else(|| format!("derivation path `{drv_path}` too short"))?;
+    let drv_name = name_with_ext
+        .strip_suffix(".drv")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("derivation path `{drv_path}` does not end with `.drv`"))?;
+    Ok(drv_name)
+}
+
+/// Computes Nix's deterministic input-addressed output store paths for a
+/// non-FOD [`Derivation`] given its derivation `drv_name` and the pre-resolved
+/// `hashDerivationModulo` map (`64-hex modulo hash -> output names`).
+///
+/// Mirrors Nix's `Derivation::hashDerivationModulo` (masking every output's
+/// `path` and matching `env[outName]` to `""`) followed by
+/// `makeStorePath("output:<outName>", sha256(masked_aterm), path_name)`.
+#[must_use]
+pub fn compute_non_fod_output_paths(
+    drv: &Derivation,
+    drv_name: &str,
+    modulo_input_drvs: BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, String> {
+    let mut masked_outputs = BTreeMap::new();
+    for out_name in drv.outputs.keys() {
+        masked_outputs.insert(
+            out_name.clone(),
+            DrvOutput {
+                path: String::new(),
+                hash_algo: String::new(),
+                hash: String::new(),
+            },
+        );
+    }
+
+    let mut masked_env = drv.env.clone();
+    for out_name in drv.outputs.keys() {
+        if let Some(val) = masked_env.get_mut(out_name) {
+            val.clear();
+        }
+    }
+
+    let mut sorted_srcs = drv.input_srcs.clone();
+    sorted_srcs.sort();
+    sorted_srcs.dedup();
+
+    let masked = Derivation {
+        outputs: masked_outputs,
+        input_drvs: modulo_input_drvs,
+        input_srcs: sorted_srcs,
+        platform: drv.platform.clone(),
+        builder: drv.builder.clone(),
+        args: drv.args.clone(),
+        env: masked_env,
+    };
+
+    let masked_hash = hex::encode(Sha256::digest(masked.to_aterm().as_bytes()));
+    let mut expected = BTreeMap::new();
+    for out_name in drv.outputs.keys() {
+        let path_name = if out_name == "out" {
+            drv_name.to_string()
+        } else {
+            format!("{drv_name}-{out_name}")
+        };
+        let path = make_nix_store_path(&format!("output:{out_name}"), &masked_hash, &path_name);
+        expected.insert(out_name.clone(), path);
+    }
+    expected
+}
+
+/// Computes Nix's `hashDerivationModulo` for a validated [`Derivation`] whose
+/// `input_drvs` have already been substituted with their modulo hashes.
+///
+/// # Errors
+///
+/// Returns an error string if a fixed-output derivation carries an unsupported
+/// hash algorithm or malformed digest.
+pub fn hash_derivation_modulo_resolved(
+    drv: &Derivation,
+    modulo_input_drvs: BTreeMap<String, Vec<String>>,
+) -> Result<[u8; 32], String> {
+    if let Some(fod) = drv.fod_output() {
+        let raw_alg = fod.hash_algo.strip_prefix("r:").unwrap_or(&fod.hash_algo);
+        let alg = FetchHashAlg::parse(raw_alg)
+            .ok_or_else(|| format!("unsupported FOD hash algorithm `{}`", fod.hash_algo))?;
+        let digest = aos_net_proxy::parse_expected_digest(alg, &fod.hash)
+            .map_err(|e| format!("invalid FOD digest `{}`: {e}", fod.hash))?;
+        let preimage = format!(
+            "fixed:out:{}:{}:{}",
+            fod.hash_algo,
+            digest.to_hex(),
+            fod.path
+        );
+        return Ok(Sha256::digest(preimage.as_bytes()).into());
+    }
+
+    let mut sorted_srcs = drv.input_srcs.clone();
+    sorted_srcs.sort();
+    sorted_srcs.dedup();
+
+    let canonical = Derivation {
+        outputs: drv.outputs.clone(),
+        input_drvs: modulo_input_drvs,
+        input_srcs: sorted_srcs,
+        platform: drv.platform.clone(),
+        builder: drv.builder.clone(),
+        args: drv.args.clone(),
+        env: drv.env.clone(),
+    };
+    Ok(Sha256::digest(canonical.to_aterm().as_bytes()).into())
 }
 
 // ---------------------------------------------------------------------------
@@ -782,6 +914,33 @@ pub trait StorePublisher: Send + Sync {
         bytes: &[u8],
         refs: &[String],
     ) -> Result<(), String>;
+
+    /// Streams a verified regular file directly from an open seekable
+    /// [`std::fs::File`] into `domain`'s broker store partition without
+    /// buffering the entire payload in RAM.
+    ///
+    /// Default implementation reads the file into memory and delegates to
+    /// [`Self::publish_file`] for lightweight test publishers; production
+    /// disk-backed publishers override this to stream in fixed-size chunks.
+    ///
+    /// # Errors
+    /// Returns a human-readable error message if reading or publication fails.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_file_from_fd(
+        &self,
+        domain: &str,
+        store_path: &str,
+        file: &mut std::fs::File,
+        _size: u64,
+        _executable: bool,
+        _expected_nar_sha256: [u8; 32],
+        refs: &[String],
+    ) -> Result<(), String> {
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)
+            .map_err(|e| format!("read file for {store_path}: {e}"))?;
+        self.publish_file(domain, store_path, &buf, refs)
+    }
 }
 
 fn entry_weight(entry: &SessionStoreEntry) -> usize {
@@ -808,8 +967,12 @@ pub struct NixWorkerState {
     pub drv_store: RwLock<BoundedMap<String, String>>,
     /// Bounded scoped Terrane catalog cache keyed by `(domain, store_path)`.
     pub catalog_cache: RwLock<BoundedMap<(String, String), SessionStoreEntry>>,
-    /// Concurrency limiter bounded by `scope.max_active_builds`.
-    pub build_semaphore: Semaphore,
+    /// Concurrency limiter bounded by `scope.max_active_builds` (shareable with
+    /// [`crate::reapi_grpc::ReapiGrpcState`]).
+    pub build_semaphore: Arc<Semaphore>,
+    /// Concurrency limiter bounding live `builtin:fetchurl` and REAPI
+    /// `RemoteAsset/FetchBlob` fetches (shareable across broker surfaces).
+    pub fetch_semaphore: Arc<Semaphore>,
     /// Pluggable host-side build executor.
     pub executor: Arc<dyn BuildExecutor>,
     /// Optional host-side publisher for uploaded `.drv` / source files.
@@ -855,7 +1018,8 @@ impl NixWorkerState {
                 MAX_CATALOG_CACHE_ENTRIES,
                 MAX_CATALOG_CACHE_BYTES,
             )),
-            build_semaphore: Semaphore::new(max_active_builds.max(1)),
+            build_semaphore: Arc::new(Semaphore::new(max_active_builds.max(1))),
+            fetch_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_FETCHES)),
             executor,
             publisher: None,
             fetch_proxy: None,
@@ -864,6 +1028,22 @@ impl NixWorkerState {
             allow_tainted_explicit_cidr: false,
             allowed_uid_range: None,
         }
+    }
+
+    /// Replaces the build concurrency semaphore with a shared [`Arc<Semaphore>`]
+    /// (for example shared between Nix and REAPI v2 broker surfaces).
+    #[must_use]
+    pub fn with_build_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
+        self.build_semaphore = semaphore;
+        self
+    }
+
+    /// Replaces the live upstream fetch concurrency semaphore with a shared
+    /// [`Arc<Semaphore>`].
+    #[must_use]
+    pub fn with_fetch_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
+        self.fetch_semaphore = semaphore;
+        self
     }
 
     /// Enforces a host UID range via `SO_PEERCRED` on accepted Unix peers.
@@ -1392,7 +1572,12 @@ async fn handle_add_text_to_store<S: AsyncRead + AsyncWrite + Unpin>(
     let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
 
     let suffix = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
-    let text = match read_bytes(stream, max_usize).await {
+    let effective_max = if suffix.ends_with(".drv") {
+        max_usize.min(MAX_DRV_ATERM_BYTES)
+    } else {
+        max_usize
+    };
+    let text = match read_bytes(stream, effective_max).await {
         Ok(b) => b,
         Err(err) => {
             write_stderr_error(stream, &err.to_string()).await?;
@@ -1472,7 +1657,12 @@ async fn handle_add_to_store<S: AsyncRead + AsyncWrite + Unpin>(
     let refs = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
     let _repair = read_bool(stream).await?;
 
-    let payload_bytes = match read_framed_stream(stream, max_bytes).await {
+    let effective_max = if name.ends_with(".drv") {
+        max_bytes.min(MAX_DRV_ATERM_BYTES as u64)
+    } else {
+        max_bytes
+    };
+    let payload_bytes = match read_framed_stream(stream, effective_max).await {
         Ok(b) => b,
         Err(err) => {
             write_stderr_error(stream, &err.to_string()).await?;
@@ -1749,36 +1939,176 @@ struct DrvRecursionState {
     visits: usize,
 }
 
-fn validate_derivation_outputs(drv: &Derivation) -> Result<(), NixWireError> {
-    if drv.outputs.is_empty() {
-        return Err(NixWireError::Build(
-            "derivation declares no outputs".to_string(),
-        ));
-    }
-    for (out_name, out_def) in &drv.outputs {
-        if !valid_output_name(out_name) {
+struct DrvModuloCache {
+    active: BTreeSet<String>,
+    memo: BTreeMap<String, [u8; 32]>,
+    visits: usize,
+}
+
+fn resolve_and_validate_drv_modulo<'a>(
+    state: &'a NixWorkerState,
+    drv_path: &'a str,
+    drv: &'a Derivation,
+    depth: usize,
+    cache: &'a mut DrvModuloCache,
+) -> Pin<Box<dyn Future<Output = Result<[u8; 32], NixWireError>> + Send + 'a>> {
+    Box::pin(async move {
+        if depth > MAX_DRV_RECURSION_DEPTH {
             return Err(NixWireError::Build(format!(
-                "invalid derivation output name `{out_name}`"
+                "derivation modulo hash recursion depth exceeds maximum ({MAX_DRV_RECURSION_DEPTH})"
             )));
         }
-        if !valid_store_path(&out_def.path) {
+        cache.visits = cache.visits.saturating_add(1);
+        if cache.visits > MAX_DRV_DAG_VISITS {
             return Err(NixWireError::Build(format!(
-                "invalid output store path `{}` for output `{out_name}`",
-                out_def.path
+                "derivation modulo hash DAG traversal exceeded maximum visits ({MAX_DRV_DAG_VISITS})"
             )));
         }
-        if out_def.is_fixed_output() {
-            let drv_name = drv.env.get("name").map(String::as_str).unwrap_or("");
-            let expected = make_fod_store_path(drv_name, &out_def.hash_algo, &out_def.hash)
-                .map_err(NixWireError::Build)?;
-            if out_def.path != expected {
+        if let Some(&cached) = cache.memo.get(drv_path) {
+            return Ok(cached);
+        }
+        if !cache.active.insert(drv_path.to_string()) {
+            return Err(NixWireError::Build(format!(
+                "cycle detected while verifying derivation outputs at `{drv_path}`"
+            )));
+        }
+
+        let res = async {
+            if drv.outputs.is_empty() {
+                return Err(NixWireError::Build(
+                    "derivation declares no outputs".to_string(),
+                ));
+            }
+            let drv_name = extract_drv_name(drv_path).map_err(NixWireError::Build)?;
+            if let Some(env_name) = drv.env.get("name")
+                && !env_name.is_empty()
+                && env_name != drv_name
+            {
                 return Err(NixWireError::Build(format!(
-                    "FOD output `{out_name}` path `{}` does not match deterministic Nix path `{expected}`",
-                    out_def.path
+                    "derivation env.name `{env_name}` does not match `.drv` name `{drv_name}`"
                 )));
             }
+
+            let mut any_fixed = false;
+            let mut any_non_fixed = false;
+            for (out_name, out_def) in &drv.outputs {
+                if !valid_output_name(out_name) {
+                    return Err(NixWireError::Build(format!(
+                        "invalid derivation output name `{out_name}`"
+                    )));
+                }
+                if !valid_store_path(&out_def.path) {
+                    return Err(NixWireError::Build(format!(
+                        "invalid output store path `{}` for output `{out_name}`",
+                        out_def.path
+                    )));
+                }
+                if let Some(env_out) = drv.env.get(out_name)
+                    && env_out != &out_def.path
+                {
+                    return Err(NixWireError::Build(format!(
+                        "derivation env `{out_name}` (`{env_out}`) does not match declared output path `{}`",
+                        out_def.path
+                    )));
+                }
+                if out_def.is_fixed_output() {
+                    any_fixed = true;
+                } else {
+                    if !out_def.hash_algo.is_empty() || !out_def.hash.is_empty() {
+                        return Err(NixWireError::Build(format!(
+                            "derivation output `{out_name}` has incomplete fixed-output hash declaration"
+                        )));
+                    }
+                    any_non_fixed = true;
+                }
+            }
+
+            if any_fixed {
+                if any_non_fixed || !drv.is_fod() {
+                    return Err(NixWireError::Build(
+                        "fixed-output derivation must declare exactly one fixed `out` output"
+                            .to_string(),
+                    ));
+                }
+                let out_def = drv.outputs.get("out").ok_or_else(|| {
+                    NixWireError::Build("FOD missing `out` output".to_string())
+                })?;
+                let effective_name = drv
+                    .env
+                    .get("name")
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(drv_name);
+                let expected = make_fod_store_path(effective_name, &out_def.hash_algo, &out_def.hash)
+                    .map_err(NixWireError::Build)?;
+                if out_def.path != expected {
+                    return Err(NixWireError::Build(format!(
+                        "FOD output `out` path `{}` does not match deterministic Nix path `{expected}`",
+                        out_def.path
+                    )));
+                }
+                return hash_derivation_modulo_resolved(drv, BTreeMap::new())
+                    .map_err(NixWireError::Build);
+            }
+
+            // Non-FOD derivation: resolve each `input_drv`'s `hashDerivationModulo`
+            // recursively from verified `drv_store` entries and verify every output's
+            // deterministic `makeStorePath("output:<name>", ...)` store path.
+            let mut modulo_input_drvs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (dep_path, dep_outs) in &drv.input_drvs {
+                let (resolved_dep_path, dep_drv) = resolve_derived_path(state, dep_path).await?;
+                let dep_hash = resolve_and_validate_drv_modulo(
+                    state,
+                    &resolved_dep_path,
+                    &dep_drv,
+                    depth + 1,
+                    cache,
+                )
+                .await?;
+                let dep_hex = hex::encode(dep_hash);
+                let entry = modulo_input_drvs.entry(dep_hex).or_default();
+                entry.extend(dep_outs.iter().cloned());
+                entry.sort();
+                entry.dedup();
+            }
+
+            let expected_paths =
+                compute_non_fod_output_paths(drv, drv_name, modulo_input_drvs.clone());
+            for (out_name, out_def) in &drv.outputs {
+                let expected = expected_paths.get(out_name).ok_or_else(|| {
+                    NixWireError::Build(format!("missing computed path for output `{out_name}`"))
+                })?;
+                if &out_def.path != expected {
+                    return Err(NixWireError::Build(format!(
+                        "output `{out_name}` path `{}` does not match deterministic Nix store path `{expected}`",
+                        out_def.path
+                    )));
+                }
+            }
+
+            hash_derivation_modulo_resolved(drv, modulo_input_drvs).map_err(NixWireError::Build)
         }
-    }
+        .await;
+
+        cache.active.remove(drv_path);
+        if let Ok(hash) = res {
+            cache.memo.insert(drv_path.to_string(), hash);
+        }
+        res
+    })
+}
+
+async fn validate_derivation_outputs(
+    state: &NixWorkerState,
+    drv_path: &str,
+    drv: &Derivation,
+) -> Result<(), NixWireError> {
+    let mut cache = DrvModuloCache {
+        active: BTreeSet::new(),
+        memo: BTreeMap::new(),
+        visits: 0,
+    };
+    let _ = resolve_and_validate_drv_modulo(state, drv_path, drv, 0, &mut cache).await?;
     Ok(())
 }
 
@@ -1888,7 +2218,7 @@ async fn execute_scoped_derivation_body(
     depth: usize,
     rec: &mut DrvRecursionState,
 ) -> Result<WireBuildResult, NixWireError> {
-    validate_derivation_outputs(&drv)?;
+    validate_derivation_outputs(state, drv_path, &drv).await?;
 
     // Realize transitive `input_drvs` in dependency order first so every
     // upstream output path is built, promoted, and present in `Scope(S)`
@@ -1947,14 +2277,16 @@ async fn execute_scoped_derivation_body(
     let (output_domain, parent_id, allow_fod_net, closure_roots) = {
         let scope = state.scope.read().await;
         scope.validate_input_closure(&inputs)?;
-        // FODs and empty-input derivations carry URLs/parameters originating
-        // inside the requesting sandbox, so their taint MUST be bounded to
-        // `scope.domain` (never downgraded to `"public"` when `inputs` is empty).
-        let taint = if inputs.is_empty() || drv.is_fod() {
+        // Always join `scope.domain` into `output_domain`: a `private/*`
+        // sandbox can choose arbitrary derivation args, env, and builder
+        // commands, so it must NEVER emit `"public"` outputs even when every
+        // `input_srcs` entry belongs to `"public"`.
+        let input_taint = if inputs.is_empty() || drv.is_fod() {
             scope.domain.clone()
         } else {
             scope.compute_output_taint(&inputs)?
         };
+        let taint = domain_join(&scope.domain, &input_taint)?;
         let mut roots: BTreeSet<String> = inputs.iter().cloned().collect();
         for out in drv.outputs.values() {
             if !out.path.is_empty() && scope.contains_path(&out.path) {
@@ -2119,6 +2451,169 @@ async fn execute_scoped_derivation_body(
     })
 }
 
+struct StreamedSingleFileNarHashes {
+    flat_sha256: [u8; 32],
+    flat_sha512: [u8; 64],
+    flat_blake3: [u8; 32],
+    nar_sha256: [u8; 32],
+    nar_blake3: [u8; 32],
+    nar_size: u64,
+}
+
+fn update_nar_str(sha: &mut Sha256, b3: &mut blake3::Hasher, nar_size: &mut u64, s: &[u8]) {
+    const ZERO_PAD: [u8; 8] = [0u8; 8];
+    let len = s.len() as u64;
+    let len_le = len.to_le_bytes();
+    sha.update(len_le);
+    b3.update(&len_le);
+    sha.update(s);
+    b3.update(s);
+    let pad = usize::try_from((8 - (len % 8)) % 8).unwrap_or(0);
+    if pad > 0 {
+        sha.update(&ZERO_PAD[..pad]);
+        b3.update(&ZERO_PAD[..pad]);
+    }
+    *nar_size = nar_size
+        .saturating_add(8)
+        .saturating_add(len)
+        .saturating_add(pad as u64);
+}
+
+fn stream_hash_single_file_nar(
+    file: &mut std::fs::File,
+    expected_size: u64,
+    executable: bool,
+) -> std::io::Result<StreamedSingleFileNarHashes> {
+    const ZERO_PAD: [u8; 8] = [0u8; 8];
+
+    let mut flat_sha256 = Sha256::new();
+    let mut flat_sha512 = Sha512::new();
+    let mut flat_blake3 = blake3::Hasher::new();
+    let mut nar_sha256 = Sha256::new();
+    let mut nar_blake3 = blake3::Hasher::new();
+    let mut nar_size = 0u64;
+
+    update_nar_str(
+        &mut nar_sha256,
+        &mut nar_blake3,
+        &mut nar_size,
+        b"nix-archive-1",
+    );
+    update_nar_str(&mut nar_sha256, &mut nar_blake3, &mut nar_size, b"(");
+    update_nar_str(&mut nar_sha256, &mut nar_blake3, &mut nar_size, b"type");
+    update_nar_str(&mut nar_sha256, &mut nar_blake3, &mut nar_size, b"regular");
+    if executable {
+        update_nar_str(
+            &mut nar_sha256,
+            &mut nar_blake3,
+            &mut nar_size,
+            b"executable",
+        );
+        update_nar_str(&mut nar_sha256, &mut nar_blake3, &mut nar_size, b"");
+    }
+    update_nar_str(&mut nar_sha256, &mut nar_blake3, &mut nar_size, b"contents");
+    let size_le = expected_size.to_le_bytes();
+    nar_sha256.update(size_le);
+    nar_blake3.update(&size_le);
+    nar_size = nar_size.saturating_add(8);
+
+    let mut buf = vec![0u8; FETCH_FD_STREAM_CHUNK_BYTES];
+    let mut total_read = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > expected_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("fetched FD exceeded declared size {expected_size}"),
+            ));
+        }
+        flat_sha256.update(chunk);
+        flat_sha512.update(chunk);
+        flat_blake3.update(chunk);
+        nar_sha256.update(chunk);
+        nar_blake3.update(chunk);
+        nar_size = nar_size.saturating_add(n as u64);
+    }
+    if total_read != expected_size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("fetched FD size mismatch: expected {expected_size}, read {total_read}"),
+        ));
+    }
+
+    let pad = usize::try_from((8 - (expected_size % 8)) % 8).unwrap_or(0);
+    if pad > 0 {
+        nar_sha256.update(&ZERO_PAD[..pad]);
+        nar_blake3.update(&ZERO_PAD[..pad]);
+        nar_size = nar_size.saturating_add(pad as u64);
+    }
+    update_nar_str(&mut nar_sha256, &mut nar_blake3, &mut nar_size, b")");
+
+    Ok(StreamedSingleFileNarHashes {
+        flat_sha256: flat_sha256.finalize().into(),
+        flat_sha512: flat_sha512.finalize().into(),
+        flat_blake3: *flat_blake3.finalize().as_bytes(),
+        nar_sha256: nar_sha256.finalize().into(),
+        nar_blake3: *nar_blake3.finalize().as_bytes(),
+        nar_size,
+    })
+}
+
+fn verify_streamed_flat_fod_hash(
+    hashes: &StreamedSingleFileNarHashes,
+    hash_algo: &str,
+    expected_hash: &str,
+) -> Result<(), String> {
+    match hash_algo {
+        "sha256" => {
+            let expected =
+                parse_expected_digest("sha256", expected_hash).map_err(|e| e.to_string())?;
+            if hashes.flat_sha256 != expected {
+                return Err(format!(
+                    "FOD hash mismatch for `sha256`: expected `{}`, got `{}`",
+                    hex::encode(expected),
+                    hex::encode(hashes.flat_sha256)
+                ));
+            }
+            Ok(())
+        }
+        "blake3" => {
+            let expected =
+                parse_expected_digest("blake3", expected_hash).map_err(|e| e.to_string())?;
+            if hashes.flat_blake3 != expected {
+                return Err(format!(
+                    "FOD hash mismatch for `blake3`: expected `{}`, got `{}`",
+                    hex::encode(expected),
+                    hex::encode(hashes.flat_blake3)
+                ));
+            }
+            Ok(())
+        }
+        "sha512" => {
+            let expected =
+                aos_net_proxy::parse_expected_digest(FetchHashAlg::Sha512, expected_hash)
+                    .map_err(|e| format!("invalid sha512 FOD digest `{expected_hash}`: {e}"))?;
+            let aos_net_proxy::FetchDigest::Sha512(exp_bytes) = expected else {
+                return Err("unexpected digest variant for sha512".to_string());
+            };
+            if hashes.flat_sha512 != exp_bytes {
+                return Err(format!(
+                    "FOD hash mismatch for `sha512`: expected `{}`, got `{}`",
+                    hex::encode(exp_bytes),
+                    hex::encode(hashes.flat_sha512)
+                ));
+            }
+            Ok(())
+        }
+        other => Err(format!("unsupported flat FOD hash algorithm `{other}`")),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_builtin_fetchurl(
     state: &NixWorkerState,
@@ -2190,8 +2685,16 @@ async fn execute_builtin_fetchurl(
         allow_fetch_network: allow_fod_net,
     };
 
+    // Gate all live `builtin:fetchurl` proxy requests behind the bounded fetch semaphore.
+    let fetch_permit = state
+        .fetch_semaphore
+        .acquire()
+        .await
+        .map_err(|_| NixWireError::Build("fetch semaphore closed".to_string()))?;
+
     if !is_recursive {
-        // Stage 1 only (flat FOD): zero ephemeral worker spawned!
+        // Stage 1 only (flat FOD): zero ephemeral worker spawned and zero
+        // full-blob RAM buffering!
         let reply = match proxy
             .fetch_fd(
                 &ctx,
@@ -2205,48 +2708,58 @@ async fn execute_builtin_fetchurl(
             Ok(r) => r,
             Err(err) => return Ok(fail(format!("aos-net-proxy fetch failed: {err}"))),
         };
-
-        let raw_bytes = tokio::task::spawn_blocking(move || {
-            let mut file = std::fs::File::from(reply.fd);
-            let mut buf = Vec::with_capacity(usize::try_from(reply.size).unwrap_or(0));
-            file.read_to_end(&mut buf)?;
-            Ok::<Vec<u8>, std::io::Error>(buf)
-        })
-        .await
-        .map_err(|err| NixWireError::Build(format!("join read fetch FD: {err}")))??;
+        drop(fetch_permit);
 
         let executable = drv.env.get("executable").is_some_and(|v| v == "1");
-        let lit = Lit::File {
-            executable,
-            contents: raw_bytes.clone(),
+        let publisher = state.publisher.clone();
+        let dom_owned = output_domain.to_string();
+        let out_path_owned = out_def.path.clone();
+        let hash_algo_owned = out_def.hash_algo.clone();
+        let hash_owned = out_def.hash.clone();
+        let reply_size = reply.size;
+
+        let streamed_res = tokio::task::spawn_blocking(
+            move || -> Result<Result<StreamedSingleFileNarHashes, String>, NixWireError> {
+                let mut file = std::fs::File::from(reply.fd);
+                let hashes = stream_hash_single_file_nar(&mut file, reply_size, executable)?;
+                if let Err(err) =
+                    verify_streamed_flat_fod_hash(&hashes, &hash_algo_owned, &hash_owned)
+                {
+                    return Ok(Err(format!("FOD verification failed: {err}")));
+                }
+                if let Some(pub_ref) = publisher {
+                    file.seek(SeekFrom::Start(0))?;
+                    pub_ref
+                        .publish_file_from_fd(
+                            &dom_owned,
+                            &out_path_owned,
+                            &mut file,
+                            reply_size,
+                            executable,
+                            hashes.nar_sha256,
+                            &[],
+                        )
+                        .map_err(NixWireError::Build)?;
+                }
+                Ok(Ok(hashes))
+            },
+        )
+        .await
+        .map_err(|err| NixWireError::Build(format!("join stream fetch FD: {err}")))??;
+
+        let hashes = match streamed_res {
+            Ok(h) => h,
+            Err(msg) => return Ok(fail(msg)),
         };
-        let nar_bytes = serialize_canonical_nar(&lit)
-            .map_err(|err| NixWireError::Build(format!("serialize fetched NAR: {err}")))?;
-        if let Err(err) = verify_fod_hash(
-            &nar_bytes,
-            Some(&raw_bytes),
-            &out_def.hash_algo,
-            &out_def.hash,
-        ) {
-            return Ok(fail(format!("FOD verification failed: {err}")));
-        }
 
-        if let Some(publisher) = &state.publisher {
-            publisher
-                .publish_file(output_domain, &out_def.path, &raw_bytes, &[])
-                .map_err(NixWireError::Build)?;
-        }
-
-        let nar_hash_sha256: [u8; 32] = Sha256::digest(&nar_bytes).into();
-        let content_digest: [u8; 32] = *blake3::hash(&nar_bytes).as_bytes();
         let entry = SessionStoreEntry {
             store_path: out_def.path.clone(),
-            nar_hash_sha256,
-            nar_size: nar_bytes.len() as u64,
+            nar_hash_sha256: hashes.nar_sha256,
+            nar_size: hashes.nar_size,
             references: Vec::new(),
             deriver: Some(drv_path.to_string()),
             domain: output_domain.to_string(),
-            content_digest,
+            content_digest: hashes.nar_blake3,
             ca: Some(format!("fixed:{}:{}", out_def.hash_algo, out_def.hash)),
         };
 
@@ -2290,6 +2803,7 @@ async fn execute_builtin_fetchurl(
             )));
         }
     };
+    drop(fetch_permit);
 
     let offline = offline_network();
     let planned_spec = plan_ephemeral_build_spec_attenuated(
@@ -2416,6 +2930,75 @@ async fn handle_build_paths<S: AsyncRead + AsyncWrite + Unpin>(
     write_u64(stream, 1).await
 }
 
+async fn verify_inline_matches_registered(
+    state: &NixWorkerState,
+    drv_path: &str,
+    inline_drv: &Derivation,
+) -> Result<Derivation, String> {
+    if !state.scope.read().await.contains_path(drv_path) {
+        return Err(format!(
+            "inline BuildDerivation path `{drv_path}` is not in sandbox scope"
+        ));
+    }
+    let aterm = state
+        .drv_store
+        .read()
+        .await
+        .get(drv_path)
+        .cloned()
+        .ok_or_else(|| {
+            format!("inline BuildDerivation `{drv_path}` is not registered in session drv_store")
+        })?;
+    let registered = Derivation::parse(&aterm)
+        .map_err(|e| format!("parse registered derivation `{drv_path}`: {e}"))?;
+
+    if inline_drv.outputs != registered.outputs
+        || inline_drv.platform != registered.platform
+        || inline_drv.builder != registered.builder
+        || inline_drv.args != registered.args
+        || inline_drv.env != registered.env
+    {
+        return Err(format!(
+            "inline BuildDerivation `{drv_path}` diverges from registered `.drv` ATerm"
+        ));
+    }
+
+    let inline_srcs: BTreeSet<&str> = inline_drv.input_srcs.iter().map(String::as_str).collect();
+    let reg_srcs: BTreeSet<&str> = registered.input_srcs.iter().map(String::as_str).collect();
+    if inline_srcs != reg_srcs {
+        if registered.input_drvs.is_empty() {
+            return Err(format!(
+                "inline BuildDerivation `{drv_path}` input_srcs diverge from registered `.drv` ATerm"
+            ));
+        }
+        // Nix's `BasicDerivation` omits `input_drvs` and may fold their
+        // declared output paths into `input_srcs`; verify exact match.
+        let drvs = state.drv_store.read().await;
+        let mut resolved_srcs: BTreeSet<String> = registered.input_srcs.iter().cloned().collect();
+        for (dep_path, dep_outs) in &registered.input_drvs {
+            let dep_aterm = drvs.get(dep_path).ok_or_else(|| {
+                format!("dependency derivation `{dep_path}` not registered in session drv_store")
+            })?;
+            let dep_drv = Derivation::parse(dep_aterm)
+                .map_err(|e| format!("parse dependency derivation `{dep_path}`: {e}"))?;
+            for out_name in dep_outs {
+                let out = dep_drv.outputs.get(out_name).ok_or_else(|| {
+                    format!("dependency `{dep_path}` missing declared output `{out_name}`")
+                })?;
+                resolved_srcs.insert(out.path.clone());
+            }
+        }
+        let inline_owned: BTreeSet<String> = inline_drv.input_srcs.iter().cloned().collect();
+        if inline_owned != resolved_srcs {
+            return Err(format!(
+                "inline BuildDerivation `{drv_path}` input_srcs diverge from registered `.drv` ATerm"
+            ));
+        }
+    }
+
+    Ok(registered)
+}
+
 async fn handle_build_derivation<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     state: &NixWorkerState,
@@ -2503,7 +3086,7 @@ async fn handle_build_derivation<S: AsyncRead + AsyncWrite + Unpin>(
             built_outputs: BTreeMap::new(),
         }
     } else {
-        let drv = Derivation {
+        let inline_drv = Derivation {
             outputs,
             input_drvs: BTreeMap::new(),
             input_srcs,
@@ -2513,26 +3096,39 @@ async fn handle_build_derivation<S: AsyncRead + AsyncWrite + Unpin>(
             env,
         };
 
-        match execute_scoped_derivation(state, &drv_path, drv).await {
-            Ok(res) => res,
-            Err(NixWireError::Scope(err)) => WireBuildResult {
+        match verify_inline_matches_registered(state, &drv_path, &inline_drv).await {
+            Err(err_msg) => WireBuildResult {
                 status: BuildStatus::InputRejected,
-                error_msg: err.to_string(),
+                error_msg: err_msg,
                 times_built: 0,
                 is_non_deterministic: false,
                 start_time: 0,
                 stop_time: 0,
                 built_outputs: BTreeMap::new(),
             },
-            Err(err) => WireBuildResult {
-                status: BuildStatus::PermanentFailure,
-                error_msg: err.to_string(),
-                times_built: 0,
-                is_non_deterministic: false,
-                start_time: 0,
-                stop_time: 0,
-                built_outputs: BTreeMap::new(),
-            },
+            Ok(registered_drv) => {
+                match execute_scoped_derivation(state, &drv_path, registered_drv).await {
+                    Ok(res) => res,
+                    Err(NixWireError::Scope(err)) => WireBuildResult {
+                        status: BuildStatus::InputRejected,
+                        error_msg: err.to_string(),
+                        times_built: 0,
+                        is_non_deterministic: false,
+                        start_time: 0,
+                        stop_time: 0,
+                        built_outputs: BTreeMap::new(),
+                    },
+                    Err(err) => WireBuildResult {
+                        status: BuildStatus::PermanentFailure,
+                        error_msg: err.to_string(),
+                        times_built: 0,
+                        is_non_deterministic: false,
+                        start_time: 0,
+                        stop_time: 0,
+                        built_outputs: BTreeMap::new(),
+                    },
+                }
+            }
         }
     };
 
@@ -3087,6 +3683,23 @@ mod tests {
         }
     }
 
+    fn finalize_non_fod_drv(
+        mut drv: Derivation,
+        drv_name: &str,
+        modulo_input_drvs: BTreeMap<String, Vec<String>>,
+    ) -> Derivation {
+        let expected = compute_non_fod_output_paths(&drv, drv_name, modulo_input_drvs);
+        for (out_name, path) in expected {
+            if let Some(out) = drv.outputs.get_mut(&out_name) {
+                out.path = path.clone();
+            }
+            if drv.env.contains_key(&out_name) {
+                drv.env.insert(out_name, path);
+            }
+        }
+        drv
+    }
+
     #[tokio::test]
     async fn live_unix_socket_nix_wire_roundtrip_and_isolation() {
         let tmp = TempDir::new().unwrap();
@@ -3094,7 +3707,6 @@ mod tests {
 
         let dep_path = "/nix/store/11111111111111111111111111111111-glibc-2.40";
         let secret_outside = "/nix/store/99999999999999999999999999999999-host-secret";
-        let out_path = "/nix/store/22222222222222222222222222222222-built-app-1.0";
 
         let mut scope = BuildScope::new(Some(12), "private/team-a", "ci-main").unwrap();
         scope.insert_closure_path(dep_path, "public").unwrap();
@@ -3140,20 +3752,25 @@ mod tests {
         outputs.insert(
             "out".to_string(),
             DrvOutput {
-                path: out_path.to_string(),
+                path: String::new(),
                 hash_algo: String::new(),
                 hash: String::new(),
             },
         );
-        let drv = Derivation {
-            outputs,
-            input_drvs: BTreeMap::new(),
-            input_srcs: vec![dep_path.to_string()],
-            platform: "x86_64-linux".to_string(),
-            builder: "/bin/sh".to_string(),
-            args: Vec::new(),
-            env: BTreeMap::from([("name".to_string(), "built-app-1.0".to_string())]),
-        };
+        let drv = finalize_non_fod_drv(
+            Derivation {
+                outputs,
+                input_drvs: BTreeMap::new(),
+                input_srcs: vec![dep_path.to_string()],
+                platform: "x86_64-linux".to_string(),
+                builder: "/bin/sh".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::from([("name".to_string(), "built-app-1.0".to_string())]),
+            },
+            "built-app-1.0",
+            BTreeMap::new(),
+        );
+        let out_path = drv.outputs["out"].path.clone();
         let drv_path = client
             .add_text_to_store(
                 "built-app-1.0.drv",
@@ -3184,7 +3801,7 @@ mod tests {
         assert_eq!(build_res[0].1.status, BuildStatus::Built);
         assert_eq!(
             build_res[0].1.built_outputs.get("out").map(String::as_str),
-            Some(out_path)
+            Some(out_path.as_str())
         );
         assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
 
@@ -3195,13 +3812,13 @@ mod tests {
         assert!(planned.network.is_offline());
 
         // Built output is now valid in scope and tainted with `private/team-a` (from drv_path).
-        assert!(client.is_valid_path(out_path).await.unwrap());
+        assert!(client.is_valid_path(&out_path).await.unwrap());
         assert_eq!(
             state
                 .scope
                 .read()
                 .await
-                .query_path_info(out_path)
+                .query_path_info(&out_path)
                 .unwrap()
                 .domain,
             "private/team-a"
@@ -3263,7 +3880,28 @@ mod tests {
     async fn build_paths_serves_scoped_catalog_hit_without_spawning_executor() {
         let tmp = TempDir::new().unwrap();
         let sock_path = tmp.path().join("nix-cache-hit.sock");
-        let out_path = "/nix/store/55555555555555555555555555555555-cached-pkg-1.0";
+
+        let drv = finalize_non_fod_drv(
+            Derivation {
+                outputs: BTreeMap::from([(
+                    "out".to_string(),
+                    DrvOutput {
+                        path: String::new(),
+                        hash_algo: String::new(),
+                        hash: String::new(),
+                    },
+                )]),
+                input_drvs: BTreeMap::new(),
+                input_srcs: Vec::new(),
+                platform: "x86_64-linux".to_string(),
+                builder: "/bin/sh".to_string(),
+                args: Vec::new(),
+                env: BTreeMap::from([("name".to_string(), "cached-pkg-1.0".to_string())]),
+            },
+            "cached-pkg-1.0",
+            BTreeMap::new(),
+        );
+        let out_path = drv.outputs["out"].path.clone();
 
         let scope = BuildScope::new(Some(5), "public", "ci-main").unwrap();
         let exec = Arc::new(RecordingExecutor::new());
@@ -3279,7 +3917,7 @@ mod tests {
         });
         state
             .insert_catalog_entry(SessionStoreEntry {
-                store_path: out_path.to_string(),
+                store_path: out_path.clone(),
                 nar_hash_sha256: Sha256::digest(&cached_nar).into(),
                 nar_size: cached_nar.len() as u64,
                 references: Vec::new(),
@@ -3299,22 +3937,6 @@ mod tests {
         let stream = UnixStream::connect(&sock_path).await.unwrap();
         let mut client = NixWireClient::handshake(stream).await.unwrap();
 
-        let drv = Derivation {
-            outputs: BTreeMap::from([(
-                "out".to_string(),
-                DrvOutput {
-                    path: out_path.to_string(),
-                    hash_algo: String::new(),
-                    hash: String::new(),
-                },
-            )]),
-            input_drvs: BTreeMap::new(),
-            input_srcs: Vec::new(),
-            platform: "x86_64-linux".to_string(),
-            builder: "/bin/sh".to_string(),
-            args: Vec::new(),
-            env: BTreeMap::from([("name".to_string(), "cached-pkg-1.0".to_string())]),
-        };
         let drv_path = client
             .add_text_to_store("cached-pkg-1.0.drv", drv.to_aterm().as_bytes(), &[])
             .await
@@ -3326,7 +3948,7 @@ mod tests {
             .unwrap();
         assert_eq!(results[0].1.status, BuildStatus::Substituted);
         assert_eq!(exec.calls.load(Ordering::SeqCst), 0);
-        assert!(client.is_valid_path(out_path).await.unwrap());
+        assert!(client.is_valid_path(&out_path).await.unwrap());
 
         let _ = tx.send(true);
         drop(client);
@@ -3514,15 +4136,19 @@ mod tests {
             .unwrap();
         assert!(!mock_fetch.seen.lock().await[1].3);
 
-        // Forged FOD output path MUST be rejected fail-closed (C7).
+        // Forged FOD output path MUST be rejected fail-closed even when registered (C7).
         let mut forged = drv;
         forged.outputs.get_mut("out").unwrap().path =
             "/nix/store/66666666666666666666666666666666-forged.tar.gz".to_string();
+        forged
+            .env
+            .insert("name".to_string(), "forged.tar.gz".to_string());
+        let forged_drv_path = client
+            .add_text_to_store("forged.tar.gz.drv", forged.to_aterm().as_bytes(), &[])
+            .await
+            .unwrap();
         let forged_res = client
-            .build_derivation(
-                "/nix/store/77777777777777777777777777777777-forged.drv",
-                &forged,
-            )
+            .build_derivation(&forged_drv_path, &forged)
             .await
             .unwrap();
         assert_eq!(forged_res.status, BuildStatus::PermanentFailure);
@@ -3571,7 +4197,7 @@ mod tests {
             outputs: BTreeMap::from([(
                 "out".to_string(),
                 DrvOutput {
-                    path: "/nix/store/33333333333333333333333333333333-out-1.0".to_string(),
+                    path: String::new(),
                     hash_algo: String::new(),
                     hash: String::new(),
                 },
@@ -3587,11 +4213,13 @@ mod tests {
         // 1. Out-of-scope `/nix/store/...` builder MUST be rejected (C3).
         let mut bad_store_builder = base_drv.clone();
         bad_store_builder.builder = format!("{outside_builder}/bin/bash");
+        let bad_store_builder = finalize_non_fod_drv(bad_store_builder, "b1", BTreeMap::new());
+        let b1_path = client
+            .add_text_to_store("b1.drv", bad_store_builder.to_aterm().as_bytes(), &[])
+            .await
+            .unwrap();
         let res = client
-            .build_derivation(
-                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-b1.drv",
-                &bad_store_builder,
-            )
+            .build_derivation(&b1_path, &bad_store_builder)
             .await
             .unwrap();
         assert_eq!(res.status, BuildStatus::InputRejected);
@@ -3599,11 +4227,13 @@ mod tests {
         // 2. Non-allowlisted host builder MUST be rejected (C3).
         let mut bad_host_builder = base_drv.clone();
         bad_host_builder.builder = "/usr/bin/python3".to_string();
+        let bad_host_builder = finalize_non_fod_drv(bad_host_builder, "b2", BTreeMap::new());
+        let b2_path = client
+            .add_text_to_store("b2.drv", bad_host_builder.to_aterm().as_bytes(), &[])
+            .await
+            .unwrap();
         let res = client
-            .build_derivation(
-                "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b2.drv",
-                &bad_host_builder,
-            )
+            .build_derivation(&b2_path, &bad_host_builder)
             .await
             .unwrap();
         assert_eq!(res.status, BuildStatus::InputRejected);
@@ -3631,11 +4261,12 @@ mod tests {
         // 4. Empty outputs MUST be rejected (M10).
         let mut empty_outs = base_drv.clone();
         empty_outs.outputs.clear();
+        let b4_path = client
+            .add_text_to_store("b4.drv", empty_outs.to_aterm().as_bytes(), &[])
+            .await
+            .unwrap();
         let res = client
-            .build_derivation(
-                "/nix/store/dddddddddddddddddddddddddddddddd-b4.drv",
-                &empty_outs,
-            )
+            .build_derivation(&b4_path, &empty_outs)
             .await
             .unwrap();
         assert_eq!(res.status, BuildStatus::PermanentFailure);
@@ -3643,20 +4274,20 @@ mod tests {
         // 5. Private `/nix/store/...` builder succeeds and taints output with `private/team-a` (C3).
         let mut priv_drv = base_drv;
         priv_drv.builder = format!("{private_builder}/bin/bash");
-        let res = client
-            .build_derivation(
-                "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-b5.drv",
-                &priv_drv,
-            )
+        let priv_drv = finalize_non_fod_drv(priv_drv, "b5", BTreeMap::new());
+        let priv_out = priv_drv.outputs["out"].path.clone();
+        let b5_path = client
+            .add_text_to_store("b5.drv", priv_drv.to_aterm().as_bytes(), &[])
             .await
             .unwrap();
+        let res = client.build_derivation(&b5_path, &priv_drv).await.unwrap();
         assert_eq!(res.status, BuildStatus::Built);
         assert_eq!(
             state
                 .scope
                 .read()
                 .await
-                .query_path_info("/nix/store/33333333333333333333333333333333-out-1.0")
+                .query_path_info(&priv_out)
                 .unwrap()
                 .domain,
             "private/team-a"
@@ -3751,5 +4382,288 @@ mod tests {
         );
         let _ = utx.send(true);
         uid_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_fod_output_path_verification_blocks_spoofing_and_unregistered_inline_builds() {
+        let tmp = TempDir::new().unwrap();
+        let sock_path = tmp.path().join("nix-non-fod-verify.sock");
+
+        let public_src = "/nix/store/11111111111111111111111111111111-public-src";
+        let mut scope = BuildScope::new(Some(42), "private/acme", "ci-main").unwrap();
+        scope.insert_closure_path(public_src, "public").unwrap();
+
+        let exec = Arc::new(RecordingExecutor::new());
+        let state = Arc::new(NixWorkerState::new(
+            scope,
+            crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+            exec.clone(),
+        ));
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let server_task = tokio::spawn({
+            let st = Arc::clone(&state);
+            async move { serve_nix_worker_socket(listener, st, rx).await }
+        });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let mut client = NixWireClient::handshake(stream).await.unwrap();
+
+        // 1. Valid chained non-FOD derivations (`lib` -> `app` with `out` + `dev`) pass
+        //    deterministic `hashDerivationModulo` + `makeStorePath("output:<name>", ...)` checks.
+        let lib_drv = finalize_non_fod_drv(
+            Derivation {
+                outputs: BTreeMap::from([(
+                    "out".to_string(),
+                    DrvOutput {
+                        path: String::new(),
+                        hash_algo: String::new(),
+                        hash: String::new(),
+                    },
+                )]),
+                input_drvs: BTreeMap::new(),
+                input_srcs: vec![public_src.to_string()],
+                platform: "x86_64-linux".to_string(),
+                builder: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo lib > $out".to_string()],
+                env: BTreeMap::from([
+                    ("name".to_string(), "mylib-1.0".to_string()),
+                    ("out".to_string(), String::new()),
+                ]),
+            },
+            "mylib-1.0",
+            BTreeMap::new(),
+        );
+        let lib_drv_path = client
+            .add_text_to_store(
+                "mylib-1.0.drv",
+                lib_drv.to_aterm().as_bytes(),
+                &[public_src.to_string()],
+            )
+            .await
+            .unwrap();
+        let lib_modulo = hash_derivation_modulo_resolved(&lib_drv, BTreeMap::new()).unwrap();
+
+        let app_drv = finalize_non_fod_drv(
+            Derivation {
+                outputs: BTreeMap::from([
+                    (
+                        "out".to_string(),
+                        DrvOutput {
+                            path: String::new(),
+                            hash_algo: String::new(),
+                            hash: String::new(),
+                        },
+                    ),
+                    (
+                        "dev".to_string(),
+                        DrvOutput {
+                            path: String::new(),
+                            hash_algo: String::new(),
+                            hash: String::new(),
+                        },
+                    ),
+                ]),
+                input_drvs: BTreeMap::from([(lib_drv_path.clone(), vec!["out".to_string()])]),
+                input_srcs: vec![public_src.to_string()],
+                platform: "x86_64-linux".to_string(),
+                builder: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo app > $out".to_string()],
+                env: BTreeMap::from([
+                    ("name".to_string(), "myapp-2.0".to_string()),
+                    ("out".to_string(), String::new()),
+                    ("dev".to_string(), String::new()),
+                ]),
+            },
+            "myapp-2.0",
+            BTreeMap::from([(hex::encode(lib_modulo), vec!["out".to_string()])]),
+        );
+        let app_drv_path = client
+            .add_text_to_store(
+                "myapp-2.0.drv",
+                app_drv.to_aterm().as_bytes(),
+                &[lib_drv_path.clone(), public_src.to_string()],
+            )
+            .await
+            .unwrap();
+
+        let res = client
+            .build_paths_with_results(&[format!("{app_drv_path}!out")])
+            .await
+            .unwrap();
+        assert_eq!(res[0].1.status, BuildStatus::Built);
+        assert_eq!(
+            res[0].1.built_outputs.get("out"),
+            Some(&app_drv.outputs["out"].path)
+        );
+        assert_eq!(
+            res[0].1.built_outputs.get("dev"),
+            Some(&app_drv.outputs["dev"].path)
+        );
+
+        // 2. Spoofed non-FOD output store path MUST be rejected even when registered.
+        let mut spoofed = lib_drv.clone();
+        spoofed.outputs.get_mut("out").unwrap().path =
+            "/nix/store/22222222222222222222222222222222-mylib-1.0".to_string();
+        spoofed.env.insert(
+            "out".to_string(),
+            "/nix/store/22222222222222222222222222222222-mylib-1.0".to_string(),
+        );
+        let spoofed_drv_path = client
+            .add_text_to_store(
+                "mylib-1.0.drv",
+                spoofed.to_aterm().as_bytes(),
+                &[public_src.to_string()],
+            )
+            .await
+            .unwrap();
+        let spoofed_res = client
+            .build_paths_with_results(&[format!("{spoofed_drv_path}!out")])
+            .await
+            .unwrap();
+        assert_eq!(spoofed_res[0].1.status, BuildStatus::PermanentFailure);
+        assert!(
+            spoofed_res[0]
+                .1
+                .error_msg
+                .contains("deterministic Nix store path"),
+            "unexpected error: {}",
+            spoofed_res[0].1.error_msg
+        );
+
+        // 3. Unregistered inline BuildDerivation (opcode 36) MUST be rejected.
+        let unreg_res = client
+            .build_derivation(
+                "/nix/store/88888888888888888888888888888888-unregistered.drv",
+                &lib_drv,
+            )
+            .await
+            .unwrap();
+        assert_eq!(unreg_res.status, BuildStatus::InputRejected);
+
+        // 4. Inline BuildDerivation whose fields diverge from registered `.drv` ATerm MUST be rejected.
+        let mut tampered = lib_drv.clone();
+        tampered.args = vec!["-c".to_string(), "evil".to_string()];
+        let tampered_res = client
+            .build_derivation(&lib_drv_path, &tampered)
+            .await
+            .unwrap();
+        assert_eq!(tampered_res.status, BuildStatus::InputRejected);
+        assert!(tampered_res.error_msg.contains("diverges from registered"));
+
+        // 5. Private scope (`private/acme`) with ONLY `"public"` inputs and `"public"` `.drv`
+        //    MUST still produce a `"private/acme"` output domain (no taint laundering).
+        let public_only_drv = finalize_non_fod_drv(
+            Derivation {
+                outputs: BTreeMap::from([(
+                    "out".to_string(),
+                    DrvOutput {
+                        path: String::new(),
+                        hash_algo: String::new(),
+                        hash: String::new(),
+                    },
+                )]),
+                input_drvs: BTreeMap::new(),
+                input_srcs: vec![public_src.to_string()],
+                platform: "x86_64-linux".to_string(),
+                builder: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo taint-check > $out".to_string()],
+                env: BTreeMap::from([("name".to_string(), "taint-check-1.0".to_string())]),
+            },
+            "taint-check-1.0",
+            BTreeMap::new(),
+        );
+        let public_only_out = public_only_drv.outputs["out"].path.clone();
+        let public_drv_path = make_text_store_path(
+            "taint-check-1.0.drv",
+            public_only_drv.to_aterm().as_bytes(),
+            &[public_src.to_string()],
+        );
+        // Simulate a `.drv` already present in the closure under domain `"public"`.
+        state
+            .scope
+            .write()
+            .await
+            .insert_closure_path(&public_drv_path, "public")
+            .unwrap();
+        state
+            .insert_drv_text(&public_drv_path, public_only_drv.to_aterm())
+            .await;
+
+        let inline_res = client
+            .build_derivation(&public_drv_path, &public_only_drv)
+            .await
+            .unwrap();
+        assert_eq!(inline_res.status, BuildStatus::Built);
+        assert_eq!(
+            state
+                .scope
+                .read()
+                .await
+                .query_path_info(&public_only_out)
+                .unwrap()
+                .domain,
+            "private/acme",
+            "private/acme scope with public inputs must never emit a public output"
+        );
+
+        let _ = tx.send(true);
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn stream_hash_single_file_nar_matches_canonical_encoder() {
+        let cases: &[(&[u8], bool)] = &[
+            (b"", false),
+            (b"", true),
+            (b"12345678", false),
+            (b"hello, world!", false),
+            (b"#!/bin/sh\necho hi\n", true),
+        ];
+        for &(payload, executable) in cases {
+            let mut tmp = tempfile::tempfile().unwrap();
+            std::io::Write::write_all(&mut tmp, payload).unwrap();
+            std::io::Seek::seek(&mut tmp, std::io::SeekFrom::Start(0)).unwrap();
+
+            let streamed =
+                stream_hash_single_file_nar(&mut tmp, payload.len() as u64, executable).unwrap();
+            let canonical_nar = terrane_nar::encode(&Lit::File {
+                executable,
+                contents: payload.to_vec(),
+            });
+            let expected_nar_sha256: [u8; 32] = Sha256::digest(&canonical_nar).into();
+            let expected_nar_blake3: [u8; 32] = *blake3::hash(&canonical_nar).as_bytes();
+
+            assert_eq!(streamed.nar_size, canonical_nar.len() as u64);
+            assert_eq!(streamed.nar_sha256, expected_nar_sha256);
+            assert_eq!(streamed.nar_blake3, expected_nar_blake3);
+            assert_eq!(
+                streamed.flat_sha256,
+                <[u8; 32]>::from(Sha256::digest(payload))
+            );
+            assert_eq!(streamed.flat_blake3, *blake3::hash(payload).as_bytes());
+        }
+
+        // Also exercise multi-chunk (> FETCH_FD_STREAM_CHUNK_BYTES) streaming.
+        let large = vec![0xA5u8; FETCH_FD_STREAM_CHUNK_BYTES + 137];
+        let mut tmp = tempfile::tempfile().unwrap();
+        std::io::Write::write_all(&mut tmp, &large).unwrap();
+        std::io::Seek::seek(&mut tmp, std::io::SeekFrom::Start(0)).unwrap();
+        let streamed = stream_hash_single_file_nar(&mut tmp, large.len() as u64, false).unwrap();
+        let canonical_nar = terrane_nar::encode(&Lit::File {
+            executable: false,
+            contents: large,
+        });
+        assert_eq!(streamed.nar_size, canonical_nar.len() as u64);
+        assert_eq!(
+            streamed.nar_sha256,
+            <[u8; 32]>::from(Sha256::digest(&canonical_nar))
+        );
+        assert_eq!(
+            streamed.nar_blake3,
+            *blake3::hash(&canonical_nar).as_bytes()
+        );
     }
 }

@@ -73,10 +73,19 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// swapless-host OOM when a malicious builder emits unbounded log output.
 pub const MAX_WORKER_LOG_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Default maximum total bytes retained under `.broker-store/` across all
+/// domain subdirectories (`4 GiB`).
+pub const DEFAULT_BROKER_STORE_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default maximum store entries retained under `.broker-store/` across all
+/// domain subdirectories.
+pub const DEFAULT_BROKER_STORE_MAX_ENTRIES: usize = 8_192;
+
 /// Publishes verified broker-built outputs and uploaded text/NAR store items
 /// into the host's isolated broker store directory (`.broker-store/`) and
 /// propagates them read-only into a parent sandbox's `MS_SHARED` `/nix/store`
-/// staging directory.
+/// staging directory, enforcing configurable byte and entry quotas with
+/// bounded oldest-first eviction.
 #[derive(Debug, Clone)]
 pub struct HostBrokerStorePublisher {
     /// Host directory holding read-only broker-promoted store entries
@@ -85,17 +94,121 @@ pub struct HostBrokerStorePublisher {
     /// Optional parent sandbox `MS_SHARED` `/nix/store` staging mount
     /// (`/run/aos-sandbox/<parent_id>/store`).
     pub parent_store_stage: Option<PathBuf>,
+    /// Maximum cumulative bytes retained across `.broker-store/`.
+    pub max_store_bytes: u64,
+    /// Maximum store entries retained across `.broker-store/`.
+    pub max_store_entries: usize,
+    quota_lock: Arc<std::sync::Mutex<()>>,
 }
 
 impl HostBrokerStorePublisher {
     /// Creates a new publisher backed by `broker_store_dir` and optional
-    /// `parent_store_stage`.
+    /// `parent_store_stage` with default byte and entry quotas.
     #[must_use]
     pub fn new(broker_store_dir: PathBuf, parent_store_stage: Option<PathBuf>) -> Self {
         Self {
             broker_store_dir,
             parent_store_stage,
+            max_store_bytes: DEFAULT_BROKER_STORE_MAX_BYTES,
+            max_store_entries: DEFAULT_BROKER_STORE_MAX_ENTRIES,
+            quota_lock: Arc::new(std::sync::Mutex::new(())),
         }
+    }
+
+    /// Configures maximum total bytes and maximum entry count retained under
+    /// `.broker-store/`.
+    #[must_use]
+    pub const fn with_quotas(mut self, max_store_bytes: u64, max_store_entries: usize) -> Self {
+        self.max_store_bytes = max_store_bytes;
+        self.max_store_entries = max_store_entries;
+        self
+    }
+
+    fn enforce_store_quota(
+        &self,
+        incoming_bytes: u64,
+        protected_path: &Path,
+    ) -> Result<(), String> {
+        if self.max_store_entries == 0 {
+            return Err("broker store entry quota is 0; cannot publish entry".to_string());
+        }
+        if incoming_bytes > self.max_store_bytes {
+            return Err(format!(
+                "output size {incoming_bytes} exceeds broker store byte quota {}",
+                self.max_store_bytes
+            ));
+        }
+        let Ok(domain_dirs) = fs::read_dir(&self.broker_store_dir) else {
+            return Ok(());
+        };
+
+        let mut existing: Vec<(SystemTime, u64, PathBuf, PathBuf)> = Vec::new();
+        let mut total_bytes = 0u64;
+        for dom_entry in domain_dirs.flatten() {
+            let dom_path = dom_entry.path();
+            let Ok(dom_meta) = fs::symlink_metadata(&dom_path) else {
+                continue;
+            };
+            if !dom_meta.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&dom_path) else {
+                continue;
+            };
+            for item in entries.flatten() {
+                let name_os = item.file_name();
+                let Some(name_str) = name_os.to_str() else {
+                    continue;
+                };
+                if name_str.starts_with('.') {
+                    continue;
+                }
+                let item_path = item.path();
+                if item_path == protected_path {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&item_path) else {
+                    continue;
+                };
+                let size = tree_disk_bytes(&item_path, &meta);
+                let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                let refs_sidecar = dom_path.join(format!(".{name_str}.refs"));
+                total_bytes = total_bytes.saturating_add(size);
+                existing.push((mtime, size, item_path, refs_sidecar));
+            }
+        }
+
+        let mut total_entries = existing.len();
+        if total_entries < self.max_store_entries
+            && total_bytes.saturating_add(incoming_bytes) <= self.max_store_bytes
+        {
+            return Ok(());
+        }
+
+        // Evict oldest entries first until incoming entry fits within both quotas.
+        existing.sort_by_key(|(mtime, _, _, _)| *mtime);
+        for (_, size, entry_path, refs_sidecar) in existing {
+            if total_entries < self.max_store_entries
+                && total_bytes.saturating_add(incoming_bytes) <= self.max_store_bytes
+            {
+                break;
+            }
+            if remove_path_any(&entry_path).is_ok() {
+                let _ = fs::remove_file(&refs_sidecar);
+                total_entries = total_entries.saturating_sub(1);
+                total_bytes = total_bytes.saturating_sub(size);
+            }
+        }
+
+        if total_entries >= self.max_store_entries
+            || total_bytes.saturating_add(incoming_bytes) > self.max_store_bytes
+        {
+            return Err(format!(
+                "broker store quota exceeded (entries={total_entries}/{}, bytes={total_bytes}/{})",
+                self.max_store_entries, self.max_store_bytes
+            ));
+        }
+        Ok(())
     }
 
     fn prepare_domain_dir(&self, domain: &str) -> Result<PathBuf, String> {
@@ -167,6 +280,13 @@ impl HostBrokerStorePublisher {
         if fs::symlink_metadata(&final_path).is_ok() {
             verify_existing_entry_nar_hash(&domain_dir, name, store_path, expected_nar_sha256)?;
         } else {
+            let _quota_guard = self
+                .quota_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let incoming_bytes = lit_payload_bytes(tree);
+            self.enforce_store_quota(incoming_bytes, &final_path)?;
+
             let tmp_path = unique_temp_path(&domain_dir, &format!("stage-{name}"));
             if let Err(err) = materialize_lit_readonly(tree, &tmp_path) {
                 let _ = remove_path_any(&tmp_path);
@@ -174,6 +294,100 @@ impl HostBrokerStorePublisher {
             }
             if let Err(err) = fs::rename(&tmp_path, &final_path) {
                 let _ = remove_path_any(&tmp_path);
+                if fs::symlink_metadata(&final_path).is_ok() {
+                    verify_existing_entry_nar_hash(
+                        &domain_dir,
+                        name,
+                        store_path,
+                        expected_nar_sha256,
+                    )?;
+                } else {
+                    return Err(format!("rename {}: {err}", final_path.display()));
+                }
+            }
+        }
+
+        self.write_refs_sidecar_if_absent(&domain_dir, name, refs)?;
+        self.propagate_to_parent_stage(name, &final_path)?;
+        Ok(())
+    }
+
+    /// Streams a verified regular file directly from `src_file` in `256 KiB`
+    /// chunks into `.broker-store/<domain-slug>/<name>` without buffering the
+    /// whole file in RAM, enforcing store byte/entry quotas and hash
+    /// consistency on existing entries.
+    ///
+    /// # Errors
+    /// Returns an error string if validation, quota checks, streaming I/O, or
+    /// propagation fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_streamed_file(
+        &self,
+        domain: &str,
+        store_path: &str,
+        src_file: &mut File,
+        size: u64,
+        executable: bool,
+        expected_nar_sha256: [u8; 32],
+        refs: &[String],
+    ) -> Result<(), String> {
+        if !valid_store_path(store_path) {
+            return Err(format!("invalid store path `{store_path}`"));
+        }
+        let name = store_basename(store_path)?;
+        let domain_dir = self.prepare_domain_dir(domain)?;
+        let final_path = domain_dir.join(name);
+
+        if fs::symlink_metadata(&final_path).is_ok() {
+            verify_existing_entry_nar_hash(&domain_dir, name, store_path, expected_nar_sha256)?;
+        } else {
+            let _quota_guard = self
+                .quota_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.enforce_store_quota(size, &final_path)?;
+
+            let mode = if executable { 0o555 } else { 0o444 };
+            let (tmp_path, mut dst) =
+                create_unique_temp_file(&domain_dir, &format!("stage-{name}"), 0o600)
+                    .map_err(|e| format!("create temp file in {}: {e}", domain_dir.display()))?;
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut written = 0u64;
+            let copy_res = (|| -> io::Result<()> {
+                loop {
+                    let n = src_file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    written = written.saturating_add(n as u64);
+                    if written > size {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("streamed file exceeded expected size {size}"),
+                        ));
+                    }
+                    dst.write_all(&buf[..n])?;
+                }
+                if written != size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!("streamed file truncated: expected {size}, wrote {written}"),
+                    ));
+                }
+                dst.flush()?;
+                Ok(())
+            })();
+            drop(dst);
+            if let Err(err) = copy_res {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("stream {}: {err}", final_path.display()));
+            }
+            if let Err(err) = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode)) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!("chmod {}: {err}", tmp_path.display()));
+            }
+            if let Err(err) = fs::rename(&tmp_path, &final_path) {
+                let _ = fs::remove_file(&tmp_path);
                 if fs::symlink_metadata(&final_path).is_ok() {
                     verify_existing_entry_nar_hash(
                         &domain_dir,
@@ -253,6 +467,36 @@ impl HostBrokerStorePublisher {
     }
 }
 
+fn lit_payload_bytes(tree: &Lit) -> u64 {
+    match tree {
+        Lit::File { contents, .. } => contents.len() as u64,
+        Lit::Symlink(target) => target.len() as u64,
+        Lit::Dir(entries) => entries.iter().fold(0u64, |acc, (_, child)| {
+            acc.saturating_add(lit_payload_bytes(child))
+        }),
+    }
+}
+
+fn tree_disk_bytes(path: &Path, meta: &fs::Metadata) -> u64 {
+    if meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return meta.len();
+    }
+    if !meta.file_type().is_dir() {
+        return 0;
+    }
+    let mut sum = 0u64;
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            sum = sum.saturating_add(tree_disk_bytes(&p, &m));
+        }
+    }
+    sum
+}
+
 impl StorePublisher for HostBrokerStorePublisher {
     fn publish_file(
         &self,
@@ -262,6 +506,27 @@ impl StorePublisher for HostBrokerStorePublisher {
         refs: &[String],
     ) -> Result<(), String> {
         self.publish_file_bytes(domain, store_path, bytes, refs)
+    }
+
+    fn publish_file_from_fd(
+        &self,
+        domain: &str,
+        store_path: &str,
+        file: &mut File,
+        size: u64,
+        executable: bool,
+        expected_nar_sha256: [u8; 32],
+        refs: &[String],
+    ) -> Result<(), String> {
+        self.publish_streamed_file(
+            domain,
+            store_path,
+            file,
+            size,
+            executable,
+            expected_nar_sha256,
+            refs,
+        )
     }
 }
 
@@ -2304,5 +2569,99 @@ mod tests {
         // Cleanup still stopped and removed the worker.
         let events = transport.events.lock().unwrap().clone();
         assert_eq!(events, vec!["create", "start", "exec", "stop", "remove"]);
+    }
+
+    #[test]
+    fn broker_store_publisher_enforces_byte_and_entry_quotas() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("broker-store");
+        let publisher = HostBrokerStorePublisher::new(store_root.clone(), None).with_quotas(256, 2);
+
+        let p1 = "/nix/store/11111111111111111111111111111111-quota-a";
+        let p2 = "/nix/store/22222222222222222222222222222222-quota-b";
+        let p3 = "/nix/store/33333333333333333333333333333333-quota-c";
+        let huge = "/nix/store/44444444444444444444444444444444-quota-huge";
+
+        // Single entry exceeding `max_store_bytes` is rejected fail-closed.
+        let err = publisher
+            .publish_file("public", huge, &vec![b'z'; 300], &[])
+            .unwrap_err();
+        assert!(
+            err.contains("byte quota"),
+            "expected quota rejection, got: {err}"
+        );
+
+        // Publishing 3 entries with `max_store_entries = 2` evicts the oldest entry.
+        publisher
+            .publish_file("public", p1, &[b'a'; 80], &[])
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        publisher
+            .publish_file("public", p2, &[b'b'; 80], &[])
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        publisher
+            .publish_file("public", p3, &[b'c'; 80], &[])
+            .unwrap();
+
+        let pub_dir = store_root.join("public");
+        assert!(
+            !pub_dir
+                .join("11111111111111111111111111111111-quota-a")
+                .exists(),
+            "oldest entry must be evicted when entry cap is exceeded"
+        );
+        assert!(
+            pub_dir
+                .join("22222222222222222222222222222222-quota-b")
+                .exists()
+        );
+        assert!(
+            pub_dir
+                .join("33333333333333333333333333333333-quota-c")
+                .exists()
+        );
+
+        // Also test byte cap eviction when a 200-byte entry forces eviction of p2 & p3.
+        let p4 = "/nix/store/55555555555555555555555555555555-quota-d";
+        publisher
+            .publish_file("public", p4, &[b'd'; 200], &[])
+            .unwrap();
+        assert!(
+            pub_dir
+                .join("55555555555555555555555555555555-quota-d")
+                .exists()
+        );
+        assert!(
+            !pub_dir
+                .join("22222222222222222222222222222222-quota-b")
+                .exists(),
+            "older entries must be evicted to stay within max_store_bytes"
+        );
+
+        // Also verify `publish_file_from_fd` streams cleanly without full buffering.
+        let streamed_payload = b"streamed-file-contents";
+        let streamed_nar = terrane_nar::encode(&terrane_nar::Lit::File {
+            executable: true,
+            contents: streamed_payload.to_vec(),
+        });
+        let streamed_nar_sha256: [u8; 32] = Sha256::digest(&streamed_nar).into();
+        let mut tmp_file = tempfile::tempfile().unwrap();
+        tmp_file.write_all(streamed_payload).unwrap();
+        std::io::Seek::seek(&mut tmp_file, io::SeekFrom::Start(0)).unwrap();
+        let p5 = "/nix/store/66666666666666666666666666666666-streamed";
+        publisher
+            .publish_file_from_fd(
+                "public",
+                p5,
+                &mut tmp_file,
+                streamed_payload.len() as u64,
+                true,
+                streamed_nar_sha256,
+                &[],
+            )
+            .unwrap();
+        let staged = pub_dir.join("66666666666666666666666666666666-streamed");
+        assert_eq!(std::fs::read(&staged).unwrap(), streamed_payload);
     }
 }

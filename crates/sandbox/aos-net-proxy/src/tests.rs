@@ -540,14 +540,23 @@ async fn multi_url_failover_cas_domain_isolation_and_mirror_auth_stripping() {
     let dns = Arc::new(MockDns { records });
 
     let mirror_url = format!("https://mirror.internal/cas/by-hash/sha256/{sha_hex}");
+    let same_origin_in_prefix = format!("https://mirror.internal/cas/objects/{sha_hex}");
     let mut routes = BTreeMap::new();
-    // Mirror redirects cross-origin to cdn.external — MirrorAuthProvider header MUST be stripped.
+    // Same-origin redirect staying under `/cas` keeps MirrorAuthProvider header in MirrorByHashOnly.
     routes.insert(
         mirror_url.clone(),
         MockHttpReply {
             status: 302,
-            location: Some("https://cdn.external/blob".to_string()),
+            location: Some(same_origin_in_prefix.clone()),
             body: Bytes::new(),
+        },
+    );
+    routes.insert(
+        same_origin_in_prefix,
+        MockHttpReply {
+            status: 200,
+            location: None,
+            body: payload.clone(),
         },
     );
     routes.insert(
@@ -604,7 +613,7 @@ async fn multi_url_failover_cas_domain_isolation_and_mirror_auth_stripping() {
     assert_eq!(blob.size, payload.len() as u64);
     assert_eq!(blob.domain, "private/acme");
 
-    // Verify mirror header was attached on mirror.internal and stripped on cdn.external.
+    // Verify mirror header was attached on both hops under `/cas`.
     let seen = http.seen_requests.lock().await;
     assert_eq!(seen.len(), 2);
     assert_eq!(
@@ -614,7 +623,13 @@ async fn multi_url_failover_cas_domain_isolation_and_mirror_auth_stripping() {
             "Bearer mirror-secret".to_string()
         )]
     );
-    assert!(seen[1].extra_headers.is_empty());
+    assert_eq!(
+        seen[1].extra_headers,
+        vec![(
+            "authorization".to_string(),
+            "Bearer mirror-secret".to_string()
+        )]
+    );
     drop(seen);
 
     // Cross-domain CAS isolation: "public" must NOT see "private/acme"'s cached blob!
@@ -1088,7 +1103,8 @@ async fn terrane_fetch_blob_store_domain_partitioning_l2_promotion_and_corruptio
     assert_eq!(hit.blake3, b3);
     assert_eq!(std::fs::read(hit.path.unwrap()).unwrap(), payload);
 
-    // Fail-closed: corrupting L2 bytes must return HashMismatch rather than trusting L2.
+    // Corrupting L2 bytes must be treated as an untrusted cache miss (`Ok(None)`)
+    // rather than trusting corrupted bytes or aborting upstream fallback.
     let dir3 = tempfile::tempdir().unwrap();
     backend
         .put_blob(
@@ -1103,11 +1119,11 @@ async fn terrane_fetch_blob_store_domain_partitioning_l2_promotion_and_corruptio
         backend,
     )
     .with_strict_backend(true);
-    let err = store3
+    let miss = store3
         .get_verified("private/acme", &FetchDigest::Sha256(sha256))
         .await
-        .unwrap_err();
-    assert!(matches!(err, ProxyError::HashMismatch { .. }));
+        .unwrap();
+    assert!(miss.is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -1499,7 +1515,7 @@ async fn h5_mirror_strips_allow_private_ip_cross_origin_and_blocks_loopback_imds
     // Only hop 0 (`mirror.internal`) was called; `secret.internal` was blocked before send.
     assert_eq!(http_priv.calls.load(Ordering::SeqCst), 1);
 
-    // Cross-origin redirect to public CDN succeeds and switches EgressClass away from Mirror.
+    // Cross-origin redirect in MirrorByHashOnly mode is strictly rejected.
     let mut routes_pub_redir = BTreeMap::new();
     routes_pub_redir.insert(
         mirror_url,
@@ -1517,10 +1533,40 @@ async fn h5_mirror_strips_allow_private_ip_cross_origin_and_blocks_loopback_imds
             body: payload,
         },
     );
+    let http_mirror_only = Arc::new(MockHttpClient::new(routes_pub_redir.clone()));
+    let proxy_mirror_only = FetchProxy::new(
+        FetchProxyConfig {
+            mode: mode_no_v6,
+            ..FetchProxyConfig::default()
+        },
+        Arc::new(SandboxNetworkAuthorizer::new()),
+        Arc::new(MockDns {
+            records: records.clone(),
+        }),
+        http_mirror_only.clone(),
+        Arc::new(MemoryFetchBlobStore::default()),
+        Arc::new(NoopMirrorAuth),
+        Arc::new(NoopObserver),
+    );
+    let denied = proxy_mirror_only
+        .fetch_verified(&ctx, &[], FetchHashAlg::Sha256, &sha_hex)
+        .await
+        .unwrap_err();
+    assert!(matches!(denied, ProxyError::PolicyDenied { .. }));
+    assert_eq!(http_mirror_only.calls.load(Ordering::SeqCst), 1);
+
+    // In AttenuatedNetwork mode, cross-origin redirect to a public CDN is re-authorized
+    // via caller policy, succeeds for an online public sandbox, and switches EgressClass away from Mirror.
     let http_pub = Arc::new(MockHttpClient::new(routes_pub_redir));
     let proxy_pub = FetchProxy::new(
         FetchProxyConfig {
-            mode: mode_no_v6,
+            mode: FetchEgressMode::AttenuatedNetwork {
+                mirrors: vec![MirrorEndpoint::internal("https://mirror.internal/cas")],
+                allow_http: false,
+                allow_ipv6: false,
+                allow_tainted_explicit_cidr: false,
+                max_url_len: 2048,
+            },
             ..FetchProxyConfig::default()
         },
         Arc::new(SandboxNetworkAuthorizer::new()),
@@ -2528,4 +2574,391 @@ async fn m11_l1_l3_l5_cache_only_connect_mandatory_domain_socket_mode_and_ipv6_b
         h2_port.uri().to_string(),
         "https://[2606:2800:220:1::1]:8443/blob"
     );
+}
+
+#[tokio::test]
+async fn cloud_vpc_ssrf_cgnat_denied_cidrs_and_host_suffixes_enforced() {
+    use crate::policy::EgressAuthorizer as _;
+
+    let custom_denied = Cidr::parse("203.0.114.0/24").unwrap();
+    let authz = SandboxNetworkAuthorizer::new()
+        .with_denied_cidrs([custom_denied])
+        .with_denied_host_suffixes([".internal", ".corp.local"]);
+    let mode = FetchEgressMode::AttenuatedNetwork {
+        mirrors: Vec::new(),
+        allow_http: false,
+        allow_ipv6: false,
+        allow_tainted_explicit_cidr: false,
+        max_url_len: 2048,
+    };
+
+    // Explicit CIDR covering all IPv4 must STILL fail closed on cloud VIPs, CGNAT, and denied_cidrs.
+    let mut ctx = public_ctx(901);
+    ctx.network.allow.push(Allow {
+        target: Target::Cidr(Cidr { base: 0, bits: 0 }),
+        port: None,
+        proto: Some(Proto::Tcp),
+    });
+
+    for blocked_ip in [
+        Ipv4Addr::new(199, 36, 153, 4),
+        Ipv4Addr::new(199, 36, 153, 7),
+        Ipv4Addr::new(199, 36, 153, 8),
+        Ipv4Addr::new(199, 36, 153, 11),
+        Ipv4Addr::new(34, 126, 0, 1),
+        Ipv4Addr::new(34, 126, 63, 254),
+        Ipv4Addr::new(100, 100, 100, 200),
+        Ipv4Addr::new(100, 64, 1, 2),
+        Ipv4Addr::new(203, 0, 114, 9),
+    ] {
+        let res = authz.authorize_resolved_addr(
+            &ctx,
+            &mode,
+            SocketAddr::new(IpAddr::V4(blocked_ip), 443),
+            None,
+        );
+        assert!(res.is_err(), "expected {blocked_ip} to be denied");
+    }
+
+    // Normal public IP outside cloud VIPs and denied CIDRs succeeds.
+    assert!(
+        authz
+            .authorize_resolved_addr(
+                &ctx,
+                &mode,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+                None,
+            )
+            .is_ok()
+    );
+
+    // Host-configured `allow_private_ip` mirror permits RFC1918 and non-IMDS CGNAT,
+    // while STILL rejecting cloud VIPs (`199.36.153.4/30`, `34.126.0.0/18`, `100.100.100.200/32`)
+    // and operator `denied_cidrs`.
+    let priv_mirror = MirrorEndpoint::internal("https://mirror.internal/cas");
+    for allowed_mirror_ip in [Ipv4Addr::new(10, 0, 1, 5), Ipv4Addr::new(100, 64, 10, 20)] {
+        assert!(
+            authz
+                .authorize_resolved_addr(
+                    &ctx,
+                    &mode,
+                    SocketAddr::new(IpAddr::V4(allowed_mirror_ip), 443),
+                    Some(&priv_mirror),
+                )
+                .is_ok(),
+            "expected private mirror IP {allowed_mirror_ip} to be allowed"
+        );
+    }
+    for denied_mirror_ip in [
+        Ipv4Addr::new(199, 36, 153, 5),
+        Ipv4Addr::new(199, 36, 153, 9),
+        Ipv4Addr::new(34, 126, 10, 1),
+        Ipv4Addr::new(100, 100, 100, 200),
+        Ipv4Addr::new(203, 0, 114, 9),
+    ] {
+        assert!(
+            authz
+                .authorize_resolved_addr(
+                    &ctx,
+                    &mode,
+                    SocketAddr::new(IpAddr::V4(denied_mirror_ip), 443),
+                    Some(&priv_mirror),
+                )
+                .is_err(),
+            "expected private mirror IP {denied_mirror_ip} to be denied"
+        );
+    }
+
+    // Denied host suffixes reject guest CONNECT and arbitrary URL targets.
+    let policy = SandboxProxyPolicy {
+        sandbox_id: 901,
+        disclosure_domain: "public".to_string(),
+        network: internet_network(),
+        host_allowlist: Vec::new(),
+        connect_allowed: true,
+        require_sni_match: true,
+        allow_fetch_network: true,
+        assigned_ip: None,
+    };
+    for bad_host in ["metadata.google.internal", "svc.corp.local", "internal"] {
+        assert!(
+            authz
+                .authorize_connect(&policy, &mode, bad_host, 443, false, Some(bad_host))
+                .is_err(),
+            "expected CONNECT to {bad_host} to be denied"
+        );
+        let parsed =
+            crate::parse_target_url(&format!("https://{bad_host}/v1"), false, 2048).unwrap();
+        assert!(
+            authz.authorize_arbitrary_url(&ctx, &mode, &parsed).is_err(),
+            "expected URL fetch to {bad_host} to be denied"
+        );
+    }
+}
+
+#[tokio::test]
+async fn connect_sni_trailing_bytes_plain_http_ip_dns_and_semaphore_eviction() {
+    // 1. Trailing bytes after a valid TLS ClientHello record must be rejected.
+    let mut smuggled = build_tls_client_hello(Some("allowed.example"));
+    smuggled.extend_from_slice(b"GET /smuggled HTTP/1.1\r\nHost: evil\r\n\r\n");
+    assert_eq!(
+        parse_client_hello_sni(&smuggled),
+        SniParseOutcome::NotTlsClientHello
+    );
+
+    // 2. Plain HTTP rejects IP-literal targets when `require_sni_match == true`,
+    //    returns 502 on DNS lookup failure, and `PolicyRegistry::remove` evicts
+    //    `per_sandbox_sems`.
+    let registry = Arc::new(PolicyRegistry::new());
+    registry
+        .upsert(
+            SandboxProxyPolicy {
+                sandbox_id: 902,
+                disclosure_domain: "public".to_string(),
+                network: internet_network(),
+                host_allowlist: Vec::new(),
+                connect_allowed: true,
+                require_sni_match: true,
+                allow_fetch_network: false,
+                assigned_ip: None,
+            },
+            false,
+        )
+        .await;
+
+    let (up_proxy, _up_server) = tokio::io::duplex(256);
+    let proxy = Arc::new(ConnectProxy::new(
+        ConnectProxyConfig {
+            mode: FetchEgressMode::AttenuatedNetwork {
+                mirrors: Vec::new(),
+                allow_http: true,
+                allow_ipv6: false,
+                allow_tainted_explicit_cidr: false,
+                max_url_len: 2048,
+            },
+            ..ConnectProxyConfig::default()
+        },
+        Arc::clone(&registry),
+        Arc::new(StaticPeerAuth(PeerIdentity::Sandbox(902))),
+        Arc::new(SandboxNetworkAuthorizer::new()),
+        Arc::new(MockDns {
+            records: BTreeMap::new(),
+        }),
+        Arc::new(DuplexDialer::new(up_proxy)),
+        Arc::new(MockHttpClient::new(BTreeMap::new())),
+        Arc::new(NoopObserver),
+    ));
+
+    // Plain HTTP IP-literal rejected with 403.
+    let (mut client_a, proxy_a) = tokio::io::duplex(4096);
+    let p_a = Arc::clone(&proxy);
+    let h_a = tokio::spawn(async move { p_a.handle_authenticated_stream(902, proxy_a).await });
+    client_a
+        .write_all(b"GET http://93.184.216.34/file HTTP/1.1\r\nHost: 93.184.216.34\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp_a = Vec::new();
+    client_a.read_to_end(&mut resp_a).await.unwrap();
+    let err_a = h_a.await.unwrap().unwrap_err();
+    assert!(matches!(err_a, ProxyError::PolicyDenied { .. }));
+    assert!(String::from_utf8_lossy(&resp_a).starts_with("HTTP/1.1 403 Forbidden"));
+
+    // Plain HTTP DNS failure writes 502 Bad Gateway.
+    let (mut client_b, proxy_b) = tokio::io::duplex(4096);
+    let p_b = Arc::clone(&proxy);
+    let h_b = tokio::spawn(async move { p_b.handle_authenticated_stream(902, proxy_b).await });
+    client_b
+        .write_all(b"GET http://missing.example/file HTTP/1.1\r\nHost: missing.example\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp_b = Vec::new();
+    client_b.read_to_end(&mut resp_b).await.unwrap();
+    let err_b = h_b.await.unwrap().unwrap_err();
+    assert!(matches!(err_b, ProxyError::Dns { .. }));
+    assert!(String::from_utf8_lossy(&resp_b).starts_with("HTTP/1.1 502 Bad Gateway"));
+
+    // Per-sandbox semaphore was created and is evicted immediately on `registry.remove(902)`.
+    assert_eq!(proxy.tracked_sandbox_semaphores(), 1);
+    assert!(registry.remove(902).await);
+    assert_eq!(proxy.tracked_sandbox_semaphores(), 0);
+}
+
+#[tokio::test]
+async fn mirror_same_origin_prefix_auth_url_cap_staging_cap_and_corrupt_l2_fallback() {
+    let payload = Bytes::from_static(b"verified-payload-from-upstream-fallback");
+    let sha256: [u8; 32] = Sha256::digest(&payload).into();
+    let sha_hex = hex::encode(sha256);
+
+    // 1. Same-origin redirect outside mirror base path strips MirrorAuthProvider headers.
+    let mirror = MirrorEndpoint::internal("https://mirror.internal/cas");
+    assert!(mirror.url_within_base_path("https://mirror.internal/cas/objects/abc"));
+    assert!(!mirror.url_within_base_path("https://mirror.internal/cas-other/abc"));
+    assert!(!mirror.url_within_base_path("https://mirror.internal/admin/secret"));
+    assert!(!mirror.url_within_base_path("https://other.example/cas/objects/abc"));
+
+    let mirror_url = format!("https://mirror.internal/cas/by-hash/sha256/{sha_hex}");
+    let out_of_prefix_url = "https://mirror.internal/admin/blob".to_string();
+    let mut records = BTreeMap::new();
+    records.insert(
+        "mirror.internal".to_string(),
+        vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))],
+    );
+    records.insert(
+        "upstream.example".to_string(),
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+    );
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        mirror_url,
+        MockHttpReply {
+            status: 302,
+            location: Some(out_of_prefix_url.clone()),
+            body: Bytes::new(),
+        },
+    );
+    routes.insert(
+        out_of_prefix_url,
+        MockHttpReply {
+            status: 200,
+            location: None,
+            body: payload.clone(),
+        },
+    );
+    let http = Arc::new(MockHttpClient::new(routes));
+    let proxy = FetchProxy::new(
+        FetchProxyConfig {
+            mode: FetchEgressMode::MirrorByHashOnly {
+                mirrors: vec![mirror],
+                allow_http: false,
+                allow_ipv6: false,
+            },
+            ..FetchProxyConfig::default()
+        },
+        Arc::new(SandboxNetworkAuthorizer::new()),
+        Arc::new(MockDns {
+            records: records.clone(),
+        }),
+        http.clone(),
+        Arc::new(MemoryFetchBlobStore::default()),
+        Arc::new(StaticMirrorAuth {
+            header_name: "authorization".to_string(),
+            header_val: "Bearer cas-only".to_string(),
+        }),
+        Arc::new(NoopObserver),
+    );
+    let _ = proxy
+        .fetch_verified(&public_ctx(903), &[], FetchHashAlg::Sha256, &sha_hex)
+        .await
+        .unwrap();
+    let seen = http.seen_requests.lock().await;
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].extra_headers.len(), 1);
+    assert!(seen[1].extra_headers.is_empty());
+    drop(seen);
+
+    // 2. `urls.len() > max_urls` is rejected up front.
+    let too_many_urls: Vec<String> = (0..9)
+        .map(|i| format!("https://upstream.example/item-{i}"))
+        .collect();
+    let err = proxy
+        .fetch_verified(
+            &public_ctx(903),
+            &too_many_urls,
+            FetchHashAlg::Sha256,
+            &sha_hex,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ProxyError::PolicyDenied { .. }));
+
+    // 3. `DiskFetchBlobStore` total `.staging/` byte cap rejects concurrent overflow
+    //    and releases accounting cleanly on abort/drop.
+    let st_dir = tempfile::tempdir().unwrap();
+    let disk_store = DiskFetchBlobStore::new(st_dir.path().to_path_buf(), 1024)
+        .unwrap()
+        .with_max_staging_bytes(10);
+    let mut w1 = disk_store.begin_write(1024).await.unwrap();
+    let mut w2 = disk_store.begin_write(1024).await.unwrap();
+    w1.write_chunk(b"123456").await.unwrap();
+    assert_eq!(disk_store.in_flight_staging_bytes(), 6);
+    let cap_err = w2.write_chunk(b"12345").await.unwrap_err();
+    assert!(matches!(
+        cap_err,
+        ProxyError::SizeLimitExceeded { max_bytes: 10 }
+    ));
+    w1.abort().await.unwrap();
+    drop(w2);
+    assert_eq!(disk_store.in_flight_staging_bytes(), 0);
+
+    // 4. Corrupt L2 Terrane CAS index/blob falls through cleanly to verified upstream fetch!
+    use crate::{
+        MemoryTerraneCasBackend, TerraneBlobIndexEntry, TerraneCasBackend as _,
+        TerraneFetchBlobStore,
+    };
+    let l1_dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemoryTerraneCasBackend::new());
+    let bad_entry = TerraneBlobIndexEntry {
+        size: payload.len() as u64,
+        sha256: sha_hex.clone(),
+        sha512: "00".repeat(64),
+        blake3: "11".repeat(32),
+    };
+    backend
+        .put_index_entry("public", &FetchDigest::Sha256(sha256), &bad_entry)
+        .await
+        .unwrap();
+    backend
+        .put_blob(
+            "public",
+            &sha_hex,
+            Bytes::from_static(b"corrupted-l2-bytes-do-not-trust-xxxxxxx"),
+        )
+        .await
+        .unwrap();
+    let terrane_store = Arc::new(
+        TerraneFetchBlobStore::new(
+            DiskFetchBlobStore::new(l1_dir.path().to_path_buf(), 1024 * 1024).unwrap(),
+            backend,
+        )
+        .with_strict_backend(true),
+    );
+    let mut up_routes = BTreeMap::new();
+    up_routes.insert(
+        "https://upstream.example/good.tar".to_string(),
+        MockHttpReply {
+            status: 200,
+            location: None,
+            body: payload.clone(),
+        },
+    );
+    let up_http = Arc::new(MockHttpClient::new(up_routes));
+    let fallback_proxy = FetchProxy::new(
+        FetchProxyConfig {
+            mode: FetchEgressMode::AttenuatedNetwork {
+                mirrors: Vec::new(),
+                allow_http: false,
+                allow_ipv6: false,
+                allow_tainted_explicit_cidr: false,
+                max_url_len: 2048,
+            },
+            ..FetchProxyConfig::default()
+        },
+        Arc::new(SandboxNetworkAuthorizer::new()),
+        Arc::new(MockDns { records }),
+        up_http.clone(),
+        terrane_store,
+        Arc::new(NoopMirrorAuth),
+        Arc::new(NoopObserver),
+    );
+    let recovered = fallback_proxy
+        .fetch_verified(
+            &public_ctx(904),
+            &["https://upstream.example/good.tar".to_string()],
+            FetchHashAlg::Sha256,
+            &sha_hex,
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.sha256, sha256);
+    assert_eq!(up_http.calls.load(Ordering::SeqCst), 1);
 }

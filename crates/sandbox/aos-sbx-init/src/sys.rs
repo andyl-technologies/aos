@@ -209,6 +209,19 @@ pub fn create_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 /// # Errors
 /// Returns an I/O error if `PR_SET_NO_NEW_PRIVS` or `seccomp(SECCOMP_SET_MODE_FILTER)` fails.
 pub fn install_init_seccomp_filter() -> io::Result<()> {
+    install_init_seccomp_filter_for_mode(false)
+}
+
+/// Installs the PID 1 classic BPF seccomp filter for standard (`ephemeral = false`)
+/// or direct-PID-1 ephemeral (`ephemeral = true`) sandboxes.
+///
+/// In ephemeral mode, additionally denies `unshare`, `setns`, `bpf`,
+/// `perf_event_open`, `ptrace`, `mount`, `fsopen`, `fsmount`, `move_mount`,
+/// `open_tree`, and every `AF_NETLINK` socket family with `EPERM`.
+///
+/// # Errors
+/// Returns an I/O error if `PR_SET_NO_NEW_PRIVS` or `seccomp(SECCOMP_SET_MODE_FILTER)` fails.
+pub fn install_init_seccomp_filter_for_mode(ephemeral: bool) -> io::Result<()> {
     // SAFETY: Setting NO_NEW_PRIVS is always safe and idempotent.
     if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
         return Err(io::Error::last_os_error());
@@ -234,6 +247,7 @@ pub fn install_init_seccomp_filter() -> io::Result<()> {
     const BPF_ABS: u16 = 0x20;
     const BPF_JMP: u16 = 0x05;
     const BPF_JEQ: u16 = 0x10;
+    #[cfg(target_arch = "x86_64")]
     const BPF_JSET: u16 = 0x40;
     const BPF_K: u16 = 0x00;
     const BPF_RET: u16 = 0x06;
@@ -253,54 +267,92 @@ pub fn install_init_seccomp_filter() -> io::Result<()> {
     const TIOCSTI: u32 = 0x5412;
 
     #[cfg(target_arch = "x86_64")]
-    let program: Vec<SockFilter> = {
-        const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
-        const X32_SYSCALL_BIT: u32 = 0x4000_0000;
-        const SYS_IOCTL: u32 = 16;
-        const SYS_SOCKET: u32 = 41;
+    const AUDIT_ARCH: u32 = 0xc000_003e;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xc000_00b7;
 
-        vec![
-            SockFilter {
-                code: BPF_LD | BPF_W | BPF_ABS,
-                jt: 0,
-                jf: 0,
-                k: OFF_ARCH,
-            },
-            SockFilter {
+    let sys_ioctl = libc::SYS_ioctl as u32;
+    let sys_socket = libc::SYS_socket as u32;
+
+    let mut program = vec![
+        SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_ARCH,
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 1,
+            jf: 0,
+            k: AUDIT_ARCH,
+        },
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: DENY_EPERM,
+        },
+        SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_NR,
+        },
+    ];
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+        program.push(SockFilter {
+            code: BPF_JMP | BPF_JSET | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        });
+        program.push(SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: DENY_EPERM,
+        });
+    }
+
+    if ephemeral {
+        let ephemeral_denied_nrs: [u32; 10] = [
+            libc::SYS_unshare as u32,
+            libc::SYS_setns as u32,
+            libc::SYS_bpf as u32,
+            libc::SYS_perf_event_open as u32,
+            libc::SYS_ptrace as u32,
+            libc::SYS_mount as u32,
+            libc::SYS_fsopen as u32,
+            libc::SYS_fsmount as u32,
+            libc::SYS_move_mount as u32,
+            libc::SYS_open_tree as u32,
+        ];
+        for nr in ephemeral_denied_nrs {
+            program.push(SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 1,
-                jf: 0,
-                k: AUDIT_ARCH_X86_64,
-            },
-            SockFilter {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: DENY_EPERM,
-            },
-            SockFilter {
-                code: BPF_LD | BPF_W | BPF_ABS,
-                jt: 0,
-                jf: 0,
-                k: OFF_NR,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JSET | BPF_K,
                 jt: 0,
                 jf: 1,
-                k: X32_SYSCALL_BIT,
-            },
-            SockFilter {
+                k: nr,
+            });
+            program.push(SockFilter {
                 code: BPF_RET | BPF_K,
                 jt: 0,
                 jf: 0,
                 k: DENY_EPERM,
-            },
+            });
+        }
+
+        // Deny all `socket(AF_NETLINK, _, _)` calls in ephemeral workers.
+        program.extend_from_slice(&[
             SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
                 jt: 0,
-                jf: 5,
-                k: SYS_SOCKET,
+                jf: 4,
+                k: sys_socket,
             },
             SockFilter {
                 code: BPF_LD | BPF_W | BPF_ABS,
@@ -311,7 +363,41 @@ pub fn install_init_seccomp_filter() -> io::Result<()> {
             SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
                 jt: 0,
+                jf: 1,
+                k: AF_NETLINK,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: DENY_EPERM,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+        ]);
+    } else {
+        // Deny `socket(AF_NETLINK, _, NETLINK_NETFILTER)` in standard sandboxes.
+        program.extend_from_slice(&[
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
                 jf: 6,
+                k: sys_socket,
+            },
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFF_ARG0_LO,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 3,
                 k: AF_NETLINK,
             },
             SockFilter {
@@ -323,7 +409,7 @@ pub fn install_init_seccomp_filter() -> io::Result<()> {
             SockFilter {
                 code: BPF_JMP | BPF_JEQ | BPF_K,
                 jt: 0,
-                jf: 4,
+                jf: 1,
                 k: NETLINK_NETFILTER,
             },
             SockFilter {
@@ -333,137 +419,47 @@ pub fn install_init_seccomp_filter() -> io::Result<()> {
                 k: DENY_EPERM,
             },
             SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 0,
-                jf: 2,
-                k: SYS_IOCTL,
-            },
-            SockFilter {
-                code: BPF_LD | BPF_W | BPF_ABS,
-                jt: 0,
-                jf: 0,
-                k: OFF_ARG1_LO,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 1,
-                jf: 0,
-                k: TIOCSTI,
-            },
-            SockFilter {
                 code: BPF_RET | BPF_K,
                 jt: 0,
                 jf: 0,
                 k: SECCOMP_RET_ALLOW,
             },
-            SockFilter {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: DENY_EPERM,
-            },
-        ]
-    };
+        ]);
+    }
 
-    #[cfg(target_arch = "aarch64")]
-    let program: Vec<SockFilter> = {
-        const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
-        const SYS_IOCTL: u32 = 29;
-        const SYS_SOCKET: u32 = 198;
-
-        vec![
-            SockFilter {
-                code: BPF_LD | BPF_W | BPF_ABS,
-                jt: 0,
-                jf: 0,
-                k: OFF_ARCH,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 1,
-                jf: 0,
-                k: AUDIT_ARCH_AARCH64,
-            },
-            SockFilter {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: DENY_EPERM,
-            },
-            SockFilter {
-                code: BPF_LD | BPF_W | BPF_ABS,
-                jt: 0,
-                jf: 0,
-                k: OFF_NR,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 0,
-                jf: 5,
-                k: SYS_SOCKET,
-            },
-            SockFilter {
-                code: BPF_LD | BPF_W | BPF_ABS,
-                jt: 0,
-                jf: 0,
-                k: OFF_ARG0_LO,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 0,
-                jf: 6,
-                k: AF_NETLINK,
-            },
-            SockFilter {
-                code: BPF_LD | BPF_W | BPF_ABS,
-                jt: 0,
-                jf: 0,
-                k: OFF_ARG2_LO,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 0,
-                jf: 4,
-                k: NETLINK_NETFILTER,
-            },
-            SockFilter {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: DENY_EPERM,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 0,
-                jf: 2,
-                k: SYS_IOCTL,
-            },
-            SockFilter {
-                code: BPF_LD | BPF_W | BPF_ABS,
-                jt: 0,
-                jf: 0,
-                k: OFF_ARG1_LO,
-            },
-            SockFilter {
-                code: BPF_JMP | BPF_JEQ | BPF_K,
-                jt: 1,
-                jf: 0,
-                k: TIOCSTI,
-            },
-            SockFilter {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: SECCOMP_RET_ALLOW,
-            },
-            SockFilter {
-                code: BPF_RET | BPF_K,
-                jt: 0,
-                jf: 0,
-                k: DENY_EPERM,
-            },
-        ]
-    };
+    // Deny `ioctl(_, TIOCSTI, _)` in all modes.
+    program.extend_from_slice(&[
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 3,
+            k: sys_ioctl,
+        },
+        SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: OFF_ARG1_LO,
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: TIOCSTI,
+        },
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: DENY_EPERM,
+        },
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ]);
 
     let fprog = SockFprog {
         len: u16::try_from(program.len()).map_err(|_| io::Error::other("BPF program too long"))?,
@@ -482,4 +478,78 @@ pub fn install_init_seccomp_filter() -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::install_init_seccomp_filter_for_mode;
+
+    #[test]
+    fn ephemeral_seccomp_blocks_unshare_mount_ptrace_and_all_netlink() {
+        // SAFETY: Forking an isolated child process so the seccomp filter does
+        // not constrain other tests running in the parent test harness.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            if install_init_seccomp_filter_for_mode(true).is_err() {
+                // SAFETY: Immediate child exit without running parent destructors.
+                unsafe { libc::_exit(10) };
+            }
+
+            // Every AF_NETLINK family (including NETLINK_ROUTE = 0) must fail with EPERM.
+            // SAFETY: Testing seccomp rejection of `socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE)`.
+            let nl_rc =
+                unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE) };
+            if nl_rc >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                unsafe { libc::_exit(11) };
+            }
+
+            // `unshare(CLONE_NEWUSER)` must fail with EPERM.
+            // SAFETY: Testing seccomp rejection of `unshare`.
+            let unshare_rc = unsafe { libc::unshare(libc::CLONE_NEWUSER) };
+            if unshare_rc == 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+            {
+                unsafe { libc::_exit(12) };
+            }
+
+            // `fsopen("tmpfs", 0)` must fail with EPERM.
+            // SAFETY: Testing seccomp rejection of `fsopen`.
+            let fsopen_rc = unsafe { libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), 0u32) };
+            if fsopen_rc >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+            {
+                unsafe { libc::_exit(13) };
+            }
+
+            // `ptrace(PTRACE_TRACEME, ...)` must fail with EPERM.
+            // SAFETY: Testing seccomp rejection of `ptrace`.
+            let ptrace_rc = unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) };
+            if ptrace_rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+            {
+                unsafe { libc::_exit(14) };
+            }
+
+            // Regular `AF_UNIX` sockets remain allowed.
+            // SAFETY: Creating a local `AF_UNIX` socket to confirm non-netlink sockets work.
+            let unix_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM, 0) };
+            if unix_fd < 0 {
+                unsafe { libc::_exit(15) };
+            }
+            // SAFETY: Closing our newly opened descriptor.
+            unsafe { libc::close(unix_fd) };
+
+            // SAFETY: Clean child exit.
+            unsafe { libc::_exit(0) };
+        }
+
+        let mut status: libc::c_int = 0;
+        // SAFETY: Reaping the child process we just forked.
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "ephemeral seccomp child failed with status {status} (exit code {})",
+            libc::WEXITSTATUS(status)
+        );
+    }
 }

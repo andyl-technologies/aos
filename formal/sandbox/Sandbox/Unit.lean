@@ -168,18 +168,20 @@ def Opt.render (opt : Opt) : Text :=
     | some value => t!"=" ++ value
     | none => []
 
-/-- The options that harden a sandbox. They depend on the slot and on nothing
-in the spec. -/
-def hardening (host : Host) : List Opt :=
+/-- The options that harden a sandbox. Standard (`InitMode.systemd`) and
+direct-PID-1 ephemeral (`InitMode.ephemeral`) modes select fixed profiles from
+`Confine`; ephemeral workers drop additional userns capabilities and syscalls
+and block all `AF_NETLINK` sockets. -/
+def hardening (host : Host) (mode : Spec.InitMode := .systemd) : List Opt :=
   [⟨.settings, some t!"no"⟩,
    ⟨.register, some t!"no"⟩,
    ⟨.keepUnit, none⟩,
    ⟨.privateUsers, some (decimal (Alloc.hostUid host.uidBase host.slot 0) ++ t!":65536")⟩,
    ⟨.privateUsersOwnership, some t!"off"⟩,
    ⟨.noNewPrivileges, some t!"yes"⟩,
-   ⟨.dropCapability, some (join t!"," Confine.droppedCaps)⟩,
-   ⟨.systemCallFilter, some (t!"~" ++ join t!" " Confine.deniedSyscalls)⟩,
-   ⟨.restrictAddressFamilies, some (join t!" " Confine.families)⟩]
+   ⟨.dropCapability, some (join t!"," (Confine.droppedCapsFor mode))⟩,
+   ⟨.systemCallFilter, some (t!"~" ++ join t!" " (Confine.deniedSyscallsFor mode))⟩,
+   ⟨.restrictAddressFamilies, some (join t!" " (Confine.familiesFor mode))⟩]
 
 /-- The options that place the sandbox: its root, its name, and the host
 files and attenuated per-sandbox runtime sockets it sees. -/
@@ -218,7 +220,7 @@ def placement (host : Host) (spec : Spec) : List Opt :=
 
 /-- Every option, in order. -/
 def options (host : Host) (spec : Spec) : List Opt :=
-  hardening host ++ placement host spec ++ [⟨.endOfOptions, none⟩]
+  hardening host spec.initMode ++ placement host spec ++ [⟨.endOfOptions, none⟩]
 
 /-- The arguments after `systemd-nspawn`: the options, then the program to
 run as PID 1 (and `--ephemeral` under `InitMode.ephemeral`). -/
@@ -226,9 +228,9 @@ def argv (host : Host) (spec : Spec) : List Text :=
   (options host spec).map Opt.render ++ [host.init] ++
     if spec.initMode == .ephemeral then [t!"--ephemeral"] else []
 
-/-- No spec changes a hardening option. -/
+/-- Every option in `hardening host spec.initMode` appears in `argv host spec`. -/
 theorem argv_hardened (host : Host) (spec : Spec) :
-    ∀ opt ∈ hardening host, opt.render ∈ argv host spec := by
+    ∀ opt ∈ hardening host spec.initMode, opt.render ∈ argv host spec := by
   intro opt mem
   simp only [argv, options, List.map_append, List.mem_append, List.mem_map]
   exact .inl (.inl (.inl (.inl ⟨opt, mem, rfl⟩)))
@@ -262,7 +264,7 @@ theorem argv_program (host : Host) (spec : Spec) :
     ∃ before after,
       argv host spec = before ++ [t!"--", host.init] ++ after ∧
       (after = [] ∨ after = [t!"--ephemeral"]) := by
-  refine ⟨(hardening host ++ placement host spec).map Opt.render,
+  refine ⟨(hardening host spec.initMode ++ placement host spec).map Opt.render,
     if spec.initMode == .ephemeral then [t!"--ephemeral"] else [], ?_, ?_⟩
   · simp [argv, options, Opt.render, Key.text, List.append_assoc]
   · cases spec.initMode <;> simp
@@ -282,23 +284,24 @@ theorem properties_hardened (host : Host) (spec : Spec) :
   simp [properties, propertiesWithSlice]
 
 /-- Every sandbox's nspawn command line disables settings files, sets
-no-new-privileges, drops `Confine.droppedCaps`, denies `Confine.deniedSyscalls`,
-and restricts socket address families to `Confine.families`. -/
+no-new-privileges, drops `Confine.droppedCapsFor spec.initMode`, denies
+`Confine.deniedSyscallsFor spec.initMode`, and restricts socket address
+families to `Confine.familiesFor spec.initMode`. -/
 theorem argv_confinement_flags (host : Host) (spec : Spec) :
     t!"--settings=no" ∈ argv host spec ∧
       t!"--no-new-privileges=yes" ∈ argv host spec ∧
-      (t!"--drop-capability=" ++ join t!"," Confine.droppedCaps) ∈ argv host spec ∧
-      (t!"--system-call-filter=~" ++ join t!" " Confine.deniedSyscalls) ∈ argv host spec ∧
-      (t!"--restrict-address-families=" ++ join t!" " Confine.families) ∈ argv host spec := by
+      (t!"--drop-capability=" ++ join t!"," (Confine.droppedCapsFor spec.initMode)) ∈ argv host spec ∧
+      (t!"--system-call-filter=~" ++ join t!" " (Confine.deniedSyscallsFor spec.initMode)) ∈ argv host spec ∧
+      (t!"--restrict-address-families=" ++ join t!" " (Confine.familiesFor spec.initMode)) ∈ argv host spec := by
   refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · simpa [Opt.render, Key.text] using argv_hardened host spec ⟨.settings, some t!"no"⟩ (by simp [hardening])
   · simpa [Opt.render, Key.text] using argv_hardened host spec ⟨.noNewPrivileges, some t!"yes"⟩ (by simp [hardening])
   · simpa [Opt.render, Key.text] using argv_hardened host spec
-      ⟨.dropCapability, some (join t!"," Confine.droppedCaps)⟩ (by simp [hardening])
+      ⟨.dropCapability, some (join t!"," (Confine.droppedCapsFor spec.initMode))⟩ (by simp [hardening])
   · simpa [Opt.render, Key.text] using argv_hardened host spec
-      ⟨.systemCallFilter, some (t!"~" ++ join t!" " Confine.deniedSyscalls)⟩ (by simp [hardening])
+      ⟨.systemCallFilter, some (t!"~" ++ join t!" " (Confine.deniedSyscallsFor spec.initMode))⟩ (by simp [hardening])
   · simpa [Opt.render, Key.text] using argv_hardened host spec
-      ⟨.restrictAddressFamilies, some (join t!" " Confine.families)⟩ (by simp [hardening])
+      ⟨.restrictAddressFamilies, some (join t!" " (Confine.familiesFor spec.initMode))⟩ (by simp [hardening])
 
 /-- No sandbox ever receives a direct host `/nix/store` bind mount or the host
 `nix-daemon` socket: every read-write `--bind` option targets only the

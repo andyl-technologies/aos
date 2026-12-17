@@ -280,11 +280,15 @@ def isGlobalUnicastV6 (s0 s1 s2 s3 s4 s5 s6 s7 : Nat) : Bool :=
     decide (s1 < 65536 ∧ s2 < 65536 ∧ s3 < 65536 ∧ s4 < 65536 ∧ s5 < 65536 ∧ s6 < 65536 ∧ s7 < 65536)
 
 /-- IPv4 ranges unconditionally forbidden by the host proxy even under explicit
-`Target.cidr` allow rules: unspecified (`0.0.0.0/8`), loopback (`127.0.0.0/8`),
-link-local/IMDS (`169.254.0.0/16`), multicast (`224.0.0.0/4`), and
-reserved/broadcast (`240.0.0.0/4`). -/
+`Target.cidr` allow rules: unspecified (`0.0.0.0/8`), CGNAT (`100.64.0.0/10`),
+Alibaba Cloud metadata (`100.100.100.200/32`), loopback (`127.0.0.0/8`),
+link-local/IMDS (`169.254.0.0/16`), GCP Private Google Access
+(`199.36.153.4/30`, `199.36.153.8/30`), GCP Private Service Connect / internal
+VIPs (`34.126.0.0/18`), multicast (`224.0.0.0/4`), and reserved/broadcast
+(`240.0.0.0/4`). -/
 def alwaysForbiddenV4 : List Cidr :=
-  [⟨0, 8⟩, ⟨2130706432, 8⟩, ⟨2851995648, 16⟩, ⟨3758096384, 4⟩, ⟨4026531840, 4⟩]
+  [⟨0, 8⟩, ⟨578682880, 18⟩, ⟨1681915904, 10⟩, ⟨1684301000, 32⟩, ⟨2130706432, 8⟩,
+   ⟨2851995648, 16⟩, ⟨3341064452, 30⟩, ⟨3341064456, 30⟩, ⟨3758096384, 4⟩, ⟨4026531840, 4⟩]
 
 /-- Whether an IPv4 address lies in an always-forbidden host-local, metadata,
 multicast, or reserved range. -/

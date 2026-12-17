@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -31,7 +32,11 @@ use serde_json::Value;
 
 use crate::rootfs::{is_mountpoint, parse_helper_args, read_stdin_json, with_idmap_fsuid};
 use crate::state::load_sandbox;
-use crate::sys::{make_mount_shared, mount_idmapped_bind, openat2_beneath_no_symlinks};
+use crate::sys::{
+    ensure_dir_beneath_no_symlinks, ensure_file_beneath_no_symlinks, make_mount_shared,
+    mount_idmapped_bind, mount_idmapped_bind_to_fd, open_dir_anchor, openat2_beneath_no_symlinks,
+    unlink_entry_beneath_no_symlinks, write_file_beneath_no_symlinks,
+};
 
 /// Store staging strategy used by `aos-sbx-store`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -838,6 +843,60 @@ fn query_nix_paths(
     Ok(out)
 }
 
+fn store_entry_name(store_path: &str) -> Result<&str, (i32, String)> {
+    let name = Path::new(store_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| (2, format!("invalid store path `{store_path}`")))?;
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err((2, format!("invalid store path `{store_path}`")));
+    }
+    Ok(name)
+}
+
+fn prepare_store_entry_mountpoint(
+    store_anchor: BorrowedFd<'_>,
+    name: &str,
+    is_dir: bool,
+) -> std::io::Result<OwnedFd> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid store entry name `{name}`"),
+        ));
+    }
+    if is_dir {
+        ensure_dir_beneath_no_symlinks(store_anchor, name, 0o755)
+    } else {
+        ensure_file_beneath_no_symlinks(store_anchor, name, 0o644)
+    }
+}
+
+fn prepare_broker_root_dirs(
+    root_anchor: BorrowedFd<'_>,
+    ephemeral: bool,
+) -> std::io::Result<Option<OwnedFd>> {
+    let _ = ensure_dir_beneath_no_symlinks(root_anchor, "nix/store", 0o755)?;
+    if !ephemeral {
+        let local_var_fd = ensure_dir_beneath_no_symlinks(root_anchor, "nix/var", 0o755)?;
+        Ok(Some(local_var_fd))
+    } else {
+        write_file_beneath_no_symlinks(
+            root_anchor,
+            "etc/nix/nix.conf",
+            b"experimental-features = nix-command flakes\nstore = unix:///run/host/build.sock\n",
+            0o644,
+            true,
+        )?;
+        Ok(None)
+    }
+}
+
+fn prepare_local_root_dirs(root_anchor: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
+    let _ = ensure_dir_beneath_no_symlinks(root_anchor, "nix/store", 0o755)?;
+    ensure_dir_beneath_no_symlinks(root_anchor, "nix/var", 0o755)
+}
+
 fn mount_store_entry(
     store_dir: &Path,
     store_path: &str,
@@ -846,40 +905,33 @@ fn mount_store_entry(
     let src = resolve_store_source(domain, store_path);
     let meta = fs::symlink_metadata(&src)
         .map_err(|e| (1, format!("stat store path `{store_path}`: {e}")))?;
-    let name = Path::new(store_path)
-        .file_name()
-        .ok_or_else(|| (2, format!("invalid store path `{store_path}`")))?;
-    let dst = store_dir.join(name);
+    let name = store_entry_name(store_path)?;
 
     fs::create_dir_all(store_dir).map_err(|e| (1, format!("mkdir store staging dir: {e}")))?;
-    if meta.is_dir() {
-        fs::create_dir_all(&dst)
-            .map_err(|e| (1, format!("mkdir store mountpoint {}: {e}", dst.display())))?;
-    } else if !dst.exists() {
-        File::create(&dst)
-            .map_err(|e| (1, format!("create store mountpoint {}: {e}", dst.display())))?;
-    }
+    let store_anchor = open_dir_anchor(store_dir)
+        .map_err(|e| (1, format!("open store dir {}: {e}", store_dir.display())))?;
+    let target_fd = prepare_store_entry_mountpoint(store_anchor.as_fd(), name, meta.is_dir())
+        .map_err(|e| (1, format!("prepare store mountpoint `{name}`: {e}")))?;
 
-    mount_idmapped_bind(&src, &dst, None, true, true, false, false)
+    mount_idmapped_bind_to_fd(&src, target_fd.as_fd(), None, true, true, false, false)
         .map_err(|e| (1, format!("bind-mount store path `{store_path}`: {e}")))?;
     Ok(())
 }
 
 fn unmount_store_entry(store_dir: &Path, store_path: &str) {
-    let Some(name) = Path::new(store_path).file_name() else {
+    let Ok(name) = store_entry_name(store_path) else {
         return;
     };
     let dst = store_dir.join(name);
     if let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) {
-        // SAFETY: Lazy-unmounting a staging bind mount under `store_dir`.
+        // SAFETY: Lazy-unmounting a staging bind mount under `store_dir` with `UMOUNT_NOFOLLOW`
+        // so a guest-planted symlink can never redirect `umount2`.
         unsafe {
-            let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH);
+            let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW);
         }
     }
-    if dst.is_dir() {
-        let _ = fs::remove_dir(&dst);
-    } else {
-        let _ = fs::remove_file(&dst);
+    if let Ok(store_anchor) = open_dir_anchor(store_dir) {
+        let _ = unlink_entry_beneath_no_symlinks(store_anchor.as_fd(), name);
     }
 }
 
@@ -911,55 +963,56 @@ fn prepare_broker_readonly_store_mount(
             .map_err(|e| (1, format!("mark broker /nix/store stage MS_SHARED: {e}")))?;
     }
 
+    let store_anchor = open_dir_anchor(&store_stage).map_err(|e| {
+        (
+            1,
+            format!("open broker store stage {}: {e}", store_stage.display()),
+        )
+    })?;
+
     if let Some(init_path) = &job.init
-        && let Some(init_name) = Path::new(init_path).file_name()
+        && let Ok(init_name) = store_entry_name(init_path)
     {
-        let mp = store_stage.join(init_name);
-        if !mp.exists() {
-            let _ = fs::write(&mp, b"");
-        }
+        let _ = ensure_file_beneath_no_symlinks(store_anchor.as_fd(), init_name, 0o644).map_err(
+            |e| {
+                (
+                    1,
+                    format!("prepare broker init mountpoint `{init_name}`: {e}"),
+                )
+            },
+        )?;
     }
 
     // Pre-create `.links` inside the read-only `/nix/store` stage so offline
     // `LocalStore` verification (`nix-store --serve --write` in
     // `aos-package-runtime container-startup`) sees `.links` already present
     // instead of failing with `EROFS` on `mkdir("/nix/store/.links")`.
-    let links_dir = store_stage.join(".links");
-    let _ = fs::create_dir_all(&links_dir);
-    let _ = fs::set_permissions(&links_dir, fs::Permissions::from_mode(0o755));
+    let _ = ensure_dir_beneath_no_symlinks(store_anchor.as_fd(), ".links", 0o755)
+        .map_err(|e| (1, format!("prepare broker store .links dir: {e}")))?;
 
     if root_dir.is_dir() {
         let uid_first = job
             .slot
             .zip(job.uid_base)
             .map(|(slot, base)| host_uid(base, slot, 0));
+        let root_anchor = open_dir_anchor(root_dir)
+            .map_err(|e| (1, format!("open root anchor {}: {e}", root_dir.display())))?;
         let local_var_dst = root_dir.join("nix/var");
-        let prepare_dirs = || -> std::io::Result<()> {
-            fs::create_dir_all(root_dir.join("nix/store"))?;
-            if !job.ephemeral {
-                fs::create_dir_all(&local_var_dst)?;
-            } else {
-                let etc_nix = root_dir.join("etc/nix");
-                fs::create_dir_all(&etc_nix)?;
-                fs::write(
-                    etc_nix.join("nix.conf"),
-                    b"experimental-features = nix-command flakes\nstore = unix:///run/host/build.sock\n",
-                )?;
-            }
-            Ok(())
-        };
-        if let Some(uf) = uid_first {
-            let _ = with_idmap_fsuid(uf, prepare_dirs);
+        let local_var_fd = if let Some(uf) = uid_first {
+            with_idmap_fsuid(uf, || {
+                prepare_broker_root_dirs(root_anchor.as_fd(), job.ephemeral)
+            })
         } else {
-            let _ = prepare_dirs();
+            prepare_broker_root_dirs(root_anchor.as_fd(), job.ephemeral)
         }
+        .map_err(|e| (1, format!("prepare broker root dirs: {e}")))?;
 
         // Systemd-mode broker sandboxes still run offline `aos-package-runtime`
         // store verification against a seeded local `/nix/var/nix/db/db.sqlite`
         // while `/nix/store` remains strictly read-only (`--bind-ro`). Mount the
         // host `nix-var` tree through the slot's ID-mapped `rw` view so guest
         // UID 0 owns `/nix/var/nix` cleanly without double-idmapping.
-        if !job.ephemeral {
+        if let Some(local_var_fd) = local_var_fd {
             let nix_var = PathBuf::from(sandbox_dir(id)).join("nix-var");
             for sub in [
                 nix_var.join("nix/db"),
@@ -982,8 +1035,16 @@ fn prepare_broker_readonly_store_mount(
                 nix_var
             };
             if !is_mountpoint(&local_var_dst) {
-                mount_idmapped_bind(&var_src, &local_var_dst, None, false, false, false, false)
-                    .map_err(|e| (1, format!("bind-mount broker /nix/var: {e}")))?;
+                mount_idmapped_bind_to_fd(
+                    &var_src,
+                    local_var_fd.as_fd(),
+                    None,
+                    false,
+                    false,
+                    false,
+                    false,
+                )
+                .map_err(|e| (1, format!("bind-mount broker /nix/var: {e}")))?;
             }
         }
     }
@@ -1058,28 +1119,41 @@ fn prepare_local_store_mounts(
             .map_err(|e| (1, format!("mark local /nix/store stage MS_SHARED: {e}")))?;
     }
 
+    let store_anchor = open_dir_anchor(&store_stage).map_err(|e| {
+        (
+            1,
+            format!("open local store stage {}: {e}", store_stage.display()),
+        )
+    })?;
+
     // Pre-create mountpoint placeholder for `policy.init` inside the writable store stage.
     if let Some(init_path) = &job.init
-        && let Some(init_name) = Path::new(init_path).file_name()
+        && let Ok(init_name) = store_entry_name(init_path)
     {
-        let mp = store_stage.join(init_name);
-        if !mp.exists() {
-            if let Some(uf) = uid_first {
-                let _ = with_idmap_fsuid(uf, || fs::write(&mp, b""));
-            } else {
-                let _ = fs::write(&mp, b"");
-            }
-        }
+        let init_res = if let Some(uf) = uid_first {
+            with_idmap_fsuid(uf, || {
+                ensure_file_beneath_no_symlinks(store_anchor.as_fd(), init_name, 0o644)
+            })
+        } else {
+            ensure_file_beneath_no_symlinks(store_anchor.as_fd(), init_name, 0o644)
+        };
+        let _ = init_res.map_err(|e| {
+            (
+                1,
+                format!("prepare local init mountpoint `{init_name}`: {e}"),
+            )
+        })?;
     }
 
     if root_dir.is_dir() {
-        if let Some(uf) = uid_first {
-            let _ = with_idmap_fsuid(uf, || {
-                fs::create_dir_all(root_dir.join("nix/store"))?;
-                fs::create_dir_all(&local_var_dst)?;
-                Ok(())
-            });
+        let root_anchor = open_dir_anchor(root_dir)
+            .map_err(|e| (1, format!("open root anchor {}: {e}", root_dir.display())))?;
+        let local_var_fd = if let Some(uf) = uid_first {
+            with_idmap_fsuid(uf, || prepare_local_root_dirs(root_anchor.as_fd()))
+        } else {
+            prepare_local_root_dirs(root_anchor.as_fd())
         }
+        .map_err(|e| (1, format!("prepare local root nix dirs: {e}")))?;
 
         let var_src = if rw_mapped.join("nix-var").is_dir() {
             rw_mapped.join("nix-var")
@@ -1087,8 +1161,16 @@ fn prepare_local_store_mounts(
             nix_var
         };
         if !is_mountpoint(&local_var_dst) {
-            mount_idmapped_bind(&var_src, &local_var_dst, None, false, false, false, false)
-                .map_err(|e| (1, format!("bind-mount local /nix/var: {e}")))?;
+            mount_idmapped_bind_to_fd(
+                &var_src,
+                local_var_fd.as_fd(),
+                None,
+                false,
+                false,
+                false,
+                false,
+            )
+            .map_err(|e| (1, format!("bind-mount local /nix/var: {e}")))?;
         }
     }
 
@@ -1104,35 +1186,29 @@ fn mount_local_store_entry(
     let src = resolve_store_source(domain, store_path);
     let meta = fs::symlink_metadata(&src)
         .map_err(|e| (1, format!("stat store path `{store_path}`: {e}")))?;
-    let name = Path::new(store_path)
-        .file_name()
-        .ok_or_else(|| (2, format!("invalid store path `{store_path}`")))?;
-    let dst = store_dir.join(name);
-
-    with_idmap_fsuid(uid_first, || {
-        if meta.is_dir() {
-            fs::create_dir_all(&dst)
-        } else if !dst.exists() {
-            File::create(&dst).map(|_| ())
-        } else {
-            Ok(())
-        }
-    })
-    .map_err(|e| {
+    let name = store_entry_name(store_path)?;
+    let store_anchor = open_dir_anchor(store_dir).map_err(|e| {
         (
             1,
-            format!("prepare local store mountpoint {}: {e}", dst.display()),
+            format!("open local store dir {}: {e}", store_dir.display()),
         )
     })?;
+
+    let target_fd = with_idmap_fsuid(uid_first, || {
+        prepare_store_entry_mountpoint(store_anchor.as_fd(), name, meta.is_dir())
+    })
+    .map_err(|e| (1, format!("prepare local store mountpoint `{name}`: {e}")))?;
 
     // Host `/nix/store` paths are already world-readable/executable (`0444`/`0555`)
     // and often reside on EROFS/overlayfs which does not support `MOUNT_ATTR_IDMAP`.
-    mount_idmapped_bind(&src, &dst, None, true, true, false, false).map_err(|e| {
-        (
-            1,
-            format!("bind-mount local store path `{store_path}`: {e}"),
-        )
-    })?;
+    mount_idmapped_bind_to_fd(&src, target_fd.as_fd(), None, true, true, false, false).map_err(
+        |e| {
+            (
+                1,
+                format!("bind-mount local store path `{store_path}`: {e}"),
+            )
+        },
+    )?;
     Ok(())
 }
 
@@ -1329,5 +1405,77 @@ mod tests {
         }))
         .expect("valid domain");
         assert_eq!(valid_dom.domain.as_deref(), Some("private/team-a"));
+    }
+
+    #[test]
+    fn store_helper_anchor_preparation_rejects_symlinks_in_upper_and_store_upper() {
+        use std::os::fd::AsFd;
+
+        use crate::sys::open_dir_anchor;
+
+        use super::{
+            prepare_broker_root_dirs, prepare_local_root_dirs, prepare_store_entry_mountpoint,
+        };
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let host_dir = tmp.path().join("host-sensitive");
+        fs::create_dir_all(&host_dir).expect("mkdir host-sensitive");
+        let host_file = host_dir.join("nix.conf");
+        fs::write(&host_file, b"host-original").expect("write host file");
+
+        // 1. Symlinked `etc` in `upper/` must be rejected by `prepare_broker_root_dirs(ephemeral=true)`
+        //    before creating `host-sensitive/nix` or modifying `host-sensitive/nix.conf`.
+        let upper_etc = tmp.path().join("upper-etc");
+        fs::create_dir_all(&upper_etc).expect("mkdir upper-etc");
+        symlink(&host_dir, upper_etc.join("etc")).expect("symlink etc");
+        let anchor = open_dir_anchor(&upper_etc).expect("open anchor");
+        assert!(prepare_broker_root_dirs(anchor.as_fd(), true).is_err());
+        assert!(!host_dir.join("nix").exists());
+
+        // 2. Symlinked `etc/nix/nix.conf` in `upper/` must be rejected without touching host file.
+        let upper_conf = tmp.path().join("upper-conf");
+        fs::create_dir_all(upper_conf.join("etc/nix")).expect("mkdir upper-conf/etc/nix");
+        symlink(&host_file, upper_conf.join("etc/nix/nix.conf")).expect("symlink nix.conf");
+        let anchor = open_dir_anchor(&upper_conf).expect("open anchor");
+        assert!(prepare_broker_root_dirs(anchor.as_fd(), true).is_err());
+        assert_eq!(
+            fs::read(&host_file).expect("read host file"),
+            b"host-original"
+        );
+
+        // 3. Symlinked `nix/var` in `upper/` must be rejected by both broker and local preparation.
+        let upper_var = tmp.path().join("upper-var");
+        fs::create_dir_all(upper_var.join("nix")).expect("mkdir upper-var/nix");
+        symlink(&host_dir, upper_var.join("nix/var")).expect("symlink nix/var");
+        let anchor = open_dir_anchor(&upper_var).expect("open anchor");
+        assert!(prepare_broker_root_dirs(anchor.as_fd(), false).is_err());
+        assert!(prepare_local_root_dirs(anchor.as_fd()).is_err());
+
+        // 4. Symlinks planted inside `nix-store-upper` for a store entry mountpoint must be rejected
+        //    for both directory and file store entries.
+        let store_upper = tmp.path().join("nix-store-upper");
+        fs::create_dir_all(&store_upper).expect("mkdir nix-store-upper");
+        let dir_entry = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dir-pkg";
+        let file_entry = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-file-pkg";
+        symlink(&host_dir, store_upper.join(dir_entry)).expect("symlink dir entry");
+        symlink(&host_file, store_upper.join(file_entry)).expect("symlink file entry");
+
+        let store_anchor = open_dir_anchor(&store_upper).expect("open store anchor");
+        assert!(prepare_store_entry_mountpoint(store_anchor.as_fd(), dir_entry, true).is_err());
+        assert!(prepare_store_entry_mountpoint(store_anchor.as_fd(), file_entry, false).is_err());
+        assert_eq!(
+            fs::read(&host_file).expect("read host file"),
+            b"host-original"
+        );
+
+        // 5. Clean entries succeed and return pinned descriptors.
+        let clean_dir = "cccccccccccccccccccccccccccccccc-clean-dir";
+        let clean_file = "dddddddddddddddddddddddddddddddd-clean-file";
+        let _dir_fd =
+            prepare_store_entry_mountpoint(store_anchor.as_fd(), clean_dir, true).expect("dir fd");
+        let _file_fd = prepare_store_entry_mountpoint(store_anchor.as_fd(), clean_file, false)
+            .expect("file fd");
+        assert!(store_upper.join(clean_dir).is_dir());
+        assert!(store_upper.join(clean_file).is_file());
     }
 }

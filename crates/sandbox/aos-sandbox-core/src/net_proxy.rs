@@ -154,18 +154,58 @@ pub const fn is_global_unicast_ipv6(addr: Ipv6Addr) -> bool {
     in_global_unicast && !is_ietf_2001_23 && !is_doc_rfc3849 && !is_6to4 && !is_doc_rfc9637
 }
 
-/// Returns `true` when an IPv4 address lies in a host-local, metadata,
-/// multicast, or reserved range that the host proxy must unconditionally deny
-/// even if an explicit `Target::Cidr` allow rule covers it:
+/// Returns `true` when an IPv4 address lies in RFC 6598 Shared Address Space /
+/// CGNAT (`100.64.0.0/10`), frequently used for internal VPC/overlay/mesh
+/// networks and Alibaba Cloud metadata (`100.100.100.200/32`).
+#[must_use]
+pub const fn is_ipv4_cgnat(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (b & 0xc0) == 64
+}
+
+/// Returns `true` when an IPv4 address lies in a well-known cloud-internal VIP
+/// or metadata address range that routes to cloud control-plane / VPC services
+/// despite looking like a public or CGNAT IP:
+/// - `199.36.153.4/30` (GCP Private Google Access `restricted.googleapis.com`)
+/// - `199.36.153.8/30` (GCP Private Google Access `private.googleapis.com`)
+/// - `34.126.0.0/18` (GCP Private Service Connect / internal cloud VIPs)
+/// - `100.100.100.200/32` (Alibaba Cloud instance metadata service)
+#[must_use]
+pub const fn is_ipv4_cloud_vip(ip: Ipv4Addr) -> bool {
+    let [a, b, c, d] = ip.octets();
+    let is_gcp_pga = a == 199 && b == 36 && c == 153 && ((d & 0xfc) == 4 || (d & 0xfc) == 8);
+    let is_gcp_psc = a == 34 && b == 126 && (c & 0xc0) == 0;
+    let is_alibaba_imds = a == 100 && b == 100 && c == 100 && d == 200;
+    is_gcp_pga || is_gcp_psc || is_alibaba_imds
+}
+
+/// Returns `true` when an IPv4 address must be unconditionally denied even for
+/// an explicit host-configured mirror with `allow_private_ip = true`:
 /// - `0.0.0.0/8` (unspecified / "this network")
 /// - `127.0.0.0/8` (loopback)
 /// - `169.254.0.0/16` (link-local / cloud IMDS)
 /// - `224.0.0.0/4` (multicast)
 /// - `240.0.0.0/4` (reserved / limited broadcast)
+/// - Cloud-internal VIPs and metadata endpoints ([`is_ipv4_cloud_vip`])
+#[must_use]
+pub const fn is_ipv4_forbidden_for_private_mirror(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224 || is_ipv4_cloud_vip(ip)
+}
+
+/// Returns `true` when an IPv4 address lies in a host-local, metadata, CGNAT,
+/// cloud-internal VIP, multicast, or reserved range that the host proxy must
+/// unconditionally deny even if an explicit `Target::Cidr` allow rule covers it:
+/// - `0.0.0.0/8` (unspecified / "this network")
+/// - `100.64.0.0/10` (RFC 6598 CGNAT, including `100.100.100.200/32`)
+/// - `127.0.0.0/8` (loopback)
+/// - `169.254.0.0/16` (link-local / cloud IMDS)
+/// - `199.36.153.4/30`, `199.36.153.8/30`, `34.126.0.0/18` (cloud-internal VIPs)
+/// - `224.0.0.0/4` (multicast)
+/// - `240.0.0.0/4` (reserved / limited broadcast)
 #[must_use]
 pub const fn is_ipv4_always_forbidden(ip: Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
-    a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224
+    is_ipv4_forbidden_for_private_mirror(ip) || is_ipv4_cgnat(ip)
 }
 
 /// Returns `true` when an IPv6 address must be unconditionally denied by the

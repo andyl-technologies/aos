@@ -36,7 +36,7 @@ use aos_sandbox_core::spec::{
 use serde::{Deserialize, Serialize};
 use terrane_surfaces::reapi::BlobDigest;
 use thiserror::Error;
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 
 /// Serde adapter serializing [`BlobDigest`] as `{ alg, hash, size }` with a
 /// 64-character lowercase hexadecimal `hash`.
@@ -444,6 +444,10 @@ fn operation_record_weight(rec: &OperationRecord) -> usize {
         .saturating_add(state_bytes)
 }
 
+/// Default maximum concurrent REAPI v2 ephemeral worker builds when no shared
+/// build semaphore is injected.
+pub const DEFAULT_MAX_REAPI_ACTIVE_BUILDS: usize = 4;
+
 /// REAPI v2 `Execution` and `Operations` dispatcher bound to one immutable
 /// [`BuildScope`].
 pub struct ReapiExecutionBroker {
@@ -452,6 +456,7 @@ pub struct ReapiExecutionBroker {
     action_cache: RwLock<BoundedMap<(String, BlobDigest), ReapiActionResult>>,
     operations: RwLock<BoundedMap<String, OperationRecord>>,
     next_op_id: AtomicU64,
+    build_semaphore: Arc<Semaphore>,
     runner: Arc<dyn ActionRunner>,
 }
 
@@ -463,6 +468,23 @@ impl ReapiExecutionBroker {
         scope: Arc<RwLock<BuildScope>>,
         base_image: String,
         runner: Arc<dyn ActionRunner>,
+    ) -> Self {
+        Self::with_build_semaphore(
+            scope,
+            base_image,
+            runner,
+            Arc::new(Semaphore::new(DEFAULT_MAX_REAPI_ACTIVE_BUILDS)),
+        )
+    }
+
+    /// Creates a new [`ReapiExecutionBroker`] gated by an explicit shared
+    /// `build_semaphore` (for example shared with [`crate::nix_wire::NixWorkerState`]).
+    #[must_use]
+    pub fn with_build_semaphore(
+        scope: Arc<RwLock<BuildScope>>,
+        base_image: String,
+        runner: Arc<dyn ActionRunner>,
+        build_semaphore: Arc<Semaphore>,
     ) -> Self {
         Self {
             scope,
@@ -476,6 +498,7 @@ impl ReapiExecutionBroker {
                 MAX_OPERATIONS_BYTES,
             )),
             next_op_id: AtomicU64::new(1),
+            build_semaphore,
             runner,
         }
     }
@@ -545,6 +568,12 @@ impl ReapiExecutionBroker {
             &self.base_image,
             &d_action,
         );
+
+        let _permit = self
+            .build_semaphore
+            .acquire()
+            .await
+            .map_err(|_| ReapiExecError::Runner("build semaphore closed".to_string()))?;
 
         let mut result = self
             .runner
