@@ -23,7 +23,9 @@
 }:
 testing.mkVMTest {
   name = "terrane-kernel-primitives";
-  memory = 1024;
+  memory = 1536;
+  extraWritableMiB = 1536;
+  timeout = 420;
   rootfsDeps = [
     pkgs.terrane
     pkgs.composefs
@@ -370,7 +372,7 @@ testing.mkVMTest {
     fuse_proc = None
     try:
         # 5. Mount live terrane-fuse in --mode following with FUSE 7.40 passthrough
-        # as UID 424 + CAP_SYS_ADMIN.
+        #    and short --lease-ttl 3 so we verify automatic background lease renewal past 2 * --lease-ttl!
         fuse_proc = subprocess.Popen(
             [
                 SETPRIV_BIN,
@@ -388,6 +390,8 @@ testing.mkVMTest {
                 str(CACHE_SOCK),
                 "--mode",
                 "following",
+                "--lease-ttl",
+                "3",
                 "--passthrough",
             ],
             stdout=subprocess.PIPE,
@@ -420,8 +424,14 @@ testing.mkVMTest {
         assert os.readlink(FUSE_MOUNT / "sub" / "link") == "../hello.txt"
         assert (FUSE_MOUNT / "empty.txt").read_bytes() == b""
         assert (FUSE_MOUNT / "hello.txt").read_bytes() == payload
-        assert (FUSE_MOUNT / "sub" / "data.txt").read_bytes() == b"nested payload\n"
         assert stat.S_IMODE(os.stat(FUSE_MOUNT / "bin" / "run.sh").st_mode) & 0o111 != 0
+
+        # Wait strictly past 2 * --lease-ttl (6s -> sleep 7s) BEFORE opening uncached
+        # sub/data.txt and sub/big.bin, proving terrane-fuse's background LeaseRenewer
+        # kept the lease alive without expiring!
+        time.sleep(7.0)
+        assert (FUSE_MOUNT / "sub" / "data.txt").read_bytes() == b"nested payload\n"
+        assert (CACHE_ROOT / "state" / "leases.journal").exists() or (CACHE_ROOT / "state" / "leases").exists()
 
         # Multi-chunk 256 KiB file assembled on miss, sealed with fs-verity, served via FUSE passthrough.
         got_big = (FUSE_MOUNT / "sub" / "big.bin").read_bytes()
@@ -712,7 +722,13 @@ testing.mkVMTest {
         assert resp[0] == 1 and not fds, resp
         lease_id = resp[1]
 
+        # Legacy unleased MeasureVerity ([6, file_id]) MUST be rejected fail-closed.
         send_req(s, [6, file_id])
+        err_resp, err_fds = recv_resp(s)
+        assert err_resp[0] == 7 and not err_fds, f"expected unleased MeasureVerity error, got {{err_resp}}"
+
+        # Lease-gated MeasureVerity ([6, lease_id, file_id]) succeeds.
+        send_req(s, [6, lease_id, file_id])
         resp, fds = recv_resp(s)
         assert resp[0] == 6 and len(resp[1]) == 32 and not fds, resp
         verity_hex = resp[1].hex()
@@ -861,6 +877,204 @@ testing.mkVMTest {
             extra_groups=[422],
             check=True,
         )
+
+        # 6b. Exercise terrane-seal with > 8 concurrent connections (12 idle connections held open
+        #     while 4 additional worker connections actively seal files) + concurrent paginated
+        #     SyncRecoverPage without corrupting any concurrent seal!
+        seal_stress_code = f"""
+    import array, concurrent.futures, os, pathlib, socket, struct
+
+    IV = [
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+    ]
+    MSG_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
+
+    def rotr32(x, n):
+        return ((x >> n) | ((x << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+    def g(s, a, b, c, d, mx, my):
+        s[a] = (s[a] + s[b] + mx) & 0xFFFFFFFF
+        s[d] = rotr32(s[d] ^ s[a], 16)
+        s[c] = (s[c] + s[d]) & 0xFFFFFFFF
+        s[b] = rotr32(s[b] ^ s[c], 12)
+        s[a] = (s[a] + s[b] + my) & 0xFFFFFFFF
+        s[d] = rotr32(s[d] ^ s[a], 8)
+        s[c] = (s[c] + s[d]) & 0xFFFFFFFF
+        s[b] = rotr32(s[b] ^ s[c], 7)
+
+    def blake3_single_block(data):
+        m = list(struct.unpack("<16I", data.ljust(64, b"\\x00")))
+        s = list(IV) + IV[:4] + [0, 0, len(data), 1 | 2 | 8]
+        for r in range(7):
+            g(s, 0, 4, 8, 12, m[0], m[1])
+            g(s, 1, 5, 9, 13, m[2], m[3])
+            g(s, 2, 6, 10, 14, m[4], m[5])
+            g(s, 3, 7, 11, 15, m[6], m[7])
+            g(s, 0, 5, 10, 15, m[8], m[9])
+            g(s, 1, 6, 11, 12, m[10], m[11])
+            g(s, 2, 7, 8, 13, m[12], m[13])
+            g(s, 3, 4, 9, 14, m[14], m[15])
+            if r < 6:
+                m = [m[i] for i in MSG_PERM]
+        return struct.pack("<8I", *[(s[i] ^ s[i + 8]) & 0xFFFFFFFF for i in range(8)])
+
+    def cbor_head(major, n):
+        hi = major << 5
+        if n < 24:
+            return bytes([hi | n])
+        if n < 0x100:
+            return bytes([hi | 24, n])
+        if n < 0x10000:
+            return struct.pack(">BH", hi | 25, n)
+        if n < 0x100000000:
+            return struct.pack(">BI", hi | 26, n)
+        return struct.pack(">BQ", hi | 27, n)
+
+    def cbor_encode(obj):
+        if isinstance(obj, int):
+            return cbor_head(0, obj)
+        if isinstance(obj, bytes):
+            return cbor_head(2, len(obj)) + obj
+        if isinstance(obj, str):
+            b = obj.encode("utf-8")
+            return cbor_head(3, len(b)) + b
+        if isinstance(obj, list):
+            return cbor_head(4, len(obj)) + b"".join(cbor_encode(x) for x in obj)
+        raise TypeError(type(obj))
+
+    def cbor_decode_at(buf, off):
+        b = buf[off]
+        major, ai = b >> 5, b & 0x1F
+        off += 1
+        if ai < 24:
+            val = ai
+        elif ai == 24:
+            val, off = buf[off], off + 1
+        elif ai == 25:
+            val, off = struct.unpack_from(">H", buf, off)[0], off + 2
+        elif ai == 26:
+            val, off = struct.unpack_from(">I", buf, off)[0], off + 4
+        elif ai == 27:
+            val, off = struct.unpack_from(">Q", buf, off)[0], off + 8
+        else:
+            raise ValueError(ai)
+        if major == 0:
+            return val, off
+        if major == 2:
+            return buf[off:off + val], off + val
+        if major == 3:
+            return buf[off:off + val].decode("utf-8"), off + val
+        if major == 4:
+            out = []
+            for _ in range(val):
+                item, off = cbor_decode_at(buf, off)
+                out.append(item)
+            return out, off
+        raise ValueError(major)
+
+    def send_req(sock, req, fd=None):
+        body = cbor_encode(req)
+        frame = struct.pack(">I", len(body)) + body
+        if fd is not None:
+            sock.sendmsg([frame], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+        else:
+            sock.sendall(frame)
+
+    def recv_resp(sock):
+        head = b""
+        while len(head) < 4:
+            c = sock.recv(4 - len(head))
+            assert c, "EOF reading sealer header"
+            head += c
+        n = struct.unpack(">I", head)[0]
+        body = b""
+        while len(body) < n:
+            c = sock.recv(n - len(body))
+            assert c, "EOF reading sealer body"
+            body += c
+        val, end = cbor_decode_at(body, 0)
+        assert end == len(body)
+        return val
+
+    SEAL_SOCK = {str(SEAL_SOCK)!r}
+    CHUNKS_DIR = pathlib.Path({str(CACHE_ROOT / 'chunks')!r})
+    SEALED_DIR = pathlib.Path({str(CACHE_ROOT / 'sealed')!r})
+
+    # Hold 12 idle persistent connections open (> MAX_CONCURRENT_WORKERS = 8).
+    idle_socks = []
+    for _ in range(12):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(30.0)
+        s.connect(SEAL_SOCK)
+        idle_socks.append(s)
+
+    def seal_worker(idx):
+        results = []
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(30.0)
+            s.connect(SEAL_SOCK)
+            for j in range(2):
+                data = f"seal-stress-worker-{{idx}}-item-{{j}}".encode("utf-8")
+                fid = blake3_single_block(b"terrane-file-v1\\x00" + data)
+                tmp = CHUNKS_DIR / f"seal-stress-{{idx}}-{{j}}.bin"
+                tmp.write_bytes(data)
+                fd = os.open(tmp, os.O_RDONLY)
+                try:
+                    send_req(s, [1, fid, len(data)], fd=fd)
+                finally:
+                    os.close(fd)
+                    tmp.unlink()
+                resp = recv_resp(s)
+                assert resp[0] == 1 and len(resp[1]) == 32, (idx, j, resp)
+                results.append((fid.hex(), data))
+        return results
+
+    def recover_pages_worker():
+        pages = 0
+        seen = 0
+        cursor = []
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(30.0)
+            s.connect(SEAL_SOCK)
+            while True:
+                send_req(s, [5, 0, cursor, 2])
+                resp = recv_resp(s)
+                assert resp[0] == 5, f"SyncRecoverPage failed: {{resp}}"
+                pages += 1
+                seen += len(resp[1])
+                next_cur = resp[2]
+                if not next_cur:
+                    break
+                cursor = next_cur
+        assert pages >= 1 and seen >= 1, (pages, seen)
+        return pages, seen
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as ex:
+            seal_futs = [ex.submit(seal_worker, w) for w in range(4)]
+            rec_fut = ex.submit(recover_pages_worker)
+            all_sealed = []
+            for fut in seal_futs:
+                all_sealed.extend(fut.result())
+            rec_pages, rec_seen = rec_fut.result()
+        for fid_hex, data in all_sealed:
+            p = SEALED_DIR / fid_hex[:2] / fid_hex
+            assert p.read_bytes() == data, (str(p), data)
+    finally:
+        for s in idle_socks:
+            s.close()
+    print(f"SEAL_CONCURRENT_OK sealed={{len(all_sealed)}} recover_pages={{rec_pages}} recover_seen={{rec_seen}}")
+    """
+        seal_stress_res = subprocess.run(
+            ["${pkgs.python3}/bin/python3", "-c", seal_stress_code],
+            user=422,
+            group=422,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert "SEAL_CONCURRENT_OK" in seal_stress_res.stdout, (seal_stress_res.stdout, seal_stress_res.stderr)
     except Exception:
         for label, proc in (("terrane-fuse", fuse_proc), ("terrane-cached", cache_proc), ("terrane-seal", seal_proc)):
             if proc is not None:
@@ -950,7 +1164,289 @@ testing.mkVMTest {
     finally:
         subprocess.run([UMOUNT_BIN, "/mnt/cfs-meta"], check=True)
 
-    print("terrane kernel primitives VM qualification passed")
+    # 8. Exercise terrane-cached eviction past > 512 items under tight prjquota
+    #    with > 256 items permanently pinned (proving zero scan_limit=256 QuotaExceeded livelock).
+    EVICT_ROOT = pathlib.Path("/mnt/terrane-fs/evict-cache")
+    EVICT_IPC = pathlib.Path("/run/terrane-evict")
+    EVICT_IPC.mkdir(parents=True, exist_ok=True)
+    os.chown(EVICT_IPC, 422, 422)
+    os.chmod(EVICT_IPC, 0o3770)
+    EVICT_SEAL_SOCK = EVICT_IPC / "seal.sock"
+    EVICT_CACHE_SOCK = EVICT_IPC / "cache.sock"
+
+    subprocess.run(
+        [
+            f"{TERRANE_BIN}/terrane-cached",
+            "--setup-root",
+            "--root", str(EVICT_ROOT),
+            "--project-id", "429",
+            "--limit-bytes", "9437184",
+            "--max-inodes", "65536",
+            "--seal-uid", "423",
+            "--cache-uid", "422",
+            "--cache-gid", "422",
+        ],
+        check=True,
+    )
+
+    EVICT_STORE = pathlib.Path("/var/work/evict-store")
+    EVICT_SRC = pathlib.Path("/var/work/evict-src")
+    EVICT_STORE.mkdir(parents=True, exist_ok=True)
+    EVICT_SRC.mkdir(parents=True, exist_ok=True)
+    evict_items = []
+    for i in range(700):
+        item_data = f"evict-item-{i:04d}-padded-payload-40bytes!".encode("utf-8")
+        assert len(item_data) <= 47
+        (EVICT_SRC / f"f_{i:04d}.txt").write_bytes(item_data)
+        cid = blake3_single_block(b"terrane-chunk-v1\x00" + item_data)
+        fid = blake3_single_block(b"terrane-file-v1\x00" + item_data)
+        evict_items.append((fid.hex(), cid.hex(), len(item_data), item_data.decode("utf-8")))
+
+    evict_store_url = f"file://{EVICT_STORE}"
+    run_terrane("init", "--store", evict_store_url, "--json")
+    run_terrane("commit", "--store", evict_store_url, "--ref", "heads/evict", "--message", "evict-600", str(EVICT_SRC), "--json")
+    for root, dirs, files in os.walk(EVICT_STORE):
+        os.chown(root, 422, 422)
+        os.chmod(root, 0o755)
+        for name in dirs:
+            p = os.path.join(root, name)
+            os.chown(p, 422, 422)
+            os.chmod(p, 0o755)
+        for name in files:
+            p = os.path.join(root, name)
+            os.chown(p, 422, 422)
+            os.chmod(p, 0o644)
+
+    evict_manifest_path = pathlib.Path("/var/work/evict-items.json")
+    evict_manifest_path.write_text(json.dumps(evict_items))
+    os.chmod(evict_manifest_path, 0o644)
+
+    evict_seal = subprocess.Popen(
+        [
+            f"{TERRANE_BIN}/terrane-seal",
+            "--root", str(EVICT_ROOT),
+            "--socket", str(EVICT_SEAL_SOCK),
+            "--cache-uid", "422",
+        ],
+        user=423,
+        group=423,
+        extra_groups=[422],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    wait_for_socket(EVICT_SEAL_SOCK, evict_seal, "terrane-seal-evict")
+    evict_cache = subprocess.Popen(
+        [
+            f"{TERRANE_BIN}/terrane-cached",
+            "--socket", str(EVICT_CACHE_SOCK),
+            "--sealer-socket", str(EVICT_SEAL_SOCK),
+            "--root", str(EVICT_ROOT),
+            "--limit-bytes", "6291456",
+            "--grace-secs", "0",
+            "--store", evict_store_url,
+            "--sealer-uid", "423",
+            "--reader-uid", "424",
+        ],
+        user=422,
+        group=422,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    wait_for_socket(EVICT_CACHE_SOCK, evict_cache, "terrane-cached-evict")
+    try:
+        evict_driver = f"""
+    import array, json, os, socket, struct
+
+    def cbor_head(major, n):
+        hi = major << 5
+        if n < 24:
+            return bytes([hi | n])
+        if n < 0x100:
+            return bytes([hi | 24, n])
+        if n < 0x10000:
+            return struct.pack(">BH", hi | 25, n)
+        if n < 0x100000000:
+            return struct.pack(">BI", hi | 26, n)
+        return struct.pack(">BQ", hi | 27, n)
+
+    def cbor_encode(obj):
+        if isinstance(obj, int):
+            return cbor_head(0, obj)
+        if isinstance(obj, bytes):
+            return cbor_head(2, len(obj)) + obj
+        if isinstance(obj, list):
+            return cbor_head(4, len(obj)) + b"".join(cbor_encode(x) for x in obj)
+        raise TypeError(type(obj))
+
+    def cbor_decode_at(buf, off):
+        b = buf[off]
+        major, ai = b >> 5, b & 0x1F
+        off += 1
+        if ai < 24:
+            val = ai
+        elif ai == 24:
+            val, off = buf[off], off + 1
+        elif ai == 25:
+            val, off = struct.unpack_from(">H", buf, off)[0], off + 2
+        elif ai == 26:
+            val, off = struct.unpack_from(">I", buf, off)[0], off + 4
+        elif ai == 27:
+            val, off = struct.unpack_from(">Q", buf, off)[0], off + 8
+        else:
+            raise ValueError(ai)
+        if major == 0:
+            return val, off
+        if major == 2:
+            return buf[off:off + val], off + val
+        if major == 3:
+            return buf[off:off + val].decode("utf-8"), off + val
+        if major == 4:
+            out = []
+            for _ in range(val):
+                item, off = cbor_decode_at(buf, off)
+                out.append(item)
+            return out, off
+        raise ValueError(major)
+
+    def send_req(sock, req):
+        body = cbor_encode(req)
+        sock.sendall(struct.pack(">I", len(body)) + body)
+
+    def recv_resp(sock):
+        fds = array.array("i")
+        head = b""
+        while len(head) < 4:
+            chunk, ancdata, _, _ = sock.recvmsg(4 - len(head), socket.CMSG_SPACE(fds.itemsize * 4))
+            assert chunk, "EOF"
+            for lvl, typ, data in ancdata:
+                if lvl == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+                    fds.frombytes(data[:len(data) - (len(data) % fds.itemsize)])
+            head += chunk
+        length = struct.unpack(">I", head)[0]
+        body = b""
+        while len(body) < length:
+            chunk, ancdata, _, _ = sock.recvmsg(length - len(body), socket.CMSG_SPACE(fds.itemsize * 4))
+            assert chunk, "EOF"
+            for lvl, typ, data in ancdata:
+                if lvl == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:
+                    fds.frombytes(data[:len(data) - (len(data) % fds.itemsize)])
+            body += chunk
+        val, end = cbor_decode_at(body, 0)
+        assert end == len(body)
+        return val, list(fds)
+
+    items = json.loads(open({str(evict_manifest_path)!r}).read())
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(60.0)
+        s.connect({str(EVICT_CACHE_SOCK)!r})
+
+        # Pin first 280 items (> old scan_limit=256) in one active lease!
+        pinned_keys = [bytes.fromhex(fid_hex) for fid_hex, _, _, _ in items[:280]]
+        send_req(s, [1, pinned_keys, 300])
+        resp, _ = recv_resp(s)
+        assert resp[0] == 1, resp
+        pin_lease = resp[1]
+        for idx, (fid_hex, cid_hex, sz, expected_txt) in enumerate(items[:280]):
+            send_req(s, [3, pin_lease, bytes.fromhex(fid_hex), 0, bytes.fromhex(cid_hex), sz])
+            resp, fds = recv_resp(s)
+            assert resp[0] == 3 and len(fds) == 1, (idx, resp)
+            hid = resp[1]
+            with os.fdopen(fds[0], "rb") as f:
+                assert f.read().decode("utf-8") == expected_txt
+            send_req(s, [4, hid])
+            assert recv_resp(s)[0] == [4]
+
+        # Stream 320 more unleased items (#280..#599, total 600 > 512) under 3 MiB quota!
+        for idx, (fid_hex, cid_hex, sz, expected_txt) in enumerate(items[280:], start=280):
+            fid = bytes.fromhex(fid_hex)
+            cid = bytes.fromhex(cid_hex)
+            send_req(s, [1, [fid], 60])
+            lresp, _ = recv_resp(s)
+            assert lresp[0] == 1, (idx, lresp)
+            lid = lresp[1]
+            send_req(s, [3, lid, fid, 0, cid, sz])
+            oresp, fds = recv_resp(s)
+            assert oresp[0] == 3 and len(fds) == 1, f"eviction failed at item {{idx}}: {{oresp}}"
+            hid = oresp[1]
+            with os.fdopen(fds[0], "rb") as f:
+                assert f.read().decode("utf-8") == expected_txt
+            send_req(s, [4, hid])
+            assert recv_resp(s)[0] == [4]
+            send_req(s, [2, lid])
+            assert recv_resp(s)[0] == [2]
+
+        send_req(s, [2, pin_lease])
+        assert recv_resp(s)[0] == [2]
+    print("EVICT_PAST_512_OK")
+    """
+        evict_res = subprocess.run(
+            ["${pkgs.python3}/bin/python3", "-c", evict_driver],
+            user=424,
+            group=424,
+            extra_groups=[422],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert evict_res.returncode == 0 and "EVICT_PAST_512_OK" in evict_res.stdout, (
+            evict_res.returncode, evict_res.stdout, evict_res.stderr
+        )
+        sealed_count = sum(1 for _ in (EVICT_ROOT / "sealed").rglob("*") if _.is_file())
+        assert sealed_count < 1100, f"expected eviction to keep sealed file count well below 1400 (700 chunk+file pairs), got {sealed_count}"
+    finally:
+        stop_proc(evict_cache, "terrane-cached-evict")
+        stop_proc(evict_seal, "terrane-seal-evict")
+
+    # 9. Exercise > 256 MiB streaming terrane-checkout on ext4 rootfs (proving old 256 MiB
+    #    MAX_SCAN_FILE_BYTES ceiling is gone and checkout peak RSS stays bounded well below 260 MiB).
+    HUGE_STORE = pathlib.Path("/var/work/huge-store")
+    HUGE_SRC = pathlib.Path("/var/work/huge-src")
+    HUGE_OUT = pathlib.Path("/var/work/huge-out")
+    HUGE_STORE.mkdir(parents=True, exist_ok=True)
+    HUGE_SRC.mkdir(parents=True, exist_ok=True)
+    huge_file = HUGE_SRC / "stream-260m.bin"
+    huge_hasher = hashlib.sha256()
+    with open(huge_file, "wb") as f:
+        for _ in range(260):
+            blk = os.urandom(1024 * 1024)
+            f.write(blk)
+            huge_hasher.update(blk)
+    huge_sha = huge_hasher.hexdigest()
+
+    huge_store_url = f"file://{HUGE_STORE}"
+    run_terrane("init", "--store", huge_store_url, "--json")
+    run_terrane("commit", "--store", huge_store_url, "--ref", "heads/huge", "--message", "huge-260m", str(HUGE_SRC), "--json")
+    huge_file.unlink()
+
+    pid = os.fork()
+    if pid == 0:
+        os.execv(
+            f"{TERRANE_BIN}/terrane",
+            [f"{TERRANE_BIN}/terrane", "checkout", "--store", huge_store_url, "heads/huge", str(HUGE_OUT)],
+        )
+    _, status, rusage = os.wait4(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, f"260 MiB streaming checkout failed: status={status}"
+    peak_rss_kib = rusage.ru_maxrss
+    # Peak RSS must stay strictly below the 260 MiB file size (bounded by the
+    # fixed pack-range LRU + streaming chunk buffer rather than buffering the file).
+    assert peak_rss_kib < 230 * 1024, f"260 MiB streaming checkout RSS unbounded: {peak_rss_kib} KiB"
+
+    out_huge = HUGE_OUT / "stream-260m.bin"
+    check_hasher = hashlib.sha256()
+    total_out = 0
+    with open(out_huge, "rb") as f:
+        while True:
+            b = f.read(1024 * 1024)
+            if not b:
+                break
+            check_hasher.update(b)
+            total_out += len(b)
+    assert total_out == 260 * 1024 * 1024 and check_hasher.hexdigest() == huge_sha, (total_out, check_hasher.hexdigest(), huge_sha)
+    out_huge.unlink()
+
+    print(f"terrane kernel primitives VM qualification passed (260MiB checkout peak_rss={peak_rss_kib}KiB)")
     PY
 
     ${pkgs.util-linux}/bin/umount /mnt/terrane-fs

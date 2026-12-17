@@ -1361,7 +1361,7 @@ impl GatewayReader for EdgeWireReader<'_> {
         Vec::new()
     }
 
-    fn closure_of(&self, record: &Record) -> Option<Digest> {
+    fn publish_root_of(&self, record: &Record) -> Option<Digest> {
         edge_record_closure_of(record)
     }
 

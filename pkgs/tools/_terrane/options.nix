@@ -211,6 +211,12 @@
         description = "Optional clean non-root absolute path to a token bundle used to emit authenticated `ns = \"access\"` LRU touch entries.";
       };
 
+      surfaceBearerTokens = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional clean non-root absolute path to a JSON file defining opt-in `Authorization: Bearer` rules for stock protocol surface clients.";
+      };
+
       reapiUnixSocket = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -263,6 +269,12 @@
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = "Optional clean non-root absolute path to a role-scoped systemd `EnvironmentFile` carrying `CreateOnly` object-store credentials exclusively for `terraned`.";
+      };
+
+      memoryMax = lib.mkOption {
+        type = lib.types.str;
+        default = "1G";
+        description = "Systemd cgroup `MemoryMax` limit for `terraned.service`.";
       };
     };
 
@@ -414,6 +426,12 @@
         default = null;
         description = "Optional clean non-root absolute path to a role-scoped systemd `EnvironmentFile` carrying `CreateSwap` object-store credentials exclusively for `terrane-compact`.";
       };
+
+      memoryMax = lib.mkOption {
+        type = lib.types.str;
+        default = "1G";
+        description = "Systemd cgroup `MemoryMax` limit for `terrane-compact.service`.";
+      };
     };
 
     gc = {
@@ -460,6 +478,12 @@
         default = null;
         description = "Optional clean non-root absolute path to a role-scoped systemd `EnvironmentFile` carrying `ReadWrite` object-store credentials exclusively for `terrane-gc`.";
       };
+
+      memoryMax = lib.mkOption {
+        type = lib.types.str;
+        default = "1G";
+        description = "Systemd cgroup `MemoryMax` limit for `terrane-gc.service`.";
+      };
     };
 
     cache = {
@@ -497,6 +521,18 @@
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = "Optional clean non-root absolute path to a role-scoped systemd `EnvironmentFile` carrying `ReadOnly` object-store credentials exclusively for `terrane-cached`.";
+      };
+
+      memoryMax = lib.mkOption {
+        type = lib.types.str;
+        default = "512M";
+        description = "Systemd cgroup `MemoryMax` limit for `terrane-cached.service`.";
+      };
+
+      sealMemoryMax = lib.mkOption {
+        type = lib.types.str;
+        default = "256M";
+        description = "Systemd cgroup `MemoryMax` limit for `terrane-seal.service`.";
       };
 
       domains = lib.mkOption {
@@ -553,6 +589,18 @@
               default = [];
               description = "Read-only local `--tier` directories dedicated exclusively to this domain (must never be shared across distinct domains).";
             };
+
+            memoryMax = lib.mkOption {
+              type = lib.types.str;
+              default = "512M";
+              description = "Systemd cgroup `MemoryMax` limit for `terrane-cached-<slug>.service`.";
+            };
+
+            sealMemoryMax = lib.mkOption {
+              type = lib.types.str;
+              default = "256M";
+              description = "Systemd cgroup `MemoryMax` limit for `terrane-seal-<slug>.service`.";
+            };
           };
         }));
         default = {};
@@ -595,6 +643,12 @@
         type = lib.types.bool;
         default = true;
         description = "Require kernel fs-verity protection (`--require-verity`) on `fuseMount.indexPath` before serving.";
+      };
+
+      memoryMax = lib.mkOption {
+        type = lib.types.str;
+        default = "256M";
+        description = "Systemd cgroup `MemoryMax` limit for `terrane-fuse.service`.";
       };
     };
   };
