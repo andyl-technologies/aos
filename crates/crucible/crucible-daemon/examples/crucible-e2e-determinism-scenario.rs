@@ -465,6 +465,7 @@ fn crash_binding(
                 boot_policy: NodeBootPolicy::Immediate,
                 volatile_state_policy: NodeStatePolicy::Preserve,
                 device_state_policy: NodeStatePolicy::Clear,
+                coupled_volatile_cache_loss: false,
             }),
         )?,
         None,

@@ -104,7 +104,10 @@ impl ProductionFaultNetworkInterceptor {
                 .filter(|action| action.phase == FaultPhase::Boundary)
                 .cloned()
                 .collect::<Vec<_>>();
-            let mut storage_boundary_actions = Vec::new();
+            let mut storage_boundary_actions =
+                super::super::quantum_loop::collect_coupled_volatile_cache_loss_actions(
+                    &evaluation.actions,
+                );
             for action in impulses {
                 match action.effect.specification() {
                     EffectSpecification::Network(_) => {

@@ -101,7 +101,8 @@ pub(in crate::vm_lifecycle) fn lifecycle_transition_node_state_events(
                     NodeLifecycle::Started,
                 ));
             }
-            crucible_engine::model::NodeLifecycleTransition::PowerOff
+            crucible_engine::model::NodeLifecycleTransition::NoOp
+            | crucible_engine::model::NodeLifecycleTransition::PowerOff
             | crucible_engine::model::NodeLifecycleTransition::Reset
             | crucible_engine::model::NodeLifecycleTransition::PowerCycle => {}
         }

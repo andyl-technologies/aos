@@ -125,7 +125,7 @@ pub fn resolve_volatile_cache_loss(
             action.mapping_output.as_ref(),
             ResolvedMappingOutput::Impulse {
                 event: SignalValue::Event { .. }
-            }
+            } | ResolvedMappingOutput::Hazard { fired: true, .. }
         )
     {
         return Err(StorageFaultResolutionError::ActionIdentity {

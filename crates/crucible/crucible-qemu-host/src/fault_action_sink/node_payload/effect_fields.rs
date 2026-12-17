@@ -17,6 +17,7 @@ pub(super) fn effect_fields(
             boot_policy,
             volatile_state_policy,
             device_state_policy,
+            coupled_volatile_cache_loss: _,
         } => vec![
             NodeFaultFieldV1::u32(P1, lifecycle_tag(*transition)),
             NodeFaultFieldV1::u64(P2, *downtime_nanos),

@@ -1484,5 +1484,6 @@ fn fat_checkpoint_restore_matches_uninterrupted_continuation() {
     assert_eq!(restored.active(), uninterrupted.active());
 }
 
+mod budgets_and_bursts;
 mod hazard_single_draw;
 mod service_profile;

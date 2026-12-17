@@ -514,6 +514,7 @@ fn shared_fault_plan(world: &World) -> Result<FaultSignalPlan, Box<dyn Error>> {
                 boot_policy: NodeBootPolicy::Immediate,
                 volatile_state_policy: NodeStatePolicy::Preserve,
                 device_state_policy: NodeStatePolicy::Clear,
+                coupled_volatile_cache_loss: false,
             }),
             &program,
         )?,
@@ -668,6 +669,7 @@ fn node_lifecycle(transition: NodeLifecycleTransition) -> EffectSpecification {
         boot_policy: NodeBootPolicy::Immediate,
         volatile_state_policy: NodeStatePolicy::Preserve,
         device_state_policy: NodeStatePolicy::Clear,
+        coupled_volatile_cache_loss: false,
     })
 }
 

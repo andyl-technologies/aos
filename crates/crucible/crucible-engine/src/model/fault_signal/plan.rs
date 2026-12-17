@@ -44,6 +44,7 @@ pub struct FaultSignalPlan {
     programs: Vec<SignalProgram>,
     bindings: Vec<FaultBinding>,
     resource_limits: FaultResourceLimits,
+    max_total_fault_fires_per_path: Option<PositiveU64>,
     id: ContentHash,
     wire_bytes: Vec<u8>,
 }
@@ -72,6 +73,7 @@ impl FaultSignalPlan {
             programs: Vec::new(),
             bindings: Vec::new(),
             resource_limits,
+            max_total_fault_fires_per_path: None,
             id: ContentHash::from_canonical_material("crucible.fault-signal-plan.v2", &material),
             wire_bytes,
         }
@@ -85,9 +87,25 @@ impl FaultSignalPlan {
     /// bindings, a binding admitted against an absent program, or canonical
     /// binding encoding failure.
     pub fn new(
+        programs: Vec<SignalProgram>,
+        bindings: Vec<FaultBinding>,
+        resource_limits: FaultResourceLimits,
+    ) -> Result<Self, FaultSignalPlanError> {
+        Self::new_with_fire_budget(programs, bindings, resource_limits, None)
+    }
+
+    /// Validates, canonicalizes, and addresses complete executable contracts
+    /// with an optional plan-wide per-path fault-fire budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FaultSignalPlanError`] under the same conditions as
+    /// [`Self::new`].
+    pub fn new_with_fire_budget(
         mut programs: Vec<SignalProgram>,
         mut bindings: Vec<FaultBinding>,
         resource_limits: FaultResourceLimits,
+        max_total_fault_fires_per_path: Option<PositiveU64>,
     ) -> Result<Self, FaultSignalPlanError> {
         resource_limits
             .validate()
@@ -238,10 +256,17 @@ impl FaultSignalPlan {
             material.push(':');
             material.push_str(&digest.to_hex());
         }
+        if let Some(budget) = max_total_fault_fires_per_path {
+            material.push_str(&format!(
+                "\nmax_total_fault_fires_per_path={}",
+                budget.get()
+            ));
+        }
         let mut plan = Self {
             programs,
             bindings,
             resource_limits,
+            max_total_fault_fires_per_path,
             id: ContentHash::from_canonical_material("crucible.fault-signal-plan.v2", &material),
             wire_bytes: Vec::new(),
         };
@@ -251,6 +276,29 @@ impl FaultSignalPlan {
         )
         .map_err(FaultSignalPlanError::WireCodec)?;
         Ok(plan)
+    }
+
+    /// Re-admits this plan with an updated plan-wide per-path fault-fire cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FaultSignalPlanError`] if plan re-admission or wire encoding fails.
+    pub fn with_max_total_fault_fires_per_path(
+        self,
+        max_total_fault_fires_per_path: Option<PositiveU64>,
+    ) -> Result<Self, FaultSignalPlanError> {
+        Self::new_with_fire_budget(
+            self.programs,
+            self.bindings,
+            self.resource_limits,
+            max_total_fault_fires_per_path,
+        )
+    }
+
+    /// Returns the optional plan-wide per-path fault-fire budget.
+    #[must_use]
+    pub const fn max_total_fault_fires_per_path(&self) -> Option<PositiveU64> {
+        self.max_total_fault_fires_per_path
     }
 
     /// Returns the fault-layer content identity.

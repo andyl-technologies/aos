@@ -29,6 +29,8 @@ pub(crate) struct FaultSignalAuthoringRows {
     pub(crate) semantic_version: u16,
     /// One scenario-owned resource declaration for the flat signal graph.
     pub(crate) resource_limits: FaultResourceLimits,
+    /// Optional plan-wide per-path fault-fire budget across all bindings.
+    pub(crate) max_total_fault_fires_per_path: Option<PositiveU64>,
     /// Flat signal rows in canonical graph order.
     pub(crate) signals: Vec<toml::Value>,
     /// Flat binding rows in canonical binding-ID order.
@@ -60,6 +62,7 @@ impl FaultSignalAuthoringRows {
         Ok(Self {
             semantic_version: FAULT_SIGNAL_PLAN_WIRE_VERSION,
             resource_limits: plan.resource_limits(),
+            max_total_fault_fires_per_path: plan.max_total_fault_fires_per_path(),
             signals: nodes
                 .iter()
                 .map(|node| signal_to_toml(node, exports.contains(&node.id)))
@@ -89,8 +92,13 @@ impl FaultSignalAuthoringRows {
         validate_authoring_row_bounds(&self.signals, &self.bindings, self.resource_limits)?;
         if self.signals.is_empty() {
             if self.bindings.is_empty() {
-                let plan = FaultSignalPlan::new(Vec::new(), Vec::new(), self.resource_limits)
-                    .map_err(FaultSignalAuthoringError::Plan)?;
+                let plan = FaultSignalPlan::new_with_fire_budget(
+                    Vec::new(),
+                    Vec::new(),
+                    self.resource_limits,
+                    self.max_total_fault_fires_per_path,
+                )
+                .map_err(FaultSignalAuthoringError::Plan)?;
                 plan.validate_for_world(world)?;
                 return Ok(plan);
             }
@@ -123,8 +131,13 @@ impl FaultSignalAuthoringRows {
             .into_iter()
             .map(|row| binding_from_toml(row, &program, world))
             .collect::<Result<Vec<_>, _>>()?;
-        let plan = FaultSignalPlan::new(vec![program], bindings, self.resource_limits)
-            .map_err(FaultSignalAuthoringError::Plan)?;
+        let plan = FaultSignalPlan::new_with_fire_budget(
+            vec![program],
+            bindings,
+            self.resource_limits,
+            self.max_total_fault_fires_per_path,
+        )
+        .map_err(FaultSignalAuthoringError::Plan)?;
         plan.validate_for_world(world)?;
         Ok(plan)
     }

@@ -351,6 +351,8 @@ pub struct FaultBindingRuntime<'a> {
     consumed_search_overrides: std::collections::BTreeSet<SearchChoiceId>,
     scheduler_cursor: Option<FaultSchedulerCursor>,
     boundary_completed_cursor: Option<FaultSchedulerCursor>,
+    total_fires_committed: u64,
+    max_total_fault_fires_per_path: Option<PositiveU64>,
     poisoned: bool,
     formal_sink: crate::formal_trace::FormalSinkSlot,
 }

@@ -65,6 +65,7 @@ impl<'a> FaultBindingRuntime<'a> {
             .checkpoint()
             .map_err(BindingRuntimeError::Evaluation)?;
         let states = self.states.clone();
+        let total_fires_committed = self.total_fires_committed;
         let active = self.active.clone();
         let consumed_opportunities = self.consumed_opportunities.clone();
         let consumed_search_overrides = self.consumed_search_overrides.clone();
@@ -231,6 +232,7 @@ impl<'a> FaultBindingRuntime<'a> {
                     return Err(error);
                 }
                 self.states = states;
+                self.total_fires_committed = total_fires_committed;
                 self.active = active;
                 self.consumed_opportunities = consumed_opportunities;
                 self.consumed_search_overrides = consumed_search_overrides;
@@ -440,6 +442,8 @@ impl<'a> FaultBindingRuntime<'a> {
                     overrides: &self.search_overrides,
                     coordinate,
                     resource_limits: self.resource_limits,
+                    total_fires_committed: self.total_fires_committed,
+                    max_total_fault_fires_per_path: self.max_total_fault_fires_per_path,
                 },
                 SearchPolicyState {
                     values: &mut values,
@@ -449,6 +453,16 @@ impl<'a> FaultBindingRuntime<'a> {
                     evaluation: &mut evaluation,
                 },
             )?;
+            if matches!(
+                binding.effect().specification(),
+                EffectSpecification::Node(NodeEffectSpecification::Lifecycle {
+                    transition: NodeLifecycleTransition::NoOp,
+                    ..
+                })
+            ) {
+                decision = MappingDecision::NoAction;
+                state.burst_remaining = 0;
+            }
             let fired = matches!(decision, MappingDecision::Apply);
             let mut mapping_output =
                 resolved_mapping_output(&binding, &values, activation_value, fired)?;

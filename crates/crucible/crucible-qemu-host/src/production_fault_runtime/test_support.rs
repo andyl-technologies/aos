@@ -106,6 +106,7 @@ pub(crate) fn lifecycle_action(
             boot_policy,
             volatile_state_policy: NodeStatePolicy::Preserve,
             device_state_policy: NodeStatePolicy::Clear,
+            coupled_volatile_cache_loss: false,
         }),
     )
     .unwrap_or_else(|error| panic!("test lifecycle effect should be valid: {error}"));

@@ -21,6 +21,8 @@ pub(super) struct SearchPolicyContext<'a> {
     pub(super) overrides: &'a BTreeMap<SearchChoiceId, SearchOverride>,
     pub(super) coordinate: FaultCoordinate,
     pub(super) resource_limits: FaultResourceLimits,
+    pub(super) total_fires_committed: u64,
+    pub(super) max_total_fault_fires_per_path: Option<PositiveU64>,
 }
 
 pub(super) struct SearchPolicyState<'a> {
@@ -29,6 +31,34 @@ pub(super) struct SearchPolicyState<'a> {
     pub(super) state: &'a mut BindingRuntimeState,
     pub(super) consumed_overrides: &'a mut std::collections::BTreeSet<SearchChoiceId>,
     pub(super) evaluation: &'a mut BindingEvaluation,
+}
+
+pub(super) fn remaining_fire_budget(
+    binding: &FaultBinding,
+    state: &BindingRuntimeState,
+    total_fires_committed: u64,
+    max_total_fault_fires_per_path: Option<PositiveU64>,
+) -> Option<u64> {
+    let binding_remaining = binding
+        .max_fires_per_path()
+        .map(|limit| limit.get().saturating_sub(state.fires_committed));
+    let plan_remaining = max_total_fault_fires_per_path
+        .map(|limit| limit.get().saturating_sub(total_fires_committed));
+    match (binding_remaining, plan_remaining) {
+        (Some(binding_rem), Some(plan_rem)) => Some(binding_rem.min(plan_rem)),
+        (Some(rem), None) | (None, Some(rem)) => Some(rem),
+        (None, None) => None,
+    }
+}
+
+pub(super) fn burst_candidates_digest(lengths: &[u64]) -> ContentHash {
+    let mut material = String::new();
+    for length in lengths {
+        material.push_str("burst=");
+        material.push_str(&length.to_string());
+        material.push(';');
+    }
+    ContentHash::from_canonical_material("crucible.search-candidates.v1", &material)
 }
 
 pub(super) fn apply_search_policy(
@@ -43,6 +73,8 @@ pub(super) fn apply_search_policy(
         overrides,
         coordinate,
         resource_limits,
+        total_fires_committed,
+        max_total_fault_fires_per_path,
     } = context;
     let SearchPolicyState {
         values,
@@ -51,12 +83,32 @@ pub(super) fn apply_search_policy(
         consumed_overrides,
         evaluation,
     } = policy_state;
+    let remaining = remaining_fire_budget(
+        binding,
+        state,
+        total_fires_committed,
+        max_total_fault_fires_per_path,
+    );
+    if remaining == Some(0) {
+        state.burst_remaining = 0;
+        if matches!(*decision, MappingDecision::Apply) {
+            *decision = MappingDecision::NoAction;
+        }
+        return Ok(SearchResolution::default());
+    }
+    if state.burst_remaining > 0 {
+        state.burst_remaining -= 1;
+        *decision = MappingDecision::Apply;
+        return Ok(SearchResolution::default());
+    }
     let (candidates_digest, candidate_count, candidate_semantics, mut selected_index) =
         match binding.search() {
             BindingSearchPolicy::Fixed
             | BindingSearchPolicy::MutateTraceWindow { .. }
             | BindingSearchPolicy::MutateMapping { .. } => return Ok(SearchResolution::default()),
-            BindingSearchPolicy::BranchOutcome { maximum_branches } => {
+            BindingSearchPolicy::BranchOutcome {
+                maximum_branches, ..
+            } => {
                 if state.search_choice_count >= maximum_branches.get() {
                     return Ok(SearchResolution::default());
                 }
@@ -67,6 +119,27 @@ pub(super) fn apply_search_policy(
                     ),
                     2,
                     BindingSearchCandidateSemantics::Outcome,
+                    Some(u32::from(*decision == MappingDecision::Apply)),
+                )
+            }
+            BindingSearchPolicy::BranchBurst {
+                maximum_branches,
+                burst_lengths,
+                ..
+            } => {
+                if state.search_choice_count >= maximum_branches.get() {
+                    return Ok(SearchResolution::default());
+                }
+                let mut lengths = Vec::with_capacity(burst_lengths.len().saturating_add(1));
+                lengths.push(0);
+                lengths.extend(burst_lengths.iter().map(|length| length.get()));
+                let digest = burst_candidates_digest(&lengths);
+                let count =
+                    u32::try_from(lengths.len()).map_err(|_| BindingRuntimeError::SearchChoice)?;
+                (
+                    digest,
+                    count,
+                    BindingSearchCandidateSemantics::Burst(lengths),
                     Some(u32::from(*decision == MappingDecision::Apply)),
                 )
             }
@@ -155,6 +228,25 @@ pub(super) fn apply_search_policy(
                     MappingDecision::Apply
                 };
             }
+            BindingSearchPolicy::BranchBurst { burst_lengths, .. } => {
+                if index == 0 {
+                    *decision = MappingDecision::NoAction;
+                    state.burst_remaining = 0;
+                } else {
+                    let requested = burst_lengths
+                        .get(index - 1)
+                        .ok_or(BindingRuntimeError::SearchChoice)?
+                        .get();
+                    let effective = remaining.map_or(requested, |rem| requested.min(rem));
+                    if effective > 0 {
+                        *decision = MappingDecision::Apply;
+                        state.burst_remaining = effective - 1;
+                    } else {
+                        *decision = MappingDecision::NoAction;
+                        state.burst_remaining = 0;
+                    }
+                }
+            }
             BindingSearchPolicy::BranchTransition { candidates } => {
                 resolution.selected_transition = candidates.get(index).cloned();
             }
@@ -170,6 +262,18 @@ pub(super) fn apply_search_policy(
         }
         true
     } else {
+        if let BindingSearchPolicy::BranchBurst { burst_lengths, .. } = binding.search() {
+            if *decision == MappingDecision::Apply {
+                let requested = burst_lengths
+                    .first()
+                    .ok_or(BindingRuntimeError::SearchChoice)?
+                    .get();
+                let effective = remaining.map_or(requested, |rem| requested.min(rem));
+                state.burst_remaining = effective.saturating_sub(1);
+            } else {
+                state.burst_remaining = 0;
+            }
+        }
         false
     };
     resource_limits

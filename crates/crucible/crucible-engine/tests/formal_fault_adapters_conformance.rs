@@ -55,6 +55,7 @@ use crucible_engine::model::{
     ResolvedFaultTarget, ResolvedMappingOutput, SIM_TICKS_PER_NS, StorageAvailabilityState,
     StorageEffectSpecification, StorageTransitionPolicy, TransactionalAdapterRuntime,
     production_host_fault_adapter_manifests, production_network_effect_implementation_registry,
+    production_node_effect_implementation_registry,
     production_storage_effect_implementation_registry,
 };
 use crucible_qemu_shmem::FaultCommandKind;
@@ -437,11 +438,15 @@ fn fault_catalog_manifest_matches_rust_71_effects_exhaustively() -> TestResult {
 
     let net_registry = production_network_effect_implementation_registry()?;
     let storage_registry = production_storage_effect_implementation_registry()?;
+    let node_registry = production_node_effect_implementation_registry()?;
+    let node_manifest = node_registry.capability_manifest("qemu-node-production")?;
     let host_manifests = production_host_fault_adapter_manifests()?;
     assert_eq!(net_registry.contracts().len(), 31);
     assert_eq!(storage_registry.contracts().len(), 20);
+    assert_eq!(node_registry.contracts().len(), 20);
     assert_eq!(host_manifests.network.capabilities.len(), 31);
     assert_eq!(host_manifests.storage.capabilities.len(), 20);
+    assert_eq!(node_manifest.capabilities.len(), 20);
 
     let mut network_count = 0u64;
     let mut storage_count = 0u64;
@@ -465,6 +470,10 @@ fn fault_catalog_manifest_matches_rust_71_effects_exhaustively() -> TestResult {
                     storage_registry.require_implemented(kind),
                     Err(EffectImplementationRegistryError::Missing(kind))
                 );
+                assert_eq!(
+                    node_registry.require_implemented(kind),
+                    Err(EffectImplementationRegistryError::Missing(kind))
+                );
                 assert_eq!(node_effect_command_kind(kind), None);
             }
             FaultAdapter::Storage => {
@@ -475,10 +484,16 @@ fn fault_catalog_manifest_matches_rust_71_effects_exhaustively() -> TestResult {
                     net_registry.require_implemented(kind),
                     Err(EffectImplementationRegistryError::Missing(kind))
                 );
+                assert_eq!(
+                    node_registry.require_implemented(kind),
+                    Err(EffectImplementationRegistryError::Missing(kind))
+                );
                 assert_eq!(node_effect_command_kind(kind), None);
             }
             FaultAdapter::Node => {
                 node_count += 1;
+                assert!(node_registry.require_implemented(kind).is_ok());
+                assert!(node_manifest.capabilities.contains(&cap_id));
                 assert_eq!(
                     net_registry.require_implemented(kind),
                     Err(EffectImplementationRegistryError::Missing(kind))

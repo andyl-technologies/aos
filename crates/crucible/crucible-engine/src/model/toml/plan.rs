@@ -12,6 +12,7 @@ pub(in crate::model) fn plan_to_toml(plan: &Plan) -> Result<PlanToml, EngineErro
         signal: fault_signals.signals,
         fault_binding: fault_signals.bindings,
         resource_limits: fault_signals.resource_limits,
+        max_total_fault_fires_per_path: fault_signals.max_total_fault_fires_per_path,
         event: plan
             .graph
             .events()
@@ -46,6 +47,7 @@ pub(in crate::model) fn plan_from_toml_with_assertions_and_policy(
     let fault_signals = FaultSignalAuthoringRows {
         semantic_version: toml.fault_signal_semantic_version,
         resource_limits: toml.resource_limits,
+        max_total_fault_fires_per_path: toml.max_total_fault_fires_per_path,
         signals: toml.signal,
         bindings: toml.fault_binding,
     }

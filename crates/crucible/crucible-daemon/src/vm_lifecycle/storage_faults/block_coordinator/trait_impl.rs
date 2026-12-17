@@ -10,19 +10,40 @@ impl QemuBlockFaultCoordinator for ProductionBlockFaultCoordinator {
         evaluation_sequence: u64,
         actions: &[ResolvedBindingAction],
     ) -> Result<(), QemuAsyncDriverRuntimeError> {
-        super::fault_implementation::require_storage_actions_implemented(actions.iter()).map_err(
-            |error| {
-                storage_error(
-                    "apply storage boundary action",
-                    format!(
-                        "storage action is absent from the production implementation registry: {error}"
-                    ),
-                )
-            },
-        )?;
+        let (coupled_node_actions, storage_actions): (Vec<_>, Vec<_>) =
+            actions.iter().partition(|action| {
+                super::super::quantum_loop::coupled_volatile_cache_loss_target_node(action)
+                    .is_some()
+            });
+        super::fault_implementation::require_storage_actions_implemented(
+            storage_actions.iter().copied(),
+        )
+        .map_err(|error| {
+            storage_error(
+                "apply storage boundary action",
+                format!(
+                    "storage action is absent from the production implementation registry: {error}"
+                ),
+            )
+        })?;
+        super::fault_implementation::require_node_actions_implemented(
+            coupled_node_actions.iter().copied(),
+        )
+        .map_err(|error| {
+            storage_error(
+                "apply coupled node-lifecycle volatile-cache loss",
+                format!(
+                    "node action is absent from the production implementation registry: {error}"
+                ),
+            )
+        })?;
         let matching = actions
             .iter()
-            .filter(|action| self.targets_attached_device(&action.target))
+            .filter(|action| {
+                self.targets_attached_device(&action.target)
+                    || super::super::quantum_loop::coupled_volatile_cache_loss_target_node(action)
+                        .is_some_and(|node| node.as_str() == self.owner.name)
+            })
             .collect::<Vec<_>>();
         let mut staged = servicer
             .storage_fault_state()
@@ -32,6 +53,44 @@ impl QemuBlockFaultCoordinator for ProductionBlockFaultCoordinator {
         let mut observations = Vec::new();
         for action in matching {
             match action.effect.specification() {
+                EffectSpecification::Node(
+                    crucible_engine::model::NodeEffectSpecification::Lifecycle {
+                        transition:
+                            crucible_engine::model::NodeLifecycleTransition::PowerCycle
+                            | crucible_engine::model::NodeLifecycleTransition::Crash
+                            | crucible_engine::model::NodeLifecycleTransition::PowerOff,
+                        coupled_volatile_cache_loss: true,
+                        ..
+                    },
+                ) => {
+                    let entry_set_digest = staged.volatile_entries_digest();
+                    let durable_frontier_before = staged.actual_durable_frontier();
+                    let lost_sequences =
+                        super::super::quantum_loop::select_coupled_volatile_cache_loss_sequences(
+                            &staged,
+                        );
+                    staged.lose_volatile(&lost_sequences).map_err(|error| {
+                        storage_error("stage coupled volatile-cache loss", error)
+                    })?;
+                    let durable_frontier_after = staged.actual_durable_frontier();
+                    selected.extend(lost_sequences.iter().copied());
+                    observations.push(FaultObservation {
+                        semantic_version: FAULT_RUNTIME_STATE_VERSION,
+                        kind: FaultObservationKind::EffectApplied,
+                        coordinate: action.coordinate,
+                        binding: Some(action.binding.clone()),
+                        target: Some(self.target.clone()),
+                        opportunity: action.opportunity,
+                        evidence: super::super::quantum_loop::coupled_volatile_cache_loss_evidence(
+                            action,
+                            &self.target,
+                            entry_set_digest,
+                            &lost_sequences,
+                            durable_frontier_before,
+                            durable_frontier_after,
+                        ),
+                    });
+                }
                 EffectSpecification::Storage(StorageEffectSpecification::VolatileCacheLoss {
                     ..
                 }) => {

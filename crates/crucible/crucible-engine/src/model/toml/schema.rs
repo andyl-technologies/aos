@@ -296,6 +296,8 @@ pub(in crate::model) struct PlanToml {
     pub(in crate::model) fault_binding: Vec<toml::Value>,
     #[serde(default)]
     pub(in crate::model) resource_limits: FaultResourceLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) max_total_fault_fires_per_path: Option<PositiveU64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(in crate::model) event: Vec<EventToml>,
 }

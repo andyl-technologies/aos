@@ -226,6 +226,7 @@ fn binding_contract_codec_is_golden_and_covers_every_top_level_field() {
     changed.search = BindingSearchPolicy::BranchOutcome {
         maximum_branches: PositiveU64::new("maximum_branches", 2)
             .unwrap_or_else(|error| panic!("search bound must be valid: {error}")),
+        max_fires_per_path: None,
     };
     mutations.push(changed);
     let mut changed = binding.clone();

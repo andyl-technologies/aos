@@ -298,6 +298,18 @@ impl<'a> FaultBindingRuntime<'a> {
         &self.states
     }
 
+    /// Returns total committed fault fires summed across all bindings on this path.
+    #[must_use]
+    pub const fn total_fires_committed(&self) -> u64 {
+        self.total_fires_committed
+    }
+
+    /// Returns the optional plan-wide per-path fault-fire cap.
+    #[must_use]
+    pub const fn max_total_fault_fires_per_path(&self) -> Option<PositiveU64> {
+        self.max_total_fault_fires_per_path
+    }
+
     /// Encodes the complete evaluator continuation.
     ///
     /// # Errors
@@ -333,6 +345,8 @@ impl<'a> FaultBindingRuntime<'a> {
             consumed_search_overrides: self.consumed_search_overrides.clone(),
             scheduler_cursor: self.scheduler_cursor,
             boundary_completed_cursor: self.boundary_completed_cursor,
+            total_fires_committed: self.total_fires_committed,
+            max_total_fault_fires_per_path: self.max_total_fault_fires_per_path,
         })
     }
 
@@ -400,6 +414,8 @@ impl<'a> FaultBindingRuntime<'a> {
             consumed_search_overrides: checkpoint.consumed_search_overrides.clone(),
             scheduler_cursor: checkpoint.scheduler_cursor,
             boundary_completed_cursor: checkpoint.boundary_completed_cursor,
+            total_fires_committed: checkpoint.total_fires_committed,
+            max_total_fault_fires_per_path: checkpoint.max_total_fault_fires_per_path,
             poisoned: false,
             formal_sink: crate::formal_trace::FormalSinkSlot::none(),
         })

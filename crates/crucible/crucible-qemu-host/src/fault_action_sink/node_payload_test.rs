@@ -139,6 +139,7 @@ fn lifecycle() -> EffectSpecification {
         boot_policy: NodeBootPolicy::Immediate,
         volatile_state_policy: NodeStatePolicy::Clear,
         device_state_policy: NodeStatePolicy::DeviceReset,
+        coupled_volatile_cache_loss: false,
     })
 }
 

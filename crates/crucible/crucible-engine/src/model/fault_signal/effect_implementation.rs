@@ -12,7 +12,9 @@ use std::fmt;
 use super::*;
 
 mod production_effects;
-use production_effects::{PRODUCTION_NETWORK_EFFECTS, PRODUCTION_STORAGE_EFFECTS};
+use production_effects::{
+    PRODUCTION_NETWORK_EFFECTS, PRODUCTION_NODE_EFFECTS, PRODUCTION_STORAGE_EFFECTS,
+};
 
 /// Production proof binding for one advertised effect kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +230,11 @@ const STORAGE_MUTATION_EVIDENCE: &[&str] = &[
     "ResolvedBlockExecutionDirective",
     "ResolvedNinepRequestDirective",
 ];
+const NODE_MUTATION_EVIDENCE: &[&str] = &[
+    "QemuFaultActionSink::committed_evidence",
+    "CommittedQemuActionEvidence",
+    "NodeFaultEvidenceV1",
+];
 /// Returns the complete implementation registry for the production network adapter.
 ///
 /// The registry lives with the closed effect vocabulary so every production
@@ -270,6 +277,29 @@ pub fn production_storage_effect_implementation_registry()
     Ok(registry)
 }
 
+/// Returns the complete implementation registry for the production node and QEMU adapter.
+///
+/// Every entry records the exact `crucible-qemu-host` / patched-QEMU execution
+/// surface, replay evidence, checkpoint surface, and conformance harness for
+/// one of the 20 closed [`FaultAdapter::Node`] effect kinds.
+///
+/// # Errors
+///
+/// Returns [`EffectImplementationRegistryError`] if a contract is malformed,
+/// duplicated, or missing from the closed node vocabulary.
+pub fn production_node_effect_implementation_registry()
+-> Result<EffectImplementationRegistry, EffectImplementationRegistryError> {
+    let registry = EffectImplementationRegistry::new(
+        FaultAdapter::Node,
+        PRODUCTION_NODE_EFFECTS
+            .iter()
+            .copied()
+            .map(production_node_contract),
+    )?;
+    registry.require_complete()?;
+    Ok(registry)
+}
+
 /// Derives the host manifests admitted by every production runtime.
 ///
 /// # Errors
@@ -302,6 +332,16 @@ fn production_storage_contract(effect: EffectKind) -> EffectImplementationContra
         STORAGE_MUTATION_EVIDENCE,
         "ProductionFaultRuntimeCheckpoint and live device state checkpoints",
         storage_conformance(effect),
+    )
+}
+
+fn production_node_contract(effect: EffectKind) -> EffectImplementationContract {
+    production_contract(
+        effect,
+        node_executor(effect),
+        NODE_MUTATION_EVIDENCE,
+        "ProductionFaultRuntimeCheckpoint and QEMU VMState/RAM checkpoints",
+        node_conformance(effect),
     )
 }
 
@@ -435,6 +475,138 @@ fn storage_conformance(effect: EffectKind) -> ProductionConformanceEvidence {
     }
 }
 
+fn node_executor(effect: EffectKind) -> &'static str {
+    match effect {
+        EffectKind::NodeLifecycle => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::NodeLifecycle)"
+        }
+        EffectKind::NodeHang => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::NodeHang)"
+        }
+        EffectKind::CpuService => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::CpuService)"
+        }
+        EffectKind::CpuVcpuState => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::CpuVcpuState)"
+        }
+        EffectKind::CpuRegisterTransform => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::CpuRegisterTransform)"
+        }
+        EffectKind::CpuInstructionTransform => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::CpuInstructionTransform)"
+        }
+        EffectKind::CpuException => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::CpuException)"
+        }
+        EffectKind::InterruptDisposition => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::InterruptDisposition)"
+        }
+        EffectKind::InterruptStorm => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::InterruptStorm)"
+        }
+        EffectKind::MemoryMutation => "QemuFaultActionSink::prepare_memory_action",
+        EffectKind::MemoryAccessTransform => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::MemoryAccessTransform)"
+        }
+        EffectKind::MemoryEccEvent => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::MemoryEccEvent)"
+        }
+        EffectKind::MemoryRegionState => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::MemoryRegionState)"
+        }
+        EffectKind::MemoryService => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::MemoryService)"
+        }
+        EffectKind::ClockTransform => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::ClockTransform)"
+        }
+        EffectKind::ClockSourceState => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::ClockSourceState)"
+        }
+        EffectKind::AcceleratorLifecycle => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::AcceleratorLifecycle)"
+        }
+        EffectKind::AcceleratorResultTransform => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::AcceleratorResultTransform)"
+        }
+        EffectKind::AcceleratorMemoryEvent => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::AcceleratorMemoryEvent)"
+        }
+        EffectKind::AcceleratorService => {
+            "QemuFaultActionSink::prepare_typed_action(FaultCommandKind::AcceleratorService)"
+        }
+        _ => "QemuFaultActionSink::prepare_typed_action",
+    }
+}
+
+fn node_conformance(effect: EffectKind) -> ProductionConformanceEvidence {
+    let (harness, live_gate, observed_state) = match effect {
+        EffectKind::NodeLifecycle | EffectKind::NodeHang => (
+            "crucible-qemu-host::production_fault_runtime::lifecycle_tests and crucible-daemon::vm_lifecycle::quantum_loop::signal_fault_boundary",
+            "gate:live-qemu-node-faults",
+            &[
+                "QemuNodeLifecycleDecision",
+                "NodeFaultEvidenceV1",
+                "CommittedQemuActionEvidence",
+            ] as &'static [&'static str],
+        ),
+        EffectKind::CpuService
+        | EffectKind::CpuVcpuState
+        | EffectKind::CpuRegisterTransform
+        | EffectKind::CpuInstructionTransform
+        | EffectKind::CpuException => (
+            "crucible-qemu-host::fault_action_sink::node_payload_test and crucible-engine::tests::formal_cpu_fault_slices",
+            "gate:live-qemu-node-faults",
+            &["NodeFaultEvidenceV1", "CommittedQemuActionEvidence"] as &'static [&'static str],
+        ),
+        EffectKind::InterruptDisposition | EffectKind::InterruptStorm => (
+            "crucible-qemu-host::fault_capability and crucible-engine::tests::formal_cpu_fault_slices",
+            "gate:live-qemu-node-faults",
+            &["NodeFaultEvidenceV1", "CommittedQemuActionEvidence"] as &'static [&'static str],
+        ),
+        EffectKind::MemoryMutation => (
+            "crucible-qemu-host::fault_action_sink::memory_payload and crucible-engine::tests::formal_memory_fault_bus",
+            "gate:live-qemu-node-faults",
+            &[
+                "MemoryMutationBatchEvidenceV1",
+                "CommittedQemuActionEvidence",
+            ] as &'static [&'static str],
+        ),
+        EffectKind::MemoryAccessTransform
+        | EffectKind::MemoryEccEvent
+        | EffectKind::MemoryRegionState
+        | EffectKind::MemoryService => (
+            "crucible-qemu-host::fault_action_sink::node_payload_test and crucible-engine::tests::formal_memory_fault_bus",
+            "gate:live-qemu-node-faults",
+            NODE_MUTATION_EVIDENCE,
+        ),
+        EffectKind::ClockTransform | EffectKind::ClockSourceState => (
+            "crucible-qemu-host::fault_capability and crucible-engine::tests::formal_clock_model",
+            "gate:live-qemu-node-faults",
+            NODE_MUTATION_EVIDENCE,
+        ),
+        EffectKind::AcceleratorLifecycle
+        | EffectKind::AcceleratorResultTransform
+        | EffectKind::AcceleratorMemoryEvent
+        | EffectKind::AcceleratorService => (
+            "crucible-qemu-host::fault_capability and crucible-engine::tests::formal_accelerator_exec",
+            "gate:live-accelerator-io",
+            NODE_MUTATION_EVIDENCE,
+        ),
+        _ => (
+            "crucible-qemu-host::fault_action_sink::node_payload_test",
+            "gate:live-qemu-node-faults",
+            NODE_MUTATION_EVIDENCE,
+        ),
+    };
+    ProductionConformanceEvidence {
+        case_id: effect.as_str(),
+        harness,
+        live_gate,
+        observed_state,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,20 +634,54 @@ mod tests {
     fn production_registration_is_explicit_and_vocabulary_growth_fails_closed() {
         assert_eq!(PRODUCTION_NETWORK_EFFECTS.len(), 31);
         assert_eq!(PRODUCTION_STORAGE_EFFECTS.len(), 20);
-        assert!(production_network_effect_implementation_registry().is_ok());
-        assert!(production_storage_effect_implementation_registry().is_ok());
+        assert_eq!(PRODUCTION_NODE_EFFECTS.len(), 20);
+        let network = production_network_effect_implementation_registry()
+            .unwrap_or_else(|error| panic!("network registry must be complete: {error}"));
+        let storage = production_storage_effect_implementation_registry()
+            .unwrap_or_else(|error| panic!("storage registry must be complete: {error}"));
+        let node = production_node_effect_implementation_registry()
+            .unwrap_or_else(|error| panic!("node registry must be complete: {error}"));
+        assert_eq!(network.contracts().len(), 31);
+        assert_eq!(storage.contracts().len(), 20);
+        assert_eq!(node.contracts().len(), 20);
         assert_eq!(
             PRODUCTION_NETWORK_EFFECTS
                 .iter()
                 .chain(PRODUCTION_STORAGE_EFFECTS)
+                .chain(PRODUCTION_NODE_EFFECTS)
                 .copied()
                 .collect::<BTreeSet<_>>(),
-            EffectKind::all()
-                .iter()
-                .copied()
-                .filter(|effect| effect.descriptor().adapter != FaultAdapter::Node)
-                .collect::<BTreeSet<_>>()
+            EffectKind::all().iter().copied().collect::<BTreeSet<_>>()
         );
+        for effect in EffectKind::all() {
+            match effect.descriptor().adapter {
+                FaultAdapter::Network => {
+                    assert!(network.require_implemented(*effect).is_ok());
+                    assert_eq!(
+                        node.require_implemented(*effect),
+                        Err(EffectImplementationRegistryError::Missing(*effect))
+                    );
+                }
+                FaultAdapter::Storage => {
+                    assert!(storage.require_implemented(*effect).is_ok());
+                    assert_eq!(
+                        node.require_implemented(*effect),
+                        Err(EffectImplementationRegistryError::Missing(*effect))
+                    );
+                }
+                FaultAdapter::Node => {
+                    assert!(node.require_implemented(*effect).is_ok());
+                    assert_eq!(
+                        network.require_implemented(*effect),
+                        Err(EffectImplementationRegistryError::Missing(*effect))
+                    );
+                    assert_eq!(
+                        storage.require_implemented(*effect),
+                        Err(EffectImplementationRegistryError::Missing(*effect))
+                    );
+                }
+            }
+        }
     }
 
     #[test]

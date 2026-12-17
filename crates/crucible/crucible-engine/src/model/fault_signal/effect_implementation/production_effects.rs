@@ -60,3 +60,26 @@ pub(super) const PRODUCTION_STORAGE_EFFECTS: &[EffectKind] = &[
     EffectKind::NinePResult,
     EffectKind::NinePVisibility,
 ];
+
+pub(super) const PRODUCTION_NODE_EFFECTS: &[EffectKind] = &[
+    EffectKind::NodeLifecycle,
+    EffectKind::NodeHang,
+    EffectKind::CpuService,
+    EffectKind::CpuVcpuState,
+    EffectKind::CpuRegisterTransform,
+    EffectKind::CpuInstructionTransform,
+    EffectKind::CpuException,
+    EffectKind::InterruptDisposition,
+    EffectKind::InterruptStorm,
+    EffectKind::MemoryMutation,
+    EffectKind::MemoryAccessTransform,
+    EffectKind::MemoryEccEvent,
+    EffectKind::MemoryRegionState,
+    EffectKind::MemoryService,
+    EffectKind::ClockTransform,
+    EffectKind::ClockSourceState,
+    EffectKind::AcceleratorLifecycle,
+    EffectKind::AcceleratorResultTransform,
+    EffectKind::AcceleratorMemoryEvent,
+    EffectKind::AcceleratorService,
+];

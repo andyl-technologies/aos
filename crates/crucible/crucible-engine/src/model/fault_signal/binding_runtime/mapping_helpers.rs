@@ -70,8 +70,19 @@ pub(super) fn map_binding(
             let SignalValue::ProbabilityMillionths(probability) = values[0] else {
                 return Err(BindingRuntimeError::MappingType);
             };
-            let opportunity = opportunity.ok_or(BindingRuntimeError::OpportunityRequired)?;
-            let draw = exact_hazard_draw(scenario_seed, binding.id(), opportunity.id())?;
+            let draw_identity = if let Some(opportunity) = opportunity {
+                opportunity.id()
+            } else {
+                ContentHash::from_canonical_material(
+                    "crucible.boundary-hazard-opportunity.v1",
+                    &format!(
+                        "binding={};virtual_ticks={now};transition_sequence={}",
+                        binding.id().as_str(),
+                        state.transition_sequence,
+                    ),
+                )
+            };
+            let draw = exact_hazard_draw(scenario_seed, binding.id(), draw_identity)?;
             Ok(if draw < probability {
                 MappingDecision::Apply
             } else {
