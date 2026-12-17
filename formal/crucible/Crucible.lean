@@ -34,6 +34,7 @@ import Crucible.Engine.ClosedWorld
 import Crucible.Engine.FaultSignal.Binding2PC
 import Crucible.Engine.FaultSignal.Catalog
 import Crucible.Engine.FaultSignal.Evaluator
+import Crucible.Engine.FaultSignal.FutureOverrides
 import Crucible.Engine.FaultSignal.HazardSingleDraw
 import Crucible.Engine.FaultSignal.MirroredSink
 import Crucible.Engine.FaultSignal.NetworkAdapter
@@ -227,6 +228,13 @@ privilege and license boundaries.
 * `Crucible.Engine.FaultSignal.ReplayMode` — `LockedEffect` vs `RecomputedCause`
   replay verification soundness (`locked_effect_matches_recomputed_cause`),
   fail-closed mismatch rejection, and `ignoreMismatch_accepts_divergent_replay`.
+* `Crucible.Engine.FaultSignal.FutureOverrides` — hot-fork future `SearchOverride`
+  splicing (`hotFork_installFutureOverrides_equiv_coldGenesis`,
+  `validateAndSpliceRestored_equiv_coldGenesis`), fail-closed validation against
+  poisoned runtimes, consumed collisions, retroactive frontiers, duplicates, and
+  resource bounds, plus pre-fix counterexamples
+  (`hotFork_retroactiveOverride_breaks_coldGenesis_equiv`,
+  `hotFork_consumedCollision_breaks_coldGenesis_equiv`).
 * `Crucible.Engine.FaultSignal.Values` — complete closed `SignalValue` (12 types),
   `SignalUnit` (22 units), `SignalRounding` (5 modes), `SignalOverflow`, exact
   reduced `ExactRatio` (`gcd`), checked/saturating arithmetic, and exact
