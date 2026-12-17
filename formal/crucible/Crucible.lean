@@ -46,6 +46,7 @@ import Crucible.Engine.FaultSignal.Spatial
 import Crucible.Engine.FaultSignal.Stateful
 import Crucible.Engine.FaultSignal.StorageAdapter
 import Crucible.Engine.FaultSignal.Values
+import Crucible.Engine.Minimization.CausalDdmin
 import Crucible.Engine.Scheduler.Admission
 import Crucible.Engine.Scheduler.Concurrent
 import Crucible.Engine.Scheduler.EventCodec
@@ -318,6 +319,13 @@ privilege and license boundaries.
 * `Crucible.Engine.TemporalGraph.Minimization` — controllable-only schedule
   minimization (`minimized_preserves_failure`, `uncontrollable_events_preserved`,
   `minimized_length_le`) and `dropUncontrollable_invalidates_schedule`.
+* `Crucible.Engine.Minimization.CausalDdmin` — `QuantumDecisionTraceIndex`
+  trace-to-decision mapping (`traceIndex_maps_event_to_owning_decision`,
+  `rawTraceSeq_misindexes_schedule_decisions`), deterministic Zeller `ddmin`
+  over all controllable decisions (`ddmin_deterministic`,
+  `ddmin_preserves_failure`, `ddmin_one_minimal`, `ddmin_bounded_length`,
+  `ddmin_preserves_uncontrollable`), and
+  `suffixOnly_fails_to_shrink_earlier_branches`.
 * `Crucible.Engine.TemporalGraph.Bisection` — divergence bisection completeness
   (`bisect_finds_first_divergent_index`) and `wrongMidpoint_misses_boundary`.
 * `Crucible.Engine.Scheduler.Horizon` — `ConservativeFloor` ceiling safety and
