@@ -37,6 +37,7 @@ impl NetLink {
             next_seq: 0,
             lookahead_recompute_pending: false,
             rng_position: 0,
+            tx_free_at: 0,
         })
     }
 
@@ -68,6 +69,12 @@ impl NetLink {
     #[must_use]
     pub fn rng_position(&self) -> u64 {
         self.rng_position
+    }
+
+    /// Returns the per-link FIFO transmitter serialization frontier in ticks.
+    #[must_use]
+    pub fn tx_free_at(&self) -> u64 {
+        self.tx_free_at
     }
 
     /// Repositions the deterministic cursor after an explorer-injected draw set.
@@ -231,14 +238,23 @@ impl NetLink {
         let jitter = jitter_shift_ticks(draws.jitter, self.faults.jitter_window_ticks);
         let reorder = reorder_shift_ticks(draws.reorder, self.faults.reorder_window_ticks);
 
-        let delivery_delay_ticks = serialization
-            .checked_add(jitter)
-            .and_then(|v| v.checked_add(reorder))
+        // Serialize frames through the per-link FIFO transmitter queue before
+        // adding propagation latency, jitter, and reorder shifts.
+        let tx_start = self.tx_free_at.max(frame.emit_icount);
+        let tx_end = tx_start
+            .checked_add(serialization)
             .ok_or(DeviceError::TickOverflow {
-                base_tick: frame.emit_icount,
-                delta_ticks: base_latency,
+                base_tick: tx_start,
+                delta_ticks: serialization,
             })?;
-        let after_latency = self.clock.add_ticks(frame.emit_icount, eff_latency_ticks)?;
+        let delivery_delay_ticks =
+            jitter
+                .checked_add(reorder)
+                .ok_or(DeviceError::TickOverflow {
+                    base_tick: frame.emit_icount,
+                    delta_ticks: base_latency,
+                })?;
+        let after_latency = self.clock.add_ticks(tx_end, eff_latency_ticks)?;
         let after_link_delay = self.clock.add_ticks(after_latency, delivery_delay_ticks)?;
         // Retain the unguarded tick so duplicate gaps survive future clamping.
         let delivery_icount_raw = after_link_delay
@@ -332,6 +348,7 @@ impl NetLink {
             .ok_or(DeviceError::ResponseSequenceOverflow {
                 sequence: self.next_seq,
             })?;
+        self.tx_free_at = tx_end;
         for (delivery_icount, delivery_payload) in planned {
             outcome.deliveries.push(self.enqueue_delivery(
                 delivery_icount,

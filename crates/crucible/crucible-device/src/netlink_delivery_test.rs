@@ -29,6 +29,7 @@ fn link_snapshot_codec_round_trips_complete_state() {
     snapshot.next_seq = 7;
     snapshot.lookahead_recompute_pending = true;
     snapshot.rng_position = 19;
+    snapshot.tx_free_at = 42_000;
     snapshot.inflight.push(PendingResponse::from_parts(
         21,
         snapshot.src_node,
@@ -42,8 +43,8 @@ fn link_snapshot_codec_round_trips_complete_state() {
     assert_eq!(ok(restored.canonical_bytes()), bytes);
 
     let mut prior_version = bytes.clone();
-    prior_version[.."crucible.link-snapshot.v2\0".len()]
-        .copy_from_slice(b"crucible.link-snapshot.v2\0");
+    prior_version[.."crucible.link-snapshot.v4\0".len()]
+        .copy_from_slice(b"crucible.link-snapshot.v4\0");
     assert_eq!(
         LinkSnapshot::from_canonical_bytes(&prior_version),
         Err(LinkSnapshotCodecError::Version)
@@ -405,6 +406,147 @@ fn bandwidth_adds_size_proportional_delay() {
         PastDeliveryPolicy::FailLoud,
     ));
     assert!(big.deliveries[0].delivery_icount() > small.deliveries[0].delivery_icount());
+}
+
+#[test]
+fn small_frame_after_large_frame_never_overtakes_on_bandwidth_capped_link() {
+    // 10 Mbps link with zero jitter and zero reorder, 1_000-tick base latency.
+    let mut faults = LinkFaults::none();
+    faults.bandwidth_bits_per_sec = vec![10_000_000];
+    let mut l = ok(NetLink::new(0, 1_000, 1_000, faults));
+
+    // Large 1500 B frame emitted at t = 0: serialization = 1_200_000_000 ticks.
+    let large = ok(l.emit(
+        &Frame::new(0, 1, vec![0xAA; 1500]),
+        &FrameDraws::default(),
+        PastDeliveryPolicy::FailLoud,
+    ));
+    // Small 64 B frame emitted immediately after at t = 1: serialization = 51_200_000 ticks.
+    let small = ok(l.emit(
+        &Frame::new(1, 2, vec![0xBB; 64]),
+        &FrameDraws::default(),
+        PastDeliveryPolicy::FailLoud,
+    ));
+
+    let d1 = large.deliveries[0].delivery_icount();
+    let d2 = small.deliveries[0].delivery_icount();
+    assert_eq!(d1, 1_200_001_000);
+    assert_eq!(d2, 1_251_201_000);
+    assert!(
+        d1 <= d2,
+        "small frame must never overtake large frame without jitter/reorder: d1={d1}, d2={d2}"
+    );
+    assert_eq!(l.tx_free_at(), 1_251_200_000);
+
+    let drained = ok(l.advance_to(d2));
+    let ids: Vec<u32> = drained.iter().map(|d| d.frame_id).collect();
+    assert_eq!(ids, vec![1, 2]);
+}
+
+#[test]
+fn back_to_back_burst_frames_serialize_sequentially_without_overlap() {
+    // 8 Gbps link => 1 byte takes 1 ns = 1_000 ticks.
+    let mut faults = LinkFaults::none();
+    faults.bandwidth_bits_per_sec = vec![8_000_000_000];
+    let mut l = ok(NetLink::new(0, 500, 500, faults));
+
+    // Emit 4 back-to-back 100-byte frames at t = 0: each takes 100_000 ticks.
+    let mut delivery_ticks = Vec::new();
+    for frame_id in 1..=4_u32 {
+        let out = ok(l.emit(
+            &Frame::new(0, frame_id, vec![frame_id as u8; 100]),
+            &FrameDraws::default(),
+            PastDeliveryPolicy::FailLoud,
+        ));
+        delivery_ticks.push(out.deliveries[0].delivery_icount());
+    }
+    assert_eq!(
+        delivery_ticks,
+        vec![100_500, 200_500, 300_500, 400_500],
+        "burst frames must serialize back-to-back rather than overlapping"
+    );
+    assert_eq!(l.tx_free_at(), 400_000);
+
+    // After an idle gap until t = 1_000_000, tx_start advances to emit_icount.
+    let after_idle = ok(l.emit(
+        &Frame::new(1_000_000, 5, vec![5; 100]),
+        &FrameDraws::default(),
+        PastDeliveryPolicy::FailLoud,
+    ));
+    assert_eq!(after_idle.deliveries[0].delivery_icount(), 1_100_500);
+    assert_eq!(l.tx_free_at(), 1_100_000);
+}
+
+#[test]
+fn checkpoint_and_restore_preserves_tx_free_at_across_hot_fork() {
+    let mut faults = LinkFaults::none();
+    faults.bandwidth_bits_per_sec = vec![10_000_000];
+    let mut original = ok(NetLink::new(0, 1_000, 1_000, faults));
+
+    // Emit a large 1500 B frame at t = 0, leaving tx_free_at = 1_200_000_000.
+    ok(original.emit(
+        &Frame::new(0, 1, vec![0x11; 1500]),
+        &FrameDraws::default(),
+        PastDeliveryPolicy::FailLoud,
+    ));
+    assert_eq!(original.tx_free_at(), 1_200_000_000);
+
+    // Round-trip through canonical checkpoint bytes (hot-fork / exact-restore path).
+    let snap = original.snapshot();
+    assert_eq!(snap.tx_free_at, 1_200_000_000);
+    let encoded = ok(snap.canonical_bytes());
+    let decoded = ok(LinkSnapshot::from_canonical_bytes(&encoded));
+    assert_eq!(decoded.tx_free_at, 1_200_000_000);
+    let mut restored = ok(NetLink::restore(&decoded));
+    assert_eq!(restored.tx_free_at(), 1_200_000_000);
+
+    // Emitting a small 64 B frame at t = 1 on both links must match identically.
+    let next_frame = Frame::new(1, 2, vec![0x22; 64]);
+    let orig_out = ok(original.emit(
+        &next_frame,
+        &FrameDraws::default(),
+        PastDeliveryPolicy::FailLoud,
+    ));
+    let rest_out = ok(restored.emit(
+        &next_frame,
+        &FrameDraws::default(),
+        PastDeliveryPolicy::FailLoud,
+    ));
+    assert_eq!(orig_out, rest_out);
+    assert_eq!(rest_out.deliveries[0].delivery_icount(), 1_251_201_000);
+    assert_eq!(original, restored);
+}
+
+#[test]
+fn multiple_active_bandwidth_limits_bottleneck_on_minimum_rate() {
+    let mut faults_a = LinkFaults::none();
+    faults_a.bandwidth_bits_per_sec = vec![10_000_000, 30_000_000, 100_000_000];
+    let mut faults_b = LinkFaults::none();
+    faults_b.bandwidth_bits_per_sec = vec![100_000_000, 10_000_000, 30_000_000];
+    let mut faults_single = LinkFaults::none();
+    faults_single.bandwidth_bits_per_sec = vec![10_000_000];
+
+    let mut link_a = ok(NetLink::new(0, 1_000, 1_000, faults_a));
+    let mut link_b = ok(NetLink::new(0, 1_000, 1_000, faults_b));
+    let mut link_single = ok(NetLink::new(0, 1_000, 1_000, faults_single));
+
+    let f1 = Frame::new(0, 1, vec![0x55; 1500]);
+    let f2 = Frame::new(1, 2, vec![0x66; 64]);
+
+    let a1 = ok(link_a.emit(&f1, &FrameDraws::default(), PastDeliveryPolicy::FailLoud));
+    let b1 = ok(link_b.emit(&f1, &FrameDraws::default(), PastDeliveryPolicy::FailLoud));
+    let s1 = ok(link_single.emit(&f1, &FrameDraws::default(), PastDeliveryPolicy::FailLoud));
+    assert_eq!(a1.deliveries[0].delivery_icount(), 1_200_001_000);
+    assert_eq!(b1.deliveries[0].delivery_icount(), 1_200_001_000);
+    assert_eq!(a1, s1);
+    assert_eq!(b1, s1);
+
+    let a2 = ok(link_a.emit(&f2, &FrameDraws::default(), PastDeliveryPolicy::FailLoud));
+    let b2 = ok(link_b.emit(&f2, &FrameDraws::default(), PastDeliveryPolicy::FailLoud));
+    let s2 = ok(link_single.emit(&f2, &FrameDraws::default(), PastDeliveryPolicy::FailLoud));
+    assert_eq!(a2.deliveries[0].delivery_icount(), 1_251_201_000);
+    assert_eq!(a2, s2);
+    assert_eq!(b2, s2);
 }
 
 // ---- loss drops the frame ----

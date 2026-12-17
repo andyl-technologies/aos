@@ -281,11 +281,23 @@ def none : LinkFaults := {}
 def affectsLatency (f : LinkFaults) : Bool :=
   f.addedLatencyTicks != 0
 
-/-- Sum of saturating serialization delays across every active bandwidth cap. -/
-def serializationDelayTicks (f : LinkFaults) (lenBytes : UInt64) : UInt64 :=
+/-- Bottleneck active bandwidth cap in bits per second (`min` of active caps),
+or `Option.none` when no bandwidth limit is active. -/
+def effectiveBandwidthBitsPerSec (f : LinkFaults) : Option UInt64 :=
   f.bandwidthBitsPerSec.foldl
-    (fun total bps => u64SaturatingAdd total (serializationDelayBitsPerSec lenBytes bps))
-    0
+    (fun acc bps =>
+      match acc with
+      | Option.none => Option.some bps
+      | Option.some cur => Option.some (if bps < cur then bps else cur))
+    Option.none
+
+/-- Serialization delay in ticks at the bottleneck active bandwidth cap.
+Multiple active caps bottleneck on `min(bandwidthBitsPerSec)` rather than
+summing separate delays. -/
+def serializationDelayTicks (f : LinkFaults) (lenBytes : UInt64) : UInt64 :=
+  match f.effectiveBandwidthBitsPerSec with
+  | Option.none => 0
+  | Option.some bps => serializationDelayBitsPerSec lenBytes bps
 
 /-- Evaluates primary and additional overlapping loss probabilities in stored order. -/
 def lossFires (f : LinkFaults) (lossDraw : UInt64) (additionalLossDraws : Array UInt64) : Bool :=
@@ -517,6 +529,7 @@ structure NetLinkState where
   nextSeq : UInt32 := 0
   lookaheadRecomputePending : Bool := false
   rngPosition : UInt64 := 0
+  txFreeAt : UInt64 := 0
   inflight : InflightQueue := InflightQueue.empty
   deriving BEq, DecidableEq
 
@@ -626,6 +639,48 @@ def resolveExtraDuplicates
       | .error e => .error e
       | .ok tail => .ok ((icount, payload) :: tail)
 
+/-- Resolves clamped per-frame effective latency in ticks. -/
+def resolveEffLatency (s : NetLinkState) (frame : Frame) : Except NetLinkError UInt64 :=
+  let baseLatency := s.effectiveLatencyTicks
+  let adjustedInt : Int := Int.ofNat baseLatency.toNat + frame.resolvedEffects.latencyDeltaTicks
+  let floorInt : Int := Int.ofNat s.floorTicks.toNat
+  let clampedInt : Int := if adjustedInt < floorInt then floorInt else adjustedInt
+  match clampedInt with
+  | Int.ofNat n =>
+    if n ≤ U64_MAX_NAT then
+      .ok (UInt64.ofNat n)
+    else
+      .error (.tickOverflow frame.emitIcount baseLatency)
+  | Int.negSucc _ => .error (.tickOverflow frame.emitIcount baseLatency)
+
+/-- Resolves per-frame serialization delay in ticks using the bottleneck active
+bandwidth cap (combining link faults and per-frame `serializationRateCapBps`). -/
+def resolveSerialization (s : NetLinkState) (frame : Frame) : Except NetLinkError UInt64 :=
+  let baseLatency := s.effectiveLatencyTicks
+  let len : UInt64 := UInt64.ofNat frame.payload.size
+  let baseSerialization : UInt64 :=
+    if frame.resolvedEffects.serializationAccounted then
+      0
+    else
+      s.faults.serializationDelayTicks len
+  if frame.resolvedEffects.serializationAccounted then
+    .ok (0 : UInt64)
+  else
+    match frame.resolvedEffects.serializationRateCapBps with
+    | none => .ok baseSerialization
+    | some rate =>
+      match checkedSerializationDelayBitsPerSec len rate with
+      | some capDelay =>
+        .ok (if baseSerialization < capDelay then capDelay else baseSerialization)
+      | none => .error (.tickOverflow frame.emitIcount baseLatency)
+
+/-- Resolves the transmitter serialization completion tick `tx_end = max(tx_free_at, emit) + ser`. -/
+def resolveTxEnd (s : NetLinkState) (emitIcount serialization : UInt64) : Except NetLinkError UInt64 :=
+  let txStart : UInt64 := if s.txFreeAt < emitIcount then emitIcount else s.txFreeAt
+  match u64CheckedAdd txStart serialization with
+  | some v => .ok v
+  | none => .error (.tickOverflow txStart serialization)
+
 /-- Resolves and enqueues one emitted frame using injected `FrameDraws`.
 Matches `crates/crucible/crucible-device/src/netlink/link/emit.rs::NetLink::emit`. -/
 def emit
@@ -637,47 +692,21 @@ def emit
     return ([], s)
 
   let baseLatency := s.effectiveLatencyTicks
-  let adjustedInt : Int := Int.ofNat baseLatency.toNat + frame.resolvedEffects.latencyDeltaTicks
-  let floorInt : Int := Int.ofNat s.floorTicks.toNat
-  let clampedInt : Int := if adjustedInt < floorInt then floorInt else adjustedInt
-  let effLatencyTicks ←
-    match clampedInt with
-    | Int.ofNat n =>
-      if n ≤ U64_MAX_NAT then
-        .ok (UInt64.ofNat n)
-      else
-        .error (.tickOverflow frame.emitIcount baseLatency)
-    | Int.negSucc _ => .error (.tickOverflow frame.emitIcount baseLatency)
-
-  let len : UInt64 := UInt64.ofNat frame.payload.size
-  let baseSerialization : UInt64 :=
-    if frame.resolvedEffects.serializationAccounted then
-      0
-    else
-      s.faults.serializationDelayTicks len
-  let serialization ←
-    if frame.resolvedEffects.serializationAccounted then
-      .ok (0 : UInt64)
-    else
-      match frame.resolvedEffects.serializationRateCapBps with
-      | none => .ok baseSerialization
-      | some rate =>
-        match checkedSerializationDelayBitsPerSec len rate with
-        | some capDelay =>
-          .ok (if baseSerialization < capDelay then capDelay else baseSerialization)
-        | none => .error (.tickOverflow frame.emitIcount baseLatency)
+  let effLatencyTicks ← s.resolveEffLatency frame
+  let serialization ← s.resolveSerialization frame
+  let txEnd ← s.resolveTxEnd frame.emitIcount serialization
 
   let jitter := jitterShiftTicks draws.jitter s.faults.jitterWindowTicks
   let reorder := reorderShiftTicks draws.reorder s.faults.reorderWindowTicks
 
   let deliveryDelayTicks ←
-    match u64CheckedAdd serialization jitter >>= fun v => u64CheckedAdd v reorder with
+    match u64CheckedAdd jitter reorder with
     | some v => .ok v
     | none => .error (.tickOverflow frame.emitIcount baseLatency)
   let afterLatency ←
-    match u64CheckedAdd frame.emitIcount effLatencyTicks with
+    match u64CheckedAdd txEnd effLatencyTicks with
     | some v => .ok v
-    | none => .error (.tickOverflow frame.emitIcount effLatencyTicks)
+    | none => .error (.tickOverflow txEnd effLatencyTicks)
   let afterLinkDelay ←
     match u64CheckedAdd afterLatency deliveryDelayTicks with
     | some v => .ok v
@@ -718,7 +747,9 @@ def emit
   else
     match u32CheckedAdd s.nextSeq (UInt32.ofNat planned.length) with
     | none => .error (.responseSequenceOverflow s.nextSeq)
-    | some _ => .ok (s.enqueuePlanned frame.frameId planned)
+    | some _ =>
+      let sWithTx := { s with txFreeAt := txEnd }
+      .ok (sWithTx.enqueuePlanned frame.frameId planned)
 
 /-- Resolves one emitted frame drawing directly from a counter-addressed `DecisionStream`.
 Matches `NetLink::emit_with_rng_draws`. -/
@@ -981,23 +1012,15 @@ theorem bandwidth_serialization_monotone
             · rw [Nat.min_eq_right (Nat.le_of_not_ge hm)]
               exact Nat.min_le_right _ _
 
-/-- Total serialization delay across all active bandwidth caps is monotone in payload length. -/
+/-- Bottleneck serialization delay across active bandwidth caps is monotone in payload length. -/
 theorem LinkFaults.serializationDelayTicks_monotone
     (f : LinkFaults) (len₁ len₂ : UInt64)
     (hlen : len₁.toNat ≤ len₂.toNat) :
     (f.serializationDelayTicks len₁).toNat ≤ (f.serializationDelayTicks len₂).toNat := by
   unfold LinkFaults.serializationDelayTicks
-  suffices ∀ (caps : List UInt64) (acc₁ acc₂ : UInt64),
-      acc₁.toNat ≤ acc₂.toNat →
-      (caps.foldl (fun t bps => u64SaturatingAdd t (serializationDelayBitsPerSec len₁ bps)) acc₁).toNat ≤
-        (caps.foldl (fun t bps => u64SaturatingAdd t (serializationDelayBitsPerSec len₂ bps)) acc₂).toNat by
-    exact this f.bandwidthBitsPerSec 0 0 (Nat.le_refl 0)
-  intro caps
-  induction caps with
-  | nil => intro acc₁ acc₂ h; exact h
-  | cons bps rest ih =>
-    intro acc₁ acc₂ hacc
-    exact ih _ _ (u64SaturatingAdd_mono hacc (bandwidth_serialization_monotone len₁ len₂ bps hlen))
+  cases f.effectiveBandwidthBitsPerSec with
+  | none => exact Nat.le_refl 0
+  | some bps => exact bandwidth_serialization_monotone len₁ len₂ bps hlen
 
 /-- A partitioned link drops every frame without modifying link state. -/
 theorem partitioned_drops_frame
@@ -1102,7 +1125,8 @@ theorem emit_delivery_strictly_after_emit
     (hcur : s.currentIcount.toNat ≤ frame.emitIcount.toNat)
     (hemit : s.emit frame draws policy = .ok (deliveries, s')) :
     ∀ d ∈ deliveries, frame.emitIcount.toNat < d.key.deliveryIcount.toNat := by
-  unfold NetLinkState.emit at hemit
+  unfold NetLinkState.emit NetLinkState.resolveEffLatency NetLinkState.resolveSerialization
+    NetLinkState.resolveTxEnd at hemit
   by_cases hpart : s.faults.partitioned = true
   · simp only [hpart, heff, Bool.true_or, ↓reduceIte, pure, Except.pure, Except.ok.injEq,
       Prod.mk.injEq] at hemit
@@ -1135,41 +1159,73 @@ theorem emit_delivery_strictly_after_emit
       hEffVal, bind, Except.bind, pure, Except.pure, NetLinkState.resolveExtraDuplicates,
       List.append_nil] at hemit
     split at hemit
-    · rename_i deliveryDelayTicks _
+    · cases hemit
+    · rename_i txEnd hTxEndMatch
+      have hTxEnd :
+          u64CheckedAdd (if s.txFreeAt < frame.emitIcount then frame.emitIcount else s.txFreeAt)
+            (s.faults.serializationDelayTicks (UInt64.ofNat frame.payload.size)) = some txEnd := by
+        cases hc : u64CheckedAdd (if s.txFreeAt < frame.emitIcount then frame.emitIcount else s.txFreeAt)
+            (s.faults.serializationDelayTicks (UInt64.ofNat frame.payload.size)) with
+        | none => simp [hc] at hTxEndMatch
+        | some v =>
+          simp [hc] at hTxEndMatch
+          subst hTxEndMatch
+          rfl
       split at hemit
-      · rename_i afterLatency hAfterLat
+      · rename_i deliveryDelayTicks _
         split at hemit
-        · rename_i afterLinkDelay hAfterLink
+        · rename_i afterLatency hAfterLat
           split at hemit
-          · rename_i deliveryIcountRaw hRaw
-            have hAfterLatNat := u64CheckedAdd_eq_some hAfterLat
-            have hAfterLinkNat := u64CheckedAdd_eq_some hAfterLink
-            have hRawNat := u64CheckedAdd_eq_some hRaw
-            have hZeroNat : (0 : UInt64).toNat = 0 := rfl
-            have hRawGtEmit : frame.emitIcount.toNat < deliveryIcountRaw.toNat := by omega
-            have hRawGtCur : s.currentIcount.toNat < deliveryIcountRaw.toNat := by omega
+          · rename_i afterLinkDelay hAfterLink
             split at hemit
-            · cases hemit
-            · rename_i deliveryIcount hGuard
-              have hPrimaryGt : frame.emitIcount.toNat < deliveryIcount.toNat := by
-                rw [guardFuture_eq_of_gt s deliveryIcountRaw deliveryIcount policy hGuard hRawGtCur]
-                exact hRawGtEmit
-              by_cases hLoss : s.faults.lossFires draws.loss draws.additionalLoss = true
-              · simp only [hLoss, ↓reduceIte] at hemit
-                cases hemit
-                intro d hd; cases hd
-              · simp only [hLoss, Bool.false_eq_true, ↓reduceIte] at hemit
-                generalize (if s.faults.corrupt.fires draws.corrupt = true then
-                  corruptLinkPayload s.faults frame.payload draws.corruptionSelectors
-                else frame.payload) = pl at hemit
-                by_cases hDup : s.faults.duplicate.fires draws.duplicate = true
-                · simp only [hDup, ↓reduceIte] at hemit
-                  split at hemit
-                  · cases hemit
-                  · rename_i dupIcount hDupIcount
-                    have hDupGt : frame.emitIcount.toNat < dupIcount.toNat :=
-                      Nat.lt_trans hPrimaryGt
-                        (resolveDuplicateIcount_gt_primary s _ _ _ _ _ _ hDupIcount)
+            · rename_i deliveryIcountRaw hRaw
+              have hTxEndNat := u64CheckedAdd_eq_some hTxEnd
+              have hTxStartGeEmit :
+                  frame.emitIcount.toNat ≤
+                    (if s.txFreeAt < frame.emitIcount then frame.emitIcount else s.txFreeAt).toNat := by
+                split
+                · exact Nat.le_refl _
+                · rename_i hnot
+                  exact Nat.le_of_not_lt hnot
+              have hAfterLatNat := u64CheckedAdd_eq_some hAfterLat
+              have hAfterLinkNat := u64CheckedAdd_eq_some hAfterLink
+              have hRawNat := u64CheckedAdd_eq_some hRaw
+              have hZeroNat : (0 : UInt64).toNat = 0 := rfl
+              have hRawGtEmit : frame.emitIcount.toNat < deliveryIcountRaw.toNat := by omega
+              have hRawGtCur : s.currentIcount.toNat < deliveryIcountRaw.toNat := by omega
+              split at hemit
+              · cases hemit
+              · rename_i deliveryIcount hGuard
+                have hPrimaryGt : frame.emitIcount.toNat < deliveryIcount.toNat := by
+                  rw [guardFuture_eq_of_gt s deliveryIcountRaw deliveryIcount policy hGuard hRawGtCur]
+                  exact hRawGtEmit
+                by_cases hLoss : s.faults.lossFires draws.loss draws.additionalLoss = true
+                · simp only [hLoss, ↓reduceIte] at hemit
+                  cases hemit
+                  intro d hd; cases hd
+                · simp only [hLoss, Bool.false_eq_true, ↓reduceIte] at hemit
+                  generalize (if s.faults.corrupt.fires draws.corrupt = true then
+                    corruptLinkPayload s.faults frame.payload draws.corruptionSelectors
+                  else frame.payload) = pl at hemit
+                  by_cases hDup : s.faults.duplicate.fires draws.duplicate = true
+                  · simp only [hDup, ↓reduceIte] at hemit
+                    split at hemit
+                    · cases hemit
+                    · rename_i dupIcount hDupIcount
+                      have hDupGt : frame.emitIcount.toNat < dupIcount.toNat :=
+                        Nat.lt_trans hPrimaryGt
+                          (resolveDuplicateIcount_gt_primary s _ _ _ _ _ _ hDupIcount)
+                      split at hemit
+                      · cases hemit
+                      · split at hemit
+                        · cases hemit
+                        · cases hemit
+                          intro d hd
+                          simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
+                          rcases hd with rfl | rfl
+                          · exact hPrimaryGt
+                          · exact hDupGt
+                  · simp only [hDup, Bool.false_eq_true, ↓reduceIte] at hemit
                     split at hemit
                     · cases hemit
                     · split at hemit
@@ -1177,19 +1233,113 @@ theorem emit_delivery_strictly_after_emit
                       · cases hemit
                         intro d hd
                         simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
-                        rcases hd with rfl | rfl
-                        · exact hPrimaryGt
-                        · exact hDupGt
-                · simp only [hDup, Bool.false_eq_true, ↓reduceIte] at hemit
+                        subst hd
+                        exact hPrimaryGt
+            · cases hemit
+          · cases hemit
+        · cases hemit
+      · cases hemit
+
+private theorem enqueuePlanned_txFreeAt
+    (s : NetLinkState) (frameId : UInt32) (planned : List (UInt64 × ByteArray)) :
+    (s.enqueuePlanned frameId planned).2.txFreeAt = s.txFreeAt := by
+  induction planned generalizing s with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨ic, pl⟩
+    simp only [NetLinkState.enqueuePlanned]
+    exact ih (s.enqueueDelivery ic frameId pl).2
+
+private theorem except_bind_ok {α β ε : Type} {x : Except ε α} {f : α → Except ε β} {r : β}
+    (h : (x >>= f) = .ok r) : ∃ a, x = .ok a ∧ f a = .ok r := by
+  cases x with
+  | error e => simp [bind, Except.bind] at h
+  | ok a => exact ⟨a, rfl, h⟩
+
+private theorem commit_planned_txFreeAt
+    (s s' : NetLinkState) (frameId : UInt32) (txEnd : UInt64)
+    (planned : List (UInt64 × ByteArray)) (deliveries : List Delivery)
+    (h :
+      (if planned.length > U32_MAX_NAT then
+        Except.error (NetLinkError.responseSequenceOverflow s.nextSeq)
+      else
+        match u32CheckedAdd s.nextSeq (UInt32.ofNat planned.length) with
+        | none => Except.error (NetLinkError.responseSequenceOverflow s.nextSeq)
+        | some _ =>
+          let sWithTx := { s with txFreeAt := txEnd }
+          Except.ok (sWithTx.enqueuePlanned frameId planned)) = .ok (deliveries, s')) :
+    s'.txFreeAt = txEnd := by
+  by_cases hlen : planned.length > U32_MAX_NAT
+  · simp [hlen] at h
+  · simp only [hlen, ↓reduceIte] at h
+    cases hc : u32CheckedAdd s.nextSeq (UInt32.ofNat planned.length) with
+    | none => simp [hc] at h
+    | some _ =>
+      simp only [hc, Except.ok.injEq] at h
+      have hs' : s' = ({ s with txFreeAt := txEnd }.enqueuePlanned frameId planned).2 :=
+        (congrArg Prod.snd h).symm
+      rw [hs', enqueuePlanned_txFreeAt]
+
+/-- `NetLinkState.emit` never regresses `txFreeAt`: on every successful emission,
+`s.txFreeAt ≤ s'.txFreeAt`. -/
+theorem emit_txFreeAt_monotone
+    (s s' : NetLinkState) (frame : Frame) (draws : FrameDraws) (policy : PastDeliveryPolicy)
+    (deliveries : List Delivery)
+    (hemit : s.emit frame draws policy = .ok (deliveries, s')) :
+    s.txFreeAt.toNat ≤ s'.txFreeAt.toNat := by
+  unfold NetLinkState.emit at hemit
+  by_cases hskip : (s.faults.partitioned || frame.resolvedEffects.drop) = true
+  · simp only [hskip, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
+    rcases hemit with ⟨_, rfl⟩
+    exact Nat.le_refl _
+  · simp only [hskip, Bool.false_eq_true, ↓reduceIte] at hemit
+    rcases except_bind_ok hemit with ⟨effLatencyTicks, _, hemit⟩
+    rcases except_bind_ok hemit with ⟨serialization, _, hemit⟩
+    rcases except_bind_ok hemit with ⟨txEnd, hTxEndOpt, hemit⟩
+    unfold NetLinkState.resolveTxEnd at hTxEndOpt
+    have hTxEnd :
+        u64CheckedAdd (if s.txFreeAt < frame.emitIcount then frame.emitIcount else s.txFreeAt)
+          serialization = some txEnd := by
+      cases hc : u64CheckedAdd (if s.txFreeAt < frame.emitIcount then frame.emitIcount else s.txFreeAt)
+          serialization with
+      | none => simp [hc] at hTxEndOpt
+      | some v =>
+        simp [hc] at hTxEndOpt
+        subst hTxEndOpt
+        rfl
+    have hTxEndNat := u64CheckedAdd_eq_some hTxEnd
+    have hTxStartGe :
+        s.txFreeAt.toNat ≤
+          (if s.txFreeAt < frame.emitIcount then frame.emitIcount else s.txFreeAt).toNat := by
+      split
+      · rename_i hlt; exact Nat.le_of_lt hlt
+      · exact Nat.le_refl _
+    simp only [bind, Except.bind] at hemit
+    split at hemit
+    · split at hemit
+      · split at hemit
+        · split at hemit
+          · split at hemit
+            · cases hemit
+            · rename_i deliveryIcount _
+              by_cases hLoss : s.faults.lossFires draws.loss draws.additionalLoss = true
+              · simp only [hLoss, ↓reduceIte, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hemit
+                rcases hemit with ⟨_, rfl⟩
+                exact Nat.le_refl _
+              · simp only [hLoss, Bool.false_eq_true, ↓reduceIte] at hemit
+                by_cases hDup : s.faults.duplicate.fires draws.duplicate = true
+                · simp only [hDup, ↓reduceIte] at hemit
                   split at hemit
                   · cases hemit
                   · split at hemit
                     · cases hemit
-                    · cases hemit
-                      intro d hd
-                      simp only [List.mem_cons, List.not_mem_nil, or_false] at hd
-                      subst hd
-                      exact hPrimaryGt
+                    · have hs' := commit_planned_txFreeAt s s' frame.frameId txEnd _ deliveries hemit
+                      rw [hs']; omega
+                · simp only [hDup, Bool.false_eq_true, ↓reduceIte] at hemit
+                  split at hemit
+                  · cases hemit
+                  · have hs' := commit_planned_txFreeAt s s' frame.frameId txEnd _ deliveries hemit
+                    rw [hs']; omega
           · cases hemit
         · cases hemit
       · cases hemit

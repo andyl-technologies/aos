@@ -17,10 +17,11 @@
 //!
 //! ```text
 //! emit(frame, t):                                  (SOURCE emits)
-//!   eff_lat    = max(base_latency + faults.added_latency, floor)   // clamp
-//!   delay_ticks = eff_lat + serialization_delay(len, bandwidth)
-//!              + jitter_shift(draw) + reorder_shift(draw)
-//!   delivery_icount = t + delay_ticks
+//!   eff_lat     = max(base_latency + faults.added_latency, floor)   // clamp
+//!   tx_start    = max(tx_free_at, t)                                // FIFO TX queue
+//!   tx_end      = tx_start + serialization_delay(len, min(bandwidths))
+//!   tx_free_at  = tx_end
+//!   delivery_icount = tx_end + eff_lat + jitter_shift(draw) + reorder_shift(draw)
 //!   if delivery_icount <= consumer_frontier: FAIL-LOUD or clamp
 //!   loss?      DROP (no delivery)
 //!   duplicate? emit a 2nd delivery at delivery_icount + gap_ticks
@@ -87,6 +88,13 @@ pub struct NetLink {
     /// produces each frame's draws; captured in the snapshot and re-derived on
     /// restore via [`NetLink::rng`] so a fork resumes the same draw sequence.
     rng_position: u64,
+    /// Per-link FIFO transmitter serialization frontier in exact virtual ticks.
+    ///
+    /// Tracks when the sender finishes putting the previous frame onto the wire
+    /// (`tx_end = max(tx_free_at, emit_icount) + serialization`), so consecutive
+    /// frames on a bandwidth-capped link serialize in FIFO order rather than
+    /// overtaking one another when jitter and reorder are zero.
+    tx_free_at: u64,
 }
 
 #[path = "link/delivery.rs"]

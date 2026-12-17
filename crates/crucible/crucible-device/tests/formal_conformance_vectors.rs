@@ -49,6 +49,7 @@ fn is_weakened_devices_vector(input: &Value) -> bool {
             == Some(false)
         || input.get("respect_data_frontier").and_then(Value::as_bool) == Some(false)
         || input.get("enforce_min_latency").and_then(Value::as_bool) == Some(false)
+        || input.get("track_tx_free_at").and_then(Value::as_bool) == Some(false)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -694,6 +695,22 @@ fn replay_net_link(name: &str, input: &Value, expected: &Value) -> TestResult {
                     Ok(())
                 }
             }
+            "configure_bandwidth" => {
+                let caps = step
+                    .get("bandwidth_bits_per_sec")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|v| v.as_u64().ok_or("bandwidth_bits_per_sec entry"))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .transpose()?
+                    .unwrap_or_default();
+                let mut faults = link.faults().clone();
+                faults.bandwidth_bits_per_sec = caps;
+                link.set_faults(faults);
+                Ok(())
+            }
             "emit_frame" => {
                 let dir_str = step
                     .get("direction")
@@ -702,6 +719,10 @@ fn replay_net_link(name: &str, input: &Value, expected: &Value) -> TestResult {
                 let emit_tick = step["emit_tick"].as_u64().ok_or("emit_tick")?;
                 let added_latency = step["added_latency"].as_u64().ok_or("added_latency")?;
                 let payload_id = step["payload_id"].as_u64().ok_or("payload_id")?;
+                let frame_len_bytes = step
+                    .get("frame_len_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
                 if emit_tick < link.current_icount() {
                     Err("time_regression")
                 } else {
@@ -737,12 +758,16 @@ fn replay_net_link(name: &str, input: &Value, expected: &Value) -> TestResult {
                         "link-0",
                         &key_this.encode(),
                     );
-                    let mut faults = LinkFaults::default();
+                    let mut faults = link.faults().clone();
                     faults.added_latency_ticks = added_latency;
                     link.set_faults(faults);
 
-                    let frame =
-                        Frame::new(emit_tick, next_frame_id, payload_id.to_le_bytes().to_vec());
+                    let payload = if frame_len_bytes > 0 {
+                        vec![0_u8; usize::try_from(frame_len_bytes)?]
+                    } else {
+                        payload_id.to_le_bytes().to_vec()
+                    };
+                    let frame = Frame::new(emit_tick, next_frame_id, payload);
                     next_frame_id = next_frame_id.wrapping_add(1);
                     let cursor = link.rng_position();
                     let (resolved, _draws) = link.emit_with_event_rng_draws(
@@ -806,6 +831,27 @@ fn replay_net_link(name: &str, input: &Value, expected: &Value) -> TestResult {
         "vector {name} current_tick"
     );
     assert_eq!(
+        link.tx_free_at(),
+        exp_state["tx_free_at"].as_u64().ok_or("tx_free_at")?,
+        "vector {name} tx_free_at"
+    );
+    let inflight_ticks: Vec<u64> = link
+        .snapshot()
+        .inflight()
+        .iter()
+        .map(|entry| entry.key.delivery_icount)
+        .collect();
+    let exp_inflight_ticks: Vec<u64> = exp_state["inflight_delivery_ticks"]
+        .as_array()
+        .ok_or("inflight_delivery_ticks")?
+        .iter()
+        .map(|v| v.as_u64().ok_or("inflight_delivery_tick"))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(
+        inflight_ticks, exp_inflight_ticks,
+        "vector {name} inflight_delivery_ticks"
+    );
+    assert_eq!(
         u64::try_from(link.inflight_len())?,
         exp_state["inflight_len"].as_u64().ok_or("inflight_len")?,
         "vector {name} inflight_len"
@@ -861,8 +907,8 @@ fn devices_vectors_match_rust_device_models() -> TestResult {
         replayed += 1;
     }
 
-    assert_eq!(replayed, 4);
-    assert_eq!(skipped_counterexamples, 4);
+    assert_eq!(replayed, 5);
+    assert_eq!(skipped_counterexamples, 5);
     assert_eq!(replayed + skipped_counterexamples, vectors.len());
     Ok(())
 }
@@ -883,7 +929,7 @@ fn device_exec_netlink_vectors_match_rust_netlink_bit_for_bit() -> TestResult {
         replayed += 1;
     }
 
-    assert_eq!(replayed, 7);
+    assert_eq!(replayed, 8);
     Ok(())
 }
 

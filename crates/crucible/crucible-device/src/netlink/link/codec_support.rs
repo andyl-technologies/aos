@@ -99,7 +99,7 @@ pub(super) fn link_snapshot_encoded_length(
         };
         link_snapshot_add_length(&mut length, strategy_bytes, configured)?;
     }
-    link_snapshot_add_length(&mut length, 4 + 1 + 8 + 4, configured)?;
+    link_snapshot_add_length(&mut length, 4 + 1 + 8 + 8 + 4, configured)?;
     for pending in &snapshot.inflight {
         link_snapshot_add_length(&mut length, 8 + 4 + 4 + 4 + 1 + 4, configured)?;
         link_snapshot_add_length(&mut length, pending.response.payload.len(), configured)?;
