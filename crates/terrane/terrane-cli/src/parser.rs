@@ -469,12 +469,27 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         words: &["compact"],
         args: &[],
-        flags: &[one("age", Kind::Number), switch("dry-run")],
+        flags: &[
+            one("config", Kind::Path),
+            one("age", Kind::Number),
+            switch("dry-run"),
+        ],
     },
     CommandSpec {
         words: &["gc"],
         args: &[],
-        flags: &[switch("dry-run")],
+        flags: &[
+            one("config", Kind::Path),
+            one("holder", Kind::Text),
+            one("writer-ttl", Kind::Number),
+            one("reader-ttl", Kind::Number),
+            one("list-lag", Kind::Number),
+            one("grace", Kind::Number),
+            one("variant-ttl", Kind::Number),
+            one("lease-term", Kind::Number),
+            one("lease-margin", Kind::Number),
+            switch("dry-run"),
+        ],
     },
     CommandSpec {
         words: &["restore"],

@@ -24,7 +24,6 @@ CLI_DEPS = [
     "//crates/terrane/terrane-catalog:terrane_catalog",
     "//crates/terrane/terrane-cbor:terrane_cbor",
     "//crates/terrane/terrane-checkout:terrane_checkout",
-    "//crates/terrane/terrane-compact:terrane_compact",
     "//crates/terrane/terrane-config:terrane_config",
     "//crates/terrane/terrane-core:terrane_core",
     "//crates/terrane/terrane-format:terrane_format",
@@ -38,6 +37,7 @@ CLI_DEPS = [
     "//crates/terrane/terrane-store:terrane_store",
     "//crates/terrane/terrane-wire:terrane_wire",
 ] + aos_crates_deps([
+    "blake3",
     "bytes",
     "ed25519-dalek",
     "rustix",
@@ -83,9 +83,13 @@ rust_test(
 rust_test(
     name = "cli_e2e_test",
     srcs = ["tests/cli_e2e.rs"],
-    data = [":terrane"],
+    data = [
+        ":terrane",
+        "//crates/terrane/terrane-compact:terrane-compact",
+    ],
     env = {
         "TERRANE_BIN": "$(rootpath :terrane)",
+        "TERRANE_COMPACT_BIN": "$(rootpath //crates/terrane/terrane-compact:terrane-compact)",
     },
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = [

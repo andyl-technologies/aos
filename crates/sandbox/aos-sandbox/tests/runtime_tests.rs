@@ -1026,7 +1026,7 @@ fn init_engine_enforces_command_timeout_exit_124() {
 #[test]
 fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
     use aos_sandbox::terrane_bridge::{
-        materialize_terrane_tree, publish_dir_to_terrane, resolve_terrane_tree,
+        load_or_create_signing_key_at, materialize_terrane_tree, publish_dir_to_terrane_with_key,
         resolve_terrane_tree_verified,
     };
     use aos_sandbox_core::cli::parse;
@@ -1047,22 +1047,35 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
     .expect("chmod run.sh");
     std::os::unix::fs::symlink("data.txt", src_dir.join("sub/link.txt")).expect("symlink");
 
+    let key_path = tmp.path().join("signer.key");
+    let signing_key = load_or_create_signing_key_at(&key_path).expect("create signing key");
+    let issuer_hex = terrane_core::ident::hex_encode(&signing_key.verifying_key().to_bytes());
+    let trusted_issuers = vec![issuer_hex];
+
     // 1. Publish v1 to `heads/artifacts` in `public`.
-    let pub1 = publish_dir_to_terrane(
+    let pub1 = publish_dir_to_terrane_with_key(
         &store_url,
         "public",
         "heads/artifacts",
         &src_dir,
         "sandbox:1:uid:1000",
         "initial export",
+        &signing_key,
     )
     .expect("publish v1");
     assert_eq!(pub1.seq, 1);
     assert_eq!(pub1.files, 2);
 
     // 2. Resolve with subpath `sub` and materialize + write TRNINDEX.
-    let resolved1 =
-        resolve_terrane_tree(&store_url, "public", "heads/artifacts", "sub").expect("resolve v1");
+    let resolved1 = resolve_terrane_tree_verified(
+        &store_url,
+        "public",
+        "heads/artifacts",
+        "sub",
+        &trusted_issuers,
+        false,
+    )
+    .expect("resolve v1");
     assert_eq!(resolved1.commit_hex, pub1.commit);
     assert!(resolved1.structural_index.starts_with(b"TRNINDEX"));
 
@@ -1081,20 +1094,28 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
 
     // 3. Publish v2 and verify ref advances to seq=2 and resolves v2.
     fs::write(src_dir.join("sub/data.txt"), b"v2-payload\n").expect("write v2");
-    let pub2 = publish_dir_to_terrane(
+    let pub2 = publish_dir_to_terrane_with_key(
         &store_url,
         "public",
         "heads/artifacts",
         &src_dir,
         "sandbox:1:uid:1000",
         "second export",
+        &signing_key,
     )
     .expect("publish v2");
     assert_eq!(pub2.seq, 2);
     assert_ne!(pub1.commit, pub2.commit);
 
-    let resolved2 =
-        resolve_terrane_tree(&store_url, "public", "heads/artifacts", "sub").expect("resolve v2");
+    let resolved2 = resolve_terrane_tree_verified(
+        &store_url,
+        "public",
+        "heads/artifacts",
+        "sub",
+        &trusted_issuers,
+        false,
+    )
+    .expect("resolve v2");
     let out2 = tmp.path().join("out2");
     materialize_terrane_tree(&resolved2, &out2, None).expect("materialize v2");
     assert_eq!(

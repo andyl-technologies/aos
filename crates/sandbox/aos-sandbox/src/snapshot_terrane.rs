@@ -486,6 +486,11 @@ pub fn restore_snapshot_from_terrane(
     if policy.store.is_empty() {
         return Err("Terrane snapshot restore requires policy.terrane.store".to_string());
     }
+    if policy.issuers.is_empty() {
+        return Err(
+            "Terrane snapshot restore requires non-empty policy.terrane.issuers".to_string(),
+        );
+    }
 
     let resolved =
         resolve_terrane_tree_verified(&policy.store, domain, src_ref, "", &policy.issuers, true)
@@ -563,34 +568,110 @@ pub fn restore_snapshot_from_terrane(
     res
 }
 
-/// Atomically swaps staged `upper/` and `work/` into `target_dir`, preserving
-/// prior `target_dir/{upper,work}` backups and rolling them back if either
-/// rename fails.
+/// Atomically swaps two existing paths via Linux `renameat2(RENAME_EXCHANGE)`.
+fn rename_exchange(a: &Path, b: &Path) -> io::Result<()> {
+    const RENAME_EXCHANGE: libc::c_uint = 2;
+    let c_a = CString::new(a.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in swap path"))?;
+    let c_b = CString::new(b.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in swap path"))?;
+    // SAFETY: Linux `renameat2(2)` with valid NUL-terminated paths and `RENAME_EXCHANGE`.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            c_a.as_ptr(),
+            libc::AT_FDCWD,
+            c_b.as_ptr(),
+            RENAME_EXCHANGE,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Atomically swaps staged `upper/` and `work/` into `target_dir`.
+///
+/// Validates both staged directories before mutating the destination. When both
+/// target directories already exist, uses Linux `renameat2(RENAME_EXCHANGE)` so
+/// neither `upper/` nor `work/` is ever absent during the swap, rolling back
+/// the first exchange atomically if the second fails. Falls back to verified
+/// backup-and-rollback renames for fresh restores or filesystems without
+/// `RENAME_EXCHANGE`.
 fn swap_restored_dirs(
     target_dir: &Path,
     staged_upper: &Path,
     staged_work: &Path,
 ) -> Result<(), String> {
-    let pid = std::process::id();
+    if !fs::symlink_metadata(staged_upper).is_ok_and(|m| m.file_type().is_dir()) {
+        return Err(format!(
+            "staged upper directory `{}` is missing or not a directory",
+            staged_upper.display()
+        ));
+    }
+    if !fs::symlink_metadata(staged_work).is_ok_and(|m| m.file_type().is_dir()) {
+        return Err(format!(
+            "staged work directory `{}` is missing or not a directory",
+            staged_work.display()
+        ));
+    }
+
     let out_upper = target_dir.join("upper");
     let out_work = target_dir.join("work");
+    let had_upper = fs::symlink_metadata(&out_upper).is_ok();
+    let had_work = fs::symlink_metadata(&out_work).is_ok();
+
+    // Fast atomic path: when both destinations exist, `RENAME_EXCHANGE` swaps
+    // in-place with zero missing-directory window and atomic single-syscall rollback.
+    if had_upper && had_work {
+        match rename_exchange(staged_upper, &out_upper) {
+            Ok(()) => match rename_exchange(staged_work, &out_work) {
+                Ok(()) => {
+                    // Old `upper/` and `work/` now live at `staged_upper` / `staged_work`.
+                    for old in [staged_upper, staged_work] {
+                        make_tree_removable(old);
+                        let _ = fs::remove_dir_all(old);
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    let _ = rename_exchange(staged_upper, &out_upper);
+                    return Err(format!("atomically exchange work/ into target: {err}"));
+                }
+            },
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+                ) =>
+            {
+                // Fall through to backup-and-rollback rename path on filesystems
+                // that do not support `RENAME_EXCHANGE`.
+            }
+            Err(err) => {
+                return Err(format!("atomically exchange upper/ into target: {err}"));
+            }
+        }
+    }
+
+    let pid = std::process::id();
     let backup_upper = target_dir.join(format!(".terrane-old-upper-{pid}"));
     let backup_work = target_dir.join(format!(".terrane-old-work-{pid}"));
 
     for stale in [&backup_upper, &backup_work] {
-        if stale.exists() {
+        if fs::symlink_metadata(stale).is_ok() {
             make_tree_removable(stale);
             let _ = fs::remove_dir_all(stale);
         }
     }
 
-    let had_upper = out_upper.exists();
     if had_upper {
         fs::rename(&out_upper, &backup_upper)
             .map_err(|e| format!("backup existing upper/ before restore: {e}"))?;
     }
 
-    let had_work = out_work.exists();
     if had_work && let Err(err) = fs::rename(&out_work, &backup_work) {
         if had_upper {
             let _ = fs::rename(&backup_upper, &out_upper);
@@ -620,7 +701,7 @@ fn swap_restored_dirs(
     }
 
     for backup in [&backup_upper, &backup_work] {
-        if backup.exists() {
+        if fs::symlink_metadata(backup).is_ok() {
             make_tree_removable(backup);
             let _ = fs::remove_dir_all(backup);
         }
@@ -922,6 +1003,7 @@ fn now_unix_secs() -> u64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1072,24 +1154,43 @@ mod tests {
                 .any(|e| e.path == "etc/app.conf" && e.mode == 0o640 && !e.whiteout && !e.opaque)
         );
 
+        let key_path = root.join("signer.key");
+        let signing_key = crate::terrane_bridge::load_or_create_signing_key_at(&key_path).unwrap();
+        let issuer_hex = terrane_core::ident::hex_encode(&signing_key.verifying_key().to_bytes());
+
         let store_url = format!("file://{}", store_dir.display());
-        let published = publish_dir_to_terrane(
+        let published = crate::terrane_bridge::publish_dir_to_terrane_with_key(
             &store_url,
             "public",
             "heads/snap-v1",
             &stage_dir,
             "test:uid:0",
             "roundtrip snapshot",
+            &signing_key,
         )
         .unwrap();
         assert!(published.commit.starts_with("blake3:"));
+
+        // Empty `policy.issuers` must fail closed.
+        let empty_policy = TerranePolicy {
+            enabled: true,
+            store: store_url.clone(),
+            ipc_dir: String::new(),
+            domains: vec!["public".to_string()],
+            issuers: Vec::new(),
+        };
+        assert!(
+            restore_snapshot_from_terrane(7, "heads/snap-v1", "public", &empty_policy, &target_dir)
+                .is_err(),
+            "empty policy.issuers must fail closed on snapshot restore"
+        );
 
         let policy = TerranePolicy {
             enabled: true,
             store: store_url,
             ipc_dir: String::new(),
             domains: vec!["public".to_string()],
-            issuers: Vec::new(),
+            issuers: vec![issuer_hex],
         };
         let manifest =
             restore_snapshot_from_terrane(7, "heads/snap-v1", "public", &policy, &target_dir)

@@ -1,57 +1,61 @@
 //! Store abstraction for `terrane-job` supporting `file://`, `s3://`, `gs://`,
 //! and `https://`/`http://` gateways over unified WAL segments (`ns = "jobs"`
 //! and `ns = "refs"`).
+//!
+//! Direct-mode reads and writes compose [`CatalogClient`], [`DemandPackReader`],
+//! [`StreamingPackWriter`], and [`WalPublisher`] so shards never hydrate the
+//! full object store and always enforce cryptographic Snapshot, Timestamp, WAL,
+//! and fail-closed recall verification.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use ed25519_dalek::{Signer, SigningKey};
 use terrane_authz::{
-    Ed25519TokenScheme, Envelope, Grant, Pattern, Proof, RootBlock, Token, Verb,
-    issue_token_ed25519,
+    Grant, Pattern, RootBlock, Token, Verb, WRITER_ID_CLAIM_KEY, issue_token_ed25519,
 };
-use terrane_catalog::hotcache::{Hotcache, hotcache_digest};
-use terrane_catalog::multimap::{
-    Manifest, Record, decode_shard, overlay_attributed, resolve_latest_manifest_keyed,
-    shard_digest, shard_tree_root,
-};
+use terrane_catalog::multimap::Record;
 use terrane_catalog::provenance::{ScopedLabel, TrustScope, Variant};
-use terrane_catalog::recall::{
-    RecallEntry, RecallSet, Snapshot, canonicalize_recalls, is_recalled,
-};
+use terrane_catalog::recall::{RecallSet, is_recalled};
 use terrane_catalog::refs::{RefBinding, active_heads, pick_earliest_variant};
 use terrane_catalog::retention::tombstone_supersedes;
 use terrane_catalog::wal::{
-    EntryKind, GENESIS_HASH, PulledSegment, SegmentHeader, WalEntry, WalSegment, Watermark,
-    attribute_segment, merkle_root, segment_hash, segment_preimage,
+    EntryKind, SegmentHeader, WalEntry, WalSegment, merkle_root, segment_preimage,
 };
 use terrane_config::{StoreUrl, parse_store_url};
-use terrane_core::base::{Digest, Kind};
-use terrane_core::ident::{format_digest, object_id};
+use terrane_core::base::{ContentRef, Digest, Kind};
+use terrane_core::content::{CborManifestCodec, ManifestCodec as _};
+use terrane_core::ident::{format_digest, hex_decode, object_id};
 use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace, decode_ref_op, encode_ref_op};
 use terrane_core::tree::Node;
 use terrane_format::commit::{
-    Ed25519StrictScheme, SignatureScheme, StoredCommit, decode_commit, encode_commit, sign_commit,
+    Ed25519StrictScheme, StoredCommit, decode_commit, encode_commit, sign_commit,
 };
 use terrane_format::domain::Domain;
-use terrane_format::keys::{CatalogKey, StoreKey};
+use terrane_format::keys::{NONCE_BYTES, StoreKey};
+use terrane_format::node::{StoredEntry, StoredNode, decode_node};
 use terrane_format::records::{STORE_UUID_LEN, StoreRecord};
 use terrane_format::tree_id::{root_id, written_nodes};
 use terrane_format::tree_load::tree_load;
-use terrane_format::wal_keys::WalKey;
+use terrane_pack::verify::decode_and_verify_body;
 use terrane_pack::{
-    HardenedZstdCodec, PackBody, PackCodec, PackScanner, ZstdCodec, close_pack, encode_index,
-    index_of, max_decompressed,
+    FRAME_HEADER_SIZE, HardenedZstdCodec, PackBody, PackCodec, PackFlag, PackIndex, PackScanner,
+    SEAL_AT, ZstdCodec, close_pack, decode_index, extract_frame, max_decompressed,
 };
 use terrane_store::backend::ObjectStore;
-use terrane_store::clock::{NonceSource, OsNonceSource};
+use terrane_store::client::{
+    ByteBudgetLru, CatalogClient, CatalogClientConfig, DEFAULT_INDEX_CACHE_BYTES,
+    DEFAULT_OBJECT_CACHE_BYTES, DemandPackReader, ResolvedDomainCatalog,
+};
+use terrane_store::clock::{OsNonceSource, SystemClock};
 use terrane_store::fs::FsStore;
 use terrane_store::http::{HttpGatewayClient, WalAppendOutcome, WalPackPutOutcome};
-use terrane_store::model::CreateOutcome;
 use terrane_store::s3::{S3Config, S3Store};
-use url::Url;
+use terrane_store::terrane_wire::ByteRange;
+use terrane_store::writer::{MAX_WAL_PUBLISH_RETRIES, StreamingPackWriter, WalPublisher};
+use url::{Host, Url};
 
 use crate::credentials::JobCredentials;
 use crate::pack_cache::GatewayPackCache;
@@ -60,6 +64,9 @@ use crate::{CursorRecord, JOBS_NAMESPACE, decode_cursor, encode_cursor, job_key}
 
 /// Maximum tree depth when loading commits for job execution or fold-back.
 const MAX_TREE_DEPTH: usize = 256;
+
+/// Page size for bounded paginated listings in Direct-mode fallback scans.
+const LIST_PAGE_SIZE: usize = 512;
 
 /// Persisted WAL checkpoint resolved for one shard under `ns = "jobs"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +77,83 @@ pub(crate) struct ShardCheckpoint {
     pub commit_id: Digest,
     /// WAL segment sequence number that carried this checkpoint.
     pub seq: u64,
+}
+
+fn parse_env_ed25519_keys(var_name: &str) -> Result<Vec<Vec<u8>>, RunnerError> {
+    let Ok(raw) = std::env::var(var_name) else {
+        return Ok(Vec::new());
+    };
+    let mut keys = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let bytes = hex_decode(item).map_err(|err| {
+            RunnerError::Usage(format!("invalid hex public key in {var_name}: {err}"))
+        })?;
+        if bytes.len() != 32 {
+            return Err(RunnerError::Usage(format!(
+                "public key in {var_name} must be 32 bytes (64 hex chars), got {} bytes",
+                bytes.len()
+            )));
+        }
+        keys.push(bytes);
+    }
+    Ok(keys)
+}
+
+/// Builds a [`CatalogClientConfig`] from optional environment trust roots
+/// (`TERRANE_ISSUER_KEYS`, `TERRANE_SNAPSHOT_KEYS`, `TERRANE_TS_KEYS`).
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Usage`] if any configured key environment variable
+/// contains malformed hex or a non-32-byte key.
+pub fn catalog_config_from_env() -> Result<CatalogClientConfig, RunnerError> {
+    Ok(CatalogClientConfig {
+        issuer_keys: parse_env_ed25519_keys("TERRANE_ISSUER_KEYS")?,
+        snapshot_keys: parse_env_ed25519_keys("TERRANE_SNAPSHOT_KEYS")?,
+        ts_keys: parse_env_ed25519_keys("TERRANE_TS_KEYS")?,
+        ..CatalogClientConfig::default()
+    })
+}
+
+/// Validates the transport security policy for a gateway URL.
+///
+/// - `https://` is always allowed.
+/// - `http://` is allowed automatically for loopback hosts (`localhost`,
+///   `127.0.0.1`, `::1`, or any loopback IP) and rejected for non-loopback
+///   hosts unless `allow_insecure_http` is `true`.
+///
+/// # Errors
+///
+/// Returns [`RunnerError::Usage`] when a non-loopback `http://` URL is
+/// provided without `allow_insecure_http`, or when the scheme is unsupported.
+pub fn validate_gateway_http_policy(
+    url: &Url,
+    allow_insecure_http: bool,
+) -> Result<(), RunnerError> {
+    match url.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let is_loopback = match url.host() {
+                Some(Host::Domain(domain)) => domain
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case("localhost"),
+                Some(Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(Host::Ipv6(ip)) => ip.is_loopback(),
+                None => false,
+            };
+            if is_loopback || allow_insecure_http {
+                Ok(())
+            } else {
+                Err(RunnerError::Usage(format!(
+                    "refusing plaintext http:// gateway URL `{url}` for non-loopback host; \
+                     use https:// or pass --allow-insecure-http"
+                )))
+            }
+        }
+        other => Err(RunnerError::Usage(format!(
+            "unsupported gateway URL scheme `{other}`"
+        ))),
+    }
 }
 
 fn gcs_s3_config(bucket: String, prefix: String) -> Result<S3Config, RunnerError> {
@@ -94,14 +178,28 @@ fn gcs_s3_config(bucket: String, prefix: String) -> Result<S3Config, RunnerError
     Ok(cfg)
 }
 
-fn unpack_into(
+fn map_store_error(err: terrane_store::StoreError) -> RunnerError {
+    match err {
+        terrane_store::StoreError::InvalidResponse { message } => RunnerError::Corrupt(message),
+        terrane_store::StoreError::Format(e) => RunnerError::Corrupt(e.to_string()),
+        terrane_store::StoreError::Catalog(e) => RunnerError::Corrupt(e.to_string()),
+        terrane_store::StoreError::Authz(e) => RunnerError::Corrupt(e.to_string()),
+        other => RunnerError::Unavailable(other.to_string()),
+    }
+}
+
+fn unpack_one(
     pack_bytes: &[u8],
     codec: &HardenedZstdCodec,
-    out: &mut BTreeMap<Digest, (Kind, Vec<u8>)>,
-) -> Result<(), RunnerError> {
+    wanted_kind: Kind,
+    wanted_id: Digest,
+) -> Result<Option<Bytes>, RunnerError> {
     let frames = PackScanner::scan(pack_bytes)
         .map_err(|err| RunnerError::Corrupt(format!("scan pack: {err}")))?;
     for frame in frames {
+        if frame.kind != wanted_kind || frame.id != wanted_id {
+            continue;
+        }
         let raw = match frame.codec {
             PackCodec::Raw => frame.stored,
             PackCodec::Zstd => codec
@@ -116,9 +214,9 @@ fn unpack_into(
                 format_digest(&id)
             )));
         }
-        out.insert(id, (frame.kind, raw));
+        return Ok(Some(Bytes::from(raw)));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Builds a well-formed self-issued token when `creds.token` is absent
@@ -133,61 +231,102 @@ fn resolve_segment_token(
         return Ok(tok.clone());
     }
     let holder = signing_key.verifying_key().to_bytes().to_vec();
-    let wal_pat = Pattern::parse(&[b"wal/", writer_id, b"/**"].concat())
-        .ok_or_else(|| RunnerError::Usage("invalid writer_id for WAL token".to_owned()))?;
-    let refs_pat = Pattern::parse(b"refs/**")
-        .ok_or_else(|| RunnerError::Corrupt("static refs pattern".to_owned()))?;
-    let jobs_pat = Pattern::parse(b"catalog/jobs/**")
-        .ok_or_else(|| RunnerError::Corrupt("static jobs pattern".to_owned()))?;
+    let all_pat = Pattern::parse(b"**")
+        .ok_or_else(|| RunnerError::Corrupt("static wildcard pattern".to_owned()))?;
     let root = RootBlock {
         subject: writer_id.to_vec(),
-        grants: vec![
-            Grant {
-                domain: domain.clone(),
-                pattern: wal_pat,
-                verbs: vec![Verb::Commit],
-            },
-            Grant {
-                domain: domain.clone(),
-                pattern: refs_pat,
-                verbs: vec![Verb::Commit],
-            },
-            Grant {
-                domain: domain.clone(),
-                pattern: jobs_pat,
-                verbs: vec![Verb::Commit],
-            },
-        ],
+        grants: vec![Grant {
+            domain: domain.clone(),
+            pattern: all_pat,
+            verbs: vec![Verb::Read, Verb::Fork, Verb::Commit, Verb::Tag, Verb::Admin],
+        }],
         expiry: u64::MAX - 1,
         holder,
-        claims: Vec::new(),
+        claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), writer_id.to_vec())],
     };
     issue_token_ed25519(signing_key, root)
         .map_err(|err| RunnerError::Corrupt(format!("issue direct WAL token: {err}")))
 }
 
+/// Direct object-store backing state for [`JobStore`].
+pub struct DirectJobStore {
+    store: Arc<dyn ObjectStore>,
+    catalog: Arc<CatalogClient<Arc<dyn ObjectStore>>>,
+    reader: Arc<DemandPackReader<Arc<dyn ObjectStore>>>,
+    main_indexes: Mutex<ByteBudgetLru<String, PackIndex>>,
+    codec: HardenedZstdCodec,
+}
+
+impl std::fmt::Debug for DirectJobStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectJobStore")
+            .field("catalog", &self.catalog)
+            .finish()
+    }
+}
+
 /// Unified store handle supporting `file://`, `s3://`, `gs://`, and
 /// `https://`/`http://` gateways.
 pub enum JobStore {
-    /// Direct object-store backend (`FsStore` or `S3Store`).
-    Direct(Arc<dyn ObjectStore>),
+    /// Direct object-store backend (`FsStore` or `S3Store`) backed by
+    /// [`CatalogClient`] and [`DemandPackReader`].
+    Direct(Box<DirectJobStore>),
     /// Remote Terrane HTTP gateway client.
     Gateway(Box<HttpGatewayClient>),
 }
 
 impl JobStore {
-    /// Opens a store from a URL string (`file://`, `s3://`, `gs://`, `https://`, or `http://`).
+    /// Constructs a direct-mode [`JobStore`] over `store` with explicit
+    /// [`CatalogClientConfig`] trust roots.
+    #[must_use]
+    pub fn from_direct(store: Arc<dyn ObjectStore>, config: CatalogClientConfig) -> Self {
+        let store_arc = Arc::new(store);
+        let catalog = Arc::new(CatalogClient::new(Arc::clone(&store_arc), config));
+        let reader = Arc::new(DemandPackReader::new(
+            Arc::clone(&catalog),
+            DEFAULT_OBJECT_CACHE_BYTES,
+        ));
+        Self::Direct(Box::new(DirectJobStore {
+            store: (*store_arc).clone(),
+            catalog,
+            reader,
+            main_indexes: Mutex::new(ByteBudgetLru::new(DEFAULT_INDEX_CACHE_BYTES)),
+            codec: HardenedZstdCodec::default(),
+        }))
+    }
+
+    /// Opens a store from a URL string (`file://`, `s3://`, `gs://`, `https://`,
+    /// or loopback `http://`) with strict TLS enforcement for remote gateways
+    /// and trust roots loaded from environment variables.
     ///
     /// # Errors
     ///
-    /// Returns [`RunnerError`] if the URL is invalid or opening the store fails.
+    /// Returns [`RunnerError`] if the URL is invalid, uses plaintext `http://`
+    /// on a non-loopback host, or opening the store fails.
     pub async fn open(url_str: &str, creds: &JobCredentials) -> Result<Self, RunnerError> {
+        let config = catalog_config_from_env()?;
+        Self::open_with_options(url_str, creds, false, config).await
+    }
+
+    /// Opens a store from a URL string with explicit plaintext-HTTP opt-in and
+    /// [`CatalogClientConfig`] trust roots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunnerError`] if the URL is invalid, violates the plaintext
+    /// HTTP policy, or opening the store fails.
+    pub async fn open_with_options(
+        url_str: &str,
+        creds: &JobCredentials,
+        allow_insecure_http: bool,
+        catalog_config: CatalogClientConfig,
+    ) -> Result<Self, RunnerError> {
         if let Some(parsed) = parse_store_url(url_str) {
             match parsed {
                 StoreUrl::File(path) => {
                     let fs = FsStore::open(Path::new(&path))
                         .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-                    return Ok(Self::Direct(Arc::new(fs)));
+                    return Ok(Self::from_direct(Arc::new(fs), catalog_config));
                 }
                 StoreUrl::S3 { bucket, prefix } => {
                     let region = std::env::var("AWS_REGION")
@@ -206,29 +345,34 @@ impl JobStore {
                     cfg.force_path_style = endpoint_url.is_some();
                     cfg.endpoint_url = endpoint_url;
                     let s3 = S3Store::from_config(cfg).await;
-                    return Ok(Self::Direct(Arc::new(s3)));
+                    return Ok(Self::from_direct(Arc::new(s3), catalog_config));
                 }
                 StoreUrl::Gateway(_) => {
-                    return Self::open_gateway(url_str, creds);
+                    return Self::open_gateway(url_str, creds, allow_insecure_http);
                 }
                 StoreUrl::Gs { bucket, prefix } => {
                     let s3 = S3Store::from_config(gcs_s3_config(bucket, prefix)?).await;
-                    return Ok(Self::Direct(Arc::new(s3)));
+                    return Ok(Self::from_direct(Arc::new(s3), catalog_config));
                 }
             }
         }
         if url_str.starts_with("http://") {
-            return Self::open_gateway(url_str, creds);
+            return Self::open_gateway(url_str, creds, allow_insecure_http);
         }
         Err(RunnerError::Usage(format!("invalid store URL: {url_str}")))
     }
 
-    fn open_gateway(raw_url: &str, creds: &JobCredentials) -> Result<Self, RunnerError> {
+    fn open_gateway(
+        raw_url: &str,
+        creds: &JobCredentials,
+        allow_insecure_http: bool,
+    ) -> Result<Self, RunnerError> {
+        let url = Url::parse(raw_url)
+            .map_err(|err| RunnerError::Usage(format!("invalid gateway URL: {err}")))?;
+        validate_gateway_http_policy(&url, allow_insecure_http)?;
         let token = creds.token.clone().ok_or_else(|| {
             RunnerError::Usage("gateway store URL requires --token <bundle>".to_owned())
         })?;
-        let url = Url::parse(raw_url)
-            .map_err(|err| RunnerError::Usage(format!("invalid gateway URL: {err}")))?;
         let client =
             HttpGatewayClient::new(url, token, SigningKey::from_bytes(&creds.signing_seed))
                 .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
@@ -237,8 +381,9 @@ impl JobStore {
 
     async fn read_catalog_id(&self) -> Result<[u8; STORE_UUID_LEN], RunnerError> {
         match self {
-            Self::Direct(store) => {
-                let Some(got) = store
+            Self::Direct(direct) => {
+                let Some(got) = direct
+                    .store
                     .get("STORE")
                     .await
                     .map_err(|err| RunnerError::Unavailable(err.to_string()))?
@@ -259,337 +404,485 @@ impl JobStore {
         }
     }
 
-    /// Loads all objects from committed main packs (`<domain>/packs/`) and
-    /// committed WAL delta packs (`<domain>/wal/<writer>/packs/`) into memory.
-    pub(crate) async fn load_objects(
-        &self,
+    async fn resolve_direct_state(
+        direct: &DirectJobStore,
         domain: &Domain,
-    ) -> Result<BTreeMap<Digest, (Kind, Vec<u8>)>, RunnerError> {
-        let mut objects = BTreeMap::new();
-        let codec = HardenedZstdCodec::default();
-        match self {
-            Self::Direct(store) => {
-                let dom_prefix = domain
-                    .render()
-                    .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-
-                // 1. Committed main packs (<domain>/packs/).
-                let packs_prefix = format!("{dom_prefix}/packs/");
-                let pack_entries = store
-                    .list_prefix(&packs_prefix)
-                    .await
-                    .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-                let indexed_main: BTreeSet<(Digest, [u8; 16])> = pack_entries
-                    .iter()
-                    .filter_map(|e| match StoreKey::parse(&e.key) {
-                        Ok(StoreKey::Index { id, nonce, .. }) => Some((id, nonce)),
-                        _ => None,
-                    })
-                    .collect();
-                for entry in pack_entries {
-                    let Ok(StoreKey::Pack { id, nonce, .. }) = StoreKey::parse(&entry.key) else {
-                        continue;
-                    };
-                    if !indexed_main.contains(&(id, nonce)) {
-                        continue;
-                    }
-                    if let Some(got) = store
-                        .get(&entry.key)
-                        .await
-                        .map_err(|err| RunnerError::Unavailable(err.to_string()))?
-                    {
-                        unpack_into(&got.value, &codec, &mut objects)?;
-                    }
-                }
-
-                // 2. Committed WAL delta packs (<domain>/wal/<writer>/packs/).
-                let wal_prefix = format!("{dom_prefix}/wal/");
-                let wal_entries = store
-                    .list_prefix(&wal_prefix)
-                    .await
-                    .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-                let indexed_delta: BTreeSet<(Vec<u8>, Digest, [u8; 16])> = wal_entries
-                    .iter()
-                    .filter_map(|e| match WalKey::parse(&e.key) {
-                        Ok(WalKey::DeltaIndex {
-                            writer, id, nonce, ..
-                        }) => Some((writer, id, nonce)),
-                        _ => None,
-                    })
-                    .collect();
-                for entry in wal_entries {
-                    let Ok(WalKey::DeltaPack {
-                        writer, id, nonce, ..
-                    }) = WalKey::parse(&entry.key)
-                    else {
-                        continue;
-                    };
-                    if !indexed_delta.contains(&(writer, id, nonce)) {
-                        continue;
-                    }
-                    if let Some(got) = store
-                        .get(&entry.key)
-                        .await
-                        .map_err(|err| RunnerError::Unavailable(err.to_string()))?
-                    {
-                        unpack_into(&got.value, &codec, &mut objects)?;
-                    }
-                }
-            }
-            Self::Gateway(client) => {
-                let pack_cache = GatewayPackCache::from_env();
-                let packs = pack_cache.load_or_fetch_packs(client, domain).await?;
-                for (_pack_id, bytes) in packs {
-                    unpack_into(&bytes, &codec, &mut objects)?;
-                }
-            }
-        }
-        Ok(objects)
+    ) -> Result<ResolvedDomainCatalog, RunnerError> {
+        direct
+            .catalog
+            .resolve_domain(domain)
+            .await
+            .map_err(map_store_error)
     }
 
-    async fn load_latest_direct_manifest(
+    async fn list_all_paginated(
         store: &Arc<dyn ObjectStore>,
-        domain: &Domain,
-        catalog_id: &[u8],
-    ) -> Result<Option<Manifest>, RunnerError> {
-        let dom_prefix = domain
-            .render()
-            .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-        let snap_prefix = format!("{dom_prefix}/provenance/snapshots/");
-        let snap_entries = store
-            .list_prefix(&snap_prefix)
-            .await
-            .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-        let mut snapshot_slots: BTreeSet<(u64, u64)> = BTreeSet::new();
-        for entry in snap_entries {
-            if let Ok(CatalogKey::Snapshot {
-                domain: snap_dom,
-                epoch,
-                seq,
-            }) = CatalogKey::parse(&entry.key)
-                && &snap_dom == domain
-            {
-                snapshot_slots.insert((epoch, seq));
-            }
-        }
-
-        let manifest_prefix = format!("{dom_prefix}/manifests/");
-        let manifest_entries = store
-            .list_prefix(&manifest_prefix)
-            .await
-            .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-        let mut keyed: Vec<(Vec<u8>, Manifest)> = Vec::new();
-        for entry in manifest_entries {
-            if matches!(
-                CatalogKey::parse(&entry.key),
-                Ok(CatalogKey::Manifest { .. })
-            ) && let Some(got) = store
-                .get(&entry.key)
-                .await
-                .map_err(|err| RunnerError::Unavailable(err.to_string()))?
-                && let Ok(m) = Manifest::decode(&got.value)
-            {
-                keyed.push((entry.key.into_bytes(), m));
-            }
-        }
-        Ok(resolve_latest_manifest_keyed(
-            catalog_id,
-            domain,
-            |m| snapshot_slots.contains(&(m.compactor_epoch, m.seq)),
-            None,
-            &keyed,
-        ))
-    }
-
-    async fn load_direct_catalog(
-        &self,
-        domain: &Domain,
-    ) -> Result<(Option<Manifest>, Vec<Record>, RecallSet), RunnerError> {
-        let Self::Direct(store) = self else {
-            return Err(RunnerError::Unavailable(
-                "load_direct_catalog requires Direct store".to_owned(),
-            ));
-        };
-        let dom_prefix = domain
-            .render()
-            .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-        let catalog_id = self.read_catalog_id().await?.to_vec();
-
-        // 1. Load global + domain recalls.
-        let mut recall_entries = Vec::new();
-        for prefix in [
-            "provenance/recalls/".to_owned(),
-            format!("{dom_prefix}/provenance/recalls/"),
-        ] {
-            let listed = store
-                .list_prefix(&prefix)
+        prefix: &str,
+    ) -> Result<Vec<terrane_store::ListEntry>, RunnerError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = store
+                .list_prefix_page(prefix, cursor.as_deref(), LIST_PAGE_SIZE)
                 .await
                 .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-            for entry in listed {
-                if let Some(got) = store
-                    .get(&entry.key)
-                    .await
-                    .map_err(|err| RunnerError::Unavailable(err.to_string()))?
-                    && let Ok(re) = RecallEntry::decode(&got.value)
-                {
-                    recall_entries.push(re);
-                }
+            all.extend(page.entries);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
             }
         }
+        Ok(all)
+    }
 
-        // 2. Load & verify L1 manifest + snapshot recalls + hotcache/shards.
-        let latest_manifest = Self::load_latest_direct_manifest(store, domain, &catalog_id).await?;
-        let mut l1_records = Vec::new();
-        if let Some(manifest) = &latest_manifest {
-            let snap_key = CatalogKey::Snapshot {
-                domain: domain.clone(),
-                epoch: manifest.compactor_epoch,
-                seq: manifest.seq,
+    async fn load_main_pack_index(
+        direct: &DirectJobStore,
+        idx_key: &str,
+    ) -> Result<Option<PackIndex>, RunnerError> {
+        if let Ok(mut guard) = direct.main_indexes.lock()
+            && let Some(cached) = guard.get_cloned(&idx_key.to_owned())
+        {
+            return Ok(Some(cached));
+        }
+        let Some(got) = direct
+            .store
+            .get(idx_key)
+            .await
+            .map_err(|err| RunnerError::Unavailable(err.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let index = decode_index(&got.value)
+            .map_err(|err| RunnerError::Corrupt(format!("decode pack index `{idx_key}`: {err}")))?;
+        if let Ok(mut guard) = direct.main_indexes.lock() {
+            guard.insert(idx_key.to_owned(), index.clone(), got.value.len());
+        }
+        Ok(Some(index))
+    }
+
+    /// Loads one verified content-addressed object on demand without hydrating
+    /// the full store.
+    ///
+    /// - In Direct mode: queries [`DemandPackReader`] (`pack-dir` Prolly shards
+    ///   and live WAL delta pack `.idx` files via ranged reads), falling back to
+    ///   bounded-cache `<domain>/packs/*.idx` + single-frame `get_range` for
+    ///   uncompacted main packs.
+    /// - In Gateway mode: discovers packs via `GET /v1/<domain>/packs` plus
+    ///   [`GatewayPackCache`], reads `.idx` + ranged pack frames via
+    ///   `get_index` / `get_pack(..., Some(range))`, and falls back to cached
+    ///   packs if the gateway does not serve `.idx`.
+    pub(crate) async fn load_object(
+        &self,
+        domain: &Domain,
+        kind: Kind,
+        id: Digest,
+    ) -> Result<Option<Bytes>, RunnerError> {
+        match self {
+            Self::Direct(direct) => {
+                let state = Self::resolve_direct_state(direct, domain).await?;
+                self.load_object_direct_in_state(direct, &state, kind, id)
+                    .await
+            }
+            Self::Gateway(client) => Self::load_object_gateway(client, domain, kind, id).await,
+        }
+    }
+
+    async fn load_object_direct_in_state(
+        &self,
+        direct: &DirectJobStore,
+        state: &ResolvedDomainCatalog,
+        kind: Kind,
+        id: Digest,
+    ) -> Result<Option<Bytes>, RunnerError> {
+        // 1. Primary path: DemandPackReader (WAL delta `.idx` + L1 `pack-dir` + ranged read).
+        if let Some(bytes) = direct
+            .reader
+            .get_object_in_state(state, kind, id)
+            .await
+            .map_err(map_store_error)?
+        {
+            return Ok(Some(bytes));
+        }
+
+        // 2. Fallback for uncompacted main packs: cached `.idx` + single-frame `get_range`.
+        let dom_prefix = state
+            .domain
+            .render()
+            .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
+        let pack_entries =
+            Self::list_all_paginated(&direct.store, &format!("{dom_prefix}/packs/")).await?;
+        let mut packs: BTreeSet<(Digest, [u8; NONCE_BYTES])> = BTreeSet::new();
+        let mut indexes: Vec<(Digest, [u8; NONCE_BYTES], String)> = Vec::new();
+        for entry in pack_entries {
+            match StoreKey::parse(&entry.key) {
+                Ok(StoreKey::Pack { id: pid, nonce, .. }) => {
+                    packs.insert((pid, nonce));
+                }
+                Ok(StoreKey::Index { id: pid, nonce, .. }) => {
+                    indexes.push((pid, nonce, entry.key));
+                }
+                _ => {}
+            }
+        }
+        for (pack_id, nonce, idx_key) in indexes {
+            if !packs.contains(&(pack_id, nonce)) {
+                continue;
+            }
+            let Some(index) = Self::load_main_pack_index(direct, &idx_key).await? else {
+                continue;
+            };
+            let Some(row) = index.lookup(kind, &id) else {
+                continue;
+            };
+            let pack_key = StoreKey::Pack {
+                domain: state.domain.clone(),
+                id: pack_id,
+                nonce,
             }
             .render()
             .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-            if let Some(snap_got) = store
-                .get(&snap_key)
+            let Some(frame_len) = row.length.checked_add(FRAME_HEADER_SIZE as u64) else {
+                continue;
+            };
+            let Some(range_bytes) = direct
+                .store
+                .get_range(&pack_key, row.offset, frame_len)
                 .await
                 .map_err(|err| RunnerError::Unavailable(err.to_string()))?
-                && let Ok(snap) = Snapshot::decode(&snap_got.value)
-            {
-                recall_entries.extend(snap.recalls.entries);
-            }
-
-            let hc_key = CatalogKey::Hotcache {
-                domain: domain.clone(),
-                digest: manifest.hotcache_hash,
-            }
-            .render()
-            .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-            let hc_got = store
-                .get(&hc_key)
-                .await
-                .map_err(|err| RunnerError::Unavailable(err.to_string()))?
-                .ok_or_else(|| {
-                    RunnerError::Corrupt(format!("manifest hotcache `{hc_key}` missing"))
-                })?;
-            let hc = Hotcache::decode(&hc_got.value).map_err(|err| {
-                RunnerError::Corrupt(format!("decode hotcache `{hc_key}`: {err}"))
-            })?;
-            if hotcache_digest(&hc).ok() != Some(manifest.hotcache_hash)
-                || hc.root != manifest.tree_root
-                || shard_tree_root(&hc.shards).ok() != Some(manifest.tree_root)
-            {
+            else {
+                continue;
+            };
+            if range_bytes.len() as u64 != frame_len {
                 return Err(RunnerError::Corrupt(format!(
-                    "manifest hotcache `{hc_key}` digest/root mismatch"
+                    "ranged pack read for `{pack_key}` returned {} bytes, expected {frame_len}",
+                    range_bytes.len()
                 )));
             }
-            for sh in &hc.shards {
-                let sh_key = CatalogKey::HotcacheShard {
-                    domain: domain.clone(),
-                    node_id: sh.node_id,
+            let frame = extract_frame(&range_bytes).ok_or_else(|| {
+                RunnerError::Corrupt(format!("corrupt pack frame header in `{pack_key}`"))
+            })?;
+            if frame.kind != kind || frame.id != id {
+                return Err(RunnerError::Corrupt(format!(
+                    "pack frame identity mismatch in `{pack_key}`"
+                )));
+            }
+            let decoded = decode_and_verify_body(&frame, &direct.codec).map_err(|err| {
+                RunnerError::Corrupt(format!("verify pack frame in `{pack_key}`: {err}"))
+            })?;
+            return Ok(Some(Bytes::from(decoded)));
+        }
+
+        Ok(None)
+    }
+
+    async fn load_object_gateway(
+        client: &HttpGatewayClient,
+        domain: &Domain,
+        kind: Kind,
+        id: Digest,
+    ) -> Result<Option<Bytes>, RunnerError> {
+        let pack_cache = GatewayPackCache::from_env();
+        let mut pack_ids = pack_cache.known_pack_ids(domain)?;
+        if let Ok((listed, _)) = client.list_packs(domain).await {
+            pack_ids.extend(listed);
+        }
+
+        let codec = HardenedZstdCodec::default();
+        let mut unindexed_ids = Vec::new();
+        for pack_id in &pack_ids {
+            match client.get_index(domain, *pack_id).await {
+                Ok(Some((index, _))) => {
+                    if let Some(row) = index.lookup(kind, &id) {
+                        let Some(frame_len) = row.length.checked_add(FRAME_HEADER_SIZE as u64)
+                        else {
+                            continue;
+                        };
+                        if let Some((range_bytes, _)) = client
+                            .get_pack(
+                                domain,
+                                *pack_id,
+                                Some(ByteRange {
+                                    offset: row.offset,
+                                    length: frame_len,
+                                }),
+                            )
+                            .await
+                            .map_err(|err| RunnerError::Unavailable(err.to_string()))?
+                        {
+                            let frame = extract_frame(&range_bytes).ok_or_else(|| {
+                                RunnerError::Corrupt(format!(
+                                    "corrupt gateway pack frame in {}",
+                                    format_digest(pack_id)
+                                ))
+                            })?;
+                            if frame.kind != kind || frame.id != id {
+                                return Err(RunnerError::Corrupt(format!(
+                                    "gateway pack frame mismatch in {}",
+                                    format_digest(pack_id)
+                                )));
+                            }
+                            let decoded =
+                                decode_and_verify_body(&frame, &codec).map_err(|err| {
+                                    RunnerError::Corrupt(format!(
+                                        "verify gateway pack frame: {err}"
+                                    ))
+                                })?;
+                            return Ok(Some(Bytes::from(decoded)));
+                        }
+                    }
                 }
-                .render()
-                .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-                let sh_got = store
-                    .get(&sh_key)
-                    .await
-                    .map_err(|err| RunnerError::Unavailable(err.to_string()))?
-                    .ok_or_else(|| {
-                        RunnerError::Corrupt(format!("hotcache shard `{sh_key}` missing"))
-                    })?;
-                let recs = decode_shard(&sh_got.value).map_err(|err| {
-                    RunnerError::Corrupt(format!("decode shard `{sh_key}`: {err}"))
-                })?;
-                if shard_digest(&recs).ok() != Some(sh.node_id) {
+                Ok(None) => unindexed_ids.push(*pack_id),
+                Err(err) => return Err(RunnerError::Unavailable(err.to_string())),
+            }
+        }
+
+        // Legacy/mock gateway fallback when `.idx` endpoint is not served.
+        for pack_id in unindexed_ids {
+            if let Some((fetched, _)) = client
+                .get_pack(domain, pack_id, None)
+                .await
+                .map_err(|err| RunnerError::Unavailable(err.to_string()))?
+            {
+                let actual = object_id(Kind::Pack, &fetched);
+                if actual != pack_id {
                     return Err(RunnerError::Corrupt(format!(
-                        "hotcache shard `{sh_key}` digest mismatch"
+                        "gateway pack {} digest mismatch",
+                        format_digest(&pack_id)
                     )));
                 }
-                l1_records.extend(recs);
+                pack_cache.record_pack(domain, pack_id, &fetched);
+                if let Some(found) = unpack_one(&fetched, &codec, kind, id)? {
+                    return Ok(Some(found));
+                }
             }
         }
 
-        let recalls = RecallSet {
-            entries: canonicalize_recalls(&recall_entries),
-        };
+        Ok(None)
+    }
 
-        // 3. Scan & cryptographically verify L0 WAL chains above each writer's watermark.
-        let wal_prefix = format!("{dom_prefix}/wal/");
-        let listed = store
-            .list_prefix(&wal_prefix)
-            .await
-            .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-        let mut by_writer: BTreeMap<Vec<u8>, BTreeMap<u64, (String, u64)>> = BTreeMap::new();
-        for entry in listed {
-            if let Ok(WalKey::Segment { writer, seq, .. }) = WalKey::parse(&entry.key) {
-                by_writer
-                    .entry(writer)
-                    .or_default()
-                    .insert(seq, (entry.key, entry.modified));
+    /// Loads one commit and its tree structure on demand (reading ONLY the
+    /// commit object and its reachable `Kind::Node` objects, never hydrating
+    /// file chunks or unrelated commits) while preserving full canonical Prolly
+    /// verification via [`tree_load`].
+    pub(crate) async fn load_commit_tree(
+        &self,
+        domain: &Domain,
+        commit_id: &Digest,
+    ) -> Result<(StoredCommit, Node), RunnerError> {
+        match self {
+            Self::Direct(direct) => {
+                let state = Self::resolve_direct_state(direct, domain).await?;
+                let raw_commit = self
+                    .load_object_direct_in_state(direct, &state, Kind::Commit, *commit_id)
+                    .await?
+                    .ok_or_else(|| {
+                        RunnerError::NotFound(format!(
+                            "commit {} not found in store",
+                            format_digest(commit_id)
+                        ))
+                    })?;
+                let commit = decode_commit(&raw_commit)
+                    .map_err(|err| RunnerError::Corrupt(format!("decode commit: {err}")))?;
+                let node_map = self
+                    .collect_reachable_nodes_direct(direct, &state, commit.tree)
+                    .await?;
+                let tree = tree_load(
+                    &mut |id| node_map.get(id).cloned(),
+                    &commit.tree,
+                    MAX_TREE_DEPTH,
+                )
+                .map_err(|err| RunnerError::Corrupt(format!("load tree: {err}")))?;
+                Ok((commit, tree))
+            }
+            Self::Gateway(client) => {
+                let raw_commit =
+                    Self::load_object_gateway(client, domain, Kind::Commit, *commit_id)
+                        .await?
+                        .ok_or_else(|| {
+                            RunnerError::NotFound(format!(
+                                "commit {} not found in store",
+                                format_digest(commit_id)
+                            ))
+                        })?;
+                let commit = decode_commit(&raw_commit)
+                    .map_err(|err| RunnerError::Corrupt(format!("decode commit: {err}")))?;
+                let node_map =
+                    Self::collect_reachable_nodes_gateway(client, domain, commit.tree).await?;
+                let tree = tree_load(
+                    &mut |id| node_map.get(id).cloned(),
+                    &commit.tree,
+                    MAX_TREE_DEPTH,
+                )
+                .map_err(|err| RunnerError::Corrupt(format!("load tree: {err}")))?;
+                Ok((commit, tree))
+            }
+        }
+    }
+
+    async fn collect_reachable_nodes_direct(
+        &self,
+        direct: &DirectJobStore,
+        state: &ResolvedDomainCatalog,
+        root: Digest,
+    ) -> Result<BTreeMap<Digest, Vec<u8>>, RunnerError> {
+        let mut nodes = BTreeMap::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(root);
+        while let Some(node_id) = queue.pop_front() {
+            if nodes.contains_key(&node_id) {
+                continue;
+            }
+            let raw = self
+                .load_object_direct_in_state(direct, state, Kind::Node, node_id)
+                .await?
+                .ok_or_else(|| {
+                    RunnerError::NotFound(format!(
+                        "tree node {} not found",
+                        format_digest(&node_id)
+                    ))
+                })?;
+            let decoded = decode_node(&raw)
+                .map_err(|err| RunnerError::Corrupt(format!("decode tree node: {err}")))?;
+            enqueue_child_nodes(&decoded, &mut queue);
+            nodes.insert(node_id, raw.to_vec());
+        }
+        Ok(nodes)
+    }
+
+    async fn collect_reachable_nodes_gateway(
+        client: &HttpGatewayClient,
+        domain: &Domain,
+        root: Digest,
+    ) -> Result<BTreeMap<Digest, Vec<u8>>, RunnerError> {
+        let mut nodes = BTreeMap::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(root);
+        while let Some(node_id) = queue.pop_front() {
+            if nodes.contains_key(&node_id) {
+                continue;
+            }
+            let raw = Self::load_object_gateway(client, domain, Kind::Node, node_id)
+                .await?
+                .ok_or_else(|| {
+                    RunnerError::NotFound(format!(
+                        "tree node {} not found",
+                        format_digest(&node_id)
+                    ))
+                })?;
+            let decoded = decode_node(&raw)
+                .map_err(|err| RunnerError::Corrupt(format!("decode tree node: {err}")))?;
+            enqueue_child_nodes(&decoded, &mut queue);
+            nodes.insert(node_id, raw.to_vec());
+        }
+        Ok(nodes)
+    }
+
+    /// Reads the raw bytes of a single [`ContentRef`] on demand (used when
+    /// staging an input key for a worker command).
+    pub(crate) async fn read_content_bytes(
+        &self,
+        domain: &Domain,
+        content: &ContentRef,
+    ) -> Result<Vec<u8>, RunnerError> {
+        match content {
+            ContentRef::Inline(chunk_id) => {
+                let bytes = self
+                    .load_object(domain, Kind::Chunk, *chunk_id)
+                    .await?
+                    .ok_or_else(|| {
+                        RunnerError::NotFound(format!(
+                            "chunk {} not found in store",
+                            format_digest(chunk_id)
+                        ))
+                    })?;
+                Ok(bytes.to_vec())
+            }
+            ContentRef::Chunked(manifest_id) => {
+                let manifest_bytes = self
+                    .load_object(domain, Kind::Manifest, *manifest_id)
+                    .await?
+                    .ok_or_else(|| {
+                        RunnerError::NotFound(format!(
+                            "manifest {} not found in store",
+                            format_digest(manifest_id)
+                        ))
+                    })?;
+                let manifest = CborManifestCodec
+                    .decode(&manifest_bytes)
+                    .map_err(|err| RunnerError::Corrupt(format!("decode file manifest: {err}")))?;
+                let mut out = Vec::new();
+                for (chunk_id, _) in &manifest.chunks {
+                    let chunk = self
+                        .load_object(domain, Kind::Chunk, *chunk_id)
+                        .await?
+                        .ok_or_else(|| {
+                            RunnerError::NotFound(format!(
+                                "chunk {} not found in store",
+                                format_digest(chunk_id)
+                            ))
+                        })?;
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    async fn load_commit_ancestors(
+        &self,
+        domain: &Domain,
+        roots: &[Digest],
+    ) -> Result<BTreeMap<Digest, Vec<Digest>>, RunnerError> {
+        let mut parents_map: BTreeMap<Digest, Vec<Digest>> = BTreeMap::new();
+        let mut queue: VecDeque<Digest> = VecDeque::new();
+        let mut seen: BTreeSet<Digest> = BTreeSet::new();
+        for &root in roots {
+            if seen.insert(root) {
+                queue.push_back(root);
+            }
+        }
+        while let Some(cid) = queue.pop_front() {
+            let Some(raw) = self.load_object(domain, Kind::Commit, cid).await? else {
+                continue;
+            };
+            if let Ok(commit) = decode_commit(&raw) {
+                for &parent in &commit.parents {
+                    if seen.insert(parent) {
+                        queue.push_back(parent);
+                    }
+                }
+                parents_map.insert(cid, commit.parents);
             }
         }
 
-        let mut attributed = Vec::new();
-        for (writer, slots) in by_writer {
-            let wm = latest_manifest
-                .as_ref()
-                .map_or(Watermark::EMPTY, |m| m.watermark_of(&writer));
-            let mut expected_seq = wm.seq.saturating_add(1);
-            let mut expected_prev_hash = wm.wal_hash;
-            for (seq, (key, modified)) in slots {
-                if seq <= wm.seq {
-                    continue;
+        let mut out = BTreeMap::new();
+        for &root in roots {
+            let mut visited = BTreeSet::new();
+            let mut q = VecDeque::new();
+            if let Some(ps) = parents_map.get(&root) {
+                for &p in ps {
+                    if visited.insert(p) {
+                        q.push_back(p);
+                    }
                 }
-                if seq != expected_seq {
-                    break;
-                }
-                let Some(got) = store
-                    .get(&key)
-                    .await
-                    .map_err(|err| RunnerError::Unavailable(err.to_string()))?
-                else {
-                    break;
-                };
-                let Ok(seg) = WalSegment::decode(&got.value) else {
-                    break;
-                };
-                let ok = seg.header.catalog_id == catalog_id
-                    && &seg.header.domain == domain
-                    && seg.header.writer_id == writer
-                    && seg.header.seq == seq
-                    && seg.header.prev_wal_hash == expected_prev_hash
-                    && merkle_root(&seg.entries).ok() == Some(seg.header.segment_merkle_root)
-                    && segment_preimage(&seg.header).is_ok_and(|pre| {
-                        Ed25519StrictScheme.verify(&seg.header.signer, &pre, &seg.header.signature)
-                    });
-                if !ok {
-                    break;
-                }
-                let Ok(next_hash) = segment_hash(&seg) else {
-                    break;
-                };
-                attributed.extend(attribute_segment(&PulledSegment {
-                    key_seq: seq,
-                    segment: seg,
-                    server_created_at: modified,
-                }));
-                expected_seq = expected_seq.saturating_add(1);
-                expected_prev_hash = next_hash;
             }
+            while let Some(cur) = q.pop_front() {
+                if let Some(ps) = parents_map.get(&cur) {
+                    for &p in ps {
+                        if visited.insert(p) {
+                            q.push_back(p);
+                        }
+                    }
+                }
+            }
+            out.insert(root, visited.into_iter().collect());
         }
-
-        let dummy_proof = Proof {
-            timestamp: 0,
-            nonce: vec![0u8; 16],
-            signature: Vec::new(),
-        };
-        let dummy_env = Envelope::of(b"", b"", b"", &dummy_proof);
-        let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
-        let merged = overlay_attributed(&auth_scheme, &l1_records, &attributed)
-            .map_err(|err| RunnerError::Corrupt(format!("overlay catalog records: {err}")))?;
-        Ok((latest_manifest, merged, recalls))
+        Ok(out)
     }
 
     /// Resolves the latest persisted [`ShardCheckpoint`] for `(job, shard)` from
-    /// `ns = "jobs"` catalog entries (both L1 and L0, enforcing recalls & tombstones).
+    /// `ns = "jobs"` catalog entries (both L1 and L0, enforcing verified
+    /// signatures, recalls, and tombstones).
     pub(crate) async fn get_shard_checkpoint(
         &self,
         domain: &Domain,
@@ -614,13 +907,15 @@ impl JobStore {
                     seq: 0,
                 }))
             }
-            Self::Direct(_) => {
-                let (_, records, recalls) = self.load_direct_catalog(domain).await?;
-                let matching: Vec<&Record> = records
-                    .iter()
-                    .filter(|r| r.rkey.ns == JOBS_NAMESPACE && r.rkey.key == target_key)
-                    .collect();
-                Ok(pick_live_checkpoint(&matching, &recalls))
+            Self::Direct(direct) => {
+                let state = Self::resolve_direct_state(direct, domain).await?;
+                let records = direct
+                    .catalog
+                    .get_all_records_in_state(&state, JOBS_NAMESPACE, &target_key)
+                    .await
+                    .map_err(map_store_error)?;
+                let refs: Vec<&Record> = records.iter().collect();
+                Ok(pick_live_checkpoint(&refs, &state.recalls))
             }
         }
     }
@@ -670,17 +965,20 @@ impl JobStore {
                 }
                 Ok(out)
             }
-            Self::Direct(_) => {
-                let (_, records, recalls) = self.load_direct_catalog(domain).await?;
+            Self::Direct(direct) => {
+                let state = Self::resolve_direct_state(direct, domain).await?;
+                let records = direct
+                    .catalog
+                    .prefix_scan_all_records_in_state(&state, JOBS_NAMESPACE, &prefix)
+                    .await
+                    .map_err(map_store_error)?;
                 let mut by_key: BTreeMap<Vec<u8>, Vec<&Record>> = BTreeMap::new();
                 for rec in &records {
-                    if rec.rkey.ns == JOBS_NAMESPACE && rec.rkey.key.starts_with(&prefix) {
-                        by_key.entry(rec.rkey.key.clone()).or_default().push(rec);
-                    }
+                    by_key.entry(rec.rkey.key.clone()).or_default().push(rec);
                 }
                 let mut out = Vec::new();
                 for (k, recs) in by_key {
-                    if let Some(cp) = pick_live_checkpoint(&recs, &recalls) {
+                    if let Some(cp) = pick_live_checkpoint(&recs, &state.recalls) {
                         out.push((String::from_utf8_lossy(&k).into_owned(), cp));
                     }
                 }
@@ -730,14 +1028,16 @@ impl JobStore {
                 }
                 (named, RecallSet::empty())
             }
-            Self::Direct(_) => {
-                let (_, records, recalls) = self.load_direct_catalog(domain).await?;
+            Self::Direct(direct) => {
+                let state = Self::resolve_direct_state(direct, domain).await?;
+                let records = direct
+                    .catalog
+                    .get_all_records_in_state(&state, REFS_NAMESPACE, &ref_key)
+                    .await
+                    .map_err(map_store_error)?;
                 let mut named = Vec::new();
                 for rec in &records {
-                    if rec.rkey.ns == REFS_NAMESPACE
-                        && rec.rkey.key == ref_key
-                        && let Ok(op) = decode_ref_op(&rec.val.metadata)
-                    {
+                    if let Ok(op) = decode_ref_op(&rec.val.metadata) {
                         named.push(RefBinding {
                             name: ref_name.clone(),
                             op,
@@ -745,7 +1045,7 @@ impl JobStore {
                         });
                     }
                 }
-                (named, recalls)
+                (named, state.recalls)
             }
         };
 
@@ -765,9 +1065,6 @@ impl JobStore {
             return Ok(pick_earliest_variant(&live).map(|v| v.content_id));
         }
 
-        let objects = self.load_objects(domain).await?;
-        let ancestors = build_commit_ancestors(&objects);
-        let ancestors_of = |cid: &Digest| ancestors.get(cid).cloned().unwrap_or_default();
         let tombstones: Vec<Variant> = named
             .iter()
             .filter(|b| {
@@ -784,6 +1081,18 @@ impl JobStore {
                         .any(|t| tombstone_supersedes(t, &b.variant))
             })
             .collect();
+
+        let candidate_commits: Vec<Digest> = filtered
+            .iter()
+            .filter_map(|b| match b.op {
+                RefOp::Advance { commit_id, .. } => Some(commit_id),
+                RefOp::Delete { .. } => None,
+            })
+            .collect();
+        let ancestors = self
+            .load_commit_ancestors(domain, &candidate_commits)
+            .await?;
+        let ancestors_of = |cid: &Digest| ancestors.get(cid).cloned().unwrap_or_default();
         let heads = active_heads(&ancestors_of, &recalls, &filtered);
         Ok(heads.into_iter().find_map(|b| match b.op {
             RefOp::Advance { commit_id, .. } => Some(commit_id),
@@ -791,9 +1100,9 @@ impl JobStore {
         }))
     }
 
-    /// Writes `bodies` as writer-scoped WAL delta packs (data before metadata)
-    /// and appends a signed immutable [`WalSegment`] under `<domain>/wal/<writer_id>/`
-    /// (over either direct `ObjectStore` or the 15-route `HttpGatewayClient`).
+    /// Writes `bodies` as compressed writer-scoped WAL delta packs (via
+    /// [`StreamingPackWriter`] in Direct mode) and appends a signed immutable
+    /// [`WalSegment`] with CAS retry preserving already-uploaded `delta_packs`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn append_wal_entries(
         &self,
@@ -803,35 +1112,118 @@ impl JobStore {
         bodies: Vec<PackBody>,
         entries: Vec<WalEntry>,
     ) -> Result<u64, RunnerError> {
-        let mut data_bodies = Vec::new();
-        let mut meta_bodies = Vec::new();
-        for body in bodies {
-            match body.kind {
-                Kind::Chunk | Kind::Manifest => data_bodies.push(body),
-                Kind::Node | Kind::Commit | Kind::Pack | Kind::Token => meta_bodies.push(body),
-            }
-        }
-
-        let mut packs: Vec<(Digest, Vec<u8>)> = Vec::new();
-        if !data_bodies.is_empty() {
-            let pack_bytes = close_pack(data_bodies)
-                .ok_or_else(|| RunnerError::Corrupt("failed to close data pack".to_owned()))?;
-            packs.push((object_id(Kind::Pack, &pack_bytes), pack_bytes));
-        }
-        if !meta_bodies.is_empty() {
-            let pack_bytes = close_pack(meta_bodies)
-                .ok_or_else(|| RunnerError::Corrupt("failed to close metadata pack".to_owned()))?;
-            packs.push((object_id(Kind::Pack, &pack_bytes), pack_bytes));
-        }
-
-        let catalog_id = self.read_catalog_id().await?.to_vec();
         let signing_key = SigningKey::from_bytes(&creds.signing_seed);
         let token = resolve_segment_token(creds, domain, writer_id, &signing_key)?;
-        let root = merkle_root(&entries)
-            .map_err(|err| RunnerError::Corrupt(format!("compute WAL merkle root: {err}")))?;
 
         match self {
+            Self::Direct(direct) => {
+                let mut writer = StreamingPackWriter::new(
+                    Arc::new(Arc::clone(&direct.store)),
+                    Arc::new(OsNonceSource::new()),
+                    domain.clone(),
+                    writer_id.to_vec(),
+                );
+                for body in bodies {
+                    let raw = match body.codec {
+                        PackCodec::Raw => body.stored,
+                        PackCodec::Zstd => direct
+                            .codec
+                            .decompress_bounded(&body.stored, max_decompressed(body.kind))
+                            .map_err(|err| {
+                                RunnerError::Corrupt(format!("decompress staged object: {err}"))
+                            })?,
+                    };
+                    let _ = writer
+                        .add_object(body.kind, &raw)
+                        .await
+                        .map_err(map_store_error)?;
+                }
+                let uploaded = writer.finish().await.map_err(map_store_error)?;
+                let delta_packs: Vec<(Digest, [u8; NONCE_BYTES])> =
+                    uploaded.into_iter().map(|p| (p.pack_id, p.nonce)).collect();
+
+                let publisher = WalPublisher::new(
+                    Arc::new(Arc::clone(&direct.store)),
+                    domain.clone(),
+                    writer_id.to_vec(),
+                    token,
+                    &signing_key,
+                    Arc::new(SystemClock),
+                );
+                let published = publisher
+                    .publish(entries, &delta_packs)
+                    .await
+                    .map_err(map_store_error)?;
+                Ok(published.seq)
+            }
             Self::Gateway(client) => {
+                let codec = HardenedZstdCodec::default();
+                let seal_at = usize::try_from(SEAL_AT).unwrap_or(32 * 1024 * 1024);
+                let mut data_lane: Vec<PackBody> = Vec::new();
+                let mut data_bytes: usize = 0;
+                let mut meta_lane: Vec<PackBody> = Vec::new();
+                let mut meta_bytes: usize = 0;
+                let mut packs: Vec<(Digest, Vec<u8>)> = Vec::new();
+
+                for body in bodies {
+                    let compressed_body = match body.codec {
+                        PackCodec::Raw => match codec.compress(&body.stored) {
+                            Ok(z) if z.len() < body.stored.len() => PackBody {
+                                kind: body.kind,
+                                id: body.id,
+                                codec: PackCodec::Zstd,
+                                stored: z,
+                            },
+                            _ => body,
+                        },
+                        PackCodec::Zstd => body,
+                    };
+                    let approx = FRAME_HEADER_SIZE.saturating_add(compressed_body.stored.len());
+                    match PackFlag::of_kind(compressed_body.kind) {
+                        PackFlag::Data => {
+                            data_lane.push(compressed_body);
+                            data_bytes = data_bytes.saturating_add(approx);
+                            if data_bytes >= seal_at {
+                                let pack_bytes = close_pack(std::mem::take(&mut data_lane))
+                                    .ok_or_else(|| {
+                                        RunnerError::Corrupt(
+                                            "failed to close gateway data pack".to_owned(),
+                                        )
+                                    })?;
+                                packs.push((object_id(Kind::Pack, &pack_bytes), pack_bytes));
+                                data_bytes = 0;
+                            }
+                        }
+                        PackFlag::Metadata => {
+                            meta_lane.push(compressed_body);
+                            meta_bytes = meta_bytes.saturating_add(approx);
+                            if meta_bytes >= seal_at {
+                                let pack_bytes = close_pack(std::mem::take(&mut meta_lane))
+                                    .ok_or_else(|| {
+                                        RunnerError::Corrupt(
+                                            "failed to close gateway metadata pack".to_owned(),
+                                        )
+                                    })?;
+                                packs.push((object_id(Kind::Pack, &pack_bytes), pack_bytes));
+                                meta_bytes = 0;
+                            }
+                        }
+                    }
+                }
+                if !data_lane.is_empty() {
+                    let pack_bytes = close_pack(data_lane).ok_or_else(|| {
+                        RunnerError::Corrupt("failed to close gateway data pack".to_owned())
+                    })?;
+                    packs.push((object_id(Kind::Pack, &pack_bytes), pack_bytes));
+                }
+                if !meta_lane.is_empty() {
+                    let pack_bytes = close_pack(meta_lane).ok_or_else(|| {
+                        RunnerError::Corrupt("failed to close gateway metadata pack".to_owned())
+                    })?;
+                    packs.push((object_id(Kind::Pack, &pack_bytes), pack_bytes));
+                }
+
+                // Upload delta packs once and preserve them across WAL CAS retries.
                 let mut delta_packs = Vec::with_capacity(packs.len());
                 for (pack_id, pack_bytes) in packs {
                     let outcome = client
@@ -848,167 +1240,54 @@ impl JobStore {
                     };
                     delta_packs.push((pack_id, nonce.to_vec()));
                 }
-                let (next_seq, prev_wal_hash, _now) = client
-                    .get_wal_head(domain, writer_id)
-                    .await
-                    .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-                let mut header = SegmentHeader {
-                    catalog_id,
-                    domain: domain.clone(),
-                    writer_id: writer_id.to_vec(),
-                    seq: next_seq,
-                    prev_wal_hash,
-                    base_l1_epoch: 0,
-                    delta_packs,
-                    token,
-                    segment_merkle_root: root,
-                    filter_summary: Vec::new(),
-                    signer: signing_key.verifying_key().to_bytes().to_vec(),
-                    signature: vec![0u8; 64],
-                };
-                let preimage = segment_preimage(&header)
-                    .map_err(|err| RunnerError::Corrupt(format!("WAL segment preimage: {err}")))?;
-                header.signature = signing_key.sign(&preimage).to_bytes().to_vec();
-                let segment = WalSegment { header, entries };
-                let encoded = segment
-                    .encode()
-                    .map_err(|err| RunnerError::Corrupt(format!("encode WAL segment: {err}")))?;
-                match client
-                    .append_wal(domain, writer_id, Bytes::from(encoded))
-                    .await
-                    .map_err(|err| RunnerError::Unavailable(err.to_string()))?
-                {
-                    WalAppendOutcome::Created { .. } => Ok(next_seq),
-                    WalAppendOutcome::Conflict { .. } => Err(RunnerError::Conflict(format!(
-                        "concurrent gateway WAL write at seq {next_seq}"
-                    ))),
-                }
-            }
-            Self::Direct(store) => {
-                let mut delta_packs = Vec::with_capacity(packs.len());
-                for (pack_id, pack_bytes) in packs {
-                    let nonce = OsNonceSource
-                        .next_nonce()
-                        .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-                    let pack_key = WalKey::DeltaPack {
-                        domain: domain.clone(),
-                        writer: writer_id.to_vec(),
-                        id: pack_id,
-                        nonce,
-                    }
-                    .render()
-                    .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-                    let _ = store
-                        .create(&pack_key, Bytes::from(pack_bytes.clone()))
+
+                let catalog_id = self.read_catalog_id().await?.to_vec();
+                let root = merkle_root(&entries).map_err(|err| {
+                    RunnerError::Corrupt(format!("compute WAL merkle root: {err}"))
+                })?;
+
+                for _attempt in 0..MAX_WAL_PUBLISH_RETRIES {
+                    let (next_seq, prev_wal_hash, _now) = client
+                        .get_wal_head(domain, writer_id)
                         .await
                         .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-
-                    let index = index_of(&pack_bytes)
-                        .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-                    let idx_bytes = encode_index(&index)
-                        .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-                    let idx_key = WalKey::DeltaIndex {
+                    let mut header = SegmentHeader {
+                        catalog_id: catalog_id.clone(),
                         domain: domain.clone(),
-                        writer: writer_id.to_vec(),
-                        id: pack_id,
-                        nonce,
-                    }
-                    .render()
-                    .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-                    let _ = store
-                        .create(&idx_key, Bytes::from(idx_bytes))
+                        writer_id: writer_id.to_vec(),
+                        seq: next_seq,
+                        prev_wal_hash,
+                        base_l1_epoch: 0,
+                        delta_packs: delta_packs.clone(),
+                        token: token.clone(),
+                        segment_merkle_root: root,
+                        filter_summary: Vec::new(),
+                        signer: signing_key.verifying_key().to_bytes().to_vec(),
+                        signature: vec![0u8; 64],
+                    };
+                    let preimage = segment_preimage(&header).map_err(|err| {
+                        RunnerError::Corrupt(format!("WAL segment preimage: {err}"))
+                    })?;
+                    header.signature = signing_key.sign(&preimage).to_bytes().to_vec();
+                    let segment = WalSegment {
+                        header,
+                        entries: entries.clone(),
+                    };
+                    let encoded = segment.encode().map_err(|err| {
+                        RunnerError::Corrupt(format!("encode WAL segment: {err}"))
+                    })?;
+                    match client
+                        .append_wal(domain, writer_id, Bytes::from(encoded))
                         .await
-                        .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-
-                    delta_packs.push((pack_id, nonce.to_vec()));
-                }
-
-                // Determine next WAL `(seq, prev_wal_hash)` from highest on-disk
-                // segment, falling back to latest L1 manifest watermark if GC
-                // has already pruned prior segments.
-                let dom_prefix = domain
-                    .render()
-                    .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-                let w_str = std::str::from_utf8(writer_id)
-                    .map_err(|_| RunnerError::Usage("writer id must be valid UTF-8".to_owned()))?;
-                let prefix = format!("{dom_prefix}/wal/{w_str}/");
-                let listed = store
-                    .list_prefix(&prefix)
-                    .await
-                    .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-                let mut highest: Option<(u64, String)> = None;
-                for e in listed {
-                    if let Ok(WalKey::Segment { writer, seq, .. }) = WalKey::parse(&e.key)
-                        && writer.as_slice() == writer_id
-                        && highest.as_ref().is_none_or(|(best, _)| seq > *best)
+                        .map_err(|err| RunnerError::Unavailable(err.to_string()))?
                     {
-                        highest = Some((seq, e.key));
+                        WalAppendOutcome::Created { .. } => return Ok(next_seq),
+                        WalAppendOutcome::Conflict { .. } => continue,
                     }
                 }
-                let latest_manifest =
-                    Self::load_latest_direct_manifest(store, domain, &catalog_id).await?;
-                let wm = latest_manifest
-                    .as_ref()
-                    .map_or(Watermark::EMPTY, |m| m.watermark_of(writer_id));
-                let (next_seq, prev_wal_hash) = match highest {
-                    Some((seq, key)) if seq >= wm.seq => {
-                        let got = store
-                            .get(&key)
-                            .await
-                            .map_err(|err| RunnerError::Unavailable(err.to_string()))?
-                            .ok_or_else(|| {
-                                RunnerError::Unavailable(format!("WAL head `{key}` disappeared"))
-                            })?;
-                        let seg = WalSegment::decode(&got.value)
-                            .map_err(|err| RunnerError::Corrupt(format!("decode {key}: {err}")))?;
-                        let prev_id = segment_hash(&seg)
-                            .map_err(|err| RunnerError::Corrupt(format!("segment_hash: {err}")))?;
-                        (seq.saturating_add(1), prev_id)
-                    }
-                    _ if wm.seq > 0 => (wm.seq.saturating_add(1), wm.wal_hash),
-                    _ => (1, GENESIS_HASH),
-                };
-
-                let mut header = SegmentHeader {
-                    catalog_id,
-                    domain: domain.clone(),
-                    writer_id: writer_id.to_vec(),
-                    seq: next_seq,
-                    prev_wal_hash,
-                    base_l1_epoch: latest_manifest.as_ref().map_or(0, |m| m.seq),
-                    delta_packs,
-                    token,
-                    segment_merkle_root: root,
-                    filter_summary: Vec::new(),
-                    signer: signing_key.verifying_key().to_bytes().to_vec(),
-                    signature: vec![0u8; 64],
-                };
-                let preimage = segment_preimage(&header)
-                    .map_err(|err| RunnerError::Corrupt(format!("WAL segment preimage: {err}")))?;
-                header.signature = signing_key.sign(&preimage).to_bytes().to_vec();
-
-                let segment = WalSegment { header, entries };
-                let encoded = segment
-                    .encode()
-                    .map_err(|err| RunnerError::Corrupt(format!("encode WAL segment: {err}")))?;
-                let seg_key = WalKey::Segment {
-                    domain: domain.clone(),
-                    writer: writer_id.to_vec(),
-                    seq: next_seq,
-                }
-                .render()
-                .map_err(|err| RunnerError::Corrupt(err.to_string()))?;
-
-                match store
-                    .create(&seg_key, Bytes::from(encoded))
-                    .await
-                    .map_err(|err| RunnerError::Unavailable(err.to_string()))?
-                {
-                    CreateOutcome::Created { .. } => Ok(next_seq),
-                    CreateOutcome::Taken => Err(RunnerError::Conflict(format!(
-                        "concurrent WAL write at {seg_key}"
-                    ))),
-                }
+                Err(RunnerError::Conflict(format!(
+                    "gateway WAL append exhausted {MAX_WAL_PUBLISH_RETRIES} CAS retries"
+                )))
             }
         }
     }
@@ -1080,27 +1359,6 @@ impl JobStore {
         self.append_wal_entries(domain, writer_id, creds, bodies, entries)
             .await
     }
-}
-
-pub(crate) fn load_commit_tree(
-    objects: &BTreeMap<Digest, (Kind, Vec<u8>)>,
-    commit_id: &Digest,
-) -> Result<(StoredCommit, Node), RunnerError> {
-    let (_, raw_commit) = objects.get(commit_id).ok_or_else(|| {
-        RunnerError::NotFound(format!(
-            "commit {} not found in store",
-            format_digest(commit_id)
-        ))
-    })?;
-    let commit = decode_commit(raw_commit)
-        .map_err(|err| RunnerError::Corrupt(format!("decode commit: {err}")))?;
-    let tree = tree_load(
-        &mut |id| objects.get(id).map(|(_, b)| b.clone()),
-        &commit.tree,
-        MAX_TREE_DEPTH,
-    )
-    .map_err(|err| RunnerError::Corrupt(format!("load tree: {err}")))?;
-    Ok((commit, tree))
 }
 
 pub(crate) fn build_signed_commit_bodies(
@@ -1207,40 +1465,21 @@ fn pick_live_checkpoint(records: &[&Record], recalls: &RecallSet) -> Option<Shar
     best.map(|(_, _, _, cp)| cp)
 }
 
-fn build_commit_ancestors(
-    objects: &BTreeMap<Digest, (Kind, Vec<u8>)>,
-) -> BTreeMap<Digest, Vec<Digest>> {
-    let mut parents_map: BTreeMap<Digest, Vec<Digest>> = BTreeMap::new();
-    for (&id, (kind, raw)) in objects {
-        if *kind == Kind::Commit
-            && let Ok(c) = decode_commit(raw)
-        {
-            parents_map.insert(id, c.parents);
+fn enqueue_child_nodes(node: &StoredNode, queue: &mut VecDeque<Digest>) {
+    match node {
+        StoredNode::Inner { children, .. } => {
+            for child in children {
+                queue.push_back(child.id);
+            }
         }
-    }
-    let mut out = BTreeMap::new();
-    for &cid in parents_map.keys() {
-        let mut visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        if let Some(ps) = parents_map.get(&cid) {
-            for &p in ps {
-                if visited.insert(p) {
-                    queue.push_back(p);
+        StoredNode::Leaf(entries) => {
+            for (_, entry) in entries {
+                if let StoredEntry::Dir(sub_id) = entry {
+                    queue.push_back(*sub_id);
                 }
             }
         }
-        while let Some(cur) = queue.pop_front() {
-            if let Some(ps) = parents_map.get(&cur) {
-                for &p in ps {
-                    if visited.insert(p) {
-                        queue.push_back(p);
-                    }
-                }
-            }
-        }
-        out.insert(cid, visited.into_iter().collect());
     }
-    out
 }
 
 pub(crate) fn collect_tree_keys(tree: &Node) -> Vec<String> {
