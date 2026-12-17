@@ -41,6 +41,17 @@ pub(crate) fn is_internal_revision_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case(VISIBILITY_REVISION_HEADER)
 }
 
+/// Returns whether an origin-proxied request must carry an explicit
+/// `Content-Length: 0` (and empty body) so RFC 9110 reverse proxies do not
+/// reject empty-body write requests with `411 Length Required`.
+#[must_use]
+pub(crate) fn needs_explicit_zero_content_length(method: &str, body_len: usize) -> bool {
+    body_len == 0
+        && (method.eq_ignore_ascii_case("POST")
+            || method.eq_ignore_ascii_case("PUT")
+            || method.eq_ignore_ascii_case("PATCH"))
+}
+
 /// Returns the cache storage key for a cacheable origin response, reusing the
 /// exact `lookup_key` computed from trusted server-side revision state.
 ///

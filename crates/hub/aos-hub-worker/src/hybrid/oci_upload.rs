@@ -22,6 +22,19 @@ use super::uploads::{
 };
 use super::{acquire_upload_permit, upload_capacity_exhausted_response};
 
+fn expected_upload_bytes(request: &Request, max_bytes: usize) -> usize {
+    let content_length = request.headers().get("content-length").ok().flatten();
+    crate::upload_gate::reservation_bytes_from_content_length(content_length.as_deref(), max_bytes)
+}
+
+enum OciChunkPreflight {
+    Admitted {
+        admission: HybridOciChunkAdmission,
+        object_key: String,
+    },
+    Response(Response),
+}
+
 pub(super) fn is_oci_upload_collection(path: &str) -> bool {
     path.split_once("/v2/")
         .is_some_and(|(_, route_path)| route_path.ends_with("/blobs/uploads/"))
@@ -48,9 +61,6 @@ pub(super) async fn put_oci_manifest(
     env: &Env,
     _context: &worker::Context,
 ) -> Result<Response> {
-    let Some(_permit) = acquire_upload_permit().await else {
-        return upload_capacity_exhausted_response();
-    };
     let mut completion_url = request.url()?;
     if completion_url
         .query_pairs()
@@ -74,6 +84,14 @@ pub(super) async fn put_oci_manifest(
         }
         _ => return Response::error("manifest writer selection is invalid", 502),
     }
+    let Some(permit) = acquire_upload_permit(expected_upload_bytes(
+        &request,
+        MAX_HYBRID_OCI_MANIFEST_BYTES,
+    ))
+    .await
+    else {
+        return upload_capacity_exhausted_response();
+    };
     let bytes = match read_bounded_body(&mut request, MAX_HYBRID_OCI_MANIFEST_BYTES).await? {
         Some(bytes) => bytes,
         None => return Response::error("manifest body exceeds the 4 MiB limit", 413),
@@ -159,10 +177,8 @@ pub(super) async fn put_oci_manifest(
     if admission.external.is_some() {
         return Response::error("external manifest storage is unavailable", 501);
     }
-    let object_key = aos_hub_model::keymap::r2_key(
-        &admission.placement_prefix,
-        &admission.staging_object_key,
-    );
+    let object_key =
+        aos_hub_model::keymap::r2_key(&admission.placement_prefix, &admission.staging_object_key);
     if !valid_r2_key(&object_key) {
         return Response::error("manifest placement key is invalid", 502);
     }
@@ -171,6 +187,7 @@ pub(super) async fn put_oci_manifest(
         return Response::error("manifest storage write failed", 503);
     }
     drop(bytes);
+    drop(permit);
 
     completion_url
         .query_pairs_mut()
@@ -196,32 +213,43 @@ pub(super) async fn put_oci_manifest(
     }
 }
 
-pub(super) async fn append_oci_upload_chunk(mut request: Request, env: &Env) -> Result<Response> {
-    let Some(_permit) = acquire_upload_permit().await else {
-        return upload_capacity_exhausted_response();
-    };
-    let preflight_request = upload_phase_request_with_method(&request, &[], worker::Method::Patch)?;
+async fn preflight_oci_chunk(request: &Request, env: &Env) -> Result<OciChunkPreflight> {
+    let preflight_request = upload_phase_request_with_method(request, &[], worker::Method::Patch)?;
     let preflight_response =
         match proxy_with_upload_phase(preflight_request, env, Some("preflight")).await {
             Ok(response) => response,
             Err(error) => {
                 worker::console_error!("hybrid_oci_preflight_failed: {error:#}");
-                return Response::error("OCI upload origin is unavailable", 503);
+                return Ok(OciChunkPreflight::Response(Response::error(
+                    "OCI upload origin is unavailable",
+                    503,
+                )?));
             }
         };
     if preflight_response.status_code() != 200 {
-        return Ok(preflight_response);
+        return Ok(OciChunkPreflight::Response(preflight_response));
     }
     let Some(preflight_body) = read_bounded_response(preflight_response, 16 * 1024).await? else {
-        return Response::error("OCI chunk admission is too large", 502);
+        return Ok(OciChunkPreflight::Response(Response::error(
+            "OCI chunk admission is too large",
+            502,
+        )?));
     };
     let admission: HybridOciChunkAdmission = match serde_json::from_slice(&preflight_body) {
         Ok(admission) => admission,
-        Err(_) => return Response::error("OCI chunk admission is invalid", 502),
+        Err(_) => {
+            return Ok(OciChunkPreflight::Response(Response::error(
+                "OCI chunk admission is invalid",
+                502,
+            )?));
+        }
     };
     let request_url = request.url()?;
     let Some((_, upload_id)) = request_url.path().rsplit_once("/blobs/uploads/") else {
-        return Response::error("OCI upload path is invalid", 400);
+        return Ok(OciChunkPreflight::Response(Response::error(
+            "OCI upload path is invalid",
+            400,
+        )?));
     };
     let staging_prefix = format!("oci/uploads/{upload_id}/chunks/{}-", admission.ordinal);
     let valid_staging_key = admission
@@ -239,23 +267,41 @@ pub(super) async fn append_oci_upload_chunk(mut request: Request, env: &Env) -> 
         || admission.sha256_state.total_bytes != admission.offset
         || !valid_staging_key
     {
-        return Response::error("OCI chunk admission identity is invalid", 502);
+        return Ok(OciChunkPreflight::Response(Response::error(
+            "OCI chunk admission identity is invalid",
+            502,
+        )?));
     }
     let object_key =
         aos_hub_model::keymap::r2_key(&admission.placement_prefix, &admission.staging_object_key);
     if !valid_r2_key(&object_key) {
-        return Response::error("OCI chunk placement key is invalid", 502);
+        return Ok(OciChunkPreflight::Response(Response::error(
+            "OCI chunk placement key is invalid",
+            502,
+        )?));
     }
 
     if admission.external.is_some() {
-        return Response::error("external OCI chunk storage is unavailable", 501);
+        return Ok(OciChunkPreflight::Response(Response::error(
+            "external OCI chunk storage is unavailable",
+            501,
+        )?));
     }
 
-    let Some(bytes) =
-        read_bounded_body(&mut request, admission.maximum_chunk_bytes as usize).await?
-    else {
-        return Response::error("OCI chunk body is too large", 413);
-    };
+    Ok(OciChunkPreflight::Admitted {
+        admission,
+        object_key,
+    })
+}
+
+async fn store_and_complete_oci_chunk(
+    request: &Request,
+    env: &Env,
+    admission: HybridOciChunkAdmission,
+    object_key: &str,
+    bytes: Vec<u8>,
+    permit: crate::upload_gate::UploadPermit,
+) -> Result<Response> {
     if bytes.is_empty() {
         return Response::error("OCI chunk body is empty", 400);
     }
@@ -270,10 +316,12 @@ pub(super) async fn append_oci_upload_chunk(mut request: Request, env: &Env) -> 
     let chunk_sha256 =
         crate::digest::sha256_hex(&bytes, admission.maximum_chunk_bytes as usize).await?;
     let byte_size = bytes.len() as u64;
-    if let Err(error) = crate::hybrid_object::put(env, &object_key, &bytes).await {
+    if let Err(error) = crate::hybrid_object::put(env, object_key, &bytes).await {
         worker::console_error!("hybrid_oci_chunk_put_failed: {error:#}");
         return Response::error("OCI chunk storage write failed", 503);
     }
+    drop(bytes);
+    drop(permit);
 
     let completion = HybridOciChunkCompletionRequest {
         admission,
@@ -284,7 +332,7 @@ pub(super) async fn append_oci_upload_chunk(mut request: Request, env: &Env) -> 
     let completion_body = serde_json::to_vec(&completion)
         .map_err(|error| worker::Error::RustError(format!("OCI chunk completion JSON: {error}")))?;
     let completion_request =
-        upload_phase_request_with_method(&request, &completion_body, worker::Method::Patch)?;
+        upload_phase_request_with_method(request, &completion_body, worker::Method::Patch)?;
     match proxy_with_upload_phase(completion_request, env, Some("complete")).await {
         Ok(response) => Ok(response),
         Err(error) => {
@@ -292,6 +340,28 @@ pub(super) async fn append_oci_upload_chunk(mut request: Request, env: &Env) -> 
             Response::error("OCI upload completion is unavailable", 503)
         }
     }
+}
+
+pub(super) async fn append_oci_upload_chunk(mut request: Request, env: &Env) -> Result<Response> {
+    let (admission, object_key) = match preflight_oci_chunk(&request, env).await? {
+        OciChunkPreflight::Admitted {
+            admission,
+            object_key,
+        } => (admission, object_key),
+        OciChunkPreflight::Response(response) => return Ok(response),
+    };
+
+    let expected_bytes = expected_upload_bytes(&request, admission.maximum_chunk_bytes as usize);
+    let Some(permit) = acquire_upload_permit(expected_bytes).await else {
+        return upload_capacity_exhausted_response();
+    };
+    let Some(bytes) =
+        read_bounded_body(&mut request, admission.maximum_chunk_bytes as usize).await?
+    else {
+        return Response::error("OCI chunk body is too large", 413);
+    };
+
+    store_and_complete_oci_chunk(&request, env, admission, &object_key, bytes, permit).await
 }
 
 pub(super) async fn finalize_oci_upload(mut request: Request, env: &Env) -> Result<Response> {
@@ -328,21 +398,46 @@ pub(super) async fn finalize_oci_upload(mut request: Request, env: &Env) -> Resu
         return Response::error("external OCI final storage is unavailable", 501);
     }
 
+    let expected_bytes = expected_upload_bytes(&request, MAX_HYBRID_OCI_CHUNK_BYTES);
+    let Some(permit) = acquire_upload_permit(expected_bytes).await else {
+        return upload_capacity_exhausted_response();
+    };
     let Some(final_bytes) = read_bounded_body(&mut request, MAX_HYBRID_OCI_CHUNK_BYTES).await?
     else {
         return Response::error("final OCI chunk body is too large", 413);
     };
-    if !final_bytes.is_empty() {
+    if final_bytes.is_empty() {
+        drop(final_bytes);
+        drop(permit);
+    } else {
         // Native accepts a digest query only for final authorization and PUT.
         // The internal chunk PATCH must keep its ordinary query-free contract.
         let patch_url = oci_final::chunk_url(request.url()?);
-        let patch = upload_phase_request_with_url(
+        let patch_control = upload_phase_request_with_url(
             &request,
-            &final_bytes,
+            &[],
             worker::Method::Patch,
             patch_url.as_str(),
         )?;
-        let appended = append_oci_upload_chunk(patch, env).await?;
+        let (chunk_admission, object_key) = match preflight_oci_chunk(&patch_control, env).await? {
+            OciChunkPreflight::Admitted {
+                admission,
+                object_key,
+            } => (admission, object_key),
+            OciChunkPreflight::Response(response) => return Ok(response),
+        };
+        if final_bytes.len() as u64 > chunk_admission.maximum_chunk_bytes {
+            return Response::error("OCI chunk body is too large", 413);
+        }
+        let appended = store_and_complete_oci_chunk(
+            &patch_control,
+            env,
+            chunk_admission,
+            &object_key,
+            final_bytes,
+            permit,
+        )
+        .await?;
         if appended.status_code() != 202 {
             return Ok(appended);
         }

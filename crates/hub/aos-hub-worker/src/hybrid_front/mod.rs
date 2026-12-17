@@ -17,16 +17,23 @@ mod shield;
 pub(crate) use policy::{
     BrowseCacheRevision, FrontCachePolicy, PUBLICATION_REVISION_HEADER, VISIBILITY_REVISION_HEADER,
     browse_cache_key_url, browse_response_cacheable, cache_store_key, delivery_key,
-    front_response_policy, instance_browse_purge_key, is_internal_revision_header, origin_class,
-    registry_browse_purge_keys, request_key, response_age,
+    front_response_policy, instance_browse_purge_key, is_internal_revision_header,
+    needs_explicit_zero_content_length, origin_class, registry_browse_purge_keys, request_key,
+    response_age,
 };
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) use shield::ShieldLimits;
 pub(crate) use shield::{OriginClass, OriginShield, Refusal};
 
-#[cfg(all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e")))]
+#[cfg(all(
+    target_arch = "wasm32",
+    any(not(feature = "worker-only"), feature = "do-e2e")
+))]
 mod runtime;
-#[cfg(all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e")))]
+#[cfg(all(
+    target_arch = "wasm32",
+    any(not(feature = "worker-only"), feature = "do-e2e")
+))]
 pub(crate) use runtime::{cached_response, header_map, proxy, store_response};
 
 /// Provides the same cache/admission ordering for Worker and HTTP fixtures.

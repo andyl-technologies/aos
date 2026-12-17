@@ -1048,3 +1048,26 @@ async fn anonymous_public_browse_html_is_cached_for_10s_while_private_and_bytes_
         "delivery_key must stay strictly immutable-only"
     );
 }
+
+#[test]
+fn empty_write_requests_require_explicit_zero_content_length() {
+    for method in ["POST", "PUT", "PATCH", "post", "put", "patch"] {
+        assert!(
+            needs_explicit_zero_content_length(method, 0),
+            "{method} with empty body must emit Content-Length: 0"
+        );
+        assert!(
+            !needs_explicit_zero_content_length(method, 1),
+            "{method} with non-empty body already frames its own length"
+        );
+        assert!(!needs_explicit_zero_content_length(method, 1024));
+    }
+
+    for method in ["GET", "HEAD", "DELETE", "OPTIONS"] {
+        assert!(
+            !needs_explicit_zero_content_length(method, 0),
+            "{method} must not attach an explicit zero-length body"
+        );
+        assert!(!needs_explicit_zero_content_length(method, 64));
+    }
+}
