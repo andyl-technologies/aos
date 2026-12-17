@@ -8,8 +8,8 @@
 //!   [`resolve_catalog`], [`append_wal`], [`Blake3Hash`], [`PlainHash`])
 //!   matching `Terrane.Tiers`.
 //! - [`stack`]: async production stack ([`BlobTier`], [`HomeStore`],
-//!   [`MemoryBlobTier`], [`FsBlobTier`], [`PackHomeStore`], [`TieredReader`],
-//!   [`TieredWriter`]).
+//!   [`MemoryBlobTier`], [`FsBlobTier`], [`SdkHomeStore`], [`PackHomeStore`],
+//!   [`TieredReader`], [`TieredWriter`]).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -27,5 +27,5 @@ pub use model::{
 pub use stack::{
     BlobTier, DEFAULT_FS_TIER_MAX_BLOB_BYTES, DEFAULT_FS_TIER_MAX_BYTES,
     DEFAULT_MEMORY_TIER_MAX_BYTES, FsBlobTier, HomeStore, MemoryBlobTier, PackHomeStore,
-    TieredReader, TieredWriter,
+    SdkHomeStore, TieredReader, TieredWriter,
 };

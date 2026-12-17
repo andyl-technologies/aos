@@ -40,8 +40,10 @@ use terrane_format::commit::{
     Ed25519StrictScheme, SignatureScheme as _, StoredCommit, commit_id, encode_commit, sign_commit,
 };
 use terrane_format::domain::Domain as FormatDomain;
+use terrane_format::key_listing::ListPrefix;
 use terrane_format::keys::{CatalogKey, StoreKey};
 use terrane_format::records::StoreRecord;
+use terrane_format::wal_keys::WalKey;
 #[cfg(feature = "gateway")]
 use terrane_pack::{
     FRAME_HEADER_SIZE, HardenedZstdCodec, PackCodec, PackIndex, ZstdCodec as _, decode_index,
@@ -386,6 +388,15 @@ pub(crate) trait ReadTransport: Send + Sync {
 
     #[allow(dead_code)]
     async fn load_recall_set(&self, domain: &Domain) -> Result<RecallSet>;
+
+    async fn read_wal(
+        &self,
+        domain: &Domain,
+        writer: &WriterId,
+        seq: u64,
+    ) -> Result<Option<BlobChunk>>;
+
+    async fn list_catalog_manifests(&self, domain: &Domain) -> Result<Vec<String>>;
 }
 
 pub(crate) enum WriteSessionBackend {
@@ -925,6 +936,46 @@ impl ReadTransport for DirectReadTransport {
     async fn load_recall_set(&self, domain: &Domain) -> Result<RecallSet> {
         let state = self.resolve_verified(domain, "load_recalls").await?;
         Ok(state.recalls)
+    }
+
+    async fn read_wal(
+        &self,
+        domain: &Domain,
+        writer: &WriterId,
+        seq: u64,
+    ) -> Result<Option<BlobChunk>> {
+        let key = WalKey::Segment {
+            domain: domain.to_format(),
+            writer: writer.as_bytes().to_vec(),
+            seq,
+        }
+        .render()
+        .map_err(|err| {
+            Error::new(ErrorKind::InvalidInput, err.to_string())
+                .with_operation("read_wal")
+                .with_source(err)
+        })?;
+        let got = self
+            .store
+            .get(&key)
+            .await
+            .map_err(|err| Error::from_store_error("read_wal", Some(key), err))?;
+        Ok(got.map(|g| BlobChunk::from_bytes(g.value)))
+    }
+
+    async fn list_catalog_manifests(&self, domain: &Domain) -> Result<Vec<String>> {
+        let prefix = ListPrefix::Manifests(domain.to_format())
+            .prefix()
+            .map_err(|err| {
+                Error::new(ErrorKind::InvalidInput, err.to_string())
+                    .with_operation("list_catalog_manifests")
+                    .with_source(err)
+            })?;
+        let entries =
+            self.store.list_prefix(&prefix).await.map_err(|err| {
+                Error::from_store_error("list_catalog_manifests", Some(prefix), err)
+            })?;
+        Ok(entries.into_iter().map(|e| e.key).collect())
     }
 }
 
@@ -1890,6 +1941,27 @@ impl ReadTransport for Arc<GatewayReadTransport> {
     async fn load_recall_set(&self, _domain: &Domain) -> Result<RecallSet> {
         Ok(RecallSet::empty())
     }
+
+    async fn read_wal(
+        &self,
+        _domain: &Domain,
+        _writer: &WriterId,
+        _seq: u64,
+    ) -> Result<Option<BlobChunk>> {
+        Err(Error::new(
+            ErrorKind::InvalidConfig,
+            "raw WAL segment reads are only supported on direct store transports",
+        )
+        .with_operation("read_wal"))
+    }
+
+    async fn list_catalog_manifests(&self, _domain: &Domain) -> Result<Vec<String>> {
+        Err(Error::new(
+            ErrorKind::InvalidConfig,
+            "raw catalog manifest listing is only supported on direct store transports",
+        )
+        .with_operation("list_catalog_manifests"))
+    }
 }
 
 #[cfg(feature = "gateway")]
@@ -2488,5 +2560,18 @@ impl ReadTransport for HybridReadTransport {
             ReadConsistency::EventualDirect => self.direct.load_recall_set(domain).await,
             ReadConsistency::StrongViaGateway => self.gateway.load_recall_set(domain).await,
         }
+    }
+
+    async fn read_wal(
+        &self,
+        domain: &Domain,
+        writer: &WriterId,
+        seq: u64,
+    ) -> Result<Option<BlobChunk>> {
+        self.direct.read_wal(domain, writer, seq).await
+    }
+
+    async fn list_catalog_manifests(&self, domain: &Domain) -> Result<Vec<String>> {
+        self.direct.list_catalog_manifests(domain).await
     }
 }

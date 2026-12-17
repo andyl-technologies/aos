@@ -7,17 +7,15 @@ publish = false
 description = "Read-only Linux FUSE 7.40 server over validated Terrane structural indexes with refcounted passthrough"
 
 [dependencies]
-aos-linux-fsverity.workspace = true
 aos-linux-seccomp.workspace = true
 clap.workspace = true
 libc.workspace = true
-rustix = { workspace = true, features = ["fs", "net"] }
+rustix = { workspace = true, features = ["fs"] }
 terrane-config.workspace = true
 terrane-core.workspace = true
-terrane-host-ipc.workspace = true
-terrane-host-model.workspace = true
 terrane-index.workspace = true
 terrane-mount.workspace = true
+terrane-sdk = { workspace = true, default-features = false, features = ["host-cache", "index"] }
 terrane-wire.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
