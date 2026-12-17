@@ -453,6 +453,7 @@ mod tests {
                 disk,
             },
             fuse: false,
+            kvm: false,
             network: Network::default(),
             attachments: Vec::new(),
             secrets: Vec::new(),

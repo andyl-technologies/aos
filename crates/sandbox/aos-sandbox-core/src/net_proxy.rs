@@ -305,6 +305,7 @@ pub fn authorize_resolved_addr(
                 .filter(|r| matches!(r.target, Target::Cidr(_)))
                 .collect(),
             publish: Vec::new(),
+            host_allowlist: net.host_allowlist.clone(),
         };
         is_ip_allowed(&cidr_only, ip, port, allow_ipv6)
     }
@@ -317,6 +318,7 @@ pub const fn offline_network() -> Network {
         dns: false,
         allow: Vec::new(),
         publish: Vec::new(),
+        host_allowlist: Vec::new(),
     }
 }
 
@@ -356,6 +358,7 @@ pub fn attenuate_proxy_network(
             dns: parent_net.dns,
             allow: filtered,
             publish: Vec::new(),
+            host_allowlist: parent_net.host_allowlist.clone(),
         }
     }
 }
@@ -556,6 +559,7 @@ mod tests {
                 proto: Some(Proto::Tcp),
             }],
             publish: Vec::new(),
+            host_allowlist: Vec::new(),
         };
 
         for forbidden in [

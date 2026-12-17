@@ -233,6 +233,11 @@ pub enum ReapiExecError {
         nar_hash: String,
     },
 
+    /// Action specification exceeded formal sandbox limits (`MAX_ROOTS`/`MAX_ENV`)
+    /// or was otherwise malformed.
+    #[error("invalid REAPI action: {0}")]
+    InvalidAction(String),
+
     /// Scope or disclosure lattice refusal.
     #[error("scope error: {0}")]
     Scope(#[from] ScopeError),
@@ -341,6 +346,90 @@ pub fn extract_and_validate_closure(
 }
 
 /// Plans an offline, zero-host-authority flat ephemeral direct-PID-1 child
+/// [`Spec`] for a validated REAPI action, failing explicitly rather than
+/// silently truncating when `closure_roots` exceeds [`MAX_ROOTS`] or valid
+/// `env` entries exceed [`MAX_ENV`].
+///
+/// # Errors
+/// Returns [`ReapiExecError::InvalidAction`] if `closure_roots` exceeds
+/// [`MAX_ROOTS`] or valid environment entries exceed [`MAX_ENV`].
+pub fn try_plan_action_spec(
+    parent_id: Option<u64>,
+    action: &ReapiAction,
+    closure_roots: Vec<String>,
+    base: &str,
+    domain: &str,
+    worker_limits: crate::drv::WorkerLimits,
+) -> Result<Spec, ReapiExecError> {
+    if closure_roots.len() > MAX_ROOTS {
+        return Err(ReapiExecError::InvalidAction(format!(
+            "REAPI action closure roots ({}) exceed MAX_ROOTS ({MAX_ROOTS})",
+            closure_roots.len()
+        )));
+    }
+
+    let hash_text = String::from_utf8_lossy(&action.action_digest.hash);
+    let short_hash: String = hash_text.chars().take(12).collect();
+    let name = sanitize_sandbox_name(&short_hash, "reapi");
+
+    let mut env = Vec::new();
+    if valid_env_value(domain) {
+        env.push(("TERRANE_DOMAIN".to_string(), domain.to_string()));
+    }
+    for (k, v) in &action.env {
+        if k == "TERRANE_DOMAIN" {
+            continue;
+        }
+        if valid_env_name(k) && valid_env_value(v) {
+            if env.len() >= MAX_ENV {
+                return Err(ReapiExecError::InvalidAction(format!(
+                    "REAPI action environment entries exceed MAX_ENV ({MAX_ENV})"
+                )));
+            }
+            env.push((k.clone(), v.clone()));
+        }
+    }
+
+    let workdir = if action.workdir.starts_with('/') && action.workdir.len() > 1 {
+        action.workdir.clone()
+    } else {
+        "/work".to_string()
+    };
+
+    Ok(Spec {
+        version: 1,
+        name,
+        base: base.to_string(),
+        roots: closure_roots,
+        limits: worker_limits.to_spec_limits(),
+        fuse: false,
+        kvm: false,
+        network: Network {
+            dns: false,
+            allow: Vec::new(),
+            publish: Vec::new(),
+            host_allowlist: Vec::new(),
+        },
+        attachments: Vec::new(),
+        secrets: Vec::new(),
+        sockets: Vec::new(),
+        caches: Vec::new(),
+        user: 1000,
+        group: 1000,
+        workdir,
+        env,
+        init_mode: InitMode::Ephemeral,
+        nesting: NestingSpec {
+            max_depth: 0,
+            max_children: 0,
+            parent: parent_id,
+            disk_pool: 0,
+            build_broker: false,
+        },
+    })
+}
+
+/// Plans an offline, zero-host-authority flat ephemeral direct-PID-1 child
 /// [`Spec`] for a validated REAPI action.
 #[must_use]
 pub fn plan_action_spec(
@@ -394,10 +483,12 @@ pub fn plan_action_spec(
             disk: DEFAULT_BUILD_DISK_BYTES,
         },
         fuse: false,
+        kvm: false,
         network: Network {
             dns: false,
             allow: Vec::new(),
             publish: Vec::new(),
+            host_allowlist: Vec::new(),
         },
         attachments: Vec::new(),
         secrets: Vec::new(),

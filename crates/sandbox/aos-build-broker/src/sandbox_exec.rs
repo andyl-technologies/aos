@@ -54,17 +54,19 @@ use terrane_surfaces::nix::{
     NIX_NAMESPACE, NixBindingPayload, NixBindingWalMeta, nix_binding_metadata_digest,
 };
 
-use crate::drv::{extract_store_path_root, valid_output_name};
+use crate::drv::{Derivation, WorkerLimits, extract_store_path_root, valid_output_name};
 use crate::nix_wire::{
     BuildExecuteFuture, BuildExecutionOutcome, BuildExecutionRequest, BuildExecutor, BuildStatus,
     NixWireError, StorePublisher,
 };
 use crate::promote::{
     DEFAULT_MAX_PROMOTE_BYTES, PromoteError, PromoteRequest, PromotedOutput,
-    promote_output_under_anchor, scan_output_tree_under_anchor, serialize_canonical_nar,
+    StreamedPromotedOutput, enforce_output_reference_checks, parse_output_reference_checks,
+    promote_output_streaming, promote_output_under_anchor, scan_output_tree_under_anchor,
+    serialize_canonical_nar,
 };
 use crate::reapi_grpc::upstream::{ReapiUpstreamClient, sha256_proto_digest};
-use crate::scope::{SessionStoreEntry, domain_store_slug};
+use crate::scope::{ScopedPathInfo, SessionStoreEntry, domain_store_slug};
 
 static WORKER_SEQ: AtomicU64 = AtomicU64::new(1);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -406,6 +408,90 @@ impl HostBrokerStorePublisher {
         Ok(())
     }
 
+    /// Streams a verified build output directly from `<anchor_dir>/<rel_components>`
+    /// via [`promote_output_streaming`] into `.broker-store/<domain-slug>/<name>`
+    /// in bounded `256 KiB` chunks without buffering file payloads or the full
+    /// NAR in RAM, then propagates it read-only into `parent_store_stage`.
+    ///
+    /// # Errors
+    /// Returns an error string if streaming promotion, quota checks, atomic
+    /// rename, or stage propagation fails.
+    pub fn publish_streamed_output_under_anchor(
+        &self,
+        anchor_dir: &Path,
+        rel_components: &[&str],
+        req: PromoteRequest<'_>,
+    ) -> Result<StreamedPromotedOutput, PromoteError> {
+        if !valid_store_path(req.store_path) {
+            return Err(PromoteError::InvalidStorePath {
+                path: req.store_path.to_string(),
+            });
+        }
+        let name = store_basename(req.store_path).map_err(PromoteError::Catalog)?;
+        let domain_dir = self
+            .prepare_domain_dir(req.output_domain)
+            .map_err(PromoteError::Catalog)?;
+        let final_path = domain_dir.join(name);
+
+        let tmp_path = unique_temp_path(&domain_dir, &format!("stream-{name}"));
+        let stage_target = if fs::symlink_metadata(&final_path).is_ok() {
+            None
+        } else {
+            Some(tmp_path.as_path())
+        };
+
+        let streamed = match promote_output_streaming(anchor_dir, rel_components, req, stage_target)
+        {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = remove_path_any(&tmp_path);
+                return Err(err);
+            }
+        };
+
+        if stage_target.is_some() {
+            let _quota_guard = self
+                .quota_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Err(err) = self.enforce_store_quota(streamed.payload_bytes, &final_path) {
+                let _ = remove_path_any(&tmp_path);
+                return Err(PromoteError::LimitExceeded { reason: err });
+            }
+            if let Err(err) = fs::rename(&tmp_path, &final_path) {
+                let _ = remove_path_any(&tmp_path);
+                if fs::symlink_metadata(&final_path).is_ok() {
+                    verify_existing_entry_nar_hash(
+                        &domain_dir,
+                        name,
+                        &streamed.store_path,
+                        streamed.nar_hash_sha256,
+                    )
+                    .map_err(PromoteError::Catalog)?;
+                } else {
+                    return Err(PromoteError::Io {
+                        path: final_path.display().to_string(),
+                        source: err,
+                    });
+                }
+            }
+        } else {
+            verify_existing_entry_nar_hash(
+                &domain_dir,
+                name,
+                &streamed.store_path,
+                streamed.nar_hash_sha256,
+            )
+            .map_err(PromoteError::Catalog)?;
+        }
+
+        self.write_refs_sidecar_if_absent(&domain_dir, name, &streamed.references)
+            .map_err(PromoteError::Catalog)?;
+        self.propagate_to_parent_stage(name, &final_path)
+            .map_err(PromoteError::Catalog)?;
+        Ok(streamed)
+    }
+
     fn write_refs_sidecar_if_absent(
         &self,
         domain_dir: &Path,
@@ -455,6 +541,13 @@ impl HostBrokerStorePublisher {
         }
         let meta = fs::symlink_metadata(src)
             .map_err(|e| format!("stat broker store entry {}: {e}", src.display()))?;
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(src)
+                .map_err(|e| format!("readlink broker store entry {}: {e}", src.display()))?;
+            std::os::unix::fs::symlink(&target, &dst)
+                .map_err(|e| format!("symlink stage entry {}: {e}", dst.display()))?;
+            return Ok(());
+        }
         if meta.is_dir() {
             fs::create_dir_all(&dst)
                 .map_err(|e| format!("mkdir stage mountpoint {}: {e}", dst.display()))?;
@@ -527,6 +620,17 @@ impl StorePublisher for HostBrokerStorePublisher {
             expected_nar_sha256,
             refs,
         )
+    }
+
+    fn publish_tree(
+        &self,
+        domain: &str,
+        store_path: &str,
+        tree: &Lit,
+        expected_nar_sha256: [u8; 32],
+        refs: &[String],
+    ) -> Result<(), String> {
+        self.publish_verified_output(domain, store_path, tree, expected_nar_sha256, refs)
     }
 }
 
@@ -658,6 +762,8 @@ pub struct TerraneWalCatalogPublisher {
     pub wal_dir: Option<PathBuf>,
     /// Optional upstream `terraned` REAPI v2 client receiving verified NAR blobs.
     pub reapi: Option<Arc<dyn ReapiUpstreamClient>>,
+    /// When `true`, skip uploading blobs to `reapi` (read-only upstream cache).
+    pub read_only_upstream: bool,
 }
 
 impl TerraneWalCatalogPublisher {
@@ -665,7 +771,18 @@ impl TerraneWalCatalogPublisher {
     /// and optional `terraned` REAPI v2 upstream.
     #[must_use]
     pub fn new(wal_dir: Option<PathBuf>, reapi: Option<Arc<dyn ReapiUpstreamClient>>) -> Self {
-        Self { wal_dir, reapi }
+        Self {
+            wal_dir,
+            reapi,
+            read_only_upstream: false,
+        }
+    }
+
+    /// Configures whether the upstream REAPI store is read-only.
+    #[must_use]
+    pub const fn with_read_only_upstream(mut self, read_only: bool) -> Self {
+        self.read_only_upstream = read_only;
+        self
     }
 
     async fn publish_to_wal_store(root: &Path, promoted: &PromotedOutput) -> Result<(), String> {
@@ -837,16 +954,36 @@ impl TerraneCatalogPublisher for TerraneWalCatalogPublisher {
                 Self::publish_to_wal_store(root, promoted).await?;
             }
 
-            if let Some(reapi) = &self.reapi {
+            if !self.read_only_upstream
+                && let Some(reapi) = &self.reapi
+            {
                 let nar_digest = sha256_proto_digest(&promoted.nar_bytes);
-                reapi
+                if let Err(err) = reapi
                     .put_blob(
                         &promoted.domain,
                         nar_digest,
                         Bytes::from(promoted.nar_bytes.clone()),
                     )
                     .await
-                    .map_err(|e| format!("publish NAR to Terrane REAPI CAS: {e}"))?;
+                {
+                    let lower = err.to_string().to_ascii_lowercase();
+                    let is_read_only_rejection = lower.contains("permission denied")
+                        || lower.contains("permissiondenied")
+                        || lower.contains("read-only")
+                        || lower.contains("read only")
+                        || lower.contains("readonly")
+                        || lower.contains("unimplemented")
+                        || lower.contains("failed_precondition");
+                    if is_read_only_rejection {
+                        eprintln!(
+                            "aos-build-broker: upstream REAPI store rejected write for `{}` \
+                             (tolerating read-only upstream): {err}",
+                            promoted.store_path
+                        );
+                    } else {
+                        return Err(format!("publish NAR to Terrane REAPI CAS: {err}"));
+                    }
+                }
             }
 
             Ok(())
@@ -1195,6 +1332,364 @@ async fn write_single_wal_delta_pack_async(
     Ok(())
 }
 
+/// Planned writable bind mount mapping `<worker>/work/.aos-out/<name>` onto the
+/// derivation's real `/nix/store/<hash>-<name>` output path inside an ephemeral
+/// build worker's mount namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputBindMount {
+    /// Derivation output name (for example `"out"`, `"dev"`, `"lib"`).
+    pub name: String,
+    /// Relative host path beneath `<worker>/work` (`.aos-out/<name>`).
+    pub host_rel_dir: String,
+    /// Target real Nix store path inside the worker mount namespace.
+    pub store_path: String,
+}
+
+/// Plans deterministic writable `/nix/store/<hash>-<name>` output bind mounts
+/// for every declared output of `drv`.
+///
+/// # Errors
+/// Returns [`NixWireError::Build`] if any output name or non-empty output store
+/// path is invalid or duplicated.
+pub fn plan_output_bind_mounts(drv: &Derivation) -> Result<Vec<OutputBindMount>, NixWireError> {
+    let mut seen_paths = BTreeSet::new();
+    let mut mounts = Vec::with_capacity(drv.outputs.len());
+    for (out_name, out_def) in &drv.outputs {
+        if !valid_output_name(out_name) {
+            return Err(NixWireError::Build(format!(
+                "invalid derivation output name `{out_name}`"
+            )));
+        }
+        if out_def.path.is_empty() {
+            continue;
+        }
+        if !valid_store_path(&out_def.path) {
+            return Err(NixWireError::Build(format!(
+                "invalid derivation output store path `{}` for output `{out_name}`",
+                out_def.path
+            )));
+        }
+        if !seen_paths.insert(out_def.path.as_str()) {
+            return Err(NixWireError::Build(format!(
+                "duplicate derivation output store path `{}`",
+                out_def.path
+            )));
+        }
+        mounts.push(OutputBindMount {
+            name: out_name.clone(),
+            host_rel_dir: format!(".aos-out/{out_name}"),
+            store_path: out_def.path.clone(),
+        });
+    }
+    Ok(mounts)
+}
+
+fn compute_reference_closure(
+    roots: &[String],
+    scope_path_info: &BTreeMap<String, ScopedPathInfo>,
+) -> Vec<ScopedPathInfo> {
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    for root in roots {
+        if visited.insert(root.clone()) {
+            queue.push_back(root.clone());
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        if let Some(info) = scope_path_info.get(&cur) {
+            for r in &info.references {
+                if visited.insert(r.clone()) {
+                    queue.push_back(r.clone());
+                }
+            }
+        }
+    }
+
+    visited
+        .into_iter()
+        .map(|path| {
+            scope_path_info
+                .get(&path)
+                .cloned()
+                .unwrap_or_else(|| ScopedPathInfo {
+                    store_path: path,
+                    nar_hash_sha256: [0u8; 32],
+                    nar_size: 0,
+                    references: Vec::new(),
+                    deriver: None,
+                    domain: String::new(),
+                    content_digest: [0u8; 32],
+                    ca: None,
+                })
+        })
+        .collect()
+}
+
+fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn valid_bash_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn json_scalar_to_bash(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => Some(shell_quote(s)),
+        Value::Number(n) => Some(shell_quote(&n.to_string())),
+        Value::Bool(true) => Some(shell_quote("1")),
+        Value::Bool(false) | Value::Null => Some(shell_quote("")),
+        _ => None,
+    }
+}
+
+fn render_structured_attrs_sh(obj: &serde_json::Map<String, Value>) -> String {
+    let mut out = String::new();
+    for (key, val) in obj {
+        if !valid_bash_ident(key) {
+            continue;
+        }
+        match val {
+            Value::Null => {}
+            Value::Bool(true) => {
+                out.push_str(&format!("declare {key}=1\n"));
+            }
+            Value::Bool(false) => {
+                out.push_str(&format!("declare {key}=\n"));
+            }
+            Value::Number(n) => {
+                out.push_str(&format!("declare {key}={}\n", shell_quote(&n.to_string())));
+            }
+            Value::String(s) => {
+                out.push_str(&format!("declare {key}={}\n", shell_quote(s)));
+            }
+            Value::Array(items) => {
+                if items.iter().all(|v| json_scalar_to_bash(v).is_some()) {
+                    let rendered: Vec<String> =
+                        items.iter().filter_map(json_scalar_to_bash).collect();
+                    out.push_str(&format!("declare -a {key}=({})\n", rendered.join(" ")));
+                }
+            }
+            Value::Object(map) => {
+                if map.values().all(|v| json_scalar_to_bash(v).is_some()) {
+                    let mut pairs = Vec::with_capacity(map.len());
+                    for (k, v) in map {
+                        if let Some(rendered_v) = json_scalar_to_bash(v) {
+                            pairs.push(format!("[{}]={rendered_v}", shell_quote(k)));
+                        }
+                    }
+                    out.push_str(&format!("declare -A {key}=({})\n", pairs.join(" ")));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Prepares the Nix builder environment and stages `__structuredAttrs`
+/// (`.attrs.json` and `.attrs.sh`), `passAsFile` (`.attr-<hash>`), and
+/// `exportReferencesGraph` closure files inside `build_dir` (which is mounted
+/// at `/build` inside the ephemeral worker).
+///
+/// Sets every declared derivation output environment variable (`$out`, `$dev`,
+/// `$lib`, etc.) to its real `/nix/store/<hash>-<name>` store path and sets
+/// standard Nix builder defaults (`NIX_BUILD_CORES`, `NIX_STORE=/nix/store`,
+/// `NIX_BUILD_TOP=/build`, `TMPDIR=/build`, `TZ=UTC`, `NIX_LOG_FD=2`).
+///
+/// # Errors
+/// Returns [`NixWireError::Build`] if structured attributes JSON,
+/// `exportReferencesGraph` pairs, or staging file writes fail.
+pub fn prepare_nix_builder_env_and_files(
+    drv: &Derivation,
+    build_dir: &Path,
+    build_cores: usize,
+    scope_path_info: &BTreeMap<String, ScopedPathInfo>,
+    chown_ids: Option<(u32, u32)>,
+) -> Result<BTreeMap<String, String>, NixWireError> {
+    let write_build_file = |rel: &str, bytes: &[u8]| -> Result<(), NixWireError> {
+        let p = build_dir.join(rel);
+        fs::write(&p, bytes)
+            .map_err(|e| NixWireError::Build(format!("write {}: {e}", p.display())))?;
+        if let Some((uid, gid)) = chown_ids {
+            let _ = chown(&p, Some(uid), Some(gid));
+        }
+        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o644));
+        Ok(())
+    };
+
+    let mut env = drv.env.clone();
+    env.entry("PATH".to_string())
+        .or_insert_with(|| "/path-not-set".to_string());
+    env.insert("NIX_STORE".to_string(), "/nix/store".to_string());
+    env.insert("NIX_BUILD_TOP".to_string(), "/build".to_string());
+    env.insert("TMPDIR".to_string(), "/build".to_string());
+    env.insert("TEMPDIR".to_string(), "/build".to_string());
+    env.insert("TMP".to_string(), "/build".to_string());
+    env.insert("TEMP".to_string(), "/build".to_string());
+    env.insert("HOME".to_string(), "/homeless-shelter".to_string());
+    env.insert("TZ".to_string(), "UTC".to_string());
+    env.insert("NIX_LOG_FD".to_string(), "2".to_string());
+    env.insert(
+        "NIX_BUILD_CORES".to_string(),
+        build_cores.max(1).to_string(),
+    );
+
+    for (out_name, out_def) in &drv.outputs {
+        let target = if out_def.path.is_empty() {
+            format!("/work/.aos-out/{out_name}")
+        } else {
+            out_def.path.clone()
+        };
+        env.insert(out_name.clone(), target);
+    }
+
+    if let Some(raw_json) = env.remove("__json") {
+        let mut parsed: Value = serde_json::from_str(&raw_json)
+            .map_err(|e| NixWireError::Build(format!("parse __structuredAttrs __json: {e}")))?;
+        let obj = parsed.as_object_mut().ok_or_else(|| {
+            NixWireError::Build("__structuredAttrs __json must be a JSON object".to_string())
+        })?;
+
+        let mut outputs_map = serde_json::Map::new();
+        for (out_name, out_def) in &drv.outputs {
+            let target = if out_def.path.is_empty() {
+                format!("/work/.aos-out/{out_name}")
+            } else {
+                out_def.path.clone()
+            };
+            outputs_map.insert(out_name.clone(), Value::String(target));
+        }
+        obj.insert("outputs".to_string(), Value::Object(outputs_map));
+
+        // Expand structured `exportReferencesGraph`: `{ "key": ["/nix/store/..."] }`
+        // into top-level `"<key>": [{path, narHash, narSize, references}, ...]`.
+        if let Some(erg_val) = obj.get("exportReferencesGraph").cloned()
+            && let Some(erg_obj) = erg_val.as_object()
+        {
+            for (graph_key, roots_val) in erg_obj {
+                let mut roots = Vec::new();
+                if let Some(arr) = roots_val.as_array() {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            roots.push(s.to_string());
+                        }
+                    }
+                } else if let Some(s) = roots_val.as_str() {
+                    roots.push(s.to_string());
+                }
+                let closure = compute_reference_closure(&roots, scope_path_info);
+                let closure_json: Vec<Value> = closure
+                    .into_iter()
+                    .map(|info| {
+                        let nar_hash = format!(
+                            "sha256:{}",
+                            terrane_nar::base32::encode_string(&info.nar_hash_sha256)
+                        );
+                        json!({
+                            "path": info.store_path,
+                            "narHash": nar_hash,
+                            "narSize": info.nar_size,
+                            "references": info.references,
+                        })
+                    })
+                    .collect();
+                obj.insert(graph_key.clone(), Value::Array(closure_json));
+            }
+        }
+
+        let attrs_sh = render_structured_attrs_sh(obj);
+        let attrs_json = serde_json::to_vec_pretty(&parsed)
+            .map_err(|e| NixWireError::Build(format!("encode .attrs.json: {e}")))?;
+        write_build_file(".attrs.json", &attrs_json)?;
+        write_build_file(".attrs.sh", attrs_sh.as_bytes())?;
+
+        env.insert(
+            "NIX_ATTRS_JSON_FILE".to_string(),
+            "/build/.attrs.json".to_string(),
+        );
+        env.insert(
+            "NIX_ATTRS_SH_FILE".to_string(),
+            "/build/.attrs.sh".to_string(),
+        );
+    } else {
+        // Traditional `passAsFile` (space-separated attribute names).
+        if let Some(pass_list) = drv.env.get("passAsFile") {
+            for attr_name in pass_list.split_whitespace() {
+                if attr_name.is_empty() {
+                    continue;
+                }
+                if let Some(attr_val) = env.remove(attr_name) {
+                    let digest = Sha256::digest(attr_name.as_bytes());
+                    let hash_slug = terrane_nar::base32::encode_string(&digest);
+                    let short = &hash_slug[..hash_slug.len().min(32)];
+                    let rel_name = format!(".attr-{short}");
+                    write_build_file(&rel_name, attr_val.as_bytes())?;
+                    env.insert(format!("{attr_name}Path"), format!("/build/{rel_name}"));
+                }
+            }
+        }
+
+        // Traditional `exportReferencesGraph` (`fileName storePath ...` pairs).
+        if let Some(erg_raw) = drv.env.get("exportReferencesGraph") {
+            let tokens: Vec<&str> = erg_raw.split_whitespace().collect();
+            if !tokens.len().is_multiple_of(2) {
+                return Err(NixWireError::Build(
+                    "exportReferencesGraph must contain an even number of (name, path) tokens"
+                        .to_string(),
+                ));
+            }
+            for [file_name, root_path] in tokens.as_chunks::<2>().0 {
+                let file_name = *file_name;
+                let root_path = *root_path;
+                if file_name.is_empty()
+                    || file_name == "."
+                    || file_name == ".."
+                    || file_name.contains('/')
+                    || file_name.contains('\0')
+                {
+                    return Err(NixWireError::Build(format!(
+                        "invalid exportReferencesGraph file name `{file_name}`"
+                    )));
+                }
+                let closure = compute_reference_closure(&[root_path.to_string()], scope_path_info);
+                let mut body = String::new();
+                for info in closure {
+                    body.push_str(&info.store_path);
+                    body.push('\n');
+                    if let Some(ref deriver) = info.deriver {
+                        body.push_str(deriver);
+                    }
+                    body.push('\n');
+                    body.push_str(&info.references.len().to_string());
+                    body.push('\n');
+                    for r in &info.references {
+                        body.push_str(r);
+                        body.push('\n');
+                    }
+                }
+                write_build_file(file_name, body.as_bytes())?;
+            }
+        }
+    }
+
+    Ok(env)
+}
+
 /// Real [`BuildExecutor`] that realizes Nix derivations by creating, starting,
 /// executing, promoting, and tearing down flat ephemeral direct-PID-1 child
 /// sandboxes through `aos-sandboxd`.
@@ -1206,6 +1701,10 @@ pub struct SandboxDaemonBuildExecutor {
     pub publisher: Arc<HostBrokerStorePublisher>,
     /// Pluggable Terrane catalog WAL / REAPI CAS publisher.
     pub catalog_publisher: Arc<dyn TerraneCatalogPublisher>,
+    /// Configurable resource limits applied to ephemeral build workers.
+    pub worker_limits: WorkerLimits,
+    /// Maximum output bytes scanned/streamed per promoted derivation output.
+    pub max_promote_bytes: u64,
 }
 
 impl SandboxDaemonBuildExecutor {
@@ -1228,6 +1727,8 @@ impl SandboxDaemonBuildExecutor {
             transport,
             publisher,
             catalog_publisher: Arc::new(NoopCatalogPublisher),
+            worker_limits: WorkerLimits::default(),
+            max_promote_bytes: DEFAULT_MAX_PROMOTE_BYTES,
         }
     }
 
@@ -1242,6 +1743,20 @@ impl SandboxDaemonBuildExecutor {
         self
     }
 
+    /// Configures resource limits applied to ephemeral build worker sandboxes.
+    #[must_use]
+    pub const fn with_worker_limits(mut self, limits: WorkerLimits) -> Self {
+        self.worker_limits = limits;
+        self
+    }
+
+    /// Configures maximum output bytes scanned/streamed per promoted output.
+    #[must_use]
+    pub const fn with_max_promote_bytes(mut self, max_promote_bytes: u64) -> Self {
+        self.max_promote_bytes = max_promote_bytes;
+        self
+    }
+
     async fn execute_inner(
         &self,
         req: BuildExecutionRequest,
@@ -1251,13 +1766,14 @@ impl SandboxDaemonBuildExecutor {
 
         let mut spec = req.planned_spec.clone();
         spec.name = worker_name.clone();
-        spec.limits.memory = spec.limits.memory.max(512 * 1024 * 1024);
-        spec.limits.disk = spec.limits.disk.max(256 * 1024 * 1024);
-        spec.limits.cpu = spec.limits.cpu.max(200);
-        spec.limits.tasks = spec.limits.tasks.max(256);
+        spec.limits = self.worker_limits.to_spec_limits();
         spec.user = 0;
         spec.group = 0;
-        spec.workdir = "/work".to_string();
+        spec.workdir = if req.raw_unpack_fd.is_some() {
+            "/work".to_string()
+        } else {
+            "/build".to_string()
+        };
 
         // Ensure builder's own store path is rooted inside the ephemeral worker.
         let mut root_set: BTreeSet<String> = spec.roots.iter().cloned().collect();
@@ -1323,15 +1839,21 @@ impl SandboxDaemonBuildExecutor {
         req: &BuildExecutionRequest,
         worker_stopped: &mut bool,
     ) -> Result<BuildExecutionOutcome, NixWireError> {
-        for out_name in req.drv.outputs.keys() {
-            if !valid_output_name(out_name) {
+        let output_binds = match plan_output_bind_mounts(&req.drv) {
+            Ok(b) => b,
+            Err(err) => {
                 return Ok(BuildExecutionOutcome {
                     status: BuildStatus::InputRejected,
-                    error_msg: format!("invalid derivation output name `{out_name}`"),
+                    error_msg: err.to_string(),
                     built_outputs: BTreeMap::new(),
                 });
             }
-        }
+        };
+
+        let output_binds_json: Vec<Value> = output_binds
+            .iter()
+            .map(|b| json!({"name": b.name, "store_path": b.store_path}))
+            .collect();
 
         let start_reply = self
             .transport
@@ -1339,6 +1861,7 @@ impl SandboxDaemonBuildExecutor {
                 "version": 1,
                 "do": "start",
                 "sandbox": child_id,
+                "output_binds": output_binds_json,
             }))
             .map_err(NixWireError::Build)?;
         if start_reply.get("result").and_then(Value::as_str) != Some("ok") {
@@ -1349,9 +1872,8 @@ impl SandboxDaemonBuildExecutor {
             });
         }
 
-        // Prepare output staging directory inside the worker's `/work` matching its
-        // shifted UID/GID ownership (`--private-users-ownership=off`) so guest UID 0
-        // can create `$out` inside `/work/.aos-out`.
+        // Prepare output staging and `/build` directories inside the worker's
+        // `/work` matching its shifted UID/GID ownership (`--private-users-ownership=off`).
         let host_work = self.transport.work_dir(child_id);
         let anchor_dir = self.transport.sandbox_anchor_dir(child_id);
         let work_name = host_work
@@ -1368,29 +1890,42 @@ impl SandboxDaemonBuildExecutor {
             )));
         }
         let host_out_dir = host_work.join(".aos-out");
-        fs::create_dir_all(&host_out_dir)
-            .map_err(|e| NixWireError::Build(format!("mkdir {}: {e}", host_out_dir.display())))?;
-        let _ = chown(&host_out_dir, Some(work_meta.uid()), Some(work_meta.gid()));
-        let _ = fs::set_permissions(&host_out_dir, fs::Permissions::from_mode(0o755));
+        let host_build_dir = host_work.join(".aos-build");
+        for dir in [&host_out_dir, &host_build_dir] {
+            fs::create_dir_all(dir)
+                .map_err(|e| NixWireError::Build(format!("mkdir {}: {e}", dir.display())))?;
+            let _ = chown(dir, Some(work_meta.uid()), Some(work_meta.gid()));
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        }
 
         // If Stage 1 (`builtin:fetchurl` unpack=`1` / `r:*`) fetched a raw archive
-        // via `aos-net-proxy`, materialize it inside `/work/.aos-fetch-input` for
-        // the strictly offline Stage 2 unpack worker.
+        // via `aos-net-proxy`, materialize it inside `/work/.aos-fetch-input` on
+        // a blocking thread so the Tokio executor never stalls on disk I/O.
         let is_raw_unpack = req.raw_unpack_fd.is_some();
         if let Some(raw_fd) = req.raw_unpack_fd.as_ref() {
             let dup = raw_fd
                 .try_clone()
                 .map_err(|e| NixWireError::Build(format!("dup raw unpack fd: {e}")))?;
-            let mut src_file = File::from(dup);
             let input_path = host_work.join(".aos-fetch-input");
-            let mut dst_file = File::create(&input_path).map_err(|e| {
-                NixWireError::Build(format!("create {}: {e}", input_path.display()))
-            })?;
-            io::copy(&mut src_file, &mut dst_file)
-                .map_err(|e| NixWireError::Build(format!("stage raw unpack archive: {e}")))?;
-            let _ = chown(&input_path, Some(work_meta.uid()), Some(work_meta.gid()));
-            let _ = fs::set_permissions(&input_path, fs::Permissions::from_mode(0o444));
+            let uid = work_meta.uid();
+            let gid = work_meta.gid();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let mut src_file = File::from(dup);
+                let mut dst_file = File::create(&input_path)
+                    .map_err(|e| format!("create {}: {e}", input_path.display()))?;
+                io::copy(&mut src_file, &mut dst_file)
+                    .map_err(|e| format!("stage raw unpack archive: {e}"))?;
+                let _ = chown(&input_path, Some(uid), Some(gid));
+                let _ = fs::set_permissions(&input_path, fs::Permissions::from_mode(0o444));
+                Ok(())
+            })
+            .await
+            .map_err(|e| NixWireError::Build(format!("join raw unpack stage task: {e}")))?
+            .map_err(NixWireError::Build)?;
         }
+
+        let build_cores =
+            usize::try_from((self.worker_limits.cpu_percent / 100).max(1)).unwrap_or(1);
 
         // Stage 2 unpack uses a strictly minimal hardcoded environment so guest
         // `drv.env` variables (e.g. `LD_PRELOAD`, `TAR_OPTIONS`) cannot alter tar.
@@ -1401,19 +1936,13 @@ impl SandboxDaemonBuildExecutor {
                 ("TMPDIR".to_string(), "/work".to_string()),
             ])
         } else {
-            let mut env = req.drv.env.clone();
-            env.entry("PATH".to_string())
-                .or_insert_with(|| "/path-not-set".to_string());
-            env.insert("NIX_BUILD_TOP".to_string(), "/tmp".to_string());
-            env.insert("TMPDIR".to_string(), "/tmp".to_string());
-            env.insert("TEMPDIR".to_string(), "/tmp".to_string());
-            env.insert("TMP".to_string(), "/tmp".to_string());
-            env.insert("TEMP".to_string(), "/tmp".to_string());
-            env.insert("HOME".to_string(), "/homeless-shelter".to_string());
-            for out_name in req.drv.outputs.keys() {
-                env.insert(out_name.clone(), format!("/work/.aos-out/{out_name}"));
-            }
-            env
+            prepare_nix_builder_env_and_files(
+                &req.drv,
+                &host_build_dir,
+                build_cores,
+                &req.scope_path_info,
+                Some((work_meta.uid(), work_meta.gid())),
+            )?
         };
 
         let argv = if is_raw_unpack {
@@ -1474,6 +2003,12 @@ impl SandboxDaemonBuildExecutor {
             });
         }
 
+        // Parse Nix output reference/requisite checks (`allowedReferences`,
+        // `disallowedReferences`, `allowedRequisites`, `disallowedRequisites`,
+        // and structured `outputChecks.<out>.*`).
+        let ref_checks = parse_output_reference_checks(&req.drv.env, &req.drv.outputs)
+            .map_err(|e| NixWireError::Build(e.to_string()))?;
+
         // Host-side output promotion anchored at root-owned `sandboxes/<child_id>`
         // traversing `work -> .aos-out -> <out_name>` exclusively under
         // `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`.
@@ -1487,7 +2022,10 @@ impl SandboxDaemonBuildExecutor {
             }
         }
 
-        let mut built_outputs = BTreeMap::new();
+        let use_streaming_promotion = self.max_promote_bytes > DEFAULT_MAX_PROMOTE_BYTES;
+        let mut built_outputs: BTreeMap<String, SessionStoreEntry> = BTreeMap::new();
+        let mut built_refs_by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
         for (out_name, out_def) in &req.drv.outputs {
             let out_host_path = host_out_dir.join(out_name);
             let attested_at = SystemTime::now()
@@ -1500,68 +2038,137 @@ impl SandboxDaemonBuildExecutor {
             };
             let fod_hash = (!out_def.hash_algo.is_empty() && !out_def.hash.is_empty())
                 .then_some((out_def.hash_algo.as_str(), out_def.hash.as_str()));
-            let promoted = match promote_output_under_anchor(
-                &anchor_dir,
-                &[work_name.as_str(), ".aos-out", out_name.as_str()],
-                PromoteRequest {
-                    output_dir: &out_host_path,
-                    store_path: &out_def.path,
-                    output_domain: &req.output_domain,
-                    target_domain: &req.output_domain,
-                    selector_tier,
-                    allowed_refs: &allowed_refs,
-                    ref_nar_hashes: &req.ref_nar_hashes,
-                    fod_hash,
-                    attested_at,
-                    max_bytes: DEFAULT_MAX_PROMOTE_BYTES,
-                },
-            ) {
-                Ok(p) => p,
-                Err(PromoteError::Io { source, .. })
-                    if source.kind() == io::ErrorKind::NotFound =>
-                {
-                    return Ok(BuildExecutionOutcome {
-                        status: BuildStatus::PermanentFailure,
-                        error_msg: format!(
-                            "builder failed to produce output `{out_name}` at {}",
-                            out_host_path.display()
-                        ),
-                        built_outputs: BTreeMap::new(),
-                    });
-                }
-                Err(e) => {
-                    return Err(NixWireError::Build(format!(
-                        "promote output `{out_name}`: {e}"
-                    )));
-                }
+
+            let promote_req = PromoteRequest {
+                output_dir: &out_host_path,
+                store_path: &out_def.path,
+                output_domain: &req.output_domain,
+                target_domain: &req.output_domain,
+                selector_tier,
+                allowed_refs: &allowed_refs,
+                ref_nar_hashes: &req.ref_nar_hashes,
+                fod_hash,
+                attested_at,
+                max_bytes: self.max_promote_bytes,
             };
 
-            self.catalog_publisher
-                .publish_promoted(&promoted)
-                .await
-                .map_err(NixWireError::Build)?;
+            let (nar_hash_sha256, content_digest, nar_size, references, maybe_promoted) =
+                if use_streaming_promotion {
+                    match self.publisher.publish_streamed_output_under_anchor(
+                        &anchor_dir,
+                        &[work_name.as_str(), ".aos-out", out_name.as_str()],
+                        promote_req,
+                    ) {
+                        Ok(s) => (
+                            s.nar_hash_sha256,
+                            s.content_digest,
+                            s.nar_size,
+                            s.references,
+                            None,
+                        ),
+                        Err(PromoteError::Io { source, .. })
+                            if source.kind() == io::ErrorKind::NotFound =>
+                        {
+                            return Ok(BuildExecutionOutcome {
+                                status: BuildStatus::PermanentFailure,
+                                error_msg: format!(
+                                    "builder failed to produce output `{out_name}` at {}",
+                                    out_host_path.display()
+                                ),
+                                built_outputs: BTreeMap::new(),
+                            });
+                        }
+                        Err(e) => {
+                            return Err(NixWireError::Build(format!(
+                                "promote output `{out_name}`: {e}"
+                            )));
+                        }
+                    }
+                } else {
+                    match promote_output_under_anchor(
+                        &anchor_dir,
+                        &[work_name.as_str(), ".aos-out", out_name.as_str()],
+                        promote_req,
+                    ) {
+                        Ok(p) => (
+                            p.nar_hash_sha256,
+                            p.content_digest,
+                            p.nar_size,
+                            p.references.clone(),
+                            Some(p),
+                        ),
+                        Err(PromoteError::Io { source, .. })
+                            if source.kind() == io::ErrorKind::NotFound =>
+                        {
+                            return Ok(BuildExecutionOutcome {
+                                status: BuildStatus::PermanentFailure,
+                                error_msg: format!(
+                                    "builder failed to produce output `{out_name}` at {}",
+                                    out_host_path.display()
+                                ),
+                                built_outputs: BTreeMap::new(),
+                            });
+                        }
+                        Err(e) => {
+                            return Err(NixWireError::Build(format!(
+                                "promote output `{out_name}`: {e}"
+                            )));
+                        }
+                    }
+                };
+
+            built_refs_by_path.insert(out_def.path.clone(), references.clone());
+
+            if let Some(check) = ref_checks.get(out_name)
+                && let Err(err) = enforce_output_reference_checks(
+                    out_name,
+                    &out_def.path,
+                    &references,
+                    check,
+                    |p| {
+                        built_refs_by_path
+                            .get(p)
+                            .cloned()
+                            .or_else(|| req.scope_path_info.get(p).map(|i| i.references.clone()))
+                            .unwrap_or_default()
+                    },
+                )
+            {
+                return Ok(BuildExecutionOutcome {
+                    status: BuildStatus::PermanentFailure,
+                    error_msg: err.to_string(),
+                    built_outputs: BTreeMap::new(),
+                });
+            }
+
+            if let Some(ref promoted) = maybe_promoted {
+                self.catalog_publisher
+                    .publish_promoted(promoted)
+                    .await
+                    .map_err(NixWireError::Build)?;
+
+                self.publisher
+                    .publish_verified_output(
+                        &req.output_domain,
+                        &out_def.path,
+                        &promoted.tree,
+                        promoted.nar_hash_sha256,
+                        &promoted.references,
+                    )
+                    .map_err(NixWireError::Build)?;
+            }
 
             let entry = SessionStoreEntry {
                 store_path: out_def.path.clone(),
-                nar_hash_sha256: promoted.nar_hash_sha256,
-                nar_size: promoted.nar_size,
-                references: promoted.references.clone(),
+                nar_hash_sha256,
+                nar_size,
+                references,
                 deriver: Some(req.drv_path.clone()),
                 domain: req.output_domain.clone(),
-                content_digest: promoted.content_digest,
+                content_digest,
                 ca: (!out_def.hash_algo.is_empty() && !out_def.hash.is_empty())
                     .then(|| format!("fixed:{}:{}", out_def.hash_algo, out_def.hash)),
             };
-
-            self.publisher
-                .publish_verified_output(
-                    &req.output_domain,
-                    &out_def.path,
-                    &promoted.tree,
-                    promoted.nar_hash_sha256,
-                    &promoted.references,
-                )
-                .map_err(NixWireError::Build)?;
 
             built_outputs.insert(out_name.clone(), entry);
         }
@@ -1590,6 +2197,9 @@ fn daemon_exec_worker(
         .iter()
         .map(|(k, v)| json!({"name": k, "value": v}))
         .collect();
+    let workdir = env_pairs
+        .get("NIX_BUILD_TOP")
+        .map_or("/work", String::as_str);
     let req = json!({
         "version": 1,
         "do": "exec",
@@ -1598,7 +2208,7 @@ fn daemon_exec_worker(
         "env": env_json,
         "user": 0,
         "group": 0,
-        "workdir": "/work",
+        "workdir": workdir,
         "tty": false,
         "detach": false,
         "limit": DEFAULT_LIMIT,
@@ -2478,6 +3088,7 @@ mod tests {
                 output_domain: "public".to_string(),
                 selector_tier: "dev".to_string(),
                 ref_nar_hashes: BTreeMap::new(),
+                scope_path_info: BTreeMap::new(),
                 raw_unpack_fd: Some(OwnedFd::from(raw_tmp)),
             })
             .await
@@ -2558,6 +3169,7 @@ mod tests {
                 output_domain: "public".to_string(),
                 selector_tier: "dev".to_string(),
                 ref_nar_hashes: BTreeMap::new(),
+                scope_path_info: BTreeMap::new(),
                 raw_unpack_fd: None,
             })
             .await
@@ -2663,5 +3275,329 @@ mod tests {
             .unwrap();
         let staged = pub_dir.join("66666666666666666666666666666666-streamed");
         assert_eq!(std::fs::read(&staged).unwrap(), streamed_payload);
+    }
+
+    #[test]
+    fn real_nix_store_out_env_vars_and_output_bind_mount_planning() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_work = dir.path().join("work");
+        fs::create_dir_all(&host_work).unwrap();
+
+        let out_path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-pkg-1.0";
+        let dev_path = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-pkg-1.0-dev";
+        let drv = Derivation {
+            outputs: BTreeMap::from([
+                (
+                    "out".to_string(),
+                    DrvOutput {
+                        path: out_path.to_string(),
+                        hash_algo: String::new(),
+                        hash: String::new(),
+                    },
+                ),
+                (
+                    "dev".to_string(),
+                    DrvOutput {
+                        path: dev_path.to_string(),
+                        hash_algo: String::new(),
+                        hash: String::new(),
+                    },
+                ),
+            ]),
+            input_drvs: BTreeMap::new(),
+            input_srcs: Vec::new(),
+            platform: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::from([
+                ("name".to_string(), "pkg-1.0".to_string()),
+                ("out".to_string(), out_path.to_string()),
+                ("dev".to_string(), dev_path.to_string()),
+            ]),
+        };
+
+        let binds = plan_output_bind_mounts(&drv).unwrap();
+        assert_eq!(binds.len(), 2);
+        assert_eq!(binds[0].name, "dev");
+        assert_eq!(binds[0].store_path, dev_path);
+        assert_eq!(binds[0].host_rel_dir, ".aos-out/dev");
+        assert_eq!(binds[1].name, "out");
+        assert_eq!(binds[1].store_path, out_path);
+        assert_eq!(binds[1].host_rel_dir, ".aos-out/out");
+
+        let build_dir = host_work.join(".aos-build");
+        fs::create_dir_all(&build_dir).unwrap();
+        let env =
+            prepare_nix_builder_env_and_files(&drv, &build_dir, 2, &BTreeMap::new(), None).unwrap();
+        // Output env vars MUST point to their real `/nix/store/<hash>-<name>` paths.
+        assert_eq!(env.get("out").map(String::as_str), Some(out_path));
+        assert_eq!(env.get("dev").map(String::as_str), Some(dev_path));
+        assert_eq!(env.get("NIX_STORE").map(String::as_str), Some("/nix/store"));
+        assert_eq!(env.get("NIX_BUILD_TOP").map(String::as_str), Some("/build"));
+        assert_eq!(env.get("NIX_BUILD_CORES").map(String::as_str), Some("2"));
+        assert_eq!(env.get("TZ").map(String::as_str), Some("UTC"));
+        assert!(env.contains_key("NIX_LOG_FD"));
+    }
+
+    #[test]
+    fn structured_attrs_pass_as_file_and_export_references_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let build_dir1 = dir.path().join("work/.aos-build");
+        fs::create_dir_all(&build_dir1).unwrap();
+
+        let dep_a = "/nix/store/11111111111111111111111111111111-dep-a";
+        let dep_b = "/nix/store/22222222222222222222222222222222-dep-b";
+        let out_path = "/nix/store/33333333333333333333333333333333-app-1.0";
+
+        let scope_info = BTreeMap::from([
+            (
+                dep_a.to_string(),
+                crate::scope::ScopedPathInfo {
+                    store_path: dep_a.to_string(),
+                    nar_hash_sha256: [0x11; 32],
+                    nar_size: 400,
+                    references: vec![dep_b.to_string()],
+                    deriver: None,
+                    domain: "public".to_string(),
+                    content_digest: [0x11; 32],
+                    ca: None,
+                },
+            ),
+            (
+                dep_b.to_string(),
+                crate::scope::ScopedPathInfo {
+                    store_path: dep_b.to_string(),
+                    nar_hash_sha256: [0x22; 32],
+                    nar_size: 200,
+                    references: Vec::new(),
+                    deriver: None,
+                    domain: "public".to_string(),
+                    content_digest: [0x22; 32],
+                    ca: None,
+                },
+            ),
+        ]);
+
+        // 1. Test `__structuredAttrs` with structured `exportReferencesGraph`.
+        let drv_structured = Derivation {
+            outputs: BTreeMap::from([(
+                "out".to_string(),
+                DrvOutput {
+                    path: out_path.to_string(),
+                    hash_algo: String::new(),
+                    hash: String::new(),
+                },
+            )]),
+            input_drvs: BTreeMap::new(),
+            input_srcs: vec![dep_a.to_string()],
+            platform: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::from([
+                ("__structuredAttrs".to_string(), "1".to_string()),
+                (
+                    "__json".to_string(),
+                    json!({
+                        "name": "app-1.0",
+                        "flags": ["--release", "--locked"],
+                        "meta": {"tier": "core"},
+                        "exportReferencesGraph": {
+                            "closureA": [dep_a]
+                        }
+                    })
+                    .to_string(),
+                ),
+            ]),
+        };
+
+        let env_s =
+            prepare_nix_builder_env_and_files(&drv_structured, &build_dir1, 4, &scope_info, None)
+                .unwrap();
+        assert_eq!(
+            env_s.get("NIX_ATTRS_JSON_FILE").map(String::as_str),
+            Some("/build/.attrs.json")
+        );
+        assert_eq!(
+            env_s.get("NIX_ATTRS_SH_FILE").map(String::as_str),
+            Some("/build/.attrs.sh")
+        );
+        let attrs_json: Value =
+            serde_json::from_slice(&fs::read(build_dir1.join(".attrs.json")).unwrap()).unwrap();
+        assert_eq!(attrs_json["outputs"]["out"], json!(out_path));
+        let closure_entries = attrs_json["closureA"].as_array().unwrap();
+        assert_eq!(closure_entries.len(), 2);
+        let attrs_sh = fs::read_to_string(build_dir1.join(".attrs.sh")).unwrap();
+        assert!(attrs_sh.contains("declare -a flags="));
+        assert!(attrs_sh.contains("declare -A meta="));
+
+        // 2. Test `passAsFile` + traditional `exportReferencesGraph`.
+        let build_dir2 = dir.path().join("work2/.aos-build");
+        fs::create_dir_all(&build_dir2).unwrap();
+        let drv_trad = Derivation {
+            outputs: BTreeMap::from([(
+                "out".to_string(),
+                DrvOutput {
+                    path: out_path.to_string(),
+                    hash_algo: String::new(),
+                    hash: String::new(),
+                },
+            )]),
+            input_drvs: BTreeMap::new(),
+            input_srcs: vec![dep_a.to_string()],
+            platform: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::from([
+                ("passAsFile".to_string(), "buildCommand".to_string()),
+                ("buildCommand".to_string(), "echo hello > $out".to_string()),
+                (
+                    "exportReferencesGraph".to_string(),
+                    format!("graphA {dep_a}"),
+                ),
+            ]),
+        };
+
+        let env_t = prepare_nix_builder_env_and_files(&drv_trad, &build_dir2, 2, &scope_info, None)
+            .unwrap();
+        assert!(!env_t.contains_key("buildCommand"));
+        let cmd_path = env_t.get("buildCommandPath").unwrap();
+        assert!(cmd_path.starts_with("/build/.attr-"));
+        let attr_fname = Path::new(cmd_path).file_name().unwrap();
+        assert_eq!(
+            fs::read_to_string(build_dir2.join(attr_fname)).unwrap(),
+            "echo hello > $out"
+        );
+        let graph_txt = fs::read_to_string(build_dir2.join("graphA")).unwrap();
+        assert!(graph_txt.contains(dep_a));
+        assert!(graph_txt.contains(dep_b));
+    }
+
+    struct RejectingReapiUpstream {
+        err: crate::reapi_grpc::upstream::ReapiUpstreamError,
+    }
+
+    impl ReapiUpstreamClient for RejectingReapiUpstream {
+        fn get_capabilities<'a>(
+            &'a self,
+            _instance_name: &'a str,
+        ) -> crate::reapi_grpc::upstream::UpstreamFuture<
+            'a,
+            Result<
+                crate::reapi_grpc::proto::ServerCapabilities,
+                crate::reapi_grpc::upstream::ReapiUpstreamError,
+            >,
+        > {
+            Box::pin(async move { Ok(crate::reapi_grpc::proto::ServerCapabilities::default()) })
+        }
+
+        fn find_missing_blobs<'a>(
+            &'a self,
+            _domain: &'a str,
+            digests: Vec<ProtoDigest>,
+        ) -> crate::reapi_grpc::upstream::UpstreamFuture<
+            'a,
+            Result<Vec<ProtoDigest>, crate::reapi_grpc::upstream::ReapiUpstreamError>,
+        > {
+            Box::pin(async move { Ok(digests) })
+        }
+
+        fn get_blob<'a>(
+            &'a self,
+            _domain: &'a str,
+            _digest: ProtoDigest,
+        ) -> crate::reapi_grpc::upstream::UpstreamFuture<
+            'a,
+            Result<Option<Bytes>, crate::reapi_grpc::upstream::ReapiUpstreamError>,
+        > {
+            Box::pin(async move { Ok(None) })
+        }
+
+        fn put_blob<'a>(
+            &'a self,
+            _domain: &'a str,
+            _digest: ProtoDigest,
+            _data: Bytes,
+        ) -> crate::reapi_grpc::upstream::UpstreamFuture<
+            'a,
+            Result<(), crate::reapi_grpc::upstream::ReapiUpstreamError>,
+        > {
+            let err = self.err.clone();
+            Box::pin(async move { Err(err) })
+        }
+
+        fn get_action_result_raw<'a>(
+            &'a self,
+            _domain: &'a str,
+            _action_digest: ProtoDigest,
+        ) -> crate::reapi_grpc::upstream::UpstreamFuture<
+            'a,
+            Result<Option<Vec<u8>>, crate::reapi_grpc::upstream::ReapiUpstreamError>,
+        > {
+            Box::pin(async move { Ok(None) })
+        }
+
+        fn update_action_result_raw<'a>(
+            &'a self,
+            _domain: &'a str,
+            _action_digest: ProtoDigest,
+            result_bytes: Vec<u8>,
+        ) -> crate::reapi_grpc::upstream::UpstreamFuture<
+            'a,
+            Result<Vec<u8>, crate::reapi_grpc::upstream::ReapiUpstreamError>,
+        > {
+            Box::pin(async move { Ok(result_bytes) })
+        }
+    }
+
+    #[tokio::test]
+    async fn terrane_wal_catalog_publisher_tolerates_read_only_upstream() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::write(out_dir.join("hello"), b"ok\n").unwrap();
+
+        let promoted = promote_output(PromoteRequest {
+            output_dir: &out_dir,
+            store_path: "/nix/store/dddddddddddddddddddddddddddddddd-ro-test-1.0",
+            output_domain: "public",
+            target_domain: "public",
+            selector_tier: "dev",
+            allowed_refs: &BTreeSet::new(),
+            ref_nar_hashes: &BTreeMap::new(),
+            fod_hash: None,
+            attested_at: 1_750_000_010,
+            max_bytes: DEFAULT_MAX_PROMOTE_BYTES,
+        })
+        .unwrap();
+
+        // 1. Explicit `--read-only-upstream` skips upstream writes even when upstream would error.
+        let hard_fail_upstream: Arc<dyn ReapiUpstreamClient> = Arc::new(RejectingReapiUpstream {
+            err: crate::reapi_grpc::upstream::ReapiUpstreamError::Transport(
+                "connection reset".to_string(),
+            ),
+        });
+        let pub_ro = TerraneWalCatalogPublisher::new(
+            Some(dir.path().join("wal-ro")),
+            Some(Arc::clone(&hard_fail_upstream)),
+        )
+        .with_read_only_upstream(true);
+        pub_ro.publish_promoted(&promoted).await.unwrap();
+
+        // 2. Without `--read-only-upstream`, PermissionDenied / read-only rejection is tolerated gracefully.
+        let ro_reject_upstream: Arc<dyn ReapiUpstreamClient> = Arc::new(RejectingReapiUpstream {
+            err: crate::reapi_grpc::upstream::ReapiUpstreamError::Grpc {
+                code: 7,
+                message: "PermissionDenied: upstream REAPI store is read-only".to_string(),
+            },
+        });
+        let pub_tolerate = TerraneWalCatalogPublisher::new(
+            Some(dir.path().join("wal-tolerate")),
+            Some(ro_reject_upstream),
+        );
+        pub_tolerate.publish_promoted(&promoted).await.unwrap();
+
+        // 3. Genuine non-read-only transport failures still propagate as errors.
+        let pub_fail = TerraneWalCatalogPublisher::new(None, Some(hard_fail_upstream));
+        assert!(pub_fail.publish_promoted(&promoted).await.is_err());
     }
 }

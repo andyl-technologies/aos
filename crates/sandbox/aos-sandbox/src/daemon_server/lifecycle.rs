@@ -23,7 +23,8 @@ use crate::state::{detect_residue_with_units, list_sandboxes};
 use crate::sys::{FileLock, lookup_user};
 
 use super::activation::{
-    cleanup_sandbox_views, extract_supplied_secrets, start_sandbox_locked, stop_sandbox_locked,
+    cleanup_sandbox_views, extract_output_binds, extract_supplied_secrets, start_sandbox_locked,
+    stop_sandbox_locked,
 };
 use super::context::{LockMode, RequestCtx, references_valid};
 use super::helpers::run_helper;
@@ -35,6 +36,16 @@ pub(crate) async fn handle_start(
     stream: &mut UnixStream,
 ) -> Result<(), String> {
     let supplied_secrets = extract_supplied_secrets(ctx.raw_req);
+    let output_binds = match extract_output_binds(ctx.raw_req) {
+        Ok(b) => b,
+        Err(msg) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "unit", "message": msg}),
+            );
+            return Ok(());
+        }
+    };
     let Some(auth) = ctx
         .lock_and_authorize(id, "start", Op::Start, LockMode::Exclusive, true, stream)
         .await?
@@ -104,6 +115,7 @@ pub(crate) async fn handle_start(
         owner_gid,
         &owner_groups,
         &supplied_secrets,
+        &output_binds,
     )
     .await;
 

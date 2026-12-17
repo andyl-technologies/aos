@@ -194,7 +194,12 @@ pub(crate) fn run_store_sync_helper(
         return Ok(());
     }
     let is_ephemeral = sbx.spec.init_mode == aos_sandbox_core::spec::InitMode::Ephemeral;
-    let store_mode = if sbx.spec.nesting.build_broker || is_ephemeral {
+    let use_scoped_fuse = policy.terrane.enabled
+        && (sbx.spec.nesting.build_broker || is_ephemeral)
+        && helper_exists(config, "terrane-fuse");
+    let store_mode = if use_scoped_fuse {
+        "scoped-fuse"
+    } else if sbx.spec.nesting.build_broker || is_ephemeral {
         "broker"
     } else {
         "local"
@@ -207,6 +212,7 @@ pub(crate) fn run_store_sync_helper(
         "uidBase": policy.uid_base,
         "storeMode": store_mode,
         "ephemeral": is_ephemeral,
+        "terraneIpcDir": policy.terrane.ipc_dir,
     });
     run_helper(config, &HelperCall::StoreSync(sbx.meta.id), &job, None).map(|_| ())
 }

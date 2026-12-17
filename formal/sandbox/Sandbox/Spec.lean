@@ -71,6 +71,8 @@ structure Network where
   dns : Bool
   allow : List Allow
   publish : List Publish
+  /-- Optional hostname allowlist patterns (`host` or `*.suffix`) enforced by `aos-net-proxy`. -/
+  hostAllowlist : List Text := []
   deriving Repr, DecidableEq
 
 /-- What an attachment shows at `/mnt/NAME`. -/
@@ -158,6 +160,8 @@ structure Spec where
   limits : Limits
   /-- Whether `/dev/fuse` is allowed. -/
   fuse : Bool
+  /-- Whether opt-in, host-policy-gated `/dev/kvm` passthrough is requested. -/
+  kvm : Bool := false
   network : Network
   attachments : List Attachment
   secrets : List Secret
@@ -184,14 +188,15 @@ structure Spec where
 
 Fixed by the design, not by policy. -/
 
-def maxRoots : Nat := 256
+def maxRoots : Nat := 4096
 def maxAllow : Nat := 64
 def maxPublish : Nat := 16
+def maxHostAllowlist : Nat := 64
 def maxAttachments : Nat := 32
 def maxSecrets : Nat := 16
 def maxSockets : Nat := 8
 def maxCaches : Nat := 16
-def maxEnv : Nat := 64
+def maxEnv : Nat := 512
 
 /-- The most bytes one secret value may have. -/
 def maxSecretBytes : Nat := 65536
@@ -234,6 +239,23 @@ the design's own mount points. -/
 def reservedDirs : List Text :=
   [t!"/nix", t!"/mnt", t!"/work", t!"/run", t!"/proc", t!"/sys", t!"/dev"]
 
+/-- Whether a normalized DNS hostname label string is syntactically valid. -/
+def validHostNameText (cs : Text) : Bool :=
+  !cs.isEmpty &&
+    decide (cs.length ≤ 253) &&
+    cs.all (fun c => ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') ||
+      ('0' ≤ c && c ≤ '9') || c == '-' || c == '.') &&
+    cs.head? != some '.' &&
+    cs.getLast? != some '.' &&
+    !(splitOn '.' cs).any (·.isEmpty)
+
+/-- Whether `pattern` is a valid exact (`github.com`) or suffix-wildcard
+(`*.crates.io`) hostname allowlist pattern. -/
+def validHostPattern (pattern : Text) : Bool :=
+  match pattern with
+  | '*' :: '.' :: rest => validHostNameText rest && rest.contains '.'
+  | _ => validHostNameText pattern
+
 /-- Whether a cache may be mounted at a path. -/
 def validCachePath (path : Text) : Bool :=
   validPath path && !reservedDirs.any fun dir => beneath dir path
@@ -259,6 +281,8 @@ inductive Problem where
   | publishPort (index : Nat)
   | duplicatePublish
   | tooManyPublish
+  | hostAllowlist (index : Nat)
+  | tooManyHostAllowlist
   | attachmentName (name : Text)
   | attachmentPath (name : Text)
   | attachmentExport (name : Text)
@@ -305,6 +329,8 @@ def Problem.code : Problem → Text × Option Text
   | .publishPort index => (t!"publishPort", some (decimal index))
   | .duplicatePublish => (t!"duplicatePublish", none)
   | .tooManyPublish => (t!"tooManyPublish", none)
+  | .hostAllowlist index => (t!"hostAllowlist", some (decimal index))
+  | .tooManyHostAllowlist => (t!"tooManyHostAllowlist", none)
   | .attachmentName subject => (t!"attachmentName", some subject)
   | .attachmentPath subject => (t!"attachmentPath", some subject)
   | .attachmentExport subject => (t!"attachmentExport", some subject)
@@ -477,6 +503,9 @@ def Spec.checks (spec : Spec) : List (List Problem) :=
   need (distinct (spec.network.publish.map fun p => (p.hostAddress, p.hostPort)))
     .duplicatePublish,
   need (decide (spec.network.publish.length ≤ maxPublish)) .tooManyPublish,
+  (indexed spec.network.hostAllowlist).flatMap (fun entry =>
+    need (validHostPattern entry.2) (.hostAllowlist entry.1)),
+  need (decide (spec.network.hostAllowlist.length ≤ maxHostAllowlist)) .tooManyHostAllowlist,
   spec.attachments.flatMap Attachment.problems,
   need (distinct (spec.attachments.map (·.name))) .duplicateAttachment,
   need (decide (spec.attachments.length ≤ maxAttachments)) .tooManyAttachments,

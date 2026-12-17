@@ -124,13 +124,52 @@ def withinAllow (parentAllow childAllow : Spec.Allow) : Bool :=
     withinPort parentAllow.port childAllow.port &&
     withinProto parentAllow.proto childAllow.proto
 
+/-- Lowercases ASCII letters in `t`. -/
+def asciiLowerText (t : Text) : Text :=
+  t.map fun c => if 'A' ≤ c && c ≤ 'Z' then Char.ofNat (c.toNat + 32) else c
+
+/-- Whether `host` has suffix `'.' :: suffix` with a non-empty leading label. -/
+def hasDotSuffixText (host suffix : Text) : Bool :=
+  let h := asciiLowerText host
+  let s := '.' :: asciiLowerText suffix
+  decide (s.length < h.length) && h.drop (h.length - s.length) == s
+
+/-- Whether hostname allowlist pattern `parent` subsumes `child`. -/
+def hostPatternCovers (parent child : Text) : Bool :=
+  match parent, child with
+  | '*' :: '.' :: ps, '*' :: '.' :: cs =>
+    asciiLowerText ps == asciiLowerText cs || hasDotSuffixText cs ps
+  | '*' :: '.' :: ps, cs => hasDotSuffixText cs ps
+  | _, '*' :: '.' :: _ => false
+  | ps, cs => asciiLowerText ps == asciiLowerText cs
+
+theorem hostPatternCovers_refl (p : Text) : hostPatternCovers p p = true := by
+  cases p with
+  | nil => rfl
+  | cons a rest =>
+    cases rest with
+    | nil => simp [hostPatternCovers]
+    | cons b tail =>
+      by_cases ha : a = '*'
+      · by_cases hb : b = '.'
+        · subst ha; subst hb; simp [hostPatternCovers]
+        · simp [hostPatternCovers, ha, hb]
+      · simp [hostPatternCovers, ha]
+
+/-- Whether `child` hostname allowlist is monotonically attenuated from `parent`. -/
+def hostAllowlistAttenuated (parent child : List Text) (childAllowEmpty : Bool) : Bool :=
+  parent.isEmpty || childAllowEmpty ||
+    (!child.isEmpty && child.all fun c => parent.any fun p => hostPatternCovers p c)
+
 /-- Whether `childNet` is a valid attenuation of `parentNet`:
-child DNS requires parent DNS, child host port publishing is empty, and every
-child allow rule lies within some parent allow rule. -/
+child DNS requires parent DNS, child host port publishing is empty, every
+child allow rule lies within some parent allow rule, and any parent hostname
+allowlist is preserved or narrowed. -/
 def networkAttenuated (parentNet childNet : Spec.Network) : Bool :=
   (!childNet.dns || parentNet.dns) &&
     childNet.publish.isEmpty &&
-    childNet.allow.all fun cRule => parentNet.allow.any fun pRule => withinAllow pRule cRule
+    childNet.allow.all (fun cRule => parentNet.allow.any fun pRule => withinAllow pRule cRule) &&
+    hostAllowlistAttenuated parentNet.hostAllowlist childNet.hostAllowlist childNet.allow.isEmpty
 
 /-! ## Host authority and child admission -/
 
@@ -183,6 +222,7 @@ def childAttenuated
     decide (childSpec.limits.tasks ≤ parentSpec.limits.tasks) &&
     (!childNesting.buildBroker || parentNesting.buildBroker) &&
     (!childSpec.fuse || parentSpec.fuse) &&
+    (!childSpec.kvm || parentSpec.kvm) &&
     childHostAuthorityFree childSpec &&
     networkAttenuated parentSpec.network childSpec.network &&
     domainAllowed parentDomain childDomain &&
@@ -315,7 +355,7 @@ theorem child_attenuated_depth_strict
       childSpec childNesting childDomain = true) :
     0 < parentNesting.maxDepth ∧ childNesting.maxDepth < parentNesting.maxDepth := by
   simp only [childAttenuated, Bool.and_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hPos, hLt⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hPos, hLt⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := h
   exact ⟨hPos, hLt⟩
 
 /-- A valid chain of nested sandboxes where each step strictly decreases
@@ -423,12 +463,12 @@ theorem child_attenuated_dns_monotonic
     (childDns : childSpec.network.dns = true) :
     parentSpec.network.dns = true := by
   simp only [childAttenuated, networkAttenuated, Bool.and_eq_true, Bool.or_eq_true] at h
-  obtain ⟨⟨⟨_, ⟨⟨hnot | hpar, _⟩, _⟩⟩, _⟩, _⟩ := h
+  obtain ⟨⟨⟨_, ⟨⟨⟨hnot | hpar, _⟩, _⟩, _⟩⟩, _⟩, _⟩ := h
   · simp [childDns] at hnot
   · exact hpar
 
-/-- Resource ceilings, fan-out, sub-pool budgets, `buildBroker`, and `fuse` are
-all monotonic across nested child creation. -/
+/-- Resource ceilings, fan-out, sub-pool budgets, `buildBroker`, `fuse`, and
+`kvm` are all monotonic across nested child creation. -/
 theorem child_attenuated_limits_monotonic
     {parentSpec childSpec : Spec.Spec} {parentNesting childNesting : NestingPolicy}
     {parentDomain childDomain : String} {activeChildren usedDisk : Nat}
@@ -441,10 +481,11 @@ theorem child_attenuated_limits_monotonic
       activeChildren < parentNesting.maxChildren ∧
       childNesting.maxChildren ≤ parentNesting.maxChildren ∧
       (childNesting.buildBroker = true → parentNesting.buildBroker = true) ∧
-      (childSpec.fuse = true → parentSpec.fuse = true) := by
+      (childSpec.fuse = true → parentSpec.fuse = true) ∧
+      (childSpec.kvm = true → parentSpec.kvm = true) := by
   simp only [childAttenuated, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
-  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hAct⟩, hMaxC⟩, hDisk⟩, hMem⟩, hCpu⟩, hTasks⟩, hBroker⟩, hFuse⟩, _⟩, _⟩, _⟩, _⟩ := h
-  refine ⟨hMem, hCpu, hTasks, hDisk, hAct, hMaxC, ?_, ?_⟩
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hAct⟩, hMaxC⟩, hDisk⟩, hMem⟩, hCpu⟩, hTasks⟩, hBroker⟩, hFuse⟩, hKvm⟩, _⟩, _⟩, _⟩, _⟩ := h
+  refine ⟨hMem, hCpu, hTasks, hDisk, hAct, hMaxC, ?_, ?_, ?_⟩
   · intro hb
     rcases hBroker with hnot | hp
     · simp [hb] at hnot
@@ -452,6 +493,10 @@ theorem child_attenuated_limits_monotonic
   · intro hf
     rcases hFuse with hnot | hp
     · simp [hf] at hnot
+    · exact hp
+  · intro hk
+    rcases hKvm with hnot | hp
+    · simp [hk] at hnot
     · exact hp
 
 /-- Global `daemon.sock` remains strictly host-only: any process inside a

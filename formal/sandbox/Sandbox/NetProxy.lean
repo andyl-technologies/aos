@@ -414,7 +414,7 @@ theorem ipv6_disabled_denies_native_v6 {net : Spec.Network}
 /-! ## Monotonic proxy network attenuation & taint rules -/
 
 /-- Strictly offline network (zero DNS, zero allow rules, zero published ports). -/
-def offlineNet : Spec.Network := ⟨false, [], []⟩
+def offlineNet : Spec.Network := ⟨false, [], [], []⟩
 
 /-- Computes the monotonically attenuated [`Spec.Network`] granted to a proxy
 request or FOD worker under `parentNet` and disclosure `domain`. -/
@@ -430,7 +430,7 @@ def attenuateProxyNetwork (parentNet : Spec.Network) (allowNet isEligible : Bool
       | .cidr _ => true
       | .sandbox _ => false
     if filtered.isEmpty then offlineNet
-    else ⟨parentNet.dns, filtered, []⟩
+    else ⟨parentNet.dns, filtered, [], parentNet.hostAllowlist⟩
 
 theorem non_eligible_always_offline (parentNet : Spec.Network) (allowNet : Bool) (dom : String) :
     attenuateProxyNetwork parentNet allowNet false dom = offlineNet := by
@@ -512,16 +512,24 @@ theorem attenuateProxyNetwork_refines_parent (parentNet : Spec.Network)
       (attenuateProxyNetwork parentNet allowNet isEligible dom) = true := by
   unfold attenuateProxyNetwork
   split
-  · simp [offlineNet, Nesting.networkAttenuated]
+  · simp [offlineNet, Nesting.networkAttenuated, Nesting.hostAllowlistAttenuated]
   · dsimp only
     split
-    · simp [offlineNet, Nesting.networkAttenuated]
+    · simp [offlineNet, Nesting.networkAttenuated, Nesting.hostAllowlistAttenuated]
     · simp only [Nesting.networkAttenuated, Bool.and_eq_true, List.isEmpty_nil,
         List.all_eq_true, List.any_eq_true]
-      refine ⟨⟨by cases parentNet.dns <;> rfl, trivial⟩, ?_⟩
-      intro cRule hcMem
-      simp only [List.mem_filter] at hcMem
-      exact ⟨cRule, hcMem.1, withinAllow_refl (hCidrsValid cRule hcMem.1)⟩
+      refine ⟨⟨⟨by cases parentNet.dns <;> rfl, trivial⟩, ?_⟩, ?_⟩
+      · intro cRule hcMem
+        simp only [List.mem_filter] at hcMem
+        exact ⟨cRule, hcMem.1, withinAllow_refl (hCidrsValid cRule hcMem.1)⟩
+      · cases hhl : parentNet.hostAllowlist with
+        | nil => simp [Nesting.hostAllowlistAttenuated]
+        | cons x xs =>
+          simp only [Nesting.hostAllowlistAttenuated, List.isEmpty_cons, Bool.false_or,
+            Bool.not_false, Bool.true_and, List.all_eq_true, List.any_eq_true, Bool.or_eq_true]
+          right
+          intro c hc
+          exact ⟨c, hc, Nesting.hostPatternCovers_refl c⟩
 
 /-! ## Disclosure lattice join -/
 
@@ -660,7 +668,7 @@ def authorizeResolvedAddr (net : Spec.Network) (domain : String)
     (ip : IpAddr) (port : Nat) (allowV6 : Bool) : Bool :=
   let effNet : Spec.Network :=
     if domain == "public" then net
-    else ⟨net.dns, net.allow.filter fun r => match r.target with | .cidr _ => true | _ => false, []⟩
+    else ⟨net.dns, net.allow.filter fun r => match r.target with | .cidr _ => true | _ => false, [], net.hostAllowlist⟩
   isIpAllowed effNet ip port allowV6
 
 /-- Route component used in singleflight deduplication keys.
