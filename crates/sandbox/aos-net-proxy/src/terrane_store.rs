@@ -1006,11 +1006,16 @@ impl TerraneCasBackend for H2UnixTerraneCasBackend {
             if ar.stdout_raw.is_empty() {
                 return Ok(None);
             }
-            let entry: TerraneBlobIndexEntry =
-                serde_json::from_slice(&ar.stdout_raw).map_err(|e| ProxyError::Storage {
-                    message: format!("decode TerraneBlobIndexEntry: {e}"),
-                })?;
-            Ok(Some(entry))
+            match serde_json::from_slice::<TerraneBlobIndexEntry>(&ar.stdout_raw) {
+                Ok(entry) => Ok(Some(entry)),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "corrupt TerraneBlobIndexEntry in L2 ActionCache; treating as cache miss"
+                    );
+                    Ok(None)
+                }
+            }
         })
     }
 
@@ -1273,13 +1278,30 @@ impl FetchBlobStore for TerraneFetchBlobStore {
             };
 
             if entry.size > self.max_blob_bytes {
-                return Err(ProxyError::SizeLimitExceeded {
-                    max_bytes: self.max_blob_bytes,
-                });
+                tracing::warn!(
+                    domain = %domain_owned,
+                    entry_size = entry.size,
+                    max_blob_bytes = self.max_blob_bytes,
+                    "L2 Terrane CAS index entry exceeds max_blob_bytes; treating as cache miss"
+                );
+                return Ok(None);
             }
-            let size_i64 = i64::try_from(entry.size).map_err(|_| ProxyError::Storage {
-                message: format!("invalid blob size {}", entry.size),
-            })?;
+            let Ok(size_i64) = i64::try_from(entry.size) else {
+                tracing::warn!(
+                    domain = %domain_owned,
+                    entry_size = entry.size,
+                    "L2 Terrane CAS index entry has invalid size; treating as cache miss"
+                );
+                return Ok(None);
+            };
+            if entry.sha256.len() != 64 || !entry.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                tracing::warn!(
+                    domain = %domain_owned,
+                    sha256 = %entry.sha256,
+                    "L2 Terrane CAS index entry has corrupt sha256; treating as cache miss"
+                );
+                return Ok(None);
+            }
 
             // Stream L2 CAS directly into a local staging file while hashing
             // SHA-256, SHA-512, and BLAKE3 on the fly (zero full-blob RAM copy).
@@ -1298,6 +1320,16 @@ impl FetchBlobStore for TerraneFetchBlobStore {
                 Ok(Some(h)) => h,
                 Ok(None) => {
                     let _ = writer.abort().await;
+                    return Ok(None);
+                }
+                Err(ProxyError::SizeLimitExceeded { .. }) => {
+                    let _ = writer.abort().await;
+                    tracing::warn!(
+                        domain = %domain_owned,
+                        sha256 = %entry.sha256,
+                        expected_size = entry.size,
+                        "L2 Terrane CAS blob exceeded index size; treating as untrusted cache miss"
+                    );
                     return Ok(None);
                 }
                 Err(err) => {
@@ -1325,16 +1357,17 @@ impl FetchBlobStore for TerraneFetchBlobStore {
                 || hex::encode(hashes.sha256) != entry.sha256
             {
                 let _ = writer.abort().await;
-                let actual_hex = match expected_owned {
-                    FetchDigest::Sha256(_) => hex::encode(hashes.sha256),
-                    FetchDigest::Sha512(_) => hex::encode(hashes.sha512),
-                    FetchDigest::Blake3(_) => hex::encode(hashes.blake3),
-                };
-                return Err(ProxyError::HashMismatch {
-                    alg: expected_owned.alg().as_str().to_string(),
-                    expected: expected_owned.to_hex(),
-                    actual: Some(actual_hex),
-                });
+                tracing::warn!(
+                    domain = %domain_owned,
+                    alg = expected_owned.alg().as_str(),
+                    expected = %expected_owned.to_hex(),
+                    entry_sha256 = %entry.sha256,
+                    actual_sha256 = %hex::encode(hashes.sha256),
+                    expected_size = entry.size,
+                    actual_size = hashes.size,
+                    "L2 Terrane CAS entry failed hash/size verification; treating as untrusted cache miss"
+                );
+                return Ok(None);
             }
 
             let materialized = writer

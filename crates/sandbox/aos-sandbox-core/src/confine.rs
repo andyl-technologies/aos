@@ -1,8 +1,11 @@
 //! Fixed sandbox confinement profile.
 //!
-//! Mirrors `Sandbox.Confine`. Every sandbox runs with the same fixed
-//! capabilities, denied system calls, address families, PID 1 seccomp rules,
-//! and host/guest sysctls; a spec may optionally grant only `/dev/fuse`.
+//! Mirrors `Sandbox.Confine`. Standard (`InitMode::Systemd`) and direct-PID-1
+//! ephemeral (`InitMode::Ephemeral`) sandboxes run under fixed capability,
+//! syscall, address-family, PID 1 seccomp, and sysctl profiles; a spec may
+//! optionally grant only `/dev/fuse`.
+
+use crate::spec::InitMode;
 
 /// Default bounding set given by `systemd-nspawn` 261 without private networking.
 pub const NSPAWN_CAPS: [&str; 26] = [
@@ -34,7 +37,7 @@ pub const NSPAWN_CAPS: [&str; 26] = [
     "CAP_SYS_TTY_CONFIG",
 ];
 
-/// Capabilities dropped via `--drop-capability=`.
+/// Capabilities dropped via `--drop-capability=` in standard (`systemd`) mode.
 pub const DROPPED_CAPS: [&str; 8] = [
     "CAP_AUDIT_CONTROL",
     "CAP_AUDIT_WRITE",
@@ -45,6 +48,33 @@ pub const DROPPED_CAPS: [&str; 8] = [
     "CAP_LINUX_IMMUTABLE",
     "CAP_SYS_TTY_CONFIG",
 ];
+
+/// Capabilities dropped via `--drop-capability=` for direct-PID-1 ephemeral
+/// build workers (`InitMode::Ephemeral`).
+pub const EPHEMERAL_DROPPED_CAPS: [&str; 13] = [
+    "CAP_AUDIT_CONTROL",
+    "CAP_AUDIT_WRITE",
+    "CAP_SYS_BOOT",
+    "CAP_MKNOD",
+    "CAP_NET_RAW",
+    "CAP_NET_BROADCAST",
+    "CAP_LINUX_IMMUTABLE",
+    "CAP_SYS_TTY_CONFIG",
+    "CAP_SYS_ADMIN",
+    "CAP_SYS_PTRACE",
+    "CAP_SYS_RESOURCE",
+    "CAP_SETFCAP",
+    "CAP_SYS_CHROOT",
+];
+
+/// Returns the capability drop list for `mode`.
+#[must_use]
+pub const fn dropped_caps_for(mode: InitMode) -> &'static [&'static str] {
+    match mode {
+        InitMode::Systemd => &DROPPED_CAPS,
+        InitMode::Ephemeral => &EPHEMERAL_DROPPED_CAPS,
+    }
+}
 
 /// Capabilities forbidden from every sandbox bounding set.
 pub const FORBIDDEN_CAPS: [&str; 18] = [
@@ -68,7 +98,8 @@ pub const FORBIDDEN_CAPS: [&str; 18] = [
     "CAP_SYS_PACCT",
 ];
 
-/// System calls removed from nspawn's allow list (`--system-call-filter=~...`).
+/// System calls removed from nspawn's allow list (`--system-call-filter=~...`)
+/// in standard (`systemd`) mode.
 pub const DENIED_SYSCALLS: [&str; 7] = [
     "io_uring_setup",
     "io_uring_enter",
@@ -79,8 +110,53 @@ pub const DENIED_SYSCALLS: [&str; 7] = [
     "request_key",
 ];
 
-/// Socket address families allowed inside sandboxes (`--restrict-address-families=`).
+/// System calls removed from nspawn's allow list for direct-PID-1 ephemeral
+/// build workers (`InitMode::Ephemeral`).
+pub const EPHEMERAL_DENIED_SYSCALLS: [&str; 17] = [
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
+    "userfaultfd",
+    "add_key",
+    "keyctl",
+    "request_key",
+    "unshare",
+    "setns",
+    "bpf",
+    "perf_event_open",
+    "ptrace",
+    "mount",
+    "fsopen",
+    "fsmount",
+    "move_mount",
+    "open_tree",
+];
+
+/// Returns the denied system call list for `mode`.
+#[must_use]
+pub const fn denied_syscalls_for(mode: InitMode) -> &'static [&'static str] {
+    match mode {
+        InitMode::Systemd => &DENIED_SYSCALLS,
+        InitMode::Ephemeral => &EPHEMERAL_DENIED_SYSCALLS,
+    }
+}
+
+/// Socket address families allowed inside standard sandboxes
+/// (`--restrict-address-families=`).
 pub const FAMILIES: [&str; 4] = ["AF_UNIX", "AF_INET", "AF_INET6", "AF_NETLINK"];
+
+/// Socket address families allowed inside ephemeral build workers (blocks all
+/// `AF_NETLINK` families).
+pub const EPHEMERAL_FAMILIES: [&str; 3] = ["AF_UNIX", "AF_INET", "AF_INET6"];
+
+/// Returns the allowed socket address families for `mode`.
+#[must_use]
+pub const fn families_for(mode: InitMode) -> &'static [&'static str] {
+    match mode {
+        InitMode::Systemd => &FAMILIES,
+        InitMode::Ephemeral => &EPHEMERAL_FAMILIES,
+    }
+}
 
 /// Seccomp rule installed by `aos-sbx-init` before reading any payload data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -178,8 +254,43 @@ mod tests {
     #[test]
     fn confinement_profile_is_consistent() {
         assert!(DROPPED_CAPS.iter().all(|cap| NSPAWN_CAPS.contains(cap)));
+        assert!(
+            EPHEMERAL_DROPPED_CAPS
+                .iter()
+                .all(|cap| NSPAWN_CAPS.contains(cap))
+        );
         let kept = kept_caps();
         assert_eq!(kept.len(), 18);
         assert!(FORBIDDEN_CAPS.iter().all(|cap| !kept.contains(cap)));
+
+        let ephemeral_kept: Vec<&str> = NSPAWN_CAPS
+            .into_iter()
+            .filter(|cap| !EPHEMERAL_DROPPED_CAPS.contains(cap))
+            .collect();
+        assert_eq!(ephemeral_kept.len(), 13);
+        for dropped in [
+            "CAP_SYS_ADMIN",
+            "CAP_SYS_PTRACE",
+            "CAP_SYS_RESOURCE",
+            "CAP_SETFCAP",
+            "CAP_SYS_CHROOT",
+        ] {
+            assert!(!ephemeral_kept.contains(&dropped));
+        }
+        assert!(!EPHEMERAL_FAMILIES.contains(&"AF_NETLINK"));
+        for sc in [
+            "unshare",
+            "setns",
+            "bpf",
+            "perf_event_open",
+            "ptrace",
+            "mount",
+            "fsopen",
+            "fsmount",
+            "move_mount",
+            "open_tree",
+        ] {
+            assert!(EPHEMERAL_DENIED_SYSCALLS.contains(&sc));
+        }
     }
 }

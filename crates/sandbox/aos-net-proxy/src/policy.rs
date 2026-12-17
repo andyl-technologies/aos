@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use aos_sandbox_core::addr::Cidr;
-use aos_sandbox_core::net_proxy::{is_ipv4_always_forbidden, is_ipv6_always_forbidden};
+use aos_sandbox_core::net_proxy::{is_ipv4_forbidden_for_private_mirror, is_ipv6_always_forbidden};
 use aos_sandbox_core::spec::{Allow, Network, Proto, Target, valid_terrane_domain};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -38,6 +38,11 @@ pub const DEFAULT_SANDBOX_SUBNET: Cidr = Cidr {
     base: 0x0ac8_0000,
     bits: 16,
 };
+
+/// Default DNS suffixes denied for guest-supplied `CONNECT` and fetch URLs
+/// (for example cloud VPC metadata and private service names like
+/// `metadata.google.internal`). Host-pinned [`MirrorEndpoint`]s are exempt.
+pub const DEFAULT_DENIED_HOST_SUFFIXES: [&str; 1] = [".internal"];
 
 const PROC_LOCAL_IP_REFRESH_TTL: Duration = Duration::from_secs(2);
 
@@ -130,6 +135,41 @@ impl MirrorEndpoint {
         let host = parsed.host_str()?;
         let port = parsed.port_or_known_default()?;
         Some(format_origin(parsed.scheme(), host, port))
+    }
+
+    /// Returns `true` only when `target_url` shares this mirror's exact origin
+    /// AND its normalized path stays beneath this mirror's configured base path
+    /// prefix (preventing same-origin redirects outside the CAS path from
+    /// receiving [`super::traits::MirrorAuthProvider`] credentials).
+    #[must_use]
+    pub fn url_within_base_path(&self, target_url: &str) -> bool {
+        let Ok(base) = Url::parse(&self.base_url) else {
+            return false;
+        };
+        let Ok(target) = Url::parse(target_url) else {
+            return false;
+        };
+        let (Some(b_host), Some(b_port)) = (base.host_str(), base.port_or_known_default()) else {
+            return false;
+        };
+        let (Some(t_host), Some(t_port)) = (target.host_str(), target.port_or_known_default())
+        else {
+            return false;
+        };
+        if format_origin(base.scheme(), b_host, b_port)
+            != format_origin(target.scheme(), t_host, t_port)
+        {
+            return false;
+        }
+        let base_path = base.path().trim_end_matches('/');
+        let target_path = target.path();
+        if base_path.is_empty() {
+            return target_path.starts_with('/');
+        }
+        target_path == base_path
+            || target_path
+                .strip_prefix(base_path)
+                .is_some_and(|rest| rest.starts_with('/'))
     }
 }
 
@@ -725,13 +765,15 @@ struct CachedProcLocalIps {
 
 /// Default [`EgressAuthorizer`] implementing the Lean-verified rules in
 /// [`aos_sandbox_core::net_proxy`] plus host-side defense-in-depth against
-/// sandbox-subnet and local-interface SSRF.
+/// sandbox-subnet, cloud-VPC, local-interface, and denied-suffix SSRF.
 #[derive(Debug)]
 pub struct SandboxNetworkAuthorizer {
     sandbox_subnet: Option<Cidr>,
     static_local_ips: BTreeSet<IpAddr>,
     refresh_proc_local_ips: bool,
     proc_cache: Mutex<Option<CachedProcLocalIps>>,
+    denied_cidrs: Vec<Cidr>,
+    denied_host_suffixes: Vec<String>,
     #[cfg(test)]
     allow_loopback_for_tests: bool,
 }
@@ -742,9 +784,26 @@ impl Default for SandboxNetworkAuthorizer {
     }
 }
 
+fn default_denied_host_suffixes() -> Vec<String> {
+    DEFAULT_DENIED_HOST_SUFFIXES
+        .iter()
+        .map(|s| normalize_denied_suffix(s))
+        .collect()
+}
+
+fn normalize_denied_suffix(raw: &str) -> String {
+    let lower = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if lower.starts_with('.') {
+        lower
+    } else {
+        format!(".{lower}")
+    }
+}
+
 impl SandboxNetworkAuthorizer {
     /// Creates a deterministic [`SandboxNetworkAuthorizer`] blocking the default
-    /// sandbox subnet (`10.200.0.0/16`) without probing live host interfaces.
+    /// sandbox subnet (`10.200.0.0/16`) and default denied host suffixes
+    /// ([`DEFAULT_DENIED_HOST_SUFFIXES`]) without probing live host interfaces.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -752,16 +811,18 @@ impl SandboxNetworkAuthorizer {
             static_local_ips: BTreeSet::new(),
             refresh_proc_local_ips: false,
             proc_cache: Mutex::new(None),
+            denied_cidrs: Vec::new(),
+            denied_host_suffixes: default_denied_host_suffixes(),
             #[cfg(test)]
             allow_loopback_for_tests: false,
         }
     }
 
     /// Creates a production [`SandboxNetworkAuthorizer`] blocking `sandbox_subnet`
-    /// (defaulting to [`DEFAULT_SANDBOX_SUBNET`]) and every local host interface
-    /// IP collected at startup via `getifaddrs(3)` (when permitted) plus
-    /// `/proc/net/fib_trie` and `/proc/net/if_inet6` (refreshed periodically
-    /// without invoking netlink/bind syscalls under seccomp).
+    /// (defaulting to [`DEFAULT_SANDBOX_SUBNET`]), [`DEFAULT_DENIED_HOST_SUFFIXES`],
+    /// and every local host interface IP collected at startup via `getifaddrs(3)`
+    /// (when permitted) plus `/proc/net/fib_trie` and `/proc/net/if_inet6`
+    /// (refreshed periodically without invoking netlink/bind syscalls under seccomp).
     #[must_use]
     pub fn from_host(sandbox_subnet: Option<Cidr>) -> Self {
         let initial_ips = collect_local_interface_ips();
@@ -773,6 +834,8 @@ impl SandboxNetworkAuthorizer {
                 refreshed_at: Instant::now(),
                 ips: initial_ips,
             })),
+            denied_cidrs: Vec::new(),
+            denied_host_suffixes: default_denied_host_suffixes(),
             #[cfg(test)]
             allow_loopback_for_tests: false,
         }
@@ -792,9 +855,36 @@ impl SandboxNetworkAuthorizer {
             static_local_ips,
             refresh_proc_local_ips: false,
             proc_cache: Mutex::new(None),
+            denied_cidrs: Vec::new(),
+            denied_host_suffixes: default_denied_host_suffixes(),
             #[cfg(test)]
             allow_loopback_for_tests: false,
         }
+    }
+
+    /// Configures additional operator-specified IPv4 CIDRs that are
+    /// unconditionally denied for every outbound connection.
+    #[must_use]
+    pub fn with_denied_cidrs(mut self, cidrs: impl IntoIterator<Item = Cidr>) -> Self {
+        self.denied_cidrs = cidrs.into_iter().collect();
+        self
+    }
+
+    /// Configures operator-specified DNS hostname suffixes (for example
+    /// `".internal"`, `".corp.local"`) denied for guest-supplied `CONNECT` and
+    /// arbitrary URL fetches.
+    #[must_use]
+    pub fn with_denied_host_suffixes<I, S>(mut self, suffixes: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.denied_host_suffixes = suffixes
+            .into_iter()
+            .map(|s| normalize_denied_suffix(s.as_ref()))
+            .filter(|s| s.len() > 1)
+            .collect();
+        self
     }
 
     /// Test-only escape hatch permitting loopback addresses for local mock
@@ -804,6 +894,24 @@ impl SandboxNetworkAuthorizer {
     pub const fn with_allow_loopback_for_tests(mut self, allow: bool) -> Self {
         self.allow_loopback_for_tests = allow;
         self
+    }
+
+    fn is_in_denied_cidr(&self, ip: IpAddr) -> bool {
+        matches!(
+            canonical_ip(ip),
+            IpAddr::V4(v4) if self.denied_cidrs.iter().any(|c| c.contains(u32::from(v4)))
+        )
+    }
+
+    fn is_denied_host_suffix(&self, host: &str) -> bool {
+        let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        self.denied_host_suffixes.iter().any(|suffix| {
+            let bare = suffix.trim_start_matches('.');
+            lower == bare || lower.ends_with(suffix)
+        })
     }
 
     fn is_in_sandbox_subnet(&self, ip: IpAddr) -> bool {
@@ -953,6 +1061,11 @@ impl EgressAuthorizer for SandboxNetworkAuthorizer {
         observed_sni: Option<&str>,
     ) -> Result<(), ProxyError> {
         validate_domain(&policy.disclosure_domain)?;
+        if !is_ip_literal && self.is_denied_host_suffix(host) {
+            return Err(ProxyError::PolicyDenied {
+                reason: format!("CONNECT host `{host}` matches a denied internal host suffix"),
+            });
+        }
         if matches!(mode, FetchEgressMode::CacheOnly) {
             return Err(ProxyError::PolicyDenied {
                 reason: format!(
@@ -988,6 +1101,14 @@ impl EgressAuthorizer for SandboxNetworkAuthorizer {
         target: &ParsedTarget,
     ) -> Result<(), ProxyError> {
         validate_domain(&ctx.disclosure_domain)?;
+        if target.literal_ip.is_none() && self.is_denied_host_suffix(&target.host) {
+            return Err(ProxyError::PolicyDenied {
+                reason: format!(
+                    "URL host `{}` matches a denied internal host suffix",
+                    target.host
+                ),
+            });
+        }
         if core_authorize_arbitrary_url(
             mode.kind(),
             ctx.allow_fetch_network,
@@ -1015,14 +1136,22 @@ impl EgressAuthorizer for SandboxNetworkAuthorizer {
     ) -> Result<(), ProxyError> {
         let canon = canonical_ip(addr.ip());
 
-        // Unconditionally block the sandbox subnet and local host interface IPs
-        // even when covered by an explicit `Target::Cidr` or `allow_private_ip`
-        // mirror (unless explicitly overridden in a unit test for loopback).
+        // Unconditionally block the sandbox subnet, operator-denied CIDRs, and
+        // local host interface IPs even when covered by an explicit
+        // `Target::Cidr` or `allow_private_ip` mirror (unless explicitly
+        // overridden in a unit test for loopback).
         if !self.loopback_allowed_for_test(canon) {
             if self.is_in_sandbox_subnet(canon) {
                 return Err(ProxyError::PolicyDenied {
                     reason: format!(
                         "resolved address `{addr}` lies inside the forbidden sandbox subnet"
+                    ),
+                });
+            }
+            if self.is_in_denied_cidr(canon) {
+                return Err(ProxyError::PolicyDenied {
+                    reason: format!(
+                        "resolved address `{addr}` lies inside an operator-denied CIDR"
                     ),
                 });
             }
@@ -1042,7 +1171,7 @@ impl EgressAuthorizer for SandboxNetworkAuthorizer {
                 }
                 match canon {
                     IpAddr::V4(v4) => {
-                        if is_ipv4_always_forbidden(v4) {
+                        if is_ipv4_forbidden_for_private_mirror(v4) {
                             return Err(ProxyError::PolicyDenied {
                                 reason: format!(
                                     "mirror resolved to unconditionally forbidden IPv4 `{addr}`"

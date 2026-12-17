@@ -11,7 +11,7 @@
 //! - `build.bazel.remote.asset.v1.Fetch/FetchBlob` (fail-closed without `checksum.sri`)
 
 use std::collections::BTreeMap;
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -27,6 +27,7 @@ use terrane_surfaces::reapi::{BlobDigest, DigestAlg};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, Semaphore, watch};
 
+use crate::nix_wire::DEFAULT_MAX_CONCURRENT_FETCHES;
 use crate::reapi_exec::{ActionRunner, OperationState, ReapiAction, ReapiExecutionBroker};
 use crate::scope::{BoundedMap, BuildScope, UidRange};
 
@@ -59,6 +60,12 @@ const MAX_INPUT_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum cumulative response payload bytes returned by `BatchReadBlobs` (`64 MiB`).
 const MAX_BATCH_READ_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum digests permitted in a single `BatchReadBlobsRequest`.
+pub const MAX_BATCH_READ_DIGESTS: usize = 256;
+
+/// Streaming chunk size used when hashing `fetch.sock` FDs (`256 KiB`).
+const FETCH_FD_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+
 /// Maximum concurrent client connections accepted on `reapi.sock`.
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
@@ -82,6 +89,8 @@ pub struct ReapiGrpcState {
     pub upstream: Arc<dyn ReapiUpstreamClient>,
     /// Optional `aos-net-proxy` client backing `build.bazel.remote.asset.v1.Fetch/FetchBlob`.
     pub fetch_proxy: Option<Arc<dyn FetchProxyClient>>,
+    /// Concurrency limiter bounding live `RemoteAsset/FetchBlob` requests.
+    pub fetch_semaphore: Arc<Semaphore>,
     /// Static parent sandbox [`Network`] policy (overridden dynamically when
     /// `network_policy_path` is configured).
     pub parent_network: Network,
@@ -113,11 +122,39 @@ impl ReapiGrpcState {
             base_image,
             runner,
         ));
+        Self::from_exec_broker(scope, exec_broker, upstream)
+    }
+
+    /// Constructs a [`ReapiGrpcState`] sharing an explicit `build_semaphore`
+    /// with other broker surfaces (such as [`crate::nix_wire::NixWorkerState`]).
+    #[must_use]
+    pub fn with_shared_build_semaphore(
+        scope: Arc<RwLock<BuildScope>>,
+        base_image: String,
+        runner: Arc<dyn ActionRunner>,
+        upstream: Arc<dyn ReapiUpstreamClient>,
+        build_semaphore: Arc<Semaphore>,
+    ) -> Self {
+        let exec_broker = Arc::new(ReapiExecutionBroker::with_build_semaphore(
+            Arc::clone(&scope),
+            base_image,
+            runner,
+            build_semaphore,
+        ));
+        Self::from_exec_broker(scope, exec_broker, upstream)
+    }
+
+    fn from_exec_broker(
+        scope: Arc<RwLock<BuildScope>>,
+        exec_broker: Arc<ReapiExecutionBroker>,
+        upstream: Arc<dyn ReapiUpstreamClient>,
+    ) -> Self {
         Self {
             scope,
             exec_broker,
             upstream,
             fetch_proxy: None,
+            fetch_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_FETCHES)),
             parent_network: offline_network(),
             network_policy_path: None,
             allowed_uid_range: None,
@@ -134,6 +171,14 @@ impl ReapiGrpcState {
     #[must_use]
     pub fn with_fetch_proxy(mut self, proxy: Arc<dyn FetchProxyClient>) -> Self {
         self.fetch_proxy = Some(proxy);
+        self
+    }
+
+    /// Replaces the live upstream fetch concurrency semaphore with a shared
+    /// [`Arc<Semaphore>`].
+    #[must_use]
+    pub fn with_fetch_semaphore(mut self, semaphore: Arc<Semaphore>) -> Self {
+        self.fetch_semaphore = semaphore;
         self
     }
 
@@ -484,8 +529,19 @@ async fn handle_batch_read_blobs(
         );
         return;
     };
+    if req.digests.len() > MAX_BATCH_READ_DIGESTS {
+        send_grpc_error(
+            respond,
+            GRPC_INVALID_ARGUMENT,
+            &format!(
+                "BatchReadBlobsRequest contains {} digests, exceeding maximum of {MAX_BATCH_READ_DIGESTS}",
+                req.digests.len()
+            ),
+        );
+        return;
+    }
     let dom = state.authoritative_domain().await;
-    let mut responses = Vec::with_capacity(req.digests.len().min(1024));
+    let mut responses = Vec::with_capacity(req.digests.len());
     let mut total_declared_bytes = 0usize;
     let mut total_response_bytes = 0usize;
     for digest in req.digests {
@@ -1159,6 +1215,11 @@ async fn handle_fetch_blob(
         allow_fetch_network: effective_allow_fod,
     };
 
+    let Ok(_fetch_permit) = state.fetch_semaphore.acquire().await else {
+        send_grpc_error(respond, GRPC_INTERNAL, "fetch semaphore closed");
+        return;
+    };
+
     let reply = match proxy
         .fetch_fd(
             &ctx,
@@ -1175,16 +1236,47 @@ async fn handle_fetch_blob(
             return;
         }
     };
+    drop(_fetch_permit);
 
-    let raw_bytes = match tokio::task::spawn_blocking(move || {
+    // Stream the fetched FD in fixed-size 256 KiB chunks to compute its exact
+    // SHA-256 digest without buffering the entire payload in RAM, then rewind
+    // and stream directly into upstream CAS via `put_blob_from_fd`.
+    let reply_size = reply.size;
+    let (file, cas_digest) = match tokio::task::spawn_blocking(move || {
         let mut file = std::fs::File::from(reply.fd);
-        let mut buf = Vec::with_capacity(usize::try_from(reply.size).unwrap_or(0));
-        file.read_to_end(&mut buf)?;
-        Ok::<Vec<u8>, std::io::Error>(buf)
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; FETCH_FD_STREAM_CHUNK_BYTES];
+        let mut total = 0u64;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > reply_size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("fetched FD exceeded declared size {reply_size}"),
+                ));
+            }
+            hasher.update(&buf[..n]);
+        }
+        if total != reply_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("fetched FD size mismatch: expected {reply_size}, read {total}"),
+            ));
+        }
+        file.seek(SeekFrom::Start(0))?;
+        let digest = ProtoDigest {
+            hash: hex::encode(hasher.finalize()),
+            size_bytes: i64::try_from(total).unwrap_or(i64::MAX),
+        };
+        Ok::<(std::fs::File, ProtoDigest), std::io::Error>((file, digest))
     })
     .await
     {
-        Ok(Ok(bytes)) => bytes,
+        Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             send_grpc_error(respond, GRPC_INTERNAL, &format!("read fetched FD: {e}"));
             return;
@@ -1195,10 +1287,9 @@ async fn handle_fetch_blob(
         }
     };
 
-    let cas_digest = sha256_proto_digest(&raw_bytes);
     if let Err(err) = state
         .upstream
-        .put_blob(&domain, cas_digest.clone(), Bytes::from(raw_bytes))
+        .put_blob_from_fd(&domain, cas_digest.clone(), file)
         .await
     {
         send_upstream_err(respond, err);

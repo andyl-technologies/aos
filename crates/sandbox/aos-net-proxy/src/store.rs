@@ -31,6 +31,41 @@ use super::traits::{
 
 /// Default disk cache budget for [`DiskFetchBlobStore`] (`2 GiB`).
 pub const DEFAULT_DISK_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Default total in-flight `.staging/` byte budget across concurrent downloads (`2 GiB`).
+pub const DEFAULT_MAX_STAGING_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Atomically reserves `delta` bytes against `counter` up to `limit`, returning
+/// [`ProxyError::SizeLimitExceeded`] if the aggregate in-flight budget would be
+/// exceeded.
+pub(crate) fn try_charge_atomic_bytes(
+    counter: &AtomicU64,
+    limit: u64,
+    delta: u64,
+) -> Result<(), ProxyError> {
+    if delta == 0 {
+        return Ok(());
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_add(delta);
+        if next > limit {
+            return Err(ProxyError::SizeLimitExceeded { max_bytes: limit });
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return Ok(()),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Releases `delta` bytes previously reserved via [`try_charge_atomic_bytes`].
+pub(crate) fn release_atomic_bytes(counter: &AtomicU64, delta: u64) {
+    if delta > 0 {
+        let _ = counter.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(delta))
+        });
+    }
+}
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -220,12 +255,15 @@ impl CacheIndex {
 }
 
 /// Production disk-backed [`FetchBlobStore`] streaming chunks to staging files
-/// with bounded total storage, restart durability across all three hash
-/// algorithms, lock-held FD opening, and strict per-domain partitioning.
+/// with bounded total storage, bounded in-flight `.staging/` disk growth,
+/// restart durability across all three hash algorithms, lock-held FD opening,
+/// and strict per-domain partitioning.
 #[derive(Debug, Clone)]
 pub struct DiskFetchBlobStore {
     root_dir: PathBuf,
     max_total_bytes: u64,
+    max_staging_bytes: u64,
+    in_flight_staging_bytes: Arc<AtomicU64>,
     index: Arc<Mutex<CacheIndex>>,
 }
 
@@ -258,8 +296,24 @@ impl DiskFetchBlobStore {
         Ok(Self {
             root_dir,
             max_total_bytes,
+            max_staging_bytes: max_total_bytes.max(DEFAULT_MAX_STAGING_BYTES),
+            in_flight_staging_bytes: Arc::new(AtomicU64::new(0)),
             index: Arc::new(Mutex::new(index)),
         })
+    }
+
+    /// Configures the aggregate byte budget for all concurrent in-flight files
+    /// in `.staging/`.
+    #[must_use]
+    pub const fn with_max_staging_bytes(mut self, max_staging_bytes: u64) -> Self {
+        self.max_staging_bytes = max_staging_bytes;
+        self
+    }
+
+    /// Returns the aggregate in-flight `.staging/` bytes currently reserved.
+    #[must_use]
+    pub fn in_flight_staging_bytes(&self) -> u64 {
+        self.in_flight_staging_bytes.load(Ordering::Acquire)
     }
 
     fn scan_existing_domains(
@@ -471,25 +525,41 @@ struct DiskBlobWriter {
     tmp_path: PathBuf,
     file: Option<File>,
     written: u64,
+    charged: u64,
     max_bytes: u64,
+}
+
+impl DiskBlobWriter {
+    fn release_charge(&mut self) {
+        let amount = std::mem::take(&mut self.charged);
+        release_atomic_bytes(&self.store.in_flight_staging_bytes, amount);
+    }
 }
 
 impl Drop for DiskBlobWriter {
     fn drop(&mut self) {
         self.file.take();
         let _ = fs::remove_file(&self.tmp_path);
+        self.release_charge();
     }
 }
 
 impl FetchBlobWriter for DiskBlobWriter {
     fn write_chunk<'a>(&'a mut self, chunk: &'a [u8]) -> BoxFuture<'a, Result<(), ProxyError>> {
         Box::pin(async move {
-            let next_len = self.written.saturating_add(chunk.len() as u64);
+            let delta = chunk.len() as u64;
+            let next_len = self.written.saturating_add(delta);
             if next_len > self.max_bytes {
                 return Err(ProxyError::SizeLimitExceeded {
                     max_bytes: self.max_bytes,
                 });
             }
+            try_charge_atomic_bytes(
+                &self.store.in_flight_staging_bytes,
+                self.store.max_staging_bytes,
+                delta,
+            )?;
+            self.charged = self.charged.saturating_add(delta);
             let Some(file) = self.file.as_mut() else {
                 return Err(ProxyError::Storage {
                     message: "blob writer already closed".to_string(),
@@ -606,6 +676,7 @@ impl FetchBlobWriter for DiskBlobWriter {
             for old in evicted {
                 let _ = fs::remove_file(old);
             }
+            self.release_charge();
 
             Ok(blob)
         })
@@ -615,6 +686,7 @@ impl FetchBlobWriter for DiskBlobWriter {
         Box::pin(async move {
             self.file.take();
             let _ = fs::remove_file(&self.tmp_path);
+            self.release_charge();
             Ok(())
         })
     }
@@ -666,6 +738,7 @@ impl FetchBlobStore for DiskFetchBlobStore {
                 tmp_path,
                 file: Some(file),
                 written: 0,
+                charged: 0,
                 max_bytes,
             });
             Ok(writer)

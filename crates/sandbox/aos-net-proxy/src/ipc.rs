@@ -24,7 +24,7 @@ use std::time::Duration;
 use aos_sandbox_core::spec::Network;
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use super::fetch::{DEFAULT_MAX_TRANSFER_DURATION, FetchProxy};
 use super::policy::{FetchRequestContext, validate_domain};
@@ -40,6 +40,9 @@ pub const MAX_FETCH_IPC_FRAME_BYTES: usize = 256 * 1024;
 /// Default server-side `SO_RCVTIMEO` / `SO_SNDTIMEO` on `fetch.sock` (`30 s`).
 pub const DEFAULT_FETCH_IPC_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum concurrent client connections accepted on `fetch.sock`.
+pub const MAX_CONCURRENT_FETCH_IPC_CONNECTIONS: usize = 64;
+
 /// Number of `RawFd` slots allocated in the `recvmsg` control buffer so excess
 /// descriptors sent by a misbehaving peer are received, wrapped, and closed cleanly.
 const MAX_CMSG_FDS: usize = 8;
@@ -54,9 +57,24 @@ pub async fn serve_fetch_socket(
     peer_auth: Arc<dyn PeerAuthenticator>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), ProxyError> {
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FETCH_IPC_CONNECTIONS));
     loop {
+        let permit = tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            acquired = conn_sem.clone().acquire_owned() => match acquired {
+                Ok(p) => p,
+                Err(_) => break,
+            }
+        };
+
         tokio::select! {
             changed = shutdown_rx.changed() => {
+                drop(permit);
                 if changed.is_err() || *shutdown_rx.borrow() {
                     break;
                 }
@@ -68,6 +86,7 @@ pub async fn serve_fetch_socket(
                 let proxy = Arc::clone(&proxy);
                 let auth = Arc::clone(&peer_auth);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_fetch_conn(stream, proxy, auth).await;
                 });
             }
