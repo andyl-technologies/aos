@@ -32,6 +32,8 @@ pub struct BindingSearchChoice {
 pub enum BindingSearchCandidateSemantics {
     /// False/true effect outcome candidates, in that order.
     Outcome,
+    /// Consecutive-fire burst-length candidates (`0` = skip, `k > 0` = burst of length `k`).
+    Burst(Vec<u64>),
     /// Stable identities for typed state-transition candidates.
     Transition(Vec<ContentHash>),
     /// Stable identities for candidates of one typed effect parameter.
@@ -52,6 +54,10 @@ impl BindingSearchCandidateSemantics {
             Self::Outcome if candidate_index < 2 => {
                 Some(BindingSearchCandidate::Outcome(candidate_index == 1))
             }
+            Self::Burst(lengths) => lengths
+                .get(index)
+                .copied()
+                .map(BindingSearchCandidate::Burst),
             Self::Transition(candidates) => candidates
                 .get(index)
                 .copied()
@@ -75,6 +81,12 @@ impl BindingSearchCandidateSemantics {
     fn is_valid_for_count(&self, candidate_count: u32) -> bool {
         match self {
             Self::Outcome => candidate_count == 2,
+            Self::Burst(lengths) => {
+                usize::try_from(candidate_count).ok() == Some(lengths.len())
+                    && lengths.first() == Some(&0)
+                    && lengths.len() >= 2
+                    && lengths.windows(2).all(|pair| pair[0] < pair[1])
+            }
             Self::Transition(candidates) | Self::Parameter { candidates, .. } => {
                 usize::try_from(candidate_count).ok() == Some(candidates.len())
                     && !candidates.is_empty()
@@ -90,6 +102,8 @@ impl BindingSearchCandidateSemantics {
 pub enum BindingSearchCandidate {
     /// Whether the typed effect applies.
     Outcome(bool),
+    /// Consecutive-fire burst length (`0` = skip, `k > 0` = burst of `k` fires).
+    Burst(u64),
     /// Stable identity of the selected state transition.
     Transition(ContentHash),
     /// Stable identity of the selected value for one typed effect parameter.
@@ -105,6 +119,7 @@ impl BindingSearchCandidate {
     fn tag(self) -> String {
         match self {
             Self::Outcome(value) => format!("outcome/{value}"),
+            Self::Burst(length) => format!("burst/{length}"),
             Self::Transition(identity) => format!("transition/{}", identity.to_hex()),
             Self::Parameter {
                 parameter,
@@ -236,6 +251,9 @@ fn parse_typed_search_candidate(candidate: &str) -> Option<BindingSearchCandidat
             Some(BindingSearchCandidate::Outcome(false))
         }
         (Some("outcome"), Some("true"), None, None) => Some(BindingSearchCandidate::Outcome(true)),
+        (Some("burst"), Some(length), None, None) => {
+            parse_canonical_burst_length(length).map(BindingSearchCandidate::Burst)
+        }
         (Some("transition"), Some(identity), None, None) => {
             parse_search_content_hash(identity).map(BindingSearchCandidate::Transition)
         }
@@ -252,6 +270,12 @@ fn parse_typed_search_candidate(candidate: &str) -> Option<BindingSearchCandidat
 /// Parses one canonical unsigned decimal candidate index.
 pub(crate) fn parse_canonical_candidate_index(encoded: &str) -> Option<u32> {
     let value = encoded.parse::<u32>().ok()?;
+    (value.to_string() == encoded).then_some(value)
+}
+
+/// Parses one canonical unsigned decimal burst length.
+pub(crate) fn parse_canonical_burst_length(encoded: &str) -> Option<u64> {
+    let value = encoded.parse::<u64>().ok()?;
     (value.to_string() == encoded).then_some(value)
 }
 

@@ -13,17 +13,20 @@ use crucible_campaign::{
 
 use super::SignalFaultSelectableError;
 use crate::model::{
-    BindingSearchCandidateSemantics, MappedEffectParameter, parse_canonical_candidate_index,
+    BindingSearchCandidateSemantics, MappedEffectParameter, parse_canonical_burst_length,
+    parse_canonical_candidate_index,
 };
 
 const SIGNAL_FAULT_DOMAIN_VERSION: u32 = 1;
 const SIGNAL_FAULT_OUTCOME_DECLARATION: &str = "signal-fault-event-outcome";
+const SIGNAL_FAULT_BURST_DECLARATION: &str = "signal-fault-event-burst";
 const SIGNAL_FAULT_TRANSITION_DECLARATION: &str = "signal-fault-event-transition";
 const SIGNAL_FAULT_PARAMETER_DECLARATION: &str = "signal-fault-event-parameter";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SignalFaultChoiceSemantics {
     Outcome,
+    Burst(Vec<u64>),
     Transition(Vec<CampaignHash>),
     Parameter {
         parameter: MappedEffectParameter,
@@ -33,6 +36,7 @@ pub(super) enum SignalFaultChoiceSemantics {
 
 pub(super) enum ParsedCandidateSemantics {
     Outcome(bool),
+    Burst(u64),
     Transition(CampaignHash),
     Parameter(MappedEffectParameter, CampaignHash),
 }
@@ -42,6 +46,9 @@ pub(super) fn semantics_from_runtime(
 ) -> SignalFaultChoiceSemantics {
     match semantics {
         BindingSearchCandidateSemantics::Outcome => SignalFaultChoiceSemantics::Outcome,
+        BindingSearchCandidateSemantics::Burst(lengths) => {
+            SignalFaultChoiceSemantics::Burst(lengths.clone())
+        }
         BindingSearchCandidateSemantics::Transition(candidates) => {
             SignalFaultChoiceSemantics::Transition(
                 candidates
@@ -67,6 +74,7 @@ impl SignalFaultChoiceSemantics {
     pub(super) fn declaration_name(&self) -> &'static str {
         match self {
             Self::Outcome => SIGNAL_FAULT_OUTCOME_DECLARATION,
+            Self::Burst(_) => SIGNAL_FAULT_BURST_DECLARATION,
             Self::Transition(_) => SIGNAL_FAULT_TRANSITION_DECLARATION,
             Self::Parameter { .. } => SIGNAL_FAULT_PARAMETER_DECLARATION,
         }
@@ -83,6 +91,7 @@ impl SignalFaultChoiceSemantics {
     pub(super) fn candidate_count(&self) -> Result<u32, SignalFaultSelectableError> {
         let count = match self {
             Self::Outcome => 2,
+            Self::Burst(lengths) => lengths.len(),
             Self::Transition(candidates) | Self::Parameter { candidates, .. } => candidates.len(),
         };
         u32::try_from(count).map_err(|_| SignalFaultSelectableError::CandidateLimitExceeded)
@@ -93,6 +102,13 @@ impl SignalFaultChoiceSemantics {
         candidate_count: u32,
     ) -> Result<(), SignalFaultSelectableError> {
         if self.candidate_count()? != candidate_count {
+            return Err(SignalFaultSelectableError::MixedCandidateSemantics);
+        }
+        if let Self::Burst(lengths) = self
+            && (lengths.first() != Some(&0)
+                || lengths.len() < 2
+                || !lengths.windows(2).all(|pair| pair[0] < pair[1]))
+        {
             return Err(SignalFaultSelectableError::MixedCandidateSemantics);
         }
         if let Self::Transition(candidates) | Self::Parameter { candidates, .. } = self
@@ -111,6 +127,20 @@ impl SignalFaultChoiceSemantics {
             Self::Outcome => Ok(ChoiceDomain::Boolean(BooleanDomain::new(
                 SIGNAL_FAULT_DOMAIN_VERSION,
             )?)),
+            Self::Burst(lengths) => {
+                let mut alternatives = BTreeMap::new();
+                for &length in lengths {
+                    let id = burst_alternative(length);
+                    alternatives.insert(
+                        id,
+                        DiscreteAlternative::new(id, format!("burst-{length}"), None)?,
+                    );
+                }
+                Ok(ChoiceDomain::Discrete(DiscreteDomain::new(
+                    SIGNAL_FAULT_DOMAIN_VERSION,
+                    alternatives,
+                )?))
+            }
             Self::Transition(candidates) | Self::Parameter { candidates, .. } => {
                 let mut alternatives = BTreeMap::new();
                 for (index, candidate) in candidates.iter().enumerate() {
@@ -136,6 +166,7 @@ impl SignalFaultChoiceSemantics {
     pub(super) fn default_value(&self) -> ChoiceValue {
         match self {
             Self::Outcome => ChoiceValue::Boolean(false),
+            Self::Burst(_) => ChoiceValue::Discrete(burst_alternative(0)),
             Self::Transition(_) | Self::Parameter { .. } => {
                 ChoiceValue::Discrete(unmodified_alternative())
             }
@@ -150,6 +181,11 @@ impl SignalFaultChoiceSemantics {
             .map_err(|_| SignalFaultSelectableError::CandidateOutsideDomain)?;
         match self {
             Self::Outcome if candidate_index < 2 => Ok(ChoiceValue::Boolean(candidate_index == 1)),
+            Self::Burst(lengths) => lengths
+                .get(index)
+                .copied()
+                .map(|length| ChoiceValue::Discrete(burst_alternative(length)))
+                .ok_or(SignalFaultSelectableError::CandidateOutsideDomain),
             Self::Transition(candidates) | Self::Parameter { candidates, .. } => {
                 let id = if index == candidates.len() {
                     unmodified_alternative()
@@ -172,6 +208,11 @@ impl SignalFaultChoiceSemantics {
     ) -> Result<u32, SignalFaultSelectableError> {
         match (self, value) {
             (Self::Outcome, ChoiceValue::Boolean(value)) => Ok(u32::from(*value)),
+            (Self::Burst(lengths), ChoiceValue::Discrete(id)) => lengths
+                .iter()
+                .position(|length| burst_alternative(*length) == *id)
+                .and_then(|index| u32::try_from(index).ok())
+                .ok_or(SignalFaultSelectableError::CandidateOutsideDomain),
             (
                 Self::Transition(candidates) | Self::Parameter { candidates, .. },
                 ChoiceValue::Discrete(id),
@@ -191,6 +232,7 @@ impl SignalFaultChoiceSemantics {
     pub(super) fn runtime_semantics(&self) -> BindingSearchCandidateSemantics {
         match self {
             Self::Outcome => BindingSearchCandidateSemantics::Outcome,
+            Self::Burst(lengths) => BindingSearchCandidateSemantics::Burst(lengths.clone()),
             Self::Transition(candidates) => BindingSearchCandidateSemantics::Transition(
                 candidates.iter().copied().map(content_hash).collect(),
             ),
@@ -207,6 +249,7 @@ impl SignalFaultChoiceSemantics {
     fn tag(&self) -> String {
         match self {
             Self::Outcome => String::from("event-outcome"),
+            Self::Burst(_) => String::from("event-burst"),
             Self::Transition(_) => String::from("event-transition"),
             Self::Parameter { .. } => String::from("event-parameter"),
         }
@@ -229,6 +272,9 @@ pub(super) fn parse_candidate_semantics(
             Ok(ParsedCandidateSemantics::Outcome(false))
         }
         (Some("outcome"), Some("true"), None, None) => Ok(ParsedCandidateSemantics::Outcome(true)),
+        (Some("burst"), Some(length), None, None) => parse_canonical_burst_length(length)
+            .map(ParsedCandidateSemantics::Burst)
+            .ok_or(SignalFaultSelectableError::UntypedCandidate),
         (Some("transition"), Some(identity), None, None) => Ok(
             ParsedCandidateSemantics::Transition(CampaignHash::parse(identity)?),
         ),
@@ -248,6 +294,24 @@ pub(super) fn collect_candidate_semantics(
     match candidates.as_slice() {
         [ParsedCandidateSemantics::Outcome(false), ParsedCandidateSemantics::Outcome(true)] => {
             Ok(SignalFaultChoiceSemantics::Outcome)
+        }
+        _ if candidates.len() >= 2
+            && candidates
+                .iter()
+                .all(|candidate| matches!(candidate, ParsedCandidateSemantics::Burst(_))) =>
+        {
+            let lengths = candidates
+                .into_iter()
+                .filter_map(|candidate| match candidate {
+                    ParsedCandidateSemantics::Burst(length) => Some(length),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if lengths.first() == Some(&0) && lengths.windows(2).all(|pair| pair[0] < pair[1]) {
+                Ok(SignalFaultChoiceSemantics::Burst(lengths))
+            } else {
+                Err(SignalFaultSelectableError::MixedCandidateSemantics)
+            }
         }
         _ if candidates
             .iter()
@@ -292,6 +356,32 @@ pub(super) fn semantics_from_records(
             if boolean.semantic_version() == SIGNAL_FAULT_DOMAIN_VERSION =>
         {
             Ok(SignalFaultChoiceSemantics::Outcome)
+        }
+        (SIGNAL_FAULT_BURST_DECLARATION, ChoiceDomain::Discrete(discrete)) => {
+            if discrete.semantic_version() != SIGNAL_FAULT_DOMAIN_VERSION {
+                return Err(SignalFaultSelectableError::ProducerContractMismatch);
+            }
+            let mut lengths = Vec::new();
+            for alternative in discrete.alternatives().values() {
+                let encoded = alternative
+                    .label()
+                    .strip_prefix("burst-")
+                    .ok_or(SignalFaultSelectableError::ProducerContractMismatch)?;
+                let length = parse_canonical_burst_length(encoded)
+                    .ok_or(SignalFaultSelectableError::ProducerContractMismatch)?;
+                if alternative.id() != burst_alternative(length) {
+                    return Err(SignalFaultSelectableError::ProducerContractMismatch);
+                }
+                lengths.push(length);
+            }
+            lengths.sort_unstable();
+            if lengths.first() != Some(&0)
+                || lengths.len() < 2
+                || !lengths.windows(2).all(|pair| pair[0] < pair[1])
+            {
+                return Err(SignalFaultSelectableError::ProducerContractMismatch);
+            }
+            Ok(SignalFaultChoiceSemantics::Burst(lengths))
         }
         (name, ChoiceDomain::Discrete(discrete))
             if name == SIGNAL_FAULT_TRANSITION_DECLARATION
@@ -351,6 +441,13 @@ fn discrete_candidates(
         return Err(SignalFaultSelectableError::ProducerContractMismatch);
     }
     Ok(indexed.into_iter().map(|(_, identity)| identity).collect())
+}
+
+fn burst_alternative(length: u64) -> AlternativeId {
+    AlternativeId::from_hash(CampaignHash::derive(
+        "crucible.signal-fault-burst-length.v1",
+        &length.to_le_bytes(),
+    ))
 }
 
 fn unmodified_alternative() -> AlternativeId {

@@ -84,6 +84,7 @@ pub(super) fn validate_binding_checkpoint(
     {
         return Err(BindingRuntimeError::CheckpointState);
     }
+    let mut summed_fires = 0_u64;
     for binding in bindings {
         let state = checkpoint
             .bindings
@@ -107,19 +108,65 @@ pub(super) fn validate_binding_checkpoint(
                 && (state.sample_count != 0
                     || state.active
                     || state.transition_sequence != 0
-                    || state.search_choice_count != 0)
+                    || state.search_choice_count != 0
+                    || state.fires_committed != 0
+                    || state.burst_remaining != 0)
         {
             return Err(BindingRuntimeError::CheckpointState);
         }
         resource_limits
             .reserve("search_choices_per_state", 0, state.search_choice_count)
             .map_err(BindingRuntimeError::ResourceLimit)?;
-        if let BindingSearchPolicy::BranchOutcome { maximum_branches } = binding.search()
-            && state.search_choice_count > maximum_branches.get()
+        match binding.search() {
+            BindingSearchPolicy::BranchOutcome {
+                maximum_branches, ..
+            } => {
+                if state.search_choice_count > maximum_branches.get() || state.burst_remaining != 0
+                {
+                    return Err(BindingRuntimeError::CheckpointState);
+                }
+            }
+            BindingSearchPolicy::BranchBurst {
+                maximum_branches,
+                burst_lengths,
+                ..
+            } => {
+                let max_burst = burst_lengths
+                    .iter()
+                    .map(|length| length.get())
+                    .max()
+                    .unwrap_or(0);
+                if state.search_choice_count > maximum_branches.get()
+                    || state.burst_remaining >= max_burst
+                {
+                    return Err(BindingRuntimeError::CheckpointState);
+                }
+            }
+            _ => {
+                if state.burst_remaining != 0 {
+                    return Err(BindingRuntimeError::CheckpointState);
+                }
+            }
+        }
+        if let Some(max_fires) = binding.max_fires_per_path()
+            && (state.fires_committed > max_fires.get()
+                || state
+                    .fires_committed
+                    .checked_add(state.burst_remaining)
+                    .is_none_or(|committed_plus_burst| committed_plus_burst > max_fires.get()))
         {
             return Err(BindingRuntimeError::CheckpointState);
         }
-        validate_checkpoint_mapping_values(program, binding, state)?;
+        summed_fires = summed_fires
+            .checked_add(state.fires_committed)
+            .ok_or(BindingRuntimeError::CheckpointState)?;
+        validate_checkpoint_mapping_values(
+            program,
+            binding,
+            state,
+            checkpoint.total_fires_committed,
+            checkpoint.max_total_fault_fires_per_path,
+        )?;
         match (&state.mapped_parameters, &state.mapping_output) {
             (Some(digest), Some(output))
                 if mapping_output_matches(
@@ -168,6 +215,14 @@ pub(super) fn validate_binding_checkpoint(
                 membership.targets.targets().len(),
             )?;
         }
+    }
+    if summed_fires != checkpoint.total_fires_committed
+        || checkpoint.scheduler_cursor.is_none() && checkpoint.total_fires_committed != 0
+        || checkpoint
+            .max_total_fault_fires_per_path
+            .is_some_and(|limit| checkpoint.total_fires_committed > limit.get())
+    {
+        return Err(BindingRuntimeError::CheckpointState);
     }
     let binding_by_id = bindings
         .iter()
@@ -280,6 +335,8 @@ pub(super) fn validate_checkpoint_mapping_values(
     program: &SignalProgram,
     binding: &FaultBinding,
     state: &BindingRuntimeState,
+    total_fires_committed: u64,
+    max_total_fault_fires_per_path: Option<PositiveU64>,
 ) -> Result<(), BindingRuntimeError> {
     if state.unchanged_sample_count > state.sample_count
         || state.sample_count == 0 && state.last_sample_identity.is_some()
@@ -312,12 +369,14 @@ pub(super) fn validate_checkpoint_mapping_values(
                 fired,
             }),
         ) => {
+            let plan_budget_exhausted = max_total_fault_fires_per_path
+                .is_some_and(|limit| total_fires_committed >= limit.get());
             *probability_millionths <= 1_000_000
                 && state.mapped_values
                     == vec![SignalValue::ProbabilityMillionths(*probability_millionths)]
                 && (!matches!(binding.search(), BindingSearchPolicy::Fixed)
                     || (*probability_millionths > 0 || !*fired)
-                        && (*probability_millionths < 1_000_000 || *fired))
+                        && (*probability_millionths < 1_000_000 || *fired || plan_budget_exhausted))
         }
         (BindingMapping::ImpulseOnEvent, Some(ResolvedMappingOutput::Impulse { event })) => {
             state.mapped_values.as_slice() == std::slice::from_ref(event)

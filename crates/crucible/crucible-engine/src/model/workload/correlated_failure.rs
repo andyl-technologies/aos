@@ -21,6 +21,7 @@ pub(super) fn correlated_failure_binding(
             boot_policy: NodeBootPolicy::Immediate,
             volatile_state_policy: NodeStatePolicy::Preserve,
             device_state_policy: NodeStatePolicy::Clear,
+            coupled_volatile_cache_loss: false,
         }),
     )
     .map_err(workload_fault_model_error)?;

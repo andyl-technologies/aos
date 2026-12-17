@@ -157,7 +157,10 @@ impl ProductionFaultRuntime {
                 action.kind == BindingActionKind::Apply
                     && matches!(
                         action.effect.specification(),
-                        EffectSpecification::Node(NodeEffectSpecification::Lifecycle { .. })
+                        EffectSpecification::Node(NodeEffectSpecification::Lifecycle {
+                            transition,
+                            ..
+                        }) if *transition != NodeLifecycleTransition::NoOp
                     )
             })
             .count();
@@ -228,7 +231,9 @@ impl ProductionFaultRuntime {
             else {
                 continue;
             };
-            if action.kind != BindingActionKind::Apply {
+            if action.kind != BindingActionKind::Apply
+                || *requested_transition == NodeLifecycleTransition::NoOp
+            {
                 continue;
             }
             let action_identity = action.committed_state_id();

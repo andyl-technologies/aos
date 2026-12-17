@@ -219,6 +219,7 @@ pub(super) fn json_bytes<T: serde::Serialize + ?Sized>(
 
 pub(super) const fn lifecycle_tag(value: NodeLifecycleTransition) -> u32 {
     match value {
+        NodeLifecycleTransition::NoOp => 0,
         NodeLifecycleTransition::Boot => 1,
         NodeLifecycleTransition::Crash => 2,
         NodeLifecycleTransition::Reset => 3,

@@ -72,7 +72,7 @@ impl<'a> FaultExecutionRuntime<'a> {
         let resource_limits = plan.resource_limits();
         admit_manifests(plan.bindings(), &manifests)?;
         let bindings = plan.bindings().to_vec();
-        let binding_runtime = FaultBindingRuntime::new_with_search_overrides(
+        let binding_runtime = FaultBindingRuntime::new_with_search_overrides_and_fire_budget(
             program,
             bindings.clone(),
             artifacts,
@@ -80,6 +80,7 @@ impl<'a> FaultExecutionRuntime<'a> {
             scenario_seed,
             resource_limits,
             search_overrides,
+            plan.max_total_fault_fires_per_path(),
         )?;
         let adapters = TransactionalFaultAdapters::new(manifests, resource_limits)?;
         Ok(Self {

@@ -74,6 +74,7 @@ pub(in crate::vm_lifecycle::quantum_loop) fn lifecycle_transition_text(
     transition: crucible_engine::model::NodeLifecycleTransition,
 ) -> &'static str {
     match transition {
+        crucible_engine::model::NodeLifecycleTransition::NoOp => "NoOp",
         crucible_engine::model::NodeLifecycleTransition::Boot => "Boot",
         crucible_engine::model::NodeLifecycleTransition::Crash => "Crash",
         crucible_engine::model::NodeLifecycleTransition::Reset => "Reset",
@@ -87,12 +88,16 @@ pub(in crate::vm_lifecycle::quantum_loop) fn lifecycle_transition_text(
 ///
 /// Boot is included because a bounded ready policy may exhaust into Crash or
 /// PowerOff even though the originally requested transition does not itself
-/// advance the generation. Permanent failure is the only transition that can
-/// never retain a successor process generation.
+/// advance the generation. Permanent failure and no-op transitions never
+/// require a successor process generation.
 pub(in crate::vm_lifecycle::quantum_loop) fn lifecycle_intent_may_require_successor_generation(
     transition: crucible_engine::model::NodeLifecycleTransition,
 ) -> bool {
-    transition != crucible_engine::model::NodeLifecycleTransition::PermanentFailure
+    !matches!(
+        transition,
+        crucible_engine::model::NodeLifecycleTransition::PermanentFailure
+            | crucible_engine::model::NodeLifecycleTransition::NoOp
+    )
 }
 
 pub(in crate::vm_lifecycle::quantum_loop) fn try_lifecycle_string(

@@ -297,39 +297,6 @@ impl<'a> FaultBindingRuntime<'a> {
             prior_digest,
             mapping_output,
         } = input;
-        let state = self
-            .states
-            .get_mut(binding.id())
-            .ok_or_else(|| BindingRuntimeError::MissingState(binding.id().clone()))?;
-        let (kind, transition_sequence) = match decision {
-            MappingDecision::NoAction => return Ok(()),
-            MappingDecision::Persistent(active) => {
-                let changed = state.active != active;
-                let parameters_changed = prior_digest != Some(mapped_digest);
-                if !changed && (!active || !parameters_changed) {
-                    return Ok(());
-                }
-                let sequence = state
-                    .transition(active)
-                    .map_err(BindingRuntimeError::Runtime)?;
-                (
-                    if active {
-                        BindingActionKind::UpsertPersistent
-                    } else {
-                        BindingActionKind::RemovePersistent
-                    },
-                    sequence,
-                )
-            }
-            MappingDecision::Apply => {
-                state.transition_sequence = state.transition_sequence.checked_add(1).ok_or(
-                    BindingRuntimeError::Runtime(FaultRuntimeError::SequenceOverflow(
-                        "binding_transition",
-                    )),
-                )?;
-                (BindingActionKind::Apply, state.transition_sequence)
-            }
-        };
         let selected_targets: Vec<&ResolvedFaultTarget> = match (decision, opportunity) {
             (MappingDecision::Apply, Some(opportunity)) => vec![opportunity.target()],
             _ => targets.iter().collect(),
@@ -341,6 +308,63 @@ impl<'a> FaultBindingRuntime<'a> {
                 .map_or_else(Vec::new, |filter| filter.phases.iter().copied().collect()),
             _ => binding_phases(binding),
         };
+        let state = self
+            .states
+            .get_mut(binding.id())
+            .ok_or_else(|| BindingRuntimeError::MissingState(binding.id().clone()))?;
+        let (kind, transition_sequence) =
+            match decision {
+                MappingDecision::NoAction => return Ok(()),
+                MappingDecision::Persistent(active) => {
+                    let changed = state.active != active;
+                    let parameters_changed = prior_digest != Some(mapped_digest);
+                    if !changed && (!active || !parameters_changed) {
+                        return Ok(());
+                    }
+                    let sequence = state
+                        .transition(active)
+                        .map_err(BindingRuntimeError::Runtime)?;
+                    (
+                        if active {
+                            BindingActionKind::UpsertPersistent
+                        } else {
+                            BindingActionKind::RemovePersistent
+                        },
+                        sequence,
+                    )
+                }
+                MappingDecision::Apply => {
+                    if selected_targets.is_empty() || phases.is_empty() {
+                        return Ok(());
+                    }
+                    if remaining_fire_budget(
+                        binding,
+                        state,
+                        self.total_fires_committed,
+                        self.max_total_fault_fires_per_path,
+                    ) == Some(0)
+                    {
+                        state.burst_remaining = 0;
+                        return Ok(());
+                    }
+                    state.transition_sequence = state.transition_sequence.checked_add(1).ok_or(
+                        BindingRuntimeError::Runtime(FaultRuntimeError::SequenceOverflow(
+                            "binding_transition",
+                        )),
+                    )?;
+                    state.fires_committed = state.fires_committed.checked_add(1).ok_or(
+                        BindingRuntimeError::Runtime(FaultRuntimeError::SequenceOverflow(
+                            "binding_fires_committed",
+                        )),
+                    )?;
+                    self.total_fires_committed = self.total_fires_committed.checked_add(1).ok_or(
+                        BindingRuntimeError::Runtime(FaultRuntimeError::SequenceOverflow(
+                            "total_fires_committed",
+                        )),
+                    )?;
+                    (BindingActionKind::Apply, state.transition_sequence)
+                }
+            };
         let shared_effect = Arc::new(binding.effect().clone());
         let shared_mapping_output = Arc::new(mapping_output);
         for target in selected_targets {

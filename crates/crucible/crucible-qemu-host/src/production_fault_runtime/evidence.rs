@@ -142,6 +142,7 @@ pub(super) fn stage_node_boot_requests(
 
 pub(super) const fn lifecycle_transition_from_tag(tag: u32) -> Option<NodeLifecycleTransition> {
     match tag {
+        0 => Some(NodeLifecycleTransition::NoOp),
         1 => Some(NodeLifecycleTransition::Boot),
         2 => Some(NodeLifecycleTransition::Crash),
         3 => Some(NodeLifecycleTransition::Reset),
@@ -241,6 +242,7 @@ pub(super) fn validate_lifecycle_evidence(
             boot_policy,
             volatile_state_policy,
             device_state_policy,
+            coupled_volatile_cache_loss: _,
         } => {
             let boot_is_valid = validate_boot_evidence(bytes, boot_policy);
             transition == lifecycle_tag(*expected_transition)
@@ -487,6 +489,7 @@ fn validate_hang_deadline(bytes: &[u8], watchdog_policy: &NodeWatchdogPolicy) ->
 
 pub(super) const fn lifecycle_tag(value: NodeLifecycleTransition) -> u16 {
     match value {
+        NodeLifecycleTransition::NoOp => 0,
         NodeLifecycleTransition::Boot => 1,
         NodeLifecycleTransition::Crash => 2,
         NodeLifecycleTransition::Reset => 3,

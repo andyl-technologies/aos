@@ -8,10 +8,23 @@ use super::*;
 pub enum BindingSearchPolicy {
     /// Always uses the model result.
     Fixed,
-    /// Branches fired/not-fired at selected opportunities.
+    /// Branches fired/not-fired at selected opportunities or budgeted boundaries.
     BranchOutcome {
         /// Maximum retained branches.
         maximum_branches: PositiveU64,
+        /// Optional per-path fire budget capping committed applications of this binding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_fires_per_path: Option<PositiveU64>,
+    },
+    /// Branches among finite consecutive-fire burst lengths at selected opportunities.
+    BranchBurst {
+        /// Maximum retained burst-selection branches.
+        maximum_branches: PositiveU64,
+        /// Canonical strictly increasing positive burst lengths admitted by search.
+        burst_lengths: Vec<PositiveU64>,
+        /// Optional per-path fire budget capping committed applications of this binding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_fires_per_path: Option<PositiveU64>,
     },
     /// Branches among finite transition candidates.
     BranchTransition {
@@ -52,11 +65,30 @@ impl BindingSearchPolicy {
     #[must_use]
     pub fn candidate_count(&self) -> usize {
         match self {
+            Self::BranchBurst { burst_lengths, .. } => burst_lengths.len().saturating_add(1),
             Self::BranchTransition { candidates } => candidates.len(),
             Self::BranchParameter { candidates, .. } => candidates.len(),
             Self::MutateTraceWindow { candidates, .. } => candidates.len(),
             Self::MutateMapping { candidates, .. } => candidates.len(),
             Self::Fixed | Self::BranchOutcome { .. } => 0,
+        }
+    }
+
+    /// Returns the optional per-path fire cap configured on this binding search policy.
+    #[must_use]
+    pub const fn max_fires_per_path(&self) -> Option<PositiveU64> {
+        match self {
+            Self::BranchOutcome {
+                max_fires_per_path, ..
+            }
+            | Self::BranchBurst {
+                max_fires_per_path, ..
+            } => *max_fires_per_path,
+            Self::Fixed
+            | Self::BranchTransition { .. }
+            | Self::BranchParameter { .. }
+            | Self::MutateTraceWindow { .. }
+            | Self::MutateMapping { .. } => None,
         }
     }
 
@@ -84,18 +116,80 @@ impl BindingSearchPolicy {
     pub(super) fn validate(
         &mut self,
         mapping: &BindingMapping,
+        sampling: &BindingSampling,
+        effect_kind: EffectKind,
         signals: &[SignalId],
         program: &SignalProgram,
     ) -> Result<(), BindingError> {
         match self {
             Self::Fixed => Ok(()),
-            Self::BranchOutcome { maximum_branches }
-                if matches!(mapping, BindingMapping::Hazard)
-                    && maximum_branches.get() <= HARD_SEARCH_CHOICES_PER_STATE =>
-            {
+            Self::BranchOutcome {
+                maximum_branches,
+                max_fires_per_path,
+            } => {
+                if maximum_branches.get() > HARD_SEARCH_CHOICES_PER_STATE {
+                    return Err(BindingError::InvalidSearchPolicy);
+                }
+                let hazard_ok = matches!(mapping, BindingMapping::Hazard);
+                let budgeted_boundary_ok = max_fires_per_path.is_some()
+                    && matches!(
+                        effect_kind,
+                        EffectKind::NodeLifecycle | EffectKind::StorageVolatileCacheLoss
+                    )
+                    && matches!(
+                        mapping,
+                        BindingMapping::ImpulseOnEvent | BindingMapping::StateTransition { .. }
+                    )
+                    && matches!(
+                        sampling,
+                        BindingSampling::AtBoundary
+                            | BindingSampling::CadenceNanos(_)
+                            | BindingSampling::AtChange
+                            | BindingSampling::AtEvent(BindingEventParent::VirtualTime)
+                    );
+                if hazard_ok || budgeted_boundary_ok {
+                    Ok(())
+                } else {
+                    Err(BindingError::InvalidSearchPolicy)
+                }
+            }
+            Self::BranchBurst {
+                maximum_branches,
+                burst_lengths,
+                max_fires_per_path,
+            } => {
+                if maximum_branches.get() > HARD_SEARCH_CHOICES_PER_STATE {
+                    return Err(BindingError::InvalidSearchPolicy);
+                }
+                let hazard_ok = matches!(mapping, BindingMapping::Hazard);
+                let budgeted_boundary_ok = max_fires_per_path.is_some()
+                    && matches!(
+                        effect_kind,
+                        EffectKind::NodeLifecycle | EffectKind::StorageVolatileCacheLoss
+                    )
+                    && matches!(
+                        mapping,
+                        BindingMapping::ImpulseOnEvent | BindingMapping::StateTransition { .. }
+                    )
+                    && matches!(
+                        sampling,
+                        BindingSampling::AtBoundary
+                            | BindingSampling::CadenceNanos(_)
+                            | BindingSampling::AtChange
+                            | BindingSampling::AtEvent(BindingEventParent::VirtualTime)
+                    );
+                if !hazard_ok && !budgeted_boundary_ok {
+                    return Err(BindingError::InvalidSearchPolicy);
+                }
+                burst_lengths.sort_unstable();
+                if burst_lengths.is_empty()
+                    || burst_lengths.len().saturating_add(1) > HARD_SEARCH_CANDIDATE_LIMIT
+                    || burst_lengths.windows(2).any(|pair| pair[0] == pair[1])
+                {
+                    return Err(BindingError::InvalidSearchPolicy);
+                }
                 Ok(())
             }
-            Self::BranchOutcome { .. } => Err(BindingError::InvalidSearchPolicy),
             Self::BranchTransition { candidates } => {
                 if !matches!(mapping, BindingMapping::StateTransition { .. }) {
                     return Err(BindingError::InvalidSearchPolicy);

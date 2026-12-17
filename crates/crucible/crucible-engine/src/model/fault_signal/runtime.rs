@@ -57,6 +57,12 @@ pub struct BindingRuntimeState {
     pub unchanged_sample_count: u64,
     /// Number of finite runtime search choices emitted by this binding.
     pub search_choice_count: u64,
+    /// Committed fault fires emitted by this binding along the current path.
+    #[serde(default)]
+    pub fires_committed: u64,
+    /// Remaining forced consecutive fires from an active `BranchBurst` window.
+    #[serde(default)]
+    pub burst_remaining: u64,
 }
 
 /// Stable scope for monotone adapter opportunity delivery.
@@ -164,6 +170,12 @@ pub struct BindingRuntimeCheckpoint {
     pub scheduler_cursor: Option<FaultSchedulerCursor>,
     /// Last scheduler cursor whose non-opportunity bindings completed.
     pub boundary_completed_cursor: Option<FaultSchedulerCursor>,
+    /// Total committed fault fires summed across all bindings along the current path.
+    #[serde(default)]
+    pub total_fires_committed: u64,
+    /// Optional plan-wide per-path fault-fire budget enforced across all bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_total_fault_fires_per_path: Option<PositiveU64>,
 }
 
 impl BindingRuntimeState {

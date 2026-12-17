@@ -32,7 +32,11 @@ use debug_policy::private_gateway_listener_request;
 #[cfg(test)]
 use debug_policy::trusted_debug_listener;
 use host_concurrent::merge_host_concurrent_outcomes;
-pub(super) use signal_fault_boundary::sync_node_fault_time_offset;
+pub(super) use signal_fault_boundary::{
+    collect_coupled_volatile_cache_loss_actions, coupled_volatile_cache_loss_evidence,
+    coupled_volatile_cache_loss_target_node, select_coupled_volatile_cache_loss_sequences,
+    sync_node_fault_time_offset,
+};
 pub(super) const DEFAULT_PRODUCTION_QEMU_HOST_WORKERS: usize = 64;
 
 pub(super) struct PendingHeldHostOutcomes {

@@ -127,6 +127,7 @@ fn hazard_branch_outcome_sets_authoritative_fired_and_roundtrips_trace_and_check
         BindingSearchPolicy::BranchOutcome {
             maximum_branches: PositiveU64::new("maximum_branches", 128)
                 .unwrap_or_else(|error| panic!("branch bound should be valid: {error}")),
+            max_fires_per_path: None,
         },
     );
     let seed = ContentHash::from_bytes(b"hazard-single-draw-seed");

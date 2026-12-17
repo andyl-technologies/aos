@@ -13,6 +13,9 @@ pub(crate) struct FaultSignalPlanWire {
     pub(crate) semantic_version: u16,
     /// Complete scenario-owned resource contract.
     pub(crate) resource_limits: FaultResourceLimits,
+    /// Optional plan-wide per-path fault-fire budget across all bindings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_total_fault_fires_per_path: Option<PositiveU64>,
     /// Authored signal programs.
     pub(crate) signal_program: Vec<SignalProgramWire>,
     /// Authored signal-to-effect bindings.
@@ -107,6 +110,7 @@ impl FaultSignalPlanWire {
         Self {
             semantic_version: FAULT_SIGNAL_PLAN_WIRE_VERSION,
             resource_limits: plan.resource_limits(),
+            max_total_fault_fires_per_path: plan.max_total_fault_fires_per_path(),
             signal_program: plan
                 .programs()
                 .iter()
@@ -160,8 +164,13 @@ impl FaultSignalPlanWire {
                 binding.admit(program)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        FaultSignalPlan::new(programs, bindings, self.resource_limits)
-            .map_err(FaultSignalWireError::Plan)
+        FaultSignalPlan::new_with_fire_budget(
+            programs,
+            bindings,
+            self.resource_limits,
+            self.max_total_fault_fires_per_path,
+        )
+        .map_err(FaultSignalWireError::Plan)
     }
 }
 

@@ -134,7 +134,9 @@ impl SignalFaultSelectable {
             semantics,
         )?;
         let expected_choice_count = match selectable.semantics {
-            SignalFaultChoiceSemantics::Outcome => candidate_count,
+            SignalFaultChoiceSemantics::Outcome | SignalFaultChoiceSemantics::Burst(_) => {
+                candidate_count
+            }
             SignalFaultChoiceSemantics::Transition(_)
             | SignalFaultChoiceSemantics::Parameter { .. } => candidate_count.saturating_add(1),
         };
@@ -367,7 +369,9 @@ impl SignalFaultSelectable {
         &self,
     ) -> Result<Vec<Vec<Decision>>, SignalFaultSelectableError> {
         let choice_count = match self.semantics {
-            SignalFaultChoiceSemantics::Outcome => self.candidate_count,
+            SignalFaultChoiceSemantics::Outcome | SignalFaultChoiceSemantics::Burst(_) => {
+                self.candidate_count
+            }
             SignalFaultChoiceSemantics::Transition(_)
             | SignalFaultChoiceSemantics::Parameter { .. } => {
                 self.candidate_count.saturating_add(1)

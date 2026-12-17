@@ -36,12 +36,43 @@ impl<'a> FaultBindingRuntime<'a> {
     /// [`Self::new`], or when override state exceeds its hard bound.
     pub fn new_with_search_overrides(
         program: &'a SignalProgram,
+        bindings: Vec<FaultBinding>,
+        artifacts: &'a dyn SignalArtifactProvider,
+        boundary: SignalBoundarySnapshot,
+        scenario_seed: ContentHash,
+        resource_limits: FaultResourceLimits,
+        search_overrides: BTreeMap<SearchChoiceId, SearchOverride>,
+    ) -> Result<Self, BindingRuntimeError> {
+        Self::new_with_search_overrides_and_fire_budget(
+            program,
+            bindings,
+            artifacts,
+            boundary,
+            scenario_seed,
+            resource_limits,
+            search_overrides,
+            None,
+        )
+    }
+
+    /// Creates a runtime with concrete finite explorer/replay overrides and an
+    /// optional plan-wide per-path fault-fire budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BindingRuntimeError`] under the same conditions as
+    /// [`Self::new_with_search_overrides`].
+    // crucible-lint: allow rust-allow -- runtime constructor takes the complete validated configuration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_search_overrides_and_fire_budget(
+        program: &'a SignalProgram,
         mut bindings: Vec<FaultBinding>,
         artifacts: &'a dyn SignalArtifactProvider,
         boundary: SignalBoundarySnapshot,
         scenario_seed: ContentHash,
         resource_limits: FaultResourceLimits,
         search_overrides: BTreeMap<SearchChoiceId, SearchOverride>,
+        max_total_fault_fires_per_path: Option<PositiveU64>,
     ) -> Result<Self, BindingRuntimeError> {
         resource_limits
             .validate()
@@ -112,6 +143,8 @@ impl<'a> FaultBindingRuntime<'a> {
             consumed_search_overrides: std::collections::BTreeSet::new(),
             scheduler_cursor: None,
             boundary_completed_cursor: None,
+            total_fires_committed: 0,
+            max_total_fault_fires_per_path,
             poisoned: false,
             formal_sink: crate::formal_trace::FormalSinkSlot::none(),
         })

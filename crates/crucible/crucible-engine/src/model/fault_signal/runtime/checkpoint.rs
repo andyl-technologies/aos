@@ -104,6 +104,8 @@ impl FaultRuntimeCheckpoint {
             || self.binding_runtime.signal_program != program.id()
             || self.binding_runtime.resource_limits != self.resource_limits
             || self.binding_runtime.binding_contracts != bindings
+            || self.binding_runtime.max_total_fault_fires_per_path
+                != plan.max_total_fault_fires_per_path()
         {
             return Err(FaultRuntimeError::VersionOrIdentityMismatch);
         }

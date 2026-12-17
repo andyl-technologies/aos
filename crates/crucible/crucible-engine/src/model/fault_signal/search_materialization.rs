@@ -160,6 +160,7 @@ pub fn materialize_search_candidates(
             }
             BindingSearchPolicy::Fixed
             | BindingSearchPolicy::BranchOutcome { .. }
+            | BindingSearchPolicy::BranchBurst { .. }
             | BindingSearchPolicy::BranchTransition { .. }
             | BindingSearchPolicy::BranchParameter { .. } => {}
         }
@@ -213,8 +214,13 @@ pub fn apply_materialized_search_case(
     if !replaced_program || !replaced_binding {
         return Err(SearchMaterializationError::ProgramIdentity);
     }
-    FaultSignalPlan::new(programs, bindings, plan.resource_limits())
-        .map_err(SearchMaterializationError::Plan)
+    FaultSignalPlan::new_with_fire_budget(
+        programs,
+        bindings,
+        plan.resource_limits(),
+        plan.max_total_fault_fires_per_path(),
+    )
+    .map_err(SearchMaterializationError::Plan)
 }
 
 /// Materializes a bounded normalized-trace mutation and stores its artifacts.

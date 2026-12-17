@@ -221,7 +221,32 @@ impl FaultBinding {
             (false, true) => return Err(BindingError::UnexpectedOpportunityFilter),
             _ => {}
         }
-        if matches!(mapping, BindingMapping::Hazard) && !opportunity_sampling {
+        let budgeted_boundary_hazard = matches!(mapping, BindingMapping::Hazard)
+            && matches!(
+                effect.kind(),
+                EffectKind::NodeLifecycle | EffectKind::StorageVolatileCacheLoss
+            )
+            && effect.lifetime() == EffectLifetime::Impulse
+            && matches!(
+                sampling,
+                BindingSampling::AtBoundary
+                    | BindingSampling::CadenceNanos(_)
+                    | BindingSampling::AtChange
+            )
+            && matches!(
+                search,
+                BindingSearchPolicy::BranchOutcome {
+                    max_fires_per_path: Some(_),
+                    ..
+                } | BindingSearchPolicy::BranchBurst {
+                    max_fires_per_path: Some(_),
+                    ..
+                }
+            );
+        if matches!(mapping, BindingMapping::Hazard)
+            && !opportunity_sampling
+            && !budgeted_boundary_hazard
+        {
             return Err(BindingError::HazardSampling);
         }
         if let Some(filter) = &opportunity_filter {
@@ -230,7 +255,7 @@ impl FaultBinding {
                 return Err(BindingError::InvalidBindingPhases);
             }
         }
-        search.validate(&mapping, &signals, program)?;
+        search.validate(&mapping, &sampling, effect.kind(), &signals, program)?;
         Ok(Self {
             id,
             program: program.id(),
@@ -306,6 +331,12 @@ impl FaultBinding {
     #[must_use]
     pub const fn search(&self) -> &BindingSearchPolicy {
         &self.search
+    }
+
+    /// Returns the optional per-path fire cap configured on this binding.
+    #[must_use]
+    pub const fn max_fires_per_path(&self) -> Option<PositiveU64> {
+        self.search.max_fires_per_path()
     }
 
     /// Returns the event-retention policy.
@@ -465,8 +496,13 @@ pub(super) fn validate_mapping(
             }
         }
         BindingMapping::Hazard => {
+            let boundary_impulse_allowed = lifetime == EffectLifetime::Impulse
+                && matches!(
+                    effect,
+                    EffectKind::NodeLifecycle | EffectKind::StorageVolatileCacheLoss
+                );
             if !MappedEffectParameter::Probability.accepts(exactly_one()?)
-                || lifetime != EffectLifetime::Opportunity
+                || (lifetime != EffectLifetime::Opportunity && !boundary_impulse_allowed)
             {
                 return Err(BindingError::MappingShape);
             }

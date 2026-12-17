@@ -639,6 +639,7 @@ fn branch_outcome_apply_on_storage_hazard_fires_all_100_opportunities() {
         crucible_engine::model::BindingSearchPolicy::BranchOutcome {
             maximum_branches: PositiveU64::new("maximum_branches", 128)
                 .unwrap_or_else(|error| panic!("branch bound should be valid: {error}")),
+            max_fires_per_path: None,
         },
     );
     let world = world_with_block_result("io-error", StoragePolicyResult::IoError);

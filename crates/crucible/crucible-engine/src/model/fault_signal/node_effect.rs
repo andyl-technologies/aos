@@ -15,6 +15,8 @@ use super::{
 #[serde(deny_unknown_fields)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeLifecycleTransition {
+    /// Perform no lifecycle transition (explicit non-firing search branch).
+    NoOp,
     /// Begin or retry boot.
     Boot,
     /// Crash the running node.
@@ -715,6 +717,10 @@ pub enum NodeEffectSpecification {
         volatile_state_policy: NodeStatePolicy,
         /// Device-state policy.
         device_state_policy: NodeStatePolicy,
+        /// Atomically discards uncommitted volatile caches on all attached
+        /// block devices when `PowerCycle`, `Crash`, or `PowerOff` commits.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        coupled_volatile_cache_loss: bool,
     },
     /// Persistent node, vCPU, or device hang.
     Hang {
@@ -979,6 +985,19 @@ impl NodeEffectSpecification {
                 volatile_state_policy: NodeStatePolicy::DeviceReset,
                 ..
             } => Err(invalid()),
+            Self::Lifecycle {
+                transition,
+                coupled_volatile_cache_loss: true,
+                ..
+            } if !matches!(
+                transition,
+                NodeLifecycleTransition::PowerCycle
+                    | NodeLifecycleTransition::Crash
+                    | NodeLifecycleTransition::PowerOff
+            ) =>
+            {
+                Err(invalid())
+            }
             Self::Hang {
                 watchdog_policy:
                     NodeWatchdogPolicy::TransitionAfter {
