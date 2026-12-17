@@ -277,6 +277,9 @@ pub(crate) struct SearchArgs {
     /// Write the signed findings ledger to this path.
     #[arg(long, value_name = "path")]
     pub(crate) findings_out: Option<PathBuf>,
+    /// Run causal delta-debugging minimization on discovered findings.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub(crate) minimize: bool,
     /// Load schedule-named assertion truth data.
     #[arg(long, value_name = "path")]
     pub(crate) schedule_named_truths: Option<PathBuf>,
@@ -337,6 +340,9 @@ pub(crate) struct FuzzArgs {
     /// Write the signed findings ledger to this path.
     #[arg(long, value_name = "path")]
     pub(crate) findings_out: Option<PathBuf>,
+    /// Run causal delta-debugging minimization on discovered findings.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub(crate) minimize: bool,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
     #[command(flatten)]

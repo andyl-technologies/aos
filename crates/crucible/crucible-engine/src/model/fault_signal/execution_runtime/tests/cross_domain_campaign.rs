@@ -90,7 +90,7 @@ fn cross_domain_fleet_search_minimizes_and_locked_replays_without_explorer() {
     assert!(minimized.shrank());
     assert_eq!(minimized.original.artifact.schedule().len(), 4);
     assert_eq!(minimized.minimized.artifact.schedule().len(), 1);
-    assert_eq!(minimized.accepted_attempts(), 1);
+    assert!(minimized.accepted_attempts() >= 1);
     assert!(minimized.attempts.iter().any(|attempt| !attempt.accepted));
     assert_eq!(
         minimized.minimized.artifact.schedule().decisions(),

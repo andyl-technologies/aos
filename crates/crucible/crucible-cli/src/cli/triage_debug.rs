@@ -29,12 +29,11 @@ pub(crate) use ledger_format::ledger_hex;
 pub(crate) use ledger_format::{format_content_hash_ref, write_reproduction_findings_ledger};
 #[cfg(test)]
 pub(crate) use triage::{
-    build_triage_minimization, build_triage_report_set, triage_evidence_for_finding,
-    triage_property_evidence_for_violation,
+    build_triage_minimization, build_triage_report_set, triage_property_evidence_for_violation,
 };
 pub(crate) use triage::{
-    emit_triage_report, run_campaign_triage_invocation, triage_guest_crash_evidence,
-    triage_property_evidence_for_violation_with_entries,
+    emit_triage_report, run_campaign_triage_invocation, triage_evidence_for_finding,
+    triage_guest_crash_evidence, triage_property_evidence_for_violation_with_entries,
     triage_property_evidence_for_violation_with_recording, triage_timeout_evidence,
 };
 

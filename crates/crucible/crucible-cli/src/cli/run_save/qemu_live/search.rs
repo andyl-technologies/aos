@@ -177,6 +177,7 @@ impl GuardedCampaignFindingOracle for QemuSearchSupplementalOracle {
 struct QemuSearchFinding {
     failure: crucible_engine::SearchDiscoveredFailure,
     evidence: Option<crate::cli_report::TriageFindingEvidence>,
+    causally_relevant_decisions: Option<BTreeSet<u64>>,
     outcome: OutcomeKind,
     frontier: crucible_engine::VirtualTime,
     quanta: u64,
@@ -534,6 +535,61 @@ fn campaign_search_outcome(
             }
         }
     }
+    let mut minimization_summaries = Vec::new();
+    if plan.minimize {
+        for finding in &mut findings {
+            if let Some(template) = finding.evidence.as_ref() {
+                let mut config =
+                    crucible_engine::MinimizationConfig::automatic_full_controllable_window(
+                        finding.failure.reproduction_artifact.artifact.seed(),
+                        finding.failure.reproduction_artifact.artifact.schedule(),
+                    );
+                if let Some(relevant) = &finding.causally_relevant_decisions {
+                    config = config.with_causally_relevant_seqs(relevant.iter().copied());
+                }
+                let run = finding
+                    .failure
+                    .reproduction_artifact
+                    .minimize_preserving_signature(
+                        config,
+                        crucible_engine::SignaturePolicy::default_policy(),
+                        &template.discovery_signature,
+                        |candidate| {
+                            crate::cli_triage_debug::triage_evidence_for_finding(
+                                candidate.clone(),
+                                template,
+                            )
+                            .map(|item| Some(item.discovery_signature))
+                        },
+                    )
+                    .map_err(|error| {
+                        backend_error(format!(
+                            "campaign search finding minimization failed: {error}"
+                        ))
+                    })?;
+                let original_len = run.original.artifact.schedule().len();
+                let minimized_len = run.minimized.artifact.schedule().len();
+                let attempts = run.attempts.len();
+                let shrank = run.shrank();
+                let updated_evidence = crate::cli_triage_debug::triage_evidence_for_finding(
+                    run.minimized.clone(),
+                    template,
+                )
+                .map_err(|error| {
+                    backend_error(format!(
+                        "rebuild minimized search finding evidence: {error}"
+                    ))
+                })?;
+                finding.failure.configuration = run.minimized.configuration;
+                finding.failure.reproduction_artifact = run.minimized;
+                finding.evidence = Some(updated_evidence);
+                minimization_summaries.push(format!(
+                    "configuration={} original_decisions={original_len} minimized_decisions={minimized_len} attempts={attempts} shrank={shrank}",
+                    finding.failure.configuration.to_hex(),
+                ));
+            }
+        }
+    }
     let reproductions = findings
         .iter()
         .map(|finding| {
@@ -679,6 +735,15 @@ fn campaign_search_outcome(
                 });
             }
         }
+    }
+    for summary in minimization_summaries {
+        outcome.canonical_log.push(CanonicalLogEntry {
+            sequence: outcome.canonical_log.len() as u64,
+            virtual_time_ticks: outcome.canonical_log.len() as u64,
+            node: String::from("qemu"),
+            kind: String::from("search_finding_minimized"),
+            summary,
+        });
     }
     outcome.canonical_log_digest = canonical_log_digest(&outcome.canonical_log);
     append_qemu_control_plane_execution_proof(&mut outcome, backend, "search-campaign");
@@ -992,6 +1057,20 @@ fn campaign_search_finding(
             .map_err(|error| backend_error(format!("build campaign search evidence: {error}")))?,
         )
     };
+    let causally_relevant_decisions = accepted.formal_guidance().and_then(|guidance| {
+        if guidance.causally_relevant_seqs.is_empty() {
+            return None;
+        }
+        let trace_index = crucible_engine::QuantumDecisionTraceIndex::from_event_log_entries(
+            accepted.evidence().event_log_entries(),
+        );
+        let mapped: BTreeSet<u64> = trace_index
+            .map_relevant_trace_seqs(guidance.causally_relevant_seqs.iter().copied())
+            .into_iter()
+            .filter_map(|decision_idx| u64::try_from(decision_idx).ok())
+            .collect();
+        (!mapped.is_empty()).then_some(mapped)
+    });
     let fingerprints = accepted_terminal_fingerprints(plan.scenario.scenario_form(), accepted)?;
     Ok(Some(QemuSearchFinding {
         failure: crucible_engine::SearchDiscoveredFailure {
@@ -1000,6 +1079,7 @@ fn campaign_search_finding(
             reproduction_artifact,
         },
         evidence,
+        causally_relevant_decisions,
         outcome,
         frontier: accepted.evidence().frontier(),
         quanta: accepted.evidence().quanta(),
@@ -1341,6 +1421,7 @@ mod tests {
             store_root: PathBuf::from("./.crucible/store"),
             artifact_dir: PathBuf::from("./.crucible"),
             findings_out: None,
+            minimize: false,
             schedule_named_truths: None,
             retained_evidence: None,
             delegates_policy_to_advanced_engine: true,
@@ -1416,6 +1497,7 @@ mod tests {
             store_root: store_root.clone(),
             artifact_dir: artifact_dir.clone(),
             findings_out: None,
+            minimize: false,
             schedule_named_truths: None,
             retained_evidence: None,
             delegates_policy_to_advanced_engine: true,
@@ -1459,6 +1541,7 @@ mod tests {
                 reproduction_artifact,
             },
             evidence: None,
+            causally_relevant_decisions: None,
             outcome: OutcomeKind::Crashed,
             frontier: crucible_engine::VirtualTime { ticks: 10 },
             quanta: 2,
@@ -1648,6 +1731,7 @@ mod tests {
             store_root: store_root.clone(),
             artifact_dir: artifact_dir.clone(),
             findings_out: None,
+            minimize: false,
             schedule_named_truths: None,
             retained_evidence: None,
             delegates_policy_to_advanced_engine: true,

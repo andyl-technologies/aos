@@ -213,17 +213,6 @@ pub(crate) fn build_triage_minimization(
                 let selected_members =
                     selected_triage_members(plan.minimize, cluster.members.as_slice())?;
                 for member in selected_members {
-                    if member.signature.failure_kind == crucible_engine::FailureKind::Timeout {
-                        runs.push(triage_no_op_minimization_member_run(
-                            plan.policy,
-                            cluster,
-                            member.reproduction_artifact,
-                            &member.signature,
-                            evidence,
-                            crucible_model::FailureMinimizationDisposition::NotApplicableTimeout,
-                        )?);
-                        continue;
-                    }
                     let single_cluster = crucible_engine::FailureClusteringResult {
                         policy: clustering.policy,
                         clusters: vec![crucible_engine::FailureCluster {
@@ -323,6 +312,7 @@ fn triage_no_op_minimization_member_run(
             seed: crucible_engine::Seed::default(),
             interesting_window: None,
             causally_relevant_seqs: None,
+            max_evaluations: None,
             target_fingerprint: member_evidence.finding.finding_fingerprint,
             original: member_evidence.finding.clone(),
             minimized: member_evidence.finding.clone(),
@@ -490,12 +480,16 @@ pub(crate) fn triage_evidence_for_finding(
                 reason: "divergence evidence is not supported by this ledger parser",
             },
         ),
-        crucible_model::FailureClusterReportFailure::Timeout(_) => Err(
-            crucible_model::EngineError::UnifiedOperationEvidenceMismatch {
-                operation: "triage-evidence",
-                reason: "timeout candidates require live budget replay and are not minimized",
-            },
-        ),
+        crucible_model::FailureClusterReportFailure::Timeout(timeout) => {
+            let mut timeout = timeout.clone();
+            timeout.reproduction_artifact = finding.artifact.id();
+            triage_timeout_evidence(
+                finding,
+                timeout,
+                template.recorded_event_log.coverage_fingerprint(),
+                template.recorded_event_frames.clone(),
+            )
+        }
         crucible_model::FailureClusterReportFailure::GuestCrash(crash) => {
             let mut crash = crash.clone();
             crash.reproduction_artifact = finding.artifact.id();

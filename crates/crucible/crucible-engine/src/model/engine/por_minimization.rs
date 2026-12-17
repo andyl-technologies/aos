@@ -187,219 +187,50 @@ pub(in crate::model) fn schedule_from_decisions(decisions: Vec<Decision>) -> Sch
     Schedule::from_decisions(decisions)
 }
 
-pub(in crate::model) fn minimization_candidates(
-    config: &MinimizationConfig,
-    artifact: ContentHash,
-    schedule: &Schedule,
-    maximum_candidates: usize,
-) -> Result<Vec<MinimizationCandidate>, EngineError> {
-    if !config.validates_schedule(schedule) {
-        return Err(EngineError::UnifiedOperationEvidenceMismatch {
-            operation: "finding minimization",
-            reason: "automatic interesting window does not match the original schedule",
-        });
-    }
-    let decisions = schedule.decisions();
-    let removable_start = config
-        .interesting_window()
-        .map_or(0, InterestingScheduleWindow::start);
-    let mut candidates = Vec::new();
-    {
-        let mut collector = MinimizationCandidateCollector {
-            seed: config.seed,
-            artifact,
-            decisions,
-            removable_start,
-            candidates: &mut candidates,
-            maximum_candidates,
-            remaining_work: maximum_candidates,
-            admitted_kept_indices: BTreeSet::new(),
-        };
-        if let Some(relevant) = config.causally_relevant_seqs()
-            && let Some(kept) = causal_shed_kept_indices(
-                decisions,
-                removable_start,
-                config.interesting_window().is_some(),
-                relevant,
-            )
-        {
-            collector.admit_candidate(kept);
-        }
-        if config.interesting_window().is_some() {
-            // Windowed automatic minimization only enumerates subsets of
-            // controllable explorer decisions (overrides, preemptions, and
-            // campaign branches). Trailing DeliveryOrder / RngDraw records are
-            // deterministically re-emitted during replay and cannot be removed
-            // independently without producing guaranteed replay divergence.
-            collector.collect_windowed_controllable_candidates();
-        } else {
-            collector.collect_campaign_branch_suffix_reductions();
-            for kept_len in 0..decisions.len().saturating_sub(removable_start) {
-                if collector.is_finished() {
-                    break;
-                }
-                let mut kept_indices = (0..removable_start).collect::<Vec<_>>();
-                collector.collect_for_len(
-                    removable_start + kept_len,
-                    removable_start,
-                    &mut kept_indices,
-                );
-            }
-        }
-    }
-    let relevant = config.causally_relevant_seqs();
-    candidates.sort_by(|left, right| {
-        left.schedule
-            .len()
-            .cmp(&right.schedule.len())
-            .then_with(|| {
-                relevant.map_or(std::cmp::Ordering::Equal, |seqs| {
-                    removed_relevant_count(&left.removed_indices, seqs)
-                        .cmp(&removed_relevant_count(&right.removed_indices, seqs))
-                })
-            })
-            .then_with(|| left.order_key.cmp(&right.order_key))
-            .then_with(|| left.removed_indices.cmp(&right.removed_indices))
-    });
-    Ok(candidates)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DdminProbeOutcome {
+    Accepted,
+    Rejected,
+    Skipped,
+    BudgetExhausted,
 }
 
-/// Builds the single candidate that sheds all causally irrelevant removable
-/// steps while keeping the authenticated prefix and all causally relevant steps.
-pub(in crate::model) fn causal_irrelevant_shed_candidate(
+/// Runs deterministic causal Zeller `ddmin` minimization followed by an exact
+/// 1-minimality verification sweep, bounded by the configured evaluation budget.
+///
+/// The driver validates `config` against `original`, optionally sheds all
+/// causally irrelevant removable decisions first when formal-oracle hints are
+/// attached, then runs Zeller's chunk/complement `ddmin` (`n = 2`, doubling up
+/// to `len`) across the full eligible removable pool, and finishes with a
+/// deduplicated 1-minimality pass so no single removable decision can still be
+/// dropped while preserving the target failure.
+pub(in crate::model) fn run_causal_ddmin_minimization<F>(
+    original: &FindingReproductionArtifact,
     config: &MinimizationConfig,
-    artifact: ContentHash,
-    schedule: &Schedule,
-) -> Result<Option<(Vec<usize>, MinimizationCandidate)>, EngineError> {
-    if !config.validates_schedule(schedule) {
-        return Err(EngineError::UnifiedOperationEvidenceMismatch {
-            operation: "finding minimization",
-            reason: "automatic interesting window does not match the original schedule",
-        });
-    }
-    let Some(relevant) = config.causally_relevant_seqs() else {
-        return Ok(None);
-    };
-    let decisions = schedule.decisions();
-    let removable_start = config
-        .interesting_window()
-        .map_or(0, InterestingScheduleWindow::start);
-    let Some(kept) = causal_shed_kept_indices(
-        decisions,
-        removable_start,
-        config.interesting_window().is_some(),
-        relevant,
-    ) else {
-        return Ok(None);
-    };
-    let candidate =
-        minimization_candidate_from_kept_indices(config.seed, artifact, decisions, &kept);
-    Ok(Some((kept, candidate)))
-}
-
-/// Enumerates strictly shorter subsets of `surviving_kept` in deterministic
-/// shortest-first order after Phase 1 has proven every irrelevant step can be
-/// dropped.
-pub(in crate::model) fn causal_shorter_subset_candidates(
-    config: &MinimizationConfig,
-    artifact: ContentHash,
-    schedule: &Schedule,
-    surviving_kept: &[usize],
-    maximum_candidates: usize,
-) -> Vec<MinimizationCandidate> {
-    let decisions = schedule.decisions();
-    let removable_start = config
-        .interesting_window()
-        .map_or(0, InterestingScheduleWindow::start);
-    let prefix: Vec<usize> = surviving_kept
-        .iter()
-        .copied()
-        .filter(|&index| index < removable_start)
-        .collect();
-    let removable_relevant: Vec<usize> = surviving_kept
-        .iter()
-        .copied()
-        .filter(|&index| index >= removable_start)
-        .collect();
-    let mut candidates = Vec::new();
-    let mut admitted = BTreeSet::new();
-    let mut remaining_work = maximum_candidates;
-
-    for target_removable_len in 0..removable_relevant.len() {
-        if candidates.len() >= maximum_candidates || remaining_work == 0 {
-            break;
-        }
-        let mut chosen = Vec::with_capacity(target_removable_len);
-        collect_index_subsets(
-            &removable_relevant,
-            target_removable_len,
-            0,
-            &mut chosen,
-            &mut |subset| {
-                if candidates.len() >= maximum_candidates || remaining_work == 0 {
-                    return;
-                }
-                remaining_work = remaining_work.saturating_sub(1);
-                let mut kept = prefix.clone();
-                kept.extend_from_slice(subset);
-                if kept
-                    .iter()
-                    .enumerate()
-                    .any(|(pos, &idx)| is_campaign_branch_selection(&decisions[idx]) && pos != idx)
-                {
-                    return;
-                }
-                if admitted.insert(kept.clone()) {
-                    candidates.push(minimization_candidate_from_kept_indices(
-                        config.seed,
-                        artifact,
-                        decisions,
-                        &kept,
-                    ));
-                }
-            },
-        );
-    }
-
-    candidates.sort_by(|left, right| {
-        left.schedule
-            .len()
-            .cmp(&right.schedule.len())
-            .then_with(|| left.order_key.cmp(&right.order_key))
-            .then_with(|| left.removed_indices.cmp(&right.removed_indices))
-    });
-    candidates
-}
-
-fn collect_index_subsets<F>(
-    pool: &[usize],
-    target_len: usize,
-    start: usize,
-    chosen: &mut Vec<usize>,
-    emit: &mut F,
-) where
-    F: FnMut(&[usize]),
+    failure_fingerprint: &mut F,
+) -> Result<(FindingReproductionArtifact, Vec<MinimizationAttempt>), EngineError>
+where
+    F: FnMut(&FindingReproductionArtifact) -> Result<Option<ContentHash>, EngineError>,
 {
-    if chosen.len() == target_len {
-        emit(chosen);
-        return;
+    let schedule = original.artifact.schedule();
+    if !config.validates_schedule(schedule) {
+        return Err(EngineError::UnifiedOperationEvidenceMismatch {
+            operation: "finding minimization",
+            reason: "automatic interesting window does not match the original schedule",
+        });
     }
-    let remaining = target_len - chosen.len();
-    let max_start = pool.len().saturating_sub(remaining);
-    for pos in start..=max_start {
-        chosen.push(pool[pos]);
-        collect_index_subsets(pool, target_len, pos + 1, chosen, emit);
-        chosen.pop();
-    }
-}
 
-fn causal_shed_kept_indices(
-    decisions: &[Decision],
-    removable_start: usize,
-    windowed: bool,
-    relevant: &BTreeSet<u64>,
-) -> Option<Vec<usize>> {
-    let removable: Vec<usize> = if windowed {
+    let decisions = schedule.decisions();
+    let removable_start = config
+        .interesting_window()
+        .map_or(0, InterestingScheduleWindow::start);
+    let windowed = config.interesting_window().is_some();
+    let artifact_limit = minimization_candidate_limit(&original.artifact);
+    let max_evaluations = config
+        .max_evaluations()
+        .map_or(artifact_limit, |cap| cap.min(artifact_limit));
+
+    let initial_pool: Vec<usize> = if windowed {
         (removable_start..decisions.len())
             .filter(|&index| {
                 super::reproduction::is_automatic_minimization_controllable(&decisions[index])
@@ -409,49 +240,324 @@ fn causal_shed_kept_indices(
         (removable_start..decisions.len()).collect()
     };
 
-    // Order drop candidates so irrelevant steps come strictly first; take the
-    // maximal prefix of irrelevant steps to drop.
-    let drop_order =
-        super::reproduction::order_drop_candidates_by_causal_relevance(&removable, relevant);
-    let irrelevant_drops: BTreeSet<usize> = drop_order
-        .into_iter()
-        .take_while(|&index| !relevant.contains(&(index as u64)))
-        .collect();
-    if irrelevant_drops.is_empty() {
-        return None;
-    }
-
-    let kept = if windowed {
-        let kept_ctrl: Vec<usize> = removable
-            .iter()
-            .copied()
-            .filter(|index| !irrelevant_drops.contains(index))
-            .collect();
-        expand_controllable_subset(&removable, &kept_ctrl)
-    } else {
-        (0..decisions.len())
-            .filter(|index| !irrelevant_drops.contains(index))
-            .collect()
+    let mut driver = CausalDdminDriver {
+        original,
+        target: original.finding_fingerprint,
+        seed: config.seed,
+        decisions,
+        removable_start,
+        windowed,
+        initial_pool: &initial_pool,
+        max_evaluations,
+        minimized: original.clone(),
+        current_kept_len: decisions.len(),
+        tested_schedules: BTreeSet::from([schedule.content_hash()]),
+        attempts: Vec::new(),
     };
 
-    if kept.len() >= decisions.len() {
-        return None;
+    if initial_pool.is_empty() {
+        // A windowed suffix containing only uncontrollable replay records still
+        // emits the single drop candidate removing the trailing suffix.
+        if windowed && removable_start < decisions.len() {
+            let kept = (0..removable_start).collect::<Vec<_>>();
+            let _ = driver.probe_kept_indices(&kept, failure_fingerprint)?;
+        }
+        return Ok((driver.minimized, driver.attempts));
     }
-    if kept
-        .iter()
-        .enumerate()
-        .any(|(pos, &idx)| is_campaign_branch_selection(&decisions[idx]) && pos != idx)
+
+    let mut active = initial_pool.clone();
+
+    // Phase 1: When formal-oracle causal-relevance hints are attached, probe
+    // shedding all irrelevant removable steps in a single evaluation first.
+    if let Some(relevant) = config.causally_relevant_seqs() {
+        let drop_order =
+            super::reproduction::order_drop_candidates_by_causal_relevance(&active, relevant);
+        let irrelevant_drops: BTreeSet<usize> = drop_order
+            .into_iter()
+            .take_while(|&index| !relevant.contains(&(index as u64)))
+            .collect();
+        if !irrelevant_drops.is_empty() {
+            let relevant_subset: Vec<usize> = active
+                .iter()
+                .copied()
+                .filter(|index| !irrelevant_drops.contains(index))
+                .collect();
+            if relevant_subset.len() < active.len()
+                && driver.probe_subset(&relevant_subset, failure_fingerprint)?
+                    == DdminProbeOutcome::Accepted
+            {
+                active = relevant_subset;
+            }
+        }
+    }
+
+    // Phase 2: Probe dropping the entire removable pool before partitioning.
+    if !active.is_empty()
+        && !driver.is_exhausted()
+        && driver.probe_subset(&[], failure_fingerprint)? == DdminProbeOutcome::Accepted
     {
-        return None;
+        active.clear();
     }
-    Some(kept)
+
+    // Phase 3: Deterministic Zeller ddmin (n = 2, chunk/complement split,
+    // granularity doubling up to active.len()).
+    let mut granularity = 2_usize;
+    while !active.is_empty() && !driver.is_exhausted() {
+        let m = active.len();
+        let n = granularity.min(m);
+        let chunks = split_chunks(&active, n);
+        let mut shrank = false;
+
+        if n > 1 {
+            for chunk in &chunks {
+                match driver.probe_subset(chunk, failure_fingerprint)? {
+                    DdminProbeOutcome::Accepted => {
+                        active = chunk.clone();
+                        granularity = 2;
+                        shrank = true;
+                        break;
+                    }
+                    DdminProbeOutcome::BudgetExhausted => break,
+                    DdminProbeOutcome::Rejected | DdminProbeOutcome::Skipped => {}
+                }
+            }
+            if shrank {
+                continue;
+            }
+            if driver.is_exhausted() {
+                break;
+            }
+        }
+
+        let complement_order = order_chunk_indices(&chunks, config.causally_relevant_seqs());
+        for chunk_idx in complement_order {
+            let complement = complement_of_chunk(&chunks, chunk_idx);
+            match driver.probe_subset(&complement, failure_fingerprint)? {
+                DdminProbeOutcome::Accepted => {
+                    active = complement;
+                    granularity = n.saturating_sub(1).max(2);
+                    shrank = true;
+                    break;
+                }
+                DdminProbeOutcome::BudgetExhausted => break,
+                DdminProbeOutcome::Rejected | DdminProbeOutcome::Skipped => {}
+            }
+        }
+        if shrank {
+            continue;
+        }
+        if driver.is_exhausted() {
+            break;
+        }
+
+        if n < m {
+            granularity = n.saturating_mul(2).min(m);
+        } else {
+            break;
+        }
+    }
+
+    // Phase 4: Exact 1-minimality verification sweep. Deduplication avoids
+    // repeating any singleton complement already probed when ddmin reached
+    // granularity == active.len(), while ensuring no removable decision
+    // unlocked by earlier branch drops remains redundant.
+    while !active.is_empty() && !driver.is_exhausted() {
+        let drop_order = match config.causally_relevant_seqs() {
+            Some(relevant) => {
+                super::reproduction::order_drop_candidates_by_causal_relevance(&active, relevant)
+            }
+            None => active.clone(),
+        };
+        let mut shrank = false;
+        for drop_idx in drop_order {
+            if driver.is_exhausted() {
+                break;
+            }
+            let reduced: Vec<usize> = active
+                .iter()
+                .copied()
+                .filter(|&index| index != drop_idx)
+                .collect();
+            match driver.probe_subset(&reduced, failure_fingerprint)? {
+                DdminProbeOutcome::Accepted => {
+                    active = reduced;
+                    shrank = true;
+                    break;
+                }
+                DdminProbeOutcome::BudgetExhausted => break,
+                DdminProbeOutcome::Rejected | DdminProbeOutcome::Skipped => {}
+            }
+        }
+        if !shrank {
+            break;
+        }
+    }
+
+    Ok((driver.minimized, driver.attempts))
 }
 
-fn removed_relevant_count(removed_indices: &[usize], relevant: &BTreeSet<u64>) -> usize {
-    removed_indices
+struct CausalDdminDriver<'a> {
+    original: &'a FindingReproductionArtifact,
+    target: ContentHash,
+    seed: Seed,
+    decisions: &'a [Decision],
+    removable_start: usize,
+    windowed: bool,
+    initial_pool: &'a [usize],
+    max_evaluations: usize,
+    minimized: FindingReproductionArtifact,
+    current_kept_len: usize,
+    tested_schedules: BTreeSet<ContentHash>,
+    attempts: Vec<MinimizationAttempt>,
+}
+
+impl CausalDdminDriver<'_> {
+    fn is_exhausted(&self) -> bool {
+        self.attempts.len() >= self.max_evaluations
+    }
+
+    fn expand_subset(&self, subset: &[usize]) -> Vec<usize> {
+        if self.windowed {
+            expand_controllable_subset(self.initial_pool, subset)
+        } else {
+            let mut kept = (0..self.removable_start).collect::<Vec<_>>();
+            kept.extend_from_slice(subset);
+            kept
+        }
+    }
+
+    fn probe_subset<F>(
+        &mut self,
+        subset: &[usize],
+        failure_fingerprint: &mut F,
+    ) -> Result<DdminProbeOutcome, EngineError>
+    where
+        F: FnMut(&FindingReproductionArtifact) -> Result<Option<ContentHash>, EngineError>,
+    {
+        let kept = self.expand_subset(subset);
+        self.probe_kept_indices(&kept, failure_fingerprint)
+    }
+
+    fn probe_kept_indices<F>(
+        &mut self,
+        kept: &[usize],
+        failure_fingerprint: &mut F,
+    ) -> Result<DdminProbeOutcome, EngineError>
+    where
+        F: FnMut(&FindingReproductionArtifact) -> Result<Option<ContentHash>, EngineError>,
+    {
+        if self.is_exhausted() {
+            return Ok(DdminProbeOutcome::BudgetExhausted);
+        }
+        if kept.len() >= self.current_kept_len || !is_valid_kept_indices(self.decisions, kept) {
+            return Ok(DdminProbeOutcome::Skipped);
+        }
+
+        let candidate = minimization_candidate_from_kept_indices(
+            self.seed,
+            self.original.artifact.id(),
+            self.decisions,
+            kept,
+        );
+        let schedule_hash = candidate.schedule.content_hash();
+        if !self.tested_schedules.insert(schedule_hash) {
+            return Ok(DdminProbeOutcome::Skipped);
+        }
+
+        let configuration = Configuration {
+            def: self.original.artifact.scenario_def(),
+            schedule: candidate.schedule,
+        };
+        let finding = FindingReproductionArtifact::capture(
+            self.original.discovery_path,
+            self.target,
+            self.original.artifact.scenario_form(),
+            &configuration,
+        )?;
+        let observed_fingerprint = failure_fingerprint(&finding)?;
+        let accepted = observed_fingerprint == Some(self.target);
+        self.attempts.push(MinimizationAttempt {
+            sequence: self.attempts.len() as u64,
+            removed_indices: candidate.removed_indices,
+            removed_decisions: candidate.removed_decisions,
+            candidate_artifact: finding.artifact.id(),
+            candidate_schedule: finding.artifact.schedule().content_hash(),
+            replayed_state: finding.replay.state,
+            observed_fingerprint,
+            accepted,
+        });
+
+        if accepted {
+            self.current_kept_len = kept.len();
+            self.minimized = finding;
+            Ok(DdminProbeOutcome::Accepted)
+        } else {
+            Ok(DdminProbeOutcome::Rejected)
+        }
+    }
+}
+
+/// Splits `items` into `n` contiguous non-empty chunks (`1 <= n <= items.len()`).
+///
+/// The first `items.len() % n` chunks receive `items.len() / n + 1` elements
+/// and the remaining chunks receive `items.len() / n` elements. When
+/// `n == items.len()`, every chunk is a singleton.
+fn split_chunks(items: &[usize], n: usize) -> Vec<Vec<usize>> {
+    if items.is_empty() || n == 0 {
+        return Vec::new();
+    }
+    let parts = n.min(items.len());
+    let base = items.len() / parts;
+    let remainder = items.len() % parts;
+    let mut chunks = Vec::with_capacity(parts);
+    let mut offset = 0;
+    for part in 0..parts {
+        let len = base + usize::from(part < remainder);
+        chunks.push(items[offset..offset + len].to_vec());
+        offset += len;
+    }
+    chunks
+}
+
+/// Returns all elements from `chunks` except those belonging to `excluded_chunk`.
+fn complement_of_chunk(chunks: &[Vec<usize>], excluded_chunk: usize) -> Vec<usize> {
+    let total_len: usize = chunks
         .iter()
-        .filter(|&&index| relevant.contains(&(index as u64)))
-        .count()
+        .enumerate()
+        .filter(|&(idx, _)| idx != excluded_chunk)
+        .map(|(_, chunk)| chunk.len())
+        .sum();
+    let mut complement = Vec::with_capacity(total_len);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        if idx != excluded_chunk {
+            complement.extend_from_slice(chunk);
+        }
+    }
+    complement
+}
+
+/// Deterministically orders chunk indices for complement removal so chunks with
+/// fewer causally relevant decisions are dropped first when hints are present.
+fn order_chunk_indices(chunks: &[Vec<usize>], relevant: Option<&BTreeSet<u64>>) -> Vec<usize> {
+    let mut indices = (0..chunks.len()).collect::<Vec<_>>();
+    if let Some(relevant) = relevant {
+        indices.sort_by_key(|&chunk_idx| {
+            let relevant_count = chunks[chunk_idx]
+                .iter()
+                .filter(|&&decision_idx| relevant.contains(&(decision_idx as u64)))
+                .count();
+            (relevant_count, chunk_idx)
+        });
+    }
+    indices
+}
+
+/// Reports whether every kept campaign branch selection retains its complete
+/// authenticated prefix at its original schedule index.
+fn is_valid_kept_indices(decisions: &[Decision], kept: &[usize]) -> bool {
+    kept.iter()
+        .enumerate()
+        .all(|(pos, &idx)| !is_campaign_branch_selection(&decisions[idx]) || pos == idx)
 }
 
 pub(in crate::model) fn minimization_candidate_limit(artifact: &ReproductionArtifact) -> usize {
@@ -475,172 +581,6 @@ pub(in crate::model) fn minimization_candidate_limit(artifact: &ReproductionArti
         .checked_div(per_candidate.max(1))
         .unwrap_or(0)
         .min(MAX_MINIMIZATION_CANDIDATES)
-}
-
-struct MinimizationCandidateCollector<'a> {
-    seed: Seed,
-    artifact: ContentHash,
-    decisions: &'a [Decision],
-    removable_start: usize,
-    candidates: &'a mut Vec<MinimizationCandidate>,
-    maximum_candidates: usize,
-    remaining_work: usize,
-    admitted_kept_indices: BTreeSet<Vec<usize>>,
-}
-
-impl MinimizationCandidateCollector<'_> {
-    fn is_full(&self) -> bool {
-        self.candidates.len() >= self.maximum_candidates
-    }
-
-    fn is_finished(&self) -> bool {
-        self.is_full() || self.remaining_work == 0
-    }
-
-    fn collect_windowed_controllable_candidates(&mut self) {
-        let controllable = (self.removable_start..self.decisions.len())
-            .filter(|&index| {
-                super::reproduction::is_automatic_minimization_controllable(&self.decisions[index])
-            })
-            .collect::<Vec<_>>();
-        if controllable.is_empty() {
-            if self.removable_start < self.decisions.len() {
-                self.admit_candidate((0..self.removable_start).collect());
-            }
-            return;
-        }
-
-        if controllable
-            .iter()
-            .any(|&index| is_campaign_branch_selection(&self.decisions[index]))
-        {
-            // Prioritize dropping the full window, then keeping each campaign
-            // branch prefix that actually drops at least one later controllable
-            // decision.
-            self.admit_candidate(expand_controllable_subset(&controllable, &[]));
-            for pos in 0..controllable.len().saturating_sub(1) {
-                if self.is_finished() {
-                    break;
-                }
-                if is_campaign_branch_selection(&self.decisions[controllable[pos]]) {
-                    self.admit_candidate(expand_controllable_subset(
-                        &controllable,
-                        &controllable[..=pos],
-                    ));
-                }
-            }
-        }
-
-        for kept_len in 0..controllable.len() {
-            if self.is_finished() {
-                break;
-            }
-            let mut kept_ctrl = Vec::with_capacity(kept_len);
-            self.collect_controllable_for_len(&controllable, kept_len, 0, &mut kept_ctrl);
-        }
-    }
-
-    fn collect_controllable_for_len(
-        &mut self,
-        controllable: &[usize],
-        kept_len: usize,
-        start_pos: usize,
-        kept_ctrl: &mut Vec<usize>,
-    ) {
-        if self.is_finished() {
-            return;
-        }
-        if kept_ctrl.len() == kept_len {
-            self.admit_candidate(expand_controllable_subset(controllable, kept_ctrl));
-            return;
-        }
-        let remaining = kept_len - kept_ctrl.len();
-        let max_start = controllable.len().saturating_sub(remaining);
-        for pos in start_pos..=max_start {
-            if self.is_finished() {
-                break;
-            }
-            let index = controllable[pos];
-            if is_campaign_branch_selection(&self.decisions[index]) && kept_ctrl.len() != pos {
-                // A campaign branch selection authenticates the complete
-                // schedule prefix at its original index.
-                self.spend_work();
-                continue;
-            }
-            kept_ctrl.push(index);
-            self.collect_controllable_for_len(controllable, kept_len, pos + 1, kept_ctrl);
-            kept_ctrl.pop();
-        }
-    }
-
-    fn collect_campaign_branch_suffix_reductions(&mut self) {
-        if !self.decisions[self.removable_start..]
-            .iter()
-            .any(is_campaign_branch_selection)
-        {
-            return;
-        }
-
-        // Always retain the empty candidate, then reserve the remaining bounded
-        // window for exact branch prefixes that can remove a trailing suffix.
-        self.admit_candidate((0..self.removable_start).collect());
-        for index in self.removable_start..self.decisions.len().saturating_sub(1) {
-            if self.is_finished() {
-                break;
-            }
-            if is_campaign_branch_selection(&self.decisions[index]) {
-                self.admit_candidate((0..=index).collect());
-            }
-        }
-    }
-
-    fn admit_candidate(&mut self, kept_indices: Vec<usize>) {
-        if !self.spend_work() || !self.admitted_kept_indices.insert(kept_indices.clone()) {
-            return;
-        }
-        self.candidates
-            .push(minimization_candidate_from_kept_indices(
-                self.seed,
-                self.artifact,
-                self.decisions,
-                &kept_indices,
-            ));
-    }
-
-    fn spend_work(&mut self) -> bool {
-        let Some(remaining) = self.remaining_work.checked_sub(1) else {
-            return false;
-        };
-        self.remaining_work = remaining;
-        true
-    }
-
-    fn collect_for_len(&mut self, kept_len: usize, start: usize, kept_indices: &mut Vec<usize>) {
-        if self.is_finished() {
-            return;
-        }
-        if kept_indices.len() == kept_len {
-            self.admit_candidate(kept_indices.clone());
-            return;
-        }
-        let remaining = kept_len - kept_indices.len();
-        let max_start = self.decisions.len().saturating_sub(remaining);
-        for index in start..=max_start {
-            if self.is_finished() {
-                break;
-            }
-            if is_campaign_branch_selection(&self.decisions[index]) && kept_indices.len() != index {
-                // A campaign branch selection authenticates the complete
-                // schedule prefix at its original index. Reject the branch as
-                // soon as that prefix can no longer be complete.
-                self.spend_work();
-                continue;
-            }
-            kept_indices.push(index);
-            self.collect_for_len(kept_len, index + 1, kept_indices);
-            kept_indices.pop();
-        }
-    }
 }
 
 fn expand_controllable_subset(controllable: &[usize], kept_ctrl: &[usize]) -> Vec<usize> {

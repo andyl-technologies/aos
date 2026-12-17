@@ -553,6 +553,7 @@ pub(super) fn no_op_minimization_run(
             seed: Seed::from_u64(0x5452_4936),
             interesting_window: None,
             causally_relevant_seqs: None,
+            max_evaluations: None,
             target_fingerprint: finding.finding_fingerprint,
             original: finding.clone(),
             minimized: finding.clone(),

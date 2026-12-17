@@ -188,7 +188,10 @@ pub(super) fn replay_recorded_signature_pass(
     let mut replay_error = None;
     let run = finding
         .minimize(
-            MinimizationConfig::automatic_interesting_suffix(seed, finding.artifact.schedule()),
+            MinimizationConfig::automatic_full_controllable_window(
+                seed,
+                finding.artifact.schedule(),
+            ),
             |candidate| {
                 let Some(observed) = observations.get(next_observation) else {
                     replay_error = Some("finding minimization replay observation count");
@@ -290,7 +293,10 @@ where
     let mut first_replay = true;
     let run = finding
         .minimize(
-            MinimizationConfig::automatic_interesting_suffix(seed, finding.artifact.schedule()),
+            MinimizationConfig::automatic_full_controllable_window(
+                seed,
+                finding.artifact.schedule(),
+            ),
             |candidate| {
                 let observed = signature_oracle(candidate)?;
                 let preserves_signature = observed
@@ -361,6 +367,7 @@ pub(super) fn encode_crucible_minimization_policy(config: MinimizationConfig) ->
             bytes.push(match window.basis() {
                 crucible_engine::InterestingScheduleWindowBasis::LatestCampaignBranch => 1,
                 crucible_engine::InterestingScheduleWindowBasis::TerminalSuffix => 2,
+                crucible_engine::InterestingScheduleWindowBasis::FullControllableWindow => 3,
             });
         }
         None => bytes.push(0),
