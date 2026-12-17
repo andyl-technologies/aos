@@ -280,6 +280,8 @@ impl ConcurrentSimulationBackend for NodeRecordingBackend {
                     rng_evidence,
                     network_outputs: current,
                     observations,
+                    block_ops: Vec::new(),
+                    ninep_ops: Vec::new(),
                 })
             })
             .collect();

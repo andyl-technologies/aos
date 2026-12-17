@@ -206,6 +206,8 @@ impl ConcurrentSimulationBackend for LeapfrogObservationBackend {
                         rng_evidence: Vec::new(),
                         network_outputs,
                         observations,
+                        block_ops: Vec::new(),
+                        ninep_ops: Vec::new(),
                     },
                 ))
             })

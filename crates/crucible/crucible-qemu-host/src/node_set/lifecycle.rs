@@ -171,6 +171,7 @@ impl QemuNodeSet {
             match replacement {
                 Some(mut replacement) => {
                     replacement.set_formal_sink(&node.name, self.formal_sink.cloned_sink());
+                    replacement.set_guest_tape_storage_recording(self.guest_tape_storage_recording);
                     let current = self
                         .nodes
                         .get_mut(&node)

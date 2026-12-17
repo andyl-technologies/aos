@@ -55,6 +55,90 @@ pub struct QemuLive9pIoServicer {
         BTreeMap<(u64, NinepRequestIdentity), (NinepRequestOpportunity, bool)>,
     node_id: Option<String>,
     formal_sink: FormalSinkSlot,
+    guest_tape_recording: bool,
+    guest_tape_device_id: Option<String>,
+    observed_guest_tape_ninep_ops: Vec<crucible_engine::GuestTapeNinepOp>,
+}
+
+fn decode_ninep_walk_path(frame: &[u8]) -> String {
+    use crucible_device::ninep::codec::HEADER_LEN;
+    // Twalk body: fid[4] newfid[4] nwname[2] nwname*(len[2] name[len])
+    let mut cursor = HEADER_LEN + 8;
+    let Some(nwname_bytes) = frame.get(cursor..cursor + 2) else {
+        return String::new();
+    };
+    let nwname = usize::from(u16::from_le_bytes([nwname_bytes[0], nwname_bytes[1]]));
+    cursor += 2;
+    let mut parts = Vec::with_capacity(nwname.min(32));
+    for _ in 0..nwname {
+        let Some(len_bytes) = frame.get(cursor..cursor + 2) else {
+            return String::new();
+        };
+        let len = usize::from(u16::from_le_bytes([len_bytes[0], len_bytes[1]]));
+        cursor += 2;
+        let Some(name_bytes) = frame.get(cursor..cursor + len) else {
+            return String::new();
+        };
+        let Ok(name) = std::str::from_utf8(name_bytes) else {
+            return String::new();
+        };
+        parts.push(name);
+        cursor += len;
+    }
+    parts.join("/")
+}
+
+fn guest_tape_ninep_op_from_frame(
+    device_id: Option<&str>,
+    frame: &[u8],
+) -> Option<crucible_engine::GuestTapeNinepOp> {
+    use crucible_device::ninep::codec::{
+        HEADER_LEN, TATTACH, TCLUNK, TFSYNC, TGETATTR, TLCREATE, TLOPEN, TMKDIR, TREAD, TREADDIR,
+        TRENAMEAT, TSETATTR, TSTATFS, TUNLINKAT, TVERSION, TWALK, TWRITE,
+    };
+    if frame.len() < HEADER_LEN {
+        return None;
+    }
+    let msg_type = frame[4];
+    let op_kind = match msg_type {
+        TVERSION => "version",
+        TATTACH => "attach",
+        TWALK => "walk",
+        TLOPEN => "lopen",
+        TLCREATE => "lcreate",
+        TREAD => "read",
+        TWRITE => "write",
+        TCLUNK => "clunk",
+        TGETATTR => "getattr",
+        TSETATTR => "setattr",
+        TREADDIR => "readdir",
+        TMKDIR => "mkdir",
+        TUNLINKAT => "unlinkat",
+        TRENAMEAT => "renameat",
+        TFSYNC => "fsync",
+        TSTATFS => "statfs",
+        _ => return None,
+    };
+    let offset = match msg_type {
+        TREAD | TWRITE | TREADDIR => frame
+            .get(HEADER_LEN + 4..HEADER_LEN + 12)
+            .and_then(|slice| <[u8; 8]>::try_from(slice).ok())
+            .map_or(0, u64::from_le_bytes),
+        _ => 0,
+    };
+    let path = if msg_type == TWALK {
+        decode_ninep_walk_path(frame)
+    } else {
+        String::new()
+    };
+    Some(crucible_engine::GuestTapeNinepOp {
+        op_kind: String::from(op_kind),
+        device_id: device_id.map(str::to_owned),
+        path,
+        offset,
+        hex: Some(crucible_engine::encode_lower_hex(frame)),
+        utf8: None,
+    })
 }
 
 /// Complete reversible state for one coordinator-owned service transaction.
@@ -98,6 +182,8 @@ impl QemuLive9pIoServicer {
         continuation.restore_checkpoint(execution_binding, &checkpoint)?;
         continuation.node_id = self.node_id.clone();
         continuation.formal_sink = self.formal_sink.clone();
+        continuation.guest_tape_recording = self.guest_tape_recording;
+        continuation.guest_tape_device_id = self.guest_tape_device_id.clone();
         Ok(continuation)
     }
 
@@ -216,6 +302,9 @@ impl QemuLive9pIoServicer {
             pending_fault_opportunities: BTreeMap::new(),
             node_id: None,
             formal_sink: FormalSinkSlot::none(),
+            guest_tape_recording: false,
+            guest_tape_device_id: None,
+            observed_guest_tape_ninep_ops: Vec::new(),
         })
     }
 
@@ -241,6 +330,31 @@ impl QemuLive9pIoServicer {
     /// Replaces the logical node identifier stamped on emitted formal trace events.
     pub fn set_node_id(&mut self, node_id: impl Into<String>) {
         self.node_id = Some(node_id.into());
+    }
+
+    /// Enables or disables zero-overhead guest-tape 9P-operation capture.
+    ///
+    /// When disabled, servicing performs zero extra snapshotting, decoding, hex
+    /// encoding, or allocation and clears any buffered observations.
+    pub fn set_guest_tape_recording(&mut self, enabled: bool) {
+        self.guest_tape_recording = enabled;
+        if !enabled {
+            self.observed_guest_tape_ninep_ops.clear();
+        }
+    }
+
+    /// Sets an explicit canonical 9P device identifier stamped on recorded
+    /// [`crucible_engine::GuestTapeNinepOp`] records.
+    pub fn set_guest_tape_device_id(&mut self, device_id: Option<String>) {
+        self.guest_tape_device_id = device_id;
+    }
+
+    /// Drains all 9P operations observed since the previous quantum boundary.
+    pub fn drain_guest_tape_ninep_ops(&mut self) -> Vec<crucible_engine::GuestTapeNinepOp> {
+        if !self.guest_tape_recording && self.observed_guest_tape_ninep_ops.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.observed_guest_tape_ninep_ops)
     }
 
     /// Requires an authenticated signal decision for every production request.
@@ -501,11 +615,15 @@ impl QemuLive9pIoServicer {
             ));
         }
         let Self {
+            world_binding,
             region,
             device,
             vm_slot,
             frames_processed,
             pending_fault_opportunities,
+            guest_tape_recording,
+            guest_tape_device_id,
+            observed_guest_tape_ninep_ops,
             ..
         } = self;
         let pair = region
@@ -542,6 +660,15 @@ impl QemuLive9pIoServicer {
         }
         *device = prepared.staged_device;
         *frames_processed += 1;
+        if *guest_tape_recording {
+            let device_id = guest_tape_device_id
+                .as_deref()
+                .or_else(|| world_binding.as_ref().map(|binding| binding.device_id()));
+            if let Some(op) = guest_tape_ninep_op_from_frame(device_id, &expected.opportunity.frame)
+            {
+                observed_guest_tape_ninep_ops.push(op);
+            }
+        }
         let next_completion_icount = device.core().next_exact_local_event();
         pending_fault_opportunities.insert(
             (expected.completion_icount, expected.opportunity.identity),
@@ -712,6 +839,7 @@ impl QemuLive9pIoServicer {
                 )
             })
             .collect();
+        self.observed_guest_tape_ninep_ops.clear();
         Ok(())
     }
 
@@ -974,11 +1102,15 @@ impl QemuLive9pIoServicer {
         F: FnOnce(usize, Option<u64>),
     {
         let Self {
+            world_binding,
             region,
             device,
             vm_slot,
             frames_processed,
             frames_delivered,
+            guest_tape_recording,
+            guest_tape_device_id,
+            observed_guest_tape_ninep_ops,
             ..
         } = self;
         let vm_slot = *vm_slot;
@@ -999,9 +1131,38 @@ impl QemuLive9pIoServicer {
             ..
         } = first;
 
+        // Zero-overhead when guest-tape recording is disabled: skip ring
+        // snapshot, 9P header decode, and hex encoding completely.
+        let pending_tape_ops = if *guest_tape_recording {
+            let device_id = guest_tape_device_id
+                .as_deref()
+                .or_else(|| world_binding.as_ref().map(|binding| binding.device_id()));
+            request_header
+                .snapshot(request_entries)
+                .ok()
+                .map(|snap| {
+                    snap.frames
+                        .into_iter()
+                        .map(|frame| {
+                            frame.payload().ok().and_then(|payload| {
+                                guest_tape_ninep_op_from_frame(device_id, payload)
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let inbox = device
             .process_shmem_inbox(request_header, request_entries, node_slot)
             .map_err(|source| QemuLive9pIoServicerError::Device { source })?;
+        if *guest_tape_recording && inbox.processed > 0 {
+            for op in pending_tape_ops.into_iter().take(inbox.processed).flatten() {
+                observed_guest_tape_ninep_ops.push(op);
+            }
+        }
         *frames_processed += inbox.processed;
         // Capture the COMPUTEd horizon before delivery. If host polling first
         // observes a request after its deadline, this service call may also

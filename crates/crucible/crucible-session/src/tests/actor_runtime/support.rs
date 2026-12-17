@@ -195,6 +195,8 @@ impl crucible_engine::ConcurrentSimulationBackend for CoverageBackend {
                         rng_evidence: Vec::new(),
                         network_outputs: Vec::new(),
                         observations,
+                        block_ops: Vec::new(),
+                        ninep_ops: Vec::new(),
                     },
                 ))
             })

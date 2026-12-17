@@ -117,6 +117,9 @@ pub(super) fn wire_scheduler_and_faults(
     if let Some(sink) = config.formal_sink() {
         assembled.backends.set_formal_sink(Some(Arc::clone(sink)));
     }
+    if config.guest_tape_sink().is_some() {
+        assembled.backends.set_guest_tape_storage_recording(true);
+    }
 
     let storage_fault_observations = Arc::new(std::sync::Mutex::new(
         storage_faults::ProductionFaultObservationJournal::default(),

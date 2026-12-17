@@ -79,6 +79,8 @@ fn internal_cap_horizon_cannot_publish_a_semantic_step() {
                 rng_evidence: Vec::new(),
                 network_outputs: Vec::new(),
                 observations: Vec::new(),
+                block_ops: Vec::new(),
+                ninep_ops: Vec::new(),
             })
         })
         .collect();

@@ -136,6 +136,10 @@ pub struct ConcurrentBackendRunOutcome {
     pub network_outputs: Vec<BackendNetworkOutput>,
     /// Observational events drained on the node owner thread.
     pub observations: Vec<ObservableEvent>,
+    /// Guest block operations observed during this RUN when guest-tape recording is enabled.
+    pub block_ops: Vec<crate::GuestTapeBlockOp>,
+    /// Guest 9P2000.L operations observed during this RUN when guest-tape recording is enabled.
+    pub ninep_ops: Vec<crate::GuestTapeNinepOp>,
 }
 
 /// Backend collection capable of executing independent scheduler RUNs in parallel.

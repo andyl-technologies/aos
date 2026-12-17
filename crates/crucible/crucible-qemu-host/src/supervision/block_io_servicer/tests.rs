@@ -760,3 +760,86 @@ fn pin_next_request_completion_tightens_deadline_before_advancing_read_index() {
         assert_eq!(pair.first.header.write_index(), 2);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn guest_tape_recording_captures_block_ops_only_when_enabled() {
+    let latency = BlockLatency::new(0, 0, 0, 0, 0);
+    let (_file, _region_len, mut servicer) = checkpoint_fixture_with_latency(latency);
+
+    let enqueue = |servicer: &mut QemuLiveBlockIoServicer, seq: u32, request: &BlockRequest| {
+        let payload = request
+            .encode()
+            .unwrap_or_else(|error| panic!("encode block request: {error}"));
+        let frame = crucible_qemu_shmem::FrameEntry::new(u64::from(seq) * 100, 0, seq, &payload)
+            .unwrap_or_else(|error| panic!("build block frame: {error}"));
+        let pair = servicer
+            .region
+            .node_directed_ring_pair_mut(0, 0, SLOT_BLK_IO as u32, SLOT_BLK_IO as u32, 0)
+            .unwrap_or_else(|error| panic!("borrow block rings: {error}"));
+        pair.first
+            .header
+            .enqueue(pair.first.entries, &frame)
+            .unwrap_or_else(|error| panic!("enqueue block frame: {error}"));
+    };
+
+    // Recording disabled by default: serviced ops are not buffered.
+    enqueue(
+        &mut servicer,
+        1,
+        &BlockRequest::write(1, 0, b"SKIP".to_vec()),
+    );
+    let step = servicer
+        .service(100)
+        .unwrap_or_else(|error| panic!("service disabled write: {error}"));
+    assert_eq!(step.processed, 1);
+    servicer.record_guest_tape_power_loss();
+    assert!(servicer.drain_guest_tape_block_ops().is_empty());
+
+    // Enable recording: capture exact write, flush, read, identify, and power_loss.
+    servicer.set_guest_tape_recording(true);
+    servicer.set_guest_tape_device_id(Some(String::from("disk0")));
+
+    enqueue(
+        &mut servicer,
+        2,
+        &BlockRequest::write(2, 64, b"DATA".to_vec()),
+    );
+    enqueue(&mut servicer, 3, &BlockRequest::flush(3));
+    enqueue(&mut servicer, 4, &BlockRequest::read(4, 64, 4));
+    enqueue(&mut servicer, 5, &BlockRequest::get_length(5));
+    for tick in [200, 300, 400, 500] {
+        let s = servicer
+            .service(tick)
+            .unwrap_or_else(|error| panic!("service recorded op: {error}"));
+        assert_eq!(s.processed, 1);
+    }
+    servicer.record_guest_tape_power_loss();
+
+    let ops = servicer.drain_guest_tape_block_ops();
+    assert_eq!(ops.len(), 5);
+    assert_eq!(ops[0].op_kind, "write");
+    assert_eq!(ops[0].device_id.as_deref(), Some("disk0"));
+    assert_eq!(ops[0].offset, 64);
+    assert_eq!(ops[0].length, 4);
+    assert_eq!(ops[0].hex.as_deref(), Some("44415441"));
+
+    assert_eq!(ops[1].op_kind, "flush");
+    assert_eq!(ops[1].device_id.as_deref(), Some("disk0"));
+    assert_eq!(ops[1].hex, None);
+
+    assert_eq!(ops[2].op_kind, "read");
+    assert_eq!(ops[2].offset, 64);
+    assert_eq!(ops[2].length, 4);
+    assert_eq!(ops[2].hex, None);
+
+    assert_eq!(ops[3].op_kind, "identify");
+    assert_eq!(ops[3].offset, 0);
+    assert_eq!(ops[3].length, 0);
+
+    assert_eq!(ops[4].op_kind, "power_loss");
+    assert_eq!(ops[4].device_id.as_deref(), Some("disk0"));
+
+    // Subsequent drain is empty.
+    assert!(servicer.drain_guest_tape_block_ops().is_empty());
+}

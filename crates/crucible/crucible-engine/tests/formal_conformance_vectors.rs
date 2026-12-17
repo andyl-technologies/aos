@@ -1576,6 +1576,8 @@ impl ConcurrentSimulationBackend for VectorConcurrentBackend {
                     rng_evidence: Vec::new(),
                     network_outputs: Vec::new(),
                     observations: Vec::new(),
+                    block_ops: Vec::new(),
+                    ninep_ops: Vec::new(),
                 },
             ));
         }

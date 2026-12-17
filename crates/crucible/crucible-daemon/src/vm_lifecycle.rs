@@ -64,10 +64,10 @@ use std::time::Duration;
 mod assets;
 #[cfg(test)]
 use assets::production_kernel_cmdline_prefix;
-#[cfg(target_os = "linux")]
-use assets::validate_hot_fork_guest_assets_with_authenticated_boot;
 #[cfg(any(test, feature = "test-support"))]
 use assets::resolve_guest_assets_for_vm;
+#[cfg(target_os = "linux")]
+use assets::validate_hot_fork_guest_assets_with_authenticated_boot;
 use assets::{
     ProductionVmGuestAssets, ResolvedVmGuestAssets,
     resolve_guest_assets_for_vm_with_authenticated_root, validate_guest_assets_and_hash_root,
@@ -78,6 +78,7 @@ pub use assets::{
     ProductionVmPortableReplayGuestAssetPaths, ProductionVmPortableReplayNodeAssetPaths,
 };
 mod checkpoint_store;
+mod guest_tape_blocks;
 use checkpoint_store::load_exact_checkpoint_set;
 #[cfg(any(test, feature = "test-support"))]
 pub use checkpoint_store::{
@@ -977,6 +978,7 @@ fn compute_live_tape_state_root_v0(
     quanta: u64,
     frontier_ticks: u64,
     current_nodes: &[crucible_engine::GuestTapeNodeInit],
+    block_commitments: &[crucible_engine::GuestTapeBlockOverlayCommitment],
     step_scheduler_bytes_hex: Option<&str>,
     event_log: &crucible_engine::EventLog,
     trigger_state_bytes: &[u8],
@@ -991,10 +993,11 @@ fn compute_live_tape_state_root_v0(
         Some(hex) => decode_hex_bytes(hex, "scheduler_bytes_hex")?,
         None => match cfg.scheduler_bytes_hex.as_deref() {
             Some(hex) => decode_hex_bytes(hex, "state_root_config.scheduler_bytes_hex")?,
-            None => crucible_engine::canonical_world_scheduler_bytes_for_tape(
+            None => crucible_engine::canonical_world_scheduler_bytes_for_tape_with_blocks(
                 quanta,
                 frontier_ticks,
                 current_nodes,
+                block_commitments,
             ),
         },
     };
@@ -1229,6 +1232,8 @@ pub fn seal_live_guest_tape(
     let mut active_state_root_config = base_state_root_config.clone();
 
     let mut current_nodes = header.nodes.clone();
+    let mut live_blocks =
+        guest_tape_blocks::LiveGuestTapeBlockState::from_header_blocks(&header.blocks)?;
     let mut event_log = crucible_engine::EventLog::new();
     let trigger_state_bytes = EventGraphState::default().to_compact_binary();
     let mut assertion_evaluator =
@@ -1345,6 +1350,15 @@ pub fn seal_live_guest_tape(
             frontier_ticks = frontier_ticks.max(min_logical_time);
         }
 
+        if !live_blocks.is_empty() {
+            live_blocks.apply_ops(&recorded.node_id, at_ticks, &recorded.block_ops)?;
+        }
+        let block_commitments = if live_blocks.is_empty() {
+            Vec::new()
+        } else {
+            live_blocks.commitments()
+        };
+
         if let Some(override_cfg) = &recorded.state_root_override {
             active_state_root_config = override_cfg.clone();
         }
@@ -1354,6 +1368,7 @@ pub fn seal_live_guest_tape(
             quanta,
             frontier_ticks,
             &current_nodes,
+            &block_commitments,
             recorded.scheduler_bytes_hex.as_deref(),
             &event_log,
             &trigger_state_bytes,

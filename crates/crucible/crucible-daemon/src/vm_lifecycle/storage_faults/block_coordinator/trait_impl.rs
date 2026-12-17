@@ -121,6 +121,9 @@ impl QemuBlockFaultCoordinator for ProductionBlockFaultCoordinator {
             .shared_device()
             .apply_storage_boundary_mutations(&selected, &controller_transitions)
             .map_err(|error| storage_error("apply storage boundary mutations", error))?;
+        if !selected.is_empty() {
+            servicer.record_guest_tape_power_loss();
+        }
         queued.append(evaluation_sequence, observations)
     }
 

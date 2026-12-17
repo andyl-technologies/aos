@@ -527,6 +527,25 @@ impl QemuNode {
         self.host_io_runtime.set_formal_sink(node_id, sink);
     }
 
+    /// Enables or disables zero-overhead guest-tape storage-operation capture
+    /// on this node's attached host-I/O servicers.
+    pub fn set_guest_tape_storage_recording(&mut self, enabled: bool) {
+        self.host_io_runtime
+            .set_guest_tape_storage_recording(enabled);
+    }
+
+    /// Drains all block operations captured by this node's block servicer
+    /// during the completed quantum.
+    pub fn drain_guest_tape_block_ops(&mut self) -> Vec<crucible_engine::GuestTapeBlockOp> {
+        self.host_io_runtime.drain_guest_tape_block_ops()
+    }
+
+    /// Drains all 9P operations captured by this node's 9P servicer during the
+    /// completed quantum.
+    pub fn drain_guest_tape_ninep_ops(&mut self) -> Vec<crucible_engine::GuestTapeNinepOp> {
+        self.host_io_runtime.drain_guest_tape_ninep_ops()
+    }
+
     /// Pins the configured deterministic RR switch quantum reported in
     /// [`crucible_engine::formal_trace::FormalTraceEvent::RrMachineTransition`]
     /// observations emitted by this node.

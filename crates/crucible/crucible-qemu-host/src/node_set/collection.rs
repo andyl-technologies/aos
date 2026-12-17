@@ -18,6 +18,7 @@ impl QemuNodeSet {
             retained_observable_events: Vec::new(),
             last_host_parallelism: None,
             formal_sink: crucible_engine::formal_trace::FormalSinkSlot::none(),
+            guest_tape_storage_recording: false,
         }
     }
 

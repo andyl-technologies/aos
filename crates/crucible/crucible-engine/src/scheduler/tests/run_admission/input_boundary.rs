@@ -74,6 +74,8 @@ impl InputBoundaryBackend {
                     step,
                     rng_evidence: Vec::new(),
                     observations: Vec::new(),
+                    block_ops: Vec::new(),
+                    ninep_ops: Vec::new(),
                     network_outputs: vec![BackendNetworkOutput {
                         source: run.node().clone(),
                         destination: NodeId {
@@ -122,6 +124,8 @@ impl InputBoundaryBackend {
                 rng_evidence: Vec::new(),
                 network_outputs: Vec::new(),
                 observations: Vec::new(),
+                block_ops: Vec::new(),
+                ninep_ops: Vec::new(),
             },
         ))
     }
@@ -273,6 +277,8 @@ impl ConcurrentSimulationBackend for InputBoundaryBackend {
                                 step,
                                 rng_evidence: Vec::new(),
                                 observations: Vec::new(),
+                                block_ops: Vec::new(),
+                                ninep_ops: Vec::new(),
                                 network_outputs: vec![BackendNetworkOutput {
                                     source: run.node().clone(),
                                     destination: NodeId {
@@ -300,6 +306,8 @@ impl ConcurrentSimulationBackend for InputBoundaryBackend {
                             rng_evidence: Vec::new(),
                             network_outputs: Vec::new(),
                             observations: Vec::new(),
+                            block_ops: Vec::new(),
+                            ninep_ops: Vec::new(),
                         },
                     ));
                 }
@@ -363,6 +371,8 @@ impl ConcurrentSimulationBackend for InputBoundaryBackend {
                 rng_evidence: Vec::new(),
                 network_outputs: Vec::new(),
                 observations: Vec::new(),
+                block_ops: Vec::new(),
+                ninep_ops: Vec::new(),
             },
         ))
     }

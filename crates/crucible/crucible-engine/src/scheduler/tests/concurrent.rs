@@ -212,6 +212,8 @@ impl ConcurrentSimulationBackend for TestConcurrentBackend {
                         rng_evidence: Vec::new(),
                         network_outputs,
                         observations: Vec::new(),
+                        block_ops: Vec::new(),
+                        ninep_ops: Vec::new(),
                     },
                 ))
             })
@@ -542,6 +544,8 @@ fn concurrent_publication_failure_leaves_logical_state_uncommitted_and_poisons()
                     }],
                     network_outputs: Vec::new(),
                     observations: Vec::new(),
+                    block_ops: Vec::new(),
+                    ninep_ops: Vec::new(),
                 })
                 .map(ConcurrentBackendRunResult::Completed)
                 .collect())

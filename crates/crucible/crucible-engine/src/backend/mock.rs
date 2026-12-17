@@ -302,6 +302,8 @@ impl crate::ConcurrentSimulationBackend for MockSimulationBackend {
                         rng_evidence: self.drain_rng_evidence()?,
                         network_outputs: self.drain_network_outputs()?,
                         observations: self.drain_observable_events()?,
+                        block_ops: self.drain_guest_tape_block_ops()?,
+                        ninep_ops: self.drain_guest_tape_ninep_ops()?,
                     },
                 ))
             })

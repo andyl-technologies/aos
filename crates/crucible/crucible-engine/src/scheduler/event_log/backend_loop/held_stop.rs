@@ -193,21 +193,6 @@ impl<B, I> BackendQuantumLoop<SingleScheduler, B, I> {
         self.loop_impl.set_formal_sink(sink);
     }
 
-    /// Attaches a zero-perturbation [`GuestTapeSink`](crate::guest_tape::GuestTapeSink)
-    /// to the wrapped [`SingleScheduler`].
-    #[must_use]
-    pub fn with_guest_tape_sink(mut self, sink: Arc<dyn crate::guest_tape::GuestTapeSink>) -> Self {
-        self.set_guest_tape_sink(Some(sink));
-        self
-    }
-
-    /// Replaces or clears the zero-perturbation
-    /// [`GuestTapeSink`](crate::guest_tape::GuestTapeSink) attached to the wrapped
-    /// [`SingleScheduler`].
-    pub fn set_guest_tape_sink(&mut self, sink: Option<Arc<dyn crate::guest_tape::GuestTapeSink>>) {
-        self.loop_impl.set_guest_tape_sink(sink);
-    }
-
     /// Poisons a failed logical settlement before another RUN or checkpoint.
     ///
     /// Held evidence remains retained for whole-world teardown and diagnostics;
@@ -413,5 +398,27 @@ where
                 Err(self.poison_continuation(error))
             }
         }
+    }
+}
+
+impl<B, I> BackendQuantumLoop<SingleScheduler, B, I>
+where
+    B: SimulationBackend,
+{
+    /// Attaches a zero-perturbation [`GuestTapeSink`](crate::guest_tape::GuestTapeSink)
+    /// to the wrapped [`SingleScheduler`] and enables backend storage-op recording.
+    #[must_use]
+    pub fn with_guest_tape_sink(mut self, sink: Arc<dyn crate::guest_tape::GuestTapeSink>) -> Self {
+        self.set_guest_tape_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the zero-perturbation
+    /// [`GuestTapeSink`](crate::guest_tape::GuestTapeSink) attached to the wrapped
+    /// [`SingleScheduler`] and toggles backend storage-op recording accordingly.
+    pub fn set_guest_tape_sink(&mut self, sink: Option<Arc<dyn crate::guest_tape::GuestTapeSink>>) {
+        self.backend
+            .set_guest_tape_storage_recording(sink.is_some());
+        self.loop_impl.set_guest_tape_sink(sink);
     }
 }

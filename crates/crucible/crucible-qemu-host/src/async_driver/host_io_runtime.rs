@@ -412,6 +412,22 @@ pub trait QemuHostIoRuntime: Send {
     ) {
     }
 
+    /// Enables or disables zero-overhead guest-tape storage-operation capture
+    /// on attached live block and 9P servicers.
+    fn set_guest_tape_storage_recording(&mut self, _enabled: bool) {}
+
+    /// Drains all block operations observed on attached servicers during the
+    /// completed quantum.
+    fn drain_guest_tape_block_ops(&mut self) -> Vec<crucible_engine::GuestTapeBlockOp> {
+        Vec::new()
+    }
+
+    /// Drains all 9P operations observed on attached servicers during the
+    /// completed quantum.
+    fn drain_guest_tape_ninep_ops(&mut self) -> Vec<crucible_engine::GuestTapeNinepOp> {
+        Vec::new()
+    }
+
     /// Yields once so control-plane work can run between quanta.
     ///
     /// # Errors

@@ -162,6 +162,22 @@ impl SimulationBackend for QemuNode {
         Ok(outputs)
     }
 
+    fn set_guest_tape_storage_recording(&mut self, enabled: bool) {
+        QemuNode::set_guest_tape_storage_recording(self, enabled);
+    }
+
+    fn drain_guest_tape_block_ops(
+        &mut self,
+    ) -> Result<Vec<crucible_engine::GuestTapeBlockOp>, BackendError> {
+        Ok(QemuNode::drain_guest_tape_block_ops(self))
+    }
+
+    fn drain_guest_tape_ninep_ops(
+        &mut self,
+    ) -> Result<Vec<crucible_engine::GuestTapeNinepOp>, BackendError> {
+        Ok(QemuNode::drain_guest_tape_ninep_ops(self))
+    }
+
     fn apply(&mut self, effect: &BackendEffect, at: VirtualTime) -> Result<(), BackendError> {
         match effect {
             BackendEffect::DeliverInput(input) => {

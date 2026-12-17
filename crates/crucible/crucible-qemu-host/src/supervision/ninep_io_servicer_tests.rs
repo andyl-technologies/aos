@@ -208,3 +208,88 @@ fn step(
         next_completion_icount: next,
     }
 }
+
+#[test]
+fn guest_tape_recording_captures_ninep_ops_only_when_enabled() {
+    let (_file, mut servicer) = transaction_fixture();
+
+    let build_tversion = |tag: u16| {
+        let version = b"9P2000.L";
+        let size = 7 + 4 + 2 + version.len();
+        let mut frame = Vec::with_capacity(size);
+        frame.extend_from_slice(&(size as u32).to_le_bytes());
+        frame.push(crucible_device::ninep::codec::TVERSION);
+        frame.extend_from_slice(&tag.to_le_bytes());
+        frame.extend_from_slice(&4096_u32.to_le_bytes());
+        frame.extend_from_slice(&(version.len() as u16).to_le_bytes());
+        frame.extend_from_slice(version);
+        frame
+    };
+    let build_twalk = |tag: u16, fid: u32, newfid: u32, names: &[&str]| {
+        let names_len: usize = names.iter().map(|name| 2 + name.len()).sum();
+        let size = 7 + 4 + 4 + 2 + names_len;
+        let mut frame = Vec::with_capacity(size);
+        frame.extend_from_slice(&(size as u32).to_le_bytes());
+        frame.push(crucible_device::ninep::codec::TWALK);
+        frame.extend_from_slice(&tag.to_le_bytes());
+        frame.extend_from_slice(&fid.to_le_bytes());
+        frame.extend_from_slice(&newfid.to_le_bytes());
+        frame.extend_from_slice(&(names.len() as u16).to_le_bytes());
+        for name in names {
+            frame.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            frame.extend_from_slice(name.as_bytes());
+        }
+        frame
+    };
+
+    let enqueue = |servicer: &mut QemuLive9pIoServicer, seq: u32, payload: &[u8]| {
+        let frame = FrameEntry::new(u64::from(seq) * 1_000_000, 0, seq, payload)
+            .unwrap_or_else(|error| panic!("build 9p frame: {error}"));
+        let pair = servicer
+            .ring_pair()
+            .unwrap_or_else(|error| panic!("borrow 9p rings: {error}"));
+        pair.first
+            .header
+            .enqueue(pair.first.entries, &frame)
+            .unwrap_or_else(|error| panic!("enqueue 9p frame: {error}"));
+    };
+
+    // Recording disabled by default: serviced ops are not buffered.
+    let v1 = build_tversion(1);
+    enqueue(&mut servicer, 1, &v1);
+    let step = servicer
+        .service(1_900_000)
+        .unwrap_or_else(|error| panic!("service disabled 9p op: {error}"));
+    assert_eq!(step.processed, 1);
+    assert!(servicer.drain_guest_tape_ninep_ops().is_empty());
+
+    // Enable recording: capture exact Tversion and Twalk frames.
+    servicer.set_guest_tape_recording(true);
+    servicer.set_guest_tape_device_id(Some(String::from("fs0")));
+
+    let v2 = build_tversion(2);
+    let walk = build_twalk(3, 1, 2, &["dir", "hello"]);
+    enqueue(&mut servicer, 2, &v2);
+    enqueue(&mut servicer, 3, &walk);
+    let step2 = servicer
+        .service(4_000_000)
+        .unwrap_or_else(|error| panic!("service recorded 9p ops: {error}"));
+    assert_eq!(step2.processed, 2);
+
+    let ops = servicer.drain_guest_tape_ninep_ops();
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0].op_kind, "version");
+    assert_eq!(ops[0].device_id.as_deref(), Some("fs0"));
+    assert_eq!(
+        ops[0].hex.as_deref(),
+        Some(crucible_engine::encode_lower_hex(&v2).as_str())
+    );
+    assert_eq!(ops[1].op_kind, "walk");
+    assert_eq!(ops[1].device_id.as_deref(), Some("fs0"));
+    assert_eq!(ops[1].path, "dir/hello");
+    assert_eq!(
+        ops[1].hex.as_deref(),
+        Some(crucible_engine::encode_lower_hex(&walk).as_str())
+    );
+    assert!(servicer.drain_guest_tape_ninep_ops().is_empty());
+}
