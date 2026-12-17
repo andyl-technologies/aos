@@ -91,6 +91,32 @@ impl ProductionFaultRuntime {
         Ok(evaluation)
     }
 
+    /// Previews one host-device opportunity without mutating runtime state,
+    /// draining impulses, or consuming search overrides.
+    ///
+    /// Production coordinators use this side-effect-free seam to detect
+    /// un-overridden searchable choices before committing a storage or network
+    /// operation when pre-operation choice pauses are enabled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProductionFaultRuntimeError`] when the runtime is poisoned,
+    /// lifecycle work is in flight, or deterministic preview evaluation fails.
+    pub fn preview_host_opportunity(
+        &self,
+        opportunity: &FaultOpportunity,
+        same_coordinate_sequence: u64,
+    ) -> Result<BindingEvaluation, ProductionFaultRuntimeError> {
+        self.require_usable()?;
+        if self.lifecycle_work_in_flight.is_some() || self.lifecycle_release_in_flight.is_some() {
+            return Err(ProductionFaultRuntimeError::PendingNodeLifecycleWork);
+        }
+        let Some(runtime) = self.runtime.as_ref() else {
+            return Ok(BindingEvaluation::default());
+        };
+        Ok(runtime.preview_opportunity(opportunity, same_coordinate_sequence)?)
+    }
+
     /// Evaluates one host-device opportunity without borrowing the live node set.
     ///
     /// Storage and 9p opportunities can arise while a node's host-I/O runtime is

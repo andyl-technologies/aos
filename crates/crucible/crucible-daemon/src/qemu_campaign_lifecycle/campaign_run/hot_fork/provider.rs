@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crucible_campaign::{CampaignHash, ConfigurationId, ExecutorCompatibilityProfile};
 use crucible_engine::{
-    Configuration, ContentHash, Decision, NodeId, ObservableEventPayload, QuantumRequest,
-    ScenarioDefForm, SchedulerError, SchedulerEventLogPayload, SchedulerOperationalFailureClass,
+    Configuration, ContentHash, Decision, NodeId, PostBootReadinessEvaluator, QuantumRequest,
+    ScenarioDefForm, SchedulerError, SchedulerOperationalFailureClass,
     SignalFaultCampaignReplayPlan,
 };
 use crucible_qemu_host::{LinuxQemuHotForkChildProcessAuthority, QemuHotForkChildProcessOwner};
@@ -141,15 +141,12 @@ where
         // Match start_materialization's live network-choice pause policy so
         // EvaluationBoundary framing matches cold replay bit-for-bit.
         lifecycle.set_live_network_choice_pause(
-            input
-                .scenario()
-                .selectables()
-                .declaration("fault.network")
-                .is_some()
-                && (input.attempt().stop().accepts_next_choice()
-                    || parent.schedule.decisions().iter().any(|decision| {
-                        matches!(decision, Decision::Selection(selection) if selection.is_campaign_branch())
-                    })),
+            crate::qemu_campaign_lifecycle::scenario_uses_live_network_choice_pause(
+                input.scenario(),
+            ) && (input.attempt().stop().accepts_next_choice()
+                || parent.schedule.decisions().iter().any(|decision| {
+                    matches!(decision, Decision::Selection(selection) if selection.is_campaign_branch())
+                })),
         );
 
         let expected_nodes: BTreeSet<NodeId> = input
@@ -164,7 +161,12 @@ where
             return None;
         }
 
-        let mut setup_complete_nodes: BTreeSet<NodeId> = BTreeSet::new();
+        let Ok(mut readiness) =
+            PostBootReadinessEvaluator::new(&self.owner.post_boot_readiness, expected_nodes)
+        else {
+            let _ = lifecycle.shutdown();
+            return None;
+        };
         let mut current = genesis;
         let mut grace_quanta = 0u64;
         let max_quanta = context.resources().maximum_execution_quanta();
@@ -176,6 +178,7 @@ where
                 return None;
             }
             if lifecycle.live_network_preselection().is_some()
+                || lifecycle.live_storage_preselection().is_some()
                 || lifecycle
                     .drain_pending_selectable_requests()
                     .map_or(true, |pending| !pending.is_empty())
@@ -200,35 +203,21 @@ where
                 return None;
             }
 
-            for entry in &outcome.event_log_entries {
-                match entry.payload() {
-                    SchedulerEventLogPayload::Observable(ObservableEventPayload::GuestMarker {
-                        node,
-                        marker,
-                        ..
-                    }) if marker.name == "lifecycle.setup_complete" => {
-                        setup_complete_nodes.insert(node.clone());
-                    }
-                    SchedulerEventLogPayload::Observable(
-                        ObservableEventPayload::GuestSemanticMarker { node, marker, .. },
-                    ) if marker == "lifecycle.setup_complete" => {
-                        setup_complete_nodes.insert(node.clone());
-                    }
-                    _ => {}
-                }
-            }
+            readiness.observe_quantum(outcome.frontier, &outcome.event_log_entries);
 
             current = outcome.configuration;
 
             if lifecycle.terminal_verdict_for_stop().is_some() {
                 break;
             }
-            if lifecycle.live_network_preselection().is_some() {
-                // Live network preselection boundaries are not checkpoint-ready;
+            if lifecycle.live_network_preselection().is_some()
+                || lifecycle.live_storage_preselection().is_some()
+            {
+                // Live preselection boundaries are not checkpoint-ready;
                 // stop cleanly so we do not advance past an unresolved choice.
                 break;
             }
-            if setup_complete_nodes == expected_nodes {
+            if readiness.is_satisfied() {
                 if lifecycle.exact_checkpoint_ready().unwrap_or(false) {
                     ready_to_capture = true;
                     break;

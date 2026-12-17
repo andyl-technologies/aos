@@ -152,6 +152,7 @@ pub(super) fn build_production_vm_lifecycle_loop_with_restore(
             pending_live_network_prefix: None,
             pending_held_host_outcomes: None,
             storage_fault_observations: wired.storage_fault_observations,
+            storage_choice_pause: wired.storage_choice_pause,
         },
     };
 

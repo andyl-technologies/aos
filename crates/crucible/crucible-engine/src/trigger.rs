@@ -52,6 +52,7 @@ mod guest_assertion_observation;
 pub mod hang_detector;
 mod observability;
 mod observation_time;
+mod post_boot_readiness;
 mod symbol_resolution;
 
 pub use assertions::*;
@@ -65,6 +66,7 @@ use guest_assertion_declarations::*;
 use guest_assertion_observation::*;
 pub use hang_detector::*;
 pub use observability::*;
+pub use post_boot_readiness::*;
 pub use symbol_resolution::*;
 
 #[cfg(test)]

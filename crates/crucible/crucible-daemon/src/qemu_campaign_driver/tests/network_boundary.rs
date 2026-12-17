@@ -1249,3 +1249,458 @@ fn network_choice_scenario(names: &[&str]) -> ScenarioDefForm {
     .with_selectables(selectables)
     .expect("attach network selectables")
 }
+
+#[test]
+fn drive_loop_arms_signal_network_and_storage_choice_pauses_and_hands_off_storage_preselection() {
+    use crucible_engine::model::{
+        BindingMapping, BindingObservabilityPolicy, BindingSampling,
+        BindingSearchCandidateSemantics, BindingSearchChoice, BindingSearchPolicy,
+        EFFECT_SEMANTIC_VERSION, EffectLifetime, EffectRequest, EffectSpecification, FaultAdapter,
+        FaultBinding, FaultObjectId, FaultOperation, FaultPhase, FaultSignalPlan, FaultTargetKind,
+        NetworkEffectSpecification, OperationSet, OpportunityFilter, PositiveU64,
+        ResolvedFaultTarget, ResolvedTargetSet, SampleObservation, SearchChoiceId, SignalDomain,
+        SignalId, SignalNode, SignalNodeKind, SignalProgram, SignalResourceLimits, SignalShape,
+        SignalUnit, SignalValue, SignalValueType, StorageEffectSpecification,
+        StoragePolicyArtifactKind, StoragePolicyResult, StoragePolicyTypedResult, TargetSelector,
+        WorldFaultTopology, WorldNetworkInterface, WorldNetworkSegment, WorldNetworkSegmentKind,
+        WorldStoragePolicyArtifact,
+    };
+
+    struct PauseRecordingLifecycle {
+        network_pause_armed: bool,
+        storage_pause_armed: bool,
+        pending_storage: Option<crucible_engine::LiveStoragePreselection>,
+        storage_handed_off: bool,
+        outcomes: VecDeque<QuantumOutcome>,
+        completed: u64,
+    }
+
+    impl QemuFreshAttemptLifecycleOwner for PauseRecordingLifecycle {
+        fn enable_signal_fault_campaign_promotion(&mut self) {}
+        fn set_attempt_stop_frontier(
+            &mut self,
+            _frontier: Option<VirtualTime>,
+        ) -> Result<(), SchedulerError> {
+            Ok(())
+        }
+        fn set_live_network_choice_pause(&mut self, enabled: bool) {
+            self.network_pause_armed = enabled;
+        }
+        fn set_live_storage_choice_pause(&mut self, enabled: bool) {
+            self.storage_pause_armed = enabled;
+        }
+        fn live_storage_preselection(&self) -> Option<crucible_engine::LiveStoragePreselection> {
+            if self.storage_handed_off {
+                None
+            } else {
+                self.pending_storage.clone()
+            }
+        }
+        fn handoff_live_storage_preselection(
+            &mut self,
+            expected: &crucible_engine::LiveStoragePreselection,
+        ) -> Result<(), SchedulerError> {
+            assert_eq!(self.pending_storage.as_ref(), Some(expected));
+            self.storage_handed_off = true;
+            Ok(())
+        }
+        fn drive_quantum(
+            &mut self,
+            _request: crucible_engine::QuantumRequest,
+        ) -> Result<QuantumOutcome, SchedulerError> {
+            self.completed += 1;
+            Ok(self.outcomes.pop_front().expect("test quantum outcome"))
+        }
+        fn completed_quanta(&self) -> u64 {
+            self.completed
+        }
+        fn terminal_verdict_for_stop(&mut self) -> Option<QuantumTerminalVerdict> {
+            None
+        }
+        fn prepare_terminal_checkpoint(
+            &mut self,
+            _cause: crucible_engine::CheckpointTerminalCause,
+        ) -> Result<(), SchedulerError> {
+            Ok(())
+        }
+        fn exact_checkpoint_ready(&mut self) -> Result<bool, SchedulerError> {
+            Ok(true)
+        }
+        fn drain_pending_selectable_requests(
+            &mut self,
+        ) -> Result<Vec<crucible_qemu_host::QemuNodeSelectablePendingRequest>, SchedulerError>
+        {
+            Ok(Vec::new())
+        }
+        fn apply_selectable_reply(
+            &mut self,
+            _parent: &Configuration,
+            _decision: crucible_engine::SelectionDecision,
+            _selected: &Configuration,
+            _pending: &crucible_qemu_host::QemuNodeSelectablePendingRequest,
+            _reply: &crucible_qemu_protocol::SelectionReply,
+        ) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+            Ok(Vec::new())
+        }
+        fn capture_attempt_checkpoint(
+            &mut self,
+            _context: &AttemptExecutionContext,
+        ) -> Result<crate::CapturedAttemptCheckpoint, SchedulerError> {
+            Err(SchedulerError::BoundaryViolation {
+                message: String::from("unused"),
+            })
+        }
+        fn replay_launch_profiles(
+            &self,
+        ) -> Result<Vec<crate::ProductionVmNodeReplayLaunchProfile>, SchedulerError> {
+            Ok(Vec::new())
+        }
+        fn fault_evidence_snapshot(
+            &self,
+        ) -> Result<crate::ProductionFaultEvidenceSnapshot, SchedulerError> {
+            Err(SchedulerError::BoundaryViolation {
+                message: String::from("pause-recording lifecycle has no fault evidence"),
+            })
+        }
+        fn pending_network_output_count(&self) -> usize {
+            0
+        }
+        fn sample_fingerprint(
+            &mut self,
+            _node: NodeId,
+        ) -> Result<FingerprintSample, SchedulerError> {
+            Err(SchedulerError::BoundaryViolation {
+                message: String::from("pause-recording lifecycle has no execution fingerprint"),
+            })
+        }
+        fn prepare_terminal_fingerprints(&mut self) -> Result<(), SchedulerError> {
+            Ok(())
+        }
+        fn resolved_effect_trace(&self) -> Result<Option<Vec<u8>>, SchedulerError> {
+            Ok(None)
+        }
+        fn shutdown(&mut self) -> Result<Vec<SchedulerEventLogEntry>, SchedulerError> {
+            Ok(Vec::new())
+        }
+    }
+
+    // Build a black-box scenario with ZERO white-box "fault.network" selectable,
+    // containing BOTH a searchable signal-network binding and a searchable
+    // signal-storage binding.
+    let vm_left = WorldNode {
+        id: node("left"),
+        arch: NodeTemplate::DEFAULT_ARCH,
+        memory_mib: NodeTemplate::DEFAULT_MEMORY_MIB,
+        cmdline: String::new(),
+        ready_point: ReadyPoint::FixedIcount {
+            icount: Icount { retired: 1 },
+        },
+        white_box: WhiteBoxPolicy::Disabled,
+        smp_vcpus: NodeTemplate::DEFAULT_SMP_VCPUS,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    };
+    let vm_right = WorldNode {
+        id: node("right"),
+        ..vm_left.clone()
+    };
+    let block = crucible_engine::WorldIoNode::block(
+        node("disk0"),
+        node("left"),
+        crucible_engine::WorldIoCoreConfig::new(),
+        crucible_engine::ContentAddressedBlobRef::from_hash(ContentHash::from_bytes(&[0_u8; 4096])),
+        4096,
+        crucible_engine::WorldBlockLatency::new(0, 0, 0, 0, 0),
+    );
+    let block_target = ResolvedFaultTarget::BlockDevice {
+        device: block.fault_target_hash(),
+    };
+    let link = crucible_engine::LinkDef::new(node("left"), node("right")).expect("link");
+    let segment = link.fault_segment_id().expect("segment id");
+    let seg_signal = SignalId::parse(segment.as_str()).expect("seg signal");
+    let left_nic = SignalId::parse("left-nic").expect("left nic");
+    let right_nic = SignalId::parse("right-nic").expect("right nic");
+    let eio_id = FaultObjectId::parse("eio-status").expect("eio id");
+    let topology = WorldFaultTopology {
+        network_interfaces: vec![
+            WorldNetworkInterface {
+                id: left_nic.clone(),
+                endpoint: SignalId::parse("left").expect("left"),
+                technology: crucible_engine::model::WorldNetworkTechnology::Ethernet,
+                addresses: Vec::new(),
+                fault_domains: Vec::new(),
+            },
+            WorldNetworkInterface {
+                id: right_nic.clone(),
+                endpoint: SignalId::parse("right").expect("right"),
+                technology: crucible_engine::model::WorldNetworkTechnology::Ethernet,
+                addresses: Vec::new(),
+                fault_domains: Vec::new(),
+            },
+        ],
+        network_segments: vec![WorldNetworkSegment {
+            id: seg_signal,
+            kind: WorldNetworkSegmentKind::Ethernet,
+            interface_a: left_nic,
+            interface_b: right_nic,
+            minimum_latency_nanos: 1,
+            mtu_bytes: 1500,
+            medium: None,
+            forwarders: Vec::new(),
+            fault_domains: Vec::new(),
+        }],
+        storage_devices: vec![crucible_engine::model::WorldStorageFaultDevice {
+            id: SignalId::parse("disk0-contract").expect("contract"),
+            device: SignalId::parse("disk0").expect("disk0"),
+            kind: crucible_engine::model::WorldStorageKind::Block,
+            persistence: crucible_engine::model::WorldStoragePersistence {
+                logical_block_bytes: 512,
+                physical_sector_bytes: 4096,
+                atomic_write_bytes: 512,
+                length_bytes: 4096,
+                discard_granularity_bytes: 4096,
+                maximum_request_bytes: 4096,
+                volatile_cache_bytes: 4096,
+                controller_buffer_bytes: 0,
+                flush_semantics: crucible_engine::model::WorldFlushSemantics::WritebackBarrier,
+                discard_semantics: crucible_engine::model::WorldDiscardSemantics::DeterministicZero,
+                completion_durability:
+                    crucible_engine::model::WorldCompletionDurability::VolatileCacheAccepted,
+                cache_entries: 64,
+                controller_entries: 0,
+                persistence_dependencies: 64,
+                retained_versions_per_interval: 4,
+            },
+            media: crucible_engine::model::WorldStorageMedia::Ram { page_bytes: 4096 },
+            fault_domains: Vec::new(),
+        }],
+        storage_policy_artifacts: vec![WorldStoragePolicyArtifact {
+            id: eio_id.clone(),
+            semantic_version: 1,
+            artifact: StoragePolicyArtifactKind::TypedResult(StoragePolicyTypedResult::Block {
+                result: StoragePolicyResult::IoError,
+            }),
+        }],
+        ..WorldFaultTopology::default()
+    };
+    let world = World::from_node_defs_and_links(
+        vec![
+            crucible_engine::WorldNodeDef::Vm(vm_left),
+            crucible_engine::WorldNodeDef::Vm(vm_right),
+            crucible_engine::WorldNodeDef::Io(block),
+        ],
+        vec![link],
+    )
+    .expect("world")
+    .with_fault_topology(topology)
+    .expect("topology");
+
+    let prob_id = SignalId::parse("prob").expect("prob");
+    let prob_shape = SignalShape::new(
+        SignalValueType::ProbabilityMillionths,
+        SignalUnit::ProbabilityMillionths,
+        0,
+    )
+    .expect("shape");
+    let program = SignalProgram::new(
+        vec![SignalNode {
+            id: prob_id.clone(),
+            domain: SignalDomain::VirtualTime,
+            output: prob_shape,
+            inputs: Vec::new(),
+            kind: SignalNodeKind::Constant {
+                value: SignalValue::ProbabilityMillionths(500_000),
+            },
+        }],
+        vec![prob_id.clone()],
+        SignalResourceLimits::default(),
+    )
+    .expect("program");
+
+    let net_binding = FaultBinding::new(
+        FaultObjectId::parse("net-search").expect("net id"),
+        vec![prob_id.clone()],
+        BindingSampling::AtOpportunity,
+        BindingMapping::Hazard,
+        TargetSelector::Exact(
+            ResolvedTargetSet::new(
+                vec![ResolvedFaultTarget::NetworkSegment {
+                    segment,
+                    direction: crucible_engine::model::FaultDirection::AToB,
+                }],
+                false,
+            )
+            .expect("net target set"),
+        ),
+        [FaultPhase::Resolve].into_iter().collect(),
+        EffectRequest::new(
+            EFFECT_SEMANTIC_VERSION,
+            EffectLifetime::Opportunity,
+            EffectSpecification::Network(NetworkEffectSpecification::FrameLoss {
+                probability: None,
+                outcome: Some(crucible_engine::model::NetworkLossDecision::Drop),
+            }),
+        )
+        .expect("drop effect"),
+        Some(OpportunityFilter {
+            adapter: FaultAdapter::Network,
+            target_kinds: [FaultTargetKind::NetworkSegment].into_iter().collect(),
+            operations: OperationSet::new(vec![FaultOperation::NetworkTraverse]).expect("ops"),
+            phases: [FaultPhase::Resolve].into_iter().collect(),
+        }),
+        BindingSearchPolicy::BranchOutcome {
+            maximum_branches: PositiveU64::new("max", 2).expect("max"),
+            max_fires_per_path: None,
+        },
+        BindingObservabilityPolicy {
+            samples: SampleObservation::ChangesAndEffects,
+            record_inactive_opportunities: false,
+            retain_mapped_values: true,
+        },
+        &program,
+    )
+    .expect("net binding");
+
+    let storage_ops = OperationSet::new(vec![FaultOperation::StorageWrite]).expect("write ops");
+    let storage_binding = FaultBinding::new(
+        FaultObjectId::parse("storage-search").expect("storage id"),
+        vec![prob_id],
+        BindingSampling::AtOpportunity,
+        BindingMapping::Hazard,
+        TargetSelector::Exact(
+            ResolvedTargetSet::new(vec![block_target.clone()], false).expect("block target set"),
+        ),
+        [FaultPhase::Resolve].into_iter().collect(),
+        EffectRequest::new(
+            EFFECT_SEMANTIC_VERSION,
+            EffectLifetime::Opportunity,
+            EffectSpecification::Storage(StorageEffectSpecification::OperationFailure {
+                operations: storage_ops.clone(),
+                probability: crucible_engine::model::ProbabilityMillionths::new(1_000_000)
+                    .expect("prob"),
+                status: eio_id,
+            }),
+        )
+        .expect("storage effect"),
+        Some(OpportunityFilter {
+            adapter: FaultAdapter::Storage,
+            target_kinds: [FaultTargetKind::BlockDevice].into_iter().collect(),
+            operations: storage_ops,
+            phases: [FaultPhase::Resolve].into_iter().collect(),
+        }),
+        BindingSearchPolicy::BranchOutcome {
+            maximum_branches: PositiveU64::new("max", 2).expect("max"),
+            max_fires_per_path: None,
+        },
+        BindingObservabilityPolicy {
+            samples: SampleObservation::ChangesAndEffects,
+            record_inactive_opportunities: false,
+            retain_mapped_values: true,
+        },
+        &program,
+    )
+    .expect("storage binding");
+
+    let plan = FaultSignalPlan::new(
+        vec![program],
+        vec![net_binding, storage_binding],
+        crucible_engine::model::FaultResourceLimits::default(),
+    )
+    .expect("signal plan");
+    let scenario = ScenarioDefForm::from_components(
+        &world,
+        &Plan::empty().with_fault_signals(plan),
+        &Properties::empty(),
+        Seed::from_u64(77),
+    )
+    .expect("scenario");
+    assert!(
+        scenario
+            .selectables()
+            .declaration("fault.network")
+            .is_none()
+    );
+
+    let input = input_for_scenario(scenario, StopCondition::NextChoice);
+    let parent = starting_configuration(&input);
+    let choice = BindingSearchChoice {
+        id: SearchChoiceId::new(
+            ContentHash::from_bytes(b"prog"),
+            &FaultObjectId::parse("storage-search").expect("id"),
+            None,
+            ContentHash::from_bytes(b"sample-150"),
+            ContentHash::from_bytes(b"cands"),
+        ),
+        candidates_digest: ContentHash::from_bytes(b"cands"),
+        candidate_count: 2,
+        candidate_semantics: BindingSearchCandidateSemantics::Outcome,
+        selected_index: Some(0),
+        overridden: false,
+    };
+    let at = VirtualTime { ticks: 150 };
+    let selectable =
+        crucible_engine::SignalFaultSelectable::from_binding_choice(&parent, at, &choice)
+            .expect("selectable");
+    let discovery = selectable.discovery().expect("discovery");
+    let frontier = crucible_engine::SignalFaultSelectable::runtime_frontier(&parent, at, &choice)
+        .expect("frontier");
+    let preselection = crucible_engine::LiveStoragePreselection {
+        parent: parent.clone(),
+        at,
+        discovery: discovery.clone(),
+        frontier,
+        node: node("left"),
+        target: block_target,
+        operation: FaultOperation::StorageWrite,
+        phase: FaultPhase::Deliver,
+        request_sequence: 1,
+        choice,
+    };
+
+    let mut quantum = outcome(parent, Vec::new(), EventLogOffset::default(), 1);
+    quantum.frontier = at;
+    quantum.discovered_choices.push(discovery);
+
+    let mut owner = PauseRecordingLifecycle {
+        network_pause_armed: false,
+        storage_pause_armed: false,
+        pending_storage: Some(preselection),
+        storage_handed_off: false,
+        outcomes: VecDeque::from([quantum]),
+        completed: 0,
+    };
+    let mut lifecycle = QemuFreshAttemptLifecycle::new(&mut owner);
+    let mut driver = QemuFreshModeledDriver::new();
+
+    let pending = expect_observation(
+        driver
+            .drive(
+                &mut lifecycle,
+                &input,
+                &context(),
+                QemuFreshStartMaterialization::genesis(),
+            )
+            .expect("next-choice stop at pre-op storage cutpoint"),
+    );
+    let product = driver.seal(pending, Vec::new()).expect("seal candidate");
+    let candidate = prepared_semantic_observation(product);
+
+    assert!(
+        owner.network_pause_armed,
+        "searchable signal-network binding must arm set_live_network_choice_pause without fault.network selectable"
+    );
+    assert!(
+        owner.storage_pause_armed,
+        "searchable signal-storage binding must arm set_live_storage_choice_pause"
+    );
+    assert!(
+        owner.storage_handed_off,
+        "drive_loop must hand off live storage preselection on NextChoice stop"
+    );
+    assert_eq!(
+        candidate.observation().stop(),
+        &StopOutcome::Reached(StopCondition::NextChoice)
+    );
+    assert_eq!(candidate.discovered_choices().len(), 1);
+}

@@ -485,6 +485,10 @@ where
         self.inner.settle_live_network_preselection()
     }
 
+    fn settle_live_storage_preselection(&mut self) -> Result<QuantumOutcome, SchedulerError> {
+        self.inner.settle_live_storage_preselection()
+    }
+
     // crucible-lint: allow host-nondeterminism-state -- Quantum ownership remains with the wrapped lifecycle; this method forwards the request and outcome unchanged.
     fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError> {
         // crucible-lint: allow host-nondeterminism-state -- The wrapped lifecycle remains the sole quantum driver.

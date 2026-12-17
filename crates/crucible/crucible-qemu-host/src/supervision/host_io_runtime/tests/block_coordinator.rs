@@ -375,6 +375,7 @@ impl QemuBlockFaultCoordinator for BarrierTighteningBlockCoordinator {
                 first_request_icount: intake.first_request_icount,
                 computed_completion_icount: intake.computed_completion_icount,
                 next_completion_icount: delivery.next_completion_icount,
+                choice_pause_icount: None,
             });
         }
         servicer.service(guest_icount).map_err(|source| {

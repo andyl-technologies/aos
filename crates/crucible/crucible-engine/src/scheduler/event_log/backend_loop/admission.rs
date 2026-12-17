@@ -218,6 +218,36 @@ where
         if network_outputs.is_empty() {
             continue;
         }
+        if pause_before_live_network_choice && network_outputs.len() == 1 {
+            let release_at = pending_network_release_time(
+                loop_impl,
+                frozen_network_output_times,
+                &network_outputs[0],
+            )?;
+            if let Some(choice) = network_output_interceptor.preview_network_output_preselection(
+                loop_impl,
+                release_at,
+                &network_outputs[0],
+            )? {
+                outcome.discovered_choices.push(choice.discovery.clone());
+                *preselection = Some(BackendPendingPreselection {
+                    choice,
+                    remaining_outputs: network_outputs,
+                    remaining_unintercepted_outputs: batches.flatten().collect(),
+                    pending_network_outputs: std::mem::take(pending_network_outputs),
+                    pending_observations: std::mem::take(pending_observations),
+                    rng_evidence,
+                    observations,
+                    outcome: outcome.clone(),
+                    handed_off: false,
+                    from_interceptor: true,
+                    selected: None,
+                    selected_decision_count: 0,
+                    selected_event_count: 0,
+                });
+                return Ok(outcome);
+            }
+        }
         let appends = intercept_at_release_times(
             network_output_interceptor,
             loop_impl,
@@ -312,6 +342,7 @@ where
                 observations,
                 outcome: outcome.clone(),
                 handed_off: false,
+                from_interceptor: false,
                 selected: None,
                 selected_decision_count: 0,
                 selected_event_count: 0,

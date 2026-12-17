@@ -36,6 +36,32 @@ pub struct LiveNetworkPreselection {
     pub route: BackendNetworkRoute,
 }
 
+/// A live storage operation choice observed before its default commits to
+/// the block device and fault runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveStoragePreselection {
+    /// Exact configuration from which sibling branches can be hot-forked or replayed.
+    pub parent: Configuration,
+    /// Exact device completion deadline tick (`T_op`) at which the operation paused.
+    pub at: VirtualTime,
+    /// Self-contained campaign opportunity and domain offered at `T_op`.
+    pub discovery: crucible_campaign::ChoiceDiscovery,
+    /// Exact finite replay alternatives (for example `OK` vs `EIO`) before commit.
+    pub frontier: SearchRuntimeFrontier,
+    /// VM node owning the paused block device.
+    pub node: NodeId,
+    /// Resolved storage fault target for the paused operation.
+    pub target: crate::model::ResolvedFaultTarget,
+    /// Storage operation kind (`Write` or `Flush`).
+    pub operation: crate::model::FaultOperation,
+    /// Fault evaluation phase where the un-overridden choice paused pre-commit.
+    pub phase: crate::model::FaultPhase,
+    /// Canonical request sequence on the block device.
+    pub request_sequence: u64,
+    /// Un-overridden runtime binding choice observed during pre-commit preview.
+    pub choice: crate::model::BindingSearchChoice,
+}
+
 impl SingleScheduler {
     /// Resolves and validates every directed World route for one backend frame.
     ///

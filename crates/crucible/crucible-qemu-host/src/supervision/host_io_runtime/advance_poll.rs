@@ -119,6 +119,7 @@ impl QemuLiveHostIoRuntime {
         self.wait_observation.begin(timeout);
         self.device_wake_publish_generation = None;
         self.completed_settlement_snapshot = None;
+        self.storage_choice_pause_icount = None;
         if let Some(block) = self.block.as_mut() {
             block.last_quiescent_check_icount = None;
         }
@@ -203,6 +204,20 @@ impl QemuLiveHostIoRuntime {
             // delivered, so draining and delivering at the observed icount is what
             // lets the advance make progress.
             let block_progress = self.service_block_io(&snapshot)?;
+            if self.storage_choice_pause_icount.is_some() {
+                self.scheduler_input_publish_generation = None;
+                self.checkpoint_idle_coordinate = None;
+                self.completed_settlement_snapshot = Some(snapshot);
+                self.clamp_completed_quantum_or_fast_skip(
+                    &snapshot,
+                    false,
+                    true,
+                    timeout.max(self.clamp_timeout),
+                )?;
+                self.completed_outbound_write_index = self.outbound_write_index()?;
+                self.service_console_output()?;
+                return Ok(QemuAsyncWaitOutcome::Completed);
+            }
             let ninep_progress = self.service_ninep_io(&snapshot)?;
             let accelerator_progress = self.service_accelerator_io(&snapshot)?;
             let device_progress = block_progress || ninep_progress || accelerator_progress;

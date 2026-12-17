@@ -883,6 +883,186 @@ impl BackendNetworkOutputInterceptor<SingleScheduler, QemuNodeSet>
         self.campaign_effect_replay_cursor = staged_campaign_replay_cursor;
         Ok(appends)
     }
+
+    fn preview_network_output_preselection(
+        &self,
+        loop_impl: &SingleScheduler,
+        frontier: VirtualTime,
+        output: &crucible_engine::BackendNetworkOutput,
+    ) -> Result<Option<crucible_engine::LiveNetworkPreselection>, SchedulerError> {
+        let runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| SchedulerError::BoundaryViolation {
+                message: String::from("production fault runtime lock is poisoned"),
+            })?;
+        if runtime.scenario_seed().is_none()
+            || (network_topology_is_inert(&self.topology)
+                && network_effect_state_is_inert(&self.effect_state)
+                && runtime.host_state().is_empty())
+        {
+            return Ok(None);
+        }
+        let routes = loop_impl.resolve_backend_network_routes(output)?;
+        let [route] = routes.as_slice() else {
+            return Ok(None);
+        };
+        let mut stages = self
+            .topology
+            .network_route_fault_targets(&output.source.name, &route.destination.name, frontier.ticks)
+            .map_err(|error| SchedulerError::BoundaryViolation {
+                message: format!(
+                    "network fault route `{}` {:?} is not represented by the admitted World fault topology: {error}",
+                    route.link.name, route.direction
+                ),
+            })?;
+        let current_path = stages.iter().find_map(|stage| match &stage.target {
+            crucible_engine::model::ResolvedFaultTarget::NetworkPath { path_version, .. } => {
+                Some(path_version)
+            }
+            _ => None,
+        });
+        let path_override = output
+            .fault_continuation
+            .cursor()
+            .route_path_version()
+            .or_else(|| {
+                current_path.and_then(|path| {
+                    self.effect_state
+                        .boundary
+                        .route_path_override(path, frontier.ticks)
+                })
+            });
+        if let Some(path_override) = path_override {
+            stages = self
+                .topology
+                .network_route_fault_targets_with_path(
+                    &output.source.name,
+                    &route.destination.name,
+                    frontier.ticks,
+                    Some(path_override),
+                )
+                .map_err(|error| SchedulerError::BoundaryViolation {
+                    message: format!(
+                        "network route transition selected invalid path `{path_override}`: {error}"
+                    ),
+                })?;
+        }
+        let producer = FaultObjectId::parse(&output.source.name).map_err(|error| {
+            SchedulerError::BoundaryViolation {
+                message: format!(
+                    "network frame producer `{}` is not a canonical fault object: {error}",
+                    output.source.name
+                ),
+            }
+        })?;
+        let destination = FaultObjectId::parse(&route.destination.name).map_err(|error| {
+            SchedulerError::BoundaryViolation {
+                message: format!(
+                    "network frame recipient `{}` is not a canonical fault object: {error}",
+                    route.destination.name
+                ),
+            }
+        })?;
+        let length_bytes =
+            u64::try_from(output.payload.len()).map_err(|_| SchedulerError::BoundaryViolation {
+                message: String::from("network frame length exceeds the fault ABI width"),
+            })?;
+        let payload_digest = ContentHash::from_bytes(&output.payload);
+        let mut preview_cursor = self
+            .cursor
+            .lock()
+            .map_err(|_| SchedulerError::BoundaryViolation {
+                message: String::from("production fault evaluation cursor lock is poisoned"),
+            })?
+            .clone();
+        let parent = loop_impl.configuration();
+        for stage in &stages {
+            for phase in stage.phases().iter().copied() {
+                if output
+                    .fault_continuation
+                    .cursor()
+                    .is_complete(&stage.target, phase)
+                {
+                    continue;
+                }
+                let payload = OpportunityPayload::NetworkFrame {
+                    producer: producer.clone(),
+                    destination: destination.clone(),
+                    producer_sequence: output.sequence,
+                    protocol_expansion_path: output
+                        .fault_continuation
+                        .protocol_expansion_path()
+                        .to_vec(),
+                    generated_response_depth: output.fault_continuation.generated_response_depth(),
+                    generated_response_cause: output.fault_continuation.generated_response_cause(),
+                    forwarding_mutation_path: output
+                        .fault_continuation
+                        .forwarding_mutation_path()
+                        .to_vec(),
+                    length_bytes,
+                    payload_digest,
+                };
+                let opportunity = FaultOpportunity::new(
+                    stage.target.clone(),
+                    stage.operation,
+                    phase,
+                    FaultCoordinate {
+                        virtual_ticks: frontier.ticks,
+                        retired_instructions: None,
+                    },
+                    output.sequence,
+                    Some(stage.direction),
+                    payload,
+                )
+                .map_err(|error| SchedulerError::BoundaryViolation {
+                    message: format!("construct network preview opportunity: {error}"),
+                })?;
+                let sequence = preview_cursor.next_sequence(frontier.ticks)?;
+                let preview = runtime
+                    .preview_host_opportunity(&opportunity, sequence.same_coordinate)
+                    .map_err(|error| SchedulerError::BoundaryViolation {
+                        message: format!("preview signal network opportunity failed: {error}"),
+                    })?;
+                if let Some(choice) = preview
+                    .search_choices
+                    .into_iter()
+                    .find(|choice| !choice.overridden)
+                {
+                    let selectable = crucible_engine::SignalFaultSelectable::from_binding_choice(
+                        parent, frontier, &choice,
+                    )
+                    .map_err(|error| SchedulerError::BoundaryViolation {
+                        message: format!("normalize previewed signal-network choice: {error}"),
+                    })?;
+                    let discovery = selectable.discovery().map_err(|error| {
+                        SchedulerError::BoundaryViolation {
+                            message: format!(
+                                "build discovery for previewed signal-network choice: {error}"
+                            ),
+                        }
+                    })?;
+                    let search_frontier = crucible_engine::SignalFaultSelectable::runtime_frontier(
+                        parent, frontier, &choice,
+                    )
+                    .map_err(|error| SchedulerError::BoundaryViolation {
+                        message: format!(
+                            "build frontier for previewed signal-network choice: {error}"
+                        ),
+                    })?;
+                    return Ok(Some(crucible_engine::LiveNetworkPreselection {
+                        parent: parent.clone(),
+                        at: frontier,
+                        discovery,
+                        frontier: search_frontier,
+                        output: output.clone(),
+                        route: route.clone(),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 // crucible-lint: allow rust-allow -- frame mutation joins independently authenticated opportunity, topology, state, and output owners.
@@ -1660,5 +1840,247 @@ mod inert_fast_path_tests {
                 fault_domains: Vec::new(),
             });
         assert!(!network_topology_is_inert(&segment_topology));
+    }
+
+    #[test]
+    fn preview_network_output_preselection_pauses_unoverridden_searchable_binding_and_skips_overridden()
+     {
+        use crucible_engine::model::{
+            BindingMapping, BindingObservabilityPolicy, BindingSampling, BindingSearchPolicy,
+            EFFECT_SEMANTIC_VERSION, EffectLifetime, EffectRequest, EffectSpecification,
+            FaultAdapter, FaultBinding, FaultDirection, FaultOperation, FaultPhase,
+            FaultResourceLimits, FaultSignalPlan, FaultTargetKind, FutureSearchOverride,
+            NetworkEffectSpecification, NetworkLossDecision, OperationSet, OpportunityFilter,
+            PositiveU64, ResolvedFaultTarget, ResolvedTargetSet, SampleObservation, SignalDomain,
+            SignalNode, SignalNodeKind, SignalProgram, SignalResourceLimits, SignalShape,
+            SignalValue, SignalValueType, TargetSelector, WorldFaultTopology,
+            WorldNetworkInterface, WorldNetworkSegment, WorldNetworkSegmentKind,
+            WorldNetworkTechnology,
+        };
+
+        let left = test_vm_node("left");
+        let right = test_vm_node("right");
+        let link = LinkDef::new(left.id.clone(), right.id.clone()).expect("link");
+        let segment = link.fault_segment_id().expect("segment id");
+        let seg_signal = SignalId::parse(segment.as_str()).expect("seg signal");
+        let left_nic = SignalId::parse("left-nic").expect("left nic");
+        let right_nic = SignalId::parse("right-nic").expect("right nic");
+        let topology = WorldFaultTopology {
+            network_interfaces: vec![
+                WorldNetworkInterface {
+                    id: left_nic.clone(),
+                    endpoint: SignalId::parse("left").expect("left node"),
+                    technology: WorldNetworkTechnology::Ethernet,
+                    addresses: Vec::new(),
+                    fault_domains: Vec::new(),
+                },
+                WorldNetworkInterface {
+                    id: right_nic.clone(),
+                    endpoint: SignalId::parse("right").expect("right node"),
+                    technology: WorldNetworkTechnology::Ethernet,
+                    addresses: Vec::new(),
+                    fault_domains: Vec::new(),
+                },
+            ],
+            network_segments: vec![WorldNetworkSegment {
+                id: seg_signal,
+                kind: WorldNetworkSegmentKind::Ethernet,
+                interface_a: left_nic,
+                interface_b: right_nic,
+                minimum_latency_nanos: 1,
+                mtu_bytes: 1500,
+                medium: None,
+                forwarders: Vec::new(),
+                fault_domains: Vec::new(),
+            }],
+            ..WorldFaultTopology::default()
+        };
+        let world = World::from_nodes_and_links(vec![left, right], vec![link])
+            .expect("world")
+            .with_fault_topology(topology)
+            .expect("topology");
+
+        let prob_id = SignalId::parse("net-drop-prob").expect("prob id");
+        let prob_shape = SignalShape::new(
+            SignalValueType::ProbabilityMillionths,
+            crucible_engine::model::SignalUnit::ProbabilityMillionths,
+            0,
+        )
+        .expect("prob shape");
+        let program = SignalProgram::new(
+            vec![SignalNode {
+                id: prob_id.clone(),
+                domain: SignalDomain::VirtualTime,
+                output: prob_shape,
+                inputs: Vec::new(),
+                kind: SignalNodeKind::Constant {
+                    value: SignalValue::ProbabilityMillionths(1_000_000),
+                },
+            }],
+            vec![prob_id.clone()],
+            SignalResourceLimits::default(),
+        )
+        .expect("program");
+
+        let seg_target = ResolvedFaultTarget::NetworkSegment {
+            segment,
+            direction: FaultDirection::AToB,
+        };
+        let target_set = ResolvedTargetSet::new(vec![seg_target], false).expect("target set");
+        let phases: std::collections::BTreeSet<FaultPhase> =
+            [FaultPhase::Resolve].into_iter().collect();
+        let ops = OperationSet::new(vec![FaultOperation::NetworkTraverse]).expect("ops");
+        let filter = OpportunityFilter {
+            adapter: FaultAdapter::Network,
+            target_kinds: [FaultTargetKind::NetworkSegment].into_iter().collect(),
+            operations: ops,
+            phases: phases.clone(),
+        };
+        let drop_effect = EffectRequest::new(
+            EFFECT_SEMANTIC_VERSION,
+            EffectLifetime::Opportunity,
+            EffectSpecification::Network(NetworkEffectSpecification::FrameLoss {
+                probability: None,
+                outcome: Some(NetworkLossDecision::Drop),
+            }),
+        )
+        .expect("drop effect");
+        let binding = FaultBinding::new(
+            FaultObjectId::parse("net-drop-branch").expect("binding id"),
+            vec![prob_id],
+            BindingSampling::AtOpportunity,
+            BindingMapping::Hazard,
+            TargetSelector::Exact(target_set),
+            phases,
+            drop_effect,
+            Some(filter),
+            BindingSearchPolicy::BranchOutcome {
+                maximum_branches: PositiveU64::new("maximum_branches", 2).expect("max"),
+                max_fires_per_path: None,
+            },
+            BindingObservabilityPolicy {
+                samples: SampleObservation::ChangesAndEffects,
+                record_inactive_opportunities: false,
+                retain_mapped_values: true,
+            },
+            &program,
+        )
+        .expect("searchable network binding");
+        let plan =
+            FaultSignalPlan::new(vec![program], vec![binding], FaultResourceLimits::default())
+                .expect("signal plan");
+
+        let scenario = crucible_engine::ScenarioDefForm::from_components(
+            &world,
+            &crucible_engine::Plan::empty().with_fault_signals(plan.clone()),
+            &crucible_engine::Properties::empty(),
+            crucible_engine::Seed::from_u64(42),
+        )
+        .expect("scenario");
+        // Verify decoupled network pause predicate activates WITHOUT any white-box "fault.network" selectable!
+        assert!(
+            scenario
+                .selectables()
+                .declaration("fault.network")
+                .is_none(),
+            "black-box signal-fault network scenario has no white-box fault.network selectable"
+        );
+        assert!(
+            crate::qemu_campaign_lifecycle::scenario_uses_live_network_choice_pause(&scenario),
+            "searchable signal-fault network binding must enable live network choice pause"
+        );
+
+        let scheduler_scenario = SchedulerLivenessScenario::from_runnable_world(
+            "signal-network-preselection",
+            1_000,
+            SimInstant { ticks: 10_000 },
+            0,
+            &world,
+        )
+        .with_scenario_def(scenario.scenario_def());
+        let scheduler = SingleScheduler::from_world(
+            scheduler_scenario,
+            &world,
+            &MemoryDagStore::new(),
+            WorldIoLayoutPolicy::default(),
+        )
+        .expect("scheduler");
+        let mut nodes = QemuNodeSet::new();
+        let artifacts: Arc<dyn crucible_engine::model::SignalArtifactProvider> =
+            Arc::new(crucible_engine::model::OwnedDagSignalArtifactProvider::new(
+                Arc::new(MemoryDagStore::new()),
+            ));
+        let mut runtime = ProductionFaultRuntime::new(
+            plan,
+            Some(artifacts),
+            SignalBoundarySnapshot::default(),
+            ContentHash::from_bytes(b"net-preselection-seed"),
+            super::super::fault_implementation::test_host_manifests(),
+            &nodes,
+        )
+        .expect("runtime");
+        runtime
+            .evaluate_boundary(
+                crucible_engine::model::FaultCoordinate {
+                    virtual_ticks: 0,
+                    retired_instructions: None,
+                },
+                0,
+                &mut nodes,
+            )
+            .expect("initial boundary");
+        let interceptor = ProductionFaultNetworkInterceptor::new(
+            runtime,
+            world.fault_topology().clone(),
+            world.links().to_vec(),
+        );
+        let frame = test_frame("left", "right", 1);
+
+        // 1. Un-overridden searchable network frame pauses cleanly pre-frame without mutating runtime.
+        let preselection = interceptor
+            .preview_network_output_preselection(&scheduler, VirtualTime { ticks: 10 }, &frame)
+            .expect("preview should succeed")
+            .expect("un-overridden searchable network binding must return a preselection cutpoint");
+        assert_eq!(preselection.frontier.at, VirtualTime { ticks: 10 });
+        assert!(
+            interceptor
+                .shared_runtime()
+                .lock()
+                .expect("runtime")
+                .drain_search_choices()
+                .is_empty(),
+            "preview must not mutate fault runtime state"
+        );
+
+        // 2. Installing an explicit SearchOverride skips pre-frame pause.
+        let selectable =
+            crucible_engine::SignalFaultSelectable::from_frontier(&preselection.frontier)
+                .expect("normalize signal-fault network frontier");
+        let selected = selectable
+            .branch_selection(&preselection.parent, 0)
+            .expect("select candidate 0");
+        let branch = selectable
+            .resolve_branch(&selected)
+            .expect("resolve branch");
+        let (choice_id, search_override) = branch
+            .expected_search_override()
+            .expect("expected search override");
+        interceptor
+            .shared_runtime()
+            .lock()
+            .expect("runtime")
+            .install_future_search_overrides(vec![FutureSearchOverride::at_frontier(
+                choice_id,
+                search_override,
+                10,
+            )])
+            .expect("install override");
+        let skipped = interceptor
+            .preview_network_output_preselection(&scheduler, VirtualTime { ticks: 10 }, &frame)
+            .expect("preview with override should succeed");
+        assert!(
+            skipped.is_none(),
+            "explicit override at frame frontier must bypass pre-frame pause"
+        );
     }
 }

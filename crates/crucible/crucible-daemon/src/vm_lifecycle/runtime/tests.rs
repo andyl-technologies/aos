@@ -1109,6 +1109,7 @@ pub(in crate::vm_lifecycle) fn production_loop_without_backends(
             pending_live_network_prefix: None,
             pending_held_host_outcomes: None,
             storage_fault_observations,
+            storage_choice_pause: storage_faults::SharedLiveStorageChoicePause::new(),
         },
     };
     lifecycle
@@ -1795,6 +1796,160 @@ fn production_lifecycle_pauses_on_a_new_live_signal_fault_frontier() {
     )
     .unwrap_or_else(|error| panic!("live discovery must retain the producer contract: {error}"));
     assert_eq!(normalized.frontier(), at);
+}
+
+#[test]
+fn mid_quantum_storage_opportunity_is_discovered_with_exact_frontier_and_not_duplicated() {
+    let source = finite_signal_replay_scenario();
+    let mut lifecycle = production_loop_without_backends(&source);
+    lifecycle.enable_signal_fault_campaign_promotion();
+    lifecycle.arena.initial_lifecycle_observations_pending = false;
+
+    let parent = lifecycle
+        .authority
+        .inner
+        .loop_impl()
+        .configuration()
+        .clone();
+
+    let make_choice = |tag: &[u8]| crucible_engine::model::BindingSearchChoice {
+        id: crucible_engine::model::SearchChoiceId::new(
+            ContentHash::from_bytes(b"mid-quantum-prog"),
+            &crucible_engine::model::FaultObjectId::parse("storage-write")
+                .unwrap_or_else(|error| panic!("binding id: {error}")),
+            None,
+            ContentHash::from_bytes(tag),
+            ContentHash::from_bytes(b"ok-vs-eio"),
+        ),
+        candidates_digest: ContentHash::from_bytes(b"ok-vs-eio"),
+        candidate_count: 2,
+        candidate_semantics: crucible_engine::model::BindingSearchCandidateSemantics::Outcome,
+        selected_index: Some(0),
+        overridden: false,
+    };
+
+    // Quantum 1 spans [q1_start, q1_end]: drive every node in the 3-node world
+    // by one quantum so the shared-timeline frontier advances strictly past
+    // q1_start (0 -> 4), then record one strictly mid-quantum opportunity at
+    // T_op = 2 (0 < 2 < 4) and one closing-boundary opportunity at T_boundary = 4.
+    let q1_start = lifecycle.authority.inner.loop_impl().frontier();
+    let first_q1 = lifecycle.authority.inner.loop_impl().search_frontiers_len();
+    let mut q1_config = parent;
+    for _ in 0..source.world().vm_nodes().len() {
+        let step = lifecycle
+            .authority
+            .inner
+            .loop_impl_mut()
+            .drive_quantum(QuantumRequest {
+                configuration: q1_config,
+                control: Vec::new(),
+            })
+            .unwrap_or_else(|error| panic!("drive q1 on scheduler: {error}"));
+        q1_config = step.configuration;
+    }
+    let q1_end = lifecycle.authority.inner.loop_impl().frontier();
+    assert!(
+        q1_end.ticks > q1_start.ticks + 1,
+        "q1 must span at least 2 ticks so a strictly interior T_op exists (got {}..={})",
+        q1_start.ticks,
+        q1_end.ticks
+    );
+    let t_op = VirtualTime {
+        ticks: q1_start.ticks + (q1_end.ticks - q1_start.ticks) / 2,
+    };
+    assert!(t_op > q1_start && t_op < q1_end);
+    lifecycle
+        .authority
+        .inner
+        .loop_impl_mut()
+        .record_pending_signal_fault_search_frontiers(vec![
+            (
+                crucible_engine::model::FaultCoordinate {
+                    virtual_ticks: t_op.ticks,
+                    retired_instructions: None,
+                },
+                vec![make_choice(b"sample-mid")],
+            ),
+            (
+                crucible_engine::model::FaultCoordinate {
+                    virtual_ticks: q1_end.ticks,
+                    retired_instructions: None,
+                },
+                vec![make_choice(b"sample-end")],
+            ),
+        ])
+        .unwrap_or_else(|error| panic!("record q1 search frontiers: {error}"));
+
+    let q1_discoveries = lifecycle
+        .signal_fault_campaign_discoveries_in_window_since(first_q1, q1_start)
+        .unwrap_or_else(|error| panic!("collect q1 window discoveries: {error}"));
+    let q1_frontiers: Vec<VirtualTime> = q1_discoveries
+        .iter()
+        .map(|discovery| {
+            crucible_engine::SignalFaultSelectable::from_records(
+                &q1_config,
+                discovery.declaration(),
+                discovery.opportunity(),
+                discovery.domain(),
+            )
+            .unwrap_or_else(|error| panic!("normalize discovery: {error}"))
+            .frontier()
+        })
+        .collect();
+    assert_eq!(
+        q1_frontiers,
+        vec![t_op, q1_end],
+        "range collection [q1_start, q1_end] must capture strictly mid-quantum T_op with its exact frontier preserved"
+    );
+
+    // Quantum 2 starts at q2_start == q1_end with cursor advanced past q1's
+    // recorded frontiers. Neither T_op nor q1_end may be double-reported, and
+    // only a freshly recorded choice at q2_start appears once.
+    let q2_start = q1_end;
+    let first_q2 = lifecycle.authority.inner.loop_impl().search_frontiers_len();
+    let empty_q2 = lifecycle
+        .signal_fault_campaign_discoveries_in_window_since(first_q2, q2_start)
+        .unwrap_or_else(|error| panic!("collect empty q2 window discoveries: {error}"));
+    assert!(
+        empty_q2.is_empty(),
+        "consecutive quantum starting at prev_at must never duplicate prior boundary choices"
+    );
+
+    let q2_choice = make_choice(b"sample-q2");
+    lifecycle
+        .authority
+        .inner
+        .loop_impl_mut()
+        .record_pending_signal_fault_search_frontiers(vec![(
+            crucible_engine::model::FaultCoordinate {
+                virtual_ticks: q2_start.ticks,
+                retired_instructions: None,
+            },
+            vec![q2_choice],
+        )])
+        .unwrap_or_else(|error| panic!("record q2 search frontier: {error}"));
+
+    let q2_discoveries = lifecycle
+        .signal_fault_campaign_discoveries_in_window_since(first_q2, q2_start)
+        .unwrap_or_else(|error| panic!("collect q2 window discoveries: {error}"));
+    let q2_frontiers: Vec<VirtualTime> = q2_discoveries
+        .iter()
+        .map(|discovery| {
+            crucible_engine::SignalFaultSelectable::from_records(
+                &q1_config,
+                discovery.declaration(),
+                discovery.opportunity(),
+                discovery.domain(),
+            )
+            .unwrap_or_else(|error| panic!("normalize discovery: {error}"))
+            .frontier()
+        })
+        .collect();
+    assert_eq!(
+        q2_frontiers,
+        vec![q2_start],
+        "consecutive quantum must emit only newly recorded opportunities"
+    );
 }
 
 #[test]

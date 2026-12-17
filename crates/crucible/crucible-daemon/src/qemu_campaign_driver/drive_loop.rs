@@ -76,11 +76,16 @@ fn drive_modeled_attempt_inner(
     lifecycle.set_live_network_choice_pause(
         input.attempt().stop().accepts_next_choice()
             && replay_target.is_none()
-            && input
-                .scenario()
-                .selectables()
-                .declaration("fault.network")
-                .is_some(),
+            && crate::qemu_campaign_lifecycle::scenario_uses_live_network_choice_pause(
+                input.scenario(),
+            ),
+    );
+    lifecycle.set_live_storage_choice_pause(
+        input.attempt().stop().accepts_next_choice()
+            && replay_target.is_none()
+            && crate::qemu_campaign_lifecycle::scenario_has_searchable_storage_signal_bindings(
+                input.scenario(),
+            ),
     );
     let mut parallel_boot =
         EnvoyParallelBoot::arm(input, replay_target.is_none(), &event_log, lifecycle);
@@ -346,6 +351,7 @@ fn drive_modeled_attempt_inner(
     }
 
     let mut preselection_handoff = None;
+    let mut storage_preselection_handoff = None;
     loop {
         if check_operational_signals(lifecycle, context)? {
             return Ok(QemuFreshDriveOutcome::CheckpointRequested(
@@ -490,6 +496,67 @@ fn drive_modeled_attempt_inner(
                 preselection_handoff = Some(choice);
             }
         }
+        if let Some(choice) = lifecycle.live_storage_preselection() {
+            let fallback_reached = matches!(
+                input.attempt().stop().primary(),
+                StopCondition::NextChoiceOrExecutionQuanta { execution_quanta }
+                    if completed_quanta >= *execution_quanta
+            );
+            let higher_priority_stop = lifecycle.terminal_verdict_for_stop().is_some()
+                || policy_timeout_at(input.attempt().stop(), outcome.frontier, completed_quanta)
+                    .is_some()
+                || fallback_reached;
+            if higher_priority_stop {
+                let mut settled_any = false;
+                while lifecycle.live_storage_preselection().is_some() {
+                    let settled = lifecycle
+                        .settle_live_storage_preselection()
+                        .map_err(classify_scheduler_error)?;
+                    if settled_any {
+                        outcome.configuration = settled.configuration;
+                        outcome.frontier = settled.frontier;
+                        outcome.decisions.extend(settled.decisions);
+                        outcome
+                            .discovered_choices
+                            .extend(settled.discovered_choices);
+                        outcome.event_log_entries.extend(settled.event_log_entries);
+                        if settled.advanced_node.is_some() {
+                            outcome.advanced_node = settled.advanced_node;
+                        }
+                        outcome.scheduler_quiescence = settled.scheduler_quiescence;
+                    } else {
+                        outcome = settled;
+                        settled_any = true;
+                    }
+                }
+                let next_completed_quanta = lifecycle.completed_quanta();
+                if next_completed_quanta < completed_quanta {
+                    return Err(AttemptWorkerFailure::Terminal(
+                        QemuFreshModeledDriverError::QuantumCounterRegressed {
+                            before: completed_quanta,
+                            after: next_completed_quanta,
+                        },
+                    ));
+                }
+                completed_quanta = next_completed_quanta;
+            } else {
+                if outcome.configuration != choice.parent
+                    || !outcome.discovered_choices.contains(&choice.discovery)
+                {
+                    return Err(AttemptWorkerFailure::Terminal(
+                        QemuFreshModeledDriverError::Scheduler(SchedulerError::BoundaryViolation {
+                            message: String::from(
+                                "live-storage preselection disagrees with its observed parent",
+                            ),
+                        }),
+                    ));
+                }
+                lifecycle
+                    .handoff_live_storage_preselection(&choice)
+                    .map_err(classify_scheduler_error)?;
+                storage_preselection_handoff = Some(choice);
+            }
+        }
         let terminal_stop = match lifecycle.terminal_verdict_for_stop() {
             Some(QuantumTerminalVerdict::Passed) => Some(ModeledStop::TerminalPassed),
             Some(verdict @ QuantumTerminalVerdict::Failed(_)) => {
@@ -626,7 +693,7 @@ fn drive_modeled_attempt_inner(
                 completed_quanta,
                 quantum_start_discoveries_len,
                 discoveries.discoveries.len(),
-                preselection_handoff.is_some(),
+                preselection_handoff.is_some() || storage_preselection_handoff.is_some(),
                 matches!(input.attempt().stop().primary(), StopCondition::Terminal),
                 fail_closed_on_time_limit,
             )?;
@@ -719,6 +786,15 @@ fn drive_modeled_attempt_inner(
                 }),
             ));
         }
+        if storage_preselection_handoff.is_some() && !is_next_choice_stop(&stop) {
+            return Err(AttemptWorkerFailure::Terminal(
+                QemuFreshModeledDriverError::Scheduler(SchedulerError::BoundaryViolation {
+                    message: String::from(
+                        "live-storage preselection was handed off without a next-choice stop",
+                    ),
+                }),
+            ));
+        }
 
         require_settled_network(lifecycle)?;
         return modeled_stop_outcome(
@@ -805,6 +881,7 @@ fn quantum_quiesced_without_progress(
         && discoveries_len == quantum_start_discoveries_len
         && !has_preselection_handoff
         && lifecycle.live_network_preselection().is_none()
+        && lifecycle.live_storage_preselection().is_none()
         && !lifecycle.has_held_host_stop()
         && lifecycle.pending_network_output_count() == 0;
     if !made_no_progress {

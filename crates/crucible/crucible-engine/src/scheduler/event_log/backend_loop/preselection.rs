@@ -18,6 +18,9 @@ pub(super) struct BackendPendingPreselection {
     pub(super) observations: Vec<ObservableEvent>,
     pub(super) outcome: QuantumOutcome,
     pub(super) handed_off: bool,
+    /// Whether this preselection originated from pre-frame signal-network
+    /// interception before `intercept_at_release_times` ran on `remaining_outputs`.
+    pub(super) from_interceptor: bool,
     pub(super) selected: Option<SelectionDecision>,
     pub(super) selected_decision_count: usize,
     pub(super) selected_event_count: usize,
@@ -144,48 +147,72 @@ where
                 ),
             });
         }
-        let (decisions, discoveries, configuration, append) = match &pending.selected {
-            Some(selection) => self
-                .loop_impl
-                .append_backend_network_outputs_after_selection(
+        if pending.from_interceptor {
+            let mut outputs = pending.remaining_outputs;
+            let appends = super::admission::intercept_at_release_times(
+                &mut self.network_output_interceptor,
+                &mut self.loop_impl,
+                &mut self.backend,
+                &self.frozen_network_output_times,
+                &mut self.pending_network_outputs,
+                &mut outputs,
+            )?;
+            for append in appends {
+                append_to_outcome(&mut outcome, append);
+            }
+            if !outputs.is_empty() {
+                let (decisions, discoveries, configuration, append) = self
+                    .loop_impl
+                    .append_backend_network_outputs(outputs, &self.frozen_network_output_times)?;
+                outcome.decisions.extend(decisions);
+                outcome.discovered_choices.extend(discoveries);
+                outcome.configuration = configuration;
+                append_to_outcome(&mut outcome, append);
+            }
+        } else {
+            let (decisions, discoveries, configuration, append) = match &pending.selected {
+                Some(selection) => self
+                    .loop_impl
+                    .append_backend_network_outputs_after_selection(
+                        pending.remaining_outputs,
+                        &pending.choice.parent,
+                        selection,
+                        &self.frozen_network_output_times,
+                    )?,
+                None => self.loop_impl.append_backend_network_outputs(
                     pending.remaining_outputs,
-                    &pending.choice.parent,
-                    selection,
                     &self.frozen_network_output_times,
                 )?,
-            None => self.loop_impl.append_backend_network_outputs(
-                pending.remaining_outputs,
-                &self.frozen_network_output_times,
-            )?,
-        };
-        let opportunity = pending
-            .choice
-            .discovery
-            .opportunity()
-            .id()
-            .map_err(|error| SchedulerError::BoundaryViolation {
-                message: format!("reserved live-network opportunity is invalid: {error}"),
-            })?;
-        if pending.selected.is_none()
-            && (discoveries.first() != Some(&pending.choice.discovery)
-                || !decisions.iter().any(|decision| {
-                    matches!(decision, Decision::Selection(selection)
-                    if selection.selection().is_ok_and(|selection| {
-                        selection.opportunity() == opportunity
-                            && selection.origin() == crucible_campaign::SelectionOrigin::Default
+            };
+            let opportunity = pending
+                .choice
+                .discovery
+                .opportunity()
+                .id()
+                .map_err(|error| SchedulerError::BoundaryViolation {
+                    message: format!("reserved live-network opportunity is invalid: {error}"),
+                })?;
+            if pending.selected.is_none()
+                && (discoveries.first() != Some(&pending.choice.discovery)
+                    || !decisions.iter().any(|decision| {
+                        matches!(decision, Decision::Selection(selection)
+                        if selection.selection().is_ok_and(|selection| {
+                            selection.opportunity() == opportunity
+                                && selection.origin() == crucible_campaign::SelectionOrigin::Default
+                        }))
                     }))
-                }))
-        {
-            return Err(SchedulerError::BoundaryViolation {
-                message: String::from(
-                    "live-network default did not resolve its reserved opportunity",
-                ),
-            });
+            {
+                return Err(SchedulerError::BoundaryViolation {
+                    message: String::from(
+                        "live-network default did not resolve its reserved opportunity",
+                    ),
+                });
+            }
+            outcome.decisions.extend(decisions);
+            outcome.discovered_choices.extend(discoveries);
+            outcome.configuration = configuration;
+            append_to_outcome(&mut outcome, append);
         }
-        outcome.decisions.extend(decisions);
-        outcome.discovered_choices.extend(discoveries);
-        outcome.configuration = configuration;
-        append_to_outcome(&mut outcome, append);
 
         for output in pending.remaining_unintercepted_outputs {
             let mut outputs = vec![output];

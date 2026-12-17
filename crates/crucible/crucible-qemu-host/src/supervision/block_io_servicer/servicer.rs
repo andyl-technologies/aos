@@ -684,6 +684,7 @@ impl QemuLiveBlockIoServicer {
             first_request_icount: intake.first_request_icount,
             computed_completion_icount: intake.computed_completion_icount,
             next_completion_icount: delivery.next_completion_icount,
+            choice_pause_icount: None,
         })
     }
 
@@ -1444,6 +1445,9 @@ pub struct QemuLiveBlockIoServiceStep {
     pub computed_completion_icount: Option<u64>,
     /// The device's next completion icount after this call, when one is pending.
     pub next_completion_icount: Option<u64>,
+    /// Exact device completion deadline tick (`T_op`) where a pre-op storage
+    /// choice pause stopped before committing an un-overridden searchable op.
+    pub choice_pause_icount: Option<u64>,
 }
 
 impl QemuLiveBlockIoServiceStep {

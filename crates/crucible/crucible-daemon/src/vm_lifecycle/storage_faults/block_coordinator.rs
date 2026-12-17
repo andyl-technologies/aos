@@ -17,6 +17,13 @@ pub(super) struct StorageOpportunityTraceContext {
     pub(super) request_sequence: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdmitHeadRequestOutcome {
+    Empty,
+    Admitted(u64),
+    PausedForChoice(u64),
+}
+
 /// Coordinates one live block servicer with the authoritative signal runtime.
 pub(in crate::vm_lifecycle) struct ProductionBlockFaultCoordinator {
     runtime: Arc<Mutex<ProductionFaultRuntime>>,
@@ -32,6 +39,7 @@ pub(in crate::vm_lifecycle) struct ProductionBlockFaultCoordinator {
     context: StorageFaultResolutionContext,
     resource_limits: FaultResourceLimits,
     formal_sink: FormalSinkSlot,
+    choice_pause: SharedLiveStorageChoicePause,
 }
 
 impl ProductionBlockFaultCoordinator {
@@ -92,7 +100,81 @@ impl ProductionBlockFaultCoordinator {
             context: StorageFaultResolutionContext::new(scenario_seed),
             resource_limits: signal_plan.resource_limits(),
             formal_sink: FormalSinkSlot::none(),
+            choice_pause: SharedLiveStorageChoicePause::new(),
         }
+    }
+
+    /// Attaches the lifecycle-owned pre-op storage choice pause controller.
+    #[must_use]
+    pub(in crate::vm_lifecycle) fn with_choice_pause(
+        mut self,
+        choice_pause: SharedLiveStorageChoicePause,
+    ) -> Self {
+        self.choice_pause = choice_pause;
+        self
+    }
+
+    /// Previews a batch of opportunities for a `WRITE` or `FLUSH` request
+    /// without mutating cursor, fault-runtime, or block-device state.
+    ///
+    /// Returns `Ok(Some(t_op))` when live storage choice pause is enabled and
+    /// an un-overridden searchable binding choice applies at `t_op`.
+    /// Already-overridden choices never pause.
+    fn preview_storage_choice_pause(
+        &self,
+        op: BlockOp,
+        request_sequence: u64,
+        opportunities: &[crucible_engine::model::FaultOpportunity],
+    ) -> Result<Option<u64>, QemuAsyncDriverRuntimeError> {
+        if !matches!(op, BlockOp::Write | BlockOp::Flush) || !self.choice_pause.is_enabled() {
+            return Ok(None);
+        }
+        let cursor_guard = self.cursor.lock().map_err(|_| {
+            storage_error(
+                "preview block fault choice pause",
+                "production fault evaluation cursor lock is poisoned",
+            )
+        })?;
+        let mut preview_cursor = cursor_guard.clone();
+        drop(cursor_guard);
+        let runtime = self.runtime.lock().map_err(|_| {
+            storage_error(
+                "preview block fault choice pause",
+                "production fault runtime lock is poisoned",
+            )
+        })?;
+        for opportunity in opportunities {
+            let sequence = preview_cursor
+                .next_sequence(opportunity.coordinate().virtual_ticks)
+                .map_err(|error| storage_error("preview block fault choice pause", error))?;
+            let preview = runtime
+                .preview_host_opportunity(opportunity, sequence.same_coordinate)
+                .map_err(|error| storage_error("preview block fault choice pause", error))?;
+            if let Some(choice) = preview
+                .search_choices
+                .into_iter()
+                .find(|choice| !choice.overridden)
+            {
+                let ticks = opportunity.coordinate().virtual_ticks;
+                let paused = self
+                    .choice_pause
+                    .record_or_bypass(PendingStoragePreselectionCutpoint {
+                        node: self.owner.clone(),
+                        target: opportunity.target().clone(),
+                        operation: opportunity.operation(),
+                        phase: opportunity.phase(),
+                        at: crucible_engine::VirtualTime { ticks },
+                        request_sequence,
+                        choice,
+                        handed_off: false,
+                    })
+                    .map_err(|error| storage_error("record block fault choice pause", error))?;
+                if paused {
+                    return Ok(Some(ticks));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Attaches a zero-perturbation formal-trace observer sink to this coordinator.
@@ -530,12 +612,12 @@ impl ProductionBlockFaultCoordinator {
         &mut self,
         servicer: &mut QemuLiveBlockIoServicer,
         guest_icount_snapshot: u64,
-    ) -> Result<Option<u64>, QemuAsyncDriverRuntimeError> {
+    ) -> Result<AdmitHeadRequestOutcome, QemuAsyncDriverRuntimeError> {
         let pin = servicer
             .pin_next_request_completion()
             .map_err(|error| storage_error("pin live block request", error))?;
         let Some(observed) = pin.observed else {
-            return Ok(None);
+            return Ok(AdmitHeadRequestOutcome::Empty);
         };
         let request = observed.request.ok_or_else(|| {
             storage_error(
@@ -604,8 +686,36 @@ impl ProductionBlockFaultCoordinator {
         );
         directive.request_sequence = observed.request_sequence;
         directive.execution_ticks = request_ticks;
+        let targets = self.request_targets(&request);
+        if matches!(request.op, BlockOp::Write | BlockOp::Flush) && self.choice_pause.is_enabled() {
+            let mut preview_opportunities = Vec::with_capacity(targets.len().saturating_mul(2));
+            for phase in [FaultPhase::Admit, FaultPhase::Queue] {
+                for target in &targets {
+                    preview_opportunities.push(
+                        block_request_fault_opportunity(
+                            target.clone(),
+                            &request,
+                            observed.wire_digest,
+                            phase,
+                            coordinate,
+                            observed.request_sequence,
+                        )
+                        .map_err(|error| {
+                            storage_error("construct block request opportunity", error)
+                        })?,
+                    );
+                }
+            }
+            if let Some(pause_tick) = self.preview_storage_choice_pause(
+                request.op,
+                observed.request_sequence,
+                &preview_opportunities,
+            )? {
+                return Ok(AdmitHeadRequestOutcome::PausedForChoice(pause_tick));
+            }
+        }
         for phase in [FaultPhase::Admit, FaultPhase::Queue] {
-            for target in self.request_targets(&request) {
+            for target in &targets {
                 let opportunity = block_request_fault_opportunity(
                     target.clone(),
                     &request,
@@ -619,7 +729,7 @@ impl ProductionBlockFaultCoordinator {
                 let mut partial = self.after_evaluation(
                     "resolve block request phase",
                     self.resolve_request_directive(
-                        &target,
+                        target,
                         &request,
                         observed.request_sequence,
                         &opportunity,
@@ -642,7 +752,7 @@ impl ProductionBlockFaultCoordinator {
             "install block admission directive",
             servicer.install_storage_fault_directive(request.identity(), directive),
         )?;
-        Ok(Some(request_ticks))
+        Ok(AdmitHeadRequestOutcome::Admitted(request_ticks))
     }
 
     fn settle_opportunities(
@@ -671,7 +781,36 @@ impl ProductionBlockFaultCoordinator {
                     retired_instructions: None,
                 };
                 let mut directive = opportunity.admission.clone();
-                for target in self.request_targets(&opportunity.request) {
+                let targets = self.request_targets(&opportunity.request);
+                if matches!(opportunity.request.op, BlockOp::Write | BlockOp::Flush)
+                    && self.choice_pause.is_enabled()
+                {
+                    let mut preview_opportunities = Vec::with_capacity(targets.len());
+                    for target in &targets {
+                        preview_opportunities.push(
+                            block_request_fault_opportunity(
+                                target.clone(),
+                                &opportunity.request,
+                                opportunity.wire_digest,
+                                FaultPhase::Resolve,
+                                coordinate,
+                                opportunity.request_sequence,
+                            )
+                            .map_err(|error| {
+                                storage_error("construct block resolve opportunity", error)
+                            })?,
+                        );
+                    }
+                    if let Some(pause_tick) = self.preview_storage_choice_pause(
+                        opportunity.request.op,
+                        opportunity.request_sequence,
+                        &preview_opportunities,
+                    )? {
+                        aggregate.choice_pause_icount = Some(pause_tick);
+                        return Ok(());
+                    }
+                }
+                for target in targets {
                     let fault_opportunity = block_request_fault_opportunity(
                         target.clone(),
                         &opportunity.request,
@@ -746,7 +885,33 @@ impl ProductionBlockFaultCoordinator {
                     retired_instructions: None,
                 };
                 let mut directive = opportunity.resolved.clone();
-                for target in self.request_targets(&opportunity.request) {
+                let targets = self.request_targets(&opportunity.request);
+                if matches!(opportunity.request.op, BlockOp::Write | BlockOp::Flush)
+                    && self.choice_pause.is_enabled()
+                {
+                    let mut preview_opportunities = Vec::with_capacity(targets.len());
+                    for target in &targets {
+                        preview_opportunities.push(
+                            block_request_persistence_fault_opportunity(
+                                target.clone(),
+                                &opportunity,
+                                coordinate,
+                            )
+                            .map_err(|error| {
+                                storage_error("construct block persist opportunity", error)
+                            })?,
+                        );
+                    }
+                    if let Some(pause_tick) = self.preview_storage_choice_pause(
+                        opportunity.request.op,
+                        opportunity.request_sequence,
+                        &preview_opportunities,
+                    )? {
+                        aggregate.choice_pause_icount = Some(pause_tick);
+                        return Ok(());
+                    }
+                }
+                for target in targets {
                     let fault_opportunity = block_request_persistence_fault_opportunity(
                         target.clone(),
                         &opportunity,
@@ -993,7 +1158,33 @@ impl ProductionBlockFaultCoordinator {
                     retired_instructions: None,
                 };
                 let mut directive = opportunity.resolved.clone();
-                for target in self.request_targets(&opportunity.request) {
+                let targets = self.request_targets(&opportunity.request);
+                if matches!(opportunity.request.op, BlockOp::Write | BlockOp::Flush)
+                    && self.choice_pause.is_enabled()
+                {
+                    let mut preview_opportunities = Vec::with_capacity(targets.len());
+                    for target in &targets {
+                        preview_opportunities.push(
+                            block_delivery_fault_opportunity(
+                                target.clone(),
+                                &opportunity,
+                                coordinate,
+                            )
+                            .map_err(|error| {
+                                storage_error("construct block delivery opportunity", error)
+                            })?,
+                        );
+                    }
+                    if let Some(pause_tick) = self.preview_storage_choice_pause(
+                        opportunity.request.op,
+                        opportunity.request_sequence,
+                        &preview_opportunities,
+                    )? {
+                        aggregate.choice_pause_icount = Some(pause_tick);
+                        return Ok(());
+                    }
+                }
+                for target in targets {
                     let fault_opportunity =
                         block_delivery_fault_opportunity(target.clone(), &opportunity, coordinate)
                             .map_err(|error| {

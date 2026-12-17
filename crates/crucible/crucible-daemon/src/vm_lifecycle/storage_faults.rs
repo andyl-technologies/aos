@@ -10,11 +10,15 @@ use std::sync::{Arc, Mutex};
 use super::*;
 
 mod bindings;
+mod choice_pause;
 mod observation_journal;
 mod resource_limits;
 
 pub(super) use bindings::{
     ProductionBlockBinding, ProductionNinepBinding, block_binding_for_vm, ninep_binding_for_vm,
+};
+pub(in crate::vm_lifecycle) use choice_pause::{
+    PendingStoragePreselectionCutpoint, SharedLiveStorageChoicePause,
 };
 use resource_limits::{reserve_storage_resource, storage_resource_error};
 

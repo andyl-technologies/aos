@@ -93,6 +93,8 @@ pub struct QemuLiveHostIoRuntime {
     checkpoint_idle_coordinate: Option<u64>,
     /// Pre-clamp discovery snapshot preserved across post-quantum clamping.
     completed_settlement_snapshot: Option<crucible_qemu_shmem::NodeSlotSnapshot>,
+    /// Exact device completion tick where a pre-op storage choice pause stopped.
+    storage_choice_pause_icount: Option<u64>,
     /// Outbound producer frontier covered by the preceding completed quantum.
     completed_outbound_write_index: u64,
     block: Option<BlockIoServicing>,
@@ -253,6 +255,7 @@ impl QemuLiveHostIoRuntime {
             device_wake_publish_generation: None,
             checkpoint_idle_coordinate: None,
             completed_settlement_snapshot: None,
+            storage_choice_pause_icount: None,
             completed_outbound_write_index,
             block: None,
             ninep: None,
