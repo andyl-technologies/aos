@@ -247,6 +247,7 @@
     readinessMechanism = "successful-exit";
     arguments = ["apply-deployment"] ++ stageInputs "initrd" cfg.initrdStateDirectory;
     dependencies = initrdControllerDependencies;
+    logging = substrateLogging;
   };
   initrdHandoffBarrier = handoffService {
     key = "aos-ability-initrd-handoff-barrier";

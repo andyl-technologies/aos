@@ -214,6 +214,8 @@ in {
     }
   ];
   assert builtins.elem "aos-boot-transaction-storage.service" controller.dependencies.requires;
+  assert controller.logging.standard_output == "structured-and-console";
+  assert controller.logging.standard_error == "structured-and-console";
   assert initrd.config.aos.abilities.bootTransactionStorage.operations.view.effects.stage.input.path
   == "/run/aos-boot-transaction-storage/aos/initrd-stage-journal"; true;
 
