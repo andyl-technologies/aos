@@ -67,6 +67,10 @@ const GATEWAY_ALLOWED_KEYS: &[&str] = &[
     "defaultSelector",
     "maxScanLimit",
     "accessTouchTokenFile",
+    "adminAddress",
+    "readOnly",
+    "maxReplayEntries",
+    "stagingDir",
 ];
 const CATALOG_ALLOWED_KEYS: &[&str] = &[
     "catalogId",
@@ -321,6 +325,19 @@ fn parse_gateway_json(value: &Value) -> Result<GatewayListen, ConfigParseError> 
             .as_u64()
             .ok_or_else(|| invalid("gateway.maxPack", "expected unsigned integer"))?,
     };
+    let read_only = match value.get("readOnly") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| invalid("gateway.readOnly", "expected boolean"))?,
+    };
+    let max_replay_entries = match value.get("maxReplayEntries") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .ok_or_else(|| invalid("gateway.maxReplayEntries", "expected unsigned integer"))?,
+        ),
+    };
     Ok(GatewayListen {
         address: req_str(value, "address")?.to_owned(),
         tls_cert: opt_str(value, "tlsCert")?,
@@ -329,6 +346,10 @@ fn parse_gateway_json(value: &Value) -> Result<GatewayListen, ConfigParseError> 
         default_selector: opt_str(value, "defaultSelector")?,
         max_scan_limit: opt_u64_default(value, "maxScanLimit", DEFAULT_MAX_SCAN_LIMIT)?,
         access_touch_token_file: opt_str(value, "accessTouchTokenFile")?,
+        admin_address: opt_str(value, "adminAddress")?,
+        read_only,
+        max_replay_entries,
+        staging_dir: opt_str(value, "stagingDir")?,
     })
 }
 
@@ -747,6 +768,11 @@ struct RawGatewayToml {
     #[serde(default = "default_max_scan_limit")]
     max_scan_limit: u64,
     access_touch_token_file: Option<String>,
+    admin_address: Option<String>,
+    #[serde(default)]
+    read_only: bool,
+    max_replay_entries: Option<u64>,
+    staging_dir: Option<String>,
 }
 
 const fn default_max_pack() -> u64 {
@@ -1031,6 +1057,10 @@ pub fn parse_config_toml(input: &str) -> Result<Config, ConfigParseError> {
         default_selector: g.default_selector,
         max_scan_limit: g.max_scan_limit,
         access_touch_token_file: g.access_touch_token_file,
+        admin_address: g.admin_address,
+        read_only: g.read_only,
+        max_replay_entries: g.max_replay_entries,
+        staging_dir: g.staging_dir,
     });
 
     let catalog = match raw.catalog {

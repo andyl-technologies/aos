@@ -1,16 +1,19 @@
 //! Raw-URI Axum HTTP gateway service backed by a persistent
-//! [`TypedStore`] and wrapping [`terrane_wire::gateway::handle_mut`].
+//! [`TypedStore`] with zero-hydration on-demand catalog and pack serving.
 //!
 //! # Module map
 //!
-//! - `state`: mutable [`TerranedState`], object graph index, wire adapter,
-//!   exposure policy binding, and unified WAL/L1 surface hydration.
-//! - `refresh`: lock-minimized three-phase [`TerranedService::refresh_from_store`].
-//! - `persist`: immutable create-if-absent store effect execution, WAL-backed
-//!   protocol-surface persistence, and `ns = "access"` LRU touch emission.
-//! - `http`: raw-URI Axum router [`build_router`], `/healthz`, `/metrics`,
-//!   strict `Range` and `Terrane-Selector` header handling, and protocol
-//!   surface dispatch.
+//! - `state`: mutable [`TerranedState`], bounded `ObjectIndex`, incremental
+//!   live-object location index, wire adapter, exposure policy binding, and
+//!   on-demand catalog/blob serving.
+//! - `refresh`: lock-minimized three-phase [`TerranedService::refresh_from_store`]
+//!   and per-domain lazy loading with zero eager `.pack` downloads.
+//! - `persist`: immutable create-if-absent store effect execution, direct-delta
+//!   WAL/delta-pack protocol-surface persistence, and `ns = "access"` LRU touch
+//!   emission.
+//! - `http`: raw-URI Axum router [`build_router`], `/healthz`, `/readyz`,
+//!   `/metrics`, streaming pack & surface body I/O, strict `Range` and
+//!   `Terrane-Selector` header handling, and protocol surface dispatch.
 
 mod h2_unix;
 mod hpack;
@@ -22,15 +25,22 @@ mod state;
 
 use std::collections::BTreeMap;
 use std::io::BufReader;
-use std::path::Path;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Bytes;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
+use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
+use lru::LruCache;
 use rustls::ServerConfig;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use terrane_authz::{ReplayCache, TokenBundle};
+use terrane_authz::{
+    DEFAULT_SHARDED_REPLAY_ENTRIES, MAX_FUTURE_SKEW_SECS, ShardedReplayCache, TokenBundle,
+};
 use terrane_catalog::{CatalogTiming, FreshnessMode, QuorumPolicy, Selector, Tier};
 use terrane_config::{
     Config as DaemonConfig, DEFAULT_MAX_SCAN_LIMIT, Exposure, SurfaceKind, parse_selector_spec,
@@ -43,6 +53,7 @@ use terrane_format::keys::StoreKey;
 use terrane_format::records::StoreRecord;
 use terrane_pack::{PackBody, PackCodec, close_pack};
 use terrane_store::backend::{ObjectStore, TypedStore};
+use terrane_store::client::ByteBudgetLru;
 use terrane_store::clock::{Clock, NonceSource};
 use terrane_store::error::StoreError;
 use terrane_store::memory::MemoryBucket;
@@ -55,10 +66,13 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_rustls::TlsAcceptor;
 
 use crate::surfaces::SurfaceId;
+use crate::surfaces::staging::SurfaceStaging;
 
 use self::http::AccessTouchCommand;
 use self::refresh::{KnownStoreKeys, merge_store_delta, scan_store_delta};
-use self::state::PackLruCache;
+use self::state::{
+    DEFAULT_PACK_CACHE_BYTES, ObjectIndex, PackLruCache, VerifiedWalKey, VerifiedWalSlot,
+};
 
 pub use self::h2_unix::UnixH2Stream;
 pub use self::http::build_router;
@@ -66,10 +80,52 @@ pub use self::reapi_unix::{
     DEFAULT_REAPI_UNIX_MODE, ReapiUnixPeerPolicy, SANDBOX_UID_BASE_MIN, bind_reapi_unix_listener,
     serve_reapi_unix, validate_reapi_unix_mode,
 };
+pub(crate) use self::state::SurfaceKeyLookup;
 pub use self::state::TerranedState;
 
+/// Default maximum entries held in the bounded verified-WAL validation cache.
+const MAX_VERIFIED_WAL_CACHE_ENTRIES: usize = 16_384;
+
+/// Default maximum entries held in the Nix `(domain, nar_hash) -> store_path_hash` LRU.
+const MAX_NIX_NAR_HASH_CACHE_ENTRIES: usize = 16_384;
+
+/// HTTP/1.1 header read timeout preventing Slowloris attacks.
+pub const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// HTTP/2 keep-alive ping interval.
+pub const HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// HTTP/2 keep-alive ping acknowledgment timeout.
+pub const HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Enlarged HTTP/2 initial per-stream flow-control window (4 MiB).
+pub const HTTP2_INITIAL_STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+
+/// Enlarged HTTP/2 initial connection flow-control window (16 MiB).
+pub const HTTP2_INITIAL_CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Builds a hardened HTTP/1.1 + HTTP/2 auto-detection connection builder with
+/// header read timeouts, HTTP/2 keep-alive pings, and enlarged flow-control
+/// windows for high-bandwidth gRPC/ByteStream and pack transfers.
+#[must_use]
+pub fn configure_http_builder() -> AutoHttpBuilder<TokioExecutor> {
+    let mut builder = AutoHttpBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
+        .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+        .initial_stream_window_size(HTTP2_INITIAL_STREAM_WINDOW_BYTES)
+        .initial_connection_window_size(HTTP2_INITIAL_CONNECTION_WINDOW_BYTES);
+    builder
+}
+
 /// Dynamic [`ObjectStore`] adapter allowing [`TypedStore`] to wrap `FsStore`,
-/// `S3Store`, or `MemoryBucket` behind one concrete type.
+/// `S3Store`, `GcsJsonStore`, or `MemoryBucket` behind one concrete type.
 #[derive(Clone)]
 pub struct DynStore(pub Arc<dyn ObjectStore>);
 
@@ -215,6 +271,69 @@ pub fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAccepto
     Ok(TlsAcceptor::from(Arc::new(server_config)))
 }
 
+/// Thread-safe, hot-reloadable [`TlsAcceptor`] handle supporting `SIGHUP`
+/// certificate rotation without dropping active connections.
+///
+/// Failed reloads leave the previously active certificate untouched.
+#[derive(Clone)]
+pub struct ReloadableTlsAcceptor {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    current: Arc<std::sync::RwLock<TlsAcceptor>>,
+}
+
+impl std::fmt::Debug for ReloadableTlsAcceptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadableTlsAcceptor")
+            .field("cert_path", &self.cert_path)
+            .field("key_path", &self.key_path)
+            .finish()
+    }
+}
+
+impl ReloadableTlsAcceptor {
+    /// Loads the initial TLS certificate and private key from disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TerranedError::Tls`] if the initial certificate or key fails to load.
+    pub fn load(cert_path: PathBuf, key_path: PathBuf) -> Result<Self, TerranedError> {
+        let acceptor = load_tls_acceptor(&cert_path, &key_path)?;
+        Ok(Self {
+            cert_path,
+            key_path,
+            current: Arc::new(std::sync::RwLock::new(acceptor)),
+        })
+    }
+
+    /// Returns a cloned snapshot of the currently active [`TlsAcceptor`].
+    #[must_use]
+    pub fn current(&self) -> TlsAcceptor {
+        self.current
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Reloads the certificate chain and private key from disk, atomically
+    /// swapping the active acceptor on success or retaining the previous one on
+    /// error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TerranedError::Tls`] if reloading fails (the active acceptor
+    /// remains unchanged).
+    pub fn reload(&self) -> Result<(), TerranedError> {
+        let next = load_tls_acceptor(&self.cert_path, &self.key_path)?;
+        let mut guard = self
+            .current
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = next;
+        Ok(())
+    }
+}
+
 /// Returns the default catch-all monotonic provenance [`Selector`] used when a
 /// request omits `Terrane-Selector` and no stricter default is configured.
 #[must_use]
@@ -259,6 +378,19 @@ pub struct TerranedConfig {
     pub access_touch_bundle: Option<TokenBundle>,
     /// Whether mutating routes (`packPut`, `walAppend`, `walPackPut`, `endorse`, `recall`) are accepted.
     pub writable: bool,
+    /// When `true`, forces zonal loopback read-only mode (no write probes, no mutations).
+    pub read_only: bool,
+    /// Optional dedicated admin listener address serving `/healthz`, `/readyz`, and `/metrics`.
+    pub admin_address: Option<String>,
+    /// Whether `/healthz`, `/readyz`, and `/metrics` are also served on the main HTTP listener
+    /// (true when `admin_address` is `None` for backwards compatibility).
+    pub serve_admin_on_main: bool,
+    /// Maximum proof entries tracked across all shards of the replay cache.
+    pub max_replay_entries: usize,
+    /// Maximum byte budget for the bounded in-memory pack & object LRU caches.
+    pub pack_cache_bytes: usize,
+    /// Optional on-disk staging directory for multi-step surface uploads.
+    pub staging_dir: Option<PathBuf>,
     /// Maximum accepted pack body size in bytes (enforced inside the handler).
     pub max_pack: usize,
     /// Remaining store quota room in bytes.
@@ -300,6 +432,12 @@ impl std::fmt::Debug for TerranedConfig {
                 &self.access_touch_bundle.as_ref().map(|_| "[REDACTED]"),
             )
             .field("writable", &self.writable)
+            .field("read_only", &self.read_only)
+            .field("admin_address", &self.admin_address)
+            .field("serve_admin_on_main", &self.serve_admin_on_main)
+            .field("max_replay_entries", &self.max_replay_entries)
+            .field("pack_cache_bytes", &self.pack_cache_bytes)
+            .field("staging_dir", &self.staging_dir)
             .field("max_pack", &self.max_pack)
             .field("room", &self.room)
             .field("timing", &self.timing)
@@ -333,6 +471,12 @@ impl TerranedConfig {
             access_touch_token_file: None,
             access_touch_bundle: None,
             writable: true,
+            read_only: false,
+            admin_address: None,
+            serve_admin_on_main: true,
+            max_replay_entries: DEFAULT_SHARDED_REPLAY_ENTRIES,
+            pack_cache_bytes: DEFAULT_PACK_CACHE_BYTES,
+            staging_dir: None,
             max_pack: 128 * 1024 * 1024,
             room: usize::MAX / 2,
             timing: CatalogTiming::standard(),
@@ -359,29 +503,32 @@ impl TerranedConfig {
     /// `gateway.*`, and `catalog.*`).
     #[must_use]
     pub fn from_daemon_config(cfg: &DaemonConfig, store_info: Vec<u8>) -> Self {
-        let max_pack = cfg
-            .gateway
-            .as_ref()
+        let gw = cfg.gateway.as_ref();
+        let max_pack = gw
             .and_then(|g| usize::try_from(g.max_pack).ok())
             .unwrap_or(128 * 1024 * 1024);
-        let default_selector = cfg
-            .gateway
-            .as_ref()
+        let default_selector = gw
             .and_then(|g| g.default_selector.as_deref())
             .and_then(parse_selector_spec)
             .unwrap_or_else(default_gateway_selector);
-        let max_scan_limit = cfg.gateway.as_ref().map_or(
+        let max_scan_limit = gw.map_or(
             usize::try_from(DEFAULT_MAX_SCAN_LIMIT).unwrap_or(1000),
             |g| usize::try_from(g.max_scan_limit).unwrap_or(usize::MAX),
         );
-        let access_touch_token_file = cfg
-            .gateway
-            .as_ref()
-            .and_then(|g| g.access_touch_token_file.clone());
+        let access_touch_token_file = gw.and_then(|g| g.access_touch_token_file.clone());
         let access_touch_bundle = access_touch_token_file
             .as_deref()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|raw| TokenBundle::decode(&raw).ok());
+        let read_only = gw.is_some_and(|g| g.read_only);
+        let admin_address = gw.and_then(|g| g.admin_address.clone());
+        let serve_admin_on_main = admin_address.is_none();
+        let max_replay_entries = gw
+            .and_then(|g| g.max_replay_entries)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_SHARDED_REPLAY_ENTRIES);
+        let staging_dir = gw.and_then(|g| g.staging_dir.as_ref()).map(PathBuf::from);
 
         let (snapshot_keys, ts_keys, min_freshness, policies) = match &cfg.catalog {
             Some(cat) => (
@@ -412,7 +559,13 @@ impl TerranedConfig {
             max_scan_limit,
             access_touch_token_file,
             access_touch_bundle,
-            writable: true,
+            writable: !read_only,
+            read_only,
+            admin_address,
+            serve_admin_on_main,
+            max_replay_entries,
+            pack_cache_bytes: DEFAULT_PACK_CACHE_BYTES,
+            staging_dir,
             max_pack,
             room: usize::MAX / 2,
             timing: cfg.timing,
@@ -427,8 +580,20 @@ impl TerranedConfig {
     }
 }
 
-/// Atomic operational counters and public-domain gauges exposed by
-/// `GET /healthz` and `GET /metrics` without locking [`TerranedState`].
+/// RAII guard decrementing the `terrane_active_connections` gauge on drop.
+pub struct ActiveConnectionGuard {
+    service: TerranedService,
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.service.inner.metrics.dec_active_connections();
+    }
+}
+
+/// Atomic operational counters and per-domain gauges exposed by
+/// `GET /healthz`, `GET /readyz`, and `GET /metrics` without locking
+/// [`TerranedState`].
 #[derive(Default)]
 pub(super) struct TerranedMetrics {
     gateway_requests_total: AtomicU64,
@@ -436,9 +601,23 @@ pub(super) struct TerranedMetrics {
     surface_reapi_requests_total: AtomicU64,
     surface_oci_requests_total: AtomicU64,
     surface_actions_requests_total: AtomicU64,
+    http_responses_2xx_total: AtomicU64,
+    http_responses_4xx_total: AtomicU64,
+    http_responses_5xx_total: AtomicU64,
+    auth_rejections_total: AtomicU64,
+    replay_rejections_total: AtomicU64,
     store_refreshes_total: AtomicU64,
+    store_refresh_errors_total: AtomicU64,
+    wal_publish_retries_total: AtomicU64,
+    active_connections: AtomicU64,
+    pack_cache_hits_total: AtomicU64,
+    pack_cache_misses_total: AtomicU64,
+    pack_cache_bytes: AtomicU64,
+    replay_cache_entries: AtomicU64,
+    access_touches_dropped_total: AtomicU64,
     packs_count: AtomicU64,
     wal_segments_count: AtomicU64,
+    domain_counts: std::sync::RwLock<BTreeMap<String, (u64, u64)>>,
 }
 
 impl TerranedMetrics {
@@ -456,8 +635,79 @@ impl TerranedMetrics {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(super) fn record_http_status(&self, status: u16) {
+        match status {
+            200..=299 => {
+                self.http_responses_2xx_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            400..=499 => {
+                self.http_responses_4xx_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            500..=599 => {
+                self.http_responses_5xx_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn inc_auth_rejection(&self) {
+        self.auth_rejections_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn inc_replay_rejection(&self) {
+        self.replay_rejections_total.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(super) fn inc_store_refresh(&self) {
         self.store_refreshes_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn inc_store_refresh_error(&self) {
+        self.store_refresh_errors_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn inc_wal_publish_retry(&self) {
+        self.wal_publish_retries_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn inc_active_connections(&self) {
+        self.active_connections.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn dec_active_connections(&self) {
+        let _ = self
+            .active_connections
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+    }
+
+    pub(super) fn inc_pack_cache_hit(&self) {
+        self.pack_cache_hits_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn inc_pack_cache_miss(&self) {
+        self.pack_cache_misses_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn set_pack_cache_bytes(&self, bytes: usize) {
+        self.pack_cache_bytes
+            .store(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    pub(super) fn set_replay_cache_entries(&self, count: usize) {
+        self.replay_cache_entries
+            .store(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    pub(super) fn inc_access_touches_dropped(&self) {
+        self.access_touches_dropped_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn sync_public_gauges(&self, state: &TerranedState) {
@@ -465,6 +715,23 @@ impl TerranedMetrics {
             .store(state.public_pack_count(), Ordering::Relaxed);
         self.wal_segments_count
             .store(state.public_wal_count(), Ordering::Relaxed);
+        let mut per_dom = BTreeMap::new();
+        for domain in &state.known_domains {
+            if let Ok(label) = domain.render() {
+                per_dom.insert(
+                    label,
+                    (
+                        state.domain_pack_count(domain),
+                        state.domain_wal_count(domain),
+                    ),
+                );
+            }
+        }
+        let mut guard = self
+            .domain_counts
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = per_dom;
     }
 
     pub(super) fn public_counts(&self) -> (u64, u64) {
@@ -474,15 +741,30 @@ impl TerranedMetrics {
         )
     }
 
-    pub(super) fn render_prometheus(&self) -> String {
+    pub(super) fn render_prometheus(&self, replay_entries: usize) -> String {
+        self.set_replay_cache_entries(replay_entries);
         let gw = self.gateway_requests_total.load(Ordering::Relaxed);
         let nix = self.surface_nix_requests_total.load(Ordering::Relaxed);
         let reapi = self.surface_reapi_requests_total.load(Ordering::Relaxed);
         let oci = self.surface_oci_requests_total.load(Ordering::Relaxed);
         let actions = self.surface_actions_requests_total.load(Ordering::Relaxed);
+        let r2xx = self.http_responses_2xx_total.load(Ordering::Relaxed);
+        let r4xx = self.http_responses_4xx_total.load(Ordering::Relaxed);
+        let r5xx = self.http_responses_5xx_total.load(Ordering::Relaxed);
+        let auth_rej = self.auth_rejections_total.load(Ordering::Relaxed);
+        let replay_rej = self.replay_rejections_total.load(Ordering::Relaxed);
         let refreshes = self.store_refreshes_total.load(Ordering::Relaxed);
+        let refresh_errs = self.store_refresh_errors_total.load(Ordering::Relaxed);
+        let wal_retries = self.wal_publish_retries_total.load(Ordering::Relaxed);
+        let active_conns = self.active_connections.load(Ordering::Relaxed);
+        let cache_hits = self.pack_cache_hits_total.load(Ordering::Relaxed);
+        let cache_misses = self.pack_cache_misses_total.load(Ordering::Relaxed);
+        let cache_bytes = self.pack_cache_bytes.load(Ordering::Relaxed);
+        let replay_occ = self.replay_cache_entries.load(Ordering::Relaxed);
+        let touches_dropped = self.access_touches_dropped_total.load(Ordering::Relaxed);
         let (packs, wals) = self.public_counts();
-        format!(
+
+        let mut out = format!(
             "# HELP terrane_gateway_requests_total Total HTTP requests handled by the /v1 gateway API.\n\
              # TYPE terrane_gateway_requests_total counter\n\
              terrane_gateway_requests_total {gw}\n\
@@ -492,6 +774,17 @@ impl TerranedMetrics {
              terrane_surface_requests_total{{surface=\"reapi\"}} {reapi}\n\
              terrane_surface_requests_total{{surface=\"oci\"}} {oci}\n\
              terrane_surface_requests_total{{surface=\"actions\"}} {actions}\n\
+             # HELP terrane_http_responses_total Total HTTP responses emitted grouped by status class.\n\
+             # TYPE terrane_http_responses_total counter\n\
+             terrane_http_responses_total{{class=\"2xx\"}} {r2xx}\n\
+             terrane_http_responses_total{{class=\"4xx\"}} {r4xx}\n\
+             terrane_http_responses_total{{class=\"5xx\"}} {r5xx}\n\
+             # HELP terrane_auth_rejections_total Total requests rejected due to authentication or authorization failure.\n\
+             # TYPE terrane_auth_rejections_total counter\n\
+             terrane_auth_rejections_total {auth_rej}\n\
+             # HELP terrane_replay_rejections_total Total requests rejected due to proof replay or timestamp skew.\n\
+             # TYPE terrane_replay_rejections_total counter\n\
+             terrane_replay_rejections_total {replay_rej}\n\
              # HELP terrane_gateway_packs_total Current number of public-domain packs loaded in the gateway.\n\
              # TYPE terrane_gateway_packs_total gauge\n\
              terrane_gateway_packs_total {packs}\n\
@@ -500,10 +793,64 @@ impl TerranedMetrics {
              terrane_gateway_wal_segments_total {wals}\n\
              # HELP terrane_store_refreshes_total Total completed store refresh scans.\n\
              # TYPE terrane_store_refreshes_total counter\n\
-             terrane_store_refreshes_total {refreshes}\n"
-        )
+             terrane_store_refreshes_total {refreshes}\n\
+             # HELP terrane_store_refresh_errors_total Total failed store refresh scans.\n\
+             # TYPE terrane_store_refresh_errors_total counter\n\
+             terrane_store_refresh_errors_total {refresh_errs}\n\
+             # HELP terrane_wal_publish_retries_total Total WAL publish retries after CAS conflict.\n\
+             # TYPE terrane_wal_publish_retries_total counter\n\
+             terrane_wal_publish_retries_total {wal_retries}\n\
+             # HELP terrane_active_connections Current number of active client connections.\n\
+             # TYPE terrane_active_connections gauge\n\
+             terrane_active_connections {active_conns}\n\
+             # HELP terrane_pack_cache_hits_total Total pack and object LRU cache hits.\n\
+             # TYPE terrane_pack_cache_hits_total counter\n\
+             terrane_pack_cache_hits_total {cache_hits}\n\
+             # HELP terrane_pack_cache_misses_total Total pack and object LRU cache misses served via object store.\n\
+             # TYPE terrane_pack_cache_misses_total counter\n\
+             terrane_pack_cache_misses_total {cache_misses}\n\
+             # HELP terrane_pack_cache_bytes Current byte occupancy of the bounded pack LRU cache.\n\
+             # TYPE terrane_pack_cache_bytes gauge\n\
+             terrane_pack_cache_bytes {cache_bytes}\n\
+             # HELP terrane_replay_cache_entries Current number of nonces tracked in the sharded replay cache.\n\
+             # TYPE terrane_replay_cache_entries gauge\n\
+             terrane_replay_cache_entries {replay_occ}\n\
+             # HELP terrane_access_touches_dropped_total Total best-effort access-touch records dropped on queue saturation.\n\
+             # TYPE terrane_access_touches_dropped_total counter\n\
+             terrane_access_touches_dropped_total {touches_dropped}\n"
+        );
+
+        let domain_snapshot = self
+            .domain_counts
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if !domain_snapshot.is_empty() {
+            out.push_str(
+                "# HELP terrane_domain_packs_total Current number of loaded packs per disclosure domain.\n\
+                 # TYPE terrane_domain_packs_total gauge\n",
+            );
+            for (dom, (p, _)) in &domain_snapshot {
+                out.push_str(&format!(
+                    "terrane_domain_packs_total{{domain=\"{dom}\"}} {p}\n"
+                ));
+            }
+            out.push_str(
+                "# HELP terrane_domain_wal_segments_total Current number of loaded WAL segments per disclosure domain.\n\
+                 # TYPE terrane_domain_wal_segments_total gauge\n",
+            );
+            for (dom, (_, w)) in &domain_snapshot {
+                out.push_str(&format!(
+                    "terrane_domain_wal_segments_total{{domain=\"{dom}\"}} {w}\n"
+                ));
+            }
+        }
+        out
     }
 }
+
+type NixNarHashCache = LruCache<(Domain, Vec<u8>), Vec<u8>>;
+type PersistLockMap = BTreeMap<(Domain, Vec<u8>), Arc<Mutex<()>>>;
 
 pub(super) struct TerranedInner {
     pub(super) config: TerranedConfig,
@@ -511,20 +858,37 @@ pub(super) struct TerranedInner {
     pub(super) clock: Arc<dyn Clock>,
     pub(super) nonces: Arc<dyn NonceSource>,
     pub(super) metrics: TerranedMetrics,
-    /// Dedicated monotonic replay cache split out of [`TerranedState`] so read
-    /// routes can run concurrently under `state.read().await`.
-    pub(super) replay: std::sync::Mutex<ReplayCache>,
+    /// 64-shard monotonic replay cache eliminating single-mutex contention
+    /// across concurrent read and write handlers.
+    pub(super) replay: ShardedReplayCache,
     /// Bounded LRU cache of verified raw `.pack` payloads; misses fall through
-    /// to `ObjectStore::get_range` without holding `state`.
-    pack_cache: std::sync::Mutex<PackLruCache>,
+    /// to `ObjectStore::get_range` / `get_range_stream` without holding `state`.
+    pub(in crate::service) pack_cache: std::sync::Mutex<PackLruCache>,
+    /// Bounded LRU cache of verified decoded pack objects `(domain, kind, id)`
+    /// supporting zero-hydration on-demand surface reads under `state.read()`.
+    pub(super) object_cache: std::sync::Mutex<ByteBudgetLru<(Domain, Kind, Digest), Bytes>>,
+    /// Bounded LRU object-child dependency graph populated on demand for
+    /// `Route::WalAppend` closure checks and evicted on GC.
+    pub(in crate::service) object_index: std::sync::Mutex<ObjectIndex>,
+    /// Bounded pre-verified L0 WAL segment validation cache split out of
+    /// [`TerranedState`] so read routes never take `state.write().await`.
+    pub(in crate::service) verified_wal_cache:
+        std::sync::Mutex<LruCache<VerifiedWalKey, VerifiedWalSlot>>,
+    /// Bounded Nix `(domain, nar_hash) -> store_path_hash` lookup acceleration cache.
+    pub(super) nix_nar_hash_cache: std::sync::Mutex<NixNarHashCache>,
+    /// Multi-step surface upload staging (optional disk persistence via `staging_dir`).
+    pub(super) staging: Mutex<SurfaceStaging>,
     /// Lazily spawned background `ns = "access"` LRU touch batching channel.
-    touch_tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<AccessTouchCommand>>>,
-    /// Serializes remote object-store persistence mutations without holding
-    /// `state.write().await` across network/disk I/O.
-    pub(super) persist_mutex: Mutex<()>,
+    pub(in crate::service) touch_tx:
+        std::sync::Mutex<Option<tokio::sync::mpsc::Sender<AccessTouchCommand>>>,
+    /// Per-`(Domain, writer)` persistence locks so distinct domains, surfaces,
+    /// writers, and `ns = "access"` touches commit concurrently across S3/GCS RTTs.
+    persist_locks: std::sync::Mutex<PersistLockMap>,
     /// Serializes store refresh scans so concurrent refreshes cannot overlap
     /// and apply an older scan snapshot after a newer one.
     pub(super) refresh_mutex: Mutex<()>,
+    /// Readiness flag backing `/readyz` (cleared on refresh errors or drain).
+    pub(super) ready: Arc<AtomicBool>,
     pub(super) state: RwLock<TerranedState>,
 }
 
@@ -532,6 +896,10 @@ pub(super) struct TerranedInner {
 #[derive(Clone)]
 pub struct TerranedService {
     pub(super) inner: Arc<TerranedInner>,
+}
+
+fn non_zero_or_one(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).unwrap_or(NonZeroUsize::MIN)
 }
 
 impl TerranedService {
@@ -547,6 +915,9 @@ impl TerranedService {
         clock: Arc<dyn Clock>,
         nonces: Arc<dyn NonceSource>,
     ) -> Result<Self, TerranedError> {
+        if config.read_only {
+            config.writable = false;
+        }
         if config.access_touch_bundle.is_none()
             && let Some(path) = config.access_touch_token_file.as_deref()
             && let Ok(raw) = std::fs::read(path)
@@ -575,6 +946,9 @@ impl TerranedService {
         );
         let metrics = TerranedMetrics::default();
         metrics.sync_public_gauges(&state);
+        let pack_cache_bytes = config.pack_cache_bytes;
+        let max_replay_entries = config.max_replay_entries;
+        let staging = SurfaceStaging::new(config.staging_dir.clone());
         Ok(Self {
             inner: Arc::new(TerranedInner {
                 config,
@@ -582,35 +956,45 @@ impl TerranedService {
                 clock,
                 nonces,
                 metrics,
-                replay: std::sync::Mutex::new(ReplayCache::default()),
-                pack_cache: std::sync::Mutex::new(PackLruCache::default()),
+                replay: ShardedReplayCache::new(max_replay_entries, MAX_FUTURE_SKEW_SECS),
+                pack_cache: std::sync::Mutex::new(PackLruCache::new(pack_cache_bytes)),
+                object_cache: std::sync::Mutex::new(ByteBudgetLru::new(pack_cache_bytes)),
+                object_index: std::sync::Mutex::new(ObjectIndex::new()),
+                verified_wal_cache: std::sync::Mutex::new(LruCache::new(non_zero_or_one(
+                    MAX_VERIFIED_WAL_CACHE_ENTRIES,
+                ))),
+                nix_nar_hash_cache: std::sync::Mutex::new(LruCache::new(non_zero_or_one(
+                    MAX_NIX_NAR_HASH_CACHE_ENTRIES,
+                ))),
+                staging: Mutex::new(staging),
                 touch_tx: std::sync::Mutex::new(None),
-                persist_mutex: Mutex::new(()),
+                persist_locks: std::sync::Mutex::new(BTreeMap::new()),
                 refresh_mutex: Mutex::new(()),
+                ready: Arc::new(AtomicBool::new(true)),
                 state: RwLock::new(state),
             }),
         })
     }
 
     /// Opens a persistent gateway service backed by `store`, loading or
-    /// persisting `STORE` and hydrating all main packs, WAL delta packs,
-    /// tombstones, L0 WAL segments, L1 manifests/snapshots/timestamps/hotcaches,
-    /// endorsements, global + domain recalls, and mounted protocol surfaces
-    /// across daemon restarts.
+    /// persisting `STORE` and indexing per-domain catalog metadata, pack
+    /// indexes, tombstones, L0 WAL segments, endorsements, and recalls without
+    /// eagerly downloading raw `.pack` payloads into RAM.
     ///
     /// # Errors
     ///
     /// Returns [`TerranedError::DuplicateSurfaceExposure`] if `config.exposures`
     /// declares duplicate protocol surfaces, or [`TerranedError::Store`] if
-    /// reading, persisting `STORE`, or scanning existing store objects fails.
+    /// reading, persisting `STORE`, or scanning existing store metadata fails.
     pub async fn open(
         mut config: TerranedConfig,
         store: TypedStore<DynStore>,
         clock: Arc<dyn Clock>,
         nonces: Arc<dyn NonceSource>,
     ) -> Result<Self, TerranedError> {
-        if store.mode() == OpenMode::ReadOnly {
+        if config.read_only || store.mode() == OpenMode::ReadOnly {
             config.writable = false;
+            config.read_only = true;
         }
         if config.access_touch_bundle.is_none()
             && let Some(path) = config.access_touch_token_file.as_deref()
@@ -654,13 +1038,31 @@ impl TerranedService {
             state.surfaces.set_read_only();
         }
 
-        let delta = scan_store_delta(&store, &KnownStoreKeys::default()).await?;
+        let domains_to_scan: Vec<Domain> = state.known_domains.iter().cloned().collect();
+        let delta = scan_store_delta(&store, &domains_to_scan, &KnownStoreKeys::default()).await?;
         let now = clock.realtime_secs();
-        let mut pack_cache = PackLruCache::default();
-        merge_store_delta(&mut state, &mut pack_cache, &config, delta, 0, now);
+        let pack_cache_bytes = config.pack_cache_bytes;
+        let max_replay_entries = config.max_replay_entries;
+        let mut pack_cache = PackLruCache::new(pack_cache_bytes);
+        let mut object_cache = ByteBudgetLru::new(pack_cache_bytes);
+        let mut object_index = ObjectIndex::new();
+        let mut verified_wal_cache = LruCache::new(non_zero_or_one(MAX_VERIFIED_WAL_CACHE_ENTRIES));
+        merge_store_delta(
+            &mut state,
+            &mut pack_cache,
+            &mut object_cache,
+            &mut object_index,
+            &mut verified_wal_cache,
+            &config,
+            delta,
+            0,
+            now,
+        );
 
         let metrics = TerranedMetrics::default();
         metrics.sync_public_gauges(&state);
+        metrics.set_pack_cache_bytes(pack_cache.total_bytes());
+        let staging = SurfaceStaging::new(config.staging_dir.clone());
 
         Ok(Self {
             inner: Arc::new(TerranedInner {
@@ -669,11 +1071,19 @@ impl TerranedService {
                 clock,
                 nonces,
                 metrics,
-                replay: std::sync::Mutex::new(ReplayCache::default()),
+                replay: ShardedReplayCache::new(max_replay_entries, MAX_FUTURE_SKEW_SECS),
                 pack_cache: std::sync::Mutex::new(pack_cache),
+                object_cache: std::sync::Mutex::new(object_cache),
+                object_index: std::sync::Mutex::new(object_index),
+                verified_wal_cache: std::sync::Mutex::new(verified_wal_cache),
+                nix_nar_hash_cache: std::sync::Mutex::new(LruCache::new(non_zero_or_one(
+                    MAX_NIX_NAR_HASH_CACHE_ENTRIES,
+                ))),
+                staging: Mutex::new(staging),
                 touch_tx: std::sync::Mutex::new(None),
-                persist_mutex: Mutex::new(()),
+                persist_locks: std::sync::Mutex::new(BTreeMap::new()),
                 refresh_mutex: Mutex::new(()),
+                ready: Arc::new(AtomicBool::new(true)),
                 state: RwLock::new(state),
             }),
         })
@@ -683,6 +1093,91 @@ impl TerranedService {
     #[must_use]
     pub fn max_pack(&self) -> usize {
         self.inner.config.max_pack
+    }
+
+    /// Returns whether the service is running in read-only mode.
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        !self.inner.config.writable
+    }
+
+    /// Returns the shared readiness flag backing `/readyz`.
+    #[must_use]
+    pub fn readiness_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.inner.ready)
+    }
+
+    /// Updates the `/readyz` readiness state (e.g. `false` during graceful shutdown).
+    pub fn set_ready(&self, ready: bool) {
+        self.inner.ready.store(ready, Ordering::Release);
+    }
+
+    /// Returns whether the service currently reports ready on `/readyz`.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.inner.ready.load(Ordering::Acquire)
+    }
+
+    /// Renders the Prometheus exposition text for `/metrics`.
+    #[must_use]
+    pub fn render_prometheus_metrics(&self) -> String {
+        self.inner
+            .metrics
+            .render_prometheus(self.inner.replay.len())
+    }
+
+    /// Increments the active client connection gauge and returns an RAII guard
+    /// that decrements it when the connection completes.
+    #[must_use]
+    pub fn track_connection(&self) -> ActiveConnectionGuard {
+        self.inner.metrics.inc_active_connections();
+        ActiveConnectionGuard {
+            service: self.clone(),
+        }
+    }
+
+    /// Flushes any buffered `ns = "access"` LRU touch records before shutdown.
+    pub async fn flush_access_touches(&self) {
+        http::flush_access_touches(self).await;
+    }
+
+    /// Returns the current byte occupancy of the bounded in-memory pack LRU cache.
+    #[must_use]
+    pub fn pack_cache_bytes(&self) -> usize {
+        self.inner
+            .pack_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total_bytes()
+    }
+
+    /// Returns the current byte occupancy of the bounded in-memory decoded object LRU cache.
+    #[must_use]
+    pub fn object_cache_bytes(&self) -> usize {
+        self.inner
+            .object_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .current_bytes()
+    }
+
+    /// Acquires (or creates) the per-`(domain, writer)` async persistence lock
+    /// so distinct domains, writers, and surfaces persist concurrently without
+    /// a single global serialization bottleneck.
+    pub(super) fn persist_lock(&self, domain: &Domain, writer: &[u8]) -> Arc<Mutex<()>> {
+        let key = (domain.clone(), writer.to_vec());
+        let mut guard = self
+            .inner
+            .persist_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+
+    /// Executes an async closure with shared read access to the service state.
+    pub async fn with_state<R>(&self, f: impl FnOnce(&TerranedState) -> R) -> R {
+        let guard = self.inner.state.read().await;
+        f(&guard)
     }
 
     /// Executes an async closure with mutable access to the service state.

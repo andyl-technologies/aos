@@ -1,16 +1,20 @@
-//! In-memory gateway state, object graph index, wire adapter, exposure policy
-//! binding, and unified WAL/L1 protocol-surface hydration for `terraned`.
+//! In-memory gateway metadata state, bounded object graph index, incremental
+//! live-object location index, wire adapter, exposure policy binding, and
+//! zero-hydration on-demand catalog/object serving for `terraned`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 
 use axum::body::Bytes;
+use futures_util::stream;
+use lru::LruCache;
 use terrane_authz::{Envelope, Proof, TokenBundle, WireScheme, verify_ed25519_strict};
 use terrane_catalog::{
-    Budget, DEFAULT_MAX_CLOCK_SKEW_SECS, EntryKind, FreshnessMode, GENESIS_HASH, OverlayResult,
-    PulledSlot, QuorumPolicy, RecallSet, Record, RouterEnv, ScopedLabel, Selector, TrustScope,
-    Variant, check_freshness, check_freshness_with_skew, is_recalled, merge_records,
-    normalize_records, record_of_attributed, scan_writer_slots, segment_hash, select_from_tiers,
-    sort_tiers_desc, tombstone_supersedes, validate_segment, variant_of_record,
+    Budget, DEFAULT_MAX_CLOCK_SKEW_SECS, EntryKind, FreshnessMode, OverlayResult, PulledSlot,
+    QuorumPolicy, RecallSet, Record, RouterEnv, ScopedLabel, Selector, TrustScope, Variant,
+    WalSegment, check_freshness, check_freshness_with_skew, is_recalled, lookup_records,
+    merge_records, normalize_records, prefix_scan, record_of_attributed, scan_writer_slots,
+    segment_hash, select_from_tiers, sort_tiers_desc, validate_segment, variant_of_record,
 };
 use terrane_config::{
     Exposure, Rev, SurfaceKind, parse_freshness, parse_selector_spec, parse_view,
@@ -21,49 +25,120 @@ use terrane_edge::sigv4::presign_get_url;
 use terrane_format::commit::{Ed25519StrictScheme, decode_commit};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{NONCE_BYTES, StoreKey};
-use terrane_format::manifest::{decode_manifest, read_file};
+use terrane_format::manifest::decode_manifest;
 use terrane_format::node::{StoredEntry, StoredNode, decode_node};
 use terrane_format::wal_keys::WalKey;
 use terrane_pack::verify::decode_and_verify_body;
 use terrane_pack::{
-    HardenedZstdCodec, PackCodec, PackScanner, ZstdCodec, extract, max_decompressed,
+    FRAME_HEADER_SIZE, HardenedZstdCodec, PackCodec, PackIndex, PackScanner, ZstdCodec, extract,
+    extract_frame, max_decompressed,
 };
-use terrane_surfaces::actions::{
-    ACTIONS_NAMESPACE, CatalogState as ActionsCatalogState, decode_actions_key, decode_actions_meta,
-};
-use terrane_surfaces::nix::{
-    CatalogEntry as NixCatalogEntry, NIX_NAMESPACE, NixBindingPayload, NixBindingWalMeta,
-    ServeState as NixServeState,
-};
-use terrane_surfaces::oci::{
-    CatalogState as OciCatalogState, OCI_NAMESPACE, OciKey, decode_blob_meta, decode_manifest_meta,
-    decode_referrer_meta, decode_tag_meta,
-};
-use terrane_surfaces::reapi::{
-    CatalogState as ReapiCatalogState, REAPI_AC_NAMESPACE, REAPI_CAS_NAMESPACE,
-    decode_reapi_action_meta, decode_reapi_blob_meta, parse_action_key,
-};
+use terrane_store::backend::{ByteStream, ObjectStore as _};
+use terrane_store::error::StoreError;
 use terrane_wire::gateway::{GatewayConfig, GatewayReader, GatewayState, GatewayStore};
 
 use crate::surfaces::{SurfaceExposurePolicy, SurfaceId, SurfaceRegistry};
 
-use super::{TerranedConfig, TerranedError};
+use super::{TerranedConfig, TerranedError, TerranedService};
 
-/// Split object-child graph index kept separate from [`GatewayState`] so
-/// [`WireAdapter`] can borrow it immutably while
-/// [`terrane_wire::gateway::handle_mut`] mutates [`GatewayState::replay`] in
-/// place.
-#[derive(Debug, Clone, Default)]
+/// Default maximum total raw pack bytes held in the bounded LRU pack cache
+/// (64 MiB). Requests for evicted ranges fall through to `ObjectStore::get_range`
+/// or `ObjectStore::get_range_stream`.
+pub(super) const DEFAULT_PACK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum number of object-dependency entries retained in the bounded
+/// [`ObjectIndex`] LRU (prevents unbounded growth across GC cycles).
+const MAX_OBJECT_INDEX_ENTRIES: usize = 65_536;
+
+/// Payload threshold above which synchronous zstd decompression is offloaded
+/// to Tokio's blocking thread pool via [`tokio::task::spawn_blocking`].
+const SPAWN_BLOCKING_DECOMPRESS_THRESHOLD: usize = 64 * 1024;
+
+/// Bounded LRU object-child dependency graph index used by `Route::WalAppend`
+/// closure checks.
+///
+/// Populated lazily via ranged pack reads for `Commit`, `Node`, and `Manifest`
+/// frames (never downloading `Chunk` payloads or whole packs) and evicted on GC.
+#[derive(Debug)]
 pub(super) struct ObjectIndex {
-    children: BTreeMap<Digest, Vec<Digest>>,
+    children: LruCache<Digest, Vec<Digest>>,
+}
+
+impl Default for ObjectIndex {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ObjectIndex {
+    pub(super) fn new() -> Self {
+        let cap = NonZeroUsize::new(MAX_OBJECT_INDEX_ENTRIES).unwrap_or(NonZeroUsize::MIN);
+        Self {
+            children: LruCache::new(cap),
+        }
+    }
+
+    pub(super) fn get_children(&self, id: &Digest) -> Option<Vec<Digest>> {
+        self.children.peek(id).cloned()
+    }
+
+    pub(super) fn remove(&mut self, id: &Digest) {
+        let _ = self.children.pop(id);
+    }
+
+    pub(super) fn index_decoded_object(&mut self, kind: Kind, id: Digest, decoded_bytes: &[u8]) {
+        match kind {
+            Kind::Commit => {
+                if let Ok(commit) = decode_commit(decoded_bytes) {
+                    let mut kids = Vec::with_capacity(1 + commit.parents.len());
+                    kids.push(commit.tree);
+                    kids.extend_from_slice(&commit.parents);
+                    self.children.put(id, kids);
+                }
+            }
+            Kind::Node => {
+                if let Ok(node) = decode_node(decoded_bytes) {
+                    let mut kids = Vec::new();
+                    match node {
+                        StoredNode::Inner { children, .. } => {
+                            for child in children {
+                                kids.push(child.id);
+                            }
+                        }
+                        StoredNode::Leaf(entries) => {
+                            for (_name, entry) in entries {
+                                match entry {
+                                    StoredEntry::File {
+                                        content: ContentRef::Inline(d) | ContentRef::Chunked(d),
+                                        ..
+                                    }
+                                    | StoredEntry::Dir(d) => kids.push(d),
+                                    StoredEntry::Symlink(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    self.children.put(id, kids);
+                }
+            }
+            Kind::Manifest => {
+                if let Ok(manifest) = decode_manifest(decoded_bytes) {
+                    let kids: Vec<Digest> = manifest.chunks.iter().map(|c| c.0).collect();
+                    self.children.put(id, kids);
+                }
+            }
+            Kind::Chunk | Kind::Pack | Kind::Token => {}
+        }
+    }
+
     pub(super) fn index_pack_bytes(&mut self, pack_bytes: &[u8], codec: &HardenedZstdCodec) {
         let Ok(frames) = PackScanner::scan_borrowed(pack_bytes) else {
             return;
         };
         for frame in frames {
+            if !matches!(frame.kind, Kind::Commit | Kind::Node | Kind::Manifest) {
+                continue;
+            }
             let owned_buf;
             let decoded_bytes: &[u8] = match frame.codec {
                 PackCodec::Raw => frame.stored,
@@ -77,57 +152,21 @@ impl ObjectIndex {
                 }
             };
             let id = object_id(frame.kind, decoded_bytes);
-            match frame.kind {
-                Kind::Commit => {
-                    if let Ok(commit) = decode_commit(decoded_bytes) {
-                        let mut kids = Vec::with_capacity(1 + commit.parents.len());
-                        kids.push(commit.tree);
-                        kids.extend_from_slice(&commit.parents);
-                        self.children.insert(id, kids);
-                    }
-                }
-                Kind::Node => {
-                    if let Ok(node) = decode_node(decoded_bytes) {
-                        let mut kids = Vec::new();
-                        match node {
-                            StoredNode::Inner { children, .. } => {
-                                for child in children {
-                                    kids.push(child.id);
-                                }
-                            }
-                            StoredNode::Leaf(entries) => {
-                                for (_name, entry) in entries {
-                                    match entry {
-                                        StoredEntry::File {
-                                            content: ContentRef::Inline(d) | ContentRef::Chunked(d),
-                                            ..
-                                        }
-                                        | StoredEntry::Dir(d) => kids.push(d),
-                                        StoredEntry::Symlink(_) => {}
-                                    }
-                                }
-                            }
-                        }
-                        self.children.insert(id, kids);
-                    }
-                }
-                Kind::Manifest => {
-                    if let Ok(manifest) = decode_manifest(decoded_bytes) {
-                        let kids: Vec<Digest> = manifest.chunks.iter().map(|c| c.0).collect();
-                        self.children.insert(id, kids);
-                    }
-                }
-                Kind::Chunk | Kind::Pack | Kind::Token => {
-                    self.children.entry(id).or_default();
-                }
-            }
+            self.index_decoded_object(frame.kind, id, decoded_bytes);
         }
     }
 }
 
-/// Default maximum total raw pack bytes held in the bounded LRU pack cache
-/// (64 MiB). Requests for evicted ranges fall through to `ObjectStore::get_range`.
-pub(super) const DEFAULT_PACK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Exact byte-range location of one verified object frame inside a backing
+/// main-store or L0 WAL delta `.pack` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ObjectFrameLoc {
+    pub(super) pack_id: Digest,
+    pub(super) store_key: String,
+    pub(super) offset: u64,
+    pub(super) length: u64,
+    pub(super) codec: PackCodec,
+}
 
 /// Deterministic bounded-memory LRU cache of verified raw `.pack` payloads
 /// keyed by `(Domain, Digest)` using zero-copy [`Bytes`].
@@ -157,6 +196,11 @@ impl PackLruCache {
         }
     }
 
+    pub(super) const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
     pub(super) fn peek(&self, key: &(Domain, Digest)) -> Option<&[u8]> {
         self.entries.get(key).map(|(b, _)| b.as_ref())
     }
@@ -218,91 +262,57 @@ pub(super) type VerifiedWalKey = (Domain, Vec<u8>, u64, Digest, u64);
 
 /// Cached result of cryptographically validating one L0 WAL segment under the
 /// gateway's immutable issuer set and catalog ID.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VerifiedWalSlot {
-    /// Segment passed `validate_segment`; holds its pre-derived [`Record`]s.
-    Valid(Vec<Record>),
+    /// Segment passed `validate_segment`.
+    Valid,
     /// Segment failed `validate_segment` (cached so corrupt slots are not
-    /// re-verified on every refresh or hydration).
+    /// re-verified on every lookup or refresh).
     Invalid,
 }
 
-/// Tracks which domains and catalog namespaces changed during a write batch or
-/// store refresh so surface hydration only rebuilds affected surfaces.
-#[derive(Debug, Clone, Default)]
-pub(super) struct DirtySurfaces {
-    /// Global change (e.g., global recall or initial startup): hydrate all surfaces.
-    pub(super) all: bool,
-    /// Domain-wide change (e.g., new L1 manifest, endorsement, or domain recall).
-    pub(super) domains_all: BTreeSet<Domain>,
-    /// Specific `(domain, namespace)` pairs touched by new L0 WAL entries.
-    pub(super) namespaces: BTreeSet<(Domain, Vec<u8>)>,
+/// Result of a point lookup in a surface's effective live catalog view,
+/// distinguishing live records from tombstones (needed for Nix `effectivePutAt`).
+#[derive(Debug, Clone)]
+pub(crate) enum SurfaceKeyLookup {
+    /// Live winning record paired with all live co-signer token IDs for that winner.
+    Live(Box<Record>, Vec<Digest>),
+    /// Key was explicitly deleted by a live tombstone at `attested_at`.
+    Tombstone { attested_at: u64 },
+    /// Key has no live or tombstone record (or freshness/recall filtered it out).
+    Absent,
 }
 
-impl DirtySurfaces {
-    pub(super) fn all() -> Self {
-        Self {
-            all: true,
-            ..Self::default()
-        }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        !self.all && self.domains_all.is_empty() && self.namespaces.is_empty()
-    }
-
-    pub(super) fn affects_surface(&self, surface: SurfaceId, domain: &Domain) -> bool {
-        if self.all || self.domains_all.contains(domain) {
-            return true;
-        }
-        match surface {
-            SurfaceId::Nix => self
-                .namespaces
-                .contains(&(domain.clone(), NIX_NAMESPACE.to_vec())),
-            SurfaceId::Reapi => {
-                self.namespaces
-                    .contains(&(domain.clone(), REAPI_CAS_NAMESPACE.to_vec()))
-                    || self
-                        .namespaces
-                        .contains(&(domain.clone(), REAPI_AC_NAMESPACE.to_vec()))
-            }
-            SurfaceId::Oci => self
-                .namespaces
-                .contains(&(domain.clone(), OCI_NAMESPACE.to_vec())),
-            SurfaceId::Actions => self
-                .namespaces
-                .contains(&(domain.clone(), ACTIONS_NAMESPACE.to_vec())),
-        }
-    }
-}
-
-/// Mutable gateway state guarded by an async lock inside
+/// Mutable gateway metadata state guarded by an async `RwLock` inside
 /// [`super::TerranedService`].
+///
+/// Holds ONLY lightweight catalog metadata, pack indexes, and frame locations —
+/// NEVER full `.pack` payloads or full-surface in-RAM payload maps.
 #[derive(Debug, Clone, Default)]
 pub struct TerranedState {
-    /// Pure gateway shelves (packs, WAL delta packs, L1/L0 catalogs, tombstones)
-    /// and monotonic replay cache.
+    /// Pure gateway shelves (pack indexes, WAL delta pack indexes, L1/L0 catalogs,
+    /// tombstones).
     pub gateway: GatewayState,
     /// Store-wide permanent recalls loaded from `provenance/recalls/`.
     pub global_recalls: RecallSet,
     /// Authoritative backing object-store keys and byte lengths for each known
     /// main or WAL delta pack `(domain, pack_id) -> { store_key -> total_bytes }`.
-    ///
-    /// Multiple store keys (distinct nonces or main vs WAL copies) can back the
-    /// same content-addressed pack digest simultaneously; keying per store key
-    /// ensures GC of one copy leaves surviving copies readable.
     pub(super) pack_locations: BTreeMap<(Domain, Digest), BTreeMap<String, u64>>,
-    /// Object dependency graph index.
-    pub(super) index: ObjectIndex,
-    /// Mounted protocol surfaces (Nix, REAPI, OCI, Actions).
+    /// Incremental live object frame locations per domain, built strictly from
+    /// `.idx` metadata so object reads issue targeted `get_range` calls without
+    /// downloading enclosing `.pack` files.
+    pub(super) live_objects: BTreeMap<Domain, BTreeMap<(Kind, Digest), ObjectFrameLoc>>,
+    /// Incremental set of live object digests per domain powering O(|ids| log N)
+    /// `POST /v1/<d>/has` membership checks and `StreamingPackWriter` dedup.
+    pub(super) live_object_ids: BTreeMap<Domain, BTreeSet<Digest>>,
+    /// Mounted protocol surface policies and configuration (zero payload maps).
     pub surfaces: SurfaceRegistry,
     /// All disclosure domains observed in shelves, packs, catalogs, or exposures.
-    pub(super) known_domains: BTreeSet<Domain>,
+    pub(crate) known_domains: BTreeSet<Domain>,
     /// Monotonic counter incremented on every local write so a concurrent
     /// `refresh_from_store` never evicts newly written packs or WAL segments.
     pub(super) local_write_epoch: u64,
-    /// Monotonic counter incremented whenever `merge_store_delta` finishes so
-    /// surface persistence knows when a concurrent refresh merged remote state.
+    /// Monotonic counter incremented whenever `merge_store_delta` finishes.
     pub(super) store_refresh_epoch: u64,
     /// Local main-pack uploads keyed by `(domain, pack_id) -> epoch`.
     pub(super) local_added_packs: BTreeMap<(Domain, Digest), u64>,
@@ -312,14 +322,6 @@ pub struct TerranedState {
     pub(super) local_added_pack_keys: BTreeMap<String, u64>,
     /// Local WAL segments appended keyed by `(domain, writer, seq) -> epoch`.
     pub(super) local_added_wals: BTreeMap<(Domain, Vec<u8>, u64), u64>,
-    /// Pre-verified L0 WAL segment validation cache avoiding repeated Ed25519
-    /// signature checks across surface hydrations and store refreshes.
-    pub(super) verified_wal_cache: BTreeMap<VerifiedWalKey, VerifiedWalSlot>,
-    /// Non-default REAPI disclosure domain keys (e.g. `"private/team-a"`)
-    /// whose L1/L0 catalog state has been lazily hydrated into
-    /// `surfaces.reapi_domain_states` so repeated reads avoid re-scanning
-    /// while [`hydrate_dirty_surfaces`] refreshes changed WAL/L1 heads.
-    pub hydrated_reapi_domains: BTreeSet<String>,
 }
 
 fn active_recalls_for_parts(
@@ -366,11 +368,157 @@ impl TerranedState {
             .insert(store_key, len);
     }
 
+    /// Incrementally adds every row of a newly created live pack into
+    /// `self.live_objects` and `self.live_object_ids` in `O(rows log N)`.
+    pub(super) fn index_live_pack_rows(
+        &mut self,
+        domain: &Domain,
+        pack_id: Digest,
+        store_key: &str,
+        index: &PackIndex,
+    ) {
+        let obj_map = self.live_objects.entry(domain.clone()).or_default();
+        let id_set = self.live_object_ids.entry(domain.clone()).or_default();
+        for row in &index.rows {
+            obj_map.insert(
+                (row.kind, row.id),
+                ObjectFrameLoc {
+                    pack_id,
+                    store_key: store_key.to_owned(),
+                    offset: row.offset,
+                    length: row.length,
+                    codec: row.codec,
+                },
+            );
+            id_set.insert(row.id);
+        }
+    }
+
+    /// Rebuilds `self.live_objects[domain]` and `self.live_object_ids[domain]`
+    /// from the domain's live non-tombstoned pack indexes in `O((P + T) log T + R)`.
+    pub(super) fn rebuild_domain_live_objects(&mut self, domain: &Domain) {
+        let Some(shelf) = self.gateway.store.get_shelf(domain) else {
+            self.live_objects.remove(domain);
+            self.live_object_ids.remove(domain);
+            return;
+        };
+
+        let dead_main: BTreeSet<(Digest, [u8; NONCE_BYTES])> = shelf
+            .tombstones
+            .iter()
+            .map(|((id, nonce), _, _)| (*id, *nonce))
+            .collect();
+        let dead_wal: BTreeSet<(&[u8], Digest, [u8; NONCE_BYTES])> = shelf
+            .wal_tombstones
+            .iter()
+            .map(|(w, id, nonce, _)| (w.as_slice(), *id, *nonce))
+            .collect();
+
+        let mut obj_map = BTreeMap::new();
+        let mut id_set = BTreeSet::new();
+
+        for ((pack_id, nonce), index) in &shelf.packs {
+            if dead_main.contains(&(*pack_id, *nonce)) {
+                continue;
+            }
+            let Ok(store_key) = (StoreKey::Pack {
+                domain: domain.clone(),
+                id: *pack_id,
+                nonce: *nonce,
+            })
+            .render() else {
+                continue;
+            };
+            for row in &index.rows {
+                obj_map.insert(
+                    (row.kind, row.id),
+                    ObjectFrameLoc {
+                        pack_id: *pack_id,
+                        store_key: store_key.clone(),
+                        offset: row.offset,
+                        length: row.length,
+                        codec: row.codec,
+                    },
+                );
+                id_set.insert(row.id);
+            }
+        }
+
+        for ((writer, pack_id, nonce), index) in &shelf.wal_packs {
+            if dead_wal.contains(&(writer.as_slice(), *pack_id, *nonce)) {
+                continue;
+            }
+            let Ok(store_key) = (WalKey::DeltaPack {
+                domain: domain.clone(),
+                writer: writer.clone(),
+                id: *pack_id,
+                nonce: *nonce,
+            })
+            .render() else {
+                continue;
+            };
+            for row in &index.rows {
+                obj_map.insert(
+                    (row.kind, row.id),
+                    ObjectFrameLoc {
+                        pack_id: *pack_id,
+                        store_key: store_key.clone(),
+                        offset: row.offset,
+                        length: row.length,
+                        codec: row.codec,
+                    },
+                );
+                id_set.insert(row.id);
+            }
+        }
+
+        if obj_map.is_empty() {
+            self.live_objects.remove(domain);
+            self.live_object_ids.remove(domain);
+        } else {
+            self.live_objects.insert(domain.clone(), obj_map);
+            self.live_object_ids.insert(domain.clone(), id_set);
+        }
+    }
+
     /// Returns any currently live `(store_key, total_bytes)` backing `(domain, id)`.
     pub(super) fn any_pack_location(&self, domain: &Domain, id: &Digest) -> Option<(String, u64)> {
         self.pack_locations
             .get(&(domain.clone(), *id))
             .and_then(|keys| keys.iter().next().map(|(k, &len)| (k.clone(), len)))
+    }
+
+    /// Looks up `(kind, id)` in `domain`, falling back to [`Domain::Public`].
+    pub(super) fn find_object_loc(
+        &self,
+        domain: &Domain,
+        kind: Kind,
+        id: &Digest,
+    ) -> Option<(Domain, ObjectFrameLoc)> {
+        if let Some(loc) = self
+            .live_objects
+            .get(domain)
+            .and_then(|m| m.get(&(kind, *id)))
+        {
+            return Some((domain.clone(), loc.clone()));
+        }
+        if *domain != Domain::Public
+            && let Some(loc) = self
+                .live_objects
+                .get(&Domain::Public)
+                .and_then(|m| m.get(&(kind, *id)))
+        {
+            return Some((Domain::Public, loc.clone()));
+        }
+        None
+    }
+
+    /// Returns whether `id` is already present in `domain`'s live object set.
+    #[must_use]
+    pub fn domain_has_object(&self, domain: &Domain, id: &Digest) -> bool {
+        self.live_object_ids
+            .get(domain)
+            .is_some_and(|set| set.contains(id))
     }
 
     /// Returns the combined active recall set (global + domain + verified
@@ -467,24 +615,28 @@ impl TerranedState {
         Ok(())
     }
 
-    pub(super) fn public_pack_count(&self) -> u64 {
+    pub(super) fn domain_pack_count(&self, domain: &Domain) -> u64 {
         let count = self
             .pack_locations
             .keys()
-            .filter(|(domain, _)| *domain == Domain::Public)
+            .filter(|(d, _)| d == domain)
             .count();
         u64::try_from(count).unwrap_or(u64::MAX)
     }
 
-    pub(super) fn public_wal_count(&self) -> u64 {
-        let count: usize = self
-            .gateway
-            .store
-            .get_shelf(&Domain::Public)
-            .map_or(0, |shelf| {
-                shelf.catalog.wals.iter().map(|(_, objs)| objs.len()).sum()
-            });
+    pub(super) fn domain_wal_count(&self, domain: &Domain) -> u64 {
+        let count: usize = self.gateway.store.get_shelf(domain).map_or(0, |shelf| {
+            shelf.catalog.wals.iter().map(|(_, objs)| objs.len()).sum()
+        });
         u64::try_from(count).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn public_pack_count(&self) -> u64 {
+        self.domain_pack_count(&Domain::Public)
+    }
+
+    pub(super) fn public_wal_count(&self) -> u64 {
+        self.domain_wal_count(&Domain::Public)
     }
 }
 
@@ -492,7 +644,8 @@ pub(super) struct WireAdapter<'a> {
     pub(super) config: &'a TerranedConfig,
     pub(super) catalog_id: &'a [u8],
     pub(super) global_recalls: &'a RecallSet,
-    pub(super) index: &'a ObjectIndex,
+    pub(super) object_index: &'a std::sync::Mutex<ObjectIndex>,
+    pub(super) live_object_ids: &'a BTreeMap<Domain, BTreeSet<Digest>>,
     pub(super) codec: HardenedZstdCodec,
     pub(super) nonce: [u8; NONCE_BYTES],
     pub(super) now: u64,
@@ -541,7 +694,11 @@ impl GatewayReader for WireAdapter<'_> {
     }
 
     fn children(&self, id: &Digest) -> Vec<Digest> {
-        self.index.children.get(id).cloned().unwrap_or_default()
+        self.object_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_children(id)
+            .unwrap_or_default()
     }
 
     fn sign_url(&self, key: &StoreKey, expires: u64) -> Vec<u8> {
@@ -593,6 +750,17 @@ impl GatewayReader for WireAdapter<'_> {
     fn max_freshness_clock_skew_secs(&self) -> u64 {
         DEFAULT_MAX_CLOCK_SKEW_SECS
     }
+
+    fn has_objects(&self, domain: &Domain, ids: &[Option<Digest>]) -> Option<Vec<bool>> {
+        let Some(set) = self.live_object_ids.get(domain) else {
+            return Some(vec![false; ids.len()]);
+        };
+        Some(
+            ids.iter()
+                .map(|slot| slot.is_some_and(|id| set.contains(&id)))
+                .collect(),
+        )
+    }
 }
 
 impl GatewayConfig for WireAdapter<'_> {
@@ -617,108 +785,6 @@ impl GatewayConfig for WireAdapter<'_> {
     fn pack_nonce(&self) -> [u8; NONCE_BYTES] {
         self.nonce
     }
-}
-
-/// Extracts and cryptographically verifies an object matching `(kind, id)` from
-/// the loaded main or WAL delta pack bytes in `domain` (falling back to
-/// [`Domain::Public`]).
-///
-/// Fails closed with `None` if an index entry resolves to a pack frame whose
-/// header `(body.kind, body.id)` does not match the requested lookup key.
-pub(super) fn read_verified_object(
-    packs: &PackLruCache,
-    store: &GatewayStore,
-    domain: &Domain,
-    kind: Kind,
-    id: &Digest,
-    codec: &HardenedZstdCodec,
-) -> Option<Vec<u8>> {
-    let search_domains: [&Domain; 2] = [domain, &Domain::Public];
-    let domain_count = if *domain == Domain::Public { 1 } else { 2 };
-    for &dom in &search_domains[..domain_count] {
-        let Some(shelf) = store.get_shelf(dom) else {
-            continue;
-        };
-        for ((pack_id, _nonce), index) in &shelf.packs {
-            if let Some(row) = index.lookup(kind, id)
-                && let Some(pack_bytes) = packs.peek(&(dom.clone(), *pack_id))
-                && let Some(body) = extract(pack_bytes, row.offset, row.length)
-            {
-                if body.kind != kind || body.id != *id {
-                    tracing::warn!(
-                        ?kind,
-                        ?id,
-                        actual_kind = ?body.kind,
-                        actual_id = ?body.id,
-                        "pack index entry mismatched extracted object header; failing closed"
-                    );
-                    return None;
-                }
-                if let Ok(decoded) = decode_and_verify_body(&body, codec) {
-                    return Some(decoded);
-                }
-            }
-        }
-        for ((_writer, pack_id, _nonce), index) in &shelf.wal_packs {
-            if let Some(row) = index.lookup(kind, id)
-                && let Some(pack_bytes) = packs.peek(&(dom.clone(), *pack_id))
-                && let Some(body) = extract(pack_bytes, row.offset, row.length)
-            {
-                if body.kind != kind || body.id != *id {
-                    tracing::warn!(
-                        ?kind,
-                        ?id,
-                        actual_kind = ?body.kind,
-                        actual_id = ?body.id,
-                        "wal pack index entry mismatched extracted object header; failing closed"
-                    );
-                    return None;
-                }
-                if let Ok(decoded) = decode_and_verify_body(&body, codec) {
-                    return Some(decoded);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn read_content_ref(
-    packs: &PackLruCache,
-    store: &GatewayStore,
-    domain: &Domain,
-    cref: &ContentRef,
-    codec: &HardenedZstdCodec,
-) -> Option<Vec<u8>> {
-    match cref {
-        ContentRef::Inline(chunk_id) => {
-            read_verified_object(packs, store, domain, Kind::Chunk, chunk_id, codec)
-        }
-        ContentRef::Chunked(manifest_id) => read_file(
-            |obj_id| {
-                let kind = if obj_id == manifest_id {
-                    Kind::Manifest
-                } else {
-                    Kind::Chunk
-                };
-                read_verified_object(packs, store, domain, kind, obj_id, codec)
-            },
-            cref,
-        )
-        .ok(),
-    }
-}
-
-fn parse_nar_hash_from_narinfo(narinfo: &[u8]) -> Option<Vec<u8>> {
-    for line in narinfo.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if let Some(rest) = line.strip_prefix(b"NarHash: sha256:")
-            && !rest.is_empty()
-        {
-            return Some(rest.to_vec());
-        }
-    }
-    None
 }
 
 fn record_to_basic_variant(rec: &Record) -> Variant {
@@ -760,28 +826,16 @@ fn record_closure_of(record: &Record) -> Option<Digest> {
         .next()
 }
 
-/// Computes the effective live catalog records for `domain` under an optional
-/// per-exposure provenance [`Selector`] and [`FreshnessMode`], overlaying
-/// cryptographically validated L0 WAL segments onto L1 records, filtering
-/// recalled tombstones, superseded entries, and active recalls, and returning
-/// `(winner, all_live_cosigners_for_winner)` per `(ns, key)`.
-#[allow(clippy::too_many_arguments)]
-fn effective_live_records_from_parts(
-    gateway_store: &GatewayStore,
-    global_recalls: &RecallSet,
-    wal_cache: &mut BTreeMap<VerifiedWalKey, VerifiedWalSlot>,
+/// Checks freshness floor & Snapshot signature for a surface read in `domain`.
+fn check_surface_freshness(
+    shelf: &terrane_wire::gateway::GatewayShelf,
     config: &TerranedConfig,
+    catalog_id: &[u8],
     domain: &Domain,
     exposure_selector: Option<&Selector>,
     exposure_freshness: Option<FreshnessMode>,
     now: u64,
-) -> Vec<(Record, Vec<Digest>)> {
-    let active_recalls = active_recalls_for_parts(gateway_store, global_recalls, domain, config);
-    let Some(shelf) = gateway_store.get_shelf(domain) else {
-        return Vec::new();
-    };
-    let catalog_id = config.catalog_id();
-
+) -> bool {
     let effective_selector = exposure_selector.unwrap_or(&config.default_selector);
     let base_freshness = exposure_freshness.unwrap_or(effective_selector.freshness);
     let effective_freshness = match (base_freshness, config.min_freshness) {
@@ -792,17 +846,15 @@ fn effective_live_records_from_parts(
         (mode, None) => mode,
     };
 
-    // Enforce exposure / config freshness floor and verify any loaded L1
-    // Snapshot signature whenever `config.snapshot_keys` is configured.
     let requires_freshness_check =
         exposure_freshness.is_some() || matches!(effective_freshness, FreshnessMode::Strict { .. });
     if requires_freshness_check {
-        let fresh_ok = shelf.catalog.snapshot.as_ref().is_some_and(|snap| {
+        shelf.catalog.snapshot.as_ref().is_some_and(|snap| {
             check_freshness_with_skew(
                 &Ed25519StrictScheme,
                 &config.snapshot_keys,
                 &config.ts_keys,
-                &catalog_id,
+                catalog_id,
                 domain,
                 effective_freshness,
                 0,
@@ -811,17 +863,15 @@ fn effective_live_records_from_parts(
                 snap,
                 shelf.catalog.timestamp.as_ref(),
             )
-        });
-        if !fresh_ok {
-            return Vec::new();
-        }
+        })
     } else if !config.snapshot_keys.is_empty()
         && let Some(snap) = shelf.catalog.snapshot.as_ref()
-        && !check_freshness_with_skew(
+    {
+        check_freshness_with_skew(
             &Ed25519StrictScheme,
             &config.snapshot_keys,
             &config.ts_keys,
-            &catalog_id,
+            catalog_id,
             domain,
             FreshnessMode::Monotonic,
             0,
@@ -830,10 +880,22 @@ fn effective_live_records_from_parts(
             snap,
             shelf.catalog.timestamp.as_ref(),
         )
-    {
-        return Vec::new();
+    } else {
+        true
     }
+}
 
+/// Validates uncompacted L0 WAL slots for `domain` using the bounded
+/// `verified_wal_cache` (requiring ONLY `&TerranedState`, never `&mut`!),
+/// returning only L0 records matching `filter`.
+fn collect_l0_records_filtered(
+    shelf: &terrane_wire::gateway::GatewayShelf,
+    wal_cache: &std::sync::Mutex<LruCache<VerifiedWalKey, VerifiedWalSlot>>,
+    config: &TerranedConfig,
+    catalog_id: &[u8],
+    domain: &Domain,
+    mut filter: impl FnMut(&Record) -> bool,
+) -> Vec<Record> {
     let stub_proof = Proof {
         timestamp: 0,
         nonce: Vec::new(),
@@ -869,8 +931,14 @@ fn effective_live_records_from_parts(
                         sh,
                         ps.server_created_at,
                     );
-                    let is_valid = match wal_cache.get(&cache_key) {
-                        Some(VerifiedWalSlot::Valid(_)) => true,
+                    let cached = {
+                        let mut guard = wal_cache
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.get(&cache_key).cloned()
+                    };
+                    let is_valid = match cached {
+                        Some(VerifiedWalSlot::Valid) => true,
                         Some(VerifiedWalSlot::Invalid) => false,
                         None => {
                             let ok = validate_segment(
@@ -878,19 +946,19 @@ fn effective_live_records_from_parts(
                                 &auth_scheme,
                                 &config.issuers,
                                 budget,
-                                &catalog_id,
+                                catalog_id,
                                 domain,
                                 ps,
                             );
-                            if ok {
-                                let derived: Vec<Record> = terrane_catalog::attribute_segment(ps)
-                                    .iter()
-                                    .filter_map(|ae| record_of_attributed(&auth_scheme, ae).ok())
-                                    .collect();
-                                wal_cache.insert(cache_key, VerifiedWalSlot::Valid(derived));
+                            let slot = if ok {
+                                VerifiedWalSlot::Valid
                             } else {
-                                wal_cache.insert(cache_key, VerifiedWalSlot::Invalid);
-                            }
+                                VerifiedWalSlot::Invalid
+                            };
+                            let mut guard = wal_cache
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.put(cache_key, slot);
                             ok
                         }
                     };
@@ -902,581 +970,627 @@ fn effective_live_records_from_parts(
                 }
             }
         }
-        if let OverlayResult::Ok { entries, .. } = scan_writer_slots(writer, wm, &slots) {
-            let mut seen_segs: BTreeSet<(u64, Digest, u64)> = BTreeSet::new();
-            for item in &entries {
-                if !seen_segs.insert((item.seq, item.segment_hash, item.server_created_at)) {
-                    continue;
-                }
-                let cache_key = (
-                    domain.clone(),
-                    writer.clone(),
-                    item.seq,
-                    item.segment_hash,
-                    item.server_created_at,
-                );
-                if let Some(VerifiedWalSlot::Valid(recs)) = wal_cache.get(&cache_key) {
-                    l0_records.extend(recs.iter().cloned());
-                } else if let Ok(rec) = record_of_attributed(&auth_scheme, item) {
-                    l0_records.push(rec);
-                }
+        let OverlayResult::Ok { entries, .. } = scan_writer_slots(writer, wm, &slots) else {
+            continue;
+        };
+        for ae in &entries {
+            if let Ok(rec) = record_of_attributed(&auth_scheme, ae)
+                && filter(&rec)
+            {
+                l0_records.push(rec);
             }
         }
     }
+    l0_records
+}
 
-    let l0_norm = normalize_records(&l0_records);
-    let merged = merge_records(&shelf.catalog.l1, &l0_norm);
-
-    // Group by `(ns, key)`, drop recalled tombstones, derive endorsement labels
-    // under `config.policies`, and apply either the exposure's `Selector` or
-    // default latest-live winner while preserving distinct co-signer token IDs.
-    let mut by_key: BTreeMap<(Vec<u8>, Vec<u8>), Vec<Record>> = BTreeMap::new();
-    for rec in merged {
-        by_key
-            .entry((rec.rkey.ns.clone(), rec.rkey.key.clone()))
-            .or_default()
-            .push(rec);
+/// Evaluates `candidates` for a single `(ns, key)` under provenance tiers,
+/// tombstones, and active recalls.
+#[allow(clippy::too_many_arguments)]
+fn resolve_single_key(
+    candidates: Vec<Record>,
+    active_recalls: &RecallSet,
+    endorsements: &[terrane_catalog::Endorsement],
+    config: &TerranedConfig,
+    catalog_id: &[u8],
+    domain: &Domain,
+    exposure_selector: Option<&Selector>,
+    now: u64,
+) -> SurfaceKeyLookup {
+    if candidates.is_empty() {
+        return SurfaceKeyLookup::Absent;
     }
+    let merged = normalize_records(&candidates);
 
-    let router_env = RouterEnv {
+    let stub_proof = Proof {
+        timestamp: 0,
+        nonce: Vec::new(),
+        signature: Vec::new(),
+    };
+    let stub_env = Envelope::of(b"", b"", b"", &stub_proof);
+    let auth_scheme = WireScheme::new(verify_ed25519_strict, &stub_env);
+    let effective_selector = exposure_selector.unwrap_or(&config.default_selector);
+    let env = RouterEnv {
+        catalog_id,
+        domain: domain.clone(),
         sig_scheme: &Ed25519StrictScheme,
         auth_scheme: &auth_scheme,
         issuers: &config.issuers,
         snapshot_keys: &config.snapshot_keys,
         ts_keys: &config.ts_keys,
-        catalog_id: &catalog_id,
-        domain: domain.clone(),
+        now,
         min_freshness: config.min_freshness,
-        now,
     };
-
-    let mut live_out = Vec::new();
-    for (_nk, recs) in by_key {
-        let mut all_variants: Vec<(&Record, Variant)> = Vec::with_capacity(recs.len());
-        for r in &recs {
-            let v = if !config.policies.is_empty() && !shelf.catalog.endorsements.is_empty() {
-                variant_of_record(
-                    &router_env,
-                    &config.policies,
-                    |_| Vec::new(),
-                    &shelf.catalog.endorsements,
-                    record_closure_of,
-                    r,
-                )
-            } else {
-                record_to_basic_variant(r)
-            };
-            all_variants.push((r, v));
-        }
-
-        let tomb_variants: Vec<&Variant> = all_variants
-            .iter()
-            .filter(|(r, v)| r.val.kind == EntryKind::Tombstone && !is_recalled(&active_recalls, v))
-            .map(|(_, v)| v)
-            .collect();
-
-        let mut candidate_pairs: Vec<(&Record, &Variant)> = Vec::new();
-        for (r, v) in &all_variants {
-            if r.val.kind != EntryKind::Live {
-                continue;
-            }
-            if is_recalled(&active_recalls, v) {
-                continue;
-            }
-            if tomb_variants.iter().any(|t| tombstone_supersedes(t, v)) {
-                continue;
-            }
-            candidate_pairs.push((*r, v));
-        }
-
-        if candidate_pairs.is_empty() {
-            continue;
-        }
-
-        let winner_rec: Option<&Record> = {
-            let key_variants: Vec<Variant> = all_variants.iter().map(|(_, v)| v.clone()).collect();
-            let ordered = sort_tiers_desc(&effective_selector.tiers);
-            select_from_tiers(
-                &effective_selector.required_local,
-                &active_recalls,
-                &key_variants,
-                &ordered,
+    let sorted_tiers = sort_tiers_desc(&effective_selector.tiers);
+    let all_variants: Vec<Variant> = merged
+        .iter()
+        .map(|rec| {
+            variant_of_record(
+                &env,
+                &config.policies,
+                |_| Vec::new(),
+                endorsements,
+                record_closure_of,
+                rec,
             )
-            .and_then(|chosen| {
-                candidate_pairs
-                    .iter()
-                    .find(|(r, _)| r.rkey.variant_id == chosen.variant_id)
-                    .map(|(r, _)| *r)
-            })
+        })
+        .collect();
+
+    let max_tombstone_at = all_variants
+        .iter()
+        .filter(|v| v.kind == EntryKind::Tombstone && !is_recalled(active_recalls, v))
+        .map(|v| v.attested_at)
+        .max();
+
+    let Some(winner_variant) = select_from_tiers(
+        &effective_selector.required_local,
+        active_recalls,
+        &all_variants,
+        &sorted_tiers,
+    ) else {
+        return match max_tombstone_at {
+            Some(attested_at) => SurfaceKeyLookup::Tombstone { attested_at },
+            None => SurfaceKeyLookup::Absent,
         };
-
-        if let Some(winner) = winner_rec {
-            let mut cosigners: Vec<Digest> = Vec::new();
-            for (r, _) in &candidate_pairs {
-                if r.val.content_id == winner.val.content_id
-                    && r.val.writer_token_id != winner.val.writer_token_id
-                    && !cosigners.contains(&r.val.writer_token_id)
-                {
-                    cosigners.push(r.val.writer_token_id);
-                }
-            }
-            live_out.push((winner.clone(), cosigners));
-        }
-    }
-
-    live_out
-}
-
-fn parse_reapi_domain_key(key: &str) -> Option<Domain> {
-    if key == "public" {
-        Some(Domain::Public)
-    } else if let Some(priv_name) = key.strip_prefix("private/") {
-        Domain::private_from_str(priv_name).ok()
-    } else {
-        None
-    }
-}
-
-fn build_reapi_catalog_state(
-    records: &[(Record, Vec<Digest>)],
-    packs: &PackLruCache,
-    gateway_store: &GatewayStore,
-    domain: &Domain,
-    codec: &HardenedZstdCodec,
-    now: u64,
-) -> ReapiCatalogState {
-    let mut next = ReapiCatalogState {
-        now,
-        ..ReapiCatalogState::default()
     };
-    for (rec, _) in records {
-        if rec.rkey.ns == REAPI_CAS_NAMESPACE {
-            if let Some(bd) = parse_action_key(&rec.rkey.key)
-                && let Some(cref) = decode_reapi_blob_meta(&rec.val.metadata)
-                && let Some(raw) = read_content_ref(packs, gateway_store, domain, &cref, codec)
-            {
-                next.cas_blobs.insert((bd.alg, bd.hash), raw);
-            }
-        } else if rec.rkey.ns == REAPI_AC_NAMESPACE
-            && let Some(bd) = parse_action_key(&rec.rkey.key)
-            && let Some(cref) = decode_reapi_action_meta(&rec.val.metadata)
-            && let Some(raw) = read_content_ref(packs, gateway_store, domain, &cref, codec)
+
+    let Some(winner_rec) = merged
+        .iter()
+        .find(|r| r.rkey.variant_id == winner_variant.variant_id)
+    else {
+        return SurfaceKeyLookup::Absent;
+    };
+
+    let mut cosigners: Vec<Digest> = Vec::new();
+    for v in &all_variants {
+        if v.kind == EntryKind::Live
+            && v.content_id == winner_rec.val.content_id
+            && !is_recalled(active_recalls, v)
+            && v.writer_token_id != winner_rec.val.writer_token_id
+            && !cosigners.contains(&v.writer_token_id)
         {
-            next.ac_results.insert((bd.alg, bd.hash, bd.size), raw);
+            cosigners.push(v.writer_token_id);
         }
     }
-    next
+    SurfaceKeyLookup::Live(Box::new(winner_rec.clone()), cosigners)
 }
 
-/// Lazily hydrates a single non-default REAPI disclosure domain (`domain` !=
-/// `reapi_policy.domain`) from L1 manifest/shards + L0 WAL segments cached in
-/// `gateway_store` and pack bytes in `packs`.
-///
-/// Preserves DoS protection (H8): if the store contains no live REAPI CAS or
-/// ActionCache records for `domain`, returns `None` without inserting into
-/// `hydrated_reapi_domains`, so read-only probes for non-existent
-/// `private/<random>` domains never grow memory unboundedly.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn hydrate_reapi_domain_from_parts(
-    gateway_store: &GatewayStore,
-    global_recalls: &RecallSet,
-    wal_cache: &mut BTreeMap<VerifiedWalKey, VerifiedWalSlot>,
-    hydrated_reapi_domains: &mut BTreeSet<String>,
-    policy: &SurfaceExposurePolicy,
-    packs: &PackLruCache,
-    config: &TerranedConfig,
-    domain: &Domain,
-    domain_key: &str,
-    now: u64,
-) -> Option<ReapiCatalogState> {
-    if !policy.enabled || hydrated_reapi_domains.contains(domain_key) {
-        return None;
-    }
-    gateway_store.get_shelf(domain)?;
-    let records = effective_live_records_from_parts(
-        gateway_store,
-        global_recalls,
-        wal_cache,
-        config,
-        domain,
-        policy.selector.as_ref(),
-        policy.freshness,
-        now,
-    );
-    let codec = HardenedZstdCodec::default();
-    let next = build_reapi_catalog_state(&records, packs, gateway_store, domain, &codec, now);
-    if next.cas_blobs.is_empty() && next.ac_results.is_empty() {
-        return None;
-    }
-    hydrated_reapi_domains.insert(domain_key.to_owned());
-    Some(next)
-}
-
-/// Hydrates all enabled protocol surfaces directly from the unified L1/L0
-/// catalog records and verified pack blobs in `state`.
-pub(super) fn hydrate_all_surfaces(
-    state: &mut TerranedState,
-    packs: &PackLruCache,
-    config: &TerranedConfig,
-    now: u64,
-) {
-    hydrate_dirty_surfaces(state, packs, config, now, &DirtySurfaces::all());
-}
-
-/// Incrementally hydrates only the enabled protocol surfaces whose `(domain,
-/// namespace)` slice was touched in `dirty`.
-pub(super) fn hydrate_dirty_surfaces(
-    state: &mut TerranedState,
-    packs: &PackLruCache,
-    config: &TerranedConfig,
-    now: u64,
-    dirty: &DirtySurfaces,
-) {
-    if dirty.is_empty() {
-        return;
-    }
-    let codec = HardenedZstdCodec::default();
-
-    for surface in SurfaceId::ALL {
-        let policy = state.surfaces.policy(surface).clone();
-        if !policy.enabled || !dirty.affects_surface(surface, &policy.domain) {
-            continue;
-        }
-        let records = effective_live_records_from_parts(
-            &state.gateway.store,
-            &state.global_recalls,
-            &mut state.verified_wal_cache,
-            config,
-            &policy.domain,
+impl TerranedService {
+    /// On-demand point lookup for `(ns, key)` in `domain`, acquiring ONLY a
+    /// shared `state.read().await` lock (zero exclusive write lock, zero
+    /// full-surface RAM hydration).
+    pub(crate) async fn lookup_surface_record_with_tombstone(
+        &self,
+        domain: &Domain,
+        policy: &SurfaceExposurePolicy,
+        ns: &[u8],
+        key: &[u8],
+        now: u64,
+    ) -> SurfaceKeyLookup {
+        let state = self.inner.state.read().await;
+        let Some(shelf) = state.gateway.store.get_shelf(domain) else {
+            return SurfaceKeyLookup::Absent;
+        };
+        let catalog_id = self.inner.config.catalog_id();
+        if !check_surface_freshness(
+            shelf,
+            &self.inner.config,
+            &catalog_id,
+            domain,
             policy.selector.as_ref(),
             policy.freshness,
             now,
-        );
-        let active_recalls = state.active_recalls_for(&policy.domain, config);
+        ) {
+            return SurfaceKeyLookup::Absent;
+        }
+        let active_recalls = state.active_recalls_for(domain, &self.inner.config);
 
-        match surface {
-            SurfaceId::Nix => {
-                let prev_nars = std::mem::take(&mut state.surfaces.nix_state.nars);
-                let prev_infos = std::mem::take(&mut state.surfaces.nix_state.infos);
-                let mut next = NixServeState::empty(256, 256 * 1024, policy.domain.clone());
-                next.now = now;
-                next.recalls = active_recalls.entries;
-                for (rec, cosigners) in records.iter().filter(|(r, _)| r.rkey.ns == NIX_NAMESPACE) {
-                    let Some(wal_meta) = NixBindingWalMeta::decode(&rec.val.metadata) else {
-                        continue;
-                    };
-                    let Some(payload_bytes) = read_content_ref(
-                        packs,
-                        &state.gateway.store,
-                        &policy.domain,
-                        &wal_meta.payload_content_ref,
-                        &codec,
-                    ) else {
-                        continue;
-                    };
-                    let Some(payload) = NixBindingPayload::decode(&payload_bytes) else {
-                        continue;
-                    };
-                    let Some(nar_bytes) = read_content_ref(
-                        packs,
-                        &state.gateway.store,
-                        &policy.domain,
-                        &payload.nar_content_ref,
-                        &codec,
-                    ) else {
-                        continue;
-                    };
-                    let Some(nar_hash) = parse_nar_hash_from_narinfo(&payload.narinfo) else {
-                        continue;
-                    };
-                    let nar_size = nar_bytes.len() as u64;
-                    if !next
-                        .nars_by_content
-                        .iter()
-                        .any(|(cid, _)| *cid == rec.val.content_id)
-                    {
-                        next.nars_by_content.push((rec.val.content_id, nar_bytes));
-                    }
-                    next.entries.push(NixCatalogEntry {
-                        store_path: payload.store_path,
-                        narinfo: payload.narinfo,
-                        content_id: rec.val.content_id,
-                        nar_content_ref: payload.nar_content_ref,
-                        nar_hash,
-                        nar_size,
-                        refs: payload.refs,
-                        payload_hashes: vec![rec.val.unsigned_payload_hash],
-                        writer_token_id: rec.val.writer_token_id,
-                        cosigner_token_ids: cosigners.clone(),
-                        deleted: false,
-                        deleted_at: None,
-                    });
-                }
-                next.nars = prev_nars;
-                next.infos = prev_infos;
-                state.surfaces.nix_state = next;
+        let l1_hits = match (&shelf.catalog.manifest, &shelf.catalog.verified_hotcache) {
+            (Some(manifest), Some(vhc)) => vhc.lookup(manifest, ns, key).unwrap_or_default(),
+            _ => lookup_records(&shelf.catalog.l1, ns, key),
+        };
+        let l0_hits = collect_l0_records_filtered(
+            shelf,
+            &self.inner.verified_wal_cache,
+            &self.inner.config,
+            &catalog_id,
+            domain,
+            |r| r.rkey.ns.as_slice() == ns && r.rkey.key.as_slice() == key,
+        );
+        let merged = merge_records(&l1_hits, &l0_hits);
+        resolve_single_key(
+            merged,
+            &active_recalls,
+            &shelf.catalog.endorsements,
+            &self.inner.config,
+            &catalog_id,
+            domain,
+            policy.selector.as_ref(),
+            now,
+        )
+    }
+
+    /// On-demand point lookup returning only live winning `(Record, cosigners)`
+    /// for `(ns, key)` in `domain` under a shared `state.read().await` lock.
+    pub(crate) async fn lookup_surface_record(
+        &self,
+        domain: &Domain,
+        policy: &SurfaceExposurePolicy,
+        ns: &[u8],
+        key: &[u8],
+        now: u64,
+    ) -> Option<(Record, Vec<Digest>)> {
+        match self
+            .lookup_surface_record_with_tombstone(domain, policy, ns, key, now)
+            .await
+        {
+            SurfaceKeyLookup::Live(rec, cosigners) => Some((*rec, cosigners)),
+            SurfaceKeyLookup::Tombstone { .. } | SurfaceKeyLookup::Absent => None,
+        }
+    }
+
+    /// On-demand prefix scan for `(ns, key_prefix)` in `domain`, acquiring ONLY
+    /// a shared `state.read().await` lock (zero exclusive write lock, zero
+    /// full-surface RAM hydration).
+    pub(crate) async fn scan_surface_records(
+        &self,
+        domain: &Domain,
+        policy: &SurfaceExposurePolicy,
+        ns: &[u8],
+        key_prefix: &[u8],
+        now: u64,
+    ) -> Vec<(Record, Vec<Digest>)> {
+        let state = self.inner.state.read().await;
+        let Some(shelf) = state.gateway.store.get_shelf(domain) else {
+            return Vec::new();
+        };
+        let catalog_id = self.inner.config.catalog_id();
+        if !check_surface_freshness(
+            shelf,
+            &self.inner.config,
+            &catalog_id,
+            domain,
+            policy.selector.as_ref(),
+            policy.freshness,
+            now,
+        ) {
+            return Vec::new();
+        }
+        let active_recalls = state.active_recalls_for(domain, &self.inner.config);
+
+        let l1_hits = match (&shelf.catalog.manifest, &shelf.catalog.verified_hotcache) {
+            (Some(manifest), Some(vhc)) => vhc
+                .prefix_scan(manifest, ns, key_prefix)
+                .unwrap_or_default(),
+            _ => prefix_scan(&shelf.catalog.l1, ns, key_prefix),
+        };
+        let l0_hits = collect_l0_records_filtered(
+            shelf,
+            &self.inner.verified_wal_cache,
+            &self.inner.config,
+            &catalog_id,
+            domain,
+            |r| r.rkey.ns.as_slice() == ns && r.rkey.key.starts_with(key_prefix),
+        );
+        let merged = merge_records(&l1_hits, &l0_hits);
+        if merged.is_empty() {
+            return Vec::new();
+        }
+
+        let mut grouped: BTreeMap<Vec<u8>, Vec<Record>> = BTreeMap::new();
+        for rec in merged {
+            grouped.entry(rec.rkey.key.clone()).or_default().push(rec);
+        }
+
+        let mut winners = Vec::with_capacity(grouped.len());
+        for (_, group) in grouped {
+            if let SurfaceKeyLookup::Live(rec, cosigners) = resolve_single_key(
+                group,
+                &active_recalls,
+                &shelf.catalog.endorsements,
+                &self.inner.config,
+                &catalog_id,
+                domain,
+                policy.selector.as_ref(),
+                now,
+            ) {
+                winners.push((*rec, cosigners));
             }
-            SurfaceId::Reapi => {
-                state.surfaces.reapi_state = build_reapi_catalog_state(
-                    &records,
-                    packs,
-                    &state.gateway.store,
-                    &policy.domain,
-                    &codec,
-                    now,
+        }
+        winners
+    }
+
+    /// Fetches, decompresses, and cryptographically verifies one `TRNPACK`
+    /// object `(kind, id)` on demand via bounded LRU caches and ranged
+    /// `ObjectStore::get_range` I/O — NEVER downloading whole `.pack` files and
+    /// NEVER taking an exclusive `state.write()` lock!
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on object-store I/O or verification failure.
+    pub(crate) async fn read_object_on_demand(
+        &self,
+        domain: &Domain,
+        kind: Kind,
+        id: &Digest,
+    ) -> Result<Option<Bytes>, StoreError> {
+        // 1. Check bounded decoded-object LRU cache (domain, then public).
+        {
+            let mut cache = self
+                .inner
+                .object_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache.get_cloned(&(domain.clone(), kind, *id)) {
+                self.inner.metrics.inc_pack_cache_hit();
+                return Ok(Some(hit));
+            }
+            if *domain != Domain::Public
+                && let Some(hit) = cache.get_cloned(&(Domain::Public, kind, *id))
+            {
+                self.inner.metrics.inc_pack_cache_hit();
+                return Ok(Some(hit));
+            }
+        }
+
+        // 2. Resolve exact `(store_key, offset, length)` under a brief `state.read()`.
+        let loc_opt = {
+            let state = self.inner.state.read().await;
+            state.find_object_loc(domain, kind, id)
+        };
+        let Some((loc_domain, loc)) = loc_opt else {
+            return Ok(None);
+        };
+
+        // 3. Fast path: extract frame from in-memory `pack_cache` if resident.
+        let cached_pack = {
+            let mut cache = self
+                .inner
+                .pack_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.get(&(loc_domain.clone(), loc.pack_id))
+        };
+
+        let decoded_bytes: Vec<u8> = if let Some(pack_bytes) = cached_pack {
+            self.inner.metrics.inc_pack_cache_hit();
+            let Some(body) = extract(&pack_bytes, loc.offset, loc.length) else {
+                return Ok(None);
+            };
+            if body.kind != kind || body.id != *id {
+                tracing::warn!(
+                    ?kind,
+                    ?id,
+                    actual_kind = ?body.kind,
+                    actual_id = ?body.id,
+                    "pack index entry mismatched cached pack frame header; failing closed"
                 );
+                return Ok(None);
             }
-            SurfaceId::Oci => {
-                let mut next = OciCatalogState::empty();
-                next.domain = policy.domain.clone();
-                next.now = now;
-                next.recalls = active_recalls;
-                for (rec, _) in records.iter().filter(|(r, _)| r.rkey.ns == OCI_NAMESPACE) {
-                    let Some(oci_key) = OciKey::decode(&rec.rkey.key) else {
-                        continue;
+            let Some(decoded) = decode_verified_body_offloaded(body).await else {
+                return Ok(None);
+            };
+            decoded
+        } else {
+            // 4. Cache miss: fetch ONLY the single object frame via `get_range`!
+            self.inner.metrics.inc_pack_cache_miss();
+            let frame_len = loc
+                .length
+                .checked_add(FRAME_HEADER_SIZE as u64)
+                .ok_or_else(|| StoreError::InvalidResponse {
+                    message: "pack frame length overflow".to_owned(),
+                })?;
+            let Some(frame_bytes) = self
+                .inner
+                .store
+                .backend()
+                .get_range(&loc.store_key, loc.offset, frame_len)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let Some(frame) = extract_frame(&frame_bytes) else {
+                tracing::warn!(
+                    store_key = %loc.store_key,
+                    offset = loc.offset,
+                    "invalid pack frame returned by ranged read; failing closed"
+                );
+                return Ok(None);
+            };
+            if frame.kind != kind || frame.id != *id || frame.codec != loc.codec {
+                tracing::warn!(
+                    store_key = %loc.store_key,
+                    ?kind,
+                    ?id,
+                    actual_kind = ?frame.kind,
+                    actual_id = ?frame.id,
+                    "ranged pack frame header mismatched index metadata; failing closed"
+                );
+                return Ok(None);
+            }
+            let body = terrane_pack::PackBody {
+                kind: frame.kind,
+                id: frame.id,
+                codec: frame.codec,
+                stored: frame.stored.to_vec(),
+            };
+            let Some(decoded) = decode_verified_body_offloaded(body).await else {
+                return Ok(None);
+            };
+            decoded
+        };
+
+        let bytes = Bytes::from(decoded_bytes);
+        {
+            let mut cache = self
+                .inner
+                .object_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.insert((loc_domain, kind, *id), bytes.clone(), bytes.len());
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Reads and cryptographically verifies all bytes of a [`ContentRef`]
+    /// (inline chunk or chunked manifest) on demand via ranged pack reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on object-store I/O or verification failure.
+    pub(crate) async fn read_content_bytes_on_demand(
+        &self,
+        domain: &Domain,
+        cref: &ContentRef,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        match cref {
+            ContentRef::Inline(chunk_id) => Ok(self
+                .read_object_on_demand(domain, Kind::Chunk, chunk_id)
+                .await?
+                .map(|b| b.to_vec())),
+            ContentRef::Chunked(manifest_id) => {
+                let Some(manifest_bytes) = self
+                    .read_object_on_demand(domain, Kind::Manifest, manifest_id)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let Ok(manifest) = decode_manifest(&manifest_bytes) else {
+                    return Ok(None);
+                };
+                let total_usize = usize::try_from(manifest.size).unwrap_or(0);
+                let mut out = Vec::with_capacity(total_usize);
+                for (chunk_id, expected_len) in manifest.chunks {
+                    let Some(chunk) = self
+                        .read_object_on_demand(domain, Kind::Chunk, &chunk_id)
+                        .await?
+                    else {
+                        return Ok(None);
                     };
-                    match oci_key {
-                        OciKey::Blob(hash) => {
-                            if let Some(meta) = decode_blob_meta(&rec.val.metadata)
-                                && let Some(raw) = read_content_ref(
-                                    packs,
-                                    &state.gateway.store,
-                                    &policy.domain,
-                                    &meta.content_ref,
-                                    &codec,
-                                )
-                            {
-                                next.blobs.insert(hash, raw);
-                            }
-                        }
-                        OciKey::Manifest { repo, digest } => {
-                            if let Some(meta) = decode_manifest_meta(&rec.val.metadata)
-                                && let Some(raw) = read_content_ref(
-                                    packs,
-                                    &state.gateway.store,
-                                    &policy.domain,
-                                    &meta.content_ref,
-                                    &codec,
-                                )
-                            {
-                                next.manifests.insert((repo, digest), (raw, meta));
-                            }
-                        }
-                        OciKey::Tag { repo, name } => {
-                            if let Some(digest) = decode_tag_meta(&rec.val.metadata) {
-                                next.tags.insert((repo, name), digest);
-                            }
-                        }
-                        OciKey::Referrer {
-                            repo,
-                            subject,
-                            referrer,
-                        } => {
-                            if let Some(rm) = decode_referrer_meta(&rec.val.metadata) {
-                                next.referrers.insert((repo, subject, referrer), rm);
-                            }
-                        }
+                    if chunk.len() as u64 != expected_len {
+                        return Ok(None);
                     }
+                    out.extend_from_slice(&chunk);
                 }
-                state.surfaces.oci_state = next;
-            }
-            SurfaceId::Actions => {
-                let mut next = ActionsCatalogState::empty();
-                next.domain = policy.domain.clone();
-                next.recalls = active_recalls;
-                for (rec, _) in records
-                    .iter()
-                    .filter(|(r, _)| r.rkey.ns == ACTIONS_NAMESPACE)
-                {
-                    if let Some((version, norm_key)) = decode_actions_key(&rec.rkey.key)
-                        && let Some(cref) = decode_actions_meta(&rec.val.metadata)
-                        && let Some(archive) = read_content_ref(
-                            packs,
-                            &state.gateway.store,
-                            &policy.domain,
-                            &cref,
-                            &codec,
-                        )
-                    {
-                        next.entries
-                            .insert((version, norm_key), (archive, rec.val.attested_at));
-                    }
+                if out.len() as u64 != manifest.size {
+                    return Ok(None);
                 }
-                state.surfaces.actions_state = next;
+                Ok(Some(out))
             }
         }
     }
 
-    // Refresh any already-hydrated non-default REAPI domains whose WAL/L1 heads
-    // changed during this refresh or gateway write batch. Unaccessed domains
-    // stay lazy until their first authorized request.
-    if state.surfaces.reapi_policy.enabled && !state.hydrated_reapi_domains.is_empty() {
-        let policy = state.surfaces.reapi_policy.clone();
-        let tracked: Vec<String> = state.hydrated_reapi_domains.iter().cloned().collect();
-        for domain_key in tracked {
-            let Some(domain) = parse_reapi_domain_key(&domain_key) else {
-                state.hydrated_reapi_domains.remove(&domain_key);
-                state.surfaces.reapi_domain_states.remove(&domain_key);
+    /// Returns `(total_byte_len, ByteStream)` streaming a [`ContentRef`] one
+    /// verified chunk at a time without buffering the full blob in RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on object-store I/O or manifest decode failure.
+    pub(crate) async fn read_content_stream_on_demand(
+        &self,
+        domain: &Domain,
+        cref: &ContentRef,
+    ) -> Result<Option<(u64, ByteStream)>, StoreError> {
+        match cref {
+            ContentRef::Inline(chunk_id) => {
+                let Some(bytes) = self
+                    .read_object_on_demand(domain, Kind::Chunk, chunk_id)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let len = bytes.len() as u64;
+                let s: ByteStream = Box::pin(stream::once(async move { Ok(bytes) }));
+                Ok(Some((len, s)))
+            }
+            ContentRef::Chunked(manifest_id) => {
+                let Some(manifest_bytes) = self
+                    .read_object_on_demand(domain, Kind::Manifest, manifest_id)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let Ok(manifest) = decode_manifest(&manifest_bytes) else {
+                    return Ok(None);
+                };
+                let total_len = manifest.size;
+                let chunks = manifest.chunks;
+                let svc = self.clone();
+                let dom = domain.clone();
+                let s: ByteStream = Box::pin(stream::unfold(
+                    (svc, dom, chunks, 0usize),
+                    |(svc, dom, chunks, idx)| async move {
+                        if idx >= chunks.len() {
+                            return None;
+                        }
+                        let (chunk_id, expected_len) = chunks[idx];
+                        let end = chunks.len();
+                        match svc
+                            .read_object_on_demand(&dom, Kind::Chunk, &chunk_id)
+                            .await
+                        {
+                            Ok(Some(bytes)) if bytes.len() as u64 == expected_len => {
+                                Some((Ok(bytes), (svc, dom, chunks, idx + 1)))
+                            }
+                            Ok(_) => Some((
+                                Err(StoreError::InvalidResponse {
+                                    message:
+                                        "missing or length-mismatched chunk during streaming read"
+                                            .to_owned(),
+                                }),
+                                (svc, dom, chunks, end),
+                            )),
+                            Err(err) => Some((Err(err), (svc, dom, chunks, end))),
+                        }
+                    },
+                ));
+                Ok(Some((total_len, s)))
+            }
+        }
+    }
+
+    /// Returns the total byte length of a [`ContentRef`] by inspecting only
+    /// its inline chunk or chunked [`Manifest`] (never reading all chunks).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on object-store I/O failure.
+    pub(crate) async fn content_len_on_demand(
+        &self,
+        domain: &Domain,
+        cref: &ContentRef,
+    ) -> Result<Option<u64>, StoreError> {
+        match cref {
+            ContentRef::Inline(chunk_id) => Ok(self
+                .read_object_on_demand(domain, Kind::Chunk, chunk_id)
+                .await?
+                .map(|b| b.len() as u64)),
+            ContentRef::Chunked(manifest_id) => {
+                let Some(manifest_bytes) = self
+                    .read_object_on_demand(domain, Kind::Manifest, manifest_id)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                Ok(decode_manifest(&manifest_bytes).ok().map(|m| m.size))
+            }
+        }
+    }
+
+    /// Lazily warms the bounded [`ObjectIndex`] for every `Commit`, `Node`, and
+    /// `Manifest` reachable from `segment`'s live entries via ranged pack reads
+    /// (never fetching `Chunk` bytes!) so `serve_wal_append` closure checking
+    /// succeeds even on packs that were never eagerly downloaded into RAM.
+    pub(super) async fn warm_object_index_for_wal_append(
+        &self,
+        domain: &Domain,
+        segment: &WalSegment,
+    ) {
+        let mut queue: Vec<Digest> = Vec::new();
+        for entry in &segment.entries {
+            if entry.kind != EntryKind::Live {
+                continue;
+            }
+            let stub_rec = Record {
+                rkey: terrane_catalog::RecordKey {
+                    ns: entry.ns.clone(),
+                    key: entry.key.clone(),
+                    variant_id: Digest::ZERO,
+                },
+                val: terrane_catalog::EntryValue {
+                    content_id: entry.content_id,
+                    metadata: entry.metadata.clone(),
+                    attested_at: entry.attested_at,
+                    kind: entry.kind,
+                    origin_claims: Vec::new(),
+                    unsigned_payload_hash: Digest::ZERO,
+                    writer_token_id: Digest::ZERO,
+                },
+            };
+            let roots =
+                terrane_surfaces::catalog_variant_objects(&record_to_basic_variant(&stub_rec));
+            queue.extend(roots);
+        }
+
+        let mut visited: BTreeSet<Digest> = BTreeSet::new();
+        while let Some(id) = queue.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let already_indexed = {
+                let guard = self
+                    .inner
+                    .object_index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.get_children(&id)
+            };
+            if let Some(kids) = already_indexed {
+                queue.extend(kids);
+                continue;
+            }
+
+            // Probe ONLY graph-bearing object kinds (`Commit`, `Node`, `Manifest`) —
+            // `Chunk` objects are leaves and have zero children.
+            let found_kind = {
+                let state = self.inner.state.read().await;
+                [Kind::Commit, Kind::Node, Kind::Manifest]
+                    .into_iter()
+                    .find(|&k| state.find_object_loc(domain, k, &id).is_some())
+            };
+            let Some(kind) = found_kind else {
                 continue;
             };
-            if domain == policy.domain {
-                state.hydrated_reapi_domains.remove(&domain_key);
-                state.surfaces.reapi_domain_states.remove(&domain_key);
-                continue;
-            }
-            if !dirty.affects_surface(SurfaceId::Reapi, &domain) {
-                continue;
-            }
-            let records = effective_live_records_from_parts(
-                &state.gateway.store,
-                &state.global_recalls,
-                &mut state.verified_wal_cache,
-                config,
-                &domain,
-                policy.selector.as_ref(),
-                policy.freshness,
-                now,
-            );
-            let next = build_reapi_catalog_state(
-                &records,
-                packs,
-                &state.gateway.store,
-                &domain,
-                &codec,
-                now,
-            );
-            if next.cas_blobs.is_empty() && next.ac_results.is_empty() {
-                state.surfaces.reapi_domain_states.remove(&domain_key);
-                state.hydrated_reapi_domains.remove(&domain_key);
-            } else {
-                state.surfaces.reapi_domain_states.insert(domain_key, next);
+            if let Ok(Some(decoded)) = self.read_object_on_demand(domain, kind, &id).await {
+                let kids = {
+                    let mut guard = self
+                        .inner
+                        .object_index
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.index_decoded_object(kind, id, &decoded);
+                    guard.get_children(&id).unwrap_or_default()
+                };
+                queue.extend(kids);
             }
         }
     }
-
-    let _ = GENESIS_HASH;
 }
 
-#[cfg(test)]
-mod tests {
-    use terrane_config::{ReaderMode, WriterMode};
-    use terrane_pack::PackVerifier;
-    use terrane_wire::gateway::GatewayShelf;
-
-    use super::*;
-    use crate::service::build_single_object_pack;
-
-    #[test]
-    fn read_verified_object_fails_closed_on_kind_or_id_mismatch() {
+/// Decodes and cryptographically verifies a [`terrane_pack::PackBody`],
+/// offloading large Zstd decompression onto Tokio's blocking pool so async
+/// worker threads never stall on CPU-bound decompression.
+async fn decode_verified_body_offloaded(body: terrane_pack::PackBody) -> Option<Vec<u8>> {
+    if body.codec == PackCodec::Zstd && body.stored.len() >= SPAWN_BLOCKING_DECOMPRESS_THRESHOLD {
+        tokio::task::spawn_blocking(move || {
+            let codec = HardenedZstdCodec::default();
+            decode_and_verify_body(&body, &codec).ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
         let codec = HardenedZstdCodec::default();
-        let payload = b"authentic chunk payload".to_vec();
-        let actual_id = object_id(Kind::Chunk, &payload);
-        let Some((pack_id, pack_bytes)) = build_single_object_pack(Kind::Chunk, payload.clone())
-        else {
-            panic!("pack build must succeed");
-        };
-        let Ok(valid_index) = PackVerifier::verify(pack_id, &pack_bytes, &codec) else {
-            panic!("pack verify must succeed");
-        };
-
-        let mut packs = PackLruCache::default();
-        packs.insert((Domain::Public, pack_id), Bytes::from(pack_bytes));
-
-        let forged_id = object_id(Kind::Node, b"other");
-        let mut tampered_index = valid_index.clone();
-        tampered_index.rows[0].kind = Kind::Node;
-        tampered_index.rows[0].id = forged_id;
-
-        let mut store = GatewayStore::empty();
-        let mut shelf = GatewayShelf::empty();
-        shelf.packs.push(((pack_id, [0u8; 16]), tampered_index));
-        store.insert_shelf(Domain::Public, shelf);
-
-        assert_eq!(
-            read_verified_object(
-                &packs,
-                &store,
-                &Domain::Public,
-                Kind::Node,
-                &forged_id,
-                &codec,
-            ),
-            None,
-            "mismatched kind/id between index and extracted pack body must fail closed"
-        );
-
-        let mut good_store = GatewayStore::empty();
-        let mut good_shelf = GatewayShelf::empty();
-        good_shelf.packs.push(((pack_id, [0u8; 16]), valid_index));
-        good_store.insert_shelf(Domain::Public, good_shelf);
-        assert_eq!(
-            read_verified_object(
-                &packs,
-                &good_store,
-                &Domain::Public,
-                Kind::Chunk,
-                &actual_id,
-                &codec,
-            ),
-            Some(payload)
-        );
-    }
-
-    #[test]
-    fn apply_exposure_policies_rejects_duplicate_protocol_surface_and_applies_retention() {
-        let mut state = TerranedState::default();
-        let first = Exposure {
-            view: "heads/surface/reapi".to_owned(),
-            surface: SurfaceKind::Reapi,
-            endpoint: "127.0.0.1:8443".to_owned(),
-            reader: ReaderMode::Following,
-            writer: Some(WriterMode::OnFsync),
-            token_file: "/tmp/token".to_owned(),
-            retention: Some(120),
-            domain: Domain::Public,
-            selector: None,
-            freshness: None,
-            quota_bytes: None,
-        };
-        let second_dup = Exposure {
-            view: "heads/surface/reapi-other".to_owned(),
-            surface: SurfaceKind::Reapi,
-            endpoint: "127.0.0.1:8444".to_owned(),
-            reader: ReaderMode::Following,
-            writer: None,
-            token_file: "/tmp/token2".to_owned(),
-            retention: Some(300),
-            domain: Domain::Public,
-            selector: None,
-            freshness: None,
-            quota_bytes: None,
-        };
-
-        assert!(
-            state
-                .apply_exposure_policies(
-                    std::slice::from_ref(&first),
-                    3600,
-                    1024,
-                    &BTreeMap::new(),
-                    &BTreeMap::new(),
-                )
-                .is_ok()
-        );
-        assert_eq!(state.surfaces.reapi_policy.retention, Some(120));
-        assert_eq!(state.surfaces.effective_staging_age(SurfaceId::Reapi), 120);
-        assert_eq!(state.surfaces.effective_staging_age(SurfaceId::Oci), 3600);
-
-        let err = state.apply_exposure_policies(
-            &[first, second_dup],
-            3600,
-            1024,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-        );
-        assert!(matches!(
-            err,
-            Err(TerranedError::DuplicateSurfaceExposure(SurfaceKind::Reapi))
-        ));
+        decode_and_verify_body(&body, &codec).ok()
     }
 }

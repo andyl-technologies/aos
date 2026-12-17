@@ -23,8 +23,9 @@ pub mod service;
 pub mod surfaces;
 
 pub use service::{
-    DEFAULT_REAPI_UNIX_MODE, DynStore, ReapiUnixPeerPolicy, SANDBOX_UID_BASE_MIN, TerranedConfig,
-    TerranedError, TerranedService, TerranedState, UnixH2Stream, bind_reapi_unix_listener,
-    build_router, load_tls_acceptor, serve_reapi_unix, validate_reapi_unix_mode,
+    ActiveConnectionGuard, DEFAULT_REAPI_UNIX_MODE, DynStore, ReapiUnixPeerPolicy,
+    ReloadableTlsAcceptor, SANDBOX_UID_BASE_MIN, TerranedConfig, TerranedError, TerranedService,
+    TerranedState, UnixH2Stream, bind_reapi_unix_listener, build_router, configure_http_builder,
+    load_tls_acceptor, serve_reapi_unix, validate_reapi_unix_mode,
 };
 pub use surfaces::{SurfaceAuthContext, SurfaceExposurePolicy, SurfaceRegistry};

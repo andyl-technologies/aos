@@ -759,17 +759,17 @@ impl Envelope {
         Self::of_with_selector(method, target, body, proof, &[])
     }
 
-    /// Builds an [`Envelope`] binding an optional canonical CBOR selector
-    /// payload via BLAKE3-256 (`Terrane.Format.Token.Envelope.of`).
+    /// Builds an [`Envelope`] from a precomputed SHA-256 `body_hash` (used by
+    /// streaming HTTP upload handlers that hash incoming chunks without
+    /// buffering the entire request body in RAM).
     #[must_use]
-    pub fn of_with_selector(
+    pub fn from_body_hash(
         method: &[u8],
         target: &[u8],
-        body: &[u8],
+        body_hash: Vec<u8>,
         proof: &Proof,
         selector_bytes: &[u8],
     ) -> Self {
-        let body_hash = Sha256::digest(body).to_vec();
         let selector_hash = if selector_bytes.is_empty() {
             Vec::new()
         } else {
@@ -783,6 +783,25 @@ impl Envelope {
             nonce: proof.nonce.clone(),
             selector_hash,
         }
+    }
+
+    /// Builds an [`Envelope`] binding an optional canonical CBOR selector
+    /// payload via BLAKE3-256 (`Terrane.Format.Token.Envelope.of`).
+    #[must_use]
+    pub fn of_with_selector(
+        method: &[u8],
+        target: &[u8],
+        body: &[u8],
+        proof: &Proof,
+        selector_bytes: &[u8],
+    ) -> Self {
+        Self::from_body_hash(
+            method,
+            target,
+            Sha256::digest(body).to_vec(),
+            proof,
+            selector_bytes,
+        )
     }
 
     /// Returns whether `method` and `target` are valid UTF-8

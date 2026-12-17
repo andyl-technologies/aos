@@ -16,11 +16,12 @@ use terrane_authz::{
 use terrane_catalog::{
     DEFAULT_MAX_CLOCK_SKEW_SECS, Endorsement, EntryKind, FreshnessMode, Hotcache, ListedWalObject,
     Manifest, QuorumPolicy, RecallEntry, RecallSet, Record, Selector, Snapshot, Tier, Timestamp,
-    composite_key, decode_shard, lookup_records, resolve_latest_manifest_keyed,
+    composite_key, decode_shard, lookup_records, manifest_hash, resolve_latest_manifest_keyed,
 };
 use terrane_cbor::decode as cbor_decode;
 use terrane_core::base::{ContentRef, Digest};
 use terrane_core::ident::hex_encode;
+use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme as _};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, StoreKey};
 use terrane_format::node::content_from_cbor;
@@ -42,6 +43,10 @@ use crate::sigv4::{SigV4Config, presign_get_url};
 /// Maximum number of ranges accepted in a single `POST /v1/<domain>/presign`
 /// request before returning `400 invalid`.
 pub const MAX_PRESIGN_RANGES: usize = 256;
+
+/// Maximum number of newest historical manifest keys fetched when the `_latest`
+/// fast path is absent, stale, or fails Snapshot verification.
+pub const MAX_EDGE_MANIFEST_SCAN: usize = 64;
 
 /// Bounded concurrency cap for overlapping read-only bucket operations on a
 /// single edge request (pure-`std`, WASM-clean).
@@ -305,12 +310,14 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             return render_response(
                 &edge::elsewhere(self.config.home_gateway.as_bytes()),
                 raw_private_cc,
+                now,
             );
         };
         let Some(route) = Route::parse(method, raw_path, raw_query) else {
             return render_response(
                 &edge::elsewhere(self.config.home_gateway.as_bytes()),
                 raw_private_cc,
+                now,
             );
         };
 
@@ -320,6 +327,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             return render_response(
                 &edge::elsewhere(self.config.home_gateway.as_bytes()),
                 cache_control,
+                now,
             );
         }
 
@@ -335,7 +343,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                     body: GatewayBody::None,
                 },
             };
-            return render_response(&response, cache_control);
+            return render_response(&response, cache_control, now);
         }
 
         // Parse token (with wire DoS bounds), proof, and optional Terrane-Selector.
@@ -349,14 +357,14 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             .and_then(|hdr| Proof::parse_header(hdr).ok());
 
         let (Some(token), Some(proof)) = (token, proof) else {
-            return render_response(&GatewayResponse::absent(), cache_control);
+            return render_response(&GatewayResponse::absent(), cache_control, now);
         };
 
         let Some(needed) = route.required() else {
-            return render_response(&GatewayResponse::absent(), cache_control);
+            return render_response(&GatewayResponse::absent(), cache_control, now);
         };
         let Some(domain) = route.domain() else {
-            return render_response(&GatewayResponse::absent(), cache_control);
+            return render_response(&GatewayResponse::absent(), cache_control, now);
         };
 
         let (selector_bytes, selector_malformed) = match req.terrane_selector.as_deref() {
@@ -390,11 +398,11 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             &token,
             &proof,
         ) {
-            return render_response(&GatewayResponse::absent(), cache_control);
+            return render_response(&GatewayResponse::absent(), cache_control, now);
         }
 
         if !token.readable_domains().contains(domain) {
-            return render_response(&GatewayResponse::absent(), cache_control);
+            return render_response(&GatewayResponse::absent(), cache_control, now);
         }
 
         // Resolve catalog_id (configured or from STORE record).
@@ -468,30 +476,6 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                 }
             };
 
-        // Check whether Wave 1's WAL listing found any uncompacted L0 segment.
-        let mut has_uncompacted_wal = false;
-        if let Some(wal_keys) = spec_wal_keys {
-            for key_str in wal_keys {
-                if let Ok(WalKey::Segment {
-                    domain: parsed_dom,
-                    writer,
-                    seq,
-                }) = WalKey::parse(&key_str)
-                    && &parsed_dom == domain
-                {
-                    shelf.catalog.wals.push((
-                        writer,
-                        vec![ListedWalObject {
-                            key_seq: seq,
-                            parsed: None,
-                        }],
-                    ));
-                    has_uncompacted_wal = true;
-                    break;
-                }
-            }
-        }
-
         // Validate `_latest` hint candidate before Wave 2 so we can pipeline
         // Snapshot + Timestamp + Hotcache GETs alongside recall + pack GETs.
         let valid_latest_hint = latest_raw
@@ -504,11 +488,11 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                 all_variants: false,
                 ..
             }
-        ) && !has_uncompacted_wal;
+        );
 
         // Wave 2: concurrently fetch global recalls, domain recalls, companion
-        // Snapshot/Timestamp/Hotcache (or fallback manifest/snapshot scan), and
-        // any matched pack indexes/tombstones.
+        // Snapshot/Timestamp/Hotcache (or bounded fallback manifest/snapshot
+        // scan), and any matched pack indexes/tombstones.
         let single_pack_target = match &route {
             Route::PackGet(_, pack) | Route::Index(_, pack) => Some(*pack),
             _ => None,
@@ -527,9 +511,11 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                 ),
                 async {
                     if let (Some(pack), Some(lists)) = (single_pack_target, spec_pack_lists) {
-                        self.fetch_pack_index_from_lists(domain, pack, lists)
-                            .await
-                            .map(Some)
+                        self.fetch_pack_index_from_lists(
+                            domain, pack, lists.0, lists.1, &lists.2, &lists.3,
+                        )
+                        .await
+                        .map(Some)
                     } else {
                         Ok(None)
                     }
@@ -541,6 +527,39 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         let global_recalls = global_recalls?;
         shelf.catalog.recalls = domain_recalls?;
         let (manifest_opt, snap_opt, ts_opt, mut prefetched_hc) = resolved_l1?;
+
+        // Check Wave 1's WAL listing against the resolved manifest's compacted
+        // watermarks: ONLY uncompacted WAL segments (`seq > wm.seq`) bounce
+        // `CatalogGet` to `421 NotServed`, so already-compacted segments awaiting
+        // GC grace never stall edge reads.
+        let mut has_uncompacted_wal = false;
+        if let Some(wal_keys) = spec_wal_keys {
+            for key_str in wal_keys {
+                if let Ok(WalKey::Segment {
+                    domain: parsed_dom,
+                    writer,
+                    seq,
+                }) = WalKey::parse(&key_str)
+                    && &parsed_dom == domain
+                {
+                    let wm_seq = manifest_opt
+                        .as_ref()
+                        .map_or(0, |m| m.watermark_of(&writer).seq);
+                    if seq > wm_seq {
+                        shelf.catalog.wals.push((
+                            writer,
+                            vec![ListedWalObject {
+                                key_seq: seq,
+                                parsed: None,
+                            }],
+                        ));
+                        has_uncompacted_wal = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         shelf.catalog.manifest = manifest_opt;
         shelf.catalog.snapshot = snap_opt;
         shelf.catalog.timestamp = ts_opt;
@@ -567,7 +586,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                 .id()
                 .is_ok_and(|tid| active_recalls.is_token_revoked(tid))
         {
-            return render_response(&GatewayResponse::absent(), cache_control);
+            return render_response(&GatewayResponse::absent(), cache_control, now);
         }
 
         if selector_malformed
@@ -582,6 +601,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                     body: GatewayBody::None,
                 },
                 cache_control,
+                now,
             );
         }
 
@@ -595,6 +615,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                         body: GatewayBody::None,
                     },
                     cache_control,
+                    now,
                 );
             };
             if ranges.len() > MAX_PRESIGN_RANGES {
@@ -604,6 +625,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                         body: GatewayBody::None,
                     },
                     cache_control,
+                    now,
                 );
             }
             Some(ranges)
@@ -621,15 +643,32 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
-                    let loaded = try_join_bounded(unique_packs, EDGE_CONCURRENCY, |pack| {
-                        self.load_pack_index_parts(domain, pack)
-                    })
-                    .await?;
-                    for (tombstones, packs, wal_tombstones, wal_packs) in loaded {
-                        shelf.tombstones.extend(tombstones);
-                        shelf.packs.extend(packs);
-                        shelf.wal_tombstones.extend(wal_tombstones);
-                        shelf.wal_packs.extend(wal_packs);
+                    if !unique_packs.is_empty() {
+                        // List domain-wide WAL and WAL-trash prefixes AT MOST
+                        // ONCE per `/presign` request and share them across all
+                        // requested packs instead of re-listing per pack.
+                        let wal_trash_prefix = format!("gc/trash-wal/{dom_prefix}/");
+                        let wal_prefix = format!("{dom_prefix}/wal/");
+                        let (wt, wp) = join2(
+                            self.bucket.list_prefix(&wal_trash_prefix),
+                            self.bucket.list_prefix(&wal_prefix),
+                        )
+                        .await;
+                        let wal_trash_keys = wt?;
+                        let wal_keys = wp?;
+                        let wal_trash_slice = wal_trash_keys.as_slice();
+                        let wal_slice = wal_keys.as_slice();
+
+                        let loaded = try_join_bounded(unique_packs, EDGE_CONCURRENCY, |pack| {
+                            self.load_pack_index_parts(domain, pack, wal_trash_slice, wal_slice)
+                        })
+                        .await?;
+                        for (tombstones, packs, wal_tombstones, wal_packs) in loaded {
+                            shelf.tombstones.extend(tombstones);
+                            shelf.packs.extend(packs);
+                            shelf.wal_tombstones.extend(wal_tombstones);
+                            shelf.wal_packs.extend(wal_packs);
+                        }
                     }
                 }
             }
@@ -741,7 +780,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             && req.invalid_range
         {
             if shelf.find_readable_pack(pack).is_none() {
-                return render_response(&GatewayResponse::absent(), cache_control);
+                return render_response(&GatewayResponse::absent(), cache_control, now);
             }
             return render_response(
                 &GatewayResponse {
@@ -749,6 +788,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                     body: GatewayBody::None,
                 },
                 cache_control,
+                now,
             );
         }
 
@@ -769,7 +809,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             return Err(err);
         }
 
-        render_response(&response, cache_control)
+        render_response(&response, cache_control, now)
     }
 
     async fn fetch_recall_keys(&self, keys: Vec<String>) -> Result<RecallSet, EdgeError> {
@@ -779,6 +819,63 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         })
         .await?;
         Ok(RecallSet::new(fetched.into_iter().flatten().collect()))
+    }
+
+    fn verify_snapshot_matches(
+        &self,
+        snap: &Snapshot,
+        manifest: &Manifest,
+        catalog_id: &[u8],
+    ) -> bool {
+        let Ok(expected_mh) = manifest_hash(manifest) else {
+            return false;
+        };
+        if !snap.is_well_formed()
+            || snap.manifest_hash != expected_mh
+            || snap.manifest_seq != manifest.seq
+            || snap.domain != manifest.domain
+            || snap.catalog_root != manifest.tree_root
+            || snap.recall_root != snap.recalls.root()
+            || (!catalog_id.is_empty() && snap.catalog_id != catalog_id)
+        {
+            return false;
+        }
+        if !self.config.snapshot_keys.is_empty() {
+            let sig_scheme = Ed25519StrictScheme;
+            let Ok(preimage) = snap.preimage() else {
+                return false;
+            };
+            let trusted = self.config.snapshot_keys.iter().any(|k| k == &snap.signer);
+            if !trusted || !sig_scheme.verify(&snap.signer, &preimage, &snap.signature) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn verify_timestamp_signature(
+        &self,
+        ts: &Timestamp,
+        catalog_id: &[u8],
+        domain: &Domain,
+    ) -> bool {
+        if !ts.is_well_formed()
+            || ts.domain != *domain
+            || (!catalog_id.is_empty() && ts.catalog_id != catalog_id)
+        {
+            return false;
+        }
+        if !self.config.ts_keys.is_empty() {
+            let sig_scheme = Ed25519StrictScheme;
+            let Ok(preimage) = ts.preimage() else {
+                return false;
+            };
+            let trusted = self.config.ts_keys.iter().any(|k| k == &ts.signer);
+            if !trusted || !sig_scheme.verify(&ts.signer, &preimage, &ts.signature) {
+                return false;
+            }
+        }
+        true
     }
 
     async fn resolve_manifest_snapshot_and_hotcache(
@@ -799,6 +896,11 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         // Fast path: when `<domain>/manifests/_latest` is present and valid,
         // fetch its companion Snapshot, Timestamp, and (optionally) Hotcache
         // concurrently in 1 RTT without listing historical manifests.
+        //
+        // Verify BOTH the companion Snapshot signature/binding against
+        // `config.snapshot_keys` AND that `_latest` is not lagging behind a
+        // valid Timestamp (`ts.snapshot_seq == hint.seq`). If `_latest` is
+        // stale or fails verification, fall back to a bounded descending scan.
         if let Some(hint) = latest_hint {
             let snap_key = CatalogKey::Snapshot {
                 domain: domain.clone(),
@@ -835,19 +937,36 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             )
             .await;
 
-            if let Some(snap) = snap_raw?.and_then(|raw| Snapshot::decode(&raw).ok()) {
-                let ts = ts_raw?.and_then(|raw| Timestamp::decode(&raw).ok());
-                let hc = hc_raw?.and_then(|raw| Hotcache::decode(&raw).ok());
-                return Ok((Some(hint), Some(snap), ts, hc));
+            let ts = ts_raw?.and_then(|raw| Timestamp::decode(&raw).ok());
+            let ts_valid = ts
+                .as_ref()
+                .is_some_and(|t| self.verify_timestamp_signature(t, catalog_id, domain));
+            let ts_agrees_with_hint = match ts.as_ref() {
+                Some(t) if ts_valid => t.snapshot_seq == hint.seq,
+                _ => true,
+            };
+
+            if ts_agrees_with_hint
+                && let Some(snap) = snap_raw?.and_then(|raw| Snapshot::decode(&raw).ok())
+                && self.verify_snapshot_matches(&snap, &hint, catalog_id)
+            {
+                let ts_hash_ok = match ts.as_ref() {
+                    Some(t) if ts_valid => snap.digest().ok() == Some(t.snapshot_hash),
+                    _ => true,
+                };
+                if ts_hash_ok {
+                    let hc = hc_raw?.and_then(|raw| Hotcache::decode(&raw).ok());
+                    return Ok((Some(hint), Some(snap), ts, hc));
+                }
             }
-            // Fall through to full manifest/snapshot scan if `_latest`'s
-            // companion Snapshot was absent or unreadable.
+            // Fall through to bounded descending manifest/snapshot scan if
+            // `_latest` lagged `Timestamp` or failed Snapshot verification.
             return self
-                .resolve_manifest_from_listing(catalog_id, domain, Some(hint), prefetch_hotcache)
+                .resolve_manifest_from_listing(catalog_id, domain, prefetch_hotcache)
                 .await;
         }
 
-        self.resolve_manifest_from_listing(catalog_id, domain, None, prefetch_hotcache)
+        self.resolve_manifest_from_listing(catalog_id, domain, prefetch_hotcache)
             .await
     }
 
@@ -855,7 +974,6 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         &self,
         catalog_id: &[u8],
         domain: &Domain,
-        latest_hint: Option<Manifest>,
         prefetch_hotcache: bool,
     ) -> Result<
         (
@@ -890,17 +1008,28 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             }
         }
 
-        let manifest_keys: Vec<String> = keys
+        // Bound the fallback scan to at most `MAX_EDGE_MANIFEST_SCAN` newest
+        // manifest keys (sorted descending by `(epoch, seq)`) that have a
+        // companion snapshot slot, avoiding downloading 1,000+ historical manifests.
+        let mut parsed_manifest_keys: Vec<(u64, u64, String)> = keys
             .into_iter()
-            .filter(|k| {
-                matches!(
-                    CatalogKey::parse(k),
-                    Ok(CatalogKey::Manifest {
-                        domain: parsed_dom,
-                        ..
-                    }) if &parsed_dom == domain
-                )
+            .filter_map(|k| match CatalogKey::parse(&k) {
+                Ok(CatalogKey::Manifest {
+                    domain: parsed_dom,
+                    epoch,
+                    seq,
+                }) if &parsed_dom == domain && snapshot_slots.contains(&(epoch, seq)) => {
+                    Some((epoch, seq, k))
+                }
+                _ => None,
             })
+            .collect();
+        parsed_manifest_keys.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+        parsed_manifest_keys.truncate(MAX_EDGE_MANIFEST_SCAN);
+
+        let manifest_keys: Vec<String> = parsed_manifest_keys
+            .into_iter()
+            .map(|(_, _, k)| k)
             .collect();
 
         let fetched_manifests =
@@ -913,22 +1042,65 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             .await?;
         let listed: Vec<(Vec<u8>, Manifest)> = fetched_manifests.into_iter().flatten().collect();
 
+        // Fetch companion Snapshots for candidates when `snapshot_keys` is set
+        // so forged higher-seq snapshots cannot mask a validly signed manifest.
+        let verified_snaps: BTreeMap<(u64, u64), Snapshot> =
+            if !self.config.snapshot_keys.is_empty() {
+                let snap_reqs: Vec<(u64, u64, Manifest)> = listed
+                    .iter()
+                    .map(|(_, m)| (m.compactor_epoch, m.seq, m.clone()))
+                    .collect();
+                let fetched_snaps =
+                    try_join_bounded(snap_reqs, EDGE_CONCURRENCY, |(epoch, seq, m)| async move {
+                        let snap_key = CatalogKey::Snapshot {
+                            domain: domain.clone(),
+                            epoch,
+                            seq,
+                        }
+                        .render()?;
+                        let raw = self.bucket.get_object(&snap_key).await?;
+                        Ok(raw
+                            .and_then(|b| Snapshot::decode(&b).ok())
+                            .filter(|s| self.verify_snapshot_matches(s, &m, catalog_id))
+                            .map(|s| ((epoch, seq), s)))
+                    })
+                    .await?;
+                fetched_snaps.into_iter().flatten().collect()
+            } else {
+                BTreeMap::new()
+            };
+
         let Some(latest) = resolve_latest_manifest_keyed(
             catalog_id,
             domain,
-            |m| snapshot_slots.contains(&(m.compactor_epoch, m.seq)),
-            latest_hint.as_ref(),
+            |m| {
+                if self.config.snapshot_keys.is_empty() {
+                    snapshot_slots.contains(&(m.compactor_epoch, m.seq))
+                } else {
+                    verified_snaps.contains_key(&(m.compactor_epoch, m.seq))
+                }
+            },
+            None,
             &listed,
         ) else {
             return Ok((None, None, None, None));
         };
 
-        let snap_key = CatalogKey::Snapshot {
-            domain: domain.clone(),
-            epoch: latest.compactor_epoch,
-            seq: latest.seq,
-        }
-        .render()?;
+        let cached_snap = verified_snaps
+            .get(&(latest.compactor_epoch, latest.seq))
+            .cloned();
+        let snap_key = if cached_snap.is_none() {
+            Some(
+                CatalogKey::Snapshot {
+                    domain: domain.clone(),
+                    epoch: latest.compactor_epoch,
+                    seq: latest.seq,
+                }
+                .render()?,
+            )
+        } else {
+            None
+        };
         let ts_key = CatalogKey::Timestamp {
             domain: domain.clone(),
         }
@@ -946,7 +1118,13 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         };
 
         let (snap_raw, ts_raw, hc_raw) = join3(
-            self.bucket.get_object(&snap_key),
+            async {
+                if let Some(ref k) = snap_key {
+                    self.bucket.get_object(k).await
+                } else {
+                    Ok(None)
+                }
+            },
             self.bucket.get_object(&ts_key),
             async {
                 if let Some(ref k) = hc_key {
@@ -958,7 +1136,12 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         )
         .await;
 
-        let snap = snap_raw?.and_then(|raw| Snapshot::decode(&raw).ok());
+        let snap = cached_snap.or_else(|| {
+            snap_raw
+                .ok()
+                .flatten()
+                .and_then(|raw| Snapshot::decode(&raw).ok())
+        });
         let ts = ts_raw?.and_then(|raw| Timestamp::decode(&raw).ok());
         let hc = hc_raw?.and_then(|raw| Hotcache::decode(&raw).ok());
         Ok((Some(latest), snap, ts, hc))
@@ -968,22 +1151,20 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         &self,
         domain: &Domain,
         pack: Digest,
+        wal_trash_keys: &[String],
+        wal_keys: &[String],
     ) -> Result<LoadedPackParts, EdgeError> {
         let dom_prefix = domain.render()?;
         let id_hex = hex_encode(pack.as_bytes());
         let fan = &id_hex[..2];
         let main_trash_prefix = format!("gc/trash/{dom_prefix}/{id_hex}-");
         let main_pack_prefix = format!("{dom_prefix}/packs/{fan}/{id_hex}-");
-        let wal_trash_prefix = format!("gc/trash-wal/{dom_prefix}/");
-        let wal_prefix = format!("{dom_prefix}/wal/");
-        let (mt, mp, wt, wp) = join4(
+        let (mt, mp) = join2(
             self.bucket.list_prefix(&main_trash_prefix),
             self.bucket.list_prefix(&main_pack_prefix),
-            self.bucket.list_prefix(&wal_trash_prefix),
-            self.bucket.list_prefix(&wal_prefix),
         )
         .await;
-        self.fetch_pack_index_from_lists(domain, pack, (mt?, mp?, wt?, wp?))
+        self.fetch_pack_index_from_lists(domain, pack, mt?, mp?, wal_trash_keys, wal_keys)
             .await
     }
 
@@ -991,10 +1172,11 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         &self,
         domain: &Domain,
         pack: Digest,
-        lists: (Vec<String>, Vec<String>, Vec<String>, Vec<String>),
+        main_trash_keys: Vec<String>,
+        main_pack_keys: Vec<String>,
+        wal_trash_keys: &[String],
+        wal_keys: &[String],
     ) -> Result<LoadedPackParts, EdgeError> {
-        let (main_trash_keys, main_pack_keys, wal_trash_keys, wal_keys) = lists;
-
         let main_trash_items: Vec<(String, Digest, [u8; terrane_format::keys::NONCE_BYTES])> =
             main_trash_keys
                 .into_iter()
@@ -1027,28 +1209,32 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             Digest,
             [u8; terrane_format::keys::NONCE_BYTES],
         )> = wal_trash_keys
-            .into_iter()
-            .filter_map(|key_str| match StoreKey::parse(&key_str) {
+            .iter()
+            .filter_map(|key_str| match StoreKey::parse(key_str) {
                 Ok(StoreKey::WalTombstone {
                     domain: parsed_domain,
                     writer,
                     id,
                     nonce,
-                }) if &parsed_domain == domain && id == pack => Some((key_str, writer, id, nonce)),
+                }) if &parsed_domain == domain && id == pack => {
+                    Some((key_str.clone(), writer, id, nonce))
+                }
                 _ => None,
             })
             .collect();
 
         let wal_pack_items: Vec<(String, Vec<u8>, [u8; terrane_format::keys::NONCE_BYTES])> =
             wal_keys
-                .into_iter()
-                .filter_map(|key_str| match WalKey::parse(&key_str) {
+                .iter()
+                .filter_map(|key_str| match WalKey::parse(key_str) {
                     Ok(WalKey::DeltaIndex {
                         domain: parsed_domain,
                         writer,
                         id,
                         nonce,
-                    }) if &parsed_domain == domain && id == pack => Some((key_str, writer, nonce)),
+                    }) if &parsed_domain == domain && id == pack => {
+                        Some((key_str.clone(), writer, nonce))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1353,9 +1539,41 @@ fn preverify_credentials(
     scheme.verify(token.holder(), &req_bytes, &proof.signature)
 }
 
+/// Formats Unix epoch seconds `unix_secs` as an RFC 9110 IMF-fixdate string
+/// (for example `Sun, 06 Nov 1994 08:49:37 GMT`), pure-`std` and WASM-clean.
+#[must_use]
+pub fn format_http_date(unix_secs: u64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    let weekday = WEEKDAYS[usize::try_from(days.rem_euclid(7)).unwrap_or(0)];
+    let month_name = MONTHS[usize::try_from(month.saturating_sub(1)).unwrap_or(0)];
+    format!("{weekday}, {day:02} {month_name} {year:04} {hour:02}:{minute:02}:{second:02} GMT")
+}
+
 fn render_response(
     response: &GatewayResponse,
     cache_control: Option<&'static str>,
+    now: u64,
 ) -> Result<EdgeHttpResponse, EdgeError> {
     if matches!(&response.outcome, Outcome::Redirect(loc) if loc.is_empty()) {
         return Err(EdgeError::InvalidSigV4Config {
@@ -1364,6 +1582,7 @@ fn render_response(
     }
 
     let mut headers = BTreeMap::new();
+    headers.insert("Date".to_owned(), format_http_date(now));
     if let Some(cc) = cache_control {
         headers.insert("Cache-Control".to_owned(), cc.to_owned());
     }
@@ -1910,5 +2129,378 @@ mod tests {
             panic!("revoked_res");
         };
         assert_eq!(revoked_res.status, 404);
+        assert!(revoked_res.headers.contains_key("Date"));
+    }
+
+    #[test]
+    fn compacted_wal_does_not_421_uncompacted_wal_does_stale_latest_and_presign_dedup() {
+        #[derive(Default)]
+        struct CountingBucket {
+            objects: BTreeMap<String, Vec<u8>>,
+            list_calls: RefCell<Vec<String>>,
+            get_calls: RefCell<Vec<String>>,
+        }
+
+        impl EdgeBucketReader for CountingBucket {
+            async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, EdgeError> {
+                self.get_calls.borrow_mut().push(key.to_owned());
+                Ok(self.objects.get(key).cloned())
+            }
+
+            async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, EdgeError> {
+                self.list_calls.borrow_mut().push(prefix.to_owned());
+                Ok(self
+                    .objects
+                    .keys()
+                    .filter(|k| k.starts_with(prefix))
+                    .cloned()
+                    .collect())
+            }
+        }
+
+        let issuer = SigningKey::from_bytes(&[0x11; 32]);
+        let holder = SigningKey::from_bytes(&[0x22; 32]);
+        let snap_sk = SigningKey::from_bytes(&[0x33; 32]);
+        let ts_sk = SigningKey::from_bytes(&[0x44; 32]);
+        let catalog_id = vec![0x77; 16];
+        let now = 1_700_000_100u64;
+
+        let Some(all_pat) = Pattern::parse_utf8("**") else {
+            panic!("pattern");
+        };
+        let root = RootBlock {
+            subject: b"reader".to_vec(),
+            grants: vec![Grant {
+                domain: Domain::Public,
+                pattern: all_pat,
+                verbs: vec![Verb::Read],
+            }],
+            claims: Vec::new(),
+            holder: holder.verifying_key().to_bytes().to_vec(),
+            expiry: now + 3_600,
+        };
+        let Ok(token) = issue_token_ed25519(&issuer, root) else {
+            panic!("token");
+        };
+
+        let mut bucket = CountingBucket::default();
+        let writer_name = b"writer-a".to_vec();
+        let rec = Record {
+            rkey: RecordKey {
+                ns: b"nix".to_vec(),
+                key: b"pkg-x".to_vec(),
+                variant_id: Digest::new([0xAA; 32]),
+            },
+            val: EntryValue {
+                content_id: Digest::new([0xBB; 32]),
+                unsigned_payload_hash: Digest::new([0xCC; 32]),
+                writer_token_id: Digest::new([0xDD; 32]),
+                metadata: b"meta-x".to_vec(),
+                origin_claims: Vec::new(),
+                attested_at: now - 10,
+                kind: EntryKind::Live,
+            },
+        };
+        let l1 = normalize_records(&[rec]);
+        let Ok(tree_root) = multimap_root(&l1) else {
+            panic!("tree_root");
+        };
+        let Ok((hc, shards)) = build_hotcache_with_shards(&l1, 1024) else {
+            panic!("hc");
+        };
+        let Ok(hc_hash) = hotcache_digest(&hc) else {
+            panic!("hc_hash");
+        };
+        let Ok(hc_key) = (CatalogKey::Hotcache {
+            domain: Domain::Public,
+            digest: hc_hash,
+        })
+        .render() else {
+            panic!("hc_key");
+        };
+        bucket
+            .objects
+            .insert(hc_key, hc.encode().unwrap_or_default());
+        for (nid, recs) in shards {
+            let Ok(sk) = (CatalogKey::HotcacheShard {
+                domain: Domain::Public,
+                node_id: nid,
+            })
+            .render() else {
+                panic!("sk");
+            };
+            bucket
+                .objects
+                .insert(sk, encode_shard(&recs).unwrap_or_default());
+        }
+
+        // Publish manifest seq=1 (old) and manifest seq=2 (latest with watermark seq=5 for writer-a).
+        let make_manifest_and_snap = |seq: u64, prev_hash: Digest, wm_seq: u64| {
+            let m = Manifest {
+                catalog_id: catalog_id.clone(),
+                domain: Domain::Public,
+                seq,
+                prev_seq: seq - 1,
+                prev_manifest_hash: prev_hash,
+                tree_root,
+                pack_dir_root: GENESIS_HASH,
+                watermarks: vec![(
+                    writer_name.clone(),
+                    terrane_catalog::Watermark {
+                        seq: wm_seq,
+                        wal_hash: GENESIS_HASH,
+                    },
+                )],
+                recall_root: RecallSet::empty().root(),
+                hotcache_hash: hc_hash,
+                compactor_epoch: 1,
+                created_at: now - 5,
+            };
+            let Ok(mh) = manifest_hash(&m) else {
+                panic!("mh");
+            };
+            let mut s = Snapshot {
+                catalog_id: catalog_id.clone(),
+                domain: Domain::Public,
+                manifest_seq: seq,
+                manifest_hash: mh,
+                catalog_root: tree_root,
+                recall_root: RecallSet::empty().root(),
+                recalls: RecallSet::empty(),
+                signer: snap_sk.verifying_key().to_bytes().to_vec(),
+                signature: Vec::new(),
+            };
+            let Ok(pre) = s.preimage() else {
+                panic!("pre");
+            };
+            s.signature = snap_sk.sign(&pre).to_bytes().to_vec();
+            (m, s, mh)
+        };
+
+        let (m1, s1, m1_hash) = make_manifest_and_snap(1, GENESIS_HASH, 2);
+        let (m2, s2, _m2_hash) = make_manifest_and_snap(2, m1_hash, 5);
+        for (m, s) in [(&m1, &s1), (&m2, &s2)] {
+            let Ok(mk) = (CatalogKey::Manifest {
+                domain: Domain::Public,
+                epoch: 1,
+                seq: m.seq,
+            })
+            .render() else {
+                panic!("mk");
+            };
+            let Ok(sk) = (CatalogKey::Snapshot {
+                domain: Domain::Public,
+                epoch: 1,
+                seq: m.seq,
+            })
+            .render() else {
+                panic!("sk");
+            };
+            bucket.objects.insert(mk, m.encode().unwrap_or_default());
+            bucket.objects.insert(sk, s.encode().unwrap_or_default());
+        }
+
+        // Write STALE `_latest` pointing to seq=1 while Timestamp points to seq=2!
+        let Ok(latest_k) = (CatalogKey::ManifestLatest {
+            domain: Domain::Public,
+        })
+        .render() else {
+            panic!("latest_k");
+        };
+        bucket
+            .objects
+            .insert(latest_k, m1.encode().unwrap_or_default());
+
+        let Ok(s2_digest) = s2.digest() else {
+            panic!("s2_digest");
+        };
+        let mut ts = Timestamp {
+            catalog_id: catalog_id.clone(),
+            domain: Domain::Public,
+            snapshot_seq: 2,
+            snapshot_hash: s2_digest,
+            issued_at: now - 1,
+            expires_at: now + 300,
+            signer: ts_sk.verifying_key().to_bytes().to_vec(),
+            signature: Vec::new(),
+        };
+        let Ok(ts_pre) = ts.preimage() else {
+            panic!("ts_pre");
+        };
+        ts.signature = ts_sk.sign(&ts_pre).to_bytes().to_vec();
+        let Ok(ts_k) = (CatalogKey::Timestamp {
+            domain: Domain::Public,
+        })
+        .render() else {
+            panic!("ts_k");
+        };
+        bucket.objects.insert(ts_k, ts.encode().unwrap_or_default());
+
+        // Plant an already-compacted WAL segment (`seq=5 <= wm_seq=5`) in `public/wal/`.
+        let Ok(compacted_wal_k) = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: writer_name.clone(),
+            seq: 5,
+        })
+        .render() else {
+            panic!("wal_k");
+        };
+        bucket.objects.insert(compacted_wal_k, b"aged-wal".to_vec());
+
+        // Plant 4 distinct main packs for `/presign` deduplication test.
+        let mut pack_ids = Vec::new();
+        for i in 0u8..4 {
+            let body = PackBody {
+                kind: Kind::Chunk,
+                id: object_id(Kind::Chunk, &[i; 16]),
+                codec: PackCodec::Raw,
+                stored: vec![i; 16],
+            };
+            let bodies = vec![body];
+            let Some(pack_bytes) = build_pack(&bodies) else {
+                panic!("pack");
+            };
+            let pack_id = object_id(Kind::Pack, &pack_bytes);
+            let Ok(idx) = index_for(&pack_bytes, &bodies) else {
+                panic!("idx");
+            };
+            let Ok(idx_bytes) = encode_index(&idx) else {
+                panic!("idx_bytes");
+            };
+            let Ok(idx_k) = (StoreKey::Index {
+                domain: Domain::Public,
+                id: pack_id,
+                nonce: [i + 1; 16],
+            })
+            .render() else {
+                panic!("idx_k");
+            };
+            bucket.objects.insert(idx_k, idx_bytes);
+            pack_ids.push(pack_id);
+        }
+
+        let mut cfg = EdgeRuntimeConfig::new(
+            "https://home.terrane.example".to_owned(),
+            vec![issuer.verifying_key().to_bytes().to_vec()],
+            SigV4Config {
+                endpoint: "https://acct.r2.cloudflarestorage.com:443".to_owned(),
+                bucket: "terrane".to_owned(),
+                region: "auto".to_owned(),
+                access_key_id: "AKIA".to_owned(),
+                secret_access_key: "SECRET".to_owned(),
+                session_token: Some(String::new()),
+                path_style: true,
+            },
+        );
+        cfg.catalog_id = catalog_id;
+        cfg.snapshot_keys = vec![snap_sk.verifying_key().to_bytes().to_vec()];
+        cfg.ts_keys = vec![ts_sk.verifying_key().to_bytes().to_vec()];
+
+        let rt = EdgeRuntime::new(cfg.clone(), bucket);
+
+        // 1. CatalogGet MUST return 200 (NOT 421!) when only compacted WAL
+        //    (`seq=5 <= wm.seq=5`) is present, AND must recover from stale `_latest`
+        //    pointing at seq=1 by falling back to seq=2 (matching Timestamp)!
+        let cat_authz = AuthzRequest {
+            domain: Domain::Public,
+            ref_name: Some(vec![b"catalog".to_vec(), b"nix".to_vec()]),
+            verb: Verb::Read,
+        };
+        let cat_req = make_signed_request(
+            &token,
+            &holder,
+            b"GET",
+            b"/v1/public/catalog/nix/pkg-x",
+            b"",
+            &cat_authz,
+            now,
+        );
+        let Ok(cat_res) = block_on_ready(rt.handle(now, &cat_req)) else {
+            panic!("cat_res");
+        };
+        assert_eq!(
+            cat_res.status, 200,
+            "compacted WAL (seq <= wm.seq) and stale _latest must serve 200 OK"
+        );
+        assert_eq!(
+            cat_res.headers.get("Date").map(String::as_str),
+            Some(format_http_date(now).as_str())
+        );
+
+        // 2. `/presign` across 4 distinct packs must list `public/wal/` and
+        //    `gc/trash-wal/public/` AT MOST ONCE each (NOT 4 times each!).
+        rt.bucket.list_calls.borrow_mut().clear();
+        let presign_body = encode_presign_request(
+            &pack_ids
+                .iter()
+                .map(|p| PresignRange {
+                    pack: p.as_bytes().to_vec(),
+                    offset: 0,
+                    length: 8,
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or_default();
+        let presign_authz = AuthzRequest {
+            domain: Domain::Public,
+            ref_name: None,
+            verb: Verb::Read,
+        };
+        let presign_req = make_signed_request(
+            &token,
+            &holder,
+            b"POST",
+            b"/v1/public/presign",
+            &presign_body,
+            &presign_authz,
+            now,
+        );
+        let Ok(presign_res) = block_on_ready(rt.handle(now, &presign_req)) else {
+            panic!("presign_res");
+        };
+        assert_eq!(presign_res.status, 200);
+        assert!(presign_res.headers.contains_key("Date"));
+        let lists = rt.bucket.list_calls.borrow();
+        let wal_list_count = lists.iter().filter(|p| p.as_str() == "public/wal/").count();
+        let wal_trash_count = lists
+            .iter()
+            .filter(|p| p.as_str() == "gc/trash-wal/public/")
+            .count();
+        assert_eq!(
+            wal_list_count, 1,
+            "public/wal/ must be listed at most once per /presign request"
+        );
+        assert_eq!(
+            wal_trash_count, 1,
+            "gc/trash-wal/public/ must be listed at most once per /presign request"
+        );
+        drop(lists);
+
+        // 3. Adding an UNCOMPACTED WAL segment (`seq=6 > wm.seq=5`) MUST bounce
+        //    CatalogGet to 421 NotServed (with Date header)!
+        let mut bucket2 = CountingBucket {
+            objects: rt.bucket.objects,
+            ..CountingBucket::default()
+        };
+        let Ok(uncompacted_wal_k) = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: writer_name,
+            seq: 6,
+        })
+        .render() else {
+            panic!("wal6");
+        };
+        bucket2
+            .objects
+            .insert(uncompacted_wal_k, b"fresh-uncompacted-wal".to_vec());
+        let rt2 = EdgeRuntime::new(cfg, bucket2);
+        let Ok(bounced) = block_on_ready(rt2.handle(now, &cat_req)) else {
+            panic!("bounced");
+        };
+        assert_eq!(
+            bounced.status, 421,
+            "uncompacted WAL (seq > wm.seq) must still bounce CatalogGet to 421"
+        );
+        assert!(bounced.headers.contains_key("Date"));
     }
 }

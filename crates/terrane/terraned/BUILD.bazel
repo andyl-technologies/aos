@@ -26,6 +26,7 @@ TERRANED_DEPS = [
     "//crates/terrane/terrane-core:terrane_core",
     "//crates/terrane/terrane-edge:terrane_edge",
     "//crates/terrane/terrane-format:terrane_format",
+    "//crates/terrane/terrane-nar:terrane_nar",
     "//crates/terrane/terrane-pack:terrane_pack",
     "//crates/terrane/terrane-store:terrane_store",
     "//crates/terrane/terrane-surfaces:terrane_surfaces",
@@ -35,15 +36,20 @@ TERRANED_DEPS = [
     "base64",
     "bytes",
     "ed25519-dalek",
+    "futures-util",
     "http",
+    "http-body",
     "http-body-util",
     "hyper-util",
+    "lru",
     "prost",
     "rustls",
     "rustls-pemfile",
     "rustls-pki-types",
     "serde",
     "serde_json",
+    "sha2",
+    "tempfile",
     "thiserror",
     "tokio",
     "tokio-rustls",
@@ -55,12 +61,10 @@ TERRANED_DEPS = [
 
 TERRANED_TEST_DEPS = [
     ":terraned_lib",
-    "//crates/terrane/terrane-nar:terrane_nar",
 ] + TERRANED_DEPS + aos_crates_deps([
     "lzma-rs",
     "rcgen",
     "reqwest",
-    "tempfile",
     "url",
 ])
 
@@ -96,7 +100,6 @@ rust_test(
         "lzma-rs",
         "rcgen",
         "reqwest",
-        "tempfile",
         "url",
     ]),
 )

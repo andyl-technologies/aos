@@ -1,22 +1,22 @@
-//! Raw-URI Axum HTTP router, operational endpoints (`/healthz`, `/metrics`),
-//! strict HTTP `Range` and `Terrane-Selector` parsing, authenticated
-//! `ns = "access"` LRU touch emission, and gateway/surface request dispatch
-//! for `terraned`.
+//! Raw-URI Axum HTTP router, operational endpoints (`/healthz`, `/readyz`,
+//! `/metrics`), streaming pack and surface body I/O, strict HTTP `Range` and
+//! `Terrane-Selector` parsing, authenticated `ns = "access"` LRU touch
+//! emission, and gateway/surface request dispatch for `terraned`.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, OriginalUri, Request as AxumRequest, State};
 use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, Response, StatusCode, header};
-use http_body_util::{BodyExt as _, Limited};
+use http_body_util::BodyExt as _;
 use terrane_authz::{
-    Proof, SELECTOR_HEADER, Verb, parse_authorization_header_within_limits,
-    parse_selector_header_bytes,
+    Proof, SELECTOR_HEADER, WireScheme, authorize, encode_token,
+    parse_authorization_header_within_limits, parse_selector_header_bytes, verify_ed25519_strict,
+    well_formed, within_limits,
 };
-use terrane_catalog::{ACCESS_NAMESPACE, AccessTouch, Selector};
-use terrane_core::base::{Digest, Kind};
-use terrane_core::ident::object_id;
+use terrane_catalog::{ACCESS_NAMESPACE, AccessTouch, Selector, WalSegment};
 use terrane_format::domain::Domain;
 use terrane_pack::HardenedZstdCodec;
 use terrane_store::backend::ObjectStore as _;
@@ -24,36 +24,34 @@ use terrane_store::http_date::format_http_date;
 use terrane_wire::edge::{PRIVATE_CACHE_CONTROL, cache_control_header};
 use terrane_wire::errors::Outcome;
 use terrane_wire::gateway::{
-    Effect, GatewayBody, GatewayRequest, GatewayResponse, authenticate_read,
-    handle_with_external_replay, serve_read,
+    GatewayBody, GatewayRequest, GatewayResponse, authenticate_read, handle_with_replay_tracker,
+    serve_read,
 };
 use terrane_wire::route::{ByteRange, Method, Route, cut_target};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::surfaces::{
-    SurfaceAuthContext, SurfaceDispatch, SurfaceId, SurfaceWriter, is_potentially_mutating,
-    persistence_failure_response, preverify_surface_auth, route_to_surface,
-};
+use crate::surfaces::{SurfaceId, SurfaceWriter, dispatch_surface_request, route_to_surface};
 
+use super::TerranedService;
 use super::persist::{
-    MAX_SURFACE_WAL_RETRIES, apply_effects_to_state, build_access_touch_effect,
-    build_surface_wal_effects, persist_effects,
+    apply_effects_to_state, build_access_touch_effect, persist_effects, writer_id_for_token,
 };
 use super::reapi_unix::{LocalUnixReapiPeer, SANDBOX_UID_BASE_MIN};
-use super::state::{
-    DirtySurfaces, WireAdapter, hydrate_all_surfaces, hydrate_dirty_surfaces,
-    hydrate_reapi_domain_from_parts,
-};
-use super::{TerranedService, TerranedState};
+use super::state::WireAdapter;
+
+/// Per-chunk idle timeout when reading an HTTP request body (prevents slow-body DoS).
+const BODY_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tighter body limit applied to small metadata/CBOR/JSON routes (8 MiB,
+/// further clamped by `config.max_pack`).
+const METADATA_BODY_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Builds the Axum [`Router`] for `terraned`.
 ///
-/// Disables Axum's [`DefaultBodyLimit`] middleware so `max_pack` is enforced
-/// inside the raw-URI handler with proper CBOR error bodies and
-/// `Cache-Control: private, no-store` on `/v1/private/*` routes. Uses a single
-/// raw-URI fallback handler (never Axum `Path` or `Query` extractors) so
-/// percent-encoded slashes are rejected and possession signatures bind to the
-/// exact wire target.
+/// Disables Axum's [`DefaultBodyLimit`] middleware so per-route body limits
+/// (`METADATA_BODY_LIMIT` / `max_pack`) and idle timeouts are enforced inside
+/// the raw-URI handler with proper CBOR error bodies and
+/// `Cache-Control: private, no-store` on `/v1/private/*` routes.
 pub fn build_router(service: TerranedService) -> Router {
     Router::new()
         .fallback(handle_raw_http)
@@ -61,16 +59,62 @@ pub fn build_router(service: TerranedService) -> Router {
         .with_state(service)
 }
 
+/// Result of reading a request body with per-frame idle timeout and byte cap.
+enum BodyReadError {
+    TooLarge,
+    TimeoutOrIo,
+}
+
+async fn read_body_bounded(mut body: Body, max_bytes: usize) -> Result<Bytes, BodyReadError> {
+    let mut buf = Vec::new();
+    loop {
+        let next = tokio::time::timeout(BODY_READ_IDLE_TIMEOUT, body.frame())
+            .await
+            .map_err(|_| BodyReadError::TimeoutOrIo)?;
+        match next {
+            None => return Ok(Bytes::from(buf)),
+            Some(Err(_)) => return Err(BodyReadError::TimeoutOrIo),
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    if buf.len().saturating_add(data.len()) > max_bytes {
+                        return Err(BodyReadError::TooLarge);
+                    }
+                    buf.extend_from_slice(&data);
+                }
+            }
+        }
+    }
+}
+
+fn route_body_limit(method: &HttpMethod, raw_path: &str, max_pack: usize) -> usize {
+    let is_large_upload = (raw_path.starts_with("/v1/")
+        && *method == HttpMethod::PUT
+        && (raw_path.contains("/packs/") || raw_path.contains("/wal/")))
+        || (*method == HttpMethod::PUT && raw_path.starts_with("/nar/"))
+        || (matches!(
+            *method,
+            HttpMethod::POST | HttpMethod::PUT | HttpMethod::PATCH
+        ) && raw_path.starts_with("/v2/")
+            && raw_path.contains("/blobs/uploads"))
+        || (*method == HttpMethod::PUT && raw_path.starts_with("/_terrane/actions-upload/"))
+        || matches!(
+            raw_path,
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs"
+                | "/google.bytestream.ByteStream/Write"
+        );
+    if is_large_upload {
+        max_pack
+    } else {
+        max_pack.min(METADATA_BODY_LIMIT)
+    }
+}
+
 /// Result of parsing an HTTP `Range` header against Terrane's strict single
 /// closed-range wire specification (`bytes=<start>-<end>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParsedRangeHeader {
-    /// No `Range` header was sent on the request.
     None,
-    /// A single valid closed `bytes=<start>-<end>` range was parsed.
     Valid(ByteRange),
-    /// A `Range` header was present, but it was open-ended (`bytes=0-`), suffix
-    /// (`bytes=-100`), multi-range, inverted, malformed, or repeated.
     Unsatisfiable,
 }
 
@@ -92,10 +136,6 @@ fn parse_range_headers(headers: &HeaderMap) -> ParsedRangeHeader {
     parse_range_header(first.as_bytes())
 }
 
-/// Parses at most one `Terrane-Selector` header into raw canonical CBOR bytes.
-///
-/// Returns `Ok(Vec::new())` when absent, `Ok(bytes)` when valid, or `Err(())`
-/// when repeated or malformed (bad base64url, padding, or size limit exceeded).
 fn parse_selector_header(headers: &HeaderMap) -> Result<Vec<u8>, ()> {
     let mut values = headers.get_all(SELECTOR_HEADER).iter();
     let Some(first) = values.next() else {
@@ -140,6 +180,31 @@ fn handle_healthz(service: &TerranedService, method: &HttpMethod) -> Response<Bo
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+fn handle_readyz(service: &TerranedService, method: &HttpMethod) -> Response<Body> {
+    if *method != HttpMethod::GET {
+        return Response::builder()
+            .status(StatusCode::METHOD_NOT_ALLOWED)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::empty())
+            .unwrap_or_else(|_| Response::new(Body::empty()));
+    }
+    let ready = service.is_ready();
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "status": if ready { "ready" } else { "not_ready" },
+    }))
+    .unwrap_or_default();
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
 fn handle_metrics(service: &TerranedService, method: &HttpMethod) -> Response<Body> {
     if *method != HttpMethod::GET {
         return Response::builder()
@@ -148,7 +213,7 @@ fn handle_metrics(service: &TerranedService, method: &HttpMethod) -> Response<Bo
             .body(Body::empty())
             .unwrap_or_else(|_| Response::new(Body::empty()));
     }
-    let text = service.inner.metrics.render_prometheus();
+    let text = service.render_prometheus_metrics();
     Response::builder()
         .status(StatusCode::OK)
         .header(
@@ -157,206 +222,6 @@ fn handle_metrics(service: &TerranedService, method: &HttpMethod) -> Response<Bo
         )
         .body(Body::from(text))
         .unwrap_or_else(|_| Response::new(Body::empty()))
-}
-
-/// Pre-warms `pack_cache` from the backing object store (with no state lock
-/// held) if a lazily-hydrated non-default REAPI domain has shelves in
-/// `gateway.store` whose pack payloads were evicted from the bounded LRU cache.
-///
-/// Cryptographically pre-verifies caller credentials against the target domain
-/// before touching `pack_cache` or issuing any backing-store reads so
-/// unauthenticated or unauthorized callers never trigger an S3/timing oracle.
-#[allow(clippy::too_many_arguments)]
-async fn ensure_reapi_domain_packs_cached(
-    service: &TerranedService,
-    method: &HttpMethod,
-    raw_target: &str,
-    raw_path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-    now: u64,
-    unix_preverified_domain: Option<&Domain>,
-) {
-    let missing_packs: Vec<(Domain, Digest, String)> = {
-        let state = service.inner.state.read().await;
-        let Some((Some(domain_key), target_domain)) =
-            state.surfaces.peek_reapi_target_domain(raw_path, body)
-        else {
-            return;
-        };
-        let effective_policy = state.surfaces.effective_reapi_policy(&target_domain);
-        let verb = if is_potentially_mutating(SurfaceId::Reapi, method, raw_path) {
-            Verb::Commit
-        } else {
-            Verb::Read
-        };
-        let authorized = if unix_preverified_domain.is_some_and(|d| d == &target_domain) {
-            effective_policy.enabled && (verb != Verb::Commit || effective_policy.writable)
-        } else if verb == Verb::Read
-            && effective_policy.public_read
-            && effective_policy.domain == Domain::Public
-            && !headers.contains_key(header::AUTHORIZATION)
-        {
-            effective_policy.enabled
-        } else {
-            let active_recalls = state.active_recalls_for(&target_domain, &service.inner.config);
-            let replay = service
-                .inner
-                .replay
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            preverify_surface_auth(
-                SurfaceId::Reapi,
-                &effective_policy,
-                verb,
-                method,
-                raw_target,
-                headers,
-                body,
-                &service.inner.config.issuers,
-                &replay,
-                &active_recalls,
-                now,
-            )
-        };
-        if !authorized {
-            return;
-        }
-        if state.hydrated_reapi_domains.contains(&domain_key)
-            || state.gateway.store.get_shelf(&target_domain).is_none()
-        {
-            return;
-        }
-        let pack_cache = service
-            .inner
-            .pack_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let search_domains: [&Domain; 2] = [&target_domain, &Domain::Public];
-        let domain_count = if target_domain == Domain::Public {
-            1
-        } else {
-            2
-        };
-        let mut missing = Vec::new();
-        for &dom in &search_domains[..domain_count] {
-            let Some(shelf) = state.gateway.store.get_shelf(dom) else {
-                continue;
-            };
-            for ((pack_id, _), _) in &shelf.packs {
-                let key = (dom.clone(), *pack_id);
-                if pack_cache.peek(&key).is_none()
-                    && let Some((store_key, _)) = state.any_pack_location(dom, pack_id)
-                {
-                    missing.push((dom.clone(), *pack_id, store_key));
-                }
-            }
-            for ((_, pack_id, _), _) in &shelf.wal_packs {
-                let key = (dom.clone(), *pack_id);
-                if pack_cache.peek(&key).is_none()
-                    && let Some((store_key, _)) = state.any_pack_location(dom, pack_id)
-                {
-                    missing.push((dom.clone(), *pack_id, store_key));
-                }
-            }
-        }
-        missing
-    };
-
-    for (dom, pack_id, store_key) in missing_packs {
-        if let Ok(Some(fetched)) = service.inner.store.backend().get(&store_key).await
-            && object_id(Kind::Pack, &fetched.value) == pack_id
-        {
-            let mut pack_cache = service
-                .inner
-                .pack_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pack_cache.insert((dom, pack_id), fetched.value);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dispatch_surface_with_state(
-    service: &TerranedService,
-    state: &mut TerranedState,
-    surface_hint: SurfaceId,
-    method: &HttpMethod,
-    raw_target: &str,
-    raw_path: &str,
-    raw_query: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-    now: u64,
-    nonce: [u8; 16],
-    preverified_writer: Option<SurfaceWriter>,
-    preverified_domain: Option<Domain>,
-) -> Option<SurfaceDispatch> {
-    let recall_domain = if surface_hint == SurfaceId::Reapi && raw_path != "/reapi/v2/capabilities"
-    {
-        state
-            .surfaces
-            .peek_reapi_target_domain(raw_path, body)
-            .map(|(_, d)| d)
-            .unwrap_or_else(|| state.surfaces.policy(surface_hint).domain.clone())
-    } else {
-        state.surfaces.policy(surface_hint).domain.clone()
-    };
-    let active_recalls = state.active_recalls_for(&recall_domain, &service.inner.config);
-    let reapi_policy = state.surfaces.reapi_policy.clone();
-
-    let mut replay = service
-        .inner
-        .replay
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let TerranedState {
-        surfaces,
-        gateway,
-        global_recalls,
-        verified_wal_cache,
-        hydrated_reapi_domains,
-        ..
-    } = state;
-    let mut auth = SurfaceAuthContext {
-        issuers: &service.inner.config.issuers,
-        replay: &mut replay,
-        active_recalls: &active_recalls,
-        now,
-        nonce,
-        preverified_writer,
-        preverified_domain,
-    };
-    let mut reapi_loader = |target_domain: &Domain, domain_key: &str| {
-        let pack_cache = service
-            .inner
-            .pack_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        hydrate_reapi_domain_from_parts(
-            &gateway.store,
-            global_recalls,
-            verified_wal_cache,
-            hydrated_reapi_domains,
-            &reapi_policy,
-            &pack_cache,
-            &service.inner.config,
-            target_domain,
-            domain_key,
-            now,
-        )
-    };
-    surfaces.try_handle_detailed_with_reapi_loader(
-        method,
-        raw_target,
-        raw_path,
-        raw_query,
-        headers,
-        body,
-        &mut auth,
-        &mut reapi_loader,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,17 +248,7 @@ async fn handle_surface_request(
     let (default_surface_domain, surface_fallback_cc) = {
         let state = service.inner.state.read().await;
         let default_dom = state.surfaces.policy(surface_hint).domain.clone();
-        let target_dom = if surface_hint == SurfaceId::Reapi && raw_path != "/reapi/v2/capabilities"
-        {
-            state
-                .surfaces
-                .peek_reapi_target_domain(raw_path, body)
-                .map(|(_, d)| d)
-                .unwrap_or_else(|| default_dom.clone())
-        } else {
-            default_dom.clone()
-        };
-        let cc = if matches!(target_dom, Domain::Private(_)) {
+        let cc = if matches!(default_dom, Domain::Private(_)) {
             Some(PRIVATE_CACHE_CONTROL)
         } else {
             None
@@ -422,209 +277,31 @@ async fn handle_surface_request(
         (None, None)
     };
 
-    if surface_hint == SurfaceId::Reapi
-        && raw_path != "/reapi/v2/capabilities"
-        && (unix_preverified_writer.is_some() || headers.contains_key(header::AUTHORIZATION))
-    {
-        ensure_reapi_domain_packs_cached(
-            service,
-            method,
-            raw_target,
-            raw_path,
-            headers,
-            body,
-            now,
-            unix_preverified_domain.as_ref(),
-        )
-        .await;
-    }
+    let Ok(nonce) = service.inner.nonces.next_nonce() else {
+        return empty_error_response(Outcome::Unavailable(5), surface_fallback_cc, now);
+    };
 
-    let needs_persist_lock =
-        service.inner.config.writable && is_potentially_mutating(surface_hint, method, raw_path);
+    let dispatch = dispatch_surface_request(
+        service,
+        method,
+        raw_target,
+        raw_path,
+        raw_query,
+        headers,
+        body,
+        None,
+        now,
+        nonce,
+        unix_preverified_writer,
+        unix_preverified_domain,
+    )
+    .await;
 
-    if !needs_persist_lock {
-        let Ok(nonce) = service.inner.nonces.next_nonce() else {
-            return empty_error_response(Outcome::Unavailable(5), surface_fallback_cc, now);
-        };
-        let mut state = service.inner.state.write().await;
-        let dispatch = dispatch_surface_with_state(
-            service,
-            &mut state,
-            surface_hint,
-            method,
-            raw_target,
-            raw_path,
-            raw_query,
-            headers,
-            body,
-            now,
-            nonce,
-            unix_preverified_writer,
-            unix_preverified_domain,
-        );
-        let Some(dispatch) = dispatch else {
-            return empty_error_response(Outcome::Absent, surface_fallback_cc, now);
-        };
-        service.inner.metrics.inc_surface_request(dispatch.surface);
-        return dispatch.response;
-    }
-
-    let _persist_guard = service.inner.persist_mutex.lock().await;
-    let catalog_id = service.inner.config.catalog_id();
-    let mut preverified_writer: Option<SurfaceWriter> = unix_preverified_writer;
-    let mut preverified_domain: Option<Domain> = unix_preverified_domain;
-    let mut uploaded_delta_packs: Vec<(Digest, Vec<u8>)> = Vec::new();
-
-    for attempt in 0..MAX_SURFACE_WAL_RETRIES {
-        let Ok(nonce) = service.inner.nonces.next_nonce() else {
-            return empty_error_response(Outcome::Unavailable(5), surface_fallback_cc, now);
-        };
-
-        let prepared = {
-            let mut state = service.inner.state.write().await;
-            let dispatch = dispatch_surface_with_state(
-                service,
-                &mut state,
-                surface_hint,
-                method,
-                raw_target,
-                raw_path,
-                raw_query,
-                headers,
-                body,
-                now,
-                nonce,
-                preverified_writer.clone(),
-                preverified_domain.clone(),
-            );
-            let Some(dispatch) = dispatch else {
-                return empty_error_response(Outcome::Absent, surface_fallback_cc, now);
-            };
-            if attempt == 0 {
-                service.inner.metrics.inc_surface_request(dispatch.surface);
-            }
-            if !dispatch.state_changed {
-                return dispatch.response;
-            }
-            let surface_domain = dispatch
-                .target_domain
-                .clone()
-                .unwrap_or_else(|| state.surfaces.policy(dispatch.surface).domain.clone());
-            if preverified_writer.is_none() && dispatch.writer.is_some() {
-                preverified_writer = dispatch.writer.clone();
-                preverified_domain = Some(surface_domain.clone());
-            }
-            let Some(ref rollback) = dispatch.rollback else {
-                return persistence_failure_response(dispatch.surface, &surface_domain);
-            };
-            let built = build_surface_wal_effects(
-                &state,
-                &catalog_id,
-                dispatch.surface,
-                &surface_domain,
-                rollback,
-                &uploaded_delta_packs,
-                now,
-                service.inner.nonces.as_ref(),
-            );
-            let Ok(effects) = built else {
-                if let Some(rb) = dispatch.rollback {
-                    state.surfaces.rollback_surface(dispatch.surface, rb);
-                }
-                return persistence_failure_response(dispatch.surface, &surface_domain);
-            };
-            let start_refresh_epoch = state.store_refresh_epoch;
-            (dispatch, surface_domain, effects, start_refresh_epoch)
-        };
-
-        let (dispatch, surface_domain, effects, start_refresh_epoch) = prepared;
-
-        if effects.is_empty() {
-            return dispatch.response;
-        }
-
-        // Perform remote object-store I/O with NO `state` lock held!
-        match persist_effects(&service.inner.store, &effects).await {
-            Ok(()) => {
-                let mut state = service.inner.state.write().await;
-                let mut pack_cache = service
-                    .inner
-                    .pack_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                apply_effects_to_state(&mut state, &mut pack_cache, now, &effects);
-                if dispatch.surface == SurfaceId::Reapi
-                    && let Some(domain_key) = dispatch
-                        .rollback
-                        .as_ref()
-                        .and_then(|rb| rb.reapi_domain_key.as_ref())
-                {
-                    state.hydrated_reapi_domains.insert(domain_key.clone());
-                }
-                if state.store_refresh_epoch != start_refresh_epoch {
-                    hydrate_all_surfaces(&mut state, &pack_cache, &service.inner.config, now);
-                }
-                service.inner.metrics.sync_public_gauges(&state);
-                return dispatch.response;
-            }
-            Err(err) => {
-                for applied in &effects[..err.applied_count] {
-                    if let Effect::PutWalPack { pack, nonce, .. } = applied {
-                        let pair = (*pack, nonce.to_vec());
-                        if !uploaded_delta_packs.contains(&pair) {
-                            uploaded_delta_packs.push(pair);
-                        }
-                    }
-                }
-                {
-                    let mut state = service.inner.state.write().await;
-                    if err.applied_count > 0 {
-                        let mut pack_cache = service
-                            .inner
-                            .pack_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        apply_effects_to_state(
-                            &mut state,
-                            &mut pack_cache,
-                            now,
-                            &effects[..err.applied_count],
-                        );
-                    }
-                    if let Some(rb) = dispatch.rollback {
-                        if state.store_refresh_epoch != start_refresh_epoch {
-                            state
-                                .surfaces
-                                .restore_consumed_uploads(dispatch.surface, rb);
-                            let pack_cache = service
-                                .inner
-                                .pack_cache
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            hydrate_all_surfaces(
-                                &mut state,
-                                &pack_cache,
-                                &service.inner.config,
-                                now,
-                            );
-                        } else {
-                            state.surfaces.rollback_surface(dispatch.surface, rb);
-                        }
-                    }
-                    service.inner.metrics.sync_public_gauges(&state);
-                }
-                if err.outcome == Outcome::Conflict {
-                    let _ = service.refresh_from_store().await;
-                    if attempt + 1 < MAX_SURFACE_WAL_RETRIES {
-                        continue;
-                    }
-                }
-                return persistence_failure_response(dispatch.surface, &surface_domain);
-            }
-        }
-    }
-
-    empty_error_response(Outcome::Unavailable(5), surface_fallback_cc, now)
+    let Some(dispatch) = dispatch else {
+        return empty_error_response(Outcome::Absent, surface_fallback_cc, now);
+    };
+    service.inner.metrics.inc_surface_request(dispatch.surface);
+    dispatch.response
 }
 
 /// Bounded background queue capacity for asynchronous `ns = "access"` LRU touch
@@ -651,9 +328,11 @@ async fn persist_touch_batch(
     let Some(bundle) = service.inner.config.access_touch_bundle.as_ref() else {
         return;
     };
+    let writer = writer_id_for_token(&bundle.token, b"access-touch");
     let catalog_id = service.inner.config.catalog_id();
+    let lock = service.persist_lock(domain, &writer);
     for attempt in 0..2 {
-        let _persist_guard = service.inner.persist_mutex.lock().await;
+        let _persist_guard = lock.lock().await;
         let effect_opt = {
             let state = service.inner.state.read().await;
             build_access_touch_effect(&state, &catalog_id, domain, bundle, touches, now)
@@ -670,13 +349,30 @@ async fn persist_touch_batch(
                     .pack_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                apply_effects_to_state(&mut state, &mut pack_cache, now, &effects);
+                let mut object_index = service
+                    .inner
+                    .object_index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                apply_effects_to_state(
+                    &mut state,
+                    &mut pack_cache,
+                    &mut object_index,
+                    now,
+                    &effects,
+                );
                 service.inner.metrics.sync_public_gauges(&state);
                 return;
             }
             Err(err) if err.outcome == Outcome::Conflict && attempt == 0 => {
                 drop(_persist_guard);
-                let _ = service.refresh_from_store().await;
+                service.inner.metrics.inc_wal_publish_retry();
+                if let Err(refresh_err) = service.refresh_from_store().await {
+                    tracing::warn!(
+                        error = %refresh_err,
+                        "store refresh after access-touch WAL conflict failed"
+                    );
+                }
             }
             Err(err) => {
                 tracing::warn!(
@@ -749,7 +445,7 @@ fn ensure_touch_worker(service: &TerranedService) -> Option<mpsc::Sender<AccessT
     Some(tx)
 }
 
-async fn flush_access_touches(service: &TerranedService) {
+pub(super) async fn flush_access_touches(service: &TerranedService) {
     let maybe_tx = {
         let slot = service
             .inner
@@ -803,18 +499,88 @@ fn enqueue_access_touches_if_configured(
         }
         _ => return,
     };
-    if let Some(tx) = ensure_touch_worker(service) {
-        let _ = tx.try_send(AccessTouchCommand::Record {
-            domain: domain.clone(),
-            touches,
-            now,
-        });
+    if let Some(tx) = ensure_touch_worker(service)
+        && tx
+            .try_send(AccessTouchCommand::Record {
+                domain: domain.clone(),
+                touches,
+                now,
+            })
+            .is_err()
+    {
+        service.inner.metrics.inc_access_touches_dropped();
     }
+}
+
+/// Cryptographically pre-checks a `/v1/private/<name>/...` request against
+/// `global_recalls` and `replay` without mutating `replay`, returning `true`
+/// only when the caller holds a valid, authorized token for `route`.
+fn preverify_v1_private_auth(
+    service: &TerranedService,
+    global_recalls: &terrane_catalog::RecallSet,
+    now: u64,
+    wire_req: &GatewayRequest,
+    route: &Route,
+) -> bool {
+    let Some(needed) = route.required() else {
+        return false;
+    };
+    let Some(token) = wire_req.token.as_ref() else {
+        return false;
+    };
+    let Some(proof) = wire_req.proof.as_ref() else {
+        return false;
+    };
+    if !service
+        .inner
+        .replay
+        .accepts(now, proof.timestamp, &proof.nonce)
+    {
+        return false;
+    }
+    if !well_formed(token) {
+        return false;
+    }
+    let Ok(encoded) = encode_token(token) else {
+        return false;
+    };
+    if !within_limits(token, encoded.len()) {
+        return false;
+    }
+    let envelope = wire_req.envelope(proof);
+    let scheme = WireScheme::new(verify_ed25519_strict, &envelope);
+    if !authorize(
+        &scheme,
+        &service.inner.config.issuers,
+        now,
+        token,
+        &needed,
+        &proof.signature,
+    ) {
+        return false;
+    }
+    let Ok(tok_id) = token.id() else {
+        return false;
+    };
+    !global_recalls.is_token_revoked(tok_id)
 }
 
 async fn handle_raw_http(
     State(service): State<TerranedService>,
     OriginalUri(uri): OriginalUri,
+    request: AxumRequest,
+) -> Response<Body> {
+    let resp = handle_raw_http_inner(&service, uri, request).await;
+    service
+        .inner
+        .metrics
+        .record_http_status(resp.status().as_u16());
+    resp
+}
+
+async fn handle_raw_http_inner(
+    service: &TerranedService,
+    uri: axum::http::Uri,
     request: AxumRequest,
 ) -> Response<Body> {
     let now = service.inner.clock.realtime_secs();
@@ -831,11 +597,16 @@ async fn handle_raw_http(
     let raw_query = std::str::from_utf8(raw_query_bytes).unwrap_or("");
 
     // Operational endpoints live strictly outside `/v1/` and read lock-free atomics.
-    if raw_path == "/healthz" {
-        return handle_healthz(&service, &method);
-    }
-    if raw_path == "/metrics" {
-        return handle_metrics(&service, &method);
+    if service.inner.config.serve_admin_on_main {
+        if raw_path == "/healthz" {
+            return handle_healthz(service, &method);
+        }
+        if raw_path == "/readyz" {
+            return handle_readyz(service, &method);
+        }
+        if raw_path == "/metrics" {
+            return handle_metrics(service, &method);
+        }
     }
 
     let is_v1_path = raw_path.starts_with("/v1/") || raw_path == "/v1";
@@ -847,9 +618,8 @@ async fn handle_raw_http(
         None
     };
 
-    // Reject unauthenticated GETs on `/v1/` (other than unauthenticated
-    // `GET /v1/store`) before reading any request body so malformed or
-    // missing credentials cannot probe body-size handling.
+    // Reject unauthenticated GETs on `/v1/` (other than `GET /v1/store`) before
+    // reading any request body.
     if is_v1_path && method == HttpMethod::GET && raw_path != "/v1/store" {
         let has_valid_auth = headers
             .get(header::AUTHORIZATION)
@@ -861,17 +631,15 @@ async fn handle_raw_http(
             .is_some();
         if !has_valid_auth || !has_valid_proof {
             service.inner.metrics.inc_gateway_request();
+            service.inner.metrics.inc_auth_rejection();
             return empty_error_response(Outcome::Absent, fallback_cc, now);
         }
     }
 
-    // Enforce `max_pack` inside the handler so oversized `/v1/private/*` and
-    // private-surface requests always receive a CBOR 413 with
-    // `Cache-Control: private, no-store`.
-    let limited = Limited::new(request.into_body(), service.inner.config.max_pack);
-    let body = match limited.collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => {
+    let body_limit = route_body_limit(&method, raw_path, service.inner.config.max_pack);
+    let body = match read_body_bounded(request.into_body(), body_limit).await {
+        Ok(collected) => collected,
+        Err(BodyReadError::TooLarge) => {
             if is_v1_path {
                 service.inner.metrics.inc_gateway_request();
                 return empty_error_response(Outcome::TooLarge, fallback_cc, now);
@@ -888,12 +656,18 @@ async fn handle_raw_http(
             };
             return empty_error_response(Outcome::TooLarge, surface_cc, now);
         }
+        Err(BodyReadError::TimeoutOrIo) => {
+            if is_v1_path {
+                service.inner.metrics.inc_gateway_request();
+            }
+            return empty_error_response(Outcome::Invalid, fallback_cc, now);
+        }
     };
 
-    // Dispatch non-/v1 routes to mounted protocol surfaces first.
+    // Dispatch non-/v1 routes to mounted protocol surfaces.
     if !is_v1_path {
         return handle_surface_request(
-            &service,
+            service,
             &method,
             &raw_target,
             raw_path,
@@ -918,10 +692,6 @@ async fn handle_raw_http(
         .and_then(cache_control_header)
         .or(fallback_cc);
 
-    // Only catalog read routes accept `Terrane-Selector`; validate it strictly
-    // after authentication and before key lookup / replay recording so
-    // unauthenticated callers never see 400 and authenticated callers never
-    // observe a 404-vs-400 existence oracle or burn a nonce on malformed input.
     let is_catalog_route = matches!(
         &parsed_route,
         Some(Route::CatalogGet { .. } | Route::CatalogScan { .. } | Route::CatalogManifest { .. })
@@ -966,57 +736,86 @@ async fn handle_raw_http(
         return empty_error_response(Outcome::Unavailable(5), cache_control, now);
     };
 
+    // Lazy-load previously unseen private domains after cryptographic pre-check
+    // (zero `list_prefix("")`, zero unauthenticated S3 oracle).
+    if let Some(route) = &parsed_route
+        && let Some(req_scope) = route.required()
+        && matches!(req_scope.domain, Domain::Private(_))
+    {
+        let (needs_load, global_recalls) = {
+            let state = service.inner.state.read().await;
+            let unseen = !state.known_domains.contains(&req_scope.domain)
+                && state.gateway.store.get_shelf(&req_scope.domain).is_none();
+            (unseen, state.global_recalls.clone())
+        };
+        if needs_load
+            && preverify_v1_private_auth(service, &global_recalls, now, &wire_req, route)
+            && let Err(err) = service.ensure_domain_loaded(&req_scope.domain).await
+        {
+            tracing::warn!(error = %err, "lazy load of private /v1 domain failed");
+        }
+    }
+
     let is_access_read = matches!(
         &parsed_route,
         Some(Route::CatalogGet { ns, .. } | Route::CatalogScan { ns, .. })
             if ns.as_slice() == ACCESS_NAMESPACE
     );
 
-    let is_mutating_route = matches!(
-        parsed_route,
-        Some(
-            Route::PackPut(_, _)
-                | Route::WalAppend(_, _)
-                | Route::WalPackPut(_, _, _)
-                | Route::Endorse(_)
-                | Route::Recall(_)
-                | Route::GlobalRecall
-        )
-    );
-    let _persist_guard = if is_mutating_route {
-        Some(service.inner.persist_mutex.lock().await)
-    } else {
-        None
+    let persist_lock_key: Option<(Domain, Vec<u8>)> = match &parsed_route {
+        Some(Route::PackPut(d, _)) => Some((d.clone(), b"_pack".to_vec())),
+        Some(Route::WalAppend(d, w) | Route::WalPackPut(d, w, _)) => Some((d.clone(), w.clone())),
+        Some(Route::Endorse(d) | Route::Recall(d)) => Some((d.clone(), b"_prov".to_vec())),
+        Some(Route::GlobalRecall) => Some((Domain::Public, b"_global_recall".to_vec())),
+        _ => None,
+    };
+    let is_mutating_route = persist_lock_key.is_some();
+
+    // For `Route::WalAppend`, lazily warm `ObjectIndex` for any `Commit`/`Node`/
+    // `Manifest` objects referenced by the incoming segment via ranged pack reads
+    // before entering pure `serve_wal_append` closure checks!
+    if let Some(Route::WalAppend(domain, _)) = &parsed_route
+        && let Ok(seg) = WalSegment::decode(&wire_req.body)
+    {
+        service.warm_object_index_for_wal_append(domain, &seg).await;
+    }
+
+    let persist_arc = persist_lock_key
+        .as_ref()
+        .map(|(dom, writer)| service.persist_lock(dom, writer));
+    let _persist_guard = match persist_arc.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
     };
 
     let catalog_id = service.inner.config.catalog_id();
 
     // Phase 1: run pure gateway logic under a shared `state.read().await` lock
-    // (dropping the lock BEFORE issuing any remote store I/O!).
+    // with the 64-shard `ShardedReplayCache` (zero write lock, zero global replay mutex!).
     let (response, effects, mut pack_location) = if is_mutating_route {
         let state = service.inner.state.read().await;
-        let mut replay = service
-            .inner
-            .replay
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let adapter = WireAdapter {
             config: &service.inner.config,
             catalog_id: &catalog_id,
             global_recalls: &state.global_recalls,
-            index: &state.index,
+            object_index: &service.inner.object_index,
+            live_object_ids: &state.live_object_ids,
             codec: HardenedZstdCodec::default(),
             nonce,
             now,
         };
-        let (response, effects) = handle_with_external_replay(
+        let mut replay_ref = &service.inner.replay;
+        let (response, effects) = handle_with_replay_tracker(
             &adapter,
             &state.gateway.store,
             state.gateway.backing.as_ref(),
-            &mut replay,
+            &mut replay_ref,
             now,
             &wire_req,
         );
+        if response.outcome == Outcome::Absent {
+            service.inner.metrics.inc_auth_rejection();
+        }
         (response, effects, None)
     } else {
         match &parsed_route {
@@ -1030,18 +829,14 @@ async fn handle_raw_http(
                 None,
             ),
             Some(route) => {
-                let replay_ok = match wire_req.proof.as_ref() {
-                    Some(proof) => {
-                        let replay = service
-                            .inner
-                            .replay
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        replay.accepts(now, proof.timestamp, &proof.nonce)
-                    }
-                    None => false,
-                };
+                let replay_ok = wire_req.proof.as_ref().is_some_and(|proof| {
+                    service
+                        .inner
+                        .replay
+                        .accepts(now, proof.timestamp, &proof.nonce)
+                });
                 if !replay_ok {
+                    service.inner.metrics.inc_replay_rejection();
                     (GatewayResponse::absent(), Vec::new(), None)
                 } else {
                     let auth_result = {
@@ -1050,7 +845,8 @@ async fn handle_raw_http(
                             config: &service.inner.config,
                             catalog_id: &catalog_id,
                             global_recalls: &state.global_recalls,
-                            index: &state.index,
+                            object_index: &service.inner.object_index,
+                            live_object_ids: &state.live_object_ids,
                             codec: HardenedZstdCodec::default(),
                             nonce,
                             now,
@@ -1065,7 +861,10 @@ async fn handle_raw_http(
                         )
                     };
                     match auth_result {
-                        None => (GatewayResponse::absent(), Vec::new(), None),
+                        None => {
+                            service.inner.metrics.inc_auth_rejection();
+                            (GatewayResponse::absent(), Vec::new(), None)
+                        }
                         Some((_token, _proof)) if is_catalog_route && selector_malformed => (
                             GatewayResponse {
                                 outcome: Outcome::Invalid,
@@ -1076,7 +875,7 @@ async fn handle_raw_http(
                         ),
                         Some((token, proof)) => {
                             if is_access_read {
-                                flush_access_touches(&service).await;
+                                flush_access_touches(service).await;
                             }
                             let (response, loc) = {
                                 let state = service.inner.state.read().await;
@@ -1084,7 +883,8 @@ async fn handle_raw_http(
                                     config: &service.inner.config,
                                     catalog_id: &catalog_id,
                                     global_recalls: &state.global_recalls,
-                                    index: &state.index,
+                                    object_index: &service.inner.object_index,
+                                    live_object_ids: &state.live_object_ids,
                                     codec: HardenedZstdCodec::default(),
                                     nonce,
                                     now,
@@ -1108,22 +908,14 @@ async fn handle_raw_http(
                                 };
                                 (resp, loc)
                             };
-                            let accepted = {
-                                let mut replay = service
-                                    .inner
-                                    .replay
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if replay.accepts(now, proof.timestamp, &proof.nonce) {
-                                    let _ = replay.record(now, proof.timestamp, proof.nonce);
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            if accepted {
+                            if service.inner.replay.accept_and_record(
+                                now,
+                                proof.timestamp,
+                                proof.nonce,
+                            ) {
                                 (response, Vec::new(), loc)
                             } else {
+                                service.inner.metrics.inc_replay_rejection();
                                 (GatewayResponse::absent(), Vec::new(), None)
                             }
                         }
@@ -1143,37 +935,23 @@ async fn handle_raw_http(
                     .pack_cache
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                apply_effects_to_state(&mut state, &mut pack_cache, now, &effects);
-                let mut dirty = DirtySurfaces::default();
-                for effect in &effects {
-                    match effect {
-                        Effect::PutWal {
-                            domain, segment, ..
-                        } => {
-                            for entry in &segment.entries {
-                                dirty.namespaces.insert((domain.clone(), entry.ns.clone()));
-                            }
-                        }
-                        Effect::PutEndorsement { domain, .. }
-                        | Effect::PutRecall { domain, .. } => {
-                            dirty.domains_all.insert(domain.clone());
-                        }
-                        Effect::PutGlobalRecall { .. } => {
-                            dirty.all = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if !dirty.is_empty() {
-                    hydrate_dirty_surfaces(
-                        &mut state,
-                        &pack_cache,
-                        &service.inner.config,
-                        now,
-                        &dirty,
-                    );
-                }
+                let mut object_index = service
+                    .inner
+                    .object_index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                apply_effects_to_state(
+                    &mut state,
+                    &mut pack_cache,
+                    &mut object_index,
+                    now,
+                    &effects,
+                );
                 service.inner.metrics.sync_public_gauges(&state);
+                service
+                    .inner
+                    .metrics
+                    .set_pack_cache_bytes(pack_cache.total_bytes());
                 if let GatewayBody::Pack { domain, id, .. } = &response.body {
                     pack_location = state.any_pack_location(domain, id);
                 }
@@ -1186,29 +964,42 @@ async fn handle_raw_http(
                         .pack_cache
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut object_index = service
+                        .inner
+                        .object_index
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     apply_effects_to_state(
                         &mut state,
                         &mut pack_cache,
+                        &mut object_index,
                         now,
                         &effects[..err.applied_count],
                     );
                     service.inner.metrics.sync_public_gauges(&state);
+                    service
+                        .inner
+                        .metrics
+                        .set_pack_cache_bytes(pack_cache.total_bytes());
                 }
                 if err.outcome == Outcome::Conflict {
-                    let _ = service.refresh_from_store().await;
+                    service.inner.metrics.inc_wal_publish_retry();
+                    if let Err(refresh_err) = service.refresh_from_store().await {
+                        tracing::warn!(
+                            error = %refresh_err,
+                            "store refresh after /v1 write CAS conflict failed"
+                        );
+                    }
                 }
                 return empty_error_response(err.outcome, cache_control, now);
             }
         }
     }
 
-    // Queue authenticated `ns = "access"` LRU touch entries asynchronously off
-    // the synchronous HTTP read critical path.
     if response.outcome == Outcome::Ok {
-        enqueue_access_touches_if_configured(&service, parsed_route.as_ref(), &response.body, now);
+        enqueue_access_touches_if_configured(service, parsed_route.as_ref(), &response.body, now);
     }
 
-    // Fail closed if presign was requested without configured SigV4 signing credentials.
     if let GatewayBody::Links(links) = &response.body
         && (service.inner.config.sigv4.is_none()
             || links
@@ -1223,12 +1014,12 @@ async fn handle_raw_http(
         return empty_error_response(Outcome::Unavailable(5), cache_control, now);
     }
 
-    // Materialize response bytes (including pack byte-range headers and 416 on
-    // out-of-bounds or unsupported open-ended/suffix/multi-range `Range` headers),
-    // serving pack payloads from the bounded LRU cache or `ObjectStore::get_range`.
+    // Materialize response (streaming pack GETs and byte-range responses directly
+    // from `ObjectStore::get_stream` / `get_range_stream` on LRU miss!).
     let mut content_range: Option<String> = None;
+    let mut content_length: Option<u64> = None;
     let mut accept_ranges = false;
-    let (status_code, body_bytes, content_type): (u16, Bytes, &'static str) = match &response.body {
+    let (status_code, resp_body, content_type): (u16, Body, &'static str) = match &response.body {
         GatewayBody::Pack { domain, id, range } => {
             if let Some((store_key, total)) = pack_location {
                 accept_ranges = true;
@@ -1236,7 +1027,7 @@ async fn handle_raw_http(
                     content_range = Some(format!("bytes */{total}"));
                     (
                         StatusCode::RANGE_NOT_SATISFIABLE.as_u16(),
-                        Bytes::new(),
+                        Body::empty(),
                         "application/octet-stream",
                     )
                 } else {
@@ -1246,7 +1037,7 @@ async fn handle_raw_http(
                                 content_range = Some(format!("bytes */{total}"));
                                 (
                                     StatusCode::RANGE_NOT_SATISFIABLE.as_u16(),
-                                    Bytes::new(),
+                                    Body::empty(),
                                     "application/octet-stream",
                                 )
                             } else {
@@ -1261,41 +1052,55 @@ async fn handle_raw_http(
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                                     cache.get(&(domain.clone(), *id))
                                 };
-                                let slice_opt = if let Some(pack_bytes) = cached {
+                                if let Some(pack_bytes) = cached {
+                                    service.inner.metrics.inc_pack_cache_hit();
                                     let start =
                                         usize::try_from(r.offset).unwrap_or(pack_bytes.len());
                                     let len = usize::try_from(clamped_len).unwrap_or(0);
                                     let end_excl = start.saturating_add(len).min(pack_bytes.len());
-                                    Some(pack_bytes.slice(start..end_excl))
-                                } else {
-                                    service
-                                        .inner
-                                        .store
-                                        .backend()
-                                        .get_range(&store_key, r.offset, clamped_len)
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                };
-                                if let Some(slice) = slice_opt {
+                                    let slice = pack_bytes.slice(start..end_excl);
                                     content_range =
                                         Some(format!("bytes {}-{end_incl}/{total}", r.offset));
+                                    content_length = Some(slice.len() as u64);
                                     (
                                         StatusCode::PARTIAL_CONTENT.as_u16(),
-                                        slice,
+                                        Body::from(slice),
                                         "application/octet-stream",
                                     )
                                 } else {
-                                    let absent_body = Outcome::Absent
-                                        .encode_body()
-                                        .ok()
-                                        .flatten()
-                                        .unwrap_or_default();
-                                    (
-                                        Outcome::Absent.status(),
-                                        Bytes::from(absent_body),
-                                        "application/cbor",
-                                    )
+                                    service.inner.metrics.inc_pack_cache_miss();
+                                    match service
+                                        .inner
+                                        .store
+                                        .backend()
+                                        .get_range_stream(&store_key, r.offset, clamped_len)
+                                        .await
+                                    {
+                                        Ok(Some(stream)) => {
+                                            content_range = Some(format!(
+                                                "bytes {}-{end_incl}/{total}",
+                                                r.offset
+                                            ));
+                                            content_length = Some(clamped_len);
+                                            (
+                                                StatusCode::PARTIAL_CONTENT.as_u16(),
+                                                Body::from_stream(stream),
+                                                "application/octet-stream",
+                                            )
+                                        }
+                                        _ => {
+                                            let absent_body = Outcome::Absent
+                                                .encode_body()
+                                                .ok()
+                                                .flatten()
+                                                .unwrap_or_default();
+                                            (
+                                                Outcome::Absent.status(),
+                                                Body::from(absent_body),
+                                                "application/cbor",
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1308,38 +1113,63 @@ async fn handle_raw_http(
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 cache.get(&(domain.clone(), *id))
                             };
-                            let full_opt = if let Some(pack_bytes) = cached {
-                                Some(pack_bytes)
-                            } else if let Ok(Some(fetched)) =
-                                service.inner.store.backend().get(&store_key).await
-                            {
-                                let mut cache = service
-                                    .inner
-                                    .pack_cache
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                cache.insert((domain.clone(), *id), fetched.value.clone());
-                                Some(fetched.value)
-                            } else {
-                                None
-                            };
-                            if let Some(pack_bytes) = full_opt {
+                            if let Some(pack_bytes) = cached {
+                                service.inner.metrics.inc_pack_cache_hit();
+                                content_length = Some(pack_bytes.len() as u64);
                                 (
                                     response.outcome.status(),
-                                    pack_bytes,
+                                    Body::from(pack_bytes),
                                     "application/octet-stream",
                                 )
                             } else {
-                                let absent_body = Outcome::Absent
-                                    .encode_body()
-                                    .ok()
-                                    .flatten()
-                                    .unwrap_or_default();
-                                (
-                                    Outcome::Absent.status(),
-                                    Bytes::from(absent_body),
-                                    "application/cbor",
-                                )
+                                service.inner.metrics.inc_pack_cache_miss();
+                                let cache_threshold =
+                                    (service.inner.config.pack_cache_bytes / 4) as u64;
+                                if total <= cache_threshold
+                                    && let Ok(Some(fetched)) =
+                                        service.inner.store.backend().get(&store_key).await
+                                {
+                                    let mut cache = service
+                                        .inner
+                                        .pack_cache
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    cache.insert((domain.clone(), *id), fetched.value.clone());
+                                    service
+                                        .inner
+                                        .metrics
+                                        .set_pack_cache_bytes(cache.total_bytes());
+                                    content_length = Some(fetched.value.len() as u64);
+                                    (
+                                        response.outcome.status(),
+                                        Body::from(fetched.value),
+                                        "application/octet-stream",
+                                    )
+                                } else {
+                                    match service.inner.store.backend().get_stream(&store_key).await
+                                    {
+                                        Ok(Some((head, stream))) => {
+                                            content_length = Some(head.size);
+                                            (
+                                                response.outcome.status(),
+                                                Body::from_stream(stream),
+                                                "application/octet-stream",
+                                            )
+                                        }
+                                        _ => {
+                                            let absent_body = Outcome::Absent
+                                                .encode_body()
+                                                .ok()
+                                                .flatten()
+                                                .unwrap_or_default();
+                                            (
+                                                Outcome::Absent.status(),
+                                                Body::from(absent_body),
+                                                "application/cbor",
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1352,7 +1182,7 @@ async fn handle_raw_http(
                     .unwrap_or_default();
                 (
                     Outcome::Absent.status(),
-                    Bytes::from(absent_body),
+                    Body::from(absent_body),
                     "application/cbor",
                 )
             }
@@ -1361,7 +1191,7 @@ async fn handle_raw_http(
             let encoded = response.encode_bytes().ok().flatten().unwrap_or_default();
             (
                 response.outcome.status(),
-                Bytes::from(encoded),
+                Body::from(encoded),
                 "application/octet-stream",
             )
         }
@@ -1369,7 +1199,7 @@ async fn handle_raw_http(
             let encoded = response.encode_bytes().ok().flatten().unwrap_or_default();
             (
                 response.outcome.status(),
-                Bytes::from(encoded),
+                Body::from(encoded),
                 "application/cbor",
             )
         }
@@ -1385,6 +1215,11 @@ async fn handle_raw_http(
     }
     if accept_ranges {
         builder = builder.header(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    }
+    if let Some(cl) = content_length
+        && let Ok(val) = HeaderValue::from_str(&cl.to_string())
+    {
+        builder = builder.header(header::CONTENT_LENGTH, val);
     }
     if let Some(cr) = content_range
         && let Ok(val) = HeaderValue::from_str(&cr)
@@ -1408,7 +1243,7 @@ async fn handle_raw_http(
     }
 
     builder
-        .body(Body::from(body_bytes))
+        .body(resp_body)
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
@@ -1481,8 +1316,9 @@ mod tests {
 
         use axum::http::Request;
         use ed25519_dalek::SigningKey;
-        use terrane_authz::{Grant, Pattern, RootBlock, TokenBundle, issue_token_ed25519};
+        use terrane_authz::{Grant, Pattern, RootBlock, TokenBundle, Verb, issue_token_ed25519};
         use terrane_config::{Exposure, ReaderMode, SurfaceKind, WriterMode};
+        use terrane_core::base::Kind;
         use terrane_format::records::StoreRecord;
         use terrane_store::clock::{CounterNonceSource, ManualClock};
         use terrane_surfaces::reapi::{DigestAlg, digest_of};
@@ -1557,9 +1393,6 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("new svc: {e}"));
 
-        // Seed a pack in the backing store + shelf for `private/tenant-secret`
-        // while keeping `pack_cache` empty and `hydrated_reapi_domains` empty,
-        // so we can ALSO verify no pre-auth S3/store pack-cache warmup happens!
         let (priv_pack_id, priv_pack_bytes) =
             build_single_object_pack(Kind::Chunk, b"private-oracle-probe".to_vec())
                 .unwrap_or_else(|| panic!("pack"));
@@ -1596,8 +1429,7 @@ mod tests {
         let blob = b"unix-peer-public-blob".to_vec();
         let proto_d = ProtoDigest::from_blob(&digest_of(DigestAlg::Sha256, &blob));
 
-        // 1. Local host-UID Unix peer (no Authorization header) succeeds on the
-        //    configured default `public` domain.
+        // 1. Local host-UID Unix peer (no Authorization header) succeeds on public domain.
         let mut pub_req = Request::builder()
             .method(HttpMethod::POST)
             .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs")
@@ -1715,5 +1547,442 @@ mod tests {
             !warmed,
             "unauthorized private REAPI probe must NOT trigger backing-store pack_cache warmup"
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_surface_and_wire_reads_never_acquire_state_write_lock() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use axum::http::{Method, Request};
+        use ed25519_dalek::SigningKey;
+        use http_body_util::BodyExt as _;
+        use terrane_authz::{Grant, Pattern, RootBlock, TokenBundle, Verb, issue_token_ed25519};
+        use terrane_config::{Exposure, ReaderMode, SurfaceKind, WriterMode};
+        use terrane_core::base::Kind;
+        use terrane_core::ident::sha256_hash;
+        use terrane_format::records::StoreRecord;
+        use terrane_nar::base32;
+        use terrane_nar::nar::{self, Lit};
+        use terrane_store::clock::{CounterNonceSource, ManualClock};
+        use terrane_surfaces::oci::OciNames;
+        use terrane_surfaces::reapi::{DigestAlg, digest_of as reapi_digest_of};
+        use terrane_surfaces::reapi_proto::{
+            BatchReadBlobsRequest, BatchUpdateBlobsRequest, BatchUpdateBlobsRequestEntry,
+            COMPRESSOR_IDENTITY, DIGEST_FUNCTION_SHA256, FindMissingBlobsRequest, ProtoDigest,
+        };
+        use tower::ServiceExt as _;
+
+        use crate::service::{TerranedConfig, build_single_object_pack};
+        use crate::surfaces::{SurfaceId, encode_grpc_frame};
+
+        let now = 1_700_020_000u64;
+        let issuer_key = SigningKey::from_bytes(&[0x31; 32]);
+        let holder_key = SigningKey::from_bytes(&[0x32; 32]);
+        let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
+        let pat = Pattern::parse(b"**").unwrap_or_else(|| panic!("pat"));
+        let token = issue_token_ed25519(
+            &issuer_key,
+            RootBlock {
+                subject: b"conc-read-test".to_vec(),
+                grants: vec![Grant {
+                    domain: Domain::Public,
+                    pattern: pat,
+                    verbs: vec![Verb::Read, Verb::Commit],
+                }],
+                expiry: now + 3600,
+                holder: holder_key.verifying_key().to_bytes().to_vec(),
+                claims: vec![(b"writer_id".to_vec(), b"conc-w".to_vec())],
+            },
+        )
+        .unwrap_or_else(|e| panic!("token: {e}"));
+        let bundle = TokenBundle {
+            token: token.clone(),
+            secret_key: holder_key.to_bytes().to_vec(),
+        };
+
+        let store_bytes = StoreRecord::new([0x33; 16])
+            .encode()
+            .unwrap_or_else(|e| panic!("store: {e}"));
+        let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
+        cfg.exposures = [
+            (SurfaceKind::Nix, "heads/surface/nix"),
+            (SurfaceKind::Reapi, "heads/surface/reapi"),
+            (SurfaceKind::Oci, "heads/surface/oci"),
+            (SurfaceKind::Actions, "heads/surface/actions"),
+        ]
+        .into_iter()
+        .map(|(surface, view)| Exposure {
+            view: view.to_owned(),
+            surface,
+            endpoint: "127.0.0.1:0".to_owned(),
+            reader: ReaderMode::Following,
+            writer: Some(WriterMode::OnFsync),
+            token_file: "/dev/null".to_owned(),
+            retention: None,
+            domain: Domain::Public,
+            selector: None,
+            freshness: None,
+            quota_bytes: None,
+        })
+        .collect();
+        for s in SurfaceId::ALL {
+            cfg.exposure_bundles.insert(s, bundle.clone());
+        }
+
+        let svc = TerranedService::new(
+            cfg,
+            Arc::new(ManualClock::new(now, now)),
+            Arc::new(CounterNonceSource::new([0x34; 8], 1)),
+        )
+        .unwrap_or_else(|e| panic!("svc: {e}"));
+        let app = build_router(svc.clone());
+
+        let sign = |method: Method,
+                    uri: &str,
+                    ref_path: Option<&str>,
+                    verb: Verb,
+                    ct: Option<&str>,
+                    body: Vec<u8>,
+                    nonce_b: u8| {
+            use terrane_authz::{
+                AUTHORIZATION_HEADER, AuthzRequest, Envelope, PROOF_HEADER, Proof,
+                encode_authorization_header, sign_proof_ed25519,
+            };
+            let auth = encode_authorization_header(&token).unwrap_or_else(|e| panic!("auth: {e}"));
+            let stub = Proof {
+                timestamp: now,
+                nonce: vec![nonce_b; 16],
+                signature: Vec::new(),
+            };
+            let env = Envelope::of(method.as_str().as_bytes(), uri.as_bytes(), &body, &stub);
+            let req_auth = AuthzRequest {
+                domain: Domain::Public,
+                ref_name: ref_path.map(|rp| rp.split('/').map(|s| s.as_bytes().to_vec()).collect()),
+                verb,
+            };
+            let proof = sign_proof_ed25519(&token, &holder_key, &req_auth, &env)
+                .unwrap_or_else(|e| panic!("proof: {e}"));
+            let proof_hdr = proof
+                .encode_header()
+                .unwrap_or_else(|e| panic!("proof hdr: {e}"));
+            let mut b = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(AUTHORIZATION_HEADER, auth)
+                .header(PROOF_HEADER, proof_hdr);
+            if let Some(c) = ct {
+                b = b.header(header::CONTENT_TYPE, c);
+            }
+            b.body(Body::from(body))
+                .unwrap_or_else(|e| panic!("req: {e}"))
+        };
+
+        // Seed 1 pack + 1 object per protocol surface.
+        let (pack_id, pack_bytes) =
+            build_single_object_pack(Kind::Chunk, b"wire-pack-chunk".to_vec())
+                .unwrap_or_else(|| panic!("pack"));
+        let pack_hex = terrane_core::ident::format_digest(&pack_id);
+        let resp = app
+            .clone()
+            .oneshot(sign(
+                Method::PUT,
+                &format!("/v1/public/packs/{pack_hex}"),
+                None,
+                Verb::Commit,
+                Some("application/vnd.terrane.pack"),
+                pack_bytes,
+                1,
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("put pack: {e}"));
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let lit = Lit::File {
+            executable: false,
+            contents: b"concurrent-nix-payload".to_vec(),
+        };
+        let raw_nar = nar::encode(&lit);
+        let nar_hash =
+            String::from_utf8(base32::encode(&sha256_hash(&raw_nar))).unwrap_or_default();
+        let zst_nar =
+            zstd::stream::encode_all(raw_nar.as_slice(), 3).unwrap_or_else(|e| panic!("zstd: {e}"));
+        let zst_hash =
+            String::from_utf8(base32::encode(&sha256_hash(&zst_nar))).unwrap_or_default();
+        let store_hash = "9rjj86a15146cq1d3qy068lml7n7ykzm";
+        let narinfo = format!(
+            "StorePath: /nix/store/{store_hash}-conc-1.0\n\
+             URL: nar/{zst_hash}.nar.zst\n\
+             Compression: zstd\n\
+             FileHash: sha256:{zst_hash}\n\
+             FileSize: {}\n\
+             NarHash: sha256:{nar_hash}\n\
+             NarSize: {}\n\
+             References:\n",
+            zst_nar.len(),
+            raw_nar.len(),
+        );
+        let resp = app
+            .clone()
+            .oneshot(sign(
+                Method::PUT,
+                &format!("/nar/{zst_hash}.nar.zst"),
+                Some("heads/surface/nix"),
+                Verb::Commit,
+                None,
+                zst_nar,
+                2,
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("put nar: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = app
+            .clone()
+            .oneshot(sign(
+                Method::PUT,
+                &format!("/{store_hash}.narinfo"),
+                Some("heads/surface/nix"),
+                Verb::Commit,
+                None,
+                narinfo.into_bytes(),
+                3,
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("put narinfo: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let reapi_blob = b"concurrent-reapi-blob".to_vec();
+        let reapi_d = ProtoDigest::from_blob(&reapi_digest_of(DigestAlg::Sha256, &reapi_blob));
+        let resp = app
+            .clone()
+            .oneshot(sign(
+                Method::POST,
+                "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+                Some("heads/surface/reapi"),
+                Verb::Commit,
+                Some("application/grpc"),
+                encode_grpc_frame(&BatchUpdateBlobsRequest {
+                    instance_name: String::new(),
+                    requests: vec![BatchUpdateBlobsRequestEntry {
+                        digest: Some(reapi_d.clone()),
+                        data: reapi_blob,
+                        compressor: COMPRESSOR_IDENTITY,
+                    }],
+                    digest_function: DIGEST_FUNCTION_SHA256,
+                }),
+                4,
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("reapi put: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let oci_blob = b"concurrent-oci-blob".to_vec();
+        let oci_digest = String::from_utf8(OciNames::digest_of(&oci_blob)).unwrap_or_default();
+        let resp = app
+            .clone()
+            .oneshot(sign(
+                Method::POST,
+                &format!("/v2/org/conc/blobs/uploads/?digest={oci_digest}"),
+                Some("heads/surface/oci"),
+                Verb::Commit,
+                Some("application/octet-stream"),
+                oci_blob,
+                5,
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("oci put: {e}"));
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let actions_ver = "1111111111111111111111111111111111111111111111111111111111111111";
+        let resp = app
+            .clone()
+            .oneshot(sign(
+                Method::POST,
+                "/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry",
+                Some("heads/surface/actions"),
+                Verb::Commit,
+                Some("application/json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "key": "conc-key",
+                    "version": actions_ver,
+                }))
+                .unwrap_or_default(),
+                6,
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("actions create: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let create_body = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("collect: {e}"))
+            .to_bytes();
+        let create_json: serde_json::Value =
+            serde_json::from_slice(&create_body).unwrap_or_else(|e| panic!("json: {e}"));
+        let upload_url = create_json["signed_upload_url"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing upload url"));
+        let actions_bytes = b"concurrent-actions-archive".to_vec();
+        let resp = app
+            .clone()
+            .oneshot(sign(
+                Method::PUT,
+                upload_url,
+                Some("heads/surface/actions"),
+                Verb::Commit,
+                None,
+                actions_bytes.clone(),
+                7,
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("actions put: {e}"));
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = app
+            .clone()
+            .oneshot(sign(
+                Method::POST,
+                "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload",
+                Some("heads/surface/actions"),
+                Verb::Commit,
+                Some("application/json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "key": "conc-key",
+                    "version": actions_ver,
+                    "size_bytes": actions_bytes.len(),
+                }))
+                .unwrap_or_default(),
+                8,
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("actions fin: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Hold a shared read guard across the ENTIRE concurrent read fan-out!
+        // Any read handler that tries to call `state.write().await` would
+        // deadlock immediately and fail the 5-second timeout below.
+        let _shared_read_guard = svc.inner.state.read().await;
+
+        let wire_fut = app.clone().oneshot(sign(
+            Method::GET,
+            &format!("/v1/public/packs/{pack_hex}"),
+            None,
+            Verb::Read,
+            None,
+            Vec::new(),
+            9,
+        ));
+        let nix_info_fut = app.clone().oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/{store_hash}.narinfo"))
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        );
+        let nix_nar_fut = app.clone().oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/nar/{nar_hash}.nar"))
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        );
+        let reapi_fmb_fut = app.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::from(encode_grpc_frame(&FindMissingBlobsRequest {
+                    instance_name: String::new(),
+                    blob_digests: vec![reapi_d.clone()],
+                    digest_function: DIGEST_FUNCTION_SHA256,
+                })))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        );
+        let reapi_read_fut = app.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::from(encode_grpc_frame(&BatchReadBlobsRequest {
+                    instance_name: String::new(),
+                    digests: vec![reapi_d],
+                    acceptable_compressors: Vec::new(),
+                    digest_function: DIGEST_FUNCTION_SHA256,
+                })))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        );
+        let oci_fut = app.clone().oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v2/org/conc/blobs/{oci_digest}"))
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        );
+        let actions_fut = app.clone().oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "key": "conc-key",
+                        "restore_keys": [],
+                        "version": actions_ver,
+                    }))
+                    .unwrap_or_default(),
+                ))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        );
+
+        let (r_wire, r_nix_i, r_nix_n, r_fmb, r_read, r_oci, r_act) =
+            tokio::time::timeout(Duration::from_secs(5), async move {
+                tokio::join!(
+                    wire_fut,
+                    nix_info_fut,
+                    nix_nar_fut,
+                    reapi_fmb_fut,
+                    reapi_read_fut,
+                    oci_fut,
+                    actions_fut,
+                )
+            })
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "concurrent read routes deadlocked waiting for an exclusive state.write() lock"
+                )
+            });
+
+        assert_eq!(
+            r_wire.unwrap_or_else(|e| panic!("wire: {e}")).status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            r_nix_i.unwrap_or_else(|e| panic!("nix info: {e}")).status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            r_nix_n.unwrap_or_else(|e| panic!("nix nar: {e}")).status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            r_fmb.unwrap_or_else(|e| panic!("reapi fmb: {e}")).status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            r_read
+                .unwrap_or_else(|e| panic!("reapi read: {e}"))
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            r_oci.unwrap_or_else(|e| panic!("oci: {e}")).status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            r_act.unwrap_or_else(|e| panic!("actions: {e}")).status(),
+            StatusCode::OK
+        );
+        let _ = BatchReadBlobsRequest::default();
     }
 }
