@@ -1,3 +1,4 @@
+import Crucible.Campaign
 import Crucible.Campaign.Exec
 import Crucible.Codec.ContentEnvelope
 import Crucible.Core.Trace
@@ -41,6 +42,7 @@ Exposes:
 -/
 
 open Lean
+open Crucible.Campaign (FindingKind)
 open Crucible.Campaign.Exec
 open Crucible.Codec.ContentEnvelope
 open Crucible.Core.Digest (ObjectKind)
