@@ -15,7 +15,9 @@ use terrane_core::ident::{format_digest, hex_encode};
 use terrane_core::refs::RefName;
 use terrane_format::domain::Domain;
 use terrane_jobs::MAX_JOB_NAME_BYTES;
-use terrane_jobs::runner::{JobCredentials, RunnerError, ShardRunRequest, fold_job, run_shard};
+use terrane_jobs::runner::{
+    JobCredentials, RunnerError, ShardRunRequest, fold_job_with_options, run_shard,
+};
 
 enum RunnerMode {
     Shard {
@@ -39,6 +41,7 @@ struct RunnerArgs {
     total_shards: usize,
     mode: RunnerMode,
     json_output: bool,
+    allow_insecure_http: bool,
 }
 
 fn wants_help(args: &[String]) -> bool {
@@ -64,6 +67,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     let mut fold = false;
     let mut into_ref: Option<RefName> = None;
     let mut json_output = false;
+    let mut allow_insecure_http = false;
 
     let mut idx = 0;
     while idx < args.len() {
@@ -79,6 +83,11 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
         }
         if token == "--fold" {
             fold = true;
+            idx += 1;
+            continue;
+        }
+        if token == "--allow-insecure-http" {
+            allow_insecure_http = true;
             idx += 1;
             continue;
         }
@@ -173,6 +182,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
         total_shards,
         mode,
         json_output,
+        allow_insecure_http,
     })
 }
 
@@ -205,7 +215,7 @@ fn map_runner_error(err: RunnerError) -> (u8, String) {
 async fn run(args: &[String]) -> Result<(), (u8, String)> {
     if wants_help(args) {
         println!(
-            "Usage: terrane-job [--store URL] [--domain D] [--token BUNDLE | --key-file KEY] --job NAME --base DIGEST --shards N (--shard I [--cursor C] [--key K]... [-- CMD...] | --fold --into REF) [--json]"
+            "Usage: terrane-job [--store URL] [--allow-insecure-http] [--domain D] [--token BUNDLE | --key-file KEY] --job NAME --base DIGEST --shards N (--shard I [--cursor C] [--key K]... [-- CMD...] | --fold --into REF) [--json]"
         );
         return Ok(());
     }
@@ -222,7 +232,7 @@ async fn run(args: &[String]) -> Result<(), (u8, String)> {
                     "--fold requires --store".to_owned(),
                 )
             })?;
-            let out = fold_job(
+            let out = fold_job_with_options(
                 store_url,
                 &parsed.domain,
                 &parsed.job,
@@ -230,6 +240,7 @@ async fn run(args: &[String]) -> Result<(), (u8, String)> {
                 parsed.total_shards,
                 &into_ref,
                 &creds,
+                parsed.allow_insecure_http,
             )
             .await
             .map_err(map_runner_error)?;
@@ -272,6 +283,7 @@ async fn run(args: &[String]) -> Result<(), (u8, String)> {
                     resume_cursor,
                     keys,
                     command,
+                    allow_insecure_http: parsed.allow_insecure_http,
                 },
                 &creds,
             )

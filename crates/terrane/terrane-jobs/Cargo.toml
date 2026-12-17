@@ -10,6 +10,7 @@ description = "Sharded resumable tree-job planner, canonical CBOR cursor codec, 
 bytes.workspace = true
 ed25519-dalek.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 terrane-authz.workspace = true
 terrane-catalog.workspace = true
 terrane-cbor.workspace = true
@@ -24,6 +25,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 tempfile.workspace = true
 
 [lints]

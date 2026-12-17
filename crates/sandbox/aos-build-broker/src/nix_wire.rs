@@ -668,7 +668,7 @@ pub async fn write_string<W: AsyncWrite + Unpin>(
 
 /// Reads a bounded list of UTF-8 strings (`count: u64`, then `count` strings),
 /// enforcing both `max_items`, `max_item_len`, and a cumulative per-list byte
-/// budget of [`MAX_STRING_LIST_TOTAL_BYTES`] (`32 MiB`).
+/// budget of `MAX_STRING_LIST_TOTAL_BYTES` (`32 MiB`).
 ///
 /// # Errors
 ///
@@ -1795,7 +1795,7 @@ impl NixWorkerState {
 /// signals `true`.
 ///
 /// Enforces `SO_PEERCRED` UID range filtering when `state.allowed_uid_range` is
-/// configured and bounds concurrent connections to [`MAX_CONCURRENT_CONNECTIONS`].
+/// configured and bounds concurrent connections to `MAX_CONCURRENT_CONNECTIONS`.
 ///
 /// # Errors
 ///

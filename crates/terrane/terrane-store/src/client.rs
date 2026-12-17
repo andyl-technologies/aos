@@ -45,8 +45,8 @@ use terrane_catalog::recall::{
     RecallEntry, RecallSet, Snapshot, Timestamp, canonicalize_recalls, effective_recalls,
 };
 use terrane_catalog::wal::{
-    Budget, OverlayResult, PulledSegment, PulledSlot, WalSegment, scan_writer_slots,
-    validate_segment,
+    Budget, OverlayResult, PulledSegment, PulledSlot, WalSegment, merkle_root, scan_writer_slots,
+    segment_preimage, validate_segment,
 };
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::chunker::ChunkerProfile;
@@ -688,7 +688,17 @@ impl<B: ObjectStore> CatalogClient<B> {
                         &ps,
                     )
                 } else {
-                    ps.segment.header.domain == *domain
+                    (catalog_id.is_empty() || ps.segment.header.catalog_id == catalog_id)
+                        && ps.segment.header.domain == *domain
+                        && merkle_root(&ps.segment.entries).ok()
+                            == Some(ps.segment.header.segment_merkle_root)
+                        && segment_preimage(&ps.segment.header).is_ok_and(|pre| {
+                            sig_scheme.verify(
+                                &ps.segment.header.signer,
+                                &pre,
+                                &ps.segment.header.signature,
+                            )
+                        })
                 };
 
                 if valid {
@@ -825,19 +835,19 @@ impl<B: ObjectStore> CatalogClient<B> {
         )
     }
 
-    /// Demand-driven point lookup reusing an already-resolved
-    /// [`ResolvedDomainCatalog`].
+    /// Fetches all merged normalized L1 + L0 [`Record`]s for exact `(ns, key)`
+    /// reusing an already-resolved [`ResolvedDomainCatalog`], downloading at
+    /// most ONE Hotcache leaf shard when needed.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] on shard fetch or verification failure.
-    pub async fn get_record_in_state(
+    /// Returns [`StoreError`] on shard fetch or digest verification failure.
+    pub async fn get_all_records_in_state(
         &self,
         state: &ResolvedDomainCatalog,
         ns: &[u8],
         key: &[u8],
-        selector: &Selector,
-    ) -> Result<Option<Variant>, StoreError> {
+    ) -> Result<Vec<Record>, StoreError> {
         let mut l1_matching: Vec<Record> = Vec::new();
 
         if let Some(ref hc) = state.hotcache
@@ -863,7 +873,62 @@ impl<B: ObjectStore> CatalogClient<B> {
             .cloned()
             .collect();
 
-        let merged = merge_records(&l1_matching, &wal_matching);
+        Ok(merge_records(&l1_matching, &wal_matching))
+    }
+
+    /// Fetches all merged normalized L1 + L0 [`Record`]s matching `(ns, prefix)`
+    /// reusing an already-resolved [`ResolvedDomainCatalog`], downloading ONLY
+    /// Hotcache leaf shards overlapping `(ns, prefix)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on shard fetch or digest verification failure.
+    pub async fn prefix_scan_all_records_in_state(
+        &self,
+        state: &ResolvedDomainCatalog,
+        ns: &[u8],
+        prefix: &[u8],
+    ) -> Result<Vec<Record>, StoreError> {
+        let mut l1_matching: Vec<Record> = Vec::new();
+        if let Some(ref hc) = state.hotcache {
+            for meta in &hc.shards {
+                if shard_overlaps_prefix(meta, ns, prefix) {
+                    let shard_records = self
+                        .fetch_hotcache_shard(&state.domain, meta.node_id)
+                        .await?;
+                    for rec in shard_records {
+                        if rec.rkey.ns.as_slice() == ns && rec.rkey.key.starts_with(prefix) {
+                            l1_matching.push(rec);
+                        }
+                    }
+                }
+            }
+        }
+
+        let wal_matching: Vec<Record> = state
+            .wal_records
+            .iter()
+            .filter(|rec| rec.rkey.ns.as_slice() == ns && rec.rkey.key.starts_with(prefix))
+            .cloned()
+            .collect();
+
+        Ok(merge_records(&l1_matching, &wal_matching))
+    }
+
+    /// Demand-driven point lookup reusing an already-resolved
+    /// [`ResolvedDomainCatalog`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on shard fetch or verification failure.
+    pub async fn get_record_in_state(
+        &self,
+        state: &ResolvedDomainCatalog,
+        ns: &[u8],
+        key: &[u8],
+        selector: &Selector,
+    ) -> Result<Option<Variant>, StoreError> {
+        let merged = self.get_all_records_in_state(state, ns, key).await?;
         let variants: Vec<Variant> = merged
             .iter()
             .map(|rec| self.record_to_variant(state, rec))
@@ -916,30 +981,9 @@ impl<B: ObjectStore> CatalogClient<B> {
             return Ok(Vec::new());
         }
 
-        let mut l1_matching: Vec<Record> = Vec::new();
-        if let Some(ref hc) = state.hotcache {
-            for meta in &hc.shards {
-                if shard_overlaps_prefix(meta, ns, prefix) {
-                    let shard_records = self
-                        .fetch_hotcache_shard(&state.domain, meta.node_id)
-                        .await?;
-                    for rec in shard_records {
-                        if rec.rkey.ns.as_slice() == ns && rec.rkey.key.starts_with(prefix) {
-                            l1_matching.push(rec);
-                        }
-                    }
-                }
-            }
-        }
-
-        let wal_matching: Vec<Record> = state
-            .wal_records
-            .iter()
-            .filter(|rec| rec.rkey.ns.as_slice() == ns && rec.rkey.key.starts_with(prefix))
-            .cloned()
-            .collect();
-
-        let merged = merge_records(&l1_matching, &wal_matching);
+        let merged = self
+            .prefix_scan_all_records_in_state(state, ns, prefix)
+            .await?;
         let mut by_key: BTreeMap<Vec<u8>, Vec<Variant>> = BTreeMap::new();
         for rec in &merged {
             by_key

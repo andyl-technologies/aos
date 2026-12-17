@@ -818,12 +818,13 @@ pub fn build_nspawn_argv_with_options(
     }
 
     if spec.init_mode == InitMode::Ephemeral && !ephemeral_output_binds.is_empty() {
-        let rw_work = PathBuf::from(run_dir(host.id)).join("rw/work");
-        let work_root = if rw_work.is_dir() {
-            rw_work
-        } else {
-            PathBuf::from(sandbox_dir(host.id)).join("work")
-        };
+        // Bind the unmapped host `<sandbox>/work/.aos-store` and `.aos-build`
+        // directories (already `chown`ed to `guest_root_uid:guest_root_uid` by
+        // `prepare_ephemeral_output_binds`). Binding via the ID-mapped `rw/work`
+        // mount fails under `systemd-nspawn` because host UID 0 is unmapped in
+        // the slot ID-map (`-EOVERFLOW` when creating read-only input mountpoint
+        // stubs under `/nix/store`) and on-disk `guest_root_uid` maps to nobody.
+        let work_root = PathBuf::from(sandbox_dir(host.id)).join("work");
 
         let store_work_bind = format!(
             "--bind={}:/nix/store",
@@ -860,7 +861,10 @@ pub fn build_nspawn_argv_with_options(
             .iter()
             .filter_map(|b| b.store_path.strip_prefix("/nix/store/"))
             .collect();
-        let init_base = Path::new(&host.init).file_name().and_then(|s| s.to_str());
+        let init_base = host
+            .init
+            .strip_prefix("/nix/store/")
+            .and_then(|rest| rest.split('/').next());
 
         let mut input_entries: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();

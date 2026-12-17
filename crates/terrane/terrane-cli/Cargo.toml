@@ -8,6 +8,7 @@ description = "Terrane client command-line parser, mode-0600 token bundle codec,
 
 [dependencies]
 async-trait.workspace = true
+blake3.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
 rustix.workspace = true
@@ -16,7 +17,6 @@ terrane-authz.workspace = true
 terrane-catalog.workspace = true
 terrane-cbor.workspace = true
 terrane-checkout.workspace = true
-terrane-compact.workspace = true
 terrane-config.workspace = true
 terrane-core.workspace = true
 terrane-format.workspace = true

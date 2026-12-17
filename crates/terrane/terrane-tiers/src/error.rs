@@ -27,6 +27,15 @@ pub enum TierError {
     #[error("tier is read-only and refuses writes")]
     ReadOnlyTier,
 
+    /// Blob exceeds the cache tier's configured single-blob or total byte cap.
+    #[error("blob size {size} exceeds tier limit {max_bytes}")]
+    BlobTooLarge {
+        /// Size of the rejected blob in bytes.
+        size: u64,
+        /// Configured tier limit in bytes.
+        max_bytes: u64,
+    },
+
     /// Home store rejected or failed to persist a write.
     #[error("home store write failed: {message}")]
     HomeUnavailable {

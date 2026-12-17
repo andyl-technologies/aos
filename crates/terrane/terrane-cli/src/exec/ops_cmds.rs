@@ -4,7 +4,8 @@
 //! `job run`, and `job status`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
@@ -12,20 +13,22 @@ use serde_json::{Value, json};
 use terrane_authz::{
     Block, Caveat, Grant, RootBlock, Verb, attenuate_token_ed25519, issue_token_ed25519,
 };
-use terrane_catalog::retention::NsRetention;
-use terrane_compact::{Compactor, CompactorConfig, CompactorKeys};
+use terrane_config::parse_config_toml;
 use terrane_core::base::{Digest, Kind};
-use terrane_core::ident::{format_digest, hex_encode};
-use terrane_core::refs::{RefName, RefOp};
+use terrane_core::ident::{format_digest, hex_decode, hex_encode};
+use terrane_core::refs::{RefName, RefOp, RefSpace};
 use terrane_gc::runner::{Collector, GcConfig};
 use terrane_jobs::pack_cache::GatewayPackCache;
 use terrane_jobs::runner::{RunnerError, ShardRunRequest, inspect_job_status, run_shard};
-use terrane_pack::index_of;
+use terrane_pack::{PackBody, PackCodec};
 use terrane_store::backend::TypedStore;
 use terrane_store::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
+use tokio::process::Command as TokioCommand;
 
 use super::keys::{HolderKeyInput, read_holder_key, read_key_seed};
-use super::store::{AuthCreds, DynObjectStore, StoreHandle, resolve_rev_commit};
+use super::store::{
+    AuthCreds, StoreHandle, check_closure_recalls, make_ref_wal_entry, resolve_rev_commit,
+};
 use super::{CliError, require_store_raw, selected_domain, selected_selector};
 use crate::parser::{
     Failure, Invocation, parse_claim, parse_grant, parse_number, parse_pattern, parse_provenance,
@@ -47,41 +50,7 @@ async fn sync_stores(
     let src = StoreHandle::open(src_url, &creds, pack_cache).await?;
     let dst = StoreHandle::open(dst_url, &creds, pack_cache).await?;
 
-    let src_packs = src.list_packs(&domain).await?;
-    let dst_existing_packs: BTreeSet<Digest> = dst
-        .list_packs(&domain)
-        .await?
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-
-    // Transfer data packs before metadata packs to preserve closure order.
-    let mut packs_transferred = 0usize;
-    let mut data_packs = Vec::new();
-    let mut meta_packs = Vec::new();
-    for (id, bytes) in src_packs {
-        if dst_existing_packs.contains(&id) {
-            continue;
-        }
-        let is_data = index_of(&bytes)
-            .ok()
-            .and_then(|idx| {
-                idx.rows
-                    .first()
-                    .map(|r| matches!(r.kind, Kind::Chunk | Kind::Manifest))
-            })
-            .unwrap_or(false);
-        if is_data {
-            data_packs.push(bytes);
-        } else {
-            meta_packs.push(bytes);
-        }
-    }
-    for pack in data_packs.into_iter().chain(meta_packs) {
-        let _ = dst.put_raw_pack(&domain, pack).await?;
-        packs_transferred += 1;
-    }
-
+    let mut src_loader = src.open_loader(&domain).await?;
     let refs_to_sync: Vec<(RefName, Digest)> = if ref_args.is_empty() {
         src.list_refs(&domain, selector.as_ref()).await?
     } else {
@@ -90,7 +59,7 @@ async fn sync_stores(
             let name = parse_ref(raw)
                 .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid ref: {raw}")))?;
             let cid = src
-                .resolve_ref(&domain, &name, None, selector.as_ref())
+                .resolve_ref_with_loader(&domain, &name, &mut src_loader, selector.as_ref())
                 .await?
                 .ok_or_else(|| {
                     CliError::new(
@@ -103,28 +72,101 @@ async fn sync_stores(
         selected
     };
 
-    let now = SystemClock.realtime_secs();
-    let mut refs_updated = 0usize;
+    let src_recalls = src.load_recalls(&domain).await?;
+    let dst_recalls = dst.load_recalls(&domain).await?;
+    let mut dst_loader = dst.open_loader(&domain).await?;
+
+    let mut transfer_objects: BTreeMap<Digest, (Kind, Vec<u8>)> = BTreeMap::new();
+    let mut pending_updates: Vec<(RefName, Digest, Vec<Digest>)> = Vec::new();
+
     for (name, src_cid) in refs_to_sync {
         let dst_heads = dst
-            .resolve_ref_heads(&domain, &name, None, selector.as_ref())
+            .resolve_ref_heads_with_loader(&domain, &name, &mut dst_loader, selector.as_ref())
             .await?;
         if dst_heads.contains(&src_cid) {
             continue;
         }
-        let _ = dst
-            .append_ref_wal(
-                &domain,
-                &creds,
+
+        // Enforce tag immutability before copying any objects.
+        if name.space() == RefSpace::Tags && !dst_heads.is_empty() {
+            return Err(CliError::new(
+                Failure::Conflict,
+                format!(
+                    "cannot {verb} immutable tag {}: destination points to {}",
+                    name.render(),
+                    format_digest(&dst_heads[0])
+                ),
+            ));
+        }
+
+        // Scope transfer strictly to the transitive object closure reachable
+        // from `src_cid`.
+        let closure = src_loader.collect_commit_closure(src_cid).await?;
+
+        // Enforce fast-forward ancestry for non-tag refs that already exist on
+        // the destination store.
+        if name.space() != RefSpace::Tags {
+            for dst_head in &dst_heads {
+                let is_ancestor = closure
+                    .get(dst_head)
+                    .is_some_and(|(kind, _)| *kind == Kind::Commit);
+                if !is_ancestor {
+                    return Err(CliError::new(
+                        Failure::Conflict,
+                        format!(
+                            "non-fast-forward {verb} on {}: destination head {} is not an ancestor of {}",
+                            name.render(),
+                            format_digest(dst_head),
+                            format_digest(&src_cid)
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Enforce active recall filtering (ContentDigest, UnsignedPayload, and
+        // commit TokenId) across both source and destination domains.
+        check_closure_recalls(verb, &src_cid, &closure, &[&src_recalls, &dst_recalls])?;
+
+        for (id, entry) in closure {
+            transfer_objects.entry(id).or_insert(entry);
+        }
+        let parents = if name.space() == RefSpace::Tags {
+            Vec::new()
+        } else {
+            dst_heads
+        };
+        pending_updates.push((name, src_cid, parents));
+    }
+
+    let bodies: Vec<PackBody> = transfer_objects
+        .into_iter()
+        .map(|(id, (kind, raw))| PackBody {
+            kind,
+            id,
+            codec: PackCodec::Raw,
+            stored: raw,
+        })
+        .collect();
+    let (delta_packs, packs_transferred) = dst.write_delta_packs(&domain, &creds, bodies).await?;
+
+    let now = SystemClock.realtime_secs();
+    let refs_updated = pending_updates.len();
+    if !pending_updates.is_empty() {
+        let mut wal_entries = Vec::with_capacity(pending_updates.len());
+        for (name, src_cid, parents) in pending_updates {
+            wal_entries.push(make_ref_wal_entry(
                 &name,
                 RefOp::Advance {
                     commit_id: src_cid,
-                    parents: dst_heads,
+                    parents,
                 },
                 now,
-            )
+            )?);
+        }
+        let _ = dst
+            .append_catalog_wal_with_packs(&domain, &creds, wal_entries, &delta_packs)
             .await?;
-        refs_updated += 1;
     }
 
     if inv.has_flag("json") {
@@ -484,37 +526,49 @@ pub(super) fn cmd_token_show(inv: &Invocation) -> Result<String, CliError> {
     }
 }
 
-fn load_compactor_keys() -> Result<CompactorKeys, CliError> {
-    let snap_path = std::env::var_os("TERRANE_SNAPSHOT_KEY_FILE").ok_or_else(|| {
-        CliError::new(
-            Failure::Usage,
-            "TERRANE_SNAPSHOT_KEY_FILE must be set for `terrane compact`",
-        )
-    })?;
-    let ts_path = std::env::var_os("TERRANE_TS_KEY_FILE").ok_or_else(|| {
-        CliError::new(
-            Failure::Usage,
-            "TERRANE_TS_KEY_FILE must be set for `terrane compact`",
-        )
-    })?;
-    CompactorKeys::from_files(Path::new(&snap_path), Path::new(&ts_path))
-        .map_err(|err| CliError::new(Failure::Usage, err.to_string()))
+fn find_terrane_compact_bin() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("TERRANE_COMPACT_BIN")
+        && !explicit.is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("terrane-compact");
+        if sibling.is_file() {
+            return sibling;
+        }
+        // When running from `target/<profile>/deps/<test-bin>`, check the
+        // parent `target/<profile>/` directory as well.
+        if let Some(parent) = dir.parent() {
+            let parent_sibling = parent.join("terrane-compact");
+            if parent_sibling.is_file() {
+                return parent_sibling;
+            }
+        }
+    }
+    PathBuf::from("terrane-compact")
 }
 
-fn load_compactor_issuer_keys() -> Result<Vec<Vec<u8>>, CliError> {
-    let raw = std::env::var("TERRANE_ISSUER_KEYS").map_err(|_| {
-        CliError::new(
-            Failure::Usage,
-            "TERRANE_ISSUER_KEYS (comma-separated 64-hex Ed25519 issuer public keys) must be set for `terrane compact`",
-        )
-    })?;
+fn parse_env_issuer_key_hexes(required: bool) -> Result<Vec<String>, CliError> {
+    let raw = match std::env::var("TERRANE_ISSUER_KEYS") {
+        Ok(val) => val,
+        Err(_) if !required => return Ok(Vec::new()),
+        Err(_) => {
+            return Err(CliError::new(
+                Failure::Usage,
+                "TERRANE_ISSUER_KEYS (comma-separated 64-hex Ed25519 issuer public keys) or --config must be set for `terrane compact`",
+            ));
+        }
+    };
     let mut keys = Vec::new();
     for part in raw.split(',') {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let decoded = terrane_core::ident::hex_decode(trimmed).map_err(|err| {
+        let decoded = hex_decode(trimmed).map_err(|err| {
             CliError::new(
                 Failure::Usage,
                 format!("invalid hex in TERRANE_ISSUER_KEYS: {err}"),
@@ -526,9 +580,9 @@ fn load_compactor_issuer_keys() -> Result<Vec<Vec<u8>>, CliError> {
                 format!("TERRANE_ISSUER_KEYS entry `{trimmed}` must be 32 bytes (64 hex chars)"),
             ));
         }
-        keys.push(decoded);
+        keys.push(trimmed.to_owned());
     }
-    if keys.is_empty() {
+    if required && keys.is_empty() {
         return Err(CliError::new(
             Failure::Usage,
             "TERRANE_ISSUER_KEYS must contain at least one 64-hex Ed25519 public key",
@@ -537,109 +591,214 @@ fn load_compactor_issuer_keys() -> Result<Vec<Vec<u8>>, CliError> {
     Ok(keys)
 }
 
+/// Delegates L0->L1 compaction to the dedicated `terrane-compact` authority
+/// binary so the normal `terrane` client executable never loads Snapshot or
+/// Timestamp signing keys (`one_compactor_signing_keys` boundary).
 pub(super) async fn cmd_compact(
     inv: &Invocation,
     pack_cache: &GatewayPackCache,
 ) -> Result<String, CliError> {
-    let raw_url = require_store_raw(inv)?;
-    let domain = selected_domain(inv)?;
-    let creds = AuthCreds::from_invocation(inv)?;
-    let handle = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let raw_store = handle.require_direct("compact")?;
+    let config_path = inv.flag_value("config").map(str::to_owned).or_else(|| {
+        std::env::var("TERRANE_CONFIG")
+            .ok()
+            .filter(|v| !v.is_empty())
+    });
 
-    let keys = load_compactor_keys()?;
-    let issuer_keys = load_compactor_issuer_keys()?;
-    let mut cfg = CompactorConfig::with_defaults("terrane-cli-compact", domain.clone(), keys);
-    cfg.issuer_keys = issuer_keys;
-    cfg.dry_run = inv.has_flag("dry-run");
-    if let Some(age_raw) = inv.flag_value("age") {
-        let age = parse_number(age_raw)
-            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --age: {age_raw}")))?;
-        for ns in [
-            b"nix".as_slice(),
-            b"reapi-ac".as_slice(),
-            b"reapi-cas".as_slice(),
-            b"oci".as_slice(),
-            b"actions".as_slice(),
-        ] {
-            cfg.retention_by_ns.insert(
-                ns.to_vec(),
-                NsRetention {
-                    idle_ttl: Some(age),
-                    quota_bytes: None,
-                },
-            );
+    let raw_url = match inv.flag_value("store") {
+        Some(_) => {
+            let url = require_store_raw(inv)?;
+            let creds = AuthCreds::from_invocation(inv)?;
+            let handle = StoreHandle::open(url, &creds, pack_cache).await?;
+            let _ = handle.require_direct("compact")?;
+            Some(url.to_owned())
         }
-    }
+        None if config_path.is_some() => None,
+        None => {
+            return Err(CliError::new(
+                Failure::Usage,
+                "missing required flag --store (or --config)",
+            ));
+        }
+    };
 
+    let domain = selected_domain(inv)?;
     let dom_str = domain
         .render()
         .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-    let probe_prefix = format!("{dom_str}/");
-    let nonces = OsNonceSource;
-    let compactor = Compactor::open(
-        DynObjectStore(raw_store),
-        &probe_prefix,
-        &nonces,
-        Arc::new(SystemClock),
-        cfg,
-    )
-    .await
-    .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
 
-    let report = compactor
-        .run_once()
-        .await
-        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+    let mut cmd = TokioCommand::new(find_terrane_compact_bin());
+    cmd.arg("--once");
 
-    let dry_run = inv.has_flag("dry-run");
-    if inv.has_flag("json") {
-        Ok(json!({
-            "dryRun": dry_run,
-            "domain": dom_str,
-            "leaseEpoch": report.lease_epoch,
-            "manifestSeq": report.manifest_seq,
-            "compacted": report.compacted,
-            "timestampRefreshed": report.timestamp_refreshed,
-            "walSegmentsFolded": report.wal_segments_folded,
-            "quarantinedWriters": report.quarantined_writers,
-            "recordsRetained": report.records_retained,
-            "variantsEvicted": report.variants_evicted,
-            "shardsUploaded": report.shards_uploaded,
-            "packDirShardsUploaded": report.pack_dir_shards_uploaded,
-            "activeRecalls": report.active_recalls,
-        })
-        .to_string())
-    } else {
-        Ok(format!(
-            "compact{} complete ({dom_str}): manifest_seq={} wal_folded={} records={} evicted={}",
-            if dry_run { " (dry-run)" } else { "" },
-            report.manifest_seq,
-            report.wal_segments_folded,
-            report.records_retained,
-            report.variants_evicted
-        ))
+    if let Some(cfg) = &config_path {
+        cmd.arg("--config").arg(cfg);
     }
+    if let Some(url) = &raw_url {
+        cmd.arg("--store").arg(url);
+    }
+    if inv.flag_value("domain").is_some() || config_path.is_none() {
+        cmd.arg("--domain").arg(&dom_str);
+    }
+
+    let require_env_keys = config_path.is_none();
+    match std::env::var_os("TERRANE_SNAPSHOT_KEY_FILE") {
+        Some(path) if !path.is_empty() => {
+            cmd.arg("--snapshot-key-file").arg(path);
+        }
+        _ if require_env_keys => {
+            return Err(CliError::new(
+                Failure::Usage,
+                "TERRANE_SNAPSHOT_KEY_FILE (or --config) must be set for `terrane compact`",
+            ));
+        }
+        _ => {}
+    }
+    match std::env::var_os("TERRANE_TS_KEY_FILE") {
+        Some(path) if !path.is_empty() => {
+            cmd.arg("--ts-key-file").arg(path);
+        }
+        _ if require_env_keys => {
+            return Err(CliError::new(
+                Failure::Usage,
+                "TERRANE_TS_KEY_FILE (or --config) must be set for `terrane compact`",
+            ));
+        }
+        _ => {}
+    }
+    for issuer_hex in parse_env_issuer_key_hexes(require_env_keys)? {
+        cmd.arg("--issuer-key").arg(issuer_hex);
+    }
+
+    if let Some(age_raw) = inv.flag_value("age") {
+        let age = parse_number(age_raw)
+            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --age: {age_raw}")))?;
+        cmd.arg("--age").arg(age.to_string());
+    }
+    if inv.has_flag("dry-run") {
+        cmd.arg("--dry-run");
+    }
+    if inv.has_flag("json") {
+        cmd.arg("--json");
+    }
+
+    let output = cmd.output().await.map_err(|err| {
+        CliError::new(
+            Failure::Unavailable,
+            format!("failed to invoke terrane-compact authority binary: {err}"),
+        )
+    })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let detail = if stderr.is_empty() {
+            format!("terrane-compact exited with status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(CliError::new(Failure::Unavailable, detail));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn parse_u64_override(inv: &Invocation, flag: &str) -> Result<Option<u64>, CliError> {
+    let Some(raw) = inv.flag_value(flag) else {
+        return Ok(None);
+    };
+    let val = parse_number(raw)
+        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --{flag}: {raw}")))?;
+    Ok(Some(val))
 }
 
 pub(super) async fn cmd_gc(
     inv: &Invocation,
     pack_cache: &GatewayPackCache,
 ) -> Result<String, CliError> {
-    let raw_url = require_store_raw(inv)?;
+    let config_path = inv.flag_value("config").map(str::to_owned).or_else(|| {
+        std::env::var("TERRANE_CONFIG")
+            .ok()
+            .filter(|v| !v.is_empty())
+    });
+    let loaded_cfg = match &config_path {
+        Some(path) => {
+            let text = fs::read_to_string(path).map_err(|err| {
+                CliError::new(Failure::Usage, format!("read config `{path}`: {err}"))
+            })?;
+            let parsed = parse_config_toml(&text).map_err(|err| {
+                CliError::new(Failure::Usage, format!("parse config `{path}`: {err}"))
+            })?;
+            Some(parsed)
+        }
+        None => None,
+    };
+
+    let raw_url = match inv.flag_value("store") {
+        Some(_) => require_store_raw(inv)?.to_owned(),
+        None => loaded_cfg
+            .as_ref()
+            .and_then(|c| c.tiers.iter().find(|t| t.home))
+            .map(|t| t.location.clone())
+            .ok_or_else(|| {
+                CliError::new(
+                    Failure::Usage,
+                    "missing required flag --store (or home tier in --config)",
+                )
+            })?,
+    };
+
     let creds = AuthCreds::from_invocation(inv)?;
-    let handle = StoreHandle::open(raw_url, &creds, pack_cache).await?;
+    let handle = StoreHandle::open(&raw_url, &creds, pack_cache).await?;
     let raw_store = handle.require_direct("gc")?;
     let nonces = Arc::new(OsNonceSource);
-    let typed = TypedStore::open(DynObjectStore(raw_store), nonces.as_ref())
+    let typed = TypedStore::open(raw_store, nonces.as_ref())
         .await
         .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
 
     let dry_run = inv.has_flag("dry-run");
-    let config = GcConfig {
+    let mut config = GcConfig {
         dry_run,
         ..GcConfig::default()
     };
+    if let Some(cfg) = &loaded_cfg {
+        config.timing = cfg.timing;
+        config.issuer_keys = cfg.issuers.clone();
+        if let Some(cat) = &cfg.catalog {
+            config.snapshot_keys = cat.snapshot_keys.clone();
+        }
+        if let Some(gc) = &cfg.gc {
+            config.holder = gc.holder.clone();
+            config.lease_term_secs = gc.lease_term;
+            config.safety_margin_secs = gc.lease_margin;
+        }
+    }
+
+    if let Some(holder) = inv.flag_value("holder") {
+        config.holder = holder.to_owned();
+    }
+    if let Some(v) = parse_u64_override(inv, "writer-ttl")? {
+        config.timing.writer_ttl = v;
+    }
+    if let Some(v) = parse_u64_override(inv, "reader-ttl")? {
+        config.timing.reader_ttl = v;
+    }
+    if let Some(v) = parse_u64_override(inv, "list-lag")? {
+        config.timing.list_lag = v;
+    }
+    if let Some(v) = parse_u64_override(inv, "grace")? {
+        config.timing.grace = v;
+    }
+    if let Some(v) = parse_u64_override(inv, "variant-ttl")? {
+        config.timing.variant_ttl = v;
+    }
+    if let Some(v) = parse_u64_override(inv, "lease-term")? {
+        config.lease_term_secs = v;
+    }
+    if let Some(v) = parse_u64_override(inv, "lease-margin")? {
+        config.safety_margin_secs = v;
+    }
+    config
+        .validate()
+        .map_err(|err| CliError::new(Failure::Usage, format!("invalid gc config: {err}")))?;
+
     let collector = Collector::new(typed, Arc::new(SystemClock), nonces, config);
     let report = collector
         .run_cycle()
@@ -730,8 +889,7 @@ pub(super) async fn cmd_job_run(
 
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let base_commit =
-        resolve_rev_commit(&store, &domain, &target_rev, None, selector.as_ref()).await?;
+    let base_commit = resolve_rev_commit(&store, &domain, &target_rev, selector.as_ref()).await?;
 
     let outcome = run_shard(
         ShardRunRequest {
@@ -744,6 +902,7 @@ pub(super) async fn cmd_job_run(
             resume_cursor: None,
             keys: Vec::new(),
             command: inv.args[2..].to_vec(),
+            allow_insecure_http: false,
         },
         &creds.as_job_credentials(),
     )
