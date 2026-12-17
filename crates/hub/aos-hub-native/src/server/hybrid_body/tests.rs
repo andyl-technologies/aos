@@ -403,6 +403,7 @@ async fn legacy_raw_narinfo_rpc_and_misleading_phase_never_poll_body() {
 }
 
 mod oci_completion;
+mod oci_routes;
 
 #[test]
 fn final_oci_authorization_keeps_the_exact_digest_and_zero_body_cap() {
