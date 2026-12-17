@@ -217,6 +217,7 @@ pub(super) fn resolve_block_fault_directive_with_capacity<'a>(
         if matches!(
             action.mapping_output.as_ref(),
             ResolvedMappingOutput::Activation { active: false }
+                | ResolvedMappingOutput::Hazard { fired: false, .. }
         ) {
             continue;
         }

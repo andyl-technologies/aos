@@ -3338,6 +3338,7 @@ fn eval_binding_map_json(input: &Value) -> Result<Value, Box<dyn Error>> {
             }
             Some(ResolvedMappingOutput::Hazard {
                 probability_millionths,
+                ..
             }) => vec![signal_value_json(&SignalValue::ProbabilityMillionths(
                 *probability_millionths,
             ))],

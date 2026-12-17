@@ -192,9 +192,10 @@ pub(super) fn probability_applies(
     fallback_millionths: u32,
 ) -> Result<bool, StorageFaultResolutionError> {
     let probability = match action.mapping_output.as_ref() {
-        ResolvedMappingOutput::Hazard {
-            probability_millionths,
-        } => *probability_millionths,
+        // `BindingMapping::Hazard` already resolved its authoritative single draw
+        // (and any `BranchOutcome` search override) in `FaultBindingRuntime`.
+        // Honor `fired` directly so adapters never perform a second RNG draw.
+        ResolvedMappingOutput::Hazard { fired, .. } => return Ok(*fired),
         ResolvedMappingOutput::Parameter {
             parameter: MappedEffectParameter::Probability,
             value: SignalValue::ProbabilityMillionths(value),

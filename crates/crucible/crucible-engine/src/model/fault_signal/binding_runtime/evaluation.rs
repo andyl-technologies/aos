@@ -443,7 +443,9 @@ impl<'a> FaultBindingRuntime<'a> {
                     evaluation: &mut evaluation,
                 },
             )?;
-            let mut mapping_output = resolved_mapping_output(&binding, &values, activation_value)?;
+            let fired = matches!(decision, MappingDecision::Apply);
+            let mut mapping_output =
+                resolved_mapping_output(&binding, &values, activation_value, fired)?;
             if let ResolvedMappingOutput::StateTransition {
                 selected_transition,
                 ..

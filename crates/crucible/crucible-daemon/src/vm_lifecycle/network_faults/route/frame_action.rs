@@ -31,6 +31,12 @@ pub(in super::super) fn apply_network_frame_action_with_limits(
             "non-network effect reached the network adapter",
         ));
     };
+    if matches!(
+        action.mapping_output.as_ref(),
+        crucible_engine::model::ResolvedMappingOutput::Hazard { fired: false, .. }
+    ) {
+        return Ok(());
+    }
     let map_effect_error = |error: crucible_engine::ResolvedNetworkFrameEffectsError| {
         network_effect_application_error(action, &error.to_string())
     };
@@ -171,10 +177,13 @@ pub(in super::super) fn apply_network_frame_action_with_limits(
             outcome,
         } => {
             let drop = match (probability, outcome) {
-                (Some(probability), None) => probability_fires(
-                    *probability,
-                    network_effect_draw(scenario_seed, opportunity, action, "frame-loss", 0),
-                ),
+                (Some(probability), None) => match action.mapping_output.as_ref() {
+                    crucible_engine::model::ResolvedMappingOutput::Hazard { fired, .. } => *fired,
+                    _ => probability_fires(
+                        *probability,
+                        network_effect_draw(scenario_seed, opportunity, action, "frame-loss", 0),
+                    ),
+                },
                 (None, Some(crucible_engine::model::NetworkLossDecision::Drop)) => true,
                 (None, Some(crucible_engine::model::NetworkLossDecision::Preserve)) => false,
                 _ => {
@@ -193,10 +202,14 @@ pub(in super::super) fn apply_network_frame_action_with_limits(
             gap_nanos,
             copies,
         } => {
-            if probability_fires(
-                *probability,
-                network_effect_draw(scenario_seed, opportunity, action, "duplicate", 0),
-            ) {
+            let duplicate = match action.mapping_output.as_ref() {
+                crucible_engine::model::ResolvedMappingOutput::Hazard { fired, .. } => *fired,
+                _ => probability_fires(
+                    *probability,
+                    network_effect_draw(scenario_seed, opportunity, action, "duplicate", 0),
+                ),
+            };
+            if duplicate {
                 reserve_network_resource(
                     "network_duplicates_per_frame_per_hop",
                     effects.duplicate_gaps_ticks().len(),

@@ -123,7 +123,12 @@ pub(super) fn validate_binding_checkpoint(
         match (&state.mapped_parameters, &state.mapping_output) {
             (Some(digest), Some(output))
                 if mapping_output_matches(
-                    &resolved_mapping_output(binding, &state.mapped_values, state.active)?,
+                    &resolved_mapping_output(
+                        binding,
+                        &state.mapped_values,
+                        state.active,
+                        matches!(output, ResolvedMappingOutput::Hazard { fired: true, .. }),
+                    )?,
                     output,
                     binding.search(),
                 ) && resolved_mapping_output_digest(output, resource_limits)? == *digest => {}
@@ -304,9 +309,15 @@ pub(super) fn validate_checkpoint_mapping_values(
             BindingMapping::Hazard,
             Some(ResolvedMappingOutput::Hazard {
                 probability_millionths,
+                fired,
             }),
         ) => {
-            state.mapped_values == vec![SignalValue::ProbabilityMillionths(*probability_millionths)]
+            *probability_millionths <= 1_000_000
+                && state.mapped_values
+                    == vec![SignalValue::ProbabilityMillionths(*probability_millionths)]
+                && (!matches!(binding.search(), BindingSearchPolicy::Fixed)
+                    || (*probability_millionths > 0 || !*fired)
+                        && (*probability_millionths < 1_000_000 || *fired))
         }
         (BindingMapping::ImpulseOnEvent, Some(ResolvedMappingOutput::Impulse { event })) => {
             state.mapped_values.as_slice() == std::slice::from_ref(event)

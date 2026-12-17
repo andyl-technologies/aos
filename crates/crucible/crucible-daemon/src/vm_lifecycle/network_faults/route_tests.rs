@@ -528,3 +528,131 @@ use custody::{custody_action, custody_topology, opportunity_at};
 mod production_conformance;
 #[path = "route_tests/resource_limits.rs"]
 mod resource_limits;
+
+#[test]
+fn network_hazard_frame_loss_and_duplicate_obey_authoritative_fired_without_double_draw() {
+    let seed = ContentHash::from_bytes(b"network-hazard-single-draw-seed");
+    let topology = crucible_engine::model::WorldFaultTopology::default();
+    let low_probability = crucible_engine::model::ProbabilityMillionths::new(50_000)
+        .unwrap_or_else(|error| panic!("low probability should be valid: {error}"));
+    let high_probability = crucible_engine::model::ProbabilityMillionths::new(950_000)
+        .unwrap_or_else(|error| panic!("high probability should be valid: {error}"));
+    let one_copy =
+        crucible_engine::model::BoundedCount::new(CountLimit::DuplicatesOrInstructionReplay, 1)
+            .unwrap_or_else(|error| panic!("duplicate copies should be valid: {error}"));
+
+    let mut fired_loss = action_with_network_effect(NetworkEffectSpecification::FrameLoss {
+        probability: Some(low_probability),
+        outcome: None,
+    });
+    fired_loss.mapping_output = Arc::new(ResolvedMappingOutput::Hazard {
+        probability_millionths: 50_000,
+        fired: true,
+    });
+
+    let mut quiet_loss = action_with_network_effect(NetworkEffectSpecification::FrameLoss {
+        probability: Some(high_probability),
+        outcome: None,
+    });
+    quiet_loss.mapping_output = Arc::new(ResolvedMappingOutput::Hazard {
+        probability_millionths: 950_000,
+        fired: false,
+    });
+
+    let mut fired_duplicate = action_with_network_effect(NetworkEffectSpecification::Duplicate {
+        probability: low_probability,
+        gap_nanos: 10,
+        copies: one_copy,
+    });
+    fired_duplicate.mapping_output = Arc::new(ResolvedMappingOutput::Hazard {
+        probability_millionths: 50_000,
+        fired: true,
+    });
+
+    let mut quiet_duplicate = action_with_network_effect(NetworkEffectSpecification::Duplicate {
+        probability: high_probability,
+        gap_nanos: 10,
+        copies: one_copy,
+    });
+    quiet_duplicate.mapping_output = Arc::new(ResolvedMappingOutput::Hazard {
+        probability_millionths: 950_000,
+        fired: false,
+    });
+
+    for sequence in 0_u64..100 {
+        let opp = opportunity(sequence);
+
+        let mut payload = vec![0xAB];
+        let mut effects = crucible_engine::ResolvedNetworkFrameEffects::default();
+        let mut state = NetworkEffectRuntimeState::default();
+        apply_network_frame_action(
+            &mut payload,
+            &mut effects,
+            &fired_loss,
+            &opp,
+            seed,
+            &topology,
+            &mut state,
+        )
+        .unwrap_or_else(|error| panic!("fired hazard frame loss should apply: {error}"));
+        assert!(
+            effects.is_dropped(),
+            "forced/fired hazard frame loss must drop frame at sequence {sequence}"
+        );
+
+        let mut payload = vec![0xAB];
+        let mut effects = crucible_engine::ResolvedNetworkFrameEffects::default();
+        let mut state = NetworkEffectRuntimeState::default();
+        apply_network_frame_action(
+            &mut payload,
+            &mut effects,
+            &quiet_loss,
+            &opp,
+            seed,
+            &topology,
+            &mut state,
+        )
+        .unwrap_or_else(|error| panic!("quiet hazard frame loss should apply: {error}"));
+        assert!(
+            !effects.is_dropped(),
+            "non-fired hazard frame loss must not drop frame at sequence {sequence}"
+        );
+
+        let mut payload = vec![0xAB];
+        let mut effects = crucible_engine::ResolvedNetworkFrameEffects::default();
+        let mut state = NetworkEffectRuntimeState::default();
+        apply_network_frame_action(
+            &mut payload,
+            &mut effects,
+            &fired_duplicate,
+            &opp,
+            seed,
+            &topology,
+            &mut state,
+        )
+        .unwrap_or_else(|error| panic!("fired hazard duplicate should apply: {error}"));
+        assert_eq!(
+            effects.duplicate_gaps_ticks().len(),
+            1,
+            "forced/fired hazard duplicate must duplicate frame at sequence {sequence}"
+        );
+
+        let mut payload = vec![0xAB];
+        let mut effects = crucible_engine::ResolvedNetworkFrameEffects::default();
+        let mut state = NetworkEffectRuntimeState::default();
+        apply_network_frame_action(
+            &mut payload,
+            &mut effects,
+            &quiet_duplicate,
+            &opp,
+            seed,
+            &topology,
+            &mut state,
+        )
+        .unwrap_or_else(|error| panic!("quiet hazard duplicate should apply: {error}"));
+        assert!(
+            effects.duplicate_gaps_ticks().is_empty(),
+            "non-fired hazard duplicate must not duplicate frame at sequence {sequence}"
+        );
+    }
+}

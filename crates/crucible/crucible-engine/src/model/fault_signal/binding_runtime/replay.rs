@@ -127,6 +127,7 @@ fn mapping_output_values(output: &ResolvedMappingOutput) -> Vec<SignalValue> {
         ResolvedMappingOutput::Parameter { value, .. } => vec![value.clone()],
         ResolvedMappingOutput::Hazard {
             probability_millionths,
+            ..
         } => vec![SignalValue::ProbabilityMillionths(*probability_millionths)],
         ResolvedMappingOutput::Impulse { event } => vec![event.clone()],
         ResolvedMappingOutput::StateTransition { request, .. } => vec![request.clone()],
