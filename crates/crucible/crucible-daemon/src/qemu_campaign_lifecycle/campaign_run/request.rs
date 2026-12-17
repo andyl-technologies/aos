@@ -198,6 +198,7 @@ pub struct GuardedDefaultCampaignRunRequest {
     pub(super) formal_oracle: Option<Arc<dyn GuardedCampaignFormalOracleEvaluator>>,
     pub(super) limits: GuardedCampaignRunLimits,
     pub(super) hot_fork_pool_policy: HotForkPoolPolicy,
+    pub(super) post_boot_readiness: crucible_engine::PostBootReadinessTrigger,
 }
 
 impl GuardedDefaultCampaignRunRequest {
@@ -234,6 +235,7 @@ impl GuardedDefaultCampaignRunRequest {
             formal_oracle: None,
             limits: GuardedCampaignRunLimits::default(),
             hot_fork_pool_policy: HotForkPoolPolicy::default(),
+            post_boot_readiness: crucible_engine::PostBootReadinessTrigger::default(),
         }
     }
 
@@ -261,6 +263,25 @@ impl GuardedDefaultCampaignRunRequest {
     #[must_use]
     pub const fn hot_fork_pool_policy(&self) -> HotForkPoolPolicy {
         self.hot_fork_pool_policy
+    }
+
+    /// Configures the deterministic post-boot readiness trigger used when
+    /// capturing a one-shot campaign hot-fork template.
+    ///
+    /// Defaults to [`crucible_engine::PostBootReadinessTrigger::GuestMarker`].
+    #[must_use]
+    pub fn with_post_boot_readiness(
+        mut self,
+        trigger: crucible_engine::PostBootReadinessTrigger,
+    ) -> Self {
+        self.post_boot_readiness = trigger;
+        self
+    }
+
+    /// Returns the configured post-boot readiness trigger.
+    #[must_use]
+    pub const fn post_boot_readiness(&self) -> &crucible_engine::PostBootReadinessTrigger {
+        &self.post_boot_readiness
     }
 
     /// Uses one caller-owned cancellation signal for every campaign attempt.

@@ -8,6 +8,99 @@ impl ProductionVmLifecycleLoop {
         self.authority.inner.set_live_network_choice_pause(enabled);
     }
 
+    /// Enables pre-commit pauses on un-overridden searchable storage `WRITE`
+    /// and `FLUSH` opportunities at their exact device completion tick `T_op`.
+    pub fn set_live_storage_choice_pause(&mut self, enabled: bool) {
+        self.transients.storage_choice_pause.set_enabled(enabled);
+    }
+
+    /// Returns the exact unresolved pre-commit storage choice paused at `T_op`, if any.
+    #[must_use]
+    pub fn live_storage_preselection(&self) -> Option<crucible_engine::LiveStoragePreselection> {
+        let cutpoint = self.transients.storage_choice_pause.pending()?;
+        let parent = self.authority.inner.loop_impl().configuration();
+        let selectable = crucible_engine::SignalFaultSelectable::from_binding_choice(
+            parent,
+            cutpoint.at,
+            &cutpoint.choice,
+        )
+        .ok()?;
+        let discovery = selectable.discovery().ok()?;
+        let frontier = crucible_engine::SignalFaultSelectable::runtime_frontier(
+            parent,
+            cutpoint.at,
+            &cutpoint.choice,
+        )
+        .ok()?;
+        Some(crucible_engine::LiveStoragePreselection {
+            parent: parent.clone(),
+            at: cutpoint.at,
+            discovery,
+            frontier,
+            node: cutpoint.node,
+            target: cutpoint.target,
+            operation: cutpoint.operation,
+            phase: cutpoint.phase,
+            request_sequence: cutpoint.request_sequence,
+            choice: cutpoint.choice,
+        })
+    }
+
+    /// Hands an exact pre-commit storage choice to the campaign observation owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when no matching storage preselection is pending.
+    pub fn handoff_live_storage_preselection(
+        &mut self,
+        expected: &crucible_engine::LiveStoragePreselection,
+    ) -> Result<(), SchedulerError> {
+        let parent = self.authority.inner.loop_impl().configuration();
+        if *parent != expected.parent {
+            return Err(SchedulerError::BoundaryViolation {
+                message: String::from(
+                    "live-storage preselection handoff disagrees with the current parent",
+                ),
+            });
+        }
+        self.transients
+            .storage_choice_pause
+            .handoff(
+                &expected.node,
+                expected.request_sequence,
+                expected.phase,
+                expected.at,
+                expected.choice.id,
+            )
+            .map_err(|message| SchedulerError::BoundaryViolation {
+                message: String::from(message),
+            })
+    }
+
+    /// Resolves a paused storage choice through its ordinary default outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when no storage preselection is pending or
+    /// committing its default quantum fails.
+    pub fn settle_live_storage_preselection(&mut self) -> Result<QuantumOutcome, SchedulerError> {
+        let _pending = self
+            .transients
+            .storage_choice_pause
+            .take_for_default_settlement()
+            .map_err(|message| SchedulerError::BoundaryViolation {
+                message: String::from(message),
+            })?;
+        let configuration = self.authority.inner.loop_impl().configuration().clone();
+        QuantumLoop::drive_quantum(
+            self,
+            QuantumRequest {
+                configuration,
+                control: Vec::new(),
+            },
+        )
+    }
+
     /// Allows choice-free boot RUNs to use the host-concurrent scheduler.
     ///
     /// An unexpected selectable poisons the unpublished parallel batch. The
@@ -77,6 +170,7 @@ impl ProductionVmLifecycleLoop {
                 appends: Vec::new(),
                 discoveries: Vec::new(),
                 signal_fault_frontier_start: prefix.signal_fault_frontier_start,
+                quantum_start_frontier: prefix.quantum_start_frontier,
             });
             if !prefix.decisions.is_empty() {
                 let mut prefix_decisions = prefix.decisions;
@@ -169,15 +263,20 @@ impl ProductionVmLifecycleLoop {
         Ok(())
     }
 
-    /// Normalizes only signal-fault frontiers first observed by this quantum.
+    /// Normalizes only signal-fault frontiers first observed by this quantum
+    /// across the inclusive virtual-time window `[quantum_start_frontier, at]`.
     ///
-    /// The scheduler retains older frontiers for checkpoint and replay
-    /// authentication. Re-emitting that history as a later discovery would
-    /// manufacture a branch point after execution had already passed it, so
-    /// callers supply the frontier count captured before the quantum began.
-    pub(super) fn signal_fault_campaign_discoveries_at_current_boundary_since(
+    /// Storage and other mid-quantum device opportunities commit at exact
+    /// coordinates `quantum_start_frontier <= T_op <= at`, where `T_op` may lie
+    /// strictly inside the quantum (`T_op < at`). Filtering over the newly
+    /// appended cursor slice `first..total_frontiers` guarantees every
+    /// mid-quantum opportunity is captured with its exact `frontier.at = T_op`
+    /// preserved while preventing any frontier at a prior quantum's closing
+    /// boundary from being double-reported in the next quantum.
+    pub(in crate::vm_lifecycle) fn signal_fault_campaign_discoveries_in_window_since(
         &self,
         first: usize,
+        quantum_start_frontier: VirtualTime,
     ) -> Result<Vec<crucible_engine::campaign::ChoiceDiscovery>, SchedulerError> {
         if !self.arena.promote_signal_fault_campaign_choices {
             return Ok(Vec::new());
@@ -208,7 +307,11 @@ impl ProductionVmLifecycleLoop {
         let at = loop_impl.frontier();
         for frontier in (first..total_frontiers)
             .filter_map(|index| loop_impl.search_frontier(index))
-            .filter(|frontier| frontier.configuration == *configuration && frontier.at == at)
+            .filter(|frontier| {
+                frontier.configuration == *configuration
+                    && frontier.at >= quantum_start_frontier
+                    && frontier.at <= at
+            })
         {
             let discovery = crucible_engine::SignalFaultSelectable::from_frontier(frontier)
                 .and_then(|selectable| selectable.discovery())
@@ -280,11 +383,12 @@ impl ProductionVmLifecycleLoop {
     pub(super) fn append_live_signal_fault_campaign_discoveries(
         &self,
         first: usize,
+        quantum_start_frontier: VirtualTime,
         outcome: &mut QuantumOutcome,
     ) -> Result<(), SchedulerError> {
-        outcome
-            .discovered_choices
-            .extend(self.signal_fault_campaign_discoveries_at_current_boundary_since(first)?);
+        outcome.discovered_choices.extend(
+            self.signal_fault_campaign_discoveries_in_window_since(first, quantum_start_frontier)?,
+        );
         Ok(())
     }
 }

@@ -136,6 +136,25 @@ where
         Ok(outcome)
     }
 
+    fn settle_live_storage_preselection(&mut self) -> Result<QuantumOutcome, SchedulerError> {
+        let prior_quanta = self.lifecycle.completed_quanta();
+        let outcome = self.lifecycle.settle_live_storage_preselection()?;
+        let completed_quanta = self.lifecycle.completed_quanta();
+        if completed_quanta < prior_quanta {
+            return Err(SchedulerError::BoundaryViolation {
+                message: format!(
+                    "observed scheduler quantum coordinate regressed from {prior_quanta} to {completed_quanta}"
+                ),
+            });
+        }
+        self.evidence.record(
+            completed_quanta,
+            outcome.frontier,
+            &outcome.event_log_entries,
+        )?;
+        Ok(outcome)
+    }
+
     // crucible-lint: allow host-nondeterminism-state -- quantum authority remains with the wrapped scheduler lifecycle; this wrapper retains its successful result.
     fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError> {
         if !self.initial_fingerprints_recorded {

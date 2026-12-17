@@ -478,6 +478,10 @@ where
         self.lifecycle.settle_live_network_preselection()
     }
 
+    fn settle_live_storage_preselection(&mut self) -> Result<QuantumOutcome, SchedulerError> {
+        self.lifecycle.settle_live_storage_preselection()
+    }
+
     fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError> {
         QuantumLoop::drive_quantum(&mut self.lifecycle, request)
     }

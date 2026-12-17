@@ -50,6 +50,7 @@ pub(super) struct PendingLiveNetworkPrefix {
     appends: Vec<SchedulerEventLogAppend>,
     pub(super) discoveries: Vec<crucible_engine::campaign::ChoiceDiscovery>,
     signal_fault_frontier_start: usize,
+    quantum_start_frontier: VirtualTime,
 }
 
 #[cfg(test)]
@@ -60,6 +61,7 @@ impl PendingLiveNetworkPrefix {
             appends: Vec::new(),
             discoveries: Vec::new(),
             signal_fault_frontier_start,
+            quantum_start_frontier: VirtualTime::default(),
         }
     }
 }
@@ -155,6 +157,7 @@ impl ProductionVmLifecycleLoop {
                 pending.publication_started = true;
             }
             let operation = (|| {
+                let quantum_start_frontier = self.authority.inner.loop_impl().frontier();
                 let outcome = merge_host_concurrent_outcomes(outcomes)?;
                 let prefix = PendingLiveNetworkPrefix {
                     decisions: Vec::new(),
@@ -165,6 +168,7 @@ impl ProductionVmLifecycleLoop {
                         .inner
                         .loop_impl()
                         .search_frontiers_len(),
+                    quantum_start_frontier,
                 };
                 if self.authority.inner.live_network_preselection().is_some() {
                     self.transients.pending_live_network_prefix = Some(prefix);
@@ -207,6 +211,7 @@ impl ProductionVmLifecycleLoop {
             self.reconcile_indeterminate_debug_ownership()?;
             let signal_fault_frontier_start =
                 self.authority.inner.loop_impl().search_frontiers_len();
+            let quantum_start_frontier = self.authority.inner.loop_impl().frontier();
             let mut pre_quantum_appends = Vec::new();
             if let Some(append) = self.settle_genesis_entrypoints()? {
                 pre_quantum_appends.push(append);
@@ -253,10 +258,10 @@ impl ProductionVmLifecycleLoop {
                     .inner
                     .loop_impl_mut()
                     .record_pending_signal_fault_search_frontiers(pending_search_choices)?;
-                let mut discoveries = self
-                    .signal_fault_campaign_discoveries_at_current_boundary_since(
-                        signal_fault_frontier_start,
-                    )?;
+                let mut discoveries = self.signal_fault_campaign_discoveries_in_window_since(
+                    signal_fault_frontier_start,
+                    quantum_start_frontier,
+                )?;
                 outcome
                     .discovered_choices
                     .splice(0..0, discoveries.iter().cloned());
@@ -269,6 +274,7 @@ impl ProductionVmLifecycleLoop {
                         .inner
                         .loop_impl()
                         .search_frontiers_len(),
+                    quantum_start_frontier: self.authority.inner.loop_impl().frontier(),
                 });
                 prepend_event_log_appends(&mut outcome, pre_quantum_appends);
                 outcome.scheduler_quiescence = Some(self.authority.inner.loop_impl().quiescence()?);
@@ -299,8 +305,9 @@ impl ProductionVmLifecycleLoop {
                 .loop_impl_mut()
                 .record_pending_signal_fault_search_frontiers(boundary_search_choices)?;
             let live_signal_fault_discoveries = self
-                .signal_fault_campaign_discoveries_at_current_boundary_since(
+                .signal_fault_campaign_discoveries_in_window_since(
                     signal_fault_frontier_start,
+                    quantum_start_frontier,
                 )?;
             let replaying_current_signal_fault_branch = self
                 .arena
@@ -349,6 +356,7 @@ impl ProductionVmLifecycleLoop {
                 prepend_event_log_appends(&mut outcome, pre_quantum_appends);
                 self.append_live_signal_fault_campaign_discoveries(
                     signal_fault_frontier_start,
+                    quantum_start_frontier,
                     &mut outcome,
                 )?;
                 self.capture_debug_runtime_evidence()?;
@@ -477,6 +485,7 @@ impl ProductionVmLifecycleLoop {
                     }
                     self.append_live_signal_fault_campaign_discoveries(
                         signal_fault_frontier_start,
+                        quantum_start_frontier,
                         &mut outcome,
                     )?;
                     self.capture_debug_runtime_evidence()?;
@@ -569,6 +578,7 @@ impl ProductionVmLifecycleLoop {
                     }
                     self.append_live_signal_fault_campaign_discoveries(
                         signal_fault_frontier_start,
+                        quantum_start_frontier,
                         &mut outcome,
                     )?;
                     self.capture_debug_runtime_evidence()?;
@@ -639,6 +649,7 @@ impl ProductionVmLifecycleLoop {
                     appends: pre_quantum_appends.clone(),
                     discoveries: Vec::new(),
                     signal_fault_frontier_start,
+                    quantum_start_frontier,
                 });
                 pre_quantum_decisions.extend(std::mem::take(&mut outcome.decisions));
                 outcome.decisions = pre_quantum_decisions;
@@ -653,16 +664,18 @@ impl ProductionVmLifecycleLoop {
                     appends: pre_quantum_appends,
                     discoveries: Vec::new(),
                     signal_fault_frontier_start,
+                    quantum_start_frontier,
                 },
             )
         })();
         let boundary = self.authority.node_launcher.check_operational_boundary();
         diagnostics::observe_owned_node_diagnostics(&mut self.authority.node_leases);
-        if (operation.is_err() || boundary.is_err())
-            && self.authority.inner.live_network_preselection().is_some()
-        {
-            self.authority.inner.abort_live_network_preselection();
-            self.transients.pending_live_network_prefix.take();
+        if operation.is_err() || boundary.is_err() {
+            if self.authority.inner.live_network_preselection().is_some() {
+                self.authority.inner.abort_live_network_preselection();
+                self.transients.pending_live_network_prefix.take();
+            }
+            self.transients.storage_choice_pause.clear_pending();
         }
         combine_attempt_quantum_boundary(operation, boundary)
     }

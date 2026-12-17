@@ -47,6 +47,7 @@ pub(super) struct WiredSchedulerAndFaults {
         BackendQuantumLoop<SingleScheduler, QemuNodeSet, ProductionFaultNetworkInterceptor>,
     pub(super) block_devices: storage_faults::ProductionBlockDevices,
     pub(super) storage_fault_observations: storage_faults::ProductionStorageObservations,
+    pub(super) storage_choice_pause: storage_faults::SharedLiveStorageChoicePause,
     pub(super) fault_runtime: Arc<std::sync::Mutex<ProductionFaultRuntime>>,
     pub(super) fault_replay_installed: bool,
     pub(super) fault_search_overrides_installed: bool,
@@ -154,6 +155,7 @@ pub(super) fn wire_scheduler_and_faults(
         .map_err(|_| loop_factory_error("production fault runtime lock is poisoned"))?
         .has_search_overrides();
 
+    let storage_choice_pause = storage_faults::SharedLiveStorageChoicePause::new();
     let block_devices = attach_storage_fault_coordinators(
         scenario,
         source,
@@ -162,6 +164,7 @@ pub(super) fn wire_scheduler_and_faults(
         &fault_runtime,
         &fault_evaluation_cursor,
         &storage_fault_observations,
+        &storage_choice_pause,
     )?;
 
     let (active_branch, continuation_branches) = basis.restore_checkpoint.as_ref().map_or_else(
@@ -240,6 +243,7 @@ pub(super) fn wire_scheduler_and_faults(
         inner,
         block_devices,
         storage_fault_observations,
+        storage_choice_pause,
         fault_runtime,
         fault_replay_installed,
         fault_search_overrides_installed,
@@ -671,6 +675,7 @@ fn build_or_restore_fault_runtime(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_storage_fault_coordinators(
     scenario: &ScenarioDef,
     source: &ScenarioDefForm,
@@ -679,6 +684,7 @@ fn attach_storage_fault_coordinators(
     fault_runtime: &Arc<std::sync::Mutex<ProductionFaultRuntime>>,
     fault_evaluation_cursor: &SharedProductionFaultEvaluationCursor,
     storage_fault_observations: &storage_faults::ProductionStorageObservations,
+    storage_choice_pause: &storage_faults::SharedLiveStorageChoicePause,
 ) -> Result<storage_faults::ProductionBlockDevices, LifecycleApiError> {
     let mut block_device_map = BTreeMap::new();
     for (node, block) in &assembled.block_bindings {
@@ -724,7 +730,8 @@ fn attach_storage_fault_coordinators(
             block.target.clone(),
             source.plan().fault_signals(),
             scenario.id(),
-        );
+        )
+        .with_choice_pause(storage_choice_pause.clone());
         if let Some(sink) = config.formal_sink() {
             coordinator = coordinator.with_formal_sink(Arc::clone(sink));
         }

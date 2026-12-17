@@ -166,6 +166,7 @@ pub(crate) struct RunTransients {
     pub(super) pending_live_network_prefix: Option<PendingLiveNetworkPrefix>,
     pub(super) pending_held_host_outcomes: Option<PendingHeldHostOutcomes>,
     pub(super) storage_fault_observations: storage_faults::ProductionStorageObservations,
+    pub(super) storage_choice_pause: storage_faults::SharedLiveStorageChoicePause,
 }
 
 /// Process-neutral frozen modeled state shared across exact and hot tiers.
@@ -1016,6 +1017,7 @@ mod tests {
                         pending_live_network_prefix,
                         pending_held_host_outcomes,
                         storage_fault_observations,
+                        storage_choice_pause,
                     },
             } = lifecycle;
             let _ = (
@@ -1078,6 +1080,7 @@ mod tests {
                 pending_live_network_prefix,
                 pending_held_host_outcomes,
                 storage_fault_observations,
+                storage_choice_pause,
             );
         }
         let _ = assert_five_classes as fn(&ProductionVmLifecycleLoop);

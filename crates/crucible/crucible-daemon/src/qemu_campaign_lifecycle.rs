@@ -137,8 +137,11 @@ use runner::{QemuFreshRunnerResult, bounded_driver_failure};
 mod start_materialization;
 #[cfg(test)]
 use start_materialization::apply_replayed_guest_selectables;
-pub(crate) use start_materialization::materialize_start_from;
 use start_materialization::{authenticated_live_network_start_selection, materialize_fresh_start};
+pub(crate) use start_materialization::{
+    materialize_start_from, scenario_has_searchable_storage_signal_bindings,
+    scenario_uses_live_network_choice_pause,
+};
 
 /// Failure to bind an admitted attempt to a fresh production VM lifecycle.
 #[derive(Debug, Error)]
@@ -234,6 +237,7 @@ pub use campaign_run::{
     GuardedDefaultCampaignResumeProof, GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError,
     GuardedDefaultCampaignRunRequest, GuardedDefaultCampaignSavepoint,
     GuardedDefaultCampaignSupervisorError, GuardedDefaultCampaignWatchFrame, HotForkPoolPolicy,
+    PostBootReadinessTrigger, PostBootReadinessTriggerError, ReadinessTransportProto,
     configure_lifecycle_for_schedule_replay, run_guarded_default_campaign,
     validate_remote_resume_replay_closure,
 };

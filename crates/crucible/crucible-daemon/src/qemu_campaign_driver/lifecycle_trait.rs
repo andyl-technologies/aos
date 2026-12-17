@@ -33,11 +33,20 @@ pub trait QemuModeledAttemptLifecycle {
     /// Enables a preselection pause for a choice-search attempt.
     fn set_live_network_choice_pause(&mut self, _enabled: bool) {}
 
+    /// Enables pre-commit pauses on un-overridden searchable storage `WRITE`
+    /// and `FLUSH` opportunities.
+    fn set_live_storage_choice_pause(&mut self, _enabled: bool) {}
+
     /// Uses concurrent RUNs only within a caller-proven choice-free boot epoch.
     fn set_choice_free_parallel_boot(&mut self, _enabled: bool) {}
 
     /// Returns the unresolved World-network choice at this boundary.
     fn live_network_preselection(&self) -> Option<crucible_engine::LiveNetworkPreselection> {
+        None
+    }
+
+    /// Returns the unresolved pre-commit storage choice at this boundary.
+    fn live_storage_preselection(&self) -> Option<crucible_engine::LiveStoragePreselection> {
         None
     }
 
@@ -52,6 +61,17 @@ pub trait QemuModeledAttemptLifecycle {
         })
     }
 
+    /// Settles a paused storage choice through its default before a higher-priority stop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when there is no valid storage preselection.
+    fn settle_live_storage_preselection(&mut self) -> Result<QuantumOutcome, SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("modeled lifecycle has no live-storage preselection"),
+        })
+    }
+
     /// Hands an exact unresolved choice to a NextChoice observation.
     ///
     /// # Errors
@@ -63,6 +83,20 @@ pub trait QemuModeledAttemptLifecycle {
     ) -> Result<(), SchedulerError> {
         Err(SchedulerError::BoundaryViolation {
             message: String::from("modeled lifecycle has no live-network preselection"),
+        })
+    }
+
+    /// Hands an exact unresolved pre-commit storage choice to a NextChoice observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when the storage preselection does not match.
+    fn handoff_live_storage_preselection(
+        &mut self,
+        _expected: &crucible_engine::LiveStoragePreselection,
+    ) -> Result<(), SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("modeled lifecycle has no live-storage preselection"),
         })
     }
 
@@ -279,6 +313,10 @@ impl QemuModeledAttemptLifecycle for QemuFreshAttemptLifecycle<'_> {
         QemuFreshAttemptLifecycle::set_live_network_choice_pause(self, enabled);
     }
 
+    fn set_live_storage_choice_pause(&mut self, enabled: bool) {
+        QemuFreshAttemptLifecycle::set_live_storage_choice_pause(self, enabled);
+    }
+
     fn set_choice_free_parallel_boot(&mut self, enabled: bool) {
         QemuFreshAttemptLifecycle::set_choice_free_parallel_boot(self, enabled);
     }
@@ -287,8 +325,16 @@ impl QemuModeledAttemptLifecycle for QemuFreshAttemptLifecycle<'_> {
         QemuFreshAttemptLifecycle::live_network_preselection(self)
     }
 
+    fn live_storage_preselection(&self) -> Option<crucible_engine::LiveStoragePreselection> {
+        QemuFreshAttemptLifecycle::live_storage_preselection(self)
+    }
+
     fn settle_live_network_preselection(&mut self) -> Result<QuantumOutcome, SchedulerError> {
         QemuFreshAttemptLifecycle::settle_live_network_preselection(self)
+    }
+
+    fn settle_live_storage_preselection(&mut self) -> Result<QuantumOutcome, SchedulerError> {
+        QemuFreshAttemptLifecycle::settle_live_storage_preselection(self)
     }
 
     fn handoff_live_network_preselection(
@@ -296,6 +342,13 @@ impl QemuModeledAttemptLifecycle for QemuFreshAttemptLifecycle<'_> {
         expected: &crucible_engine::LiveNetworkPreselection,
     ) -> Result<(), SchedulerError> {
         QemuFreshAttemptLifecycle::handoff_live_network_preselection(self, expected)
+    }
+
+    fn handoff_live_storage_preselection(
+        &mut self,
+        expected: &crucible_engine::LiveStoragePreselection,
+    ) -> Result<(), SchedulerError> {
+        QemuFreshAttemptLifecycle::handoff_live_storage_preselection(self, expected)
     }
 
     fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError> {

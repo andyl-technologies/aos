@@ -63,10 +63,19 @@ impl ConsoleSubstringAutomaton {
     /// specific boundary (`event.at() == at`) detect matches ending in `chunk`
     /// even when the same substring also appeared earlier in the stream.
     pub fn feed_detect_new_match(&mut self, chunk: &[u8]) -> bool {
+        self.feed_count_matches(chunk) > 0
+    }
+
+    /// Feeds `chunk` through the automaton and returns the exact number of
+    /// matches whose final byte lies in `chunk` (saturating at `u32::MAX`).
+    ///
+    /// Preserves partial prefix state across chunk boundaries and continues
+    /// scanning past each completed match via the KMP failure table.
+    pub fn feed_count_matches(&mut self, chunk: &[u8]) -> u32 {
         if self.needle.is_empty() {
-            return false;
+            return 0;
         }
-        let mut matched_in_chunk = false;
+        let mut matches = 0u32;
         for &byte in chunk {
             while self.state > 0 && self.needle[self.state] != byte {
                 self.state = self.failure[self.state - 1];
@@ -74,13 +83,13 @@ impl ConsoleSubstringAutomaton {
             if self.needle[self.state] == byte {
                 self.state += 1;
                 if self.state == self.needle.len() {
-                    matched_in_chunk = true;
+                    matches = matches.saturating_add(1);
                     self.matched = true;
                     self.state = self.failure[self.state - 1];
                 }
             }
         }
-        matched_in_chunk
+        matches
     }
 
     /// Reports whether the needle has matched in any chunk fed so far.

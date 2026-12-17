@@ -575,6 +575,7 @@ fn lifecycle_without_backends(
             pending_live_network_prefix: None,
             pending_held_host_outcomes: None,
             storage_fault_observations,
+            storage_choice_pause: storage_faults::SharedLiveStorageChoicePause::new(),
         },
     };
     lifecycle

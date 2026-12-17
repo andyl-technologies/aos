@@ -571,10 +571,11 @@ pub use qemu_campaign_driver::{
 };
 pub use qemu_campaign_lifecycle::{
     GuardedCampaignRunLimits, HotForkPoolPolicy, InteractiveQemuSessionError,
-    QemuAttemptContinuation, QemuAttemptProductionVmLifecycleError, QemuExactCheckpointRefusal,
-    QemuFreshAttemptDriver, QemuFreshAttemptLifecycle, QemuFreshDriveOutcome,
-    QemuFreshExecutionRunnerError, QemuFreshGenesisCheckpointCandidate,
-    QemuFreshGenesisCheckpointError, QemuFreshStartMaterialization, QemuFreshStartReplayError,
+    PostBootReadinessTrigger, PostBootReadinessTriggerError, QemuAttemptContinuation,
+    QemuAttemptProductionVmLifecycleError, QemuExactCheckpointRefusal, QemuFreshAttemptDriver,
+    QemuFreshAttemptLifecycle, QemuFreshDriveOutcome, QemuFreshExecutionRunnerError,
+    QemuFreshGenesisCheckpointCandidate, QemuFreshGenesisCheckpointError,
+    QemuFreshStartMaterialization, QemuFreshStartReplayError, ReadinessTransportProto,
     build_guarded_interactive_qemu_session, build_guarded_resumed_qemu_session,
 };
 pub(crate) use qemu_campaign_lifecycle::{

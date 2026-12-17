@@ -247,6 +247,7 @@ pub(super) struct CampaignRunHotForkPoolOwner {
     pending_parent_restores: Arc<Mutex<Vec<DeferredParentLeaseRestore>>>,
     tracked: Mutex<Vec<TrackedHotForkAnchor>>,
     post_boot_attempted: Mutex<bool>,
+    pub(super) post_boot_readiness: crucible_engine::PostBootReadinessTrigger,
     max_templates: usize,
 }
 
@@ -295,6 +296,7 @@ impl CampaignRunHotForkPoolOwner {
             pending_parent_restores,
             tracked: Mutex::new(Vec::new()),
             post_boot_attempted: Mutex::new(false),
+            post_boot_readiness: request.post_boot_readiness.clone(),
             max_templates,
         })
     }

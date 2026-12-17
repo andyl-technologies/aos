@@ -87,6 +87,9 @@ use bootstrap::{
     campaign_run_exact_checkpoint_store, run_guarded_default_campaign_with_repository,
     run_guarded_default_campaign_with_store, validate_initial_replay,
 };
+pub use crucible_engine::{
+    PostBootReadinessTrigger, PostBootReadinessTriggerError, ReadinessTransportProto,
+};
 use driver_loop::*;
 use executor::{SynchronousCampaignExecutor, SynchronousCampaignExecutorError};
 use exploration::{

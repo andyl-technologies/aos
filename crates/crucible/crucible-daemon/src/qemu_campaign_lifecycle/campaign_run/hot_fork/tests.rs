@@ -1636,3 +1636,211 @@ fn attempt_hot_fork_eligible_admits_signal_fault_replay_and_declines_app_random(
     );
     assert!(!provider::attempt_hot_fork_eligible(&app_execution));
 }
+
+#[test]
+fn post_boot_readiness_trigger_request_default_and_fail_closed_validation() {
+    use crucible_engine::{
+        PostBootReadinessTrigger, PostBootReadinessTriggerError, ReadinessTransportProto,
+    };
+
+    let (scenario, primary) = multi_choice_scenario(256, 2);
+    let request = crate::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest::new(
+        scenario.clone(),
+        Seed::from_u64(1),
+        "engine-v1",
+        "qemu-v1",
+        ProductionVmLifecycleConfig::new(
+            "qemu-system-x86_64",
+            "plugin.so",
+            "vmlinuz",
+            "rootfs.img",
+            "/tmp/crucible-readiness-test",
+        ),
+        UnprivilegedAttemptHostConfig::new(
+            PathBuf::from("/tmp/crucible-readiness-test"),
+            "readiness-test",
+            Duration::from_secs(5),
+        )
+        .expect("host config"),
+        AttemptResourceLimits::new(16, 1_000_000, 1, 1024 * 1024 * 1024).expect("resource limits"),
+    );
+    assert_eq!(
+        request.post_boot_readiness(),
+        &PostBootReadinessTrigger::GuestMarker,
+        "default post-boot readiness trigger must remain GuestMarker for backward compatibility"
+    );
+
+    let custom = PostBootReadinessTrigger::AllOf(vec![
+        PostBootReadinessTrigger::ConsolePattern {
+            node: Some(primary.clone()),
+            pattern: String::from("READY"),
+            match_count: 2,
+        },
+        PostBootReadinessTrigger::NetworkPortReady {
+            node: primary.clone(),
+            port: 8080,
+            proto: ReadinessTransportProto::Tcp,
+        },
+        PostBootReadinessTrigger::VirtualTimeHorizon { ticks: 5_000 },
+    ]);
+    let request = request.with_post_boot_readiness(custom.clone());
+    assert_eq!(request.post_boot_readiness(), &custom);
+    super::super::bootstrap::validate_post_boot_readiness::<
+        crate::qemu_campaign_lifecycle::GuardedDefaultCampaignProductionRunnerError,
+    >(&custom, &scenario)
+    .expect("valid composite post-boot readiness trigger must pass validation");
+
+    // Fail-closed validation checks: empty pattern, zero match_count, zero port,
+    // zero ticks, empty AllOf, and unknown scenario VM nodes.
+    assert_eq!(
+        PostBootReadinessTrigger::ConsolePattern {
+            node: None,
+            pattern: String::new(),
+            match_count: 1,
+        }
+        .validate(),
+        Err(PostBootReadinessTriggerError::EmptyConsolePattern)
+    );
+    assert_eq!(
+        PostBootReadinessTrigger::ConsolePattern {
+            node: None,
+            pattern: String::from("READY"),
+            match_count: 0,
+        }
+        .validate(),
+        Err(PostBootReadinessTriggerError::ZeroMatchCount)
+    );
+    assert_eq!(
+        PostBootReadinessTrigger::NetworkPortReady {
+            node: primary.clone(),
+            port: 0,
+            proto: ReadinessTransportProto::Tcp,
+        }
+        .validate(),
+        Err(PostBootReadinessTriggerError::ZeroPort)
+    );
+    assert_eq!(
+        PostBootReadinessTrigger::VirtualTimeHorizon { ticks: 0 }.validate(),
+        Err(PostBootReadinessTriggerError::ZeroVirtualTimeHorizon)
+    );
+    assert_eq!(
+        PostBootReadinessTrigger::AllOf(Vec::new()).validate(),
+        Err(PostBootReadinessTriggerError::EmptyAllOf)
+    );
+
+    let unknown_console = PostBootReadinessTrigger::ConsolePattern {
+        node: Some(NodeId {
+            name: String::from("nonexistent-vm"),
+        }),
+        pattern: String::from("READY"),
+        match_count: 1,
+    };
+    assert!(
+        super::super::bootstrap::validate_post_boot_readiness::<
+            crate::qemu_campaign_lifecycle::GuardedDefaultCampaignProductionRunnerError,
+        >(&unknown_console, &scenario)
+        .is_err(),
+        "unknown VM node in ConsolePattern must fail closed"
+    );
+
+    let unknown_port = PostBootReadinessTrigger::NetworkPortReady {
+        node: NodeId {
+            name: String::from("nonexistent-vm"),
+        },
+        port: 5432,
+        proto: ReadinessTransportProto::Tcp,
+    };
+    assert!(
+        super::super::bootstrap::validate_post_boot_readiness::<
+            crate::qemu_campaign_lifecycle::GuardedDefaultCampaignProductionRunnerError,
+        >(&unknown_port, &scenario)
+        .is_err(),
+        "unknown VM node in NetworkPortReady must fail closed"
+    );
+}
+
+#[test]
+fn post_boot_readiness_evaluator_covers_guest_marker_console_network_horizon_and_all_of() {
+    use crucible_engine::{
+        PostBootReadinessEvaluator, PostBootReadinessTrigger, ReadinessTransportProto,
+    };
+
+    let vm0 = NodeId {
+        name: String::from("vm-0"),
+    };
+    let vm1 = NodeId {
+        name: String::from("vm-1"),
+    };
+    let expected = BTreeSet::from([vm0.clone(), vm1.clone()]);
+
+    // Build a deterministic IPv4/TCP Ethernet frame from vm-0:8080 (non-RST SYN-ACK).
+    let mut tcp_frame = vec![0_u8; 14 + 20 + 20];
+    let dst_mac = crucible_engine::backend::deterministic_node_mac(&vm1);
+    let src_mac = crucible_engine::backend::deterministic_node_mac(&vm0);
+    tcp_frame[0..6].copy_from_slice(&dst_mac);
+    tcp_frame[6..12].copy_from_slice(&src_mac);
+    tcp_frame[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
+    tcp_frame[14] = 0x45; // IPv4, IHL=5
+    tcp_frame[23] = 6; // TCP
+    tcp_frame[34..36].copy_from_slice(&8080_u16.to_be_bytes()); // src port
+    tcp_frame[36..38].copy_from_slice(&40000_u16.to_be_bytes()); // dst port
+    tcp_frame[47] = 0x12; // SYN | ACK (not RST)
+
+    let trigger = PostBootReadinessTrigger::AllOf(vec![
+        PostBootReadinessTrigger::ConsolePattern {
+            node: Some(vm0.clone()),
+            pattern: String::from("SERVER_UP"),
+            match_count: 2,
+        },
+        PostBootReadinessTrigger::NetworkPortReady {
+            node: vm0.clone(),
+            port: 8080,
+            proto: ReadinessTransportProto::Tcp,
+        },
+        PostBootReadinessTrigger::VirtualTimeHorizon { ticks: 500 },
+    ]);
+    let mut evaluator =
+        PostBootReadinessEvaluator::new(&trigger, expected).expect("valid evaluator");
+    assert!(!evaluator.is_satisfied());
+
+    let mut log = EventLog::new();
+    // Quantum 1: chunk-split console bytes ("SER" + "VER_UP") satisfy only 1 of 2 matches.
+    let q1 = log
+        .append_observable_events([
+            ObservableEvent::console_output(
+                VirtualTime { ticks: 10 },
+                vm0.clone(),
+                b"boot SER".to_vec(),
+            ),
+            ObservableEvent::console_output(
+                VirtualTime { ticks: 20 },
+                vm0.clone(),
+                b"VER_UP\n".to_vec(),
+            ),
+        ])
+        .expect("q1 events")
+        .entries;
+    evaluator.observe_quantum(VirtualTime { ticks: 200 }, &q1);
+    assert!(!evaluator.is_satisfied());
+
+    // Quantum 2: second console match + TCP frame from vm-0:8080, but virtual time still < 500.
+    let q2 = log
+        .append_observable_events([
+            ObservableEvent::console_output(VirtualTime { ticks: 30 }, vm0, b"SERVER_UP".to_vec()),
+            ObservableEvent::network_delivered(
+                VirtualTime { ticks: 40 },
+                Some(crucible_engine::LinkId {
+                    name: String::from("lan"),
+                }),
+                tcp_frame,
+            ),
+        ])
+        .expect("q2 events")
+        .entries;
+    evaluator.observe_quantum(VirtualTime { ticks: 400 }, &q2);
+    assert!(!evaluator.is_satisfied());
+
+    // Quantum 3: virtual time reaches 500 -> AllOf is now satisfied!
+    evaluator.observe_quantum(VirtualTime { ticks: 500 }, &[]);
+    assert!(evaluator.is_satisfied());
+}

@@ -753,7 +753,8 @@ impl ProductionVmLifecycleLoop {
                     block.target.clone(),
                     self.inputs.source.plan().fault_signals(),
                     self.inputs.scenario.id(),
-                );
+                )
+                .with_choice_pause(self.transients.storage_choice_pause.clone());
                 if let Some(sink) = formal_sink.as_ref() {
                     coordinator.set_formal_sink(Some(Arc::clone(sink)));
                 }

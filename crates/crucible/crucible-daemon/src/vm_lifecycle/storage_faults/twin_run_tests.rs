@@ -1117,7 +1117,10 @@ fn coordinator_post_settlement_verification_fails_closed_on_unsettled_or_undercl
     let admitted = coordinator
         .admit_head_request(&mut servicer, 100)
         .unwrap_or_else(|error| panic!("admit should succeed: {error}"));
-    assert_eq!(admitted, Some(100));
+    assert_eq!(
+        admitted,
+        block_coordinator::AdmitHeadRequestOutcome::Admitted(100)
+    );
     servicer
         .process_one_storage_request()
         .unwrap_or_else(|error| panic!("request intake should succeed: {error}"));
@@ -1135,4 +1138,303 @@ fn coordinator_post_settlement_verification_fails_closed_on_unsettled_or_undercl
         unsettled.is_err(),
         "unsettled execution opportunity at <= effective_icount must fail closed"
     );
+}
+
+fn build_searchable_storage_choice_fixture() -> TwinRunFixture {
+    let owner = NodeId {
+        name: String::from("storage-node"),
+    };
+    let vm = crucible_engine::WorldNode {
+        id: owner.clone(),
+        arch: VmArchitecture::X86_64,
+        memory_mib: 64,
+        cmdline: String::new(),
+        ready_point: crucible_engine::ReadyPoint::FixedIcount {
+            icount: Icount { retired: 0 },
+        },
+        white_box: crucible_engine::WhiteBoxPolicy::Disabled,
+        smp_vcpus: crucible_engine::NodeTemplate::DEFAULT_SMP_VCPUS,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    };
+    let block = crucible_engine::WorldIoNode::block(
+        NodeId {
+            name: String::from("choice-block"),
+        },
+        owner.clone(),
+        crucible_engine::WorldIoCoreConfig::new(),
+        crucible_engine::ContentAddressedBlobRef::from_hash(ContentHash::from_bytes(&[0_u8; 4096])),
+        4096,
+        crucible_engine::WorldBlockLatency::new(0, 0, 0, 0, 0),
+    );
+    let target = ResolvedFaultTarget::BlockDevice {
+        device: block.fault_target_hash(),
+    };
+
+    let eio_status_id = FaultObjectId::parse("choice-eio-status")
+        .unwrap_or_else(|error| panic!("status id: {error}"));
+    let topology = crucible_engine::model::WorldFaultTopology {
+        storage_devices: vec![crucible_engine::model::WorldStorageFaultDevice {
+            id: SignalId::parse("choice-block-contract")
+                .unwrap_or_else(|error| panic!("contract id: {error}")),
+            device: SignalId::parse("choice-block")
+                .unwrap_or_else(|error| panic!("device id: {error}")),
+            kind: crucible_engine::model::WorldStorageKind::Block,
+            persistence: crucible_engine::model::WorldStoragePersistence {
+                logical_block_bytes: 512,
+                physical_sector_bytes: 4096,
+                atomic_write_bytes: 512,
+                length_bytes: 4096,
+                discard_granularity_bytes: 4096,
+                maximum_request_bytes: 4096,
+                volatile_cache_bytes: 4096,
+                controller_buffer_bytes: 0,
+                flush_semantics: crucible_engine::model::WorldFlushSemantics::WritebackBarrier,
+                discard_semantics: crucible_engine::model::WorldDiscardSemantics::DeterministicZero,
+                completion_durability:
+                    crucible_engine::model::WorldCompletionDurability::VolatileCacheAccepted,
+                cache_entries: 64,
+                controller_entries: 0,
+                persistence_dependencies: 64,
+                retained_versions_per_interval: 4,
+            },
+            media: crucible_engine::model::WorldStorageMedia::Ram { page_bytes: 4096 },
+            fault_domains: Vec::new(),
+        }],
+        storage_policy_artifacts: vec![WorldStoragePolicyArtifact {
+            id: eio_status_id.clone(),
+            semantic_version: 1,
+            artifact: StoragePolicyArtifactKind::TypedResult(StoragePolicyTypedResult::Block {
+                result: StoragePolicyResult::IoError,
+            }),
+        }],
+        ..crucible_engine::model::WorldFaultTopology::default()
+    };
+
+    let world = World::from_node_defs_and_links(
+        vec![
+            crucible_engine::WorldNodeDef::Vm(vm),
+            crucible_engine::WorldNodeDef::Io(block),
+        ],
+        Vec::new(),
+    )
+    .unwrap_or_else(|error| panic!("choice world: {error}"))
+    .with_fault_topology(topology)
+    .unwrap_or_else(|error| panic!("choice topology: {error}"));
+
+    let always_prob_id =
+        SignalId::parse("always-prob").unwrap_or_else(|error| panic!("signal id: {error}"));
+    let prob_shape = SignalShape::new(
+        SignalValueType::ProbabilityMillionths,
+        SignalUnit::ProbabilityMillionths,
+        0,
+    )
+    .unwrap_or_else(|error| panic!("prob shape: {error}"));
+    let program = SignalProgram::new(
+        vec![SignalNode {
+            id: always_prob_id.clone(),
+            domain: SignalDomain::VirtualTime,
+            output: prob_shape,
+            inputs: Vec::new(),
+            kind: SignalNodeKind::Constant {
+                value: SignalValue::ProbabilityMillionths(1_000_000),
+            },
+        }],
+        vec![always_prob_id.clone()],
+        SignalResourceLimits::default(),
+    )
+    .unwrap_or_else(|error| panic!("choice signal program: {error}"));
+
+    let target_set = ResolvedTargetSet::new(vec![target.clone()], false)
+        .unwrap_or_else(|error| panic!("target set: {error}"));
+    let ops = OperationSet::new(vec![
+        FaultOperation::StorageWrite,
+        FaultOperation::StorageFlush,
+    ])
+    .unwrap_or_else(|error| panic!("ops: {error}"));
+    let phases: std::collections::BTreeSet<FaultPhase> =
+        [FaultPhase::Resolve].into_iter().collect();
+    let filter = OpportunityFilter {
+        adapter: crucible_engine::model::FaultAdapter::Storage,
+        target_kinds: [FaultTargetKind::BlockDevice].into_iter().collect(),
+        operations: ops.clone(),
+        phases: phases.clone(),
+    };
+    let deliver_effect = EffectRequest::new(
+        EFFECT_SEMANTIC_VERSION,
+        EffectLifetime::Opportunity,
+        EffectSpecification::Storage(StorageEffectSpecification::OperationFailure {
+            operations: ops,
+            probability: crucible_engine::model::ProbabilityMillionths::new(1_000_000)
+                .unwrap_or_else(|error| panic!("probability: {error}")),
+            status: eio_status_id,
+        }),
+    )
+    .unwrap_or_else(|error| panic!("deliver effect: {error}"));
+    let binding = FaultBinding::new(
+        FaultObjectId::parse("storage-branch-eio")
+            .unwrap_or_else(|error| panic!("binding id: {error}")),
+        vec![always_prob_id],
+        BindingSampling::AtOpportunity,
+        BindingMapping::Hazard,
+        TargetSelector::Exact(target_set),
+        phases,
+        deliver_effect,
+        Some(filter),
+        BindingSearchPolicy::BranchOutcome {
+            maximum_branches: PositiveU64::new("maximum_branches", 4)
+                .unwrap_or_else(|error| panic!("maximum_branches: {error}")),
+            max_fires_per_path: None,
+        },
+        BindingObservabilityPolicy {
+            samples: SampleObservation::ChangesAndEffects,
+            record_inactive_opportunities: false,
+            retain_mapped_values: true,
+        },
+        &program,
+    )
+    .unwrap_or_else(|error| panic!("searchable storage binding: {error}"));
+
+    let signal_plan =
+        FaultSignalPlan::new(vec![program], vec![binding], FaultResourceLimits::default())
+            .unwrap_or_else(|error| panic!("signal plan: {error}"));
+    TwinRunFixture {
+        world,
+        owner,
+        target,
+        signal_plan,
+        seed: ContentHash::from_bytes(b"storage-choice-pause-seed"),
+    }
+}
+
+#[test]
+fn live_storage_choice_pause_halts_pre_commit_for_write_and_flush_and_skips_when_overridden() {
+    let fixture = build_searchable_storage_choice_fixture();
+    let write_req = BlockRequest::write(1, 0, vec![0xAA_u8; 512]);
+    let flush_req = BlockRequest::flush(2);
+    let requests = vec![(150, write_req), (250, flush_req)];
+    let (file, region_len) = create_region_with_requests(&requests);
+
+    let mut servicer = QemuLiveBlockIoServicer::from_shmem_fd_with_base_and_latency(
+        file.as_file().as_fd(),
+        region_len,
+        0,
+        BaseImage::new(vec![0_u8; 4096]),
+        BlockLatency::new(0, 0, 0, 0, 0),
+    )
+    .unwrap_or_else(|error| panic!("servicer: {error}"));
+    servicer
+        .configure_storage_faults(test_block_durability_config(), true)
+        .unwrap_or_else(|error| panic!("configure durability: {error}"));
+
+    let mut nodes = QemuNodeSet::new();
+    let mut inner_runtime = ProductionFaultRuntime::new(
+        fixture.signal_plan.clone(),
+        Some(Arc::new(EmptySignalArtifacts)),
+        SignalBoundarySnapshot::default(),
+        fixture.seed,
+        super::super::fault_implementation::test_host_manifests(),
+        &nodes,
+    )
+    .unwrap_or_else(|error| panic!("runtime: {error}"));
+    inner_runtime
+        .evaluate_boundary(
+            FaultCoordinate {
+                virtual_ticks: 0,
+                retired_instructions: None,
+            },
+            0,
+            &mut nodes,
+        )
+        .unwrap_or_else(|error| panic!("initial boundary: {error}"));
+
+    let runtime = Arc::new(Mutex::new(inner_runtime));
+    let choice_pause = SharedLiveStorageChoicePause::new();
+    choice_pause.set_enabled(true);
+    let mut coordinator = ProductionBlockFaultCoordinator::new(
+        Arc::clone(&runtime),
+        Arc::new(Mutex::new(ProductionFaultEvaluationCursor::default())),
+        Arc::new(Mutex::new(ProductionFaultObservationJournal::default())),
+        Arc::new(Mutex::new(BTreeMap::new())),
+        fixture.world.clone(),
+        fixture.owner.clone(),
+        fixture.target.clone(),
+        &fixture.signal_plan,
+        fixture.seed,
+    )
+    .with_choice_pause(choice_pause.clone());
+
+    // 1. Un-overridden searchable WRITE at T_op = 150 must pause cleanly pre-commit.
+    let step = coordinator
+        .service_block_io(&mut servicer, 150)
+        .unwrap_or_else(|error| panic!("service ready write: {error}"));
+    assert_eq!(step.choice_pause_icount, Some(150));
+    assert_eq!(step.delivered, 0);
+    let write_cutpoint = choice_pause
+        .pending()
+        .unwrap_or_else(|| panic!("pending WRITE cutpoint must be recorded"));
+    assert_eq!(write_cutpoint.at, VirtualTime { ticks: 150 });
+    assert_eq!(write_cutpoint.operation, FaultOperation::StorageWrite);
+    assert_eq!(write_cutpoint.phase, FaultPhase::Resolve);
+    assert!(!write_cutpoint.choice.overridden);
+    assert!(
+        runtime
+            .lock()
+            .unwrap_or_else(|_| panic!("runtime lock"))
+            .drain_search_choices()
+            .is_empty(),
+        "pre-commit pause must not mutate fault runtime search choices"
+    );
+
+    // 2. Settling via single-shot default bypass commits the WRITE without re-pausing.
+    let _taken = choice_pause
+        .take_for_default_settlement()
+        .unwrap_or_else(|error| panic!("take for default settlement: {error}"));
+    let write_settled = coordinator
+        .service_block_io(&mut servicer, 150)
+        .unwrap_or_else(|error| panic!("settle write: {error}"));
+    assert_eq!(write_settled.choice_pause_icount, None);
+    assert_eq!(write_settled.delivered, 1);
+    assert!(choice_pause.pending().is_none());
+
+    // 3. Un-overridden searchable FLUSH at T_op = 250 must also pause pre-commit.
+    let flush_step = coordinator
+        .service_block_io(&mut servicer, 250)
+        .unwrap_or_else(|error| panic!("service ready flush: {error}"));
+    assert_eq!(flush_step.choice_pause_icount, Some(250));
+    assert_eq!(flush_step.delivered, 0);
+    let flush_cutpoint = choice_pause
+        .pending()
+        .unwrap_or_else(|| panic!("pending FLUSH cutpoint must be recorded"));
+    assert_eq!(flush_cutpoint.at, VirtualTime { ticks: 250 });
+    assert_eq!(flush_cutpoint.operation, FaultOperation::StorageFlush);
+    assert!(!flush_cutpoint.choice.overridden);
+
+    // 4. Installing an explicit SearchOverride for T_op = 250 causes the same
+    //    FLUSH to skip pausing (even with choice_pause enabled) and commit directly!
+    choice_pause.clear_pending();
+    let flush_override = crucible_engine::model::FutureSearchOverride::unpinned(
+        flush_cutpoint.choice.id,
+        crucible_engine::model::SearchOverride {
+            candidate_index: 0,
+            candidates_digest: flush_cutpoint.choice.candidates_digest,
+            candidate: crucible_engine::model::BindingSearchCandidate::Outcome(false),
+            parent_branch: None,
+        },
+    );
+    runtime
+        .lock()
+        .unwrap_or_else(|_| panic!("runtime lock"))
+        .install_future_search_overrides(vec![flush_override])
+        .unwrap_or_else(|error| panic!("install future search override: {error}"));
+    let overridden_step = coordinator
+        .service_block_io(&mut servicer, 250)
+        .unwrap_or_else(|error| panic!("service overridden flush: {error}"));
+    assert_eq!(
+        overridden_step.choice_pause_icount, None,
+        "explicit override at T_op must bypass pre-op storage pause"
+    );
+    assert_eq!(overridden_step.delivered, 1);
+    assert!(choice_pause.pending().is_none());
 }

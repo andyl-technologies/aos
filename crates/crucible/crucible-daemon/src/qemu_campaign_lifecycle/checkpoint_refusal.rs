@@ -92,6 +92,13 @@ macro_rules! forward_qemu_lifecycle_status_methods {
             );
         }
 
+        fn set_live_storage_choice_pause(&mut self, enabled: bool) {
+            crate::QemuFreshAttemptLifecycleOwner::set_live_storage_choice_pause(
+                &mut self.$field,
+                enabled,
+            );
+        }
+
         fn set_choice_free_parallel_boot(&mut self, enabled: bool) {
             crate::QemuFreshAttemptLifecycleOwner::set_choice_free_parallel_boot(
                 &mut self.$field,
@@ -103,11 +110,25 @@ macro_rules! forward_qemu_lifecycle_status_methods {
             crate::QemuFreshAttemptLifecycleOwner::live_network_preselection(&self.$field)
         }
 
+        fn live_storage_preselection(&self) -> Option<crucible_engine::LiveStoragePreselection> {
+            crate::QemuFreshAttemptLifecycleOwner::live_storage_preselection(&self.$field)
+        }
+
         fn handoff_live_network_preselection(
             &mut self,
             expected: &crucible_engine::LiveNetworkPreselection,
         ) -> Result<(), crucible_engine::SchedulerError> {
             crate::QemuFreshAttemptLifecycleOwner::handoff_live_network_preselection(
+                &mut self.$field,
+                expected,
+            )
+        }
+
+        fn handoff_live_storage_preselection(
+            &mut self,
+            expected: &crucible_engine::LiveStoragePreselection,
+        ) -> Result<(), crucible_engine::SchedulerError> {
+            crate::QemuFreshAttemptLifecycleOwner::handoff_live_storage_preselection(
                 &mut self.$field,
                 expected,
             )

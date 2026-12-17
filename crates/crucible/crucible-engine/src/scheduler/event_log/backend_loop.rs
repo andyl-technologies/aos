@@ -67,6 +67,22 @@ pub trait BackendNetworkOutputInterceptor<L, B> {
         pending_outputs: &mut Vec<BackendNetworkOutput>,
         outputs: &mut Vec<BackendNetworkOutput>,
     ) -> Result<Vec<SchedulerEventLogAppend>, SchedulerError>;
+
+    /// Previews one canonically routed frame without mutating fault-runtime or
+    /// scheduler state, returning a pre-frame pause reservation when an
+    /// un-overridden searchable signal-network binding applies at `frontier`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when previewing the frame fails closed.
+    fn preview_network_output_preselection(
+        &self,
+        _loop_impl: &L,
+        _frontier: VirtualTime,
+        _output: &BackendNetworkOutput,
+    ) -> Result<Option<LiveNetworkPreselection>, SchedulerError> {
+        Ok(None)
+    }
 }
 
 /// Inert interceptor used by backends without signal-driven network effects.
@@ -710,13 +726,70 @@ where
             vec![network_outputs]
         };
         let mut batches = batches.into_iter();
-        let mut appends = Vec::new();
+        let mut appends: Vec<SchedulerEventLogAppend> = Vec::new();
         let mut decisions = Vec::new();
         let mut discoveries = Vec::new();
         let mut configuration = None;
         while let Some(mut network_outputs) = batches.next() {
             if network_outputs.is_empty() {
                 continue;
+            }
+            if self.pause_before_live_network_choice && network_outputs.len() == 1 {
+                let release_at = admission::pending_network_release_time(
+                    &self.loop_impl,
+                    &self.frozen_network_output_times,
+                    &network_outputs[0],
+                )?;
+                if let Some(choice) = self
+                    .network_output_interceptor
+                    .preview_network_output_preselection(
+                        &self.loop_impl,
+                        release_at,
+                        &network_outputs[0],
+                    )?
+                {
+                    let advanced = choice.parent.clone();
+                    discoveries.push(choice.discovery.clone());
+                    configuration = Some(advanced.clone());
+                    let mut outcome = QuantumOutcome {
+                        configuration: advanced,
+                        frontier,
+                        advanced_node: None,
+                        resolved_events: Vec::new(),
+                        decisions: decisions.clone(),
+                        discovered_choices: discoveries,
+                        event_log_entries: Vec::new(),
+                        event_log_segment_bytes: Vec::new(),
+                        event_log_segment_text: String::new(),
+                        event_log_segment_hash: None,
+                        event_log_offset: EventLogOffset::default(),
+                        scheduler_quiescence: None,
+                    };
+                    for append in &appends {
+                        append_to_outcome(&mut outcome, append.clone());
+                    }
+                    self.preselection = Some(BackendPendingPreselection {
+                        choice,
+                        remaining_outputs: network_outputs,
+                        remaining_unintercepted_outputs: batches.flatten().collect(),
+                        pending_network_outputs: std::mem::take(&mut self.pending_network_outputs),
+                        pending_observations: std::mem::take(&mut self.pending_observations),
+                        rng_evidence: Vec::new(),
+                        observations: Vec::new(),
+                        outcome: outcome.clone(),
+                        handed_off: false,
+                        from_interceptor: true,
+                        selected: None,
+                        selected_decision_count: 0,
+                        selected_event_count: 0,
+                    });
+                    return Ok(BackendNetworkSettlement {
+                        decisions,
+                        configuration,
+                        appends,
+                        reservation: Some(outcome),
+                    });
+                }
             }
             appends.extend(admission::intercept_at_release_times(
                 &mut self.network_output_interceptor,
@@ -817,6 +890,7 @@ where
                     observations: Vec::new(),
                     outcome: outcome.clone(),
                     handed_off: false,
+                    from_interceptor: false,
                     selected: None,
                     selected_decision_count: 0,
                     selected_event_count: 0,

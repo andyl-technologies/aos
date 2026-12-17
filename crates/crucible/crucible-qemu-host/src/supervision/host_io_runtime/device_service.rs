@@ -108,6 +108,11 @@ impl QemuLiveHostIoRuntime {
             snapshot.control_boundary_ack,
             &serviced,
         );
+        if let Some(pause_icount) = serviced.choice_pause_icount {
+            self.storage_choice_pause_icount = Some(pause_icount);
+            block.last_quiescent_check_icount = None;
+            return Ok(false);
+        }
         let made_progress = serviced.processed > 0 || serviced.delivered > 0;
         if made_progress {
             block.last_quiescent_check_icount = None;

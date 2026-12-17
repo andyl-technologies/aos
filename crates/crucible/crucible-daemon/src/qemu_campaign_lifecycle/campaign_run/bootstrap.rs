@@ -18,6 +18,68 @@ pub fn run_guarded_default_campaign(
     run_guarded_default_campaign_with_hot_fork_host(request, host)
 }
 
+pub(in super::super) fn validate_post_boot_readiness<E>(
+    trigger: &crucible_engine::PostBootReadinessTrigger,
+    scenario: &ScenarioDefForm,
+) -> Result<(), GuardedDefaultCampaignRunError<E>>
+where
+    E: Error + 'static,
+{
+    trigger.validate().map_err(|_| {
+        GuardedDefaultCampaignRunError::Codec(CampaignCodecError::InvalidValue {
+            reason: "post-boot readiness trigger failed fail-closed validation",
+        })
+    })?;
+    let vm_nodes: BTreeSet<&str> = scenario
+        .world()
+        .vm_nodes()
+        .iter()
+        .map(|node| node.id.name.as_str())
+        .collect();
+    validate_post_boot_readiness_nodes(trigger, &vm_nodes)
+}
+
+fn validate_post_boot_readiness_nodes<E>(
+    trigger: &crucible_engine::PostBootReadinessTrigger,
+    vm_nodes: &BTreeSet<&str>,
+) -> Result<(), GuardedDefaultCampaignRunError<E>>
+where
+    E: Error + 'static,
+{
+    match trigger {
+        crucible_engine::PostBootReadinessTrigger::GuestMarker
+        | crucible_engine::PostBootReadinessTrigger::VirtualTimeHorizon { .. } => Ok(()),
+        crucible_engine::PostBootReadinessTrigger::ConsolePattern { node, .. } => {
+            if let Some(node) = node
+                && !vm_nodes.contains(node.name.as_str())
+            {
+                return Err(GuardedDefaultCampaignRunError::Codec(
+                    CampaignCodecError::InvalidValue {
+                        reason: "post-boot readiness console pattern names unknown scenario VM node",
+                    },
+                ));
+            }
+            Ok(())
+        }
+        crucible_engine::PostBootReadinessTrigger::NetworkPortReady { node, .. } => {
+            if !vm_nodes.contains(node.name.as_str()) {
+                return Err(GuardedDefaultCampaignRunError::Codec(
+                    CampaignCodecError::InvalidValue {
+                        reason: "post-boot readiness network port names unknown scenario VM node",
+                    },
+                ));
+            }
+            Ok(())
+        }
+        crucible_engine::PostBootReadinessTrigger::AllOf(children) => {
+            for child in children {
+                validate_post_boot_readiness_nodes(child, vm_nodes)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(in super::super) fn run_guarded_default_campaign_with_hot_fork_host<H>(
     request: GuardedDefaultCampaignRunRequest,
     host: H,
@@ -29,6 +91,11 @@ where
         > + Send
         + 'static,
 {
+    request
+        .limits
+        .validate()
+        .map_err(GuardedDefaultCampaignRunError::Codec)?;
+    validate_post_boot_readiness(&request.post_boot_readiness, &request.scenario)?;
     validate_initial_replay(&request)?;
     validate_resume_source(&request)?;
     validate_fresh_qemu_scenario_resources(&request.scenario, request.resources)
@@ -154,6 +221,7 @@ where
         .limits
         .validate()
         .map_err(GuardedDefaultCampaignRunError::Codec)?;
+    validate_post_boot_readiness(&request.post_boot_readiness, &request.scenario)?;
     validate_initial_replay(&request)?;
     validate_resume_source(&request)?;
     validate_fresh_qemu_scenario_resources(&request.scenario, request.resources)
@@ -241,6 +309,7 @@ where
     R: CrucibleExecutionRunner,
     R::Error: Error + Send + Sync + 'static,
 {
+    validate_post_boot_readiness(&request.post_boot_readiness, &request.scenario)?;
     validate_initial_replay(&request)?;
     validate_resume_source(&request)?;
 

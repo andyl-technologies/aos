@@ -367,31 +367,67 @@ impl QemuBlockFaultCoordinator for ProductionBlockFaultCoordinator {
         self.record_device_outcomes(servicer, guest_icount)?;
         self.service_array_rebuild(servicer, now_ticks)?;
         let mut aggregate = QemuLiveBlockIoServiceStep::default();
+        // Settle any already-admitted opportunity due at or before `now_ticks`
+        // (for example, a WRITE/FLUSH that previously paused pre-commit at a
+        // Resolve/Persist/Deliver storage choice cutpoint) before admitting a
+        // newer request from the ring.
+        let had_unsettled_opportunity = servicer
+            .next_storage_execution_opportunity(now_ticks)
+            .map_err(|error| storage_error("inspect block execution opportunity", error))?
+            .is_some()
+            || servicer
+                .next_storage_persistence_opportunity(now_ticks)
+                .map_err(|error| storage_error("inspect block persistence opportunity", error))?
+                .is_some()
+            || servicer
+                .next_storage_delivery_opportunity(now_ticks)
+                .map_err(|error| storage_error("inspect block delivery opportunity", error))?
+                .is_some();
+        if had_unsettled_opportunity {
+            self.settle_opportunities(
+                servicer,
+                guest_icount,
+                guest_icount,
+                now_ticks,
+                &mut aggregate,
+            )?;
+            if aggregate.choice_pause_icount.is_none() {
+                self.verify_post_settlement_invariants(servicer, guest_icount, None)?;
+            }
+            return Ok(aggregate);
+        }
         let mut effective_icount = guest_icount;
         let mut admitted_request_ticks = None;
-        if let Some(request_ticks) = self.admit_head_request(servicer, guest_icount)? {
-            // The ring entry proves the guest has reached at least
-            // `request_ticks`, even when the host's lock-free `NodeSlot`
-            // snapshot predates `current_icount` publication. Clamp settlement
-            // up to `request_ticks` so zero-latency resolve/deliver phases
-            // cannot defer behind a subsequent request's admit phase.
-            effective_icount = effective_icount.max(request_ticks);
-            if effective_icount < request_ticks {
-                if let Ok(mut runtime) = self.runtime.lock() {
-                    runtime.poison();
-                }
-                return Err(storage_error(
-                    "validate block service icount",
-                    format!(
-                        "effective settlement icount {effective_icount} is behind admitted request icount {request_ticks}"
-                    ),
-                ));
+        match self.admit_head_request(servicer, guest_icount)? {
+            AdmitHeadRequestOutcome::Empty => {}
+            AdmitHeadRequestOutcome::PausedForChoice(pause_tick) => {
+                aggregate.choice_pause_icount = Some(pause_tick);
+                return Ok(aggregate);
             }
-            admitted_request_ticks = Some(request_ticks);
-            let intake = servicer
-                .process_one_storage_request()
-                .map_err(|error| storage_error("consume coordinated block request", error))?;
-            absorb_intake(&mut aggregate, intake)?;
+            AdmitHeadRequestOutcome::Admitted(request_ticks) => {
+                // The ring entry proves the guest has reached at least
+                // `request_ticks`, even when the host's lock-free `NodeSlot`
+                // snapshot predates `current_icount` publication. Clamp settlement
+                // up to `request_ticks` so zero-latency resolve/deliver phases
+                // cannot defer behind a subsequent request's admit phase.
+                effective_icount = effective_icount.max(request_ticks);
+                if effective_icount < request_ticks {
+                    if let Ok(mut runtime) = self.runtime.lock() {
+                        runtime.poison();
+                    }
+                    return Err(storage_error(
+                        "validate block service icount",
+                        format!(
+                            "effective settlement icount {effective_icount} is behind admitted request icount {request_ticks}"
+                        ),
+                    ));
+                }
+                admitted_request_ticks = Some(request_ticks);
+                let intake = servicer
+                    .process_one_storage_request()
+                    .map_err(|error| storage_error("consume coordinated block request", error))?;
+                absorb_intake(&mut aggregate, intake)?;
+            }
         }
         self.settle_opportunities(
             servicer,
@@ -400,7 +436,13 @@ impl QemuBlockFaultCoordinator for ProductionBlockFaultCoordinator {
             effective_icount,
             &mut aggregate,
         )?;
-        self.verify_post_settlement_invariants(servicer, effective_icount, admitted_request_ticks)?;
+        if aggregate.choice_pause_icount.is_none() {
+            self.verify_post_settlement_invariants(
+                servicer,
+                effective_icount,
+                admitted_request_ticks,
+            )?;
+        }
         Ok(aggregate)
     }
 }

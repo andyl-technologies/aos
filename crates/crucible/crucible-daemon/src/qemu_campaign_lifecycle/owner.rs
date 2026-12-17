@@ -35,11 +35,20 @@ pub trait QemuFreshAttemptLifecycleOwner {
     /// Enables a one-RUN preselection pause for live-network choice attempts.
     fn set_live_network_choice_pause(&mut self, _enabled: bool) {}
 
+    /// Enables pre-commit pauses on un-overridden searchable storage `WRITE`
+    /// and `FLUSH` opportunities at their exact device completion tick.
+    fn set_live_storage_choice_pause(&mut self, _enabled: bool) {}
+
     /// Enables concurrent execution until the audited choice-free boot marker.
     fn set_choice_free_parallel_boot(&mut self, _enabled: bool) {}
 
     /// Returns the exact unresolved network choice at this boundary.
     fn live_network_preselection(&self) -> Option<crucible_engine::LiveNetworkPreselection> {
+        None
+    }
+
+    /// Returns the exact unresolved pre-commit storage choice at this boundary.
+    fn live_storage_preselection(&self) -> Option<crucible_engine::LiveStoragePreselection> {
         None
     }
 
@@ -69,6 +78,17 @@ pub trait QemuFreshAttemptLifecycleOwner {
         })
     }
 
+    /// Resolves a paused storage choice through its ordinary default outcome.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when no storage preselection is pending.
+    fn settle_live_storage_preselection(&mut self) -> Result<QuantumOutcome, SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("lifecycle has no live-storage preselection"),
+        })
+    }
+
     /// Hands an exact network choice to the observation owner.
     ///
     /// # Errors
@@ -80,6 +100,20 @@ pub trait QemuFreshAttemptLifecycleOwner {
     ) -> Result<(), SchedulerError> {
         Err(SchedulerError::BoundaryViolation {
             message: String::from("lifecycle has no live-network preselection"),
+        })
+    }
+
+    /// Hands an exact pre-commit storage choice to the observation owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when no matching storage preselection is pending.
+    fn handoff_live_storage_preselection(
+        &mut self,
+        _expected: &crucible_engine::LiveStoragePreselection,
+    ) -> Result<(), SchedulerError> {
+        Err(SchedulerError::BoundaryViolation {
+            message: String::from("lifecycle has no live-storage preselection"),
         })
     }
 
@@ -389,12 +423,20 @@ impl QemuFreshAttemptLifecycleOwner for ProductionVmLifecycleLoop {
         ProductionVmLifecycleLoop::set_live_network_choice_pause(self, enabled);
     }
 
+    fn set_live_storage_choice_pause(&mut self, enabled: bool) {
+        ProductionVmLifecycleLoop::set_live_storage_choice_pause(self, enabled);
+    }
+
     fn set_choice_free_parallel_boot(&mut self, enabled: bool) {
         ProductionVmLifecycleLoop::set_choice_free_parallel_boot(self, enabled);
     }
 
     fn live_network_preselection(&self) -> Option<crucible_engine::LiveNetworkPreselection> {
         ProductionVmLifecycleLoop::live_network_preselection(self)
+    }
+
+    fn live_storage_preselection(&self) -> Option<crucible_engine::LiveStoragePreselection> {
+        ProductionVmLifecycleLoop::live_storage_preselection(self)
     }
 
     fn select_live_network_preselection(
@@ -408,11 +450,22 @@ impl QemuFreshAttemptLifecycleOwner for ProductionVmLifecycleLoop {
         ProductionVmLifecycleLoop::settle_live_network_preselection(self)
     }
 
+    fn settle_live_storage_preselection(&mut self) -> Result<QuantumOutcome, SchedulerError> {
+        ProductionVmLifecycleLoop::settle_live_storage_preselection(self)
+    }
+
     fn handoff_live_network_preselection(
         &mut self,
         expected: &crucible_engine::LiveNetworkPreselection,
     ) -> Result<(), SchedulerError> {
         ProductionVmLifecycleLoop::handoff_live_network_preselection(self, expected)
+    }
+
+    fn handoff_live_storage_preselection(
+        &mut self,
+        expected: &crucible_engine::LiveStoragePreselection,
+    ) -> Result<(), SchedulerError> {
+        ProductionVmLifecycleLoop::handoff_live_storage_preselection(self, expected)
     }
 
     fn drive_quantum(&mut self, request: QuantumRequest) -> Result<QuantumOutcome, SchedulerError> {
@@ -707,6 +760,12 @@ impl<'a> QemuFreshAttemptLifecycle<'a> {
         self.owner.set_live_network_choice_pause(enabled);
     }
 
+    /// Enables pre-commit pauses on un-overridden searchable storage `WRITE`
+    /// and `FLUSH` opportunities.
+    pub fn set_live_storage_choice_pause(&mut self, enabled: bool) {
+        self.owner.set_live_storage_choice_pause(enabled);
+    }
+
     /// Enables concurrent execution through an audited choice-free boot epoch.
     pub fn set_choice_free_parallel_boot(&mut self, enabled: bool) {
         self.owner.set_choice_free_parallel_boot(enabled);
@@ -716,6 +775,12 @@ impl<'a> QemuFreshAttemptLifecycle<'a> {
     #[must_use]
     pub fn live_network_preselection(&self) -> Option<crucible_engine::LiveNetworkPreselection> {
         self.owner.live_network_preselection()
+    }
+
+    /// Returns the exact unresolved pre-commit storage choice, if present.
+    #[must_use]
+    pub fn live_storage_preselection(&self) -> Option<crucible_engine::LiveStoragePreselection> {
+        self.owner.live_storage_preselection()
     }
 
     /// Commits a replayed live-network selection at its reserved boundary.
@@ -739,6 +804,15 @@ impl<'a> QemuFreshAttemptLifecycle<'a> {
         self.owner.settle_live_network_preselection()
     }
 
+    /// Resolves a paused storage choice through its ordinary default decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when the storage preselection cannot be settled.
+    pub fn settle_live_storage_preselection(&mut self) -> Result<QuantumOutcome, SchedulerError> {
+        self.owner.settle_live_storage_preselection()
+    }
+
     /// Hands the exact reservation to a NextChoice observation.
     ///
     /// # Errors
@@ -749,6 +823,18 @@ impl<'a> QemuFreshAttemptLifecycle<'a> {
         expected: &crucible_engine::LiveNetworkPreselection,
     ) -> Result<(), SchedulerError> {
         self.owner.handoff_live_network_preselection(expected)
+    }
+
+    /// Hands the exact pre-commit storage choice to a NextChoice observation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError`] when the storage preselection does not match.
+    pub fn handoff_live_storage_preselection(
+        &mut self,
+        expected: &crucible_engine::LiveStoragePreselection,
+    ) -> Result<(), SchedulerError> {
+        self.owner.handoff_live_storage_preselection(expected)
     }
 
     /// Returns the absolute scheduler-quantum coordinate at the current boundary.

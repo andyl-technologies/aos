@@ -146,6 +146,7 @@ fn terminal_slot_observation_replaces_pre_consumption_device_state() {
             first_request_icount: Some(10),
             computed_completion_icount: Some(20),
             next_completion_icount: None,
+            choice_pause_icount: None,
         },
     );
 

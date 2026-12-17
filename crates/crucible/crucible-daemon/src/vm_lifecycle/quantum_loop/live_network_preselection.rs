@@ -17,6 +17,7 @@ impl ProductionVmLifecycleLoop {
             appends,
             discoveries,
             signal_fault_frontier_start,
+            quantum_start_frontier,
         } = prefix;
         let observations = Arc::clone(&self.transients.storage_fault_observations);
         let mut queued = observations
@@ -94,8 +95,16 @@ impl ProductionVmLifecycleLoop {
         }
         self.append_live_signal_fault_campaign_discoveries(
             signal_fault_frontier_start,
+            quantum_start_frontier,
             &mut outcome,
         )?;
+        if let Some(storage_choice) = self.live_storage_preselection()
+            && !outcome
+                .discovered_choices
+                .contains(&storage_choice.discovery)
+        {
+            outcome.discovered_choices.push(storage_choice.discovery);
+        }
         if let Some(witness) = held_stop {
             self.authority
                 .inner

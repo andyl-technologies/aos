@@ -2,6 +2,53 @@
 
 use super::*;
 
+/// Reports whether `scenario` declares any searchable signal-fault network binding.
+pub(crate) fn scenario_has_searchable_network_signal_bindings(scenario: &ScenarioDefForm) -> bool {
+    scenario
+        .plan()
+        .fault_signals()
+        .bindings()
+        .iter()
+        .any(|binding| {
+            binding.effect().kind().descriptor().adapter
+                == crucible_engine::model::FaultAdapter::Network
+                && !matches!(
+                    binding.search(),
+                    crucible_engine::model::BindingSearchPolicy::Fixed
+                )
+        })
+}
+
+/// Reports whether `scenario` requires live network-choice preselection pauses.
+///
+/// Both white-box `fault.network` selectables and searchable signal-fault
+/// network bindings pause before frame commitment so sibling branches can be
+/// discovered cleanly at their exact network cutpoint.
+pub(crate) fn scenario_uses_live_network_choice_pause(scenario: &ScenarioDefForm) -> bool {
+    scenario
+        .selectables()
+        .declaration("fault.network")
+        .is_some()
+        || scenario_has_searchable_network_signal_bindings(scenario)
+}
+
+/// Reports whether `scenario` declares any searchable signal-fault storage binding.
+pub(crate) fn scenario_has_searchable_storage_signal_bindings(scenario: &ScenarioDefForm) -> bool {
+    scenario
+        .plan()
+        .fault_signals()
+        .bindings()
+        .iter()
+        .any(|binding| {
+            binding.effect().kind().descriptor().adapter
+                == crucible_engine::model::FaultAdapter::Storage
+                && !matches!(
+                    binding.search(),
+                    crucible_engine::model::BindingSearchPolicy::Fixed
+                )
+        })
+}
+
 pub(super) fn materialize_fresh_start<F, D>(
     lifecycle: &mut dyn QemuFreshAttemptLifecycleOwner,
     input: &CrucibleAttemptExecution,
@@ -55,14 +102,11 @@ pub(crate) fn materialize_start_from<F, D>(
 
     // Match drive_modeled_attempt_inner's live network-choice pause policy so
     // replay produces identical per-route EvaluationBoundary(Quantum) framing
-    // whenever `fault.network` is declared, even when a NextChoice scenario
-    // contains no campaign network branches.
+    // whenever `fault.network` or a searchable signal-fault network binding is
+    // declared, even when a NextChoice scenario contains no campaign network
+    // branches.
     lifecycle.set_live_network_choice_pause(
-        input
-            .scenario()
-            .selectables()
-            .declaration("fault.network")
-            .is_some()
+        scenario_uses_live_network_choice_pause(input.scenario())
             && (input.attempt().stop().accepts_next_choice()
                 || target.schedule.decisions().iter().any(|decision| {
                     matches!(decision, Decision::Selection(selection) if selection.is_campaign_branch())
