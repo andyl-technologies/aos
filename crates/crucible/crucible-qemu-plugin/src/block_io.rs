@@ -30,7 +30,7 @@ mod inbound_head;
 mod wire;
 
 pub use completion::*;
-pub(crate) use demux::{BlockInboundHeadPeek, BufferedBlockDequeue};
+pub(crate) use demux::BlockInboundHeadPeek;
 pub use errors::*;
 pub use inbound_head::BlockInboundHead;
 pub use wire::*;

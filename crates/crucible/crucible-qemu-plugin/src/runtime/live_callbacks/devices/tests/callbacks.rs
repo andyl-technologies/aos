@@ -670,7 +670,7 @@ fn live_device_ninep_continuation_restores_exact_request_id_and_rejects_in_fligh
 }
 
 #[test]
-fn live_block_poll_demultiplexes_out_of_order_responses_for_concurrent_requests() {
+fn live_block_poll_defers_non_head_caller_until_head_owner_consumes_response() {
     let slot = NodeSlot::new(KIND_VM);
     let ceiling = authorize_advance_ceiling(0, 100, None)
         .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
@@ -735,16 +735,18 @@ fn live_block_poll_demultiplexes_out_of_order_responses_for_concurrent_requests(
         &response_6,
     );
 
-    // Coroutine 5 polls first: response 6 is buffered and coroutine 5 stays pending.
+    // Coroutine 5 polls first: response 6 stays untouched at the ring head and
+    // coroutine 5 stays pending until coroutine 6 consumes it.
     let mut output_5 = [0_u8; 4];
     assert_eq!(
         devices
             .poll_block(&slot, 12, 0, 5, &mut output_5)
             .unwrap_or_else(|error| panic!(
-                "out-of-order head must buffer instead of failing: {error}"
+                "sibling-owned head must defer instead of failing: {error}"
             )),
         QEMU_PLUGIN_BLOCK_POLL_PENDING
     );
+    assert_eq!(storage.block_in_header.read_index(), 5);
     assert!(
         devices
             .block_tokens
@@ -752,13 +754,14 @@ fn live_block_poll_demultiplexes_out_of_order_responses_for_concurrent_requests(
     );
     assert!(
         devices
-            .block_completed
+            .block_tokens
             .contains_key(&BlockRequestIdentity::new(0, 6))
     );
+    assert!(devices.block_completed.is_empty());
     assert_eq!(devices.freeze.pending_requests(), 2);
     assert_eq!(slot.snapshot().device_io_active, 1);
 
-    // Checkpoint save must still reject while a buffered response awaits its coroutine.
+    // Checkpoint save must still reject while both tokens remain in flight.
     assert_eq!(
         devices.save_block_transport(&mut []),
         Err(LiveDeviceCallbackError::TransportContinuationBusy {
@@ -768,30 +771,27 @@ fn live_block_poll_demultiplexes_out_of_order_responses_for_concurrent_requests(
         })
     );
 
-    // Small output buffer on buffered response 6 must stay pending without losing it.
+    // Small output buffer on response 6 must stay pending without losing it.
     let mut too_small = [0xaa_u8; 2];
     assert_eq!(
         devices
             .poll_block(&slot, 12, 0, 6, &mut too_small)
-            .unwrap_or_else(|error| panic!("small buffered output must stay pending: {error}")),
+            .unwrap_or_else(|error| panic!("small output buffer must stay pending: {error}")),
         QEMU_PLUGIN_BLOCK_POLL_PENDING
     );
     assert_eq!(too_small, [0xaa_u8; 2]);
-    assert!(
-        devices
-            .block_completed
-            .contains_key(&BlockRequestIdentity::new(0, 6))
-    );
+    assert_eq!(storage.block_in_header.read_index(), 5);
 
-    // Coroutine 6 polls with full buffer and receives response 6 immediately.
+    // Coroutine 6 polls with full buffer and receives response 6 directly.
     let mut output_6 = [0_u8; 4];
     assert_eq!(
         devices
             .poll_block(&slot, 12, 0, 6, &mut output_6)
-            .unwrap_or_else(|error| panic!("buffered response 6 should complete: {error}")),
+            .unwrap_or_else(|error| panic!("head response 6 should complete: {error}")),
         4
     );
     assert_eq!(&output_6, b"six!");
+    assert_eq!(storage.block_in_header.read_index(), 6);
     assert!(devices.block_completed.is_empty());
     assert_eq!(devices.freeze.pending_requests(), 1);
     assert_eq!(slot.snapshot().device_io_active, 1);
@@ -822,7 +822,7 @@ fn live_block_poll_demultiplexes_out_of_order_responses_for_concurrent_requests(
 }
 
 #[test]
-fn live_block_poll_drains_other_ready_responses_to_deliver_target_in_same_poll() {
+fn live_block_poll_enforces_strict_head_order_across_queued_responses() {
     let slot = NodeSlot::new(KIND_VM);
     let ceiling = authorize_advance_ceiling(0, 100, None)
         .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
@@ -873,31 +873,56 @@ fn live_block_poll_drains_other_ready_responses_to_deliver_target_in_same_poll()
         );
     }
 
-    // Polling request 0 drains due responses 2 and 1 and delivers request 0 directly.
+    // Ring head is response 2: polling request 0 or 1 must stay pending without
+    // advancing `read_index` or skipping past earlier queued completions.
     let mut output_0 = [0_u8; 4];
     assert_eq!(
         devices
             .poll_block(&slot, 10, 0, 0, &mut output_0)
-            .unwrap_or_else(|error| panic!(
-                "request 0 should complete after draining 2 and 1: {error}"
-            )),
+            .unwrap_or_else(|error| panic!("non-head poll 0 should defer: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 1, &mut [])
+            .unwrap_or_else(|error| panic!("non-head poll 1 should defer: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+    assert_eq!(storage.block_in_header.read_index(), 0);
+    assert_eq!(devices.freeze.pending_requests(), 3);
+    assert_eq!(slot.snapshot().device_io_active, 1);
+
+    // Coroutine 2 consumes the head response first.
+    let mut output_2 = [0_u8; 4];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 2, &mut output_2)
+            .unwrap_or_else(|error| panic!("head response 2 should deliver: {error}")),
         4
     );
-    assert_eq!(&output_0, b"zero");
-    assert_eq!(storage.block_in_header.read_index(), 3);
+    assert_eq!(&output_2, b"two!");
+    assert_eq!(storage.block_in_header.read_index(), 1);
     assert_eq!(devices.freeze.pending_requests(), 2);
-    assert_eq!(slot.snapshot().device_io_active, 1);
     assert!(
         !devices
             .block_reissue_preserve
             .contains(&BlockRequestIdentity::new(0, 1))
     );
 
-    // Buffered RetryPreserveId authorizes preserved retry only when coroutine 1 polls.
+    // Ring head is now response 1: request 0 still defers until request 1 polls.
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 0, &mut output_0)
+            .unwrap_or_else(|error| panic!("request 0 must wait behind head 1: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+    assert_eq!(storage.block_in_header.read_index(), 1);
+
+    // RetryPreserveId authorizes preserved retry when coroutine 1 consumes head.
     assert_eq!(
         devices
             .poll_block(&slot, 10, 0, 1, &mut [])
-            .unwrap_or_else(|error| panic!("buffered retry disposition should deliver: {error}")),
+            .unwrap_or_else(|error| panic!("head retry disposition should deliver: {error}")),
         QEMU_PLUGIN_BLOCK_RETRY_PRESERVE_ID
     );
     assert!(
@@ -905,17 +930,19 @@ fn live_block_poll_drains_other_ready_responses_to_deliver_target_in_same_poll()
             .block_reissue_preserve
             .contains(&BlockRequestIdentity::new(0, 1))
     );
+    assert_eq!(storage.block_in_header.read_index(), 2);
     assert_eq!(devices.freeze.pending_requests(), 1);
     assert_eq!(slot.snapshot().device_io_active, 1);
 
-    let mut output_2 = [0_u8; 4];
+    // Ring head is now response 0: request 0 completes and releases device_io_active.
     assert_eq!(
         devices
-            .poll_block(&slot, 10, 0, 2, &mut output_2)
-            .unwrap_or_else(|error| panic!("buffered response 2 should deliver: {error}")),
+            .poll_block(&slot, 10, 0, 0, &mut output_0)
+            .unwrap_or_else(|error| panic!("head response 0 should deliver: {error}")),
         4
     );
-    assert_eq!(&output_2, b"two!");
+    assert_eq!(&output_0, b"zero");
+    assert_eq!(storage.block_in_header.read_index(), 3);
     assert_eq!(devices.freeze.pending_requests(), 0);
     assert_eq!(slot.snapshot().device_io_active, 0);
 }
@@ -1038,29 +1065,50 @@ fn live_block_poll_fails_closed_on_duplicate_response_for_in_flight_token() {
         &second_dup,
     );
 
+    // Request 0 defers while tracked request 1 owns the head response.
     let mut output = [0_u8; 4];
     assert_eq!(
-        devices.poll_block(&slot, 10, 0, 0, &mut output),
-        Err(LiveDeviceCallbackError::DuplicateBlockResponse {
-            epoch: 0,
-            request_id: 1,
-        })
+        devices
+            .poll_block(&slot, 10, 0, 0, &mut output)
+            .unwrap_or_else(|error| panic!("non-head poll 0 should defer: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
     );
+    assert_eq!(storage.block_in_header.read_index(), 0);
+
+    // Request 1 consumes its primary response, leaving the duplicate at head.
+    let mut output_1 = [0_u8; 4];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 1, &mut output_1)
+            .unwrap_or_else(|error| panic!("request 1 should consume primary response: {error}")),
+        4
+    );
+    assert_eq!(&output_1, b"one1");
     assert_eq!(storage.block_in_header.read_index(), 1);
+
+    // The duplicate primary response for completed request 1 is no longer tracked,
+    // so request 0 fails closed with UnexpectedResponse without consuming it.
+    assert!(matches!(
+        devices.poll_block(&slot, 10, 0, 0, &mut output),
+        Err(LiveDeviceCallbackError::Block {
+            source: BlockIoError::UnexpectedResponse {
+                expected_request_id: 0,
+                actual_request_id: 1,
+                ..
+            }
+        })
+    ));
+    assert_eq!(storage.block_in_header.read_index(), 1);
+    assert!(devices.block_completed.is_empty());
     assert!(
-        devices
-            .block_completed
-            .contains_key(&BlockRequestIdentity::new(0, 1))
-    );
-    assert!(
-        devices
+        !devices
             .block_tokens
-            .contains_key(&BlockRequestIdentity::new(0, 0))
+            .contains_key(&BlockRequestIdentity::new(0, 1))
     );
 }
 
 #[test]
-fn live_block_poll_out_of_order_preserves_transport_event_and_history_ordering() {
+fn live_block_poll_head_order_preserves_transport_event_and_history_ordering() {
     let slot = NodeSlot::new(KIND_VM);
     let ceiling = authorize_advance_ceiling(0, 100, None)
         .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
@@ -1107,8 +1155,28 @@ fn live_block_poll_out_of_order_preserves_transport_event_and_history_ordering()
         );
     }
 
-    // Request 0 drains response 1 and stops before the asynchronous event.
+    // Request 0 defers while response 1 sits at the ring head.
     let mut output_0 = [0_u8; 4];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 0, &mut output_0)
+            .unwrap_or_else(|error| panic!("poll 0 should defer behind head 1: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+    assert_eq!(storage.block_in_header.read_index(), 0);
+
+    // Request 1 consumes response 1 and records it in completed history.
+    let mut output_1 = [0_u8; 4];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 1, &mut output_1)
+            .unwrap_or_else(|error| panic!("head request 1 should complete: {error}")),
+        4
+    );
+    assert_eq!(&output_1, b"one!");
+    assert_eq!(storage.block_in_header.read_index(), 1);
+
+    // Request 0 now pauses before the asynchronous duplicate transport event.
     assert_eq!(
         devices
             .poll_block(&slot, 10, 0, 0, &mut output_0)
@@ -1130,7 +1198,7 @@ fn live_block_poll_out_of_order_preserves_transport_event_and_history_ordering()
         .unwrap_or_else(|error| panic!("duplicate event should commit: {error}"));
     assert_eq!(storage.block_in_header.read_index(), 2);
 
-    // Now request 0 and buffered request 1 both complete cleanly.
+    // Now request 0 completes cleanly and releases device_io_active.
     assert_eq!(
         devices
             .poll_block(&slot, 10, 0, 0, &mut output_0)
@@ -1140,15 +1208,6 @@ fn live_block_poll_out_of_order_preserves_transport_event_and_history_ordering()
         4
     );
     assert_eq!(&output_0, b"zero");
-
-    let mut output_1 = [0_u8; 4];
-    assert_eq!(
-        devices
-            .poll_block(&slot, 10, 0, 1, &mut output_1)
-            .unwrap_or_else(|error| panic!("buffered request 1 should complete: {error}")),
-        4
-    );
-    assert_eq!(&output_1, b"one!");
     assert_eq!(devices.freeze.pending_requests(), 0);
     assert_eq!(slot.snapshot().device_io_active, 0);
 }
@@ -1591,26 +1650,22 @@ fn out_of_order_block_demux_holds_deadline_frozen_until_buffered_response_is_con
     );
     slot.store_device_completion_deadline_tick(d2);
 
-    // Race B: Coroutine 0 wakes first (FIFO), demuxes request 1 out of the
-    // inbound ring into `block_completed`, and gets PENDING.
+    // Race B: Coroutine 0 wakes first (FIFO), sees request 1 at the inbound
+    // ring head, and gets PENDING without dequeuing request 1.
     let mut out0 = [0_u8; 4];
     assert_eq!(
         state
             .block_poll(0, 0, &mut out0)
-            .unwrap_or_else(|error| panic!(
-                "coroutine 0 poll should demux and stay pending: {error}"
-            )),
+            .unwrap_or_else(|error| panic!("coroutine 0 poll should defer behind head 1: {error}")),
         QEMU_PLUGIN_BLOCK_POLL_PENDING
     );
-    assert_eq!(
-        storage.block_in_header.read_index(),
-        storage.block_in_header.write_index()
-    );
-    assert_eq!(state.block_completed_pending.load(Ordering::Acquire), 1);
+    assert_eq!(storage.block_in_header.read_index(), 0);
+    assert_eq!(storage.block_in_header.write_index(), 1);
+    assert_eq!(state.block_completed_pending.load(Ordering::Acquire), 0);
 
-    // Even though the inbound ring is now empty and slot deadline is D2,
-    // `block_completed_pending != 0` keeps effective deadline at 0 so Coroutine 0's
-    // `on_block_wait` cannot arm an idle advance to D2 ahead of Coroutine 1.
+    // Because request 1's response remains unconsumed in the inbound ring,
+    // effective deadline stays 0 so Coroutine 0's `on_block_wait` cannot arm
+    // an idle advance to D2 ahead of Coroutine 1.
     assert_eq!(state.effective_device_completion_deadline_tick(), 0);
     assert_eq!(
         state.max_advance_icount(),
@@ -1622,7 +1677,8 @@ fn out_of_order_block_demux_holds_deadline_frozen_until_buffered_response_is_con
         .unwrap_or_else(|error| panic!("coroutine 0 block wait must not arm D2: {error}"));
     assert!(!state.idle_advance_is_pending());
 
-    // An undersized retry by Coroutine 1 must leave `block_completed_pending` intact.
+    // An undersized retry by Coroutine 1 must keep the response unconsumed and
+    // leave the effective deadline frozen at 0.
     let mut short = [0_u8; 2];
     assert_eq!(
         state
@@ -1630,20 +1686,21 @@ fn out_of_order_block_demux_holds_deadline_frozen_until_buffered_response_is_con
             .unwrap_or_else(|error| panic!("short buffer retry should stay pending: {error}")),
         QEMU_PLUGIN_BLOCK_POLL_PENDING
     );
-    assert_eq!(state.block_completed_pending.load(Ordering::Acquire), 1);
+    assert_eq!(storage.block_in_header.read_index(), 0);
     assert_eq!(state.effective_device_completion_deadline_tick(), 0);
 
-    // Coroutine 1 drains its buffered response; `block_completed_pending` returns
-    // to 0, exposing D2, while halted vCPUs are marked dispatchable so Coroutine 0
-    // cannot jump over Coroutine 1's completion IRQ at D1 before RR syncs.
+    // Coroutine 1 drains its head response directly, exposing D2, while halted
+    // vCPUs are marked dispatchable so Coroutine 0 cannot jump over Coroutine 1's
+    // completion IRQ at D1 before RR syncs.
     let mut out1 = [0_u8; 4];
     assert_eq!(
         state
             .block_poll(0, 1, &mut out1)
-            .unwrap_or_else(|error| panic!("coroutine 1 should drain buffered response: {error}")),
+            .unwrap_or_else(|error| panic!("coroutine 1 should drain head response: {error}")),
         4
     );
     assert_eq!(&out1, b"demx");
+    assert_eq!(storage.block_in_header.read_index(), 1);
     assert_eq!(state.block_completed_pending.load(Ordering::Acquire), 0);
     assert_eq!(state.effective_device_completion_deadline_tick(), d2);
     assert_eq!(state.exact_event_tick(), Ok(d2));
@@ -1960,4 +2017,321 @@ fn block_poll_completion_marks_halted_vcpus_dispatchable_and_clears_initial_wait
             .unwrap_or_else(|error| panic!("initial-wait lock should be free: {error}"))
             .is_empty()
     );
+}
+
+#[test]
+fn split_wake_three_vs_two_chunks_preserves_submission_order_under_inverted_coqueue() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 100, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let mut devices = LiveDeviceCallbackState::new(
+        0,
+        storage.block_pair(),
+        storage.ninep_pair(),
+        1,
+        storage.accelerator_rings(),
+    )
+    .unwrap_or_else(|error| panic!("live devices should bind fixed rings: {error}"));
+
+    let mut next_request_id: u32 = 0;
+    let mut submitted_chunks: Vec<(&'static str, u32, u64)> = Vec::new();
+    let submit_chunk = |devices: &mut LiveDeviceCallbackState,
+                        storage: &DeviceRingStorage,
+                        next_request_id: &mut u32,
+                        submitted_chunks: &mut Vec<(&'static str, u32, u64)>,
+                        label: &'static str,
+                        icount: u64,
+                        offset: u64|
+     -> u32 {
+        let request_id = *next_request_id;
+        *next_request_id += 1;
+        devices
+            .submit_block(&slot, icount, 0, request_id, 0, offset, None, 4)
+            .unwrap_or_else(|error| panic!("{label} chunk {request_id} should submit: {error}"));
+        let frame = storage
+            .block_out_header
+            .dequeue(&storage.block_out_entries)
+            .unwrap_or_else(|error| panic!("{label} outbound should dequeue: {error}"));
+        assert!(frame.is_some());
+        submitted_chunks.push((label, request_id, offset));
+        request_id
+    };
+
+    // Coroutine A has 3 chunks (offsets 0, 4096, 8192); Coroutine B has 2 chunks
+    // (offsets 16384, 20480). Both submit chunk 1 and park as [A(0), B(1)].
+    let a1 = submit_chunk(
+        &mut devices,
+        &storage,
+        &mut next_request_id,
+        &mut submitted_chunks,
+        "A1",
+        5,
+        0,
+    );
+    let b1 = submit_chunk(
+        &mut devices,
+        &storage,
+        &mut next_request_id,
+        &mut submitted_chunks,
+        "B1",
+        5,
+        16384,
+    );
+
+    // Split wake at icount 10 delivers only A1(0). Entering [A(0), B(1)] lets A
+    // complete A1, submit A2(2), and re-park ahead of B(1), inverting QEMU's
+    // `pending_requests` CoQueue to [A(2), B(1)].
+    let resp_a1 = BlockResponse::new(BlockResponseStatus::Ok, a1, b"a1!!".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("A1 response should encode: {error}"));
+    enqueue_response(
+        &storage.block_in_header,
+        &mut storage.block_in_entries,
+        10,
+        SLOT_BLK_IO as u32,
+        a1,
+        &resp_a1,
+    );
+
+    let mut out = [0_u8; 4];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, a1, &mut out)
+            .unwrap_or_else(|error| panic!("A1 should complete: {error}")),
+        4
+    );
+    assert_eq!(&out, b"a1!!");
+    let a2 = submit_chunk(
+        &mut devices,
+        &storage,
+        &mut next_request_id,
+        &mut submitted_chunks,
+        "A2",
+        10,
+        4096,
+    );
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, b1, &mut out)
+            .unwrap_or_else(|error| panic!("B1 should stay pending during split wake: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+
+    // At icount 20, the host publishes inbound_ring = [B1(1), A2(2)] while
+    // QEMU's CoQueue is inverted as [A(2), B(1)].
+    for (request_id, payload) in [(b1, b"b1!!"), (a2, b"a2!!")] {
+        let encoded = BlockResponse::new(BlockResponseStatus::Ok, request_id, payload.to_vec())
+            .encode()
+            .unwrap_or_else(|error| panic!("response {request_id} should encode: {error}"));
+        enqueue_response(
+            &storage.block_in_header,
+            &mut storage.block_in_entries,
+            20,
+            SLOT_BLK_IO as u32,
+            request_id,
+            &encoded,
+        );
+    }
+
+    // Wake pass 1 enters [A(2), B(1)]: A(2) MUST defer behind head B1(1) instead
+    // of skipping ahead to submit A3 before B submits B2.
+    assert_eq!(
+        devices
+            .poll_block(&slot, 20, 0, a2, &mut out)
+            .unwrap_or_else(|error| panic!("A2 must defer behind head B1: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+    assert_eq!(
+        devices
+            .poll_block(&slot, 20, 0, b1, &mut out)
+            .unwrap_or_else(|error| panic!("B1 should consume ring head first: {error}")),
+        4
+    );
+    assert_eq!(&out, b"b1!!");
+    let b2 = submit_chunk(
+        &mut devices,
+        &storage,
+        &mut next_request_id,
+        &mut submitted_chunks,
+        "B2",
+        20,
+        20480,
+    );
+
+    // Wake pass 2 re-enters A(2): A2 is now at ring head and submits A3 AFTER B2.
+    assert_eq!(
+        devices
+            .poll_block(&slot, 20, 0, a2, &mut out)
+            .unwrap_or_else(|error| panic!("A2 should complete after B1 drains: {error}")),
+        4
+    );
+    assert_eq!(&out, b"a2!!");
+    let a3 = submit_chunk(
+        &mut devices,
+        &storage,
+        &mut next_request_id,
+        &mut submitted_chunks,
+        "A3",
+        20,
+        8192,
+    );
+
+    assert_eq!(
+        submitted_chunks,
+        vec![
+            ("A1", 0, 0),
+            ("B1", 1, 16384),
+            ("A2", 2, 4096),
+            ("B2", 3, 20480),
+            ("A3", 4, 8192),
+        ]
+    );
+
+    // Drain B2 and A3 to verify clean quiescence.
+    for (request_id, payload) in [(b2, b"b2!!"), (a3, b"a3!!")] {
+        let encoded = BlockResponse::new(BlockResponseStatus::Ok, request_id, payload.to_vec())
+            .encode()
+            .unwrap_or_else(|error| panic!("response {request_id} should encode: {error}"));
+        enqueue_response(
+            &storage.block_in_header,
+            &mut storage.block_in_entries,
+            30,
+            SLOT_BLK_IO as u32,
+            request_id,
+            &encoded,
+        );
+        assert_eq!(
+            devices
+                .poll_block(&slot, 30, 0, request_id, &mut out)
+                .unwrap_or_else(|error| panic!(
+                    "final chunk {request_id} should complete: {error}"
+                )),
+            4
+        );
+        assert_eq!(&out, payload);
+    }
+    assert_eq!(devices.freeze.pending_requests(), 0);
+    assert_eq!(slot.snapshot().device_io_active, 0);
+}
+
+#[test]
+fn split_wake_two_vs_one_chunk_preserves_virtqueue_completion_order_under_inverted_coqueue() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 100, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let mut devices = LiveDeviceCallbackState::new(
+        0,
+        storage.block_pair(),
+        storage.ninep_pair(),
+        1,
+        storage.accelerator_rings(),
+    )
+    .unwrap_or_else(|error| panic!("live devices should bind fixed rings: {error}"));
+
+    // Coroutine A has 2 chunks (A1=0, A2=2); Coroutine B has 1 chunk (B1=1).
+    devices
+        .submit_block(&slot, 5, 0, 0, 0, 0, None, 4)
+        .unwrap_or_else(|error| panic!("A1 should submit: {error}"));
+    devices
+        .submit_block(&slot, 5, 0, 1, 0, 16384, None, 4)
+        .unwrap_or_else(|error| panic!("B1 should submit: {error}"));
+    for _ in 0..2 {
+        let frame = storage
+            .block_out_header
+            .dequeue(&storage.block_out_entries)
+            .unwrap_or_else(|error| panic!("outbound chunk should dequeue: {error}"));
+        assert!(frame.is_some());
+    }
+
+    // Split wake delivers A1(0): A submits A2(2) and re-parks ahead of B(1),
+    // inverting QEMU's CoQueue to [A(2), B(1)].
+    let resp_a1 = BlockResponse::new(BlockResponseStatus::Ok, 0, b"a1!!".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("A1 response should encode: {error}"));
+    enqueue_response(
+        &storage.block_in_header,
+        &mut storage.block_in_entries,
+        10,
+        SLOT_BLK_IO as u32,
+        0,
+        &resp_a1,
+    );
+    let mut out = [0_u8; 4];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 0, &mut out)
+            .unwrap_or_else(|error| panic!("A1 should complete: {error}")),
+        4
+    );
+    devices
+        .submit_block(&slot, 10, 0, 2, 0, 4096, None, 4)
+        .unwrap_or_else(|error| panic!("A2 should submit: {error}"));
+    let frame = storage
+        .block_out_header
+        .dequeue(&storage.block_out_entries)
+        .unwrap_or_else(|error| panic!("A2 outbound should dequeue: {error}"));
+    assert!(frame.is_some());
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 1, &mut out)
+            .unwrap_or_else(|error| panic!("B1 should stay pending: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+
+    // At icount 20, inbound_ring = [B1(1), A2(2)] while CoQueue = [A(2), B(1)].
+    for (request_id, payload) in [(1_u32, b"b1!!"), (2_u32, b"a2!!")] {
+        let encoded = BlockResponse::new(BlockResponseStatus::Ok, request_id, payload.to_vec())
+            .encode()
+            .unwrap_or_else(|error| panic!("response {request_id} should encode: {error}"));
+        enqueue_response(
+            &storage.block_in_header,
+            &mut storage.block_in_entries,
+            20,
+            SLOT_BLK_IO as u32,
+            request_id,
+            &encoded,
+        );
+    }
+
+    // Simulate fixpoint wake passes over the inverted CoQueue [A(2), B(1)] and
+    // record the resulting virtio `vring_used` push order.
+    let mut pending_coqueue: Vec<(&'static str, u32)> = vec![("A", 2), ("B", 1)];
+    let mut virtqueue_push_order: Vec<(&'static str, u32)> = Vec::new();
+    let mut wake_passes = 0_usize;
+
+    loop {
+        wake_passes += 1;
+        let mut next_coqueue = Vec::new();
+        let mut consumed_in_pass = 0_usize;
+        for (coroutine, request_id) in pending_coqueue {
+            let status = devices
+                .poll_block(&slot, 20, 0, request_id, &mut out)
+                .unwrap_or_else(|error| panic!("{coroutine}({request_id}) poll failed: {error}"));
+            if status == QEMU_PLUGIN_BLOCK_POLL_PENDING {
+                next_coqueue.push((coroutine, request_id));
+            } else {
+                assert_eq!(status, 4);
+                consumed_in_pass += 1;
+                virtqueue_push_order.push((coroutine, request_id));
+            }
+        }
+        pending_coqueue = next_coqueue;
+        if consumed_in_pass == 0 || pending_coqueue.is_empty() {
+            break;
+        }
+    }
+
+    // Pass 1 delivers B(1) while deferring A(2); Pass 2 delivers A(2).
+    // Guest `vring_used` order strictly matches `inbound_ring` head order [B, A].
+    assert_eq!(wake_passes, 2);
+    assert!(pending_coqueue.is_empty());
+    assert_eq!(virtqueue_push_order, vec![("B", 1), ("A", 2)]);
+    assert_eq!(devices.freeze.pending_requests(), 0);
+    assert_eq!(slot.snapshot().device_io_active, 0);
 }

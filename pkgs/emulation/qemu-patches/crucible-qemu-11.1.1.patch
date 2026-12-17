@@ -1,4 +1,4 @@
-From a6b6761600d5f0748411ba6f5feda01f42e3548c Mon Sep 17 00:00:00 2001
+From f79c4d5f0151177205cdf6a31e14a101d1ceaa88 Mon Sep 17 00:00:00 2001
 From: Dylan Plecki <dylan@andyl.com>
 Date: Thu, 3 Dec 2026 18:25:00 -0800
 Subject: [PATCH] Integrate deterministic execution, slimmed targets, and
@@ -31,8 +31,10 @@ contracts, 4 KiB max_transfer limits with defensive transfer chunking in
 crucible-shmem, bdrv_co_flush registration on crucible-shmem to prevent
 short-circuited host-timed flush completion bottom halves, child-side
 reinitialization of the hot-fork coordinator completion condvar to prevent
-second nested hot-fork deadlocks, and RR quantum-wake halt_cond/idle-wait
-wakeup plus pending-control-boundary preservation in wake_fd handling.
+second nested hot-fork deadlocks, RR quantum-wake halt_cond/idle-wait
+wakeup plus pending-control-boundary preservation in wake_fd handling, and
+unconditional initial coroutine yield via wake_bh with completion-fixpoint
+wake loops in crucible-shmem.
 
 Signed-off-by: Dylan Plecki <dylan@andyl.com>
 
@@ -12566,10 +12568,10 @@ index 0000000000000000000000000000000000000000..9fd94deb66d7e8c432664e9f32766f56
 +}
 diff --git a/block/crucible-shmem.c b/block/crucible-shmem.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcda087784e
+index 0000000000000000000000000000000000000000..95bd2d6843204c42ae17bec96ec11114dd0debb7
 --- /dev/null
 +++ b/block/crucible-shmem.c
-@@ -0,0 +1,1131 @@
+@@ -0,0 +1,1227 @@
 +/*
 + * Crucible shmem block driver
 + *
@@ -12639,6 +12641,8 @@ index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcd
 +    QemuMutex pending_lock;
 +    CoQueue pending_requests;
 +    uint64_t wake_generation;
++    uint64_t completions_consumed;
++    QEMUBH *wake_bh;
 +    Notifier wake_notifier;
 +    bool wake_registered;
 +    bool wake_failed;
@@ -12891,17 +12895,13 @@ index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcd
 +    return true;
 +}
 +
-+static void crucible_shmem_wake(Notifier *notifier, void *data)
++static void crucible_shmem_wake_internal(BDRVCrucibleShmemState *s,
++                                         QemuPluginWakeEvent event)
 +{
-+    BDRVCrucibleShmemState *s = container_of(notifier,
-+                                              BDRVCrucibleShmemState,
-+                                              wake_notifier);
-+    CoQueue waiters;
-+    QemuPluginWakeEvent event = (QemuPluginWakeEvent)(intptr_t)data;
-+
 +    if (!crucible_shmem_poll_events(s)) {
 +        event = QEMU_PLUGIN_WAKE_EVENT_FAILED;
 +    }
++
 +    qemu_mutex_lock(&s->pending_lock);
 +    if (event == QEMU_PLUGIN_WAKE_EVENT_FAILED) {
 +        s->wake_failed = true;
@@ -12922,14 +12922,77 @@ index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcd
 +    s->wake_generation++;
 +
 +    /*
-+     * The wake-fd handler already runs in QEMU's normal main-loop context.
-+     * Resume every request coroutine there; never nest the main loop from a
-+     * device, plugin, or vCPU callback.
++     * The wake-fd handler and wake_bh already run in QEMU's normal main-loop
++     * context.  Because the plugin enforces strict inbound_ring head-order
++     * delivery, a later waiter in an inverted CoQueue can consume the head
++     * response and expose the next due response for an earlier waiter that
++     * deferred in the same pass.  Loop wake passes to completion fixpoint so
++     * no ready response is stranded waiting for a wake edge that the host
++     * already sent.
 +     */
-+    waiters = s->pending_requests;
-+    qemu_co_queue_init(&s->pending_requests);
++    for (;;) {
++        CoQueue waiters;
++        uint64_t before;
++        uint64_t after;
++        bool empty;
++
++        waiters = s->pending_requests;
++        qemu_co_queue_init(&s->pending_requests);
++        before = s->completions_consumed;
++        qemu_mutex_unlock(&s->pending_lock);
++
++        qemu_co_enter_all(&waiters, NULL);
++
++        qemu_mutex_lock(&s->pending_lock);
++        after = s->completions_consumed;
++        empty = qemu_co_queue_empty(&s->pending_requests);
++        if (after == before || empty || s->wake_failed ||
++            qemu_plugin_crucible_vmstop_pending()) {
++            qemu_mutex_unlock(&s->pending_lock);
++            break;
++        }
++        s->wake_generation++;
++    }
++}
++
++static void crucible_shmem_wake(Notifier *notifier, void *data)
++{
++    BDRVCrucibleShmemState *s = container_of(notifier,
++                                              BDRVCrucibleShmemState,
++                                              wake_notifier);
++    QemuPluginWakeEvent event = (QemuPluginWakeEvent)(intptr_t)data;
++
++    crucible_shmem_wake_internal(s, event);
++}
++
++static void crucible_shmem_wake_bh_cb(void *opaque)
++{
++    BDRVCrucibleShmemState *s = opaque;
++
++    crucible_shmem_wake_internal(s, QEMU_PLUGIN_WAKE_EVENT_DRAINED);
++}
++
++static void crucible_shmem_detach_aio_context(BlockDriverState *bs)
++{
++    BDRVCrucibleShmemState *s = bs->opaque;
++
++    qemu_mutex_lock(&s->pending_lock);
++    if (s->wake_bh) {
++        qemu_bh_delete(s->wake_bh);
++        s->wake_bh = NULL;
++    }
 +    qemu_mutex_unlock(&s->pending_lock);
-+    qemu_co_enter_all(&waiters, NULL);
++}
++
++static void crucible_shmem_attach_aio_context(BlockDriverState *bs,
++                                              AioContext *new_context)
++{
++    BDRVCrucibleShmemState *s = bs->opaque;
++
++    qemu_mutex_lock(&s->pending_lock);
++    g_assert(!s->wake_bh);
++    s->wake_bh = aio_bh_new(new_context, crucible_shmem_wake_bh_cb, s);
++    qemu_mutex_unlock(&s->pending_lock);
 +}
 +
 +static int crucible_shmem_open(BlockDriverState *bs, QDict *options,
@@ -12968,6 +13031,8 @@ index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcd
 +    qemu_mutex_init(&s->pending_lock);
 +    qemu_co_queue_init(&s->pending_requests);
 +    s->wake_generation = 0;
++    s->completions_consumed = 0;
++    s->wake_bh = NULL;
 +    s->wake_notifier.notify = crucible_shmem_wake;
 +    s->wake_failed = false;
 +    s->vmstate_registered = false;
@@ -12977,6 +13042,8 @@ index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcd
 +        return -EINVAL;
 +    }
 +    s->vmstate_registered = true;
++    s->wake_bh = aio_bh_new(bdrv_get_aio_context(bs),
++                            crucible_shmem_wake_bh_cb, s);
 +    s->wake_registered = true;
 +    qemu_plugin_wake_notifier_add(&s->wake_notifier);
 +    crucible_blk_state = s;
@@ -12992,6 +13059,12 @@ index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcd
 +        qemu_plugin_wake_notifier_remove(&s->wake_notifier);
 +        s->wake_registered = false;
 +    }
++    qemu_mutex_lock(&s->pending_lock);
++    if (s->wake_bh) {
++        qemu_bh_delete(s->wake_bh);
++        s->wake_bh = NULL;
++    }
++    qemu_mutex_unlock(&s->pending_lock);
 +    if (s->vmstate_registered) {
 +        vmstate_unregister(NULL, &vmstate_crucible_shmem, s);
 +        s->vmstate_registered = false;
@@ -13111,14 +13184,32 @@ index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcd
 +
 +static void coroutine_fn
 +crucible_shmem_wait_one_poll(BlockDriverState *bs,
-+                             uint64_t observed_generation)
++                             uint64_t observed_generation,
++                             bool force_yield)
 +{
 +    BDRVCrucibleShmemState *s = bs->opaque;
 +
 +    qemu_mutex_lock(&s->pending_lock);
-+    if (s->wake_failed || s->wake_generation != observed_generation) {
++    if (s->wake_failed) {
 +        qemu_mutex_unlock(&s->pending_lock);
 +        return;
++    }
++    if (s->wake_generation != observed_generation) {
++        if (!force_yield) {
++            qemu_mutex_unlock(&s->pending_lock);
++            return;
++        }
++        /*
++         * A host wake arrived during the initial pre-yield poll/wait.  Still
++         * yield once onto pending_requests so the guest's current submission
++         * loop finishes queuing every sibling coroutine in the same batch
++         * before this coroutine can consume a completion and submit a
++         * follow-up chunk.  Schedule wake_bh so the already-observed wake runs
++         * on the next AIO loop turn without losing the edge.
++         */
++        if (s->wake_bh) {
++            qemu_bh_schedule(s->wake_bh);
++        }
 +    }
 +    qemu_co_queue_wait(&s->pending_requests, &s->pending_lock);
 +    qemu_mutex_unlock(&s->pending_lock);
@@ -13132,6 +13223,7 @@ index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcd
 +    BDRVCrucibleShmemState *s = bs->opaque;
 +    int64_t ret;
 +    uint64_t observed_generation;
++    bool first_wait = true;
 +
 +    while (true) {
 +        qemu_mutex_lock(&s->pending_lock);
@@ -13149,6 +13241,9 @@ index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcd
 +                                   crucible_blk_userdata);
 +        qemu_plugin_crucible_exact_boundary_leave();
 +        if (ret != QEMU_PLUGIN_BLK_POLL_PENDING) {
++            qemu_mutex_lock(&s->pending_lock);
++            s->completions_consumed++;
++            qemu_mutex_unlock(&s->pending_lock);
 +            /*
 +             * A single wake may publish a primary completion followed by an
 +             * asynchronous reset event.  The event is intentionally hidden
@@ -13170,7 +13265,8 @@ index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcd
 +             */
 +            crucible_blk_wait_cb(request_id, crucible_blk_wait_userdata);
 +        }
-+        crucible_shmem_wait_one_poll(bs, observed_generation);
++        crucible_shmem_wait_one_poll(bs, observed_generation, first_wait);
++        first_wait = false;
 +    }
 +}
 +
@@ -13677,6 +13773,8 @@ index 0000000000000000000000000000000000000000..95ec82a3e581425214988fc495500fcd
 +
 +    .bdrv_open              = crucible_shmem_open,
 +    .bdrv_close             = crucible_shmem_close,
++    .bdrv_detach_aio_context = crucible_shmem_detach_aio_context,
++    .bdrv_attach_aio_context = crucible_shmem_attach_aio_context,
 +    .bdrv_co_getlength      = crucible_shmem_co_getlength,
 +    .bdrv_co_preadv         = crucible_shmem_co_preadv,
 +    .bdrv_co_pwritev        = crucible_shmem_co_pwritev,

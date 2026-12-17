@@ -502,89 +502,43 @@ impl LiveDeviceCallbackState {
             return Ok(QEMU_PLUGIN_BLOCK_POLL_PENDING);
         }
 
-        // Drain due out-of-order primary responses for other tracked in-flight
-        // tokens into `block_completed` until the caller's identity reaches the
-        // ring head, an untracked/duplicate response triggers fail-closed
-        // rejection, or no further due primary response is available.
-        loop {
-            let peek = {
-                let inbound = self.block_rings.inbound.block_inbound();
-                self.block
-                    .peek_demux_head(&inbound, current_icount, identity)
-                    .map_err(|source| LiveDeviceCallbackError::Block { source })?
-            };
+        // Enforce strict `inbound_ring` head-order completion delivery.
+        //
+        // When a sibling tracked in-flight request owns the due primary
+        // response at the ring head, return PENDING without dequeuing or
+        // skipping past it. Buffering a sibling's response and delivering a
+        // later entry lets a woken coroutine submit follow-up chunks or push
+        // onto virtio's used ring ahead of the earlier completion, inverting
+        // both effect order and guest RAM state when coroutine wake order
+        // diverges from host completion order.
+        let peek = {
+            let inbound = self.block_rings.inbound.block_inbound();
+            self.block
+                .peek_demux_head(&inbound, current_icount, identity)
+                .map_err(|source| LiveDeviceCallbackError::Block { source })?
+        };
 
-            match peek {
-                BlockInboundHeadPeek::NotReady => return Ok(QEMU_PLUGIN_BLOCK_POLL_PENDING),
-                BlockInboundHeadPeek::DispatchToCaller => {
-                    return self.poll_block_direct(slot, current_icount, identity, output);
+        match peek {
+            BlockInboundHeadPeek::NotReady => Ok(QEMU_PLUGIN_BLOCK_POLL_PENDING),
+            BlockInboundHeadPeek::DispatchToCaller => {
+                self.poll_block_direct(slot, current_icount, identity, output)
+            }
+            BlockInboundHeadPeek::PrimaryReady {
+                identity: head_identity,
+            } => {
+                if self.block_completed.contains_key(&head_identity) {
+                    return Err(LiveDeviceCallbackError::DuplicateBlockResponse {
+                        epoch: head_identity.epoch(),
+                        request_id: head_identity.request_id(),
+                    });
                 }
-                BlockInboundHeadPeek::PrimaryReady {
-                    identity: head_identity,
-                    frame,
-                    response,
-                } => {
-                    if self.block_completed.contains_key(&head_identity) {
-                        return Err(LiveDeviceCallbackError::DuplicateBlockResponse {
-                            epoch: head_identity.epoch(),
-                            request_id: head_identity.request_id(),
-                        });
-                    }
-                    let Some(other_token) = self.block_tokens.remove(&head_identity) else {
-                        // Untracked identity: delegate to single-token poll so
-                        // the caller fails closed with UnexpectedResponse.
-                        return self.poll_block_direct(slot, current_icount, identity, output);
-                    };
-
-                    // Publish the buffered-completion hold before advancing
-                    // `block_inbound_ring.read_index`. Readers check the inbound
-                    // ring before acquire-loading `block_completed_pending`, so
-                    // they cannot observe an empty ring while this response is
-                    // still awaiting delivery to its owning coroutine.
-                    self.block_completed_pending.fetch_add(1, Ordering::Release);
-                    let dequeue = {
-                        let inbound = self.block_rings.inbound.block_inbound();
-                        self.block.dequeue_out_of_order_response(
-                            &self.freeze,
-                            &inbound,
-                            &frame,
-                            response,
-                            &other_token,
-                        )
-                    };
-
-                    match dequeue {
-                        Ok(BufferedBlockDequeue::NotReady) => {
-                            self.block_completed_pending.fetch_sub(1, Ordering::Release);
-                            self.block_tokens.insert(head_identity, other_token);
-                            return Ok(QEMU_PLUGIN_BLOCK_POLL_PENDING);
-                        }
-                        Ok(BufferedBlockDequeue::Buffered(response)) => {
-                            if self
-                                .block_completed
-                                .insert(
-                                    head_identity,
-                                    CompletedBlockEntry {
-                                        token: other_token,
-                                        response,
-                                    },
-                                )
-                                .is_some()
-                            {
-                                self.block_completed_pending.fetch_sub(1, Ordering::Release);
-                                return Err(LiveDeviceCallbackError::DuplicateBlockResponse {
-                                    epoch: head_identity.epoch(),
-                                    request_id: head_identity.request_id(),
-                                });
-                            }
-                        }
-                        Err(source) => {
-                            self.block_completed_pending.fetch_sub(1, Ordering::Release);
-                            self.block_tokens.insert(head_identity, other_token);
-                            return Err(LiveDeviceCallbackError::Block { source });
-                        }
-                    }
+                if head_identity != identity && self.block_tokens.contains_key(&head_identity) {
+                    return Ok(QEMU_PLUGIN_BLOCK_POLL_PENDING);
                 }
+
+                // Untracked identity: delegate to single-token poll so the
+                // caller fails closed with UnexpectedResponse.
+                self.poll_block_direct(slot, current_icount, identity, output)
             }
         }
     }
