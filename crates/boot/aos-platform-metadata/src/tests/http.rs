@@ -184,3 +184,62 @@ fn metadata_transfer_config_refuses_http_redirects() {
         }
     });
 }
+
+#[test]
+fn production_http_surfaces_404_as_response_and_errors_on_other_statuses() {
+    block_on(async {
+        // 1. HTTP 404 must be returned as Ok(HttpResponse { status: 404, .. }) so
+        //    cloud fetchers can treat absent optional attributes as Ok(None).
+        let listener_404 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_404 = listener_404.local_addr().unwrap();
+        let server_404 = tokio::spawn(async move {
+            let (mut stream, _) = listener_404.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                )
+                .await;
+        });
+
+        let mut config = TransferEngineConfig::default();
+        config.retry.max_attempts = 1;
+        let http = EngineHttp::new(TransferEngine::new(config));
+
+        let resp_404 = http
+            .get(&format!("http://{addr_404}/user-data-sig"), &[], 1024)
+            .await
+            .expect("HTTP 404 must surface as Ok(HttpResponse)");
+        assert_eq!(resp_404.status, 404);
+        assert_eq!(resp_404.body, b"not found");
+        assert!(resp_404.into_ok_body().is_none());
+        server_404.await.unwrap();
+
+        // 2. Non-404 4xx/5xx (e.g., 500) must still return Err carrying HttpStatusError.
+        let listener_500 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_500 = listener_500.local_addr().unwrap();
+        let server_500 = tokio::spawn(async move {
+            let (mut stream, _) = listener_500.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nboom",
+                )
+                .await;
+        });
+
+        let err_500 = http
+            .get(&format!("http://{addr_500}/user-data"), &[], 1024)
+            .await
+            .expect_err("HTTP 500 must remain Err");
+        let status_error = err_500
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<HttpStatusError>())
+            .expect("HTTP 500 error chain must contain HttpStatusError");
+        assert_eq!(status_error.status, 500);
+        assert_eq!(status_error.body, "boom");
+        server_500.await.unwrap();
+    });
+}

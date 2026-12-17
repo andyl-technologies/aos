@@ -24,9 +24,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
 use aos_activation::provider::{Deadline, Observation, validate_purpose_action};
-use aos_storage_layout::{
-    ArraySpec, FALLBACK_LABEL, OPERATOR_LABEL, PENDING_LABEL,
-};
+use aos_storage_layout::{ArraySpec, FALLBACK_LABEL, OPERATOR_LABEL, PENDING_LABEL};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -36,7 +34,9 @@ use crate::process::run_native;
 
 use marker::{checked_marker, publish_marker, wait_for_label};
 use plan::{render, render_pending, rendered_targets, shared_plan, validate_desired};
-use repart::{all_unchanged, apply_repart, inspect_value, root_disk, run_repart, settle};
+use repart::{
+    all_unchanged, apply_repart, inspect_value, relocate_backup_gpt, root_disk, run_repart, settle,
+};
 
 const SCRATCH_ROOT: &str = "/run/aos/storage-provisioning";
 const REPART_DIR: &str = "repart.d";
@@ -224,6 +224,9 @@ fn converge(desired: &Desired, context: &Context, target: &str, deadline: Deadli
     let root_disk = root_disk(&context.lsblk, &desired.request.root_device, deadline)?;
     let targets = rendered_targets(&rendered, &root_disk)?;
 
+    for target in &targets {
+        relocate_backup_gpt(context, &target.device, deadline)?;
+    }
     for target in &targets {
         run_repart(
             context,
@@ -468,7 +471,6 @@ fn topology_matches(desired: &Desired, context: &Context, deadline: Deadline) ->
     Ok(true)
 }
 
-
 fn label_path(label: &str) -> PathBuf {
     Path::new("/dev/disk/by-partlabel").join(label)
 }
@@ -487,4 +489,3 @@ fn run_success(
     );
     Ok(())
 }
-

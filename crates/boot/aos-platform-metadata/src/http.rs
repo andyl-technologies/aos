@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 
+use aos_transfer::protocol::http::HttpStatusError;
 use aos_transfer::retry::RetryConfig;
 use aos_transfer::transfer::TransferEngine;
 use aos_transfer::types::{HashAlgorithm, TransferRequest};
@@ -86,9 +87,10 @@ pub trait MetadataHttp: Send + Sync {
     /// # Errors
     ///
     /// Returns `Err` on transport failure, a per-request or aggregate size
-    /// limit, or when the per-request deadline elapses. A 404/4xx/5xx is *not*
-    /// an error — it is returned as an [`HttpResponse`] with the observed
-    /// status.
+    /// limit, when the per-request deadline elapses, or on non-404 4xx/5xx
+    /// HTTP responses. A 404 is *not* an error — it is returned as an
+    /// [`HttpResponse`] with `status == 404` so fetchers can map absent
+    /// optional attributes to `Ok(None)`.
     async fn get(
         &self,
         url: &str,
@@ -166,17 +168,31 @@ impl EngineHttp {
     async fn run(&self, request: TransferRequest) -> Result<HttpResponse> {
         let url = request.url.clone();
         let fut = self.engine.execute(request);
-        let result = tokio::time::timeout(self.timeout, fut)
-            .await
-            .map_err(|_| {
-                anyhow!(
-                    "metadata request to {url} timed out after {:?}",
-                    self.timeout
-                )
-            })??;
-        let response = HttpResponse {
-            status: result.status,
-            body: result.body.unwrap_or_default(),
+        let outcome = tokio::time::timeout(self.timeout, fut).await.map_err(|_| {
+            anyhow!(
+                "metadata request to {url} timed out after {:?}",
+                self.timeout
+            )
+        })?;
+        let response = match outcome {
+            Ok(result) => HttpResponse {
+                status: result.status,
+                body: result.body.unwrap_or_default(),
+            },
+            Err(error) => {
+                if let Some(status_error) = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<HttpStatusError>())
+                    && status_error.status == 404
+                {
+                    HttpResponse {
+                        status: 404,
+                        body: status_error.body.as_bytes().to_vec(),
+                    }
+                } else {
+                    return Err(error);
+                }
+            }
         };
         charge_budget(&self.received_bytes, response.body.len() as u64)?;
         Ok(response)
