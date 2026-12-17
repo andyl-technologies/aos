@@ -51,26 +51,37 @@ const MAX_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 120;
 
 // Cloudflare Workers isolates have a 128 MiB memory ceiling. Registry and
 // binary-cache upload bodies are bounded at 8 MiB (`MAX_CONTROL_BODY_BYTES`),
-// OCI manifests at 4 MiB, and OCI chunks at 20 MiB. Each active upload holds
-// its body buffer while hashing and writing to R2, so bounding one isolate to 4
-// simultaneous upload permits keeps buffered memory comfortably within the
-// 128 MiB limit while absorbing concurrent small-object publication bursts
-// without unnecessary 503 retries.
-const UPLOAD_GATE_CAPACITY: usize = 4;
+// OCI manifests at 4 MiB, and OCI chunks at 20 MiB. Each handler holds its
+// upload permit only across the buffered-body lifetime (from right before
+// reading the request body until right after R2 storage writes finish).
+// Bounding aggregate reserved bytes to 64 MiB while allowing up to 32 active
+// leases lets 32 concurrent small publication uploads proceed without starving
+// behind large objects, while keeping buffered memory comfortably inside the
+// 128 MiB isolate ceiling.
+const UPLOAD_GATE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const UPLOAD_GATE_MAX_ACTIVE: usize = 32;
+const UPLOAD_GATE_MIN_RESERVATION_BYTES: usize = 64 * 1024;
 // Reclaim leaked permits if `workerd` cancels a request at the JS/Wasm boundary
-// without running Rust `Drop`. 90 seconds covers normal preflight, body read,
-// R2 write, and completion round trips while preventing permanent isolate lockups.
+// without running Rust `Drop`. 90 seconds covers body read, hashing, and R2
+// write round trips while preventing permanent isolate lockups.
 const UPLOAD_PERMIT_LEASE_TTL_MS: u64 = 90_000;
 // Bound how long a saturated isolate waits before returning 503 + Retry-After
 // so callers retry cleanly instead of hanging until edge gateway 502 timeout.
 const UPLOAD_PERMIT_WAIT_BUDGET_MS: u64 = 8_000;
 
 thread_local! {
-    static UPLOAD_GATE: crate::upload_gate::UploadGate =
-        crate::upload_gate::UploadGate::new(UPLOAD_GATE_CAPACITY);
+    static UPLOAD_GATE: crate::upload_gate::UploadGate = crate::upload_gate::UploadGate::new(
+        UPLOAD_GATE_MAX_BYTES,
+        UPLOAD_GATE_MAX_ACTIVE,
+        UPLOAD_GATE_MIN_RESERVATION_BYTES,
+    );
 }
 
-async fn acquire_upload_permit() -> Option<crate::upload_gate::UploadPermit> {
+async fn acquire_upload_permit(expected_bytes: usize) -> Option<crate::upload_gate::UploadPermit> {
+    if expected_bytes > UPLOAD_GATE_MAX_BYTES {
+        return None;
+    }
+
     let started_ms = worker::Date::now().as_millis();
     let mut waited_ms = 0_u64;
     let mut attempt = 0_usize;
@@ -81,9 +92,9 @@ async fn acquire_upload_permit() -> Option<crate::upload_gate::UploadPermit> {
         // budget and lease expiry always make forward progress.
         let wall_now_ms = worker::Date::now().as_millis();
         let effective_now_ms = wall_now_ms.max(started_ms.saturating_add(waited_ms));
-        if let Some(permit) =
-            UPLOAD_GATE.with(|gate| gate.try_acquire(effective_now_ms, UPLOAD_PERMIT_LEASE_TTL_MS))
-        {
+        if let Some(permit) = UPLOAD_GATE.with(|gate| {
+            gate.try_acquire(expected_bytes, effective_now_ms, UPLOAD_PERMIT_LEASE_TTL_MS)
+        }) {
             return Some(permit);
         }
 
