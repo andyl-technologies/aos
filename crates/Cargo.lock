@@ -8470,6 +8470,7 @@ name = "terrane-compact"
 version = "0.1.0"
 dependencies = [
  "aos-linux-seccomp",
+ "async-trait",
  "blake3",
  "bytes",
  "clap",

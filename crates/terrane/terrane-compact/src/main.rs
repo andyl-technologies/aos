@@ -260,6 +260,7 @@ fn is_transient_error(err: &CompactError) -> bool {
             | CompactError::LeaseHeldByOther { .. }
             | CompactError::LeaseLost
             | CompactError::LeaseFencingExpired
+            | CompactError::ManifestVanished { .. }
             | CompactError::Store(_)
     )
 }
@@ -852,6 +853,12 @@ trustedTouchWriters = ["cccccccccccccccccccccccccccccccccccccccccccccccccccccccc
                 .trusted_touch_writers
                 .contains(&Digest::new([0xCC; 32]))
         );
+        assert!(is_transient_error(&CompactError::ManifestVanished {
+            key: "public/manifests/e0000000000000000001-00000000000000000001.cbor".to_owned(),
+        }));
+        assert!(!is_transient_error(&CompactError::CorruptCatalogState {
+            detail: "equivocation".to_owned(),
+        }));
         Ok(())
     }
 }

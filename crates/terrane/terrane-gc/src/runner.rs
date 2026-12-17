@@ -37,20 +37,26 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use terrane_authz::{Ed25519TokenScheme, Envelope};
+use terrane_authz::{Ed25519TokenScheme, Envelope, well_formed};
 use terrane_catalog::hotcache::{Hotcache, hotcache_digest};
 use terrane_catalog::multimap::{
-    Manifest, Record, decode_shard, max_compactor_epoch, record_of_attributed, shard_digest,
-    shard_tree_root,
+    Manifest, Record, decode_shard, manifest_hash, record_of_attributed,
+    resolve_latest_manifest_keyed, shard_digest, shard_tree_root,
 };
 use terrane_catalog::pack_dir::{decode_pack_dir_index, pack_dir_tree_root};
 use terrane_catalog::provenance::{ScopedLabel, TrustScope, Variant};
-use terrane_catalog::recall::{DrainState, RecallEntry, RecallTarget, may_prune_tombstone};
-use terrane_catalog::wal::{GENESIS_HASH, PulledSegment, WalSegment, attribute_segment};
+use terrane_catalog::recall::{
+    DrainState, FreshnessMode, RecallEntry, RecallTarget, Snapshot, check_freshness,
+    may_prune_tombstone,
+};
+use terrane_catalog::wal::{
+    Budget, GENESIS_HASH, PulledSegment, WalSegment, attribute_segment, merkle_root,
+    validate_segment, within_budget,
+};
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::ident::{hex_encode, object_id};
 use terrane_core::refs::{REFS_NAMESPACE, RefOp, decode_ref_op};
-use terrane_format::commit::decode_commit;
+use terrane_format::commit::{Ed25519StrictScheme, decode_commit};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, NONCE_BYTES, StoreKey};
 use terrane_format::manifest::decode_manifest;
@@ -82,6 +88,15 @@ pub struct GcConfig {
     /// Monotonic `CLOCK_BOOTTIME` safety margin subtracted from `lease_term_secs`
     /// to form the hard fencing deadline before lease expiry.
     pub safety_margin_secs: u64,
+    /// Trusted 32-byte Ed25519 token issuer public keys used to cryptographically
+    /// validate WAL segment capability tokens and signatures. When empty,
+    /// structural header, catalog-binding, Merkle-root, and budget checks are
+    /// still enforced.
+    pub issuer_keys: Vec<Vec<u8>>,
+    /// Optional trusted 32-byte Ed25519 Snapshot authority public keys used to
+    /// verify companion L1 `Snapshot` signatures before treating a manifest as
+    /// accepted.
+    pub snapshot_keys: Vec<Vec<u8>>,
     /// When `true`, compute the plan without mutating or deleting store objects.
     pub dry_run: bool,
 }
@@ -93,6 +108,8 @@ impl Default for GcConfig {
             timing: CatalogTiming::standard(),
             lease_term_secs: 300,
             safety_margin_secs: Lease::DEFAULT_LEASE_MARGIN,
+            issuer_keys: Vec::new(),
+            snapshot_keys: Vec::new(),
             dry_run: false,
         }
     }
@@ -117,6 +134,16 @@ impl GcConfig {
         if self.lease_term_secs == 0 || self.safety_margin_secs >= self.lease_term_secs {
             return Err(GcError::InvalidConfig {
                 reason: "safety_margin_secs must be strictly less than lease_term_secs",
+            });
+        }
+        if self.issuer_keys.iter().any(|k| k.len() != 32) {
+            return Err(GcError::InvalidConfig {
+                reason: "issuer_keys entries must each be 32-byte Ed25519 public keys",
+            });
+        }
+        if self.snapshot_keys.iter().any(|k| k.len() != 32) {
+            return Err(GcError::InvalidConfig {
+                reason: "snapshot_keys entries must each be 32-byte Ed25519 public keys",
             });
         }
         Ok(())
@@ -304,6 +331,8 @@ struct LoadedManifest {
     seq: u64,
     manifest: Manifest,
     created_at: u64,
+    has_verified_snapshot: bool,
+    key_and_catalog_valid: bool,
     meta_artifacts: Vec<String>,
     root_digests: Vec<Digest>,
     variants: Vec<Variant>,
@@ -476,12 +505,14 @@ impl<B: ObjectStore> Collector<B> {
             return Err(GcError::ReadOnlyStore);
         }
 
+        // Sample monotonic boottime strictly BEFORE `GET STORE` whose
+        // `store_now` stamps the initial lease expiry.
+        let boot_before = self.clock.boottime_secs();
         let Some(store_res) = self.store.get(&StoreKey::Store).await? else {
             return Err(GcError::MissingStoreRecord);
         };
         let store_record = StoreRecord::decode(&store_res.value)?;
 
-        let boot_before = self.clock.boottime_secs();
         let existing = self.store.get(&StoreKey::Lease).await?;
 
         match existing {
@@ -550,16 +581,11 @@ impl<B: ObjectStore> Collector<B> {
     /// `STORE` rotated, or any store/format error.
     pub async fn renew_lease(&self, active: &mut ActiveLease) -> Result<(), GcError> {
         active.ensure_fenced(self.clock.as_ref())?;
-        let Some(store_res) = self.store.get(&StoreKey::Store).await? else {
-            return Err(GcError::MissingStoreRecord);
-        };
-        let current_store = StoreRecord::decode(&store_res.value)?;
-        if current_store.uuid != active.store_record.uuid {
-            return Err(GcError::LeaseLost);
-        }
-
+        // Sample monotonic boottime strictly BEFORE `GET STORE` whose
+        // `store_now` sets the renewed lease expiry.
         let boot_before = self.clock.boottime_secs();
-        let store_now = store_res.store_now;
+        let store_now = self.verify_store_uuid(active).await?;
+
         let mine = active.lease.holding();
         if !active.lease.permits_with_margin(
             &active.store_record,
@@ -586,6 +612,20 @@ impl<B: ObjectStore> Collector<B> {
             }
             SwapOutcome::Mismatch => Err(GcError::LeaseLost),
         }
+    }
+
+    /// Re-reads `STORE` and verifies that both the monotonic fencing deadline
+    /// has not passed and `STORE` UUID has not rotated (e.g. via DR `restore`).
+    async fn verify_store_uuid(&self, active: &ActiveLease) -> Result<u64, GcError> {
+        active.ensure_fenced(self.clock.as_ref())?;
+        let Some(store_res) = self.store.get(&StoreKey::Store).await? else {
+            return Err(GcError::MissingStoreRecord);
+        };
+        let current_store = StoreRecord::decode(&store_res.value)?;
+        if current_store.uuid != active.store_record.uuid {
+            return Err(GcError::LeaseLost);
+        }
+        Ok(store_res.store_now)
     }
 
     /// Renews `active` if less than half of its remaining fenced window is left.
@@ -670,6 +710,7 @@ impl<B: ObjectStore> Collector<B> {
         let mut wal_quarantines: BTreeMap<(Domain, Vec<u8>, u64), (StoreKey, u64)> =
             BTreeMap::new();
         let mut manifest_entries: Vec<(Domain, u64, u64, String, u64)> = Vec::new();
+        let mut snapshot_keys_by_slot: BTreeMap<(Domain, u64, u64), String> = BTreeMap::new();
         let mut wal_entries: Vec<(Domain, Vec<u8>, u64, String, u64)> = Vec::new();
         let mut meta_objects: BTreeMap<String, LoadedMeta> = BTreeMap::new();
         let mut recall_entries: Vec<(Option<Domain>, String)> = Vec::new();
@@ -855,10 +896,22 @@ impl<B: ObjectStore> Collector<B> {
                             entry.modified,
                         ));
                     }
+                    CatalogKey::Snapshot { domain, epoch, seq } => {
+                        domains.insert(domain.clone());
+                        snapshot_keys_by_slot
+                            .insert((domain.clone(), epoch, seq), entry.key.clone());
+                        meta_objects.insert(
+                            entry.key.clone(),
+                            LoadedMeta {
+                                domain,
+                                key: entry.key.clone(),
+                                born: entry.modified,
+                            },
+                        );
+                    }
                     CatalogKey::Hotcache { domain, .. }
                     | CatalogKey::HotcacheShard { domain, .. }
-                    | CatalogKey::PackDir { domain, .. }
-                    | CatalogKey::Snapshot { domain, .. } => {
+                    | CatalogKey::PackDir { domain, .. } => {
                         domains.insert(domain.clone());
                         meta_objects.insert(
                             entry.key.clone(),
@@ -897,6 +950,9 @@ impl<B: ObjectStore> Collector<B> {
             {
                 swept_idents.push((ident.clone(), tkey.clone()));
             }
+        }
+        if !swept_idents.is_empty() && !self.config.dry_run {
+            let _ = self.verify_store_uuid(lease).await?;
         }
         for (ident, tkey) in swept_idents {
             if !self.config.dry_run {
@@ -1093,6 +1149,39 @@ impl<B: ObjectStore> Collector<B> {
             shard_cache.insert(sh_key, (s_roots, s_variants));
         }
 
+        // Fetch and verify companion `Snapshot` objects for listed manifests
+        // concurrently so snapshot-less, corrupted, or unsigned manifests are
+        // never treated as accepted / latest.
+        let catalog_id = lease.store_record.catalog_id();
+        let snap_futs: Vec<_> = raw_loaded_manifests
+            .iter()
+            .filter_map(|(domain, epoch, seq, _, _, manifest)| {
+                let snap_key = snapshot_keys_by_slot
+                    .get(&(domain.clone(), *epoch, *seq))?
+                    .clone();
+                let cid = catalog_id;
+                let dom = domain.clone();
+                let ep = *epoch;
+                let sq = *seq;
+                let m_clone = manifest.clone();
+                Some(async move {
+                    let Some(snap_res) = self.store.backend().get(&snap_key).await? else {
+                        return Ok::<_, GcError>(((dom, ep, sq), false));
+                    };
+                    let verified = match Snapshot::decode(&snap_res.value) {
+                        Ok(snap) => self.verify_companion_snapshot(&cid, &dom, &m_clone, &snap),
+                        Err(_) => false,
+                    };
+                    Ok(((dom, ep, sq), verified))
+                })
+            })
+            .collect();
+        let mut verified_snapshots: BTreeMap<(Domain, u64, u64), bool> = BTreeMap::new();
+        for item in run_bounded(snap_futs, GC_IO_CONCURRENCY).await {
+            let (slot, ok) = item?;
+            verified_snapshots.insert(slot, ok);
+        }
+
         let mut loaded_manifests: Vec<LoadedManifest> =
             Vec::with_capacity(raw_loaded_manifests.len());
         for (domain, epoch, seq, key, modified, manifest) in raw_loaded_manifests {
@@ -1139,6 +1228,16 @@ impl<B: ObjectStore> Collector<B> {
                 }
             }
 
+            let key_and_catalog_valid = manifest.catalog_id.as_slice() == catalog_id.as_slice()
+                && manifest.domain == domain
+                && manifest.compactor_epoch == epoch
+                && manifest.seq == seq
+                && manifest.is_well_formed();
+            let has_verified_snapshot = verified_snapshots
+                .get(&(domain.clone(), epoch, seq))
+                .copied()
+                .unwrap_or(false);
+
             loaded_manifests.push(LoadedManifest {
                 key,
                 domain,
@@ -1146,6 +1245,8 @@ impl<B: ObjectStore> Collector<B> {
                 seq,
                 manifest,
                 created_at: modified,
+                has_verified_snapshot,
+                key_and_catalog_valid,
                 meta_artifacts,
                 root_digests,
                 variants,
@@ -1153,7 +1254,10 @@ impl<B: ObjectStore> Collector<B> {
         }
         report.manifests_scanned = loaded_manifests.len();
 
-        // Compute per-domain accepted & latest accepted manifests.
+        // Compute per-domain accepted & latest accepted manifests using
+        // `resolve_latest_manifest_keyed` semantics requiring a verified
+        // companion Snapshot, matching key `(epoch, seq)`, matching
+        // `catalog_id`, and an uncorrupted contiguous manifest chain.
         let mut latest_manifest_by_domain: BTreeMap<Domain, LoadedManifest> = BTreeMap::new();
         let mut accepted_manifests_by_domain: BTreeMap<Domain, Vec<LoadedManifest>> =
             BTreeMap::new();
@@ -1162,28 +1266,60 @@ impl<B: ObjectStore> Collector<B> {
                 .iter()
                 .filter(|m| &m.domain == domain)
                 .collect();
-            let raw_manifests: Vec<Manifest> =
-                domain_raw.iter().map(|m| m.manifest.clone()).collect();
-            let max_ep = max_compactor_epoch(&raw_manifests);
-            let mut accepted: Vec<LoadedManifest> = domain_raw
-                .into_iter()
-                .filter(|m| m.manifest.compactor_epoch == max_ep && m.manifest.is_well_formed())
-                .cloned()
+            let verified_hashes: BTreeSet<Digest> = domain_raw
+                .iter()
+                .filter(|m| m.has_verified_snapshot && m.key_and_catalog_valid)
+                .filter_map(|m| manifest_hash(&m.manifest).ok())
                 .collect();
-            accepted.sort_by_key(|m| (m.epoch, m.seq));
-            if let Some(latest) = accepted.last().cloned() {
-                latest_manifest_by_domain.insert(domain.clone(), latest);
+            let keyed: Vec<(Vec<u8>, Manifest)> = domain_raw
+                .iter()
+                .map(|m| (m.key.as_bytes().to_vec(), m.manifest.clone()))
+                .collect();
+
+            if let Some(latest_m) = resolve_latest_manifest_keyed(
+                &catalog_id,
+                domain,
+                |m| {
+                    manifest_hash(m)
+                        .ok()
+                        .is_some_and(|h| verified_hashes.contains(&h))
+                },
+                None,
+                &keyed,
+            ) {
+                let max_ep = latest_m.compactor_epoch;
+                let mut accepted: Vec<LoadedManifest> = domain_raw
+                    .into_iter()
+                    .filter(|m| {
+                        m.has_verified_snapshot && m.key_and_catalog_valid && m.epoch == max_ep
+                    })
+                    .cloned()
+                    .collect();
+                accepted.sort_by_key(|m| m.seq);
+                if let Some(latest) = accepted
+                    .iter()
+                    .find(|m| m.epoch == latest_m.compactor_epoch && m.seq == latest_m.seq)
+                    .cloned()
+                {
+                    latest_manifest_by_domain.insert(domain.clone(), latest);
+                }
+                accepted_manifests_by_domain.insert(domain.clone(), accepted);
+            } else {
+                accepted_manifests_by_domain.insert(domain.clone(), Vec::new());
             }
-            accepted_manifests_by_domain.insert(domain.clone(), accepted);
         }
 
-        // Load L0 WAL segments concurrently.
+        // Load L0 WAL segments concurrently, enforcing structural header checks
+        // always and full cryptographic `validate_segment` verification when
+        // `issuer_keys` are configured. Corrupt or unauthenticated WALs are
+        // isolated with `segment: None` so they never inject live roots.
         let wal_futs: Vec<_> = wal_entries
             .into_iter()
             .map(|(domain, writer, seq, key, modified)| {
                 let qinfo = wal_quarantines
                     .get(&(domain.clone(), writer.clone(), seq))
                     .map(|(k, ts)| (k.clone(), *ts));
+                let cid = catalog_id;
                 async move {
                     let Some(res) = self.store.backend().get(&key).await? else {
                         return Ok::<_, GcError>(None);
@@ -1199,24 +1335,40 @@ impl<B: ObjectStore> Collector<B> {
                                 server_created_at: modified,
                                 segment: seg.clone(),
                             };
-                            let attributed = attribute_segment(&ps);
-                            let mut variants = Vec::new();
-                            for attr in &attributed {
-                                if let Ok(rec) = record_of_attributed(&auth_scheme, attr) {
-                                    variants.push(record_to_variant(&rec));
+                            if self.validate_wal_segment(&cid, &domain, &writer, &ps, &auth_scheme)
+                            {
+                                let attributed = attribute_segment(&ps);
+                                let mut variants = Vec::new();
+                                for attr in &attributed {
+                                    if let Ok(rec) = record_of_attributed(&auth_scheme, attr) {
+                                        variants.push(record_to_variant(&rec));
+                                    }
                                 }
-                            }
-                            LoadedWal {
-                                key,
-                                domain,
-                                writer,
-                                seq,
-                                created_at: modified,
-                                segment: Some(seg),
-                                corrupt: false,
-                                quarantined_at,
-                                quarantine_key: qkey,
-                                variants,
+                                LoadedWal {
+                                    key,
+                                    domain,
+                                    writer,
+                                    seq,
+                                    created_at: modified,
+                                    segment: Some(seg),
+                                    corrupt: false,
+                                    quarantined_at,
+                                    quarantine_key: qkey,
+                                    variants,
+                                }
+                            } else {
+                                LoadedWal {
+                                    key,
+                                    domain,
+                                    writer,
+                                    seq,
+                                    created_at: modified,
+                                    segment: None,
+                                    corrupt: true,
+                                    quarantined_at,
+                                    quarantine_key: qkey,
+                                    variants: Vec::new(),
+                                }
                             }
                         }
                         Err(_) => LoadedWal {
@@ -1305,28 +1457,57 @@ impl<B: ObjectStore> Collector<B> {
 
         // Seed roots from ALL live manifests (latest accepted, within `grace`,
         // pinned by a listed WAL's `base_l1_epoch`, or not yet superseded past
-        // `grace` — matching `gc_model::manifest_live`).
+        // `grace` — matching `gc_model::manifest_live`). Verified-snapshot
+        // manifests in an equivocating domain stay live (fail-closed), while
+        // orphaned unverified/snapshot-less manifests only pin objects while
+        // within `grace` or pinned by a WAL.
+        let accepted_manifest_keys: BTreeSet<&str> = accepted_manifests_by_domain
+            .values()
+            .flat_map(|v| v.iter().map(|m| m.key.as_str()))
+            .collect();
         for m in &loaded_manifests {
             for mk in &m.meta_artifacts {
                 live_meta.insert(mk.clone());
             }
-            let is_latest = latest_manifest_by_domain
-                .get(&m.domain)
-                .is_some_and(|latest| latest.epoch == m.epoch && latest.seq == m.seq);
             let within_grace = m.created_at.saturating_add(self.config.timing.grace) > mark_taken;
             let pinned_by_wal = live_wal_base_seqs.contains(&(m.domain.clone(), m.seq));
-            let superseded_past_grace =
-                accepted_manifests_by_domain
+            let is_live_manifest = if accepted_manifest_keys.contains(m.key.as_str()) {
+                let is_latest = latest_manifest_by_domain
+                    .get(&m.domain)
+                    .is_some_and(|latest| latest.epoch == m.epoch && latest.seq == m.seq);
+                let superseded_past_grace = accepted_manifests_by_domain
                     .get(&m.domain)
                     .is_some_and(|acc| {
                         acc.iter().any(|succ| {
-                            (succ.epoch > m.epoch || (succ.epoch == m.epoch && succ.seq > m.seq))
+                            succ.seq > m.seq
+                                && succ.created_at.saturating_add(self.config.timing.list_lag)
+                                    < mark_taken
                                 && succ.created_at.saturating_add(self.config.timing.grace)
                                     <= mark_taken
                         })
                     });
-            let is_live_manifest =
-                is_latest || within_grace || pinned_by_wal || !superseded_past_grace;
+                is_latest || within_grace || pinned_by_wal || !superseded_past_grace
+            } else if m.has_verified_snapshot && m.key_and_catalog_valid {
+                match latest_manifest_by_domain.get(&m.domain) {
+                    Some(latest) if m.epoch < latest.epoch => {
+                        let has_aged_accepted = accepted_manifests_by_domain
+                            .get(&m.domain)
+                            .is_some_and(|acc| {
+                                acc.iter().any(|m2| {
+                                    m2.created_at.saturating_add(self.config.timing.list_lag)
+                                        < mark_taken
+                                        && m2.created_at.saturating_add(self.config.timing.grace)
+                                            <= mark_taken
+                                })
+                            });
+                        within_grace || pinned_by_wal || !has_aged_accepted
+                    }
+                    // Equivocation / broken chain: keep objects live fail-closed.
+                    _ => true,
+                }
+            } else {
+                within_grace || pinned_by_wal
+            };
             if is_live_manifest {
                 domain_roots
                     .entry(m.domain.clone())
@@ -1389,6 +1570,9 @@ impl<B: ObjectStore> Collector<B> {
         // ------------------------------------------------------------------
         // Step 4: Two-phase Pack GC (main `gc/trash/` & WAL `gc/trash-wal/`).
         // ------------------------------------------------------------------
+        if !self.config.dry_run {
+            let _ = self.verify_store_uuid(lease).await?;
+        }
         self.settle_and_tombstone_packs(
             lease,
             mark_taken,
@@ -1405,6 +1589,9 @@ impl<B: ObjectStore> Collector<B> {
         // ------------------------------------------------------------------
         // Step 5: Two-phase `StoredMeta` GC (`gc/trash-meta/`).
         // ------------------------------------------------------------------
+        if !self.config.dry_run {
+            let _ = self.verify_store_uuid(lease).await?;
+        }
         self.settle_and_tombstone_meta(
             lease,
             mark_taken,
@@ -1418,6 +1605,9 @@ impl<B: ObjectStore> Collector<B> {
         // ------------------------------------------------------------------
         // Step 6: WAL deletion & evidence-based quarantine.
         // ------------------------------------------------------------------
+        if !self.config.dry_run {
+            let _ = self.verify_store_uuid(lease).await?;
+        }
         self.collect_wals(
             lease,
             mark_taken,
@@ -1430,6 +1620,9 @@ impl<B: ObjectStore> Collector<B> {
         // ------------------------------------------------------------------
         // Step 7: Superseded L1 manifest deletion (`deleteManifest`).
         // ------------------------------------------------------------------
+        if !self.config.dry_run {
+            let _ = self.verify_store_uuid(lease).await?;
+        }
         self.collect_manifests(
             lease,
             mark_taken,
@@ -1444,6 +1637,9 @@ impl<B: ObjectStore> Collector<B> {
         // ------------------------------------------------------------------
         // Step 8: Safe token-recall draining (`pruneRecall`).
         // ------------------------------------------------------------------
+        if !self.config.dry_run {
+            let _ = self.verify_store_uuid(lease).await?;
+        }
         self.prune_drained_recalls(
             lease,
             mark_taken,
@@ -1457,17 +1653,101 @@ impl<B: ObjectStore> Collector<B> {
         // ------------------------------------------------------------------
         // Step 9: Stale probe cleanup (`deleteProbe`).
         // ------------------------------------------------------------------
-        for (probe_key, born) in probe_entries {
-            if born.saturating_add(self.config.timing.grace) <= mark_taken {
-                if !self.config.dry_run {
-                    lease.ensure_fenced(self.clock.as_ref())?;
-                    let _ = self.store.backend().delete(&probe_key).await?;
-                }
-                report.probes_deleted += 1;
+        let stale_probes: Vec<String> = probe_entries
+            .into_iter()
+            .filter(|(_, born)| born.saturating_add(self.config.timing.grace) <= mark_taken)
+            .map(|(probe_key, _)| probe_key)
+            .collect();
+        if !stale_probes.is_empty() && !self.config.dry_run {
+            let _ = self.verify_store_uuid(lease).await?;
+        }
+        for probe_key in stale_probes {
+            if !self.config.dry_run {
+                lease.ensure_fenced(self.clock.as_ref())?;
+                let _ = self.store.backend().delete(&probe_key).await?;
             }
+            report.probes_deleted += 1;
         }
 
         Ok(report)
+    }
+
+    fn verify_companion_snapshot(
+        &self,
+        catalog_id: &[u8],
+        domain: &Domain,
+        manifest: &Manifest,
+        snap: &Snapshot,
+    ) -> bool {
+        let Ok(m_hash) = manifest_hash(manifest) else {
+            return false;
+        };
+        if !snap.is_well_formed()
+            || snap.catalog_id != catalog_id
+            || &snap.domain != domain
+            || snap.manifest_seq != manifest.seq
+            || snap.catalog_root != manifest.tree_root
+            || snap.recall_root != manifest.recall_root
+            || snap.recall_root != snap.recalls.root()
+            || snap.manifest_hash != m_hash
+        {
+            return false;
+        }
+        if !self.config.snapshot_keys.is_empty()
+            && !check_freshness(
+                &Ed25519StrictScheme,
+                &self.config.snapshot_keys,
+                &[],
+                catalog_id,
+                domain,
+                FreshnessMode::Monotonic,
+                0,
+                0,
+                snap,
+                None,
+            )
+        {
+            return false;
+        }
+        true
+    }
+
+    fn validate_wal_segment(
+        &self,
+        catalog_id: &[u8],
+        domain: &Domain,
+        writer: &[u8],
+        ps: &PulledSegment,
+        auth_scheme: &Ed25519TokenScheme<'_>,
+    ) -> bool {
+        let seg = &ps.segment;
+        let h = &seg.header;
+        if ps.key_seq != h.seq
+            || h.seq == 0
+            || h.writer_id != writer
+            || &h.domain != domain
+            || h.catalog_id != catalog_id
+            || !within_budget(Budget::standard(), seg)
+            || !well_formed(&h.token)
+            || !h.unsigned_to_cbor().is_well_formed()
+            || merkle_root(&seg.entries).ok() != Some(h.segment_merkle_root)
+        {
+            return false;
+        }
+        if !self.config.issuer_keys.is_empty()
+            && !validate_segment(
+                &Ed25519StrictScheme,
+                auth_scheme,
+                &self.config.issuer_keys,
+                Budget::standard(),
+                catalog_id,
+                domain,
+                ps,
+            )
+        {
+            return false;
+        }
+        true
     }
 
     async fn walk_live_objects(
@@ -1897,17 +2177,14 @@ impl<B: ObjectStore> Collector<B> {
                 continue;
             }
 
-            let reason = if w.corrupt {
+            let next_seq = wm_seq.saturating_add(1);
+            let reason = if w.seq == next_seq && w.corrupt {
                 Some("corrupt")
-            } else if w.seq > wm_seq.saturating_add(1)
-                && !existing_slots.contains(&(
-                    w.domain.clone(),
-                    w.writer.clone(),
-                    wm_seq.saturating_add(1),
-                ))
+            } else if w.seq > next_seq
+                && !existing_slots.contains(&(w.domain.clone(), w.writer.clone(), next_seq))
             {
                 Some("gap")
-            } else if w.seq == wm_seq.saturating_add(1)
+            } else if w.seq == next_seq
                 && w.segment
                     .as_ref()
                     .is_some_and(|seg| seg.header.prev_wal_hash != wm_hash)
@@ -1950,11 +2227,54 @@ impl<B: ObjectStore> Collector<B> {
         live_wal_base_seqs: &BTreeSet<(Domain, u64)>,
         report: &mut GcReport,
     ) -> Result<(), GcError> {
-        for m in loaded_manifests {
-            let Some(latest) = latest_by_domain.get(&m.domain) else {
+        let mut accepted_keys: BTreeSet<&str> = BTreeSet::new();
+
+        // 1. Accepted manifests (`max_epoch`): enforce strict `min(seq)`
+        //    tail-only deletion per domain matching `gc_model.rs` so no
+        //    interior chain hole can ever be created to brick
+        //    `resolve_from_trusted`.
+        for (domain, accepted) in accepted_by_domain {
+            for m in accepted {
+                accepted_keys.insert(m.key.as_str());
+            }
+            let Some(latest) = latest_by_domain.get(domain) else {
                 continue;
             };
-            if latest.epoch == m.epoch && latest.seq == m.seq {
+            // `accepted` is sorted ascending by `seq` within `max_epoch`.
+            for m in accepted {
+                if latest.epoch == m.epoch && latest.seq == m.seq {
+                    break;
+                }
+                if live_wal_base_seqs.contains(&(m.domain.clone(), m.seq)) {
+                    break;
+                }
+                if m.created_at.saturating_add(self.config.timing.grace) > mark_taken {
+                    break;
+                }
+                let superseded_past_grace = accepted.iter().any(|succ| {
+                    succ.seq > m.seq
+                        && succ.created_at.saturating_add(self.config.timing.list_lag) < mark_taken
+                        && succ.created_at.saturating_add(self.config.timing.grace) <= mark_taken
+                });
+                if !superseded_past_grace {
+                    break;
+                }
+
+                if !self.config.dry_run {
+                    lease.ensure_fenced(self.clock.as_ref())?;
+                    let _ = self.store.backend().delete(&m.key).await?;
+                }
+                report.manifests_deleted += 1;
+            }
+        }
+
+        // 2. Non-accepted manifests: older-epoch zombies (`epoch < max_epoch`,
+        //    matching `gc_model.rs` `zombie_case`) and orphaned unverified /
+        //    snapshot-less / wrong-key / wrong-catalog-id manifests aged past
+        //    `grace`. Verified-snapshot manifests in an equivocating domain
+        //    (`latest_by_domain` absent) are never deleted (fail-closed).
+        for m in loaded_manifests {
+            if accepted_keys.contains(m.key.as_str()) {
                 continue;
             }
             if live_wal_base_seqs.contains(&(m.domain.clone(), m.seq)) {
@@ -1963,16 +2283,23 @@ impl<B: ObjectStore> Collector<B> {
             if m.created_at.saturating_add(self.config.timing.grace) > mark_taken {
                 continue;
             }
-            // Require a strictly newer accepted manifest (higher epoch or same
-            // epoch with higher seq) that itself has aged past `grace`.
-            let superseded_past_grace = accepted_by_domain.get(&m.domain).is_some_and(|acc| {
-                acc.iter().any(|succ| {
-                    (succ.epoch > m.epoch || (succ.epoch == m.epoch && succ.seq > m.seq))
-                        && succ.created_at.saturating_add(self.config.timing.grace) <= mark_taken
-                })
-            });
-            if !superseded_past_grace {
-                continue;
+
+            if m.has_verified_snapshot && m.key_and_catalog_valid {
+                let Some(latest) = latest_by_domain.get(&m.domain) else {
+                    continue;
+                };
+                if m.epoch >= latest.epoch {
+                    continue;
+                }
+                let has_aged_accepted = accepted_by_domain.get(&m.domain).is_some_and(|acc| {
+                    acc.iter().any(|m2| {
+                        m2.created_at.saturating_add(self.config.timing.list_lag) < mark_taken
+                            && m2.created_at.saturating_add(self.config.timing.grace) <= mark_taken
+                    })
+                });
+                if !has_aged_accepted {
+                    continue;
+                }
             }
 
             if !self.config.dry_run {
@@ -1999,20 +2326,17 @@ impl<B: ObjectStore> Collector<B> {
             if !matches!(recall.entry.target, RecallTarget::TokenId { .. }) {
                 continue;
             }
+            // Include ALL already-listed manifests and WALs regardless of age
+            // so young listed artifacts carrying revoked-token variants are
+            // never omitted from `DrainState`.
             let l1_variants: Vec<Variant> = loaded_manifests
                 .iter()
-                .filter(|m| {
-                    recall.domain.as_ref().is_none_or(|d| &m.domain == d)
-                        && m.created_at.saturating_add(self.config.timing.list_lag) < mark_taken
-                })
+                .filter(|m| recall.domain.as_ref().is_none_or(|d| &m.domain == d))
                 .flat_map(|m| m.variants.clone())
                 .collect();
             let listed_wal_variants: Vec<Variant> = loaded_wals
                 .iter()
-                .filter(|w| {
-                    recall.domain.as_ref().is_none_or(|d| &w.domain == d)
-                        && w.created_at.saturating_add(self.config.timing.list_lag) < mark_taken
-                })
+                .filter(|w| recall.domain.as_ref().is_none_or(|d| &w.domain == d))
                 .flat_map(|w| w.variants.clone())
                 .collect();
 
@@ -2283,6 +2607,773 @@ mod tests {
                 .await?
                 .is_some()
         );
+        Ok(())
+    }
+
+    fn make_gc_test_token(
+        issuer_sk: &ed25519_dalek::SigningKey,
+        writer_sk: &ed25519_dalek::SigningKey,
+        writer_name: &[u8],
+        expiry: u64,
+    ) -> Result<terrane_authz::Token, Box<dyn std::error::Error>> {
+        use terrane_authz::{Grant, Pattern, RootBlock, Segment, Verb, WRITER_ID_CLAIM_KEY};
+        let root = RootBlock {
+            subject: writer_name.to_vec(),
+            grants: vec![
+                Grant {
+                    domain: Domain::Public,
+                    pattern: Pattern {
+                        segments: vec![
+                            Segment::Literal(b"wal".to_vec()),
+                            Segment::Literal(writer_name.to_vec()),
+                        ],
+                        rest: false,
+                    },
+                    verbs: vec![Verb::Commit],
+                },
+                Grant {
+                    domain: Domain::Public,
+                    pattern: Pattern {
+                        segments: vec![Segment::Literal(b"catalog".to_vec())],
+                        rest: true,
+                    },
+                    verbs: vec![Verb::Commit],
+                },
+            ],
+            expiry,
+            holder: writer_sk.verifying_key().to_bytes().to_vec(),
+            claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), writer_name.to_vec())],
+        };
+        Ok(terrane_authz::issue_token_ed25519(issuer_sk, root)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn put_manifest_with_optional_snapshot(
+        bucket: &MemoryBucket,
+        catalog_id: &[u8],
+        epoch: u64,
+        seq: u64,
+        prev_seq: u64,
+        prev_hash: Digest,
+        records: &[Record],
+        watermarks: Vec<(Vec<u8>, terrane_catalog::wal::Watermark)>,
+        recalls: terrane_catalog::recall::RecallSet,
+        created_at: u64,
+        snap_sk: Option<&ed25519_dalek::SigningKey>,
+    ) -> Result<(String, Manifest, Digest), Box<dyn std::error::Error>> {
+        use terrane_catalog::hotcache::{HOTCACHE_DOMAIN, build_hotcache_with_shards};
+        use terrane_catalog::multimap::encode_shard;
+        use terrane_catalog::pack_dir::{encode_pack_dir_index, pack_dir_tree_root};
+        use terrane_catalog::wal::domain_hash;
+
+        let (hc, shards) = build_hotcache_with_shards(records, 256)?;
+        for (node_id, shard_recs) in shards {
+            let sh_key = (CatalogKey::HotcacheShard {
+                domain: Domain::Public,
+                node_id,
+            })
+            .render()?;
+            let _ = bucket
+                .create(&sh_key, Bytes::from(encode_shard(&shard_recs)?))
+                .await?;
+        }
+        let hc_bytes = hc.encode()?;
+        let hc_digest = domain_hash(HOTCACHE_DOMAIN, &hc_bytes);
+        let hc_key = (CatalogKey::Hotcache {
+            domain: Domain::Public,
+            digest: hc_digest,
+        })
+        .render()?;
+        let _ = bucket.create(&hc_key, Bytes::from(hc_bytes)).await?;
+
+        let pd_root = pack_dir_tree_root(&[])?;
+        let pd_key = (CatalogKey::PackDir {
+            domain: Domain::Public,
+            node_id: pd_root,
+        })
+        .render()?;
+        let _ = bucket
+            .create(&pd_key, Bytes::from(encode_pack_dir_index(&[])?))
+            .await?;
+
+        let manifest = Manifest {
+            catalog_id: catalog_id.to_vec(),
+            domain: Domain::Public,
+            seq,
+            prev_seq,
+            prev_manifest_hash: prev_hash,
+            tree_root: hc.root,
+            pack_dir_root: pd_root,
+            watermarks,
+            recall_root: recalls.root(),
+            hotcache_hash: hc_digest,
+            compactor_epoch: epoch,
+            created_at,
+        };
+        let m_hash = manifest_hash(&manifest)?;
+        let m_key = (CatalogKey::Manifest {
+            domain: Domain::Public,
+            epoch,
+            seq,
+        })
+        .render()?;
+        let _ = bucket
+            .create(&m_key, Bytes::from(manifest.encode()?))
+            .await?;
+
+        if let Some(sk) = snap_sk {
+            let mut snap = Snapshot::of_manifest(&manifest, recalls, Vec::new(), Vec::new())?;
+            snap.sign(&Ed25519StrictScheme, &sk.to_bytes())?;
+            let snap_key = (CatalogKey::Snapshot {
+                domain: Domain::Public,
+                epoch,
+                seq,
+            })
+            .render()?;
+            let _ = bucket
+                .create(&snap_key, Bytes::from(snap.encode()?))
+                .await?;
+        }
+
+        Ok((m_key, manifest, m_hash))
+    }
+
+    async fn put_chunk_pack(
+        bucket: &MemoryBucket,
+        payload: &[u8],
+        nonce: [u8; NONCE_BYTES],
+    ) -> Result<Digest, Box<dyn std::error::Error>> {
+        let chunk_id = object_id(Kind::Chunk, payload);
+        let mut builder = terrane_pack::PackBuilder::new();
+        builder.add(terrane_pack::PackBody {
+            kind: Kind::Chunk,
+            id: chunk_id,
+            codec: PackCodec::Raw,
+            stored: payload.to_vec(),
+        })?;
+        let pack_bytes = builder.close()?;
+        let pack_id = object_id(Kind::Pack, &pack_bytes);
+        let idx = terrane_pack::index_of(&pack_bytes)?;
+        let idx_bytes = terrane_pack::encode_index(&idx)?;
+        let pack_key = (StoreKey::Pack {
+            domain: Domain::Public,
+            id: pack_id,
+            nonce,
+        })
+        .render()?;
+        let idx_key = (StoreKey::Index {
+            domain: Domain::Public,
+            id: pack_id,
+            nonce,
+        })
+        .render()?;
+        let _ = bucket.create(&pack_key, Bytes::from(pack_bytes)).await?;
+        let _ = bucket.create(&idx_key, Bytes::from(idx_bytes)).await?;
+        Ok(chunk_id)
+    }
+
+    #[tokio::test]
+    async fn collect_manifests_enforces_min_seq_tail_only_deletion() -> TestResult {
+        use terrane_catalog::recall::RecallSet;
+        use terrane_catalog::wal::{EntryKind, MicroBatch, WalEntry};
+
+        let bucket = MemoryBucket::with_clock(1_000, 0);
+        let nonces = Arc::new(CounterNonceSource::default());
+        let store_rec = StoreRecord::new([0xA1; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let snap_sk = ed25519_dalek::SigningKey::from_bytes(&[0x11; 32]);
+        let issuer_sk = ed25519_dalek::SigningKey::from_bytes(&[0x22; 32]);
+        let writer_sk = ed25519_dalek::SigningKey::from_bytes(&[0x33; 32]);
+
+        let (k1, _, h1) = put_manifest_with_optional_snapshot(
+            &bucket,
+            &store_rec.catalog_id(),
+            1,
+            1,
+            0,
+            GENESIS_HASH,
+            &[],
+            Vec::new(),
+            RecallSet::empty(),
+            1_000,
+            Some(&snap_sk),
+        )
+        .await?;
+        let (k2, _, h2) = put_manifest_with_optional_snapshot(
+            &bucket,
+            &store_rec.catalog_id(),
+            1,
+            2,
+            1,
+            h1,
+            &[],
+            Vec::new(),
+            RecallSet::empty(),
+            1_000,
+            Some(&snap_sk),
+        )
+        .await?;
+        let (k3, _, _) = put_manifest_with_optional_snapshot(
+            &bucket,
+            &store_rec.catalog_id(),
+            1,
+            3,
+            2,
+            h2,
+            &[],
+            Vec::new(),
+            RecallSet::empty(),
+            1_000,
+            Some(&snap_sk),
+        )
+        .await?;
+
+        // Advance past grace, then write a valid WAL pinning `base_l1_epoch = 1`
+        // (referencing a real chunk so Phase 2 mark succeeds).
+        let timing = CatalogTiming::standard();
+        let now = 1_000 + timing.grace + 100;
+        bucket.advance(timing.grace + 100);
+        let chunk_id = put_chunk_pack(&bucket, b"live-chunk-1", [0x01; 16]).await?;
+
+        let token = make_gc_test_token(&issuer_sk, &writer_sk, b"w1", now + 10_000)?;
+        let mut batch = MicroBatch::empty(16, 65_536, 16);
+        batch.stage_entry(
+            WalEntry {
+                ns: b"nix".to_vec(),
+                key: b"k1".to_vec(),
+                content_id: chunk_id,
+                metadata: b"m".to_vec(),
+                attested_at: now,
+                kind: EntryKind::Live,
+            },
+            &[],
+        );
+        let wal = batch.flush_segment(
+            &Ed25519StrictScheme,
+            store_rec.catalog_id().to_vec(),
+            Domain::Public,
+            b"w1".to_vec(),
+            1,
+            GENESIS_HASH,
+            1, // pins manifest seq = 1!
+            token,
+            &writer_sk.to_bytes(),
+            Vec::new(),
+        )?;
+        let wal_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"w1".to_vec(),
+            seq: 1,
+        })
+        .render()?;
+        let _ = bucket.create(&wal_key, Bytes::from(wal.encode()?)).await?;
+
+        let store = TypedStore::open(bucket, nonces.as_ref()).await?;
+        let clock = Arc::new(ManualClock::new(100, now));
+        let mut cfg = GcConfig::default();
+        cfg.issuer_keys
+            .push(issuer_sk.verifying_key().to_bytes().to_vec());
+        cfg.snapshot_keys
+            .push(snap_sk.verifying_key().to_bytes().to_vec());
+        let collector = Collector::new(store, clock, nonces, cfg);
+
+        // Cycle 1: seq=1 is pinned by WAL -> seq=2 MUST NOT be deleted either!
+        let mut held = None;
+        let r1 = collector.run_cycle_with_lease(&mut held).await?;
+        assert_eq!(r1.manifests_deleted, 0);
+        assert!(collector.store().backend().get(&k1).await?.is_some());
+        assert!(collector.store().backend().get(&k2).await?.is_some());
+        assert!(collector.store().backend().get(&k3).await?.is_some());
+
+        // Remove the WAL pinning seq=1 and run Cycle 2 -> both seq=1 and seq=2
+        // are deleted cleanly from the tail, leaving seq=3 intact.
+        let _ = collector.store().backend().delete(&wal_key).await?;
+        let r2 = collector.run_cycle_with_lease(&mut held).await?;
+        assert_eq!(r2.manifests_deleted, 2);
+        assert!(collector.store().backend().get(&k1).await?.is_none());
+        assert!(collector.store().backend().get(&k2).await?.is_none());
+        assert!(collector.store().backend().get(&k3).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collector_requires_verified_snapshot_and_ages_out_orphan_manifest() -> TestResult {
+        use terrane_catalog::recall::RecallSet;
+
+        let bucket = MemoryBucket::with_clock(1_000, 0);
+        let nonces = Arc::new(CounterNonceSource::default());
+        let store_rec = StoreRecord::new([0xA2; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let snap_sk = ed25519_dalek::SigningKey::from_bytes(&[0x12; 32]);
+        let rogue_sk = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
+
+        // Valid manifest seq=1 with trusted Snapshot.
+        let (k1, _, h1) = put_manifest_with_optional_snapshot(
+            &bucket,
+            &store_rec.catalog_id(),
+            1,
+            1,
+            0,
+            GENESIS_HASH,
+            &[],
+            Vec::new(),
+            RecallSet::empty(),
+            1_000,
+            Some(&snap_sk),
+        )
+        .await?;
+
+        // Orphaned snapshot-less manifest seq=2 (simulates crash before Snapshot PUT)
+        // AND untrusted-signer manifest seq=3.
+        let (k2_orphan, _, h2) = put_manifest_with_optional_snapshot(
+            &bucket,
+            &store_rec.catalog_id(),
+            1,
+            2,
+            1,
+            h1,
+            &[],
+            Vec::new(),
+            RecallSet::empty(),
+            1_000,
+            None,
+        )
+        .await?;
+        let (k3_rogue, _, _) = put_manifest_with_optional_snapshot(
+            &bucket,
+            &store_rec.catalog_id(),
+            1,
+            3,
+            2,
+            h2,
+            &[],
+            Vec::new(),
+            RecallSet::empty(),
+            1_000,
+            Some(&rogue_sk),
+        )
+        .await?;
+
+        let timing = CatalogTiming::standard();
+        let store = TypedStore::open(bucket, nonces.as_ref()).await?;
+
+        // Advance past grace so orphans are eligible to age out.
+        store.backend().advance(timing.grace + 100);
+        let clock = Arc::new(ManualClock::new(100, 1_000 + timing.grace + 100));
+        let mut cfg = GcConfig::default();
+        cfg.snapshot_keys
+            .push(snap_sk.verifying_key().to_bytes().to_vec());
+        let collector = Collector::new(store, clock, nonces, cfg);
+
+        let report = collector.run_cycle().await?;
+        // Orphans (snapshot-less seq=2 and untrusted-signature seq=3) age out,
+        // while the real verified latest manifest seq=1 is PRESERVED!
+        assert_eq!(report.manifests_deleted, 2);
+        assert!(collector.store().backend().get(&k1).await?.is_some());
+        assert!(collector.store().backend().get(&k2_orphan).await?.is_none());
+        assert!(collector.store().backend().get(&k3_rogue).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prune_drained_recalls_does_not_exclude_young_listed_manifests() -> TestResult {
+        use terrane_catalog::multimap::{EntryValue, RecordKey};
+        use terrane_catalog::recall::{RecallSet, mk_token_recall};
+        use terrane_catalog::wal::EntryKind;
+
+        let bucket = MemoryBucket::with_clock(1_000, 0);
+        let nonces = Arc::new(CounterNonceSource::default());
+        let store_rec = StoreRecord::new([0xA3; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let snap_sk = ed25519_dalek::SigningKey::from_bytes(&[0x13; 32]);
+        let issuer_sk = ed25519_dalek::SigningKey::from_bytes(&[0x23; 32]);
+        let writer_sk = ed25519_dalek::SigningKey::from_bytes(&[0x34; 32]);
+
+        let token = make_gc_test_token(&issuer_sk, &writer_sk, b"w1", 1_500)?;
+        let dummy_env = empty_envelope();
+        let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
+        let recall = mk_token_recall(&auth_scheme, &token.root, b"revoked".to_vec(), 1_000);
+        let RecallTarget::TokenId { id: tok_id, .. } = recall.target else {
+            return Err("expected TokenId recall".into());
+        };
+        let recall_key = (CatalogKey::GlobalRecall {
+            id: Digest::new([0x77; 32]),
+        })
+        .render()?;
+        let _ = bucket
+            .create(&recall_key, Bytes::from(recall.encode()?))
+            .await?;
+
+        // Advance well past recall drain horizon (`recalled_at + list_lag + grace`
+        // AND `token_expiry + max(list_lag, grace)`).
+        let timing = CatalogTiming::standard();
+        let now = 1_500 + timing.list_lag + timing.grace + 500;
+        bucket.advance(now - 1_000);
+
+        // Create a YOUNG listed L1 manifest (created_at == now, well within
+        // `list_lag`) that STILL carries a variant from the revoked token!
+        let chunk_id = put_chunk_pack(&bucket, b"revoked-payload", [0x02; 16]).await?;
+        let rec = Record {
+            rkey: RecordKey {
+                ns: b"nix".to_vec(),
+                key: b"revoked-pkg".to_vec(),
+                variant_id: Digest::new([0x88; 32]),
+            },
+            val: EntryValue {
+                content_id: chunk_id,
+                unsigned_payload_hash: Digest::new([0x89; 32]),
+                writer_token_id: tok_id,
+                metadata: b"m".to_vec(),
+                origin_claims: Vec::new(),
+                attested_at: now,
+                kind: EntryKind::Live,
+            },
+        };
+        let _ = put_manifest_with_optional_snapshot(
+            &bucket,
+            &store_rec.catalog_id(),
+            1,
+            1,
+            0,
+            GENESIS_HASH,
+            &[rec],
+            Vec::new(),
+            RecallSet::new(vec![recall]),
+            now,
+            Some(&snap_sk),
+        )
+        .await?;
+
+        let store = TypedStore::open(bucket, nonces.as_ref()).await?;
+        let clock = Arc::new(ManualClock::new(100, now));
+        let mut cfg = GcConfig::default();
+        cfg.snapshot_keys
+            .push(snap_sk.verifying_key().to_bytes().to_vec());
+        let collector = Collector::new(store, clock, nonces, cfg);
+
+        let report = collector.run_cycle().await?;
+        // Must NOT prune the TokenId recall because the young listed manifest
+        // still contains a matching variant!
+        assert_eq!(report.recalls_pruned, 0);
+        assert!(
+            collector
+                .store()
+                .backend()
+                .get(&recall_key)
+                .await?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collector_isolates_forged_wal_and_enforces_next_seq_quarantine_precondition()
+    -> TestResult {
+        use terrane_catalog::recall::RecallSet;
+        use terrane_catalog::wal::{EntryKind, MicroBatch, WalEntry};
+
+        let bucket = MemoryBucket::with_clock(1_000, 0);
+        let nonces = Arc::new(CounterNonceSource::default());
+        let store_rec = StoreRecord::new([0xA4; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let snap_sk = ed25519_dalek::SigningKey::from_bytes(&[0x14; 32]);
+        let trusted_issuer_sk = ed25519_dalek::SigningKey::from_bytes(&[0x24; 32]);
+        let untrusted_issuer_sk = ed25519_dalek::SigningKey::from_bytes(&[0x94; 32]);
+        let writer_sk = ed25519_dalek::SigningKey::from_bytes(&[0x35; 32]);
+
+        let timing = CatalogTiming::standard();
+        let chunk_id = put_chunk_pack(&bucket, b"real-chunk", [0x03; 16]).await?;
+
+        // Valid WAL at seq=1 from trusted issuer (created at t=1_000).
+        let good_token = make_gc_test_token(&trusted_issuer_sk, &writer_sk, b"w1", 500_000)?;
+        let mut good_batch = MicroBatch::empty(16, 65_536, 16);
+        good_batch.stage_entry(
+            WalEntry {
+                ns: b"nix".to_vec(),
+                key: b"good".to_vec(),
+                content_id: chunk_id,
+                metadata: b"m".to_vec(),
+                attested_at: 1_000,
+                kind: EntryKind::Live,
+            },
+            &[],
+        );
+        let good_wal = good_batch.flush_segment(
+            &Ed25519StrictScheme,
+            store_rec.catalog_id().to_vec(),
+            Domain::Public,
+            b"w1".to_vec(),
+            1,
+            GENESIS_HASH,
+            0,
+            good_token,
+            &writer_sk.to_bytes(),
+            Vec::new(),
+        )?;
+        let wal1_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"w1".to_vec(),
+            seq: 1,
+        })
+        .render()?;
+        let _ = bucket
+            .create(&wal1_key, Bytes::from(good_wal.encode()?))
+            .await?;
+
+        // Forged WAL at seq=2 signed under an UNTRUSTED issuer pointing to a
+        // NONEXISTENT content_id digest!
+        let bad_token = make_gc_test_token(&untrusted_issuer_sk, &writer_sk, b"w1", 500_000)?;
+        let mut bad_batch = MicroBatch::empty(16, 65_536, 16);
+        bad_batch.stage_entry(
+            WalEntry {
+                ns: b"nix".to_vec(),
+                key: b"forged".to_vec(),
+                content_id: Digest::new([0xFF; 32]), // nonexistent object!
+                metadata: b"m".to_vec(),
+                attested_at: 1_000,
+                kind: EntryKind::Live,
+            },
+            &[],
+        );
+        let bad_wal = bad_batch.flush_segment(
+            &Ed25519StrictScheme,
+            store_rec.catalog_id().to_vec(),
+            Domain::Public,
+            b"w1".to_vec(),
+            2,
+            GENESIS_HASH,
+            0,
+            bad_token,
+            &writer_sk.to_bytes(),
+            Vec::new(),
+        )?;
+        let wal2_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"w1".to_vec(),
+            seq: 2,
+        })
+        .render()?;
+        let _ = bucket
+            .create(&wal2_key, Bytes::from(bad_wal.encode()?))
+            .await?;
+
+        // Also seed a corrupt WAL for writer `w2` at seq=1 == wm_seq + 1 (0 + 1).
+        let w2_corrupt_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"w2".to_vec(),
+            seq: 1,
+        })
+        .render()?;
+        let _ = bucket
+            .create(&w2_corrupt_key, Bytes::from_static(b"not-valid-cbor"))
+            .await?;
+
+        // Publish latest manifest after `list_lag` with wm(w1)=0, wm(w2)=0.
+        let manifest_time = 1_000 + timing.list_lag + 10;
+        bucket.advance(timing.list_lag + 10);
+        let _ = put_manifest_with_optional_snapshot(
+            &bucket,
+            &store_rec.catalog_id(),
+            1,
+            1,
+            0,
+            GENESIS_HASH,
+            &[],
+            Vec::new(),
+            RecallSet::empty(),
+            manifest_time,
+            Some(&snap_sk),
+        )
+        .await?;
+
+        // Advance past grace from WAL creation.
+        let final_now = 1_000 + timing.grace + 100;
+        bucket.advance(final_now - manifest_time);
+
+        let store = TypedStore::open(bucket, nonces.as_ref()).await?;
+        let clock = Arc::new(ManualClock::new(100, final_now));
+        let mut cfg = GcConfig::default();
+        cfg.issuer_keys
+            .push(trusted_issuer_sk.verifying_key().to_bytes().to_vec());
+        cfg.snapshot_keys
+            .push(snap_sk.verifying_key().to_bytes().to_vec());
+        let collector = Collector::new(store, clock, nonces, cfg);
+
+        // Must NOT fail with MissingReachableObject despite forged WAL's bogus
+        // content_id. Must quarantine ONLY `w2/seq=1` (seq == wm_seq + 1), NOT
+        // `w1/seq=2` (because w1/seq=1 exists and wm_seq == 0).
+        let report = collector.run_cycle().await?;
+        assert_eq!(report.wals_quarantined, 1);
+        let q_w2 = StoreKey::WalQuarantine {
+            domain: Domain::Public,
+            writer: b"w2".to_vec(),
+            seq: 1,
+        };
+        let q_w1 = StoreKey::WalQuarantine {
+            domain: Domain::Public,
+            writer: b"w1".to_vec(),
+            seq: 2,
+        };
+        assert!(collector.store().get(&q_w2).await?.is_some());
+        assert!(collector.store().get(&q_w1).await?.is_none());
+        Ok(())
+    }
+
+    struct GcFaultStore {
+        inner: MemoryBucket,
+        advance_clock_on_store_get: Option<(Arc<ManualClock>, u64)>,
+        rotate_store_on_list: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for GcFaultStore {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> Result<Option<terrane_store::GetResult>, terrane_store::StoreError> {
+            if key == "STORE"
+                && let Some((clock, delta)) = &self.advance_clock_on_store_get
+            {
+                clock.advance(*delta);
+            }
+            self.inner.get(key).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Option<Bytes>, terrane_store::StoreError> {
+            self.inner.get_range(key, offset, len).await
+        }
+
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<Option<terrane_store::HeadResult>, terrane_store::StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn create(
+            &self,
+            key: &str,
+            value: Bytes,
+        ) -> Result<CreateOutcome, terrane_store::StoreError> {
+            self.inner.create(key, value).await
+        }
+
+        async fn swap(
+            &self,
+            key: &str,
+            expected_etag: &str,
+            value: Bytes,
+        ) -> Result<SwapOutcome, terrane_store::StoreError> {
+            self.inner.swap(key, expected_etag, value).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<u64, terrane_store::StoreError> {
+            self.inner.delete(key).await
+        }
+
+        async fn list_prefix(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<terrane_store::ListEntry>, terrane_store::StoreError> {
+            let res = self.inner.list_prefix(prefix).await?;
+            if prefix.is_empty()
+                && self
+                    .rotate_store_on_list
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                && let Some(cur) = self.inner.get("STORE").await?
+            {
+                let rotated = StoreRecord::new([0xEE; 16]);
+                if let Ok(encoded) = rotated.encode() {
+                    let _ = self
+                        .inner
+                        .swap("STORE", &cur.etag, Bytes::from(encoded))
+                        .await;
+                }
+            }
+            Ok(res)
+        }
+    }
+
+    #[tokio::test]
+    async fn collector_samples_boottime_pre_rpc_and_halts_on_store_uuid_rotation() -> TestResult {
+        let timing = CatalogTiming::standard();
+        let inner = MemoryBucket::with_clock(1_000, 0);
+        let store_rec = StoreRecord::new([0xA5; 16]);
+        let _ = inner
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let probe_key = StoreKey::Probe([0xBC; 16]).render()?;
+        let _ = inner
+            .create(&probe_key, Bytes::from_static(b"stale-probe"))
+            .await?;
+        inner.advance(timing.grace + 100);
+
+        let clock = Arc::new(ManualClock::new(100, 1_000 + timing.grace + 100));
+        let wrapped = GcFaultStore {
+            inner,
+            advance_clock_on_store_get: Some((Arc::clone(&clock), 15)),
+            rotate_store_on_list: std::sync::atomic::AtomicBool::new(false),
+        };
+        let nonces = Arc::new(CounterNonceSource::default());
+        let store = TypedStore::open(wrapped, nonces.as_ref()).await?;
+
+        let cfg = GcConfig {
+            lease_term_secs: 300,
+            safety_margin_secs: 30,
+            ..GcConfig::default()
+        };
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let collector = Collector::new(store, clock_dyn, nonces, cfg);
+
+        // 1. acquire_lease must anchor fencing_deadline_boottime to boot_before
+        //    (STRICTLY BEFORE GET STORE advanced the clock by 15s).
+        let boot_before_acq = clock.boottime_secs();
+        let mut active = collector.acquire_lease().await?;
+        assert_eq!(
+            active.fencing_deadline_boottime,
+            boot_before_acq + (300 - 30)
+        );
+        assert_eq!(clock.boottime_secs(), boot_before_acq + 15);
+
+        // 2. renew_lease must also anchor fencing_deadline_boottime to boot_before.
+        let boot_before_ren = clock.boottime_secs();
+        collector.renew_lease(&mut active).await?;
+        assert_eq!(
+            active.fencing_deadline_boottime,
+            boot_before_ren + (300 - 30)
+        );
+        assert_eq!(clock.boottime_secs(), boot_before_ren + 15);
+
+        // 3. Rotating STORE UUID right after Phase 1 list_prefix (well within
+        //    the first half of the lease window) must abort BEFORE deleting
+        //    the stale probe!
+        collector
+            .store()
+            .backend()
+            .rotate_store_on_list
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut held = Some(active);
+        let err = collector.run_cycle_with_lease(&mut held).await;
+        assert!(matches!(err, Err(GcError::LeaseLost)));
+        assert!(collector.store().backend().get(&probe_key).await?.is_some());
         Ok(())
     }
 }
