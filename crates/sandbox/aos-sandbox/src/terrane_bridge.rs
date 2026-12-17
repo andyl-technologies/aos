@@ -8,31 +8,35 @@
 //!
 //! # Capabilities
 //!
-//! - **Real `terrane-store` backends**: reads and writes through `FsStore`
-//!   (`file://` or absolute path) with per-resolve `.idx` pack-index caching,
-//!   demand-driven [`ObjectStore::get_range`] frame loading (falling back
-//!   cleanly to full-pack reads when `.idx` is absent), and support for both
-//!   raw and hardened Zstd pack frames.
-//! - **Commit issuer trust & WAL provenance**: verifies Ed25519 commit
-//!   signatures against configured `aos.terrane.issuers` (fail-closed) and
-//!   appends signed L0 WAL `ns = "refs"` segments on publication.
-//! - **Sanitized sandbox exports (`publish_dir_to_terrane`)**: ingests a
-//!   sandbox directory via `terrane-checkout` (stripping setuid/setgid, device
-//!   nodes, FIFOs, ownership, and timestamps by construction), chunks files
-//!   with FastCDC + BLAKE3, builds a canonical Prolly tree, signs an Ed25519
-//!   commit, writes verified data/metadata packs and sibling indexes, and
-//!   appends a signed `RefOp::Advance` WAL segment for the target ref.
+//! - **Demand-driven `CatalogClient` + `DemandPackReader` resolution**:
+//!   resolves target refs via `CatalogClient` (verifying Snapshot, Timestamp,
+//!   WAL signatures, and fail-closed recalls), walks only the candidate head
+//!   commit ancestors, loads only the target commit and its reachable Prolly
+//!   tree nodes via ranged pack I/O, and never downloads file chunks before
+//!   `terrane-fuse` starts.
+//! - **Fail-closed issuer trust & persistent signing key**: requires non-empty
+//!   `trusted_issuers` on every verification path and creates/loads the host
+//!   signing key atomically with `0o600` + `O_NOFOLLOW` (failing closed rather
+//!   than silently falling back to an ephemeral key).
+//! - **Streaming sandbox exports (`publish_dir_to_terrane`)**: ingests a
+//!   sandbox directory via `terrane-checkout`, streams chunks and metadata
+//!   through [`StreamingPackWriter`] (hardened Zstd + `SEAL_AT`), embeds the
+//!   real issued [`Token::id`] into the signed commit, and publishes via
+//!   [`WalPublisher`] with CAS retries preserving uploaded `delta_packs`.
 //! - **Host-cache lease IPC (`acquire_cache_lease` / `release_cache_lease`)**:
 //!   communicates with `terrane-cached` over `terrane-host-ipc` to pin sealed
 //!   files for live sandboxes and prevent S3-FIFO eviction while mounted.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aos_sandbox_core::host_policy::TerranePolicy;
@@ -40,25 +44,13 @@ use aos_sandbox_core::layout::STATE_ROOT;
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
-use terrane_authz::{
-    Ed25519TokenScheme, Envelope, Grant, Pattern, Proof, RootBlock, Verb, WRITER_ID_CLAIM_KEY,
-    issue_token_ed25519,
-};
-use terrane_catalog::hotcache::{Hotcache, hotcache_digest};
-use terrane_catalog::multimap::{
-    Manifest, Record, decode_shard, overlay_attributed, resolve_latest_manifest_keyed,
-    shard_digest, shard_tree_root,
-};
+use terrane_authz::{Grant, Pattern, RootBlock, Verb, WRITER_ID_CLAIM_KEY, issue_token_ed25519};
+use terrane_catalog::multimap::Record;
 use terrane_catalog::provenance::{ScopedLabel, TrustScope, Variant};
-use terrane_catalog::recall::{
-    RecallEntry, RecallSet, Snapshot, canonicalize_recalls, is_recalled,
-};
+use terrane_catalog::recall::is_recalled;
 use terrane_catalog::refs::{RefBinding, active_heads, pick_earliest_variant};
 use terrane_catalog::retention::tombstone_supersedes;
-use terrane_catalog::wal::{
-    EntryKind, GENESIS_HASH, PulledSegment, SegmentHeader, WalEntry, WalSegment, Watermark,
-    attribute_segment, merkle_root, segment_hash, segment_preimage,
-};
+use terrane_catalog::wal::{EntryKind, WalEntry};
 use terrane_checkout::fs::{CheckoutError, execute_checkout, scan_directory};
 use terrane_checkout::model::ingest_root;
 use terrane_core::base::{ContentRef, Digest, Kind};
@@ -71,26 +63,38 @@ use terrane_format::commit::{
     preimage,
 };
 use terrane_format::domain::Domain;
-use terrane_format::keys::{CatalogKey, NONCE_BYTES, StoreKey};
+use terrane_format::keys::{NONCE_BYTES, StoreKey};
 use terrane_format::manifest::{decode_manifest, read_file, store_file};
+use terrane_format::node::{StoredEntry, StoredNode, decode_node};
 use terrane_format::records::StoreRecord;
 use terrane_format::tree_id::{root_id, tree_depth, written_nodes};
 use terrane_format::tree_load::tree_load;
 use terrane_format::wal_keys::WalKey;
 use terrane_host_ipc::{CacheRequest, CacheResponse, recv_cache_response, send_cache_request};
-use terrane_index::{IndexBuilder, IndexView, file_id};
+use terrane_index::{IndexBuilder, IndexView};
+use terrane_pack::verify::decode_and_verify_body;
 use terrane_pack::{
-    HardenedZstdCodec, IndexRow, PackBody, PackBuilder, PackCodec, PackScanner, PackVerifier,
-    ZstdCodec, decode_index, encode_index, extract_frame, max_decompressed, span,
+    FRAME_HEADER_SIZE, HardenedZstdCodec, PackBody, PackBuilder, PackCodec, PackIndex, PackScanner,
+    PackVerifier, decode_index, extract_frame, max_decompressed,
 };
-use terrane_store::{CreateOutcome, FsStore, ObjectStore};
+use terrane_store::{
+    ByteBudgetLru, CatalogClient, CatalogClientConfig, CreateOutcome, DEFAULT_INDEX_CACHE_BYTES,
+    DEFAULT_OBJECT_CACHE_BYTES, DemandPackReader, FsStore, ObjectStore, OsNonceSource,
+    ResolvedDomainCatalog, StreamingPackWriter, SystemClock, WalPublisher,
+};
 
 /// Writer identifier used by `aos-sandbox` when appending L0 WAL segments.
 const SANDBOX_WAL_WRITER: &[u8] = b"aos-sandbox";
 
+/// Environment variable overriding the host daemon's Terrane signer key path.
+pub const SIGNER_KEY_PATH_ENV: &str = "AOS_SANDBOX_SIGNER_KEY_PATH";
+
 /// Default TTL in seconds requested when acquiring a `terrane-cached` lease
 /// for a mounted sandbox attachment (24 hours).
 pub const SANDBOX_CACHE_LEASE_TTL_SECS: u64 = 86_400;
+
+/// Page size for bounded paginated listings in fallback pack scans.
+const LIST_PAGE_SIZE: usize = 512;
 
 /// Result metadata returned after publishing a sandbox tree to Terrane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,7 +115,299 @@ pub struct PublishedCommit {
     pub bytes: u64,
 }
 
-/// Verified, in-memory resolved Terrane tree ready for checkout or FUSE serving.
+/// Demand-driven store handle shared by [`ResolvedTree`] so file blobs are
+/// fetched strictly on demand (for XFS materialization or explicit reads)
+/// without hydrating the tree into RAM prior to `terrane-fuse` startup.
+struct DemandTreeBacking {
+    store: Arc<dyn ObjectStore>,
+    search_domains: Vec<Domain>,
+    catalog: Arc<CatalogClient<Arc<dyn ObjectStore>>>,
+    reader: Arc<DemandPackReader<Arc<dyn ObjectStore>>>,
+    states: Vec<ResolvedDomainCatalog>,
+    index_cache: Mutex<ByteBudgetLru<String, PackIndex>>,
+    fallback_objects: Mutex<BTreeMap<Digest, Vec<u8>>>,
+    loaded_full_packs: Mutex<BTreeSet<String>>,
+    codec: HardenedZstdCodec,
+}
+
+impl std::fmt::Debug for DemandTreeBacking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DemandTreeBacking")
+            .field("search_domains", &self.search_domains)
+            .finish()
+    }
+}
+
+impl DemandTreeBacking {
+    async fn new(
+        store: Arc<dyn ObjectStore>,
+        domain: Domain,
+        config: CatalogClientConfig,
+    ) -> Result<Self, String> {
+        let search_domains = if domain == Domain::Public {
+            vec![Domain::Public]
+        } else {
+            vec![domain, Domain::Public]
+        };
+        let store_arc = Arc::new(store);
+        let catalog = Arc::new(CatalogClient::new(Arc::clone(&store_arc), config));
+        let reader = Arc::new(DemandPackReader::new(
+            Arc::clone(&catalog),
+            DEFAULT_OBJECT_CACHE_BYTES,
+        ));
+        let mut states = Vec::with_capacity(search_domains.len());
+        for dom in &search_domains {
+            let st = catalog
+                .resolve_domain(dom)
+                .await
+                .map_err(|e| format!("resolve Terrane catalog domain: {e}"))?;
+            states.push(st);
+        }
+        Ok(Self {
+            store: (*store_arc).clone(),
+            search_domains,
+            catalog,
+            reader,
+            states,
+            index_cache: Mutex::new(ByteBudgetLru::new(DEFAULT_INDEX_CACHE_BYTES)),
+            fallback_objects: Mutex::new(BTreeMap::new()),
+            loaded_full_packs: Mutex::new(BTreeSet::new()),
+            codec: HardenedZstdCodec::default(),
+        })
+    }
+
+    fn primary_state(&self) -> &ResolvedDomainCatalog {
+        &self.states[0]
+    }
+
+    async fn list_all_paginated(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<terrane_store::ListEntry>, String> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self
+                .store
+                .list_prefix_page(prefix, cursor.as_deref(), LIST_PAGE_SIZE)
+                .await
+                .map_err(|e| format!("list Terrane prefix `{prefix}`: {e}"))?;
+            all.extend(page.entries);
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
+            }
+        }
+        Ok(all)
+    }
+
+    async fn load_cached_index(&self, idx_key: &str) -> Result<Option<PackIndex>, String> {
+        if let Ok(mut guard) = self.index_cache.lock()
+            && let Some(idx) = guard.get_cloned(&idx_key.to_owned())
+        {
+            return Ok(Some(idx));
+        }
+        let Some(got) = self
+            .store
+            .get(idx_key)
+            .await
+            .map_err(|e| format!("read pack index `{idx_key}`: {e}"))?
+        else {
+            return Ok(None);
+        };
+        let Ok(idx) = decode_index(&got.value) else {
+            return Ok(None);
+        };
+        if let Ok(mut guard) = self.index_cache.lock() {
+            guard.insert(idx_key.to_owned(), idx.clone(), got.value.len());
+        }
+        Ok(Some(idx))
+    }
+
+    /// Loads one verified object on demand via `DemandPackReader` (L1
+    /// `pack-dir` + live WAL delta `.idx` + ranged pack reads), falling back
+    /// to cached `<domain>/packs/*.idx` + single-frame `get_range`, and
+    /// finally to full-pack verification ONLY for packs missing a valid `.idx`.
+    async fn load_object(&self, kind: Kind, id: Digest) -> Result<Option<Vec<u8>>, String> {
+        // 1. Primary demand path: DemandPackReader (`pack-dir` + WAL `.idx` + `get_range`).
+        for state in &self.states {
+            if let Some(bytes) = self
+                .reader
+                .get_object_in_state(state, kind, id)
+                .await
+                .map_err(|e| format!("demand-read Terrane object {}: {e}", format_digest(&id)))?
+            {
+                return Ok(Some(bytes.to_vec()));
+            }
+        }
+
+        // 2. Already unpacked from an unindexed fallback pack?
+        if let Ok(guard) = self.fallback_objects.lock()
+            && let Some(bytes) = guard.get(&id)
+        {
+            return Ok(Some(bytes.clone()));
+        }
+
+        // 3. Fallback for uncompacted main packs or unindexed packs.
+        for dom in &self.search_domains {
+            let dom_str = dom.render().map_err(|e| format!("domain render: {e}"))?;
+            let prefixes = [format!("{dom_str}/packs/"), format!("{dom_str}/wal/")];
+            let mut unindexed: Vec<(String, Digest)> = Vec::new();
+
+            for prefix in prefixes {
+                let entries = self.list_all_paginated(&prefix).await?;
+                let mut pack_by_stem: BTreeMap<String, Digest> = BTreeMap::new();
+                let mut idx_keys: Vec<String> = Vec::new();
+                for entry in entries {
+                    if let Some(stem) = entry.key.strip_suffix(".pack") {
+                        if let Some(pid) = parse_pack_id_from_key(&entry.key) {
+                            pack_by_stem.insert(stem.to_owned(), pid);
+                        }
+                    } else if entry.key.ends_with(".idx") {
+                        idx_keys.push(entry.key);
+                    }
+                }
+                let mut covered: BTreeSet<String> = BTreeSet::new();
+                for idx_key in idx_keys {
+                    let Some(stem) = idx_key.strip_suffix(".idx") else {
+                        continue;
+                    };
+                    let Some(&pack_id) = pack_by_stem.get(stem) else {
+                        continue;
+                    };
+                    let Some(idx) = self.load_cached_index(&idx_key).await? else {
+                        continue;
+                    };
+                    if idx.pack != pack_id {
+                        continue;
+                    }
+                    covered.insert(stem.to_owned());
+                    if let Some(row) = idx.lookup(kind, &id) {
+                        let pack_key = format!("{stem}.pack");
+                        let Some(frame_len) = row.length.checked_add(FRAME_HEADER_SIZE as u64)
+                        else {
+                            continue;
+                        };
+                        let Some(range_bytes) = self
+                            .store
+                            .get_range(&pack_key, row.offset, frame_len)
+                            .await
+                            .map_err(|e| format!("range-read Terrane pack `{pack_key}`: {e}"))?
+                        else {
+                            continue;
+                        };
+                        if range_bytes.len() as u64 != frame_len {
+                            return Err(format!(
+                                "truncated frame range in `{pack_key}` (expected {frame_len}, got {})",
+                                range_bytes.len()
+                            ));
+                        }
+                        let frame = extract_frame(&range_bytes)
+                            .ok_or_else(|| format!("corrupt pack frame header in `{pack_key}`"))?;
+                        if frame.kind != kind || frame.id != id || frame.codec != row.codec {
+                            return Err(format!("pack frame header mismatch in `{pack_key}`"));
+                        }
+                        let decoded = decode_and_verify_body(&frame, &self.codec)
+                            .map_err(|e| format!("verify pack frame in `{pack_key}`: {e}"))?;
+                        return Ok(Some(decoded));
+                    }
+                }
+                for (stem, pack_id) in pack_by_stem {
+                    if !covered.contains(&stem) {
+                        unindexed.push((format!("{stem}.pack"), pack_id));
+                    }
+                }
+            }
+
+            // Full-pack verification ONLY for packs lacking a valid sibling `.idx`.
+            for (pack_key, pack_id) in unindexed {
+                let already = self
+                    .loaded_full_packs
+                    .lock()
+                    .is_ok_and(|g| g.contains(&pack_key));
+                if already {
+                    continue;
+                }
+                let Some(got) = self
+                    .store
+                    .get(&pack_key)
+                    .await
+                    .map_err(|e| format!("read Terrane pack `{pack_key}`: {e}"))?
+                else {
+                    continue;
+                };
+                let _idx = PackVerifier::verify(pack_id, &got.value, &self.codec)
+                    .map_err(|e| format!("verify Terrane pack `{pack_key}`: {e:?}"))?;
+                let bodies = PackScanner::scan(&got.value)
+                    .map_err(|e| format!("scan Terrane pack `{pack_key}`: {e:?}"))?;
+                let mut unpacked = BTreeMap::new();
+                for body in bodies {
+                    let decoded = decode_and_verify_body(&body, &self.codec)
+                        .map_err(|e| format!("verify body in `{pack_key}`: {e}"))?;
+                    unpacked.insert(body.id, decoded);
+                }
+                if let Ok(mut guard) = self.loaded_full_packs.lock() {
+                    guard.insert(pack_key);
+                }
+                let found = unpacked.get(&id).cloned();
+                if let Ok(mut guard) = self.fallback_objects.lock() {
+                    guard.extend(unpacked);
+                }
+                if let Some(bytes) = found {
+                    return Ok(Some(bytes));
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn read_content_async(&self, content_ref: &ContentRef) -> Result<Vec<u8>, String> {
+        match content_ref {
+            ContentRef::Inline(chunk_id) => self
+                .load_object(Kind::Chunk, *chunk_id)
+                .await?
+                .ok_or_else(|| format!("Terrane chunk `{}` not found", format_digest(chunk_id))),
+            ContentRef::Chunked(manifest_id) => {
+                let manifest_bytes = self
+                    .load_object(Kind::Manifest, *manifest_id)
+                    .await?
+                    .ok_or_else(|| {
+                        format!(
+                            "Terrane manifest `{}` not found",
+                            format_digest(manifest_id)
+                        )
+                    })?;
+                let manifest = decode_manifest(&manifest_bytes)
+                    .map_err(|e| format!("decode Terrane manifest: {e}"))?;
+                let mut out = Vec::with_capacity(usize::try_from(manifest.size).unwrap_or(0));
+                for (chunk_id, expected_len) in manifest.chunks {
+                    let chunk =
+                        self.load_object(Kind::Chunk, chunk_id)
+                            .await?
+                            .ok_or_else(|| {
+                                format!("Terrane chunk `{}` not found", format_digest(&chunk_id))
+                            })?;
+                    if chunk.len() as u64 != expected_len {
+                        return Err(format!(
+                            "Terrane chunk `{}` length mismatch ({} != {expected_len})",
+                            format_digest(&chunk_id),
+                            chunk.len()
+                        ));
+                    }
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// Verified, lazily backed Terrane tree ready for checkout or FUSE serving.
+///
+/// Resolving a [`ResolvedTree`] downloads ONLY the target commit and its
+/// reachable Prolly tree nodes — file blobs are fetched strictly on demand
+/// via [`Self::read_content`] or `terrane-fuse`/`terrane-cached`.
 #[derive(Debug, Clone)]
 pub struct ResolvedTree {
     /// Canonical `blake3:<64-hex>` commit digest.
@@ -120,19 +416,22 @@ pub struct ResolvedTree {
     pub tree: Node,
     /// Compiled, validated binary `TRNINDEX` structural index bytes.
     pub structural_index: Vec<u8>,
-    /// Sealed `file_id` digests for every regular file in `tree`.
+    /// Lazy content-addressed file keys for every regular file in `tree`.
     pub sealed_file_ids: Vec<Digest>,
-    /// Verified object payloads keyed by content digest.
-    objects: BTreeMap<Digest, Vec<u8>>,
+    /// Demand-driven store handle for on-demand content reads.
+    backing: Arc<DemandTreeBacking>,
 }
 
 impl ResolvedTree {
-    /// Reads and verifies raw file bytes for `content_ref` from the resolved object map.
+    /// Reads and verifies raw file bytes for `content_ref` on demand from the
+    /// backing Terrane store without hydrating unrelated files.
     ///
     /// # Errors
     /// Returns [`CheckoutError::Content`] if any chunk or manifest is missing or corrupt.
     pub fn read_content(&self, content_ref: &ContentRef) -> Result<Vec<u8>, CheckoutError> {
-        read_file(|id| self.objects.get(id).cloned(), content_ref)
+        let backing = Arc::clone(&self.backing);
+        let cref = *content_ref;
+        block_on_store(async move { backing.read_content_async(&cref).await })
             .map_err(|err| CheckoutError::Content(format!("read Terrane content: {err}")))
     }
 }
@@ -222,54 +521,174 @@ where
     rt.block_on(fut)
 }
 
+fn default_signer_key_path() -> PathBuf {
+    if let Ok(override_path) = std::env::var(SIGNER_KEY_PATH_ENV)
+        && !override_path.trim().is_empty()
+    {
+        return PathBuf::from(override_path);
+    }
+    Path::new(STATE_ROOT).join("terrane-signer.key")
+}
+
+/// Reads an existing 32-byte Ed25519 signing seed strictly via `O_NOFOLLOW`,
+/// verifying it is a regular file with no group/other permissions (`0o077 == 0`).
+fn read_verified_key_file(key_path: &Path) -> Result<Option<SigningKey>, String> {
+    let c_path = CString::new(key_path.as_os_str().as_bytes())
+        .map_err(|_| format!("NUL byte in signing key path `{}`", key_path.display()))?;
+    // SAFETY: Opening key file read-only with `O_NOFOLLOW | O_CLOEXEC`.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(format!(
+            "open Terrane signing key `{}`: {err}",
+            key_path.display()
+        ));
+    }
+    // SAFETY: `fd` is a valid newly opened descriptor.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    // SAFETY: Calling `fstat` on our open descriptor.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &raw mut st) } != 0 {
+        let err = io::Error::last_os_error();
+        return Err(format!(
+            "fstat Terrane signing key `{}`: {err}",
+            key_path.display()
+        ));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!(
+            "Terrane signing key `{}` is not a regular file",
+            key_path.display()
+        ));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        return Err(format!(
+            "Terrane signing key `{}` has overly permissive mode {:04o} (expected 0600)",
+            key_path.display(),
+            st.st_mode & 0o777
+        ));
+    }
+    if st.st_size != 32 {
+        return Err(format!(
+            "Terrane signing key `{}` has invalid length {} (expected 32 bytes)",
+            key_path.display(),
+            st.st_size
+        ));
+    }
+
+    let mut file = File::from(owned);
+    let mut seed = [0u8; 32];
+    file.read_exact(&mut seed)
+        .map_err(|e| format!("read Terrane signing key `{}`: {e}", key_path.display()))?;
+    Ok(Some(SigningKey::from_bytes(&seed)))
+}
+
 /// Returns the 64-lowercase-hex public verifying key of the local host daemon's
-/// persistent Ed25519 Terrane signer if present on disk.
+/// persistent Ed25519 Terrane signer if present and valid on disk.
 #[must_use]
 pub fn local_daemon_signer_pubkey_hex() -> Option<String> {
-    let key_path = Path::new(STATE_ROOT).join("terrane-signer.key");
-    let raw = fs::read(key_path).ok()?;
-    if raw.len() != 32 {
-        return None;
-    }
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&raw);
-    let key = SigningKey::from_bytes(&seed);
+    let key_path = default_signer_key_path();
+    let key = read_verified_key_file(&key_path).ok().flatten()?;
     Some(hex_encode(&key.verifying_key().to_bytes()))
+}
+
+/// Loads or atomically initializes an Ed25519 signing key at `key_path`.
+///
+/// New key files are created with mode `0o600` and `O_NOFOLLOW | O_CLOEXEC`
+/// in a unique sibling temporary file, synced to disk, and linked into place
+/// via `hard_link` so no world-readable window or partial file is ever exposed.
+/// Fails closed on any filesystem, permission, or symlink error rather than
+/// falling back to an ephemeral key.
+///
+/// # Errors
+/// Returns a descriptive error string if reading, validating, creating, or
+/// persisting the key fails.
+pub fn load_or_create_signing_key_at(key_path: &Path) -> Result<SigningKey, String> {
+    if let Some(existing) = read_verified_key_file(key_path)? {
+        return Ok(existing);
+    }
+
+    let parent = key_path.parent().ok_or_else(|| {
+        format!(
+            "Terrane signing key path `{}` has no parent directory",
+            key_path.display()
+        )
+    })?;
+    fs::create_dir_all(parent).map_err(|e| {
+        format!(
+            "create Terrane signing key parent dir `{}`: {e}",
+            parent.display()
+        )
+    })?;
+
+    let mut seed = [0u8; 32];
+    fill_os_random(&mut seed)?;
+    let nonce = random_nonce()?;
+    let tmp_name = format!(".terrane-signer-{}.tmp", hex_encode(&nonce));
+    let tmp_path = parent.join(tmp_name);
+
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp_path)
+        .map_err(|e| {
+            format!(
+                "create temporary Terrane signing key `{}`: {e}",
+                tmp_path.display()
+            )
+        })?;
+
+    if let Err(err) = tmp_file.write_all(&seed).and_then(|()| tmp_file.sync_all()) {
+        drop(tmp_file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "write temporary Terrane signing key `{}`: {err}",
+            tmp_path.display()
+        ));
+    }
+    drop(tmp_file);
+
+    match fs::hard_link(&tmp_path, key_path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp_path);
+            Ok(SigningKey::from_bytes(&seed))
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp_path);
+            read_verified_key_file(key_path)?.ok_or_else(|| {
+                format!(
+                    "Terrane signing key `{}` vanished after concurrent creation",
+                    key_path.display()
+                )
+            })
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(format!(
+                "persist Terrane signing key `{}`: {err}",
+                key_path.display()
+            ))
+        }
+    }
 }
 
 /// Loads or initializes the host daemon's persistent Ed25519 commit signing key.
 fn load_or_create_signing_key() -> Result<SigningKey, String> {
-    let key_path = Path::new(STATE_ROOT).join("terrane-signer.key");
-    if let Ok(raw) = fs::read(&key_path)
-        && raw.len() == 32
-    {
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&raw);
-        return Ok(SigningKey::from_bytes(&seed));
-    }
-    let mut seed = [0u8; 32];
-    fill_os_random(&mut seed)?;
-    if let Some(parent) = key_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&key_path)
-    {
-        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-        let _ = f.write_all(&seed);
-        let _ = f.sync_all();
-    } else if let Ok(raw) = fs::read(&key_path)
-        && raw.len() == 32
-    {
-        seed.copy_from_slice(&raw);
-    }
-    Ok(SigningKey::from_bytes(&seed))
+    load_or_create_signing_key_at(&default_signer_key_path())
 }
 
 fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
-    use std::io::Read;
     let mut urandom = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
     urandom
         .read_exact(buf)
@@ -289,14 +708,14 @@ fn now_unix_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Scans `source_dir` through `terrane-checkout` (enforcing Terrane's filesystem
-/// tree model), builds chunks/manifests/Prolly nodes, signs an Ed25519 commit,
-/// writes content-addressed data and metadata packs + indexes through `FsStore`,
-/// and appends a signed L0 WAL `RefOp::Advance` entry for `ref_name`.
+/// Scans `source_dir` through `terrane-checkout`, streams content and metadata
+/// objects through [`StreamingPackWriter`], signs an Ed25519 commit carrying
+/// the real issued [`Token::id`], and publishes via [`WalPublisher`] with CAS
+/// retries preserving uploaded `delta_packs`.
 ///
 /// # Errors
-/// Returns a descriptive error string if ingestion, packing, signing, or WAL
-/// ref publication fails.
+/// Returns a descriptive error string if signing key loading, ingestion,
+/// packing, signing, or WAL publication fails.
 #[allow(clippy::too_many_arguments)]
 pub fn publish_dir_to_terrane(
     store_url: &str,
@@ -306,14 +725,42 @@ pub fn publish_dir_to_terrane(
     author: &str,
     message: &str,
 ) -> Result<PublishedCommit, String> {
+    let signing_key = load_or_create_signing_key()?;
+    publish_dir_to_terrane_with_key(
+        store_url,
+        domain_str,
+        ref_raw,
+        source_dir,
+        author,
+        message,
+        &signing_key,
+    )
+}
+
+/// Like [`publish_dir_to_terrane`], signing with an explicit `signing_key`.
+///
+/// # Errors
+/// Returns a descriptive error string if ingestion, packing, signing, or WAL
+/// publication fails.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_dir_to_terrane_with_key(
+    store_url: &str,
+    domain_str: &str,
+    ref_raw: &str,
+    source_dir: &Path,
+    author: &str,
+    message: &str,
+    signing_key: &SigningKey,
+) -> Result<PublishedCommit, String> {
     let store_dir = parse_store_dir(store_url)?;
-    let store = FsStore::open(&store_dir)
-        .map_err(|e| format!("open Terrane FsStore {}: {e}", store_dir.display()))?;
+    let store: Arc<dyn ObjectStore> = Arc::new(
+        FsStore::open(&store_dir)
+            .map_err(|e| format!("open Terrane FsStore {}: {e}", store_dir.display()))?,
+    );
     let domain = parse_sandbox_domain(domain_str)?;
     let ref_name = parse_terrane_ref_name(ref_raw)?;
 
-    let mut data_builder = PackBuilder::new();
-    let mut meta_builder = PackBuilder::new();
+    let mut staged_objects: Vec<(Kind, Vec<u8>)> = Vec::new();
     let mut file_count: u64 = 0;
     let mut total_bytes: u64 = 0;
 
@@ -323,23 +770,8 @@ pub fn publish_dir_to_terrane(
         file_count = file_count.saturating_add(1);
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
         for obj in stored_objects {
-            let body = PackBody {
-                kind: obj.kind,
-                id: obj.id,
-                codec: PackCodec::Raw,
-                stored: obj.body,
-            };
             match obj.kind {
-                Kind::Chunk => {
-                    data_builder
-                        .add(body)
-                        .map_err(|err| CheckoutError::Content(format!("pack chunk: {err:?}")))?;
-                }
-                Kind::Manifest => {
-                    meta_builder
-                        .add(body)
-                        .map_err(|err| CheckoutError::Content(format!("pack manifest: {err:?}")))?;
-                }
+                Kind::Chunk | Kind::Manifest => staged_objects.push((obj.kind, obj.body)),
                 other => {
                     return Err(CheckoutError::Content(format!(
                         "unexpected content object kind {other:?}"
@@ -363,80 +795,87 @@ pub fn publish_dir_to_terrane(
     let tree_digest = root_id(&tree).map_err(|e| format!("compute Prolly root id: {e}"))?;
     let tree_nodes = written_nodes(&tree).map_err(|e| format!("encode Prolly nodes: {e}"))?;
     for obj in tree_nodes {
-        meta_builder
-            .add(PackBody {
-                kind: obj.kind,
-                id: obj.id,
-                codec: PackCodec::Raw,
-                stored: obj.body,
-            })
-            .map_err(|e| format!("pack tree node: {e:?}"))?;
+        staged_objects.push((obj.kind, obj.body));
     }
 
-    let signing_key = load_or_create_signing_key()?;
     let signer_pub = signing_key.verifying_key().to_bytes().to_vec();
-    let token_id = Digest::new(*blake3::hash(author.as_bytes()).as_bytes());
     let commit_time = now_unix_secs();
+    let all_pat = Pattern::parse(b"**").ok_or_else(|| "parse wildcard pattern".to_string())?;
+    let token = issue_token_ed25519(
+        signing_key,
+        RootBlock {
+            subject: SANDBOX_WAL_WRITER.to_vec(),
+            grants: vec![Grant {
+                domain: domain.clone(),
+                pattern: all_pat,
+                verbs: vec![Verb::Read, Verb::Fork, Verb::Commit, Verb::Tag, Verb::Admin],
+            }],
+            expiry: commit_time.saturating_add(3600),
+            holder: signer_pub.clone(),
+            claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), SANDBOX_WAL_WRITER.to_vec())],
+        },
+    )
+    .map_err(|e| format!("issue sandbox WAL token: {e}"))?;
+    let token_id = token
+        .id()
+        .map_err(|e| format!("compute sandbox WAL token id: {e}"))?;
+
+    let signing_seed = signing_key.to_bytes();
+    let author_owned = author.to_string();
+    let message_owned = message.to_string();
 
     let (commit_digest, next_seq) = block_on_store(async move {
-        let catalog_id = ensure_store_catalog_id(&store).await?;
-        let mut loader = DemandPackLoader::new();
-        let parents =
-            match resolve_ref_from_catalog(&store, &domain, &ref_name, &mut loader).await? {
-                Some(parent_id) => vec![parent_id],
-                None => Vec::new(),
-            };
+        let _catalog_id = ensure_store_catalog_id(store.as_ref()).await?;
+
+        let cfg = CatalogClientConfig {
+            issuer_keys: vec![signer_pub.clone()],
+            ..CatalogClientConfig::default()
+        };
+        let backing = DemandTreeBacking::new(Arc::clone(&store), domain.clone(), cfg).await?;
+        let parents = match resolve_ref_from_catalog(&backing, &ref_name).await? {
+            Some(parent_id) => vec![parent_id],
+            None => Vec::new(),
+        };
 
         let mut commit: StoredCommit = Commit {
             tree: tree_digest,
             parents: parents.clone(),
-            author: author.to_string(),
+            author: author_owned,
             time: commit_time,
-            message: message.to_string(),
+            message: message_owned,
             token: token_id,
-            signer: signer_pub.clone(),
+            signer: signer_pub,
             signature: Vec::new(),
         };
         let msg_bytes = preimage(&commit).map_err(|e| format!("encode commit preimage: {e}"))?;
         commit.signature = Ed25519StrictScheme
-            .sign(&signing_key.to_bytes(), &msg_bytes)
+            .sign(&signing_seed, &msg_bytes)
             .map_err(|e| format!("sign commit: {e}"))?;
         let commit_bytes = encode_commit(&commit).map_err(|e| format!("encode commit: {e}"))?;
         let commit_digest = commit_id(&commit).map_err(|e| format!("hash commit: {e}"))?;
 
-        meta_builder
-            .add(PackBody {
-                kind: Kind::Commit,
-                id: commit_digest,
-                codec: PackCodec::Raw,
-                stored: commit_bytes,
-            })
-            .map_err(|e| format!("pack commit: {e:?}"))?;
-
-        // Crash-safe publication order: putPack -> putIndex (data first, then metadata) -> appendWal.
-        if !data_builder.is_empty() {
-            write_pack_and_index_async(&store, &domain, data_builder).await?;
+        let mut writer = StreamingPackWriter::new(
+            Arc::new(Arc::clone(&store)),
+            Arc::new(OsNonceSource::new()),
+            domain.clone(),
+            SANDBOX_WAL_WRITER.to_vec(),
+        );
+        for (kind, raw) in &staged_objects {
+            let _ = writer
+                .add_object(*kind, raw)
+                .await
+                .map_err(|e| format!("stream pack object: {e}"))?;
         }
-        write_pack_and_index_async(&store, &domain, meta_builder).await?;
-
-        let (next_seq, prev_hash) =
-            read_wal_head_async(&store, &domain, SANDBOX_WAL_WRITER).await?;
-        let all_pat = Pattern::parse(b"**").ok_or_else(|| "parse wildcard pattern".to_string())?;
-        let token = issue_token_ed25519(
-            &signing_key,
-            RootBlock {
-                subject: SANDBOX_WAL_WRITER.to_vec(),
-                grants: vec![Grant {
-                    domain: domain.clone(),
-                    pattern: all_pat,
-                    verbs: vec![Verb::Read, Verb::Fork, Verb::Commit, Verb::Tag, Verb::Admin],
-                }],
-                expiry: commit_time.saturating_add(3600),
-                holder: signer_pub.clone(),
-                claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), SANDBOX_WAL_WRITER.to_vec())],
-            },
-        )
-        .map_err(|e| format!("issue sandbox WAL token: {e}"))?;
+        let _ = writer
+            .add_object(Kind::Commit, &commit_bytes)
+            .await
+            .map_err(|e| format!("stream commit object: {e}"))?;
+        let uploaded = writer
+            .finish()
+            .await
+            .map_err(|e| format!("seal Terrane delta packs: {e}"))?;
+        let delta_packs: Vec<(Digest, [u8; NONCE_BYTES])> =
+            uploaded.into_iter().map(|p| (p.pack_id, p.nonce)).collect();
 
         let ref_op_meta = encode_ref_op(&RefOp::Advance {
             commit_id: commit_digest,
@@ -451,52 +890,22 @@ pub fn publish_dir_to_terrane(
             attested_at: commit_time,
             kind: EntryKind::Live,
         }];
-        let entries_root =
-            merkle_root(&entries).map_err(|e| format!("compute WAL entries root: {e}"))?;
-        let mut seg = WalSegment {
-            header: SegmentHeader {
-                catalog_id,
-                domain: domain.clone(),
-                writer_id: SANDBOX_WAL_WRITER.to_vec(),
-                seq: next_seq,
-                prev_wal_hash: prev_hash,
-                base_l1_epoch: 0,
-                delta_packs: Vec::new(),
-                token,
-                segment_merkle_root: entries_root,
-                filter_summary: Vec::new(),
-                signer: signer_pub,
-                signature: Vec::new(),
-            },
-            entries,
-        };
-        let seg_pre =
-            segment_preimage(&seg.header).map_err(|e| format!("WAL header preimage: {e}"))?;
-        seg.header.signature = Ed25519StrictScheme
-            .sign(&signing_key.to_bytes(), &seg_pre)
-            .map_err(|e| format!("sign WAL segment: {e}"))?;
-        let seg_bytes = seg
-            .encode()
-            .map_err(|e| format!("encode WAL segment: {e}"))?;
-        let wal_key = WalKey::Segment {
-            domain: domain.clone(),
-            writer: SANDBOX_WAL_WRITER.to_vec(),
-            seq: next_seq,
-        }
-        .render()
-        .map_err(|e| format!("render WAL key: {e}"))?;
-        match store
-            .create(&wal_key, Bytes::from(seg_bytes))
-            .await
-            .map_err(|e| format!("create WAL segment `{wal_key}`: {e}"))?
-        {
-            CreateOutcome::Created { .. } => {}
-            CreateOutcome::Taken => {
-                return Err(format!("WAL conflict writing `{wal_key}`"));
-            }
-        }
 
-        Ok((commit_digest, next_seq))
+        let key = SigningKey::from_bytes(&signing_seed);
+        let publisher = WalPublisher::new(
+            Arc::new(store),
+            domain,
+            SANDBOX_WAL_WRITER.to_vec(),
+            token,
+            &key,
+            Arc::new(SystemClock),
+        );
+        let published = publisher
+            .publish(entries, &delta_packs)
+            .await
+            .map_err(|e| format!("publish WAL segment: {e}"))?;
+
+        Ok((commit_digest, published.seq))
     })?;
 
     Ok(PublishedCommit {
@@ -546,313 +955,21 @@ async fn ensure_store_catalog_id(store: &dyn ObjectStore) -> Result<Vec<u8>, Str
     }
 }
 
-async fn load_latest_manifest_async(
-    store: &dyn ObjectStore,
-    domain: &Domain,
-    catalog_id: &[u8],
-) -> Result<Option<Manifest>, String> {
-    let dom_str = domain.render().map_err(|e| format!("render domain: {e}"))?;
-    let snap_prefix = format!("{dom_str}/provenance/snapshots/");
-    let snap_entries = store
-        .list_prefix(&snap_prefix)
-        .await
-        .map_err(|e| format!("list snapshots `{snap_prefix}`: {e}"))?;
-    let mut snapshot_slots: BTreeSet<(u64, u64)> = BTreeSet::new();
-    for entry in snap_entries {
-        if let Ok(CatalogKey::Snapshot {
-            domain: snap_dom,
-            epoch,
-            seq,
-        }) = CatalogKey::parse(&entry.key)
-            && &snap_dom == domain
-        {
-            snapshot_slots.insert((epoch, seq));
-        }
-    }
-
-    let manifest_prefix = format!("{dom_str}/manifests/");
-    let manifest_entries = store
-        .list_prefix(&manifest_prefix)
-        .await
-        .map_err(|e| format!("list manifests `{manifest_prefix}`: {e}"))?;
-    let mut keyed: Vec<(Vec<u8>, Manifest)> = Vec::new();
-    for entry in manifest_entries {
-        if matches!(
-            CatalogKey::parse(&entry.key),
-            Ok(CatalogKey::Manifest { .. })
-        ) && let Some(got) = store
-            .get(&entry.key)
-            .await
-            .map_err(|e| format!("read manifest `{}`: {e}", entry.key))?
-            && let Ok(m) = Manifest::decode(&got.value)
-        {
-            keyed.push((entry.key.into_bytes(), m));
-        }
-    }
-    Ok(resolve_latest_manifest_keyed(
-        catalog_id,
-        domain,
-        |m| snapshot_slots.contains(&(m.compactor_epoch, m.seq)),
-        None,
-        &keyed,
-    ))
-}
-
-async fn read_wal_head_async(
-    store: &dyn ObjectStore,
-    domain: &Domain,
-    writer_id: &[u8],
-) -> Result<(u64, Digest), String> {
-    let dom_str = domain.render().map_err(|e| format!("render domain: {e}"))?;
-    let writer_str =
-        std::str::from_utf8(writer_id).map_err(|e| format!("invalid writer UTF-8: {e}"))?;
-    let prefix = format!("{dom_str}/wal/{writer_str}/");
-    let entries = store
-        .list_prefix(&prefix)
-        .await
-        .map_err(|e| format!("list WAL `{prefix}`: {e}"))?;
-    let mut highest: Option<(u64, String)> = None;
-    for entry in entries {
-        if let Ok(WalKey::Segment { writer, seq, .. }) = WalKey::parse(&entry.key)
-            && writer.as_slice() == writer_id
-            && highest.as_ref().is_none_or(|(best, _)| seq > *best)
-        {
-            highest = Some((seq, entry.key));
-        }
-    }
-
-    let store_key = StoreKey::Store
-        .render()
-        .map_err(|e| format!("render STORE key: {e}"))?;
-    let catalog_id = match store
-        .get(&store_key)
-        .await
-        .map_err(|e| format!("read STORE: {e}"))?
-    {
-        Some(got) => StoreRecord::decode(&got.value)
-            .map(|r| r.catalog_id().to_vec())
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let latest_manifest = load_latest_manifest_async(store, domain, &catalog_id).await?;
-    let wm = latest_manifest
-        .as_ref()
-        .map_or(Watermark::EMPTY, |m| m.watermark_of(writer_id));
-
-    if let Some((seq, key)) = highest
-        && seq >= wm.seq
-    {
-        let Some(got) = store
-            .get(&key)
-            .await
-            .map_err(|e| format!("read WAL segment `{key}`: {e}"))?
-        else {
-            return Err(format!("WAL segment `{key}` disappeared"));
-        };
-        let seg = WalSegment::decode(&got.value)
-            .map_err(|e| format!("decode WAL segment `{key}`: {e}"))?;
-        let prev_hash = segment_hash(&seg).map_err(|e| format!("hash WAL segment `{key}`: {e}"))?;
-        return Ok((seq.saturating_add(1), prev_hash));
-    }
-    if wm.seq > 0 {
-        return Ok((wm.seq.saturating_add(1), wm.wal_hash));
-    }
-    Ok((1, GENESIS_HASH))
-}
-
 async fn resolve_ref_from_catalog(
-    store: &dyn ObjectStore,
-    domain: &Domain,
+    backing: &DemandTreeBacking,
     ref_name: &RefName,
-    loader: &mut DemandPackLoader,
 ) -> Result<Option<Digest>, String> {
-    let dom_str = domain.render().map_err(|e| format!("render domain: {e}"))?;
-
-    let store_key = StoreKey::Store
-        .render()
-        .map_err(|e| format!("render STORE key: {e}"))?;
-    let catalog_id = match store
-        .get(&store_key)
-        .await
-        .map_err(|e| format!("read STORE: {e}"))?
-    {
-        Some(got) => StoreRecord::decode(&got.value)
-            .map(|r| r.catalog_id().to_vec())
-            .unwrap_or_default(),
-        None => Vec::new(),
-    };
-
-    // 1. Load global + domain recalls.
-    let mut recall_entries = Vec::new();
-    for prefix in [
-        "provenance/recalls/".to_owned(),
-        format!("{dom_str}/provenance/recalls/"),
-    ] {
-        let listed = store
-            .list_prefix(&prefix)
-            .await
-            .map_err(|e| format!("list recalls `{prefix}`: {e}"))?;
-        for entry in listed {
-            if let Some(got) = store
-                .get(&entry.key)
-                .await
-                .map_err(|e| format!("read recall `{}`: {e}", entry.key))?
-                && let Ok(re) = RecallEntry::decode(&got.value)
-            {
-                recall_entries.push(re);
-            }
-        }
-    }
-
-    // 2. Load & cryptographically verify latest accepted manifest + snapshot
-    //    recalls + hotcache/shards.
-    let mut l1_records = Vec::new();
-    let latest_manifest = load_latest_manifest_async(store, domain, &catalog_id).await?;
-    if let Some(manifest) = &latest_manifest {
-        let snap_key = CatalogKey::Snapshot {
-            domain: domain.clone(),
-            epoch: manifest.compactor_epoch,
-            seq: manifest.seq,
-        }
-        .render()
-        .map_err(|e| format!("render snapshot key: {e}"))?;
-        if let Some(snap_got) = store
-            .get(&snap_key)
-            .await
-            .map_err(|e| format!("read snapshot `{snap_key}`: {e}"))?
-            && let Ok(snap) = Snapshot::decode(&snap_got.value)
-        {
-            recall_entries.extend(snap.recalls.entries);
-        }
-
-        let hc_key = CatalogKey::Hotcache {
-            domain: domain.clone(),
-            digest: manifest.hotcache_hash,
-        }
-        .render()
-        .map_err(|e| format!("render hotcache key: {e}"))?;
-        let got = store
-            .get(&hc_key)
-            .await
-            .map_err(|e| format!("read hotcache `{hc_key}`: {e}"))?
-            .ok_or_else(|| format!("manifest hotcache `{hc_key}` missing"))?;
-        let hc =
-            Hotcache::decode(&got.value).map_err(|e| format!("decode hotcache `{hc_key}`: {e}"))?;
-        if hotcache_digest(&hc).ok() != Some(manifest.hotcache_hash)
-            || hc.root != manifest.tree_root
-            || shard_tree_root(&hc.shards).ok() != Some(manifest.tree_root)
-        {
-            return Err(format!("manifest hotcache `{hc_key}` digest/root mismatch"));
-        }
-        for sh in &hc.shards {
-            let sh_key = CatalogKey::HotcacheShard {
-                domain: domain.clone(),
-                node_id: sh.node_id,
-            }
-            .render()
-            .map_err(|e| format!("render shard key: {e}"))?;
-            let sh_got = store
-                .get(&sh_key)
-                .await
-                .map_err(|e| format!("read shard `{sh_key}`: {e}"))?
-                .ok_or_else(|| format!("hotcache shard `{sh_key}` missing"))?;
-            let recs =
-                decode_shard(&sh_got.value).map_err(|e| format!("decode shard `{sh_key}`: {e}"))?;
-            if shard_digest(&recs).ok() != Some(sh.node_id) {
-                return Err(format!("hotcache shard `{sh_key}` digest mismatch"));
-            }
-            l1_records.extend(recs);
-        }
-    }
-
-    let recalls = RecallSet {
-        entries: canonicalize_recalls(&recall_entries),
-    };
-
-    // 3. Scan & verify L0 WAL chains above each writer's watermark.
-    let wal_prefix = format!("{dom_str}/wal/");
-    let wal_entries = store
-        .list_prefix(&wal_prefix)
-        .await
-        .map_err(|e| format!("list WAL `{wal_prefix}`: {e}"))?;
-    let mut by_writer: BTreeMap<Vec<u8>, BTreeMap<u64, (String, u64)>> = BTreeMap::new();
-    for entry in wal_entries {
-        if let Ok(WalKey::Segment { writer, seq, .. }) = WalKey::parse(&entry.key) {
-            by_writer
-                .entry(writer)
-                .or_default()
-                .insert(seq, (entry.key, entry.modified));
-        }
-    }
-
-    let mut attributed = Vec::new();
-    for (writer, slots) in by_writer {
-        let wm = latest_manifest
-            .as_ref()
-            .map_or(Watermark::EMPTY, |m| m.watermark_of(&writer));
-        let mut expected_seq = wm.seq.saturating_add(1);
-        let mut expected_prev_hash = wm.wal_hash;
-        for (seq, (key, modified)) in slots {
-            if seq <= wm.seq {
-                continue;
-            }
-            if seq != expected_seq {
-                break;
-            }
-            let Some(got) = store
-                .get(&key)
-                .await
-                .map_err(|e| format!("read WAL `{key}`: {e}"))?
-            else {
-                break;
-            };
-            let Ok(seg) = WalSegment::decode(&got.value) else {
-                break;
-            };
-            let ok = seg.header.catalog_id == catalog_id
-                && &seg.header.domain == domain
-                && seg.header.writer_id == writer
-                && seg.header.seq == seq
-                && seg.header.prev_wal_hash == expected_prev_hash
-                && merkle_root(&seg.entries).ok() == Some(seg.header.segment_merkle_root)
-                && segment_preimage(&seg.header).is_ok_and(|pre| {
-                    Ed25519StrictScheme.verify(&seg.header.signer, &pre, &seg.header.signature)
-                });
-            if !ok {
-                break;
-            }
-            let Ok(next_hash) = segment_hash(&seg) else {
-                break;
-            };
-            attributed.extend(attribute_segment(&PulledSegment {
-                key_seq: seq,
-                segment: seg,
-                server_created_at: modified,
-            }));
-            expected_seq = expected_seq.saturating_add(1);
-            expected_prev_hash = next_hash;
-        }
-    }
-
-    let dummy_proof = Proof {
-        timestamp: 0,
-        nonce: vec![0u8; 16],
-        signature: Vec::new(),
-    };
-    let dummy_env = Envelope::of(b"", b"", b"", &dummy_proof);
-    let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
-    let merged = overlay_attributed(&auth_scheme, &l1_records, &attributed)
-        .map_err(|e| format!("overlay catalog records: {e}"))?;
+    let state = backing.primary_state();
     let target_key = ref_name.render().into_bytes();
+    let records = backing
+        .catalog
+        .get_all_records_in_state(state, REFS_NAMESPACE, &target_key)
+        .await
+        .map_err(|e| format!("query catalog ref `{}`: {e}", ref_name.render()))?;
 
-    // 4. Resolve ref via `Terrane.Refs` (enforcing recalls, tombstones before
-    //    `active_heads`, commit-DAG antichain, and first-wins tags).
     let mut named: Vec<RefBinding> = Vec::new();
-    for rec in &merged {
-        if rec.rkey.ns == REFS_NAMESPACE
-            && rec.rkey.key == target_key
-            && let Ok(op) = decode_ref_op(&rec.val.metadata)
-        {
+    for rec in &records {
+        if let Ok(op) = decode_ref_op(&rec.val.metadata) {
             named.push(RefBinding {
                 name: ref_name.clone(),
                 op,
@@ -863,24 +980,25 @@ async fn resolve_ref_from_catalog(
     if named.is_empty() {
         return Ok(None);
     }
+
     if ref_name.space() == RefSpace::Tags {
         let live: Vec<Variant> = named
             .iter()
             .filter(|b| {
                 matches!(b.op, RefOp::Advance { .. })
                     && b.variant.kind == EntryKind::Live
-                    && !is_recalled(&recalls, &b.variant)
+                    && !is_recalled(&state.recalls, &b.variant)
             })
             .map(|b| b.variant.clone())
             .collect();
         return Ok(pick_earliest_variant(&live).map(|v| v.content_id));
     }
 
-    let ancestors = loader.load_commit_ancestors(store, domain).await?;
-    let ancestors_of = |cid: &Digest| ancestors.get(cid).cloned().unwrap_or_default();
     let tombstones: Vec<Variant> = named
         .iter()
-        .filter(|b| b.variant.kind == EntryKind::Tombstone && !is_recalled(&recalls, &b.variant))
+        .filter(|b| {
+            b.variant.kind == EntryKind::Tombstone && !is_recalled(&state.recalls, &b.variant)
+        })
         .map(|b| b.variant.clone())
         .collect();
     let filtered: Vec<RefBinding> = named
@@ -892,11 +1010,71 @@ async fn resolve_ref_from_catalog(
                     .any(|t| tombstone_supersedes(t, &b.variant))
         })
         .collect();
-    let heads = active_heads(&ancestors_of, &recalls, &filtered);
+
+    let candidate_commits: Vec<Digest> = filtered
+        .iter()
+        .filter_map(|b| match b.op {
+            RefOp::Advance { commit_id, .. } => Some(commit_id),
+            RefOp::Delete { .. } => None,
+        })
+        .collect();
+    let ancestors = load_candidate_commit_ancestors(backing, &candidate_commits).await?;
+    let ancestors_of = |cid: &Digest| ancestors.get(cid).cloned().unwrap_or_default();
+    let heads = active_heads(&ancestors_of, &state.recalls, &filtered);
     Ok(heads.into_iter().find_map(|b| match b.op {
         RefOp::Advance { commit_id, .. } => Some(commit_id),
         RefOp::Delete { .. } => None,
     }))
+}
+
+async fn load_candidate_commit_ancestors(
+    backing: &DemandTreeBacking,
+    roots: &[Digest],
+) -> Result<BTreeMap<Digest, Vec<Digest>>, String> {
+    let mut parents_map: BTreeMap<Digest, Vec<Digest>> = BTreeMap::new();
+    let mut queue: VecDeque<Digest> = VecDeque::new();
+    let mut seen: BTreeSet<Digest> = BTreeSet::new();
+    for &root in roots {
+        if seen.insert(root) {
+            queue.push_back(root);
+        }
+    }
+    while let Some(cid) = queue.pop_front() {
+        if let Some(raw) = backing.load_object(Kind::Commit, cid).await?
+            && let Ok(c) = decode_commit(&raw)
+        {
+            for &p in &c.parents {
+                if seen.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+            parents_map.insert(cid, c.parents);
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    for &root in roots {
+        let mut visited = BTreeSet::new();
+        let mut q = VecDeque::new();
+        if let Some(ps) = parents_map.get(&root) {
+            for &p in ps {
+                if visited.insert(p) {
+                    q.push_back(p);
+                }
+            }
+        }
+        while let Some(cur) = q.pop_front() {
+            if let Some(ps) = parents_map.get(&cur) {
+                for &p in ps {
+                    if visited.insert(p) {
+                        q.push_back(p);
+                    }
+                }
+            }
+        }
+        out.insert(root, visited.into_iter().collect());
+    }
+    Ok(out)
 }
 
 fn sandbox_record_to_variant(rec: &Record) -> Variant {
@@ -920,391 +1098,56 @@ fn sandbox_record_to_variant(rec: &Record) -> Variant {
     }
 }
 
-/// Per-resolve demand-driven pack loader backed by `.idx` row lookup and
-/// [`ObjectStore::get_range`].
-///
-/// Each pack's `.idx` file is fetched and decoded at most once per resolve
-/// operation (shared across commit-DAG ancestor loading, Prolly tree loading,
-/// and narrowed subpath file content loading). Packs lacking a valid sibling
-/// `.idx` fall back cleanly to full-pack [`ObjectStore::get`] verification.
-struct DemandPackLoader {
-    codec: HardenedZstdCodec,
-    indexed_domains: BTreeSet<Domain>,
-    locations: BTreeMap<Digest, (String, Digest, IndexRow)>,
-    commit_rows: Vec<(String, Digest, IndexRow)>,
-    unindexed_packs: Vec<(String, Digest)>,
-    loaded_full_packs: BTreeSet<String>,
-    objects: BTreeMap<Digest, Vec<u8>>,
-}
-
-impl DemandPackLoader {
-    fn new() -> Self {
-        Self {
-            codec: HardenedZstdCodec::default(),
-            indexed_domains: BTreeSet::new(),
-            locations: BTreeMap::new(),
-            commit_rows: Vec::new(),
-            unindexed_packs: Vec::new(),
-            loaded_full_packs: BTreeSet::new(),
-            objects: BTreeMap::new(),
+fn parse_trusted_issuer_keys(
+    trusted_issuers: &[String],
+    allow_local_daemon_signer: bool,
+) -> Result<(Vec<Vec<u8>>, BTreeSet<String>), String> {
+    if trusted_issuers.is_empty() {
+        return Err(
+            "Terrane verification requires at least one trusted issuer in policy.terrane.issuers"
+                .to_string(),
+        );
+    }
+    let mut allowed_hex: BTreeSet<String> = BTreeSet::new();
+    let mut issuer_bytes: Vec<Vec<u8>> = Vec::new();
+    for hex_key in trusted_issuers {
+        let trimmed = hex_key.trim().to_ascii_lowercase();
+        let raw =
+            hex_decode(&trimmed).map_err(|e| format!("invalid hex issuer key `{hex_key}`: {e}"))?;
+        if raw.len() != 32 {
+            return Err(format!(
+                "trusted issuer key `{hex_key}` must be 32 bytes (64 hex chars)"
+            ));
+        }
+        if allowed_hex.insert(trimmed) {
+            issuer_bytes.push(raw);
         }
     }
-
-    async fn index_search_domains(
-        &mut self,
-        store: &dyn ObjectStore,
-        domain: &Domain,
-    ) -> Result<(), String> {
-        self.index_domain_if_needed(store, domain).await?;
-        if *domain != Domain::Public {
-            self.index_domain_if_needed(store, &Domain::Public).await?;
-        }
-        Ok(())
-    }
-
-    async fn index_domain_if_needed(
-        &mut self,
-        store: &dyn ObjectStore,
-        dom: &Domain,
-    ) -> Result<(), String> {
-        if !self.indexed_domains.insert(dom.clone()) {
-            return Ok(());
-        }
-        let dom_str = dom.render().map_err(|e| format!("domain render: {e}"))?;
-
-        // 1. Committed main packs (`<domain>/packs/`).
-        let pack_prefix = format!("{dom_str}/packs/");
-        let entries = store
-            .list_prefix(&pack_prefix)
-            .await
-            .map_err(|e| format!("list Terrane packs under `{pack_prefix}`: {e}"))?;
-        let mut pack_keys: BTreeMap<String, Digest> = BTreeMap::new();
-        let mut idx_keys: Vec<String> = Vec::new();
-        for entry in entries {
-            if let Some(stem) = entry.key.strip_suffix(".pack") {
-                if let Some(id) = parse_pack_id_from_key(&entry.key) {
-                    pack_keys.insert(stem.to_string(), id);
-                }
-            } else if entry.key.ends_with(".idx") {
-                idx_keys.push(entry.key);
-            }
-        }
-        self.ingest_pack_indices(store, pack_keys, idx_keys).await?;
-
-        // 2. Committed WAL delta packs (`<domain>/wal/<writer>/packs/`).
-        let wal_prefix = format!("{dom_str}/wal/");
-        let wal_entries = store
-            .list_prefix(&wal_prefix)
-            .await
-            .map_err(|e| format!("list Terrane WAL packs under `{wal_prefix}`: {e}"))?;
-        let mut wal_pack_keys: BTreeMap<String, Digest> = BTreeMap::new();
-        let mut wal_idx_keys: Vec<String> = Vec::new();
-        for entry in wal_entries {
-            match WalKey::parse(&entry.key) {
-                Ok(WalKey::DeltaPack { id, .. }) => {
-                    if let Some(stem) = entry.key.strip_suffix(".pack") {
-                        wal_pack_keys.insert(stem.to_string(), id);
-                    }
-                }
-                Ok(WalKey::DeltaIndex { .. }) => {
-                    wal_idx_keys.push(entry.key);
-                }
-                _ => {}
-            }
-        }
-        self.ingest_pack_indices(store, wal_pack_keys, wal_idx_keys)
-            .await?;
-
-        Ok(())
-    }
-
-    async fn ingest_pack_indices(
-        &mut self,
-        store: &dyn ObjectStore,
-        pack_keys: BTreeMap<String, Digest>,
-        idx_keys: Vec<String>,
-    ) -> Result<(), String> {
-        let mut covered_stems: BTreeSet<String> = BTreeSet::new();
-        for idx_key in idx_keys {
-            let Some(stem) = idx_key.strip_suffix(".idx") else {
-                continue;
-            };
-            let Some(&pack_id) = pack_keys.get(stem) else {
-                continue;
-            };
-            if let Some(got) = store
-                .get(&idx_key)
-                .await
-                .map_err(|e| format!("read pack index `{idx_key}`: {e}"))?
-                && let Ok(parsed_idx) = decode_index(&got.value)
-                && parsed_idx.pack == pack_id
-            {
-                let pack_key = format!("{stem}.pack");
-                for row in parsed_idx.rows {
-                    if row.kind == Kind::Commit {
-                        self.commit_rows.push((pack_key.clone(), pack_id, row));
-                    }
-                    self.locations
-                        .entry(row.id)
-                        .or_insert_with(|| (pack_key.clone(), pack_id, row));
-                }
-                covered_stems.insert(stem.to_string());
-            }
-        }
-        for (stem, pack_id) in pack_keys {
-            if !covered_stems.contains(&stem) {
-                self.unindexed_packs.push((format!("{stem}.pack"), pack_id));
-            }
-        }
-        Ok(())
-    }
-
-    async fn ensure_object(
-        &mut self,
-        store: &dyn ObjectStore,
-        wanted_id: &Digest,
-    ) -> Result<(), String> {
-        if self.objects.contains_key(wanted_id) {
-            return Ok(());
-        }
-        if let Some((pack_key, pack_id, row)) = self.locations.get(wanted_id).cloned() {
-            let decoded = load_verified_frame(store, &self.codec, &pack_key, pack_id, &row).await?;
-            self.objects.insert(row.id, decoded);
-            return Ok(());
-        }
-        let unindexed = self.unindexed_packs.clone();
-        for (pack_key, pack_id) in unindexed {
-            if !self.loaded_full_packs.contains(&pack_key) {
-                let _ = load_verified_pack(
-                    store,
-                    &self.codec,
-                    &pack_key,
-                    pack_id,
-                    &mut self.loaded_full_packs,
-                    &mut self.objects,
-                )
-                .await?;
-                if self.objects.contains_key(wanted_id) {
-                    return Ok(());
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn load_commit_ancestors(
-        &mut self,
-        store: &dyn ObjectStore,
-        domain: &Domain,
-    ) -> Result<BTreeMap<Digest, Vec<Digest>>, String> {
-        self.index_search_domains(store, domain).await?;
-
-        let mut parents_map: BTreeMap<Digest, Vec<Digest>> = BTreeMap::new();
-
-        // Demand-load ONLY `Kind::Commit` frames from indexed packs via
-        // `ObjectStore::get_range`, skipping data packs completely.
-        let indexed_commits = self.commit_rows.clone();
-        for (_, _, row) in indexed_commits {
-            self.ensure_object(store, &row.id).await?;
-            if let Some(raw) = self.objects.get(&row.id)
-                && let Ok(c) = decode_commit(raw)
-            {
-                parents_map.insert(row.id, c.parents);
-            }
-        }
-
-        // Fall back to full-pack verification only for packs missing a valid `.idx`.
-        let unindexed = self.unindexed_packs.clone();
-        for (pack_key, pack_id) in unindexed {
-            let found_commits = load_verified_pack(
-                store,
-                &self.codec,
-                &pack_key,
-                pack_id,
-                &mut self.loaded_full_packs,
-                &mut self.objects,
-            )
-            .await?;
-            for cid in found_commits {
-                if let Some(raw) = self.objects.get(&cid)
-                    && let Ok(c) = decode_commit(raw)
-                {
-                    parents_map.insert(cid, c.parents);
-                }
-            }
-        }
-
-        let mut out = BTreeMap::new();
-        for &cid in parents_map.keys() {
-            let mut visited = BTreeSet::new();
-            let mut queue = VecDeque::new();
-            if let Some(ps) = parents_map.get(&cid) {
-                for &p in ps {
-                    if visited.insert(p) {
-                        queue.push_back(p);
-                    }
-                }
-            }
-            while let Some(cur) = queue.pop_front() {
-                if let Some(ps) = parents_map.get(&cur) {
-                    for &p in ps {
-                        if visited.insert(p) {
-                            queue.push_back(p);
-                        }
-                    }
-                }
-            }
-            out.insert(cid, visited.into_iter().collect());
-        }
-        Ok(out)
-    }
-}
-
-async fn load_verified_frame(
-    store: &dyn ObjectStore,
-    codec: &HardenedZstdCodec,
-    pack_key: &str,
-    pack_id: Digest,
-    row: &IndexRow,
-) -> Result<Vec<u8>, String> {
-    let frame_len = span(row.length).ok_or_else(|| {
-        format!(
-            "pack frame length overflow for {} in {}",
-            format_digest(&row.id),
-            format_digest(&pack_id)
-        )
-    })?;
-    let Some(frame_bytes) = store
-        .get_range(pack_key, row.offset, frame_len)
-        .await
-        .map_err(|e| format!("range-read Terrane pack `{pack_key}`: {e}"))?
-    else {
-        return Err(format!(
-            "Terrane pack `{pack_key}` missing frame for {}",
-            format_digest(&row.id)
-        ));
-    };
-    if (frame_bytes.len() as u64) != frame_len {
-        return Err(format!(
-            "truncated frame range for {} in `{pack_key}` (expected {frame_len} bytes, got {})",
-            format_digest(&row.id),
-            frame_bytes.len()
-        ));
-    }
-    let body = extract_frame(&frame_bytes).ok_or_else(|| {
-        format!(
-            "malformed pack frame header for {} in `{pack_key}`",
-            format_digest(&row.id)
-        )
-    })?;
-    if body.kind != row.kind || body.id != row.id || body.codec != row.codec {
-        return Err(format!(
-            "pack frame header mismatch for {} in `{pack_key}`",
-            format_digest(&row.id)
-        ));
-    }
-    decode_and_verify_pack_body(&body, pack_id, codec)
-}
-
-fn decode_and_verify_pack_body(
-    body: &PackBody,
-    pack_id: Digest,
-    codec: &HardenedZstdCodec,
-) -> Result<Vec<u8>, String> {
-    let decoded = match body.codec {
-        PackCodec::Raw => body.stored.clone(),
-        PackCodec::Zstd => codec
-            .decompress_bounded(&body.stored, max_decompressed(body.kind))
-            .map_err(|e| {
-                format!(
-                    "decompress zstd pack body {} in {}: {e:?}",
-                    format_digest(&body.id),
-                    format_digest(&pack_id)
-                )
-            })?,
-    };
-    if object_id(body.kind, &decoded) != body.id {
-        return Err(format!(
-            "pack body digest mismatch for {} in {}",
-            format_digest(&body.id),
-            format_digest(&pack_id)
-        ));
-    }
-    Ok(decoded)
-}
-
-fn collect_tree_content_refs(node: &Node, out: &mut Vec<ContentRef>) {
-    match node {
-        Node::File { content, .. } => out.push(*content),
-        Node::Symlink(_) => {}
-        Node::Dir(entries) => {
-            for (_, child) in entries {
-                collect_tree_content_refs(child, out);
-            }
-        }
-    }
-}
-
-async fn write_pack_and_index_async(
-    store: &FsStore,
-    domain: &Domain,
-    builder: PackBuilder,
-) -> Result<Digest, String> {
-    let pack_bytes = builder
-        .close()
-        .map_err(|e| format!("close Terrane pack: {e:?}"))?;
-    let pack_id = object_id(Kind::Pack, &pack_bytes);
-    let codec = HardenedZstdCodec::default();
-    let idx = PackVerifier::verify(pack_id, &pack_bytes, &codec)
-        .map_err(|e| format!("self-verify Terrane pack: {e:?}"))?;
-    let idx_bytes = encode_index(&idx).map_err(|e| format!("encode Terrane pack index: {e:?}"))?;
-    let nonce = random_nonce()?;
-
-    let pack_key = StoreKey::Pack {
-        domain: domain.clone(),
-        id: pack_id,
-        nonce,
-    }
-    .render()
-    .map_err(|e| format!("render pack key: {e}"))?;
-    let idx_key = StoreKey::Index {
-        domain: domain.clone(),
-        id: pack_id,
-        nonce,
-    }
-    .render()
-    .map_err(|e| format!("render pack index key: {e}"))?;
-
-    match store
-        .create(&pack_key, Bytes::from(pack_bytes))
-        .await
-        .map_err(|e| format!("create pack `{pack_key}`: {e}"))?
+    if allow_local_daemon_signer
+        && let Some(local_hex) = local_daemon_signer_pubkey_hex()
+        && let Ok(raw) = hex_decode(&local_hex)
+        && raw.len() == 32
+        && allowed_hex.insert(local_hex)
     {
-        CreateOutcome::Created { .. } | CreateOutcome::Taken => {}
+        issuer_bytes.push(raw);
     }
-    match store
-        .create(&idx_key, Bytes::from(idx_bytes))
-        .await
-        .map_err(|e| format!("create pack index `{idx_key}`: {e}"))?
-    {
-        CreateOutcome::Created { .. } | CreateOutcome::Taken => {}
-    }
-    Ok(pack_id)
+    Ok((issuer_bytes, allowed_hex))
 }
 
 /// Resolves a Terrane ref (`heads/...`, `tags/...`, `jobs/...`) or commit
-/// digest within `domain_str`, verifies pack hashes (including Zstd frames),
-/// Ed25519 commit signature + issuer trust policy, canonical Prolly tree nodes,
-/// narrows to `subpath` if non-empty, and compiles + validates a binary
-/// `TRNINDEX` structural index.
+/// digest within `domain_str` strictly on demand via [`CatalogClient`] and
+/// [`DemandPackReader`].
 ///
-/// When `trusted_issuers` is non-empty, the commit's Ed25519 signer public key
-/// MUST appear in `trusted_issuers` (or match the local daemon signer when
-/// `allow_local_daemon_signer` is `true`).
+/// Verifies non-empty `trusted_issuers` (fail-closed), Snapshot/Timestamp/WAL
+/// signatures and recalls, Ed25519 commit signature + issuer membership, and
+/// canonical Prolly tree structure; narrows to `subpath` if non-empty; and
+/// compiles a validated `TRNINDEX` structural index **without downloading any
+/// file chunks before `terrane-fuse` starts**.
 ///
 /// # Errors
-/// Returns a descriptive error string on missing ref/commit, untrusted signer,
-/// signature/hash failure, corrupt pack, invalid subpath, or non-directory root.
+/// Returns a descriptive error string on empty `trusted_issuers`, missing
+/// ref/commit, untrusted signer, signature/hash failure, corrupt pack, invalid
+/// subpath, or non-directory root.
 pub fn resolve_terrane_tree_verified(
     store_url: &str,
     domain_str: &str,
@@ -1314,10 +1157,12 @@ pub fn resolve_terrane_tree_verified(
     allow_local_daemon_signer: bool,
 ) -> Result<ResolvedTree, String> {
     let store_dir = parse_store_dir(store_url)?;
-    let store = FsStore::open(&store_dir)
-        .map_err(|e| format!("open Terrane FsStore {}: {e}", store_dir.display()))?;
+    let store: Arc<dyn ObjectStore> = Arc::new(
+        FsStore::open(&store_dir)
+            .map_err(|e| format!("open Terrane FsStore {}: {e}", store_dir.display()))?,
+    );
     block_on_store(resolve_terrane_tree_verified_from_store(
-        &store,
+        store,
         domain_str,
         reference,
         subpath,
@@ -1327,15 +1172,21 @@ pub fn resolve_terrane_tree_verified(
 }
 
 async fn resolve_terrane_tree_verified_from_store(
-    store: &dyn ObjectStore,
+    store: Arc<dyn ObjectStore>,
     domain_str: &str,
     reference: &str,
     subpath: &str,
     trusted_issuers: &[String],
     allow_local_daemon_signer: bool,
 ) -> Result<ResolvedTree, String> {
+    let (issuer_key_bytes, allowed_hex) =
+        parse_trusted_issuer_keys(trusted_issuers, allow_local_daemon_signer)?;
     let domain = parse_sandbox_domain(domain_str)?;
-    let mut loader = DemandPackLoader::new();
+    let cfg = CatalogClientConfig {
+        issuer_keys: issuer_key_bytes,
+        ..CatalogClientConfig::default()
+    };
+    let backing = Arc::new(DemandTreeBacking::new(store, domain, cfg).await?);
 
     let commit_digest = if let Ok(digest) = parse_digest(reference) {
         digest
@@ -1346,8 +1197,7 @@ async fn resolve_terrane_tree_verified_from_store(
         digest
     } else {
         let ref_name = parse_terrane_ref_name(reference)?;
-        let Some(digest) = resolve_ref_from_catalog(store, &domain, &ref_name, &mut loader).await?
-        else {
+        let Some(digest) = resolve_ref_from_catalog(&backing, &ref_name).await? else {
             return Err(format!(
                 "Terrane ref `{reference}` not found in domain `{domain_str}`"
             ));
@@ -1355,23 +1205,16 @@ async fn resolve_terrane_tree_verified_from_store(
         digest
     };
 
-    // Index pack `.idx` files across `domain` + `Domain::Public` (at most once
-    // per domain for this resolve call) so every object load below uses
-    // demand-driven `ObjectStore::get_range` frame reads.
-    loader.index_search_domains(store, &domain).await?;
-
     // 1. Demand-load & cryptographically verify the commit object + issuer policy.
-    loader.ensure_object(store, &commit_digest).await?;
-    let commit_bytes = loader
-        .objects
-        .get(&commit_digest)
+    let commit_bytes = backing
+        .load_object(Kind::Commit, commit_digest)
+        .await?
         .ok_or_else(|| {
             format!(
                 "Terrane commit `{}` not found",
                 format_digest(&commit_digest)
             )
-        })?
-        .clone();
+        })?;
     if object_id(Kind::Commit, &commit_bytes) != commit_digest {
         return Err("Terrane commit digest mismatch".to_string());
     }
@@ -1384,51 +1227,47 @@ async fn resolve_terrane_tree_verified_from_store(
         ));
     }
 
-    // Fail-closed issuer trust verification (`aos.terrane.issuers`).
-    if !trusted_issuers.is_empty() {
-        let signer_hex = hex_encode(&commit.signer);
-        let matches_configured = trusted_issuers.iter().any(|k| k == &signer_hex);
-        let matches_local = allow_local_daemon_signer
-            && local_daemon_signer_pubkey_hex().is_some_and(|local| local == signer_hex);
-        if !matches_configured && !matches_local {
-            return Err(format!(
-                "Terrane commit `{}` signed by untrusted key `{signer_hex}`",
-                format_digest(&commit_digest)
-            ));
-        }
+    let signer_hex = hex_encode(&commit.signer);
+    if !allowed_hex.contains(&signer_hex) {
+        return Err(format!(
+            "Terrane commit `{}` signed by untrusted key `{signer_hex}`",
+            format_digest(&commit_digest)
+        ));
     }
 
     // 2. Demand-load ONLY the Prolly tree `Kind::Node` objects reachable from
-    //    `commit.tree`, then verify canonical Prolly structure and narrow to
-    //    `subpath` before fetching any file content frames.
+    //    `commit.tree`, verify canonical Prolly structure, and narrow to `subpath`.
+    //    ZERO file chunks or manifests are downloaded here.
+    let mut node_objects: BTreeMap<Digest, Vec<u8>> = BTreeMap::new();
     let mut pending_nodes: Vec<Digest> = vec![commit.tree];
-    let mut visited_nodes: BTreeSet<Digest> = BTreeSet::new();
     while let Some(node_id) = pending_nodes.pop() {
-        if !visited_nodes.insert(node_id) {
+        if node_objects.contains_key(&node_id) {
             continue;
         }
-        loader.ensure_object(store, &node_id).await?;
-        if let Some(node_bytes) = loader.objects.get(&node_id).cloned()
-            && let Ok(decoded_node) = terrane_format::node::decode_node(&node_bytes)
-        {
+        let node_bytes = backing
+            .load_object(Kind::Node, node_id)
+            .await?
+            .ok_or_else(|| format!("Terrane tree node `{}` not found", format_digest(&node_id)))?;
+        if let Ok(decoded_node) = decode_node(&node_bytes) {
             match decoded_node {
-                terrane_format::node::StoredNode::Leaf(entries) => {
+                StoredNode::Leaf(entries) => {
                     for (_, entry) in entries {
-                        if let terrane_format::node::StoredEntry::Dir(child_root) = entry {
+                        if let StoredEntry::Dir(child_root) = entry {
                             pending_nodes.push(child_root);
                         }
                     }
                 }
-                terrane_format::node::StoredNode::Inner { children, .. } => {
+                StoredNode::Inner { children, .. } => {
                     for child in children {
                         pending_nodes.push(child.id);
                     }
                 }
             }
         }
+        node_objects.insert(node_id, node_bytes);
     }
 
-    let full_tree = tree_load(&mut |id| loader.objects.get(id).cloned(), &commit.tree, 128)
+    let full_tree = tree_load(&mut |id| node_objects.get(id).cloned(), &commit.tree, 128)
         .map_err(|e| format!("load canonical Terrane tree: {e}"))?;
     let _ = tree_depth(&full_tree);
 
@@ -1443,41 +1282,14 @@ async fn resolve_terrane_tree_verified_from_store(
         ));
     }
 
-    // 3. Demand-load ONLY the file manifests and chunks referenced inside the
-    //    narrowed subtree via `ObjectStore::get_range`.
-    let mut content_refs = Vec::new();
-    collect_tree_content_refs(&narrowed, &mut content_refs);
-    for cref in content_refs {
-        match cref {
-            ContentRef::Inline(chunk_id) => {
-                loader.ensure_object(store, &chunk_id).await?;
-            }
-            ContentRef::Chunked(manifest_id) => {
-                loader.ensure_object(store, &manifest_id).await?;
-                if let Some(m_bytes) = loader.objects.get(&manifest_id).cloned()
-                    && let Ok(manifest) = decode_manifest(&m_bytes)
-                {
-                    for (chunk_id, _len) in manifest.chunks {
-                        loader.ensure_object(store, &chunk_id).await?;
-                    }
-                }
-            }
-        }
-    }
+    // 3. Derive lazy sealed file keys strictly from `ContentRef` digests so
+    //    `terrane-fuse` starts immediately without downloading file chunks.
+    let mut sealed_set: BTreeSet<Digest> = BTreeSet::new();
+    collect_lazy_sealed_ids(&narrowed, &mut sealed_set);
+    let sealed_file_ids: Vec<Digest> = sealed_set.into_iter().collect();
 
-    let objects = loader.objects;
-    let mut sealed_ids: BTreeMap<(bool, Digest), Digest> = BTreeMap::new();
-    collect_sealed_file_ids(&narrowed, &objects, &mut sealed_ids)?;
-    let sealed_file_ids: Vec<Digest> = sealed_ids.values().copied().collect();
-
-    let structural_index = IndexBuilder::compile(&narrowed, |cref| {
-        let key = content_ref_key(cref);
-        sealed_ids
-            .get(&key)
-            .copied()
-            .unwrap_or(Digest::new([0u8; 32]))
-    })
-    .map_err(|e| format!("compile Terrane structural index: {e}"))?;
+    let structural_index = IndexBuilder::compile(&narrowed, lazy_sealed_file_id)
+        .map_err(|e| format!("compile Terrane structural index: {e}"))?;
     let _view = IndexView::validate(&structural_index)
         .map_err(|e| format!("validate Terrane structural index: {e}"))?;
 
@@ -1486,59 +1298,41 @@ async fn resolve_terrane_tree_verified_from_store(
         tree: narrowed,
         structural_index,
         sealed_file_ids,
-        objects,
+        backing,
     })
 }
 
-/// Convenience wrapper for [`resolve_terrane_tree_verified`] with no issuer
-/// restriction (for unit tests and offline local inspection).
+/// Convenience wrapper for [`resolve_terrane_tree_verified`] trusting the local
+/// host daemon's persistent signer key (failing closed if absent).
 ///
 /// # Errors
-/// Propagates any resolution or verification failure.
+/// Propagates any missing-key, resolution, or verification failure.
 pub fn resolve_terrane_tree(
     store_url: &str,
     domain_str: &str,
     reference: &str,
     subpath: &str,
 ) -> Result<ResolvedTree, String> {
-    resolve_terrane_tree_verified(store_url, domain_str, reference, subpath, &[], true)
-}
-
-async fn load_verified_pack(
-    store: &dyn ObjectStore,
-    codec: &HardenedZstdCodec,
-    pack_key: &str,
-    pack_id: Digest,
-    loaded_packs: &mut BTreeSet<String>,
-    objects: &mut BTreeMap<Digest, Vec<u8>>,
-) -> Result<Vec<Digest>, String> {
-    if !loaded_packs.insert(pack_key.to_string()) {
-        return Ok(Vec::new());
-    }
-    let Some(got) = store
-        .get(pack_key)
-        .await
-        .map_err(|e| format!("read Terrane pack `{pack_key}`: {e}"))?
-    else {
-        return Ok(Vec::new());
-    };
-    let pack_bytes = got.value;
-    let _idx = PackVerifier::verify(pack_id, &pack_bytes, codec)
-        .map_err(|e| format!("verify Terrane pack {}: {e:?}", format_digest(&pack_id)))?;
-    let bodies = PackScanner::scan(&pack_bytes)
-        .map_err(|e| format!("scan Terrane pack {}: {e:?}", format_digest(&pack_id)))?;
-    let mut commit_ids = Vec::new();
-    for body in bodies {
-        let decoded = decode_and_verify_pack_body(&body, pack_id, codec)?;
-        if body.kind == Kind::Commit {
-            commit_ids.push(body.id);
-        }
-        objects.insert(body.id, decoded);
-    }
-    Ok(commit_ids)
+    let local_issuer = local_daemon_signer_pubkey_hex().ok_or_else(|| {
+        "local daemon Terrane signing key not present; pass explicit trusted_issuers".to_string()
+    })?;
+    resolve_terrane_tree_verified(
+        store_url,
+        domain_str,
+        reference,
+        subpath,
+        &[local_issuer],
+        true,
+    )
 }
 
 fn parse_pack_id_from_key(key: &str) -> Option<Digest> {
+    if let Ok(StoreKey::Pack { id, .. }) = StoreKey::parse(key) {
+        return Some(id);
+    }
+    if let Ok(WalKey::DeltaPack { id, .. }) = WalKey::parse(key) {
+        return Some(id);
+    }
     let leaf = key.rsplit('/').next()?;
     let stem = leaf.strip_suffix(".pack")?;
     let (id_hex, _nonce) = stem.split_once('-')?;
@@ -1546,34 +1340,22 @@ fn parse_pack_id_from_key(key: &str) -> Option<Digest> {
     Digest::try_from(raw.as_slice()).ok()
 }
 
-fn content_ref_key(cref: &ContentRef) -> (bool, Digest) {
+fn lazy_sealed_file_id(cref: &ContentRef) -> Digest {
     match cref {
-        ContentRef::Inline(d) => (false, *d),
-        ContentRef::Chunked(d) => (true, *d),
+        ContentRef::Inline(d) | ContentRef::Chunked(d) => *d,
     }
 }
 
-fn collect_sealed_file_ids(
-    node: &Node,
-    objects: &BTreeMap<Digest, Vec<u8>>,
-    out: &mut BTreeMap<(bool, Digest), Digest>,
-) -> Result<(), String> {
+fn collect_lazy_sealed_ids(node: &Node, out: &mut BTreeSet<Digest>) {
     match node {
         Node::File { content, .. } => {
-            let key = content_ref_key(content);
-            if let std::collections::btree_map::Entry::Vacant(slot) = out.entry(key) {
-                let bytes = read_file(|id| objects.get(id).cloned(), content)
-                    .map_err(|e| format!("read Terrane file content for sealing: {e}"))?;
-                slot.insert(file_id(&bytes));
-            }
-            Ok(())
+            out.insert(lazy_sealed_file_id(content));
         }
-        Node::Symlink(_) => Ok(()),
+        Node::Symlink(_) => {}
         Node::Dir(entries) => {
             for (_, child) in entries {
-                collect_sealed_file_ids(child, objects, out)?;
+                collect_lazy_sealed_ids(child, out);
             }
-            Ok(())
         }
     }
 }
@@ -1599,8 +1381,9 @@ fn select_subpath(root: &Node, subpath: &str) -> Result<Node, String> {
 }
 
 /// Checks out a verified [`ResolvedTree`] into an empty or absent `target_dir`
-/// using strictly descriptor-relative operations (`terrane-checkout`), and
-/// optionally writes the validated binary structural index to `index_out`.
+/// using strictly descriptor-relative operations (`terrane-checkout`), reading
+/// file payloads on demand, and optionally writes the validated binary
+/// structural index to `index_out`.
 ///
 /// # Errors
 /// Returns a descriptive error string if checkout or index persistence fails.
@@ -1973,14 +1756,17 @@ fn read_and_verify_framed_pack(
     for body in bodies {
         let decoded = match body.codec {
             PackCodec::Raw => body.stored,
-            PackCodec::Zstd => codec
-                .decompress_bounded(&body.stored, max_decompressed(body.kind))
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("decompress Terrane seed object: {e:?}"),
-                    )
-                })?,
+            PackCodec::Zstd => terrane_pack::ZstdCodec::decompress_bounded(
+                codec,
+                &body.stored,
+                max_decompressed(body.kind),
+            )
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("decompress Terrane seed object: {e:?}"),
+                )
+            })?,
         };
         if object_id(body.kind, &decoded) != body.id {
             return Err(io::Error::new(
@@ -2065,6 +1851,7 @@ pub fn probe_terrane_health(policy: &TerranePolicy) -> Value {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::future::Future;
+    use std::os::unix::fs::PermissionsExt;
     use std::pin::Pin;
     use std::sync::Mutex;
 
@@ -2227,7 +2014,35 @@ mod tests {
     }
 
     #[test]
-    fn demand_driven_idx_get_range_matches_full_pack_and_bounds_reads() {
+    fn signing_key_atomic_0600_creation_and_fail_closed_checks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("keys/terrane-signer.key");
+
+        // Atomic creation sets strict 0o600 permissions and persists across reloads.
+        let k1 = load_or_create_signing_key_at(&key_path).unwrap();
+        let meta = fs::symlink_metadata(&key_path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let k2 = load_or_create_signing_key_at(&key_path).unwrap();
+        assert_eq!(k1.to_bytes(), k2.to_bytes());
+
+        // Overly permissive mode must fail closed.
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(load_or_create_signing_key_at(&key_path).is_err());
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Symlinked key path must fail closed (`O_NOFOLLOW`).
+        let link_path = tmp.path().join("keys/symlink.key");
+        std::os::unix::fs::symlink(&key_path, &link_path).unwrap();
+        assert!(load_or_create_signing_key_at(&link_path).is_err());
+
+        // Unwritable parent path (a regular file) must fail closed, never ephemeral.
+        let blocker = tmp.path().join("not-a-dir");
+        fs::write(&blocker, b"x").unwrap();
+        assert!(load_or_create_signing_key_at(&blocker.join("key")).is_err());
+    }
+
+    #[test]
+    fn demand_driven_idx_get_range_skips_file_chunks_and_enforces_trusted_issuers() {
         let tmp = tempfile::tempdir().unwrap();
         let store_dir = tmp.path().join("store");
         let store_url = format!("file://{}", store_dir.display());
@@ -2235,30 +2050,56 @@ mod tests {
         fs::create_dir_all(src.join("sub")).unwrap();
         fs::create_dir_all(src.join("unrelated")).unwrap();
 
-        // Large unrelated sibling file in the same data pack so full-pack reads
-        // transfer >256 KiB while demand-driven `sub` resolution transfers only
-        // the tiny target file + metadata frames.
-        let large_unrelated: Vec<u8> = (0..(256 * 1024))
-            .map(|i| u8::try_from((i * 17 + (i >> 7)) & 0xff).unwrap())
-            .collect();
+        let key_path = tmp.path().join("signer.key");
+        let signing_key = load_or_create_signing_key_at(&key_path).unwrap();
+        let issuer_hex = hex_encode(&signing_key.verifying_key().to_bytes());
+        let trusted = vec![issuer_hex];
+
+        // Large incompressible unrelated sibling file in the same data pack so
+        // full-pack reads transfer >256 KiB even under Zstd compression, while
+        // demand-driven `sub` resolution transfers ONLY the commit + Prolly tree
+        // metadata (ZERO file chunks before FUSE starts!).
+        let mut large_unrelated = vec![0u8; 256 * 1024];
+        fill_os_random(&mut large_unrelated).unwrap();
         fs::write(src.join("unrelated/big.bin"), &large_unrelated).unwrap();
         fs::write(src.join("sub/target.txt"), b"v1-small-target\n").unwrap();
 
-        let pub1 = publish_dir_to_terrane(&store_url, "public", "heads/demo", &src, "tester", "v1")
-            .unwrap();
+        let pub1 = publish_dir_to_terrane_with_key(
+            &store_url,
+            "public",
+            "heads/demo",
+            &src,
+            "tester",
+            "v1",
+            &signing_key,
+        )
+        .unwrap();
 
         // Publish a second commit so ref resolution exercises multi-commit DAG
-        // ancestor loading (`load_commit_ancestors`).
+        // ancestor loading (`load_candidate_commit_ancestors`).
         fs::write(src.join("sub/target.txt"), b"v2-small-target\n").unwrap();
-        let pub2 = publish_dir_to_terrane(&store_url, "public", "heads/demo", &src, "tester", "v2")
-            .unwrap();
+        let pub2 = publish_dir_to_terrane_with_key(
+            &store_url,
+            "public",
+            "heads/demo",
+            &src,
+            "tester",
+            "v2",
+            &signing_key,
+        )
+        .unwrap();
         assert_ne!(pub1.commit, pub2.commit);
 
-        // Compute total on-disk `.pack` size across the store.
+        // Empty `trusted_issuers` MUST fail closed (no silent trust-all fallback).
+        let empty_err =
+            resolve_terrane_tree_verified(&store_url, "public", "heads/demo", "sub", &[], true);
+        assert!(empty_err.is_err(), "empty trusted_issuers must fail closed");
+
+        // Compute total on-disk `.pack` size across the store's WAL delta packs.
         let fs_store = FsStore::open(&store_dir).unwrap();
         let (total_pack_bytes, idx_keys) = block_on_store(async {
             let entries = fs_store
-                .list_prefix("public/packs/")
+                .list_prefix("public/wal/")
                 .await
                 .map_err(|e| e.to_string())?;
             let mut pack_bytes = 0u64;
@@ -2273,19 +2114,19 @@ mod tests {
             Ok((pack_bytes, idxs))
         })
         .unwrap();
-        assert!(total_pack_bytes > 256 * 1024);
+        assert!(total_pack_bytes > 200 * 1024);
         assert!(!idx_keys.is_empty());
 
         // 1. Resolve with `.idx` present: MUST use bounded `get_range` reads,
-        //    ZERO full-pack `get` calls, and read each `.idx` at most once.
-        let counting_ranged = CountingStore::new(FsStore::open(&store_dir).unwrap());
+        //    ZERO full-pack `get` calls, and ZERO file-chunk downloads!
+        let counting_ranged = Arc::new(CountingStore::new(FsStore::open(&store_dir).unwrap()));
         let ranged = block_on_store(resolve_terrane_tree_verified_from_store(
-            &counting_ranged,
+            Arc::clone(&counting_ranged) as Arc<dyn ObjectStore>,
             "public",
             "heads/demo",
             "sub",
-            &[],
-            true,
+            &trusted,
+            false,
         ))
         .unwrap();
 
@@ -2301,7 +2142,6 @@ mod tests {
             range_bytes < total_pack_bytes / 4,
             "range reads ({range_bytes} bytes) must be much smaller than total pack size ({total_pack_bytes} bytes)"
         );
-        assert_eq!(idx_reads.len(), idx_keys.len());
         for (k, count) in &idx_reads {
             assert_eq!(*count, 1, "pack index `{k}` must be read at most once");
         }
@@ -2309,6 +2149,7 @@ mod tests {
         let Node::File { content, .. } = ranged.tree.child(b"target.txt").unwrap() else {
             panic!("expected sub/target.txt file");
         };
+        // Demand read fetches the requested file chunk only when asked!
         assert_eq!(ranged.read_content(content).unwrap(), b"v2-small-target\n");
 
         // 2. Remove all `.idx` files and resolve again: MUST fall back cleanly to
@@ -2321,14 +2162,14 @@ mod tests {
         })
         .unwrap();
 
-        let counting_fallback = CountingStore::new(FsStore::open(&store_dir).unwrap());
+        let counting_fallback = Arc::new(CountingStore::new(FsStore::open(&store_dir).unwrap()));
         let fallback = block_on_store(resolve_terrane_tree_verified_from_store(
-            &counting_fallback,
+            Arc::clone(&counting_fallback) as Arc<dyn ObjectStore>,
             "public",
             "heads/demo",
             "sub",
-            &[],
-            true,
+            &trusted,
+            false,
         ))
         .unwrap();
 

@@ -424,6 +424,15 @@ fn sync_one_attachment(
                     ),
                 ));
             }
+            if job.terrane_issuers.is_empty() {
+                return Err((
+                    1,
+                    format!(
+                        "Terrane attachment `{}` requires non-empty policy.terrane.issuers",
+                        att.name
+                    ),
+                ));
+            }
             let resolved = resolve_terrane_tree_verified(
                 &job.terrane_store,
                 domain,
@@ -464,21 +473,21 @@ fn sync_one_attachment(
             // cache socket (`domains/public` or `domains/private-<name>`) so
             // S3-FIFO eviction cannot drop entries while mounted, without ever
             // probing `public`'s socket for private attachments.
-            let acquired_lease = if !job.terrane_ipc_dir.is_empty() {
+            let dom_ipc = if !job.terrane_ipc_dir.is_empty() {
                 crate::scoped_store::domain_cache_ipc_dir(Path::new(&job.terrane_ipc_dir), domain)
                     .ok()
-                    .and_then(|dom_ipc| {
-                        try_acquire_cache_lease(
-                            &dom_ipc,
-                            &resolved.sealed_file_ids,
-                            SANDBOX_CACHE_LEASE_TTL_SECS,
-                        )
-                        .ok()
-                        .flatten()
-                    })
             } else {
                 None
             };
+            let acquired_lease = dom_ipc.as_ref().and_then(|ipc| {
+                try_acquire_cache_lease(
+                    ipc,
+                    &resolved.sealed_file_ids,
+                    SANDBOX_CACHE_LEASE_TTL_SECS,
+                )
+                .ok()
+                .flatten()
+            });
 
             // Fast path: when serving the `public` domain with a live `terrane-cached`
             // lease and `/dev/fuse` + `terrane-fuse` available, mount the tree lazily
@@ -488,26 +497,29 @@ fn sync_one_attachment(
                 && is_fuse_mountpoint(&existing_fuse_mp)
                 && fs::read_dir(&existing_fuse_mp).is_ok()
             {
-                if let Some(dup_lease) = acquired_lease {
-                    release_cache_lease(Path::new(&job.terrane_ipc_dir), dup_lease);
+                if let (Some(ipc), Some(dup_lease)) = (dom_ipc.as_ref(), acquired_lease) {
+                    release_cache_lease(ipc, dup_lease);
                 }
                 let fd = open_dir_readonly(&existing_fuse_mp)
                     .map_err(|e| (1, format!("open Terrane FUSE mount `{}`: {e}", att.name)))?;
                 (fd, true, true, None)
             } else if domain == "public"
+                && let Some(ipc) = dom_ipc.as_ref()
                 && let Some(lease_id) = acquired_lease
+                && let Ok(slot_uid) = u32::try_from(uid_first)
                 && let Some((fuse_pid, fuse_mount)) = try_start_terrane_fuse(
                     id,
                     &current_dir_name,
                     &index_path,
-                    Path::new(&job.terrane_ipc_dir),
+                    ipc,
                     lease_id,
+                    slot_uid,
                 )
             {
                 let fd = open_dir_readonly(&fuse_mount)
                     .map_err(|e| (1, format!("open Terrane FUSE mount `{}`: {e}", att.name)))?;
                 pending_terrane_record = Some(TerraneMountRecord {
-                    ipc_dir: job.terrane_ipc_dir.clone(),
+                    ipc_dir: ipc.to_string_lossy().into_owned(),
                     lease_id: Some(lease_id),
                     fuse_pid: Some(fuse_pid),
                     proc_starttime: read_proc_starttime(fuse_pid).ok(),
@@ -517,9 +529,9 @@ fn sync_one_attachment(
             } else {
                 // Fallback path: stage verified tree on the sandbox's XFS directory
                 // so large trees are charged to XFS project quota rather than host RAM.
-                if let Some(lease_id) = acquired_lease {
+                if let (Some(ipc), Some(lease_id)) = (dom_ipc.as_ref(), acquired_lease) {
                     pending_terrane_record = Some(TerraneMountRecord {
-                        ipc_dir: job.terrane_ipc_dir.clone(),
+                        ipc_dir: ipc.to_string_lossy().into_owned(),
                         lease_id: Some(lease_id),
                         fuse_pid: None,
                         proc_starttime: None,
@@ -1122,6 +1134,7 @@ fn try_start_terrane_fuse(
     index_path: &Path,
     ipc_dir: &Path,
     lease_id: u64,
+    slot_uid: u32,
 ) -> Option<(u32, PathBuf)> {
     if !Path::new("/dev/fuse").exists() {
         return None;
@@ -1143,6 +1156,7 @@ fn try_start_terrane_fuse(
         return None;
     }
 
+    let uid_str = slot_uid.to_string();
     let mut cmd = Command::new("terrane-fuse");
     cmd.arg("--index")
         .arg(index_path)
@@ -1152,6 +1166,10 @@ fn try_start_terrane_fuse(
         .arg(&cache_sock)
         .arg("--lease")
         .arg(lease_id.to_string())
+        .arg("--uid")
+        .arg(&uid_str)
+        .arg("--gid")
+        .arg(&uid_str)
         .arg("--workers")
         .arg("2")
         .stdin(Stdio::null())
@@ -1169,7 +1187,9 @@ fn try_start_terrane_fuse(
 
     let mut child = cmd.spawn().ok()?;
     let pid = child.id();
+    #[allow(clippy::disallowed_methods)]
     let deadline = Instant::now() + Duration::from_secs(2);
+    #[allow(clippy::disallowed_methods)]
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
             detach_mount(&mp);

@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use terrane_authz::Token;
+use terrane_catalog::multimap::Manifest as CatalogManifest;
 use terrane_catalog::wal::{
     GENESIS_HASH, SegmentHeader, WalEntry, WalSegment, dedup_delta_packs, merkle_root,
     segment_hash, segment_preimage,
@@ -33,7 +34,7 @@ use terrane_core::content::{CborManifestCodec, Manifest, ManifestCodec as _};
 use terrane_core::ident::object_id;
 use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme as _};
 use terrane_format::domain::Domain;
-use terrane_format::keys::{NONCE_BYTES, StoreKey, valid_writer_name};
+use terrane_format::keys::{CatalogKey, NONCE_BYTES, StoreKey, valid_writer_name};
 use terrane_format::records::StoreRecord;
 use terrane_format::wal_keys::WalKey;
 use terrane_pack::{
@@ -708,15 +709,33 @@ impl<B: ObjectStore> WalPublisher<B> {
             }
         }
 
-        let Some((seq, key)) = max_slot else {
-            return Ok((0, GENESIS_HASH));
+        let latest_key = (CatalogKey::ManifestLatest {
+            domain: self.domain.clone(),
+        })
+        .render()?;
+        let wm = match self.store.get(&latest_key).await? {
+            Some(got) => CatalogManifest::decode(&got.value)
+                .ok()
+                .filter(|m| m.domain == self.domain && m.is_well_formed())
+                .map_or(terrane_catalog::Watermark::EMPTY, |m| {
+                    m.watermark_of(&self.writer)
+                }),
+            None => terrane_catalog::Watermark::EMPTY,
         };
-        let Some(got) = self.store.get(&key).await? else {
-            return Ok((0, GENESIS_HASH));
-        };
-        let seg = WalSegment::decode(&got.value)?;
-        let hash = segment_hash(&seg)?;
-        Ok((seq, hash))
+
+        if let Some((seq, key)) = max_slot
+            && seq >= wm.seq
+            && let Some(got) = self.store.get(&key).await?
+        {
+            let seg = WalSegment::decode(&got.value)?;
+            let hash = segment_hash(&seg)?;
+            return Ok((seq, hash));
+        }
+
+        if wm.seq > 0 {
+            return Ok((wm.seq, wm.wal_hash));
+        }
+        Ok((0, GENESIS_HASH))
     }
 
     /// Publishes `entries` referencing `delta_packs` as the next sequential

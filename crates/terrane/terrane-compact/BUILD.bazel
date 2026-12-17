@@ -59,6 +59,7 @@ rust_binary(
         "//crates/linux/aos-linux-seccomp:aos_linux_seccomp",
     ] + COMPACT_DEPS + aos_crates_deps([
         "clap",
+        "serde_json",
     ]),
 )
 

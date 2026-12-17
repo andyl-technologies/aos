@@ -1552,6 +1552,28 @@ fn split_strict_rel_components(rel: &str) -> io::Result<Vec<&str>> {
     Ok(parts)
 }
 
+/// Grants owner write+exec permission (`0o700`) on an already-opened directory
+/// descriptor that lacks owner write permission (for example, a read-only mode
+/// `0555` Nix store directory in an overlayfs lower layer owned by `uid_first`,
+/// which cannot be modified while `CAP_DAC_OVERRIDE` is dropped). Because
+/// `dir_fd` was opened with `O_DIRECTORY | O_NOFOLLOW` beneath the sandbox
+/// overlay anchor, `fchmod` copies up only the directory metadata into the
+/// sandbox upper layer without bypassing ownership checks.
+fn try_make_dir_owner_writable(dir_fd: BorrowedFd<'_>) -> bool {
+    // SAFETY: `libc::stat` is a plain C struct safe to zero-initialize.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fstat` on a valid open directory descriptor.
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &raw mut st) } != 0 {
+        return false;
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || (st.st_mode & 0o200) != 0 {
+        return false;
+    }
+    let new_mode = (st.st_mode & 0o7777) | 0o700;
+    // SAFETY: `fchmod` on a verified open directory descriptor owned by the current fsuid.
+    unsafe { libc::fchmod(dir_fd.as_raw_fd(), new_mode) == 0 }
+}
+
 /// Walks and creates every directory component of `rel` strictly beneath
 /// `anchor` using `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`
 /// and `mkdirat(2)`, rejecting any symlink or non-directory component before
@@ -1582,11 +1604,20 @@ pub fn ensure_dir_beneath_no_symlinks(
                     io::Error::new(io::ErrorKind::InvalidInput, "NUL in path component")
                 })?;
                 // SAFETY: Creating a single verified child directory under open descriptor `cur`.
-                let rc = unsafe { libc::mkdirat(cur.as_raw_fd(), c_comp.as_ptr(), mode) };
+                let mut rc = unsafe { libc::mkdirat(cur.as_raw_fd(), c_comp.as_ptr(), mode) };
                 if rc != 0 {
                     let mk_err = io::Error::last_os_error();
-                    if mk_err.kind() != io::ErrorKind::AlreadyExists {
-                        return Err(mk_err);
+                    if mk_err.kind() == io::ErrorKind::PermissionDenied
+                        && try_make_dir_owner_writable(cur.as_fd())
+                    {
+                        // SAFETY: Retrying `mkdirat` after making the owned directory writable.
+                        rc = unsafe { libc::mkdirat(cur.as_raw_fd(), c_comp.as_ptr(), mode) };
+                    }
+                    if rc != 0 {
+                        let retry_err = io::Error::last_os_error();
+                        if retry_err.kind() != io::ErrorKind::AlreadyExists {
+                            return Err(retry_err);
+                        }
                     }
                 }
                 cur = openat2_from_fd(cur.as_fd(), comp, dir_flags, 0, RESOLVE_STRICT_BENEATH)?;
@@ -1620,13 +1651,29 @@ pub fn ensure_file_beneath_no_symlinks(
 
     let parent_rel = parent_parts.join("/");
     let parent_fd = ensure_dir_beneath_no_symlinks(anchor, &parent_rel, 0o755)?;
-    let fd = openat2_from_fd(
+    let open_flags = (libc::O_RDONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK) as u64;
+    let fd = match openat2_from_fd(
         parent_fd.as_fd(),
         leaf,
-        (libc::O_RDONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK) as u64,
+        open_flags,
         u64::from(mode),
         RESOLVE_STRICT_BENEATH,
-    )?;
+    ) {
+        Ok(fd) => fd,
+        Err(err)
+            if err.kind() == io::ErrorKind::PermissionDenied
+                && try_make_dir_owner_writable(parent_fd.as_fd()) =>
+        {
+            openat2_from_fd(
+                parent_fd.as_fd(),
+                leaf,
+                open_flags,
+                u64::from(mode),
+                RESOLVE_STRICT_BENEATH,
+            )?
+        }
+        Err(err) => return Err(err),
+    };
 
     // SAFETY: `fstat` on our newly opened file descriptor.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -1672,13 +1719,29 @@ pub fn write_file_beneath_no_symlinks(
     let parent_fd = ensure_dir_beneath_no_symlinks(anchor, &parent_rel, 0o755)?;
 
     if !overwrite {
-        match openat2_from_fd(
+        let excl_flags = (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW) as u64;
+        let create_res = match openat2_from_fd(
             parent_fd.as_fd(),
             leaf,
-            (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW) as u64,
+            excl_flags,
             u64::from(mode),
             RESOLVE_STRICT_BENEATH,
         ) {
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && try_make_dir_owner_writable(parent_fd.as_fd()) =>
+            {
+                openat2_from_fd(
+                    parent_fd.as_fd(),
+                    leaf,
+                    excl_flags,
+                    u64::from(mode),
+                    RESOLVE_STRICT_BENEATH,
+                )
+            }
+            other => other,
+        };
+        match create_res {
             Ok(fd) => {
                 let mut file = File::from(fd);
                 file.write_all(content)?;
@@ -1709,14 +1772,31 @@ pub fn write_file_beneath_no_symlinks(
         }
     }
 
-    let fd = openat2_from_fd(
+    let trunc_flags =
+        (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            as u64;
+    let fd = match openat2_from_fd(
         parent_fd.as_fd(),
         leaf,
-        (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            as u64,
+        trunc_flags,
         u64::from(mode),
         RESOLVE_STRICT_BENEATH,
-    )?;
+    ) {
+        Ok(fd) => fd,
+        Err(err)
+            if err.kind() == io::ErrorKind::PermissionDenied
+                && try_make_dir_owner_writable(parent_fd.as_fd()) =>
+        {
+            openat2_from_fd(
+                parent_fd.as_fd(),
+                leaf,
+                trunc_flags,
+                u64::from(mode),
+                RESOLVE_STRICT_BENEATH,
+            )?
+        }
+        Err(err) => return Err(err),
+    };
     // SAFETY: `fstat` on our newly opened file descriptor.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
@@ -1789,6 +1869,159 @@ pub fn create_detached_overlay_mount(opts: &str, mount_attrs: u64) -> io::Result
     let fs_fd = unsafe { OwnedFd::from_raw_fd(fs_fd_raw as RawFd) };
 
     for opt in opts.split(',').filter(|s| !s.is_empty()) {
+        if let Some((key, val)) = opt.split_once('=') {
+            let c_key = CString::new(key)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in overlay key"))?;
+            let c_val = CString::new(val)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in overlay value"))?;
+            // SAFETY: Valid NUL-terminated `key` and `val` passed to `fsconfig(FSCONFIG_SET_STRING)`.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_fsconfig,
+                    fs_fd.as_raw_fd(),
+                    FSCONFIG_SET_STRING,
+                    c_key.as_ptr(),
+                    c_val.as_ptr(),
+                    0i32,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            let c_key = CString::new(opt)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in overlay flag"))?;
+            // SAFETY: Valid NUL-terminated flag key passed to `fsconfig(FSCONFIG_SET_FLAG)`.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_fsconfig,
+                    fs_fd.as_raw_fd(),
+                    FSCONFIG_SET_FLAG,
+                    c_key.as_ptr(),
+                    std::ptr::null::<libc::c_char>(),
+                    0i32,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+
+    // SAFETY: Finalizing the overlayfs superblock via `fsconfig(FSCONFIG_CMD_CREATE)`.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_fsconfig,
+            fs_fd.as_raw_fd(),
+            FSCONFIG_CMD_CREATE,
+            std::ptr::null::<libc::c_char>(),
+            std::ptr::null::<libc::c_char>(),
+            0i32,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: Creating a detached mount descriptor via `fsmount(FSMOUNT_CLOEXEC)`.
+    let mnt_fd_raw = unsafe {
+        libc::syscall(
+            libc::SYS_fsmount,
+            fs_fd.as_raw_fd(),
+            FSMOUNT_CLOEXEC,
+            mount_attrs,
+        )
+    };
+    if mnt_fd_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fsmount` returned a valid newly opened detached mount FD.
+    Ok(unsafe { OwnedFd::from_raw_fd(mnt_fd_raw as RawFd) })
+}
+
+/// Creates a detached `overlay` mount using pre-opened directory descriptors
+/// via `FSCONFIG_SET_FD` (`lowerdir+`, `upperdir`, `workdir`).
+///
+/// Opening layer directories with `O_NOFOLLOW` before entering the overlay
+/// mount helper avoids path re-lookup and symlink traversal during `fsconfig`.
+///
+/// # Errors
+/// Returns an I/O error if `fsopen`, `fsconfig`, or `fsmount` fails.
+pub fn create_detached_overlay_mount_with_fds(
+    lower_fds: &[BorrowedFd<'_>],
+    upper_fd: Option<BorrowedFd<'_>>,
+    work_fd: Option<BorrowedFd<'_>>,
+    extra_opts: &str,
+    mount_attrs: u64,
+) -> io::Result<OwnedFd> {
+    const FSOPEN_CLOEXEC: u32 = 0x0000_0001;
+    const FSCONFIG_SET_FLAG: u32 = 0;
+    const FSCONFIG_SET_STRING: u32 = 1;
+    const FSCONFIG_SET_FD: u32 = 5;
+    const FSCONFIG_CMD_CREATE: u32 = 6;
+    const FSMOUNT_CLOEXEC: u32 = 0x0000_0001;
+
+    let c_fstype = c"overlay";
+    // SAFETY: Raw Linux `fsopen("overlay", FSOPEN_CLOEXEC)` syscall.
+    let fs_fd_raw = unsafe { libc::syscall(libc::SYS_fsopen, c_fstype.as_ptr(), FSOPEN_CLOEXEC) };
+    if fs_fd_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fsopen` returned a valid newly opened filesystem context FD.
+    let fs_fd = unsafe { OwnedFd::from_raw_fd(fs_fd_raw as RawFd) };
+
+    for fd in lower_fds {
+        // SAFETY: Passing a live borrowed directory FD to `fsconfig(FSCONFIG_SET_FD, "lowerdir+")`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_fsconfig,
+                fs_fd.as_raw_fd(),
+                FSCONFIG_SET_FD,
+                c"lowerdir+".as_ptr(),
+                std::ptr::null::<libc::c_char>(),
+                fd.as_raw_fd(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    if let Some(fd) = upper_fd {
+        // SAFETY: Passing a live borrowed directory FD to `fsconfig(FSCONFIG_SET_FD, "upperdir")`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_fsconfig,
+                fs_fd.as_raw_fd(),
+                FSCONFIG_SET_FD,
+                c"upperdir".as_ptr(),
+                std::ptr::null::<libc::c_char>(),
+                fd.as_raw_fd(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    if let Some(fd) = work_fd {
+        // SAFETY: Passing a live borrowed directory FD to `fsconfig(FSCONFIG_SET_FD, "workdir")`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_fsconfig,
+                fs_fd.as_raw_fd(),
+                FSCONFIG_SET_FD,
+                c"workdir".as_ptr(),
+                std::ptr::null::<libc::c_char>(),
+                fd.as_raw_fd(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    for opt in extra_opts.split(',').filter(|s| !s.is_empty()) {
         if let Some((key, val)) = opt.split_once('=') {
             let c_key = CString::new(key)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in overlay key"))?;
@@ -2575,5 +2808,25 @@ mod tests {
             write_file_beneath_no_symlinks(anchor.as_fd(), "trap.fifo", b"data", 0o644, false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn beneath_helpers_make_owned_readonly_base_dirs_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let ro_run = root.join("run");
+        let ro_etc = root.join("etc");
+        fs::create_dir_all(&ro_run).unwrap();
+        fs::create_dir_all(&ro_etc).unwrap();
+        fs::set_permissions(&ro_run, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&ro_etc, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let anchor = open_dir_anchor(&root).unwrap();
+        let _host_cfg =
+            ensure_dir_beneath_no_symlinks(anchor.as_fd(), "run/host/config", 0o755).unwrap();
+        write_file_beneath_no_symlinks(anchor.as_fd(), "etc/resolv.conf", b"", 0o644, false)
+            .unwrap();
+        assert!(root.join("run/host/config").is_dir());
+        assert!(root.join("etc/resolv.conf").is_file());
     }
 }

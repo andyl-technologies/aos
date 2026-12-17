@@ -2418,12 +2418,22 @@ impl SandboxDaemonBuildExecutor {
         let host_out_dir = host_work.join(".aos-out");
         let host_build_dir = host_work.join(".aos-build");
         let need_fallback_out_dir = req.drv.outputs.values().any(|o| o.path.is_empty());
+        // Preserve the shifted `(guest_root_uid, guest_root_uid)` ownership set
+        // by `aos-sandboxd`'s `prepare_ephemeral_output_binds` when `.aos-store`
+        // and `.aos-build` already exist (they are bind-mounted unmapped so
+        // `systemd-nspawn` can create read-only input mountpoint stubs as host
+        // UID 0 without hitting `-EOVERFLOW`). Fall back to `work_meta` when
+        // running under mock transports that do not pre-create them.
         for dir in [&host_store_dir, &host_build_dir] {
-            fs::create_dir_all(dir)
-                .map_err(|e| NixWireError::Build(format!("mkdir {}: {e}", dir.display())))?;
-            let _ = chown(dir, Some(work_meta.uid()), Some(work_meta.gid()));
-            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+            if fs::symlink_metadata(dir).is_err() {
+                fs::create_dir_all(dir)
+                    .map_err(|e| NixWireError::Build(format!("mkdir {}: {e}", dir.display())))?;
+                let _ = chown(dir, Some(work_meta.uid()), Some(work_meta.gid()));
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+            }
         }
+        let build_owner = fs::symlink_metadata(&host_build_dir)
+            .map_or((work_meta.uid(), work_meta.gid()), |m| (m.uid(), m.gid()));
         if need_fallback_out_dir {
             fs::create_dir_all(&host_out_dir).map_err(|e| {
                 NixWireError::Build(format!("mkdir {}: {e}", host_out_dir.display()))
@@ -2484,7 +2494,7 @@ impl SandboxDaemonBuildExecutor {
                 &host_build_dir,
                 build_cores,
                 &req.scope_path_info,
-                Some((work_meta.uid(), work_meta.gid())),
+                Some(build_owner),
             )?
         };
 
@@ -2568,6 +2578,7 @@ impl SandboxDaemonBuildExecutor {
         // Phase 1: Stream-scan and stage ALL declared outputs into temporary
         // staging inside `.broker-store/<domain>/` and collect the complete
         // `built_refs_by_path` map before checking or publishing any output.
+        #[allow(clippy::disallowed_methods)]
         let attested_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());

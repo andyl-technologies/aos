@@ -19,11 +19,11 @@ use aos_sandbox_core::spec::parse_terrane_base;
 use serde_json::{Value, json};
 
 use crate::sys::{
-    atomic_write_file, create_detached_overlay_mount, create_idmap_userns,
-    ensure_dir_beneath_no_symlinks, lchown_path, mount_idmapped_bind, mount_idmapped_bind_fd,
-    mount_idmapped_bind_to_fd, mount_idmapped_bind_with_beneath, move_mount_fd_to_fd,
-    open_dir_anchor, read_proc_starttime, reflink_copy_tree, send_verified_signal,
-    write_file_beneath_no_symlinks,
+    atomic_write_file, create_detached_overlay_mount, create_detached_overlay_mount_with_fds,
+    create_idmap_userns, ensure_dir_beneath_no_symlinks, lchown_path, mount_idmapped_bind,
+    mount_idmapped_bind_fd, mount_idmapped_bind_to_fd, mount_idmapped_bind_with_beneath,
+    move_mount_fd_to_fd, open_dir_anchor, read_proc_starttime, reflink_copy_tree,
+    send_verified_signal, write_file_beneath_no_symlinks,
 };
 use crate::terrane_bridge::{
     ResolvedTree, SANDBOX_CACHE_LEASE_TTL_SECS, materialize_terrane_tree, release_cache_lease,
@@ -829,6 +829,27 @@ fn idmap_effective_caps(orig_caps: [CapUserData; 2]) -> [CapUserData; 2] {
     caps
 }
 
+/// Capability mask used exclusively when creating an ID-mapped overlayfs mount.
+///
+/// Linux `overlayfs` captures `creator_cred` during `ovl_fill_super`, creates
+/// `workdir/work` with mode `0000` (`S_IFDIR | 0`), and immediately invokes
+/// `ovl_check_rename_whiteout` (`ovl_create_temp` -> `vfs_create` ->
+/// `may_create_dentry` -> `inode_permission(MAY_WRITE | MAY_EXEC)`) as well as
+/// subsequent runtime copy-ups under `creator_cred`. `generic_permission` rejects
+/// `MAY_WRITE` on a mode-`0000` directory with `-EACCES` unless `CAP_DAC_OVERRIDE`
+/// is present in `creator_cred`. Layer directories are pre-opened with `O_NOFOLLOW`
+/// and passed via `FSCONFIG_SET_FD` so overlay mount creation never traverses
+/// guest-controlled symlinks, while `with_idmap_fsuid` continues to drop both
+/// `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH` for all host-side operations on
+/// guest-writable trees.
+fn idmap_overlay_effective_caps(orig_caps: [CapUserData; 2]) -> [CapUserData; 2] {
+    let mut caps = orig_caps;
+    for entry in &mut caps {
+        entry.effective = entry.permitted;
+    }
+    caps
+}
+
 /// Ensures the standard container mountpoints and `etc/resolv.conf` exist
 /// strictly beneath `root_anchor` without following any symlink, returning a
 /// pinned directory descriptor for `work`.
@@ -837,6 +858,7 @@ pub(crate) fn prepare_root_mountpoints(root_anchor: BorrowedFd<'_>) -> io::Resul
         .map_err(|e| io::Error::other(format!("mkdir root/work: {e}")))?;
 
     for sub in [
+        "build",
         "mnt",
         "nix/store",
         "nix/var/nix/daemon-socket",
@@ -857,16 +879,29 @@ pub(crate) fn prepare_root_mountpoints(root_anchor: BorrowedFd<'_>) -> io::Resul
 }
 
 /// Runs `f` with `fsuid/fsgid = uid_first` while preserving permitted
-/// capabilities except `CAP_DAC_OVERRIDE`.
+/// capabilities except `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH`.
 ///
-/// Overlayfs over ID-mapped upper/work layers requires the mounter's `fsuid`/`fsgid`
-/// to map inside the mount's user namespace (`uid_first -> on-disk 0`). Transitioning
-/// `fsuid` from 0 clears filesystem capabilities from the effective set, so we
-/// re-enable `permitted -> effective` (minus `CAP_DAC_OVERRIDE`) via `capset(2)`
-/// before invoking `f`, then restore `0:0` and the original effective capabilities
-/// before returning.
+/// Transitioning `fsuid` from 0 clears filesystem capabilities from the effective
+/// set, so we re-enable `permitted -> effective` (filtered through `cap_mask`)
+/// via `capset(2)` before invoking `f`, then restore `0:0` and the original
+/// effective capabilities before returning.
 pub(crate) fn with_idmap_fsuid<T>(
     uid_first: u64,
+    f: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    with_idmap_fsuid_caps(uid_first, idmap_effective_caps, f)
+}
+
+fn with_idmap_fsuid_for_overlay<T>(
+    uid_first: u64,
+    f: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    with_idmap_fsuid_caps(uid_first, idmap_overlay_effective_caps, f)
+}
+
+fn with_idmap_fsuid_caps<T>(
+    uid_first: u64,
+    cap_mask: fn([CapUserData; 2]) -> [CapUserData; 2],
     f: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
     let uid = u32::try_from(uid_first)
@@ -881,9 +916,9 @@ pub(crate) fn with_idmap_fsuid<T>(
         return Err(io::Error::last_os_error());
     }
 
-    let scoped_caps = idmap_effective_caps(orig_caps);
+    let scoped_caps = cap_mask(orig_caps);
 
-    // SAFETY: Setting process fsuid/fsgid and re-raising permitted capabilities minus `CAP_DAC_OVERRIDE`.
+    // SAFETY: Setting process fsuid/fsgid and re-raising the scoped effective capabilities.
     unsafe {
         libc::setfsgid(uid);
         libc::setfsuid(uid);
@@ -926,14 +961,60 @@ pub(crate) fn mount_overlay_idmapped_fd(
     label: &Path,
 ) -> Result<(), (i32, String)> {
     let attrs = overlay_mount_flags_to_attrs(flags);
-    let detached = with_idmap_fsuid(uid_first, || create_detached_overlay_mount(opts, attrs));
+
+    // Pre-open `lowerdir`, `upperdir`, and `workdir` as root with `O_NOFOLLOW`
+    // before passing them via `FSCONFIG_SET_FD` so overlayfs creation never
+    // follows symlinks in `0700 root:root` runtime directories.
+    let mut lower_fds = Vec::new();
+    let mut upper_fd = None;
+    let mut work_fd = None;
+    let mut extra_opts = Vec::new();
+    for opt in opts.split(',').filter(|s| !s.is_empty()) {
+        if let Some(val) = opt.strip_prefix("lowerdir=") {
+            for layer in val.split(':').filter(|s| !s.is_empty()) {
+                let fd = open_dir_anchor(Path::new(layer))
+                    .map_err(|e| (1, format!("open overlay lowerdir `{layer}`: {e}")))?;
+                lower_fds.push(fd);
+            }
+        } else if let Some(val) = opt.strip_prefix("upperdir=") {
+            upper_fd = Some(
+                open_dir_anchor(Path::new(val))
+                    .map_err(|e| (1, format!("open overlay upperdir `{val}`: {e}")))?,
+            );
+        } else if let Some(val) = opt.strip_prefix("workdir=") {
+            work_fd = Some(
+                open_dir_anchor(Path::new(val))
+                    .map_err(|e| (1, format!("open overlay workdir `{val}`: {e}")))?,
+            );
+        } else {
+            extra_opts.push(opt);
+        }
+    }
+    let lower_borrowed: Vec<BorrowedFd<'_>> = lower_fds.iter().map(AsFd::as_fd).collect();
+    let extra_str = extra_opts.join(",");
+
+    let detached = with_idmap_fsuid_for_overlay(uid_first, || {
+        match create_detached_overlay_mount_with_fds(
+            &lower_borrowed,
+            upper_fd.as_ref().map(AsFd::as_fd),
+            work_fd.as_ref().map(AsFd::as_fd),
+            &extra_str,
+            attrs,
+        ) {
+            Ok(fd) => Ok(fd),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+                create_detached_overlay_mount(opts, attrs)
+            }
+            Err(err) => Err(err),
+        }
+    });
 
     match detached {
         Ok(mnt_fd) => move_mount_fd_to_fd(mnt_fd.as_fd(), target_fd, false)
             .map_err(|e| (1, format!("move overlay onto {}: {e}", label.display()))),
         Err(err) if err.raw_os_error() == Some(libc::ENOSYS) => {
             let proc_target = format!("/proc/self/fd/{}", target_fd.as_raw_fd());
-            with_idmap_fsuid(uid_first, || {
+            with_idmap_fsuid_for_overlay(uid_first, || {
                 let c_src =
                     CString::new("overlay").map_err(|_| io::Error::other("bad overlay src"))?;
                 let c_fstype =
@@ -1080,12 +1161,14 @@ fn mount_terrane_base(
     let resolved = resolve_terrane_tree_verified(store, &domain, &reference, "", &issuers, false)
         .map_err(|e| (1, format!("verify Terrane base `{base}`: {e}")))?;
 
-    // Public-domain fast path: mount `terrane-fuse` directly on `lower_mapped`
-    // with `--uid <uid_first> --gid <uid_first>` so FUSE tree inodes stack
-    // directly under overlayfs without `MOUNT_ATTR_IDMAP`.
+    // Public-domain fast path: resolve the domain-scoped cache IPC directory
+    // (`domains/<domain>/cache.sock`) and mount `terrane-fuse` directly on
+    // `lower_mapped` with `--uid <uid_first> --gid <uid_first>` so FUSE tree
+    // inodes stack directly under overlayfs without `MOUNT_ATTR_IDMAP`.
     if domain == "public"
         && let Ok(slot_uid) = u32::try_from(uid_first)
-        && try_start_terrane_base_fuse(rdir, lower_mapped, &resolved, Path::new(ipc_dir), slot_uid)
+        && let Ok(dom_ipc) = crate::scoped_store::domain_cache_ipc_dir(Path::new(ipc_dir), &domain)
+        && try_start_terrane_base_fuse(rdir, lower_mapped, &resolved, &dom_ipc, slot_uid)
     {
         return Ok(());
     }
@@ -1184,7 +1267,9 @@ fn try_start_terrane_base_fuse(
         return false;
     };
     let pid = child.id();
+    #[allow(clippy::disallowed_methods)]
     let deadline = Instant::now() + Duration::from_secs(2);
+    #[allow(clippy::disallowed_methods)]
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
             unmount_all_under(lower_mapped);
@@ -1438,6 +1523,7 @@ pub fn read_stdin_json() -> Result<Value, (i32, String)> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use std::fs;
     use std::os::fd::AsFd;
@@ -1447,7 +1533,7 @@ mod tests {
 
     use super::{
         CAP_DAC_OVERRIDE_MASK, CAP_DAC_READ_SEARCH_MASK, CapUserData, idmap_effective_caps,
-        prepare_root_mountpoints, terrane_xfs_base_dir_name,
+        idmap_overlay_effective_caps, prepare_root_mountpoints, terrane_xfs_base_dir_name,
     };
 
     #[test]
@@ -1471,6 +1557,14 @@ mod tests {
         assert_eq!(scoped[0].effective & CAP_DAC_READ_SEARCH_MASK, 0);
         assert_eq!(scoped[0].effective & cap_sys_admin, cap_sys_admin);
         assert_eq!(scoped[1].effective, 0x0f);
+
+        let overlay = idmap_overlay_effective_caps(orig);
+        assert_eq!(
+            overlay[0].effective
+                & (CAP_DAC_OVERRIDE_MASK | CAP_DAC_READ_SEARCH_MASK | cap_sys_admin),
+            CAP_DAC_OVERRIDE_MASK | CAP_DAC_READ_SEARCH_MASK | cap_sys_admin
+        );
+        assert_eq!(overlay[1].effective, 0x0f);
     }
 
     #[test]

@@ -11,6 +11,7 @@ blake3.workspace = true
 bytes.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
+serde_json.workspace = true
 terrane-authz.workspace = true
 terrane-catalog.workspace = true
 terrane-config.workspace = true

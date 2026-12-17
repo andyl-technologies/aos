@@ -6,7 +6,6 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
@@ -39,8 +38,7 @@ use super::mount::{
     writable_mount_state_dir, write_writable_mount_state,
 };
 use super::store::{
-    AuthCreds, DynObjectStore, StoreHandle, StreamingPackBatcher, build_commit_history_digests,
-    build_signed_commit, load_commit_obj, load_tree_for_commit, resolve_rev_commit,
+    AuthCreds, StoreHandle, build_signed_commit, check_closure_recalls, resolve_rev_commit,
     resolve_rev_commit_with_loader,
 };
 use super::{
@@ -65,7 +63,7 @@ pub(super) async fn cmd_init(
     let probe_nonce = OsNonceSource
         .next_nonce()
         .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
-    let mode = probe_store(&DynObjectStore(Arc::clone(&store)), probe_nonce)
+    let mode = probe_store(&store, probe_nonce)
         .await
         .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
     if mode != OpenMode::ReadWrite {
@@ -130,7 +128,7 @@ pub(super) async fn cmd_status(
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
 
     let heads = store
-        .resolve_ref_heads(&domain, &ref_name, None, selector.as_ref())
+        .resolve_ref_heads(&domain, &ref_name, selector.as_ref())
         .await?;
     let manifest_opt = store
         .get_catalog_manifest(&domain, selector.as_ref())
@@ -252,64 +250,79 @@ pub(super) async fn cmd_commit(
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(&raw_url, &creds, pack_cache).await?;
 
-    let mut content_bodies: Vec<PackBody> = Vec::new();
-    let mut cached_objects = None;
-    let (tree, overlay_parent) = if let Some(state) = &overlay_state {
+    let mut upload_session = store.begin_pack_upload(&domain, &creds);
+    let (tree, overlay_parent, existing_heads) = if let Some(state) = &overlay_state {
         let base_commit = parse_commit(&state.base_commit).ok_or_else(|| {
             CliError::new(
                 Failure::Corrupt,
                 format!("invalid baseCommit in mount state: {}", state.base_commit),
             )
         })?;
-        let objects = store.load_all_objects(&domain).await?;
-        let base_commit_obj = load_commit_obj(&objects, &base_commit)?;
-        let base_tree = load_tree_for_commit(&objects, &base_commit_obj)?;
+        let mut loader = store.open_loader(&domain).await?;
+        let base_commit_obj = loader.load_commit(&base_commit).await?;
+        let base_tree = loader.load_tree(&base_commit_obj.tree).await?;
+        let mut overlay_bodies = Vec::new();
         let merged_tree =
-            scan_writable_overlay_tree(&state.upper, &base_tree, &mut content_bodies)?;
-        cached_objects = Some(objects);
-        (merged_tree, Some(base_commit))
+            scan_writable_overlay_tree(&state.upper, &base_tree, &mut overlay_bodies)?;
+        let raw_batch: Vec<(Kind, terrane_core::base::Digest, Vec<u8>)> = overlay_bodies
+            .into_iter()
+            .map(|b| (b.kind, b.id, b.stored))
+            .collect();
+        upload_session.push_batch(raw_batch).await?;
+        let heads = store
+            .resolve_ref_heads_with_loader(&domain, &ref_name, &mut loader, selector.as_ref())
+            .await?;
+        (merged_tree, Some(base_commit), heads)
     } else {
-        // Stream directory scanning on a blocking thread and flush completed
-        // `SEAL_AT` (32 MiB) packs concurrently so peak ingest RAM stays
-        // bounded to O(SEAL_AT) rather than the full directory tree size.
-        let (pack_tx, mut pack_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        // Stream directory scanning on a blocking thread in small batches so
+        // `Has` deduplication, Zstd compression, and `SEAL_AT` (32 MiB) pack
+        // uploads run concurrently with bounded O(SEAL_AT) peak RAM.
+        type ObjBatch = Vec<(Kind, terrane_core::base::Digest, Vec<u8>)>;
+        const BATCH_MAX_ITEMS: usize = 64;
+        const BATCH_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+        let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<ObjBatch>(4);
         let dir_owned = dir_path.to_path_buf();
         let scan_join = tokio::task::spawn_blocking(move || {
-            let mut batcher = StreamingPackBatcher::new();
+            let mut pending: ObjBatch = Vec::new();
+            let mut pending_bytes: usize = 0;
             let found = scan_directory(&dir_owned, |bytes| {
                 let (cref, objs) = store_file(bytes)
                     .map_err(|err| terrane_checkout::CheckoutError::Content(err.to_string()))?;
                 for obj in objs {
-                    let sealed = batcher
-                        .push(PackBody {
-                            kind: obj.kind,
-                            id: obj.id,
-                            codec: PackCodec::Raw,
-                            stored: obj.body,
-                        })
-                        .map_err(|err| terrane_checkout::CheckoutError::Content(err.message))?;
-                    if let Some(pack_bytes) = sealed {
-                        pack_tx.blocking_send(pack_bytes).map_err(|_| {
+                    pending_bytes = pending_bytes.saturating_add(obj.body.len());
+                    pending.push((obj.kind, obj.id, obj.body));
+                    if pending.len() >= BATCH_MAX_ITEMS || pending_bytes >= BATCH_MAX_BYTES {
+                        let send_batch = std::mem::take(&mut pending);
+                        pending_bytes = 0;
+                        batch_tx.blocking_send(send_batch).map_err(|_| {
                             terrane_checkout::CheckoutError::Content(
-                                "pack upload channel closed during ingest".to_owned(),
+                                "object upload channel closed during ingest".to_owned(),
                             )
                         })?;
                     }
                 }
                 Ok(cref)
             })?;
-            Ok::<_, terrane_checkout::CheckoutError>((found, batcher.into_remaining_bodies()))
+            if !pending.is_empty() {
+                batch_tx.blocking_send(pending).map_err(|_| {
+                    terrane_checkout::CheckoutError::Content(
+                        "object upload channel closed during ingest".to_owned(),
+                    )
+                })?;
+            }
+            Ok::<_, terrane_checkout::CheckoutError>(found)
         });
 
         let mut upload_err: Option<CliError> = None;
-        while let Some(pack_bytes) = pack_rx.recv().await {
+        while let Some(batch) = batch_rx.recv().await {
             if upload_err.is_none()
-                && let Err(err) = store.put_raw_pack(&domain, pack_bytes).await
+                && let Err(err) = upload_session.push_batch(batch).await
             {
                 upload_err = Some(err);
             }
         }
-        let (found, remaining_bodies) = scan_join
+        let found = scan_join
             .await
             .map_err(|err| {
                 CliError::new(
@@ -321,7 +334,6 @@ pub(super) async fn cmd_commit(
         if let Some(err) = upload_err {
             return Err(err);
         }
-        content_bodies = remaining_bodies;
 
         let tree = ingest_root(&found).map_err(|bad_path| {
             CliError::new(
@@ -332,18 +344,13 @@ pub(super) async fn cmd_commit(
                 ),
             )
         })?;
+        let heads = store
+            .resolve_ref_heads(&domain, &ref_name, selector.as_ref())
+            .await?;
 
-        (tree, None)
+        (tree, None, heads)
     };
 
-    let existing_heads = store
-        .resolve_ref_heads(
-            &domain,
-            &ref_name,
-            cached_objects.as_ref(),
-            selector.as_ref(),
-        )
-        .await?;
     let parents = match (overlay_parent, existing_heads.as_slice()) {
         (Some(base_cid), []) => vec![base_cid],
         (Some(base_cid), heads) => {
@@ -363,24 +370,30 @@ pub(super) async fn cmd_commit(
     };
 
     let now = SystemClock.realtime_secs();
-    let (commit_id, all_bodies) = build_signed_commit(
+    let (commit_id, meta_bodies) = build_signed_commit(
         &tree,
         parents.clone(),
         "terrane-cli",
         &message,
         &creds,
         now,
-        content_bodies,
+        Vec::new(),
     )?;
+    let meta_batch: Vec<(Kind, terrane_core::base::Digest, Vec<u8>)> = meta_bodies
+        .into_iter()
+        .map(|b| (b.kind, b.id, b.stored))
+        .collect();
+    upload_session.push_batch(meta_batch).await?;
+    let (delta_packs, _uploaded) = upload_session.finish().await?;
 
-    store.write_bodies(&domain, all_bodies).await?;
     let wal_seq = store
-        .append_ref_wal(
+        .append_ref_wal_with_packs(
             &domain,
             &creds,
             &ref_name,
             RefOp::Advance { commit_id, parents },
             now,
+            &delta_packs,
         )
         .await?;
 
@@ -477,7 +490,7 @@ pub(super) async fn cmd_fork(
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
     if store
-        .resolve_ref(&domain, &new_ref, None, selector.as_ref())
+        .resolve_ref(&domain, &new_ref, selector.as_ref())
         .await?
         .is_some()
     {
@@ -490,7 +503,6 @@ pub(super) async fn cmd_fork(
         &store,
         &domain,
         &Rev::Ref(from_ref.clone()),
-        None,
         selector.as_ref(),
     )
     .await?;
@@ -544,10 +556,10 @@ async fn perform_three_way_merge(
     let message = inv.flag_value("message").unwrap_or(default_msg).to_owned();
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let objects = store.load_all_objects(&domain).await?;
+    let mut loader = store.open_loader(&domain).await?;
 
     let ours_heads = store
-        .resolve_ref_heads(&domain, target_ref, Some(&objects), selector.as_ref())
+        .resolve_ref_heads_with_loader(&domain, target_ref, &mut loader, selector.as_ref())
         .await?;
     let Some(&ours_cid) = ours_heads.first() else {
         return Err(CliError::new(
@@ -555,25 +567,22 @@ async fn perform_three_way_merge(
             format!("target ref {} not found", target_ref.render()),
         ));
     };
-    let theirs_cid = resolve_rev_commit(
-        &store,
-        &domain,
-        other_rev,
-        Some(&objects),
-        selector.as_ref(),
-    )
-    .await?;
+    let theirs_cid =
+        resolve_rev_commit_with_loader(&store, &domain, other_rev, &mut loader, selector.as_ref())
+            .await?;
 
-    let ours_commit = load_commit_obj(&objects, &ours_cid)?;
-    let theirs_commit = load_commit_obj(&objects, &theirs_cid)?;
-    let ours_tree = load_tree_for_commit(&objects, &ours_commit)?;
-    let theirs_tree = load_tree_for_commit(&objects, &theirs_commit)?;
+    let ours_commit = loader.load_commit(&ours_cid).await?;
+    let theirs_commit = loader.load_commit(&theirs_cid).await?;
+    let ours_tree = loader.load_tree(&ours_commit.tree).await?;
+    let theirs_tree = loader.load_tree(&theirs_commit.tree).await?;
 
-    let history = build_commit_history_digests(&objects);
+    let history = loader
+        .build_commit_history_digests_from(&[ours_cid, theirs_cid])
+        .await?;
     let base_tree = match history.merge_base(&ours_cid, &theirs_cid) {
         MergeBaseResult::Unique(base_cid) => {
-            let base_commit = load_commit_obj(&objects, &base_cid)?;
-            load_tree_for_commit(&objects, &base_commit)?
+            let base_commit = loader.load_commit(&base_cid).await?;
+            loader.load_tree(&base_commit.tree).await?
         }
         MergeBaseResult::None => Node::empty_dir(),
         MergeBaseResult::Ambiguous(bases) => {
@@ -607,15 +616,16 @@ async fn perform_three_way_merge(
         now,
         Vec::new(),
     )?;
-    store.write_bodies(&domain, bodies).await?;
+    let (delta_packs, _) = store.write_delta_packs(&domain, &creds, bodies).await?;
 
     let wal_seq = store
-        .append_ref_wal(
+        .append_ref_wal_with_packs(
             &domain,
             &creds,
             target_ref,
             RefOp::Advance { commit_id, parents },
             now,
+            &delta_packs,
         )
         .await?;
 
@@ -689,7 +699,7 @@ pub(super) async fn cmd_tag(
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
     if store
-        .resolve_ref(&domain, &tag_ref, None, selector.as_ref())
+        .resolve_ref(&domain, &tag_ref, selector.as_ref())
         .await?
         .is_some()
     {
@@ -698,7 +708,7 @@ pub(super) async fn cmd_tag(
             format!("tag {} already exists", tag_ref.render()),
         ));
     }
-    let cid = resolve_rev_commit(&store, &domain, &target_rev, None, selector.as_ref()).await?;
+    let cid = resolve_rev_commit(&store, &domain, &target_rev, selector.as_ref()).await?;
     let now = SystemClock.realtime_secs();
     let wal_seq = store
         .append_ref_wal(
@@ -752,7 +762,7 @@ pub(super) async fn cmd_delete(
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
     let heads = store
-        .resolve_ref_heads(&domain, &ref_name, None, selector.as_ref())
+        .resolve_ref_heads(&domain, &ref_name, selector.as_ref())
         .await?;
     if heads.is_empty() {
         return Err(CliError::new(
@@ -830,11 +840,13 @@ pub(super) async fn cmd_promote(
     )
     .await?;
 
-    // Enforce tag immutability on target domain before copying any objects.
-    if target_ref.space() == terrane_core::refs::RefSpace::Tags
-        && let Some(existing) = store
-            .resolve_ref(&into_domain, &target_ref, None, None)
-            .await?
+    // Resolve target ref heads before copying objects to enforce tag
+    // immutability and parent commit ancestry on the target domain.
+    let dst_heads = store
+        .resolve_ref_heads(&into_domain, &target_ref, None)
+        .await?;
+    if target_ref.space() == RefSpace::Tags
+        && let Some(&existing) = dst_heads.first()
         && existing != commit_id
     {
         return Err(CliError::new(
@@ -851,73 +863,67 @@ pub(super) async fn cmd_promote(
     // unrelated objects from `from_domain` are NEVER downloaded or disclosed.
     let closure = src_loader.collect_commit_closure(commit_id).await?;
 
-    // Reject promotion if `commit_id` or any object in its closure is recalled
-    // in either the source or destination domain.
-    let from_recalls = store.load_recalls(&from_domain).await?;
-    let into_recalls = store.load_recalls(&into_domain).await?;
-    for id in closure.keys() {
-        let recalled_src = from_recalls.entries.iter().any(|r| {
-            matches!(
-                r.target,
-                RecallTarget::ContentDigest(d) | RecallTarget::UnsignedPayload(d) if d == *id
-            )
-        });
-        let recalled_dst = into_recalls.entries.iter().any(|r| {
-            matches!(
-                r.target,
-                RecallTarget::ContentDigest(d) | RecallTarget::UnsignedPayload(d) if d == *id
-            )
-        });
-        if recalled_src || recalled_dst {
-            return Err(CliError::new(
-                Failure::Refused,
-                format!(
-                    "cannot promote {}: object {} is recalled",
-                    format_digest(&commit_id),
-                    format_digest(id)
-                ),
-            ));
+    // For non-tag refs that already exist in `into_domain`, require every
+    // current destination head to be an ancestor of `commit_id` (fast-forward).
+    if target_ref.space() != RefSpace::Tags {
+        for dst_head in &dst_heads {
+            let is_ancestor = closure
+                .get(dst_head)
+                .is_some_and(|(kind, _)| *kind == Kind::Commit);
+            if !is_ancestor {
+                return Err(CliError::new(
+                    Failure::Conflict,
+                    format!(
+                        "cannot promote {} onto {}: destination head {} is not an ancestor",
+                        format_digest(&commit_id),
+                        target_ref.render(),
+                        format_digest(dst_head)
+                    ),
+                ));
+            }
         }
     }
 
-    // Repack ONLY closure objects missing from `into_domain` (data packs before
-    // metadata packs), indexing destination `.idx` files without downloading
-    // destination pack payloads.
-    let dst_loader = store.open_loader(&into_domain).await?;
-    let mut missing_bodies = Vec::new();
-    for (id, (kind, raw)) in closure {
-        if dst_loader.contains(&id) {
-            continue;
-        }
-        missing_bodies.push(PackBody {
+    // Reject promotion if `commit_id`, any object in its closure, or any
+    // commit authoring token (`TokenId`) is recalled in either domain.
+    let from_recalls = store.load_recalls(&from_domain).await?;
+    let into_recalls = store.load_recalls(&into_domain).await?;
+    check_closure_recalls(
+        "promote",
+        &commit_id,
+        &closure,
+        &[&from_recalls, &into_recalls],
+    )?;
+
+    // Deduplicate against `into_domain` via `Has`, Zstd-compress, and upload
+    // ONLY missing closure objects (data packs before metadata packs).
+    let closure_bodies: Vec<PackBody> = closure
+        .into_iter()
+        .map(|(id, (kind, raw))| PackBody {
             kind,
             id,
             codec: PackCodec::Raw,
             stored: raw,
-        });
-    }
-    let has_data = missing_bodies
-        .iter()
-        .any(|b| matches!(b.kind, Kind::Chunk | Kind::Manifest));
-    let has_meta = missing_bodies
-        .iter()
-        .any(|b| !matches!(b.kind, Kind::Chunk | Kind::Manifest));
-    let packs_copied = usize::from(has_data) + usize::from(has_meta);
-    if !missing_bodies.is_empty() {
-        store.write_bodies(&into_domain, missing_bodies).await?;
-    }
+        })
+        .collect();
+    let (delta_packs, packs_copied) = store
+        .write_delta_packs(&into_domain, &creds, closure_bodies)
+        .await?;
 
+    let parents = if target_ref.space() == RefSpace::Tags {
+        Vec::new()
+    } else {
+        dst_heads
+    };
     let now = SystemClock.realtime_secs();
     let wal_seq = store
-        .append_ref_wal(
+        .append_ref_wal_with_packs(
             &into_domain,
             &creds,
             &target_ref,
-            RefOp::Advance {
-                commit_id,
-                parents: Vec::new(),
-            },
+            RefOp::Advance { commit_id, parents },
             now,
+            &delta_packs,
         )
         .await?;
 
@@ -1006,7 +1012,7 @@ pub(super) async fn cmd_endorse(
                 .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid target: {raw}")))?,
             None => Rev::Ref(selected_ref(inv)?),
         };
-        let cid = resolve_rev_commit(&store, &domain, &rev, None, selector.as_ref()).await?;
+        let cid = resolve_rev_commit(&store, &domain, &rev, selector.as_ref()).await?;
         let ns = inv
             .flag_value("ns")
             .map(|s| s.as_bytes().to_vec())
