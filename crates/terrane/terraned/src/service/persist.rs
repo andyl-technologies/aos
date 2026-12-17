@@ -256,14 +256,20 @@ fn sign_wal_segment_effect(
 /// [`Effect::PutWal`] operations targeting `target_domain` and signed by the
 /// exposure's [`TokenBundle`].
 ///
+/// Any `prior_delta_packs` already uploaded by an earlier retry attempt that
+/// conflicted on `PutWal` are preserved in the signed `SegmentHeader::delta_packs`
+/// so GC and readers still track those WAL delta packs.
+///
 /// Fails closed if the exposure has no valid [`TokenBundle`] configured or if
 /// the bundle does not authorize WAL writes to `target_domain`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_surface_wal_effects(
     state: &TerranedState,
     catalog_id: &[u8],
     surface: SurfaceId,
     target_domain: &Domain,
     rollback: &SurfaceRollback,
+    prior_delta_packs: &[(Digest, Vec<u8>)],
     now: u64,
     nonces: &dyn NonceSource,
 ) -> Result<Vec<Effect>, &'static str> {
@@ -613,7 +619,7 @@ pub(super) fn build_surface_wal_effects(
 
     let codec = HardenedZstdCodec::default();
     let mut effects = Vec::new();
-    let mut delta_packs = Vec::new();
+    let mut delta_packs = prior_delta_packs.to_vec();
     seal_bodies_into_wal_packs(
         &domain,
         &writer,
@@ -729,6 +735,7 @@ pub(super) fn apply_effects_to_state(
                 bytes,
                 ..
             } => {
+                state.local_write_epoch = state.local_write_epoch.saturating_add(1);
                 if let Ok(key) = (StoreKey::Pack {
                     domain: domain.clone(),
                     id: *pack,
@@ -737,12 +744,12 @@ pub(super) fn apply_effects_to_state(
                 .render()
                 {
                     state
-                        .pack_locations
-                        .insert((domain.clone(), *pack), (key, bytes.len() as u64));
+                        .local_added_pack_keys
+                        .insert(key.clone(), state.local_write_epoch);
+                    state.insert_pack_location(domain.clone(), *pack, key, bytes.len() as u64);
                 }
                 pack_cache.insert((domain.clone(), *pack), Bytes::from(bytes.clone()));
                 state.index.index_pack_bytes(bytes, &codec);
-                state.local_write_epoch = state.local_write_epoch.saturating_add(1);
                 state
                     .local_added_packs
                     .insert((domain.clone(), *pack), state.local_write_epoch);
@@ -755,6 +762,7 @@ pub(super) fn apply_effects_to_state(
                 bytes,
                 ..
             } => {
+                state.local_write_epoch = state.local_write_epoch.saturating_add(1);
                 if let Ok(key) = (WalKey::DeltaPack {
                     domain: domain.clone(),
                     writer: writer.clone(),
@@ -764,12 +772,12 @@ pub(super) fn apply_effects_to_state(
                 .render()
                 {
                     state
-                        .pack_locations
-                        .insert((domain.clone(), *pack), (key, bytes.len() as u64));
+                        .local_added_pack_keys
+                        .insert(key.clone(), state.local_write_epoch);
+                    state.insert_pack_location(domain.clone(), *pack, key, bytes.len() as u64);
                 }
                 pack_cache.insert((domain.clone(), *pack), Bytes::from(bytes.clone()));
                 state.index.index_pack_bytes(bytes, &codec);
-                state.local_write_epoch = state.local_write_epoch.saturating_add(1);
                 state.local_added_wal_packs.insert(
                     (domain.clone(), writer.clone(), *pack),
                     state.local_write_epoch,

@@ -454,6 +454,9 @@ pub(super) struct TerranedInner {
     /// Serializes remote object-store persistence mutations without holding
     /// `state.write().await` across network/disk I/O.
     pub(super) persist_mutex: Mutex<()>,
+    /// Serializes store refresh scans so concurrent refreshes cannot overlap
+    /// and apply an older scan snapshot after a newer one.
+    pub(super) refresh_mutex: Mutex<()>,
     pub(super) state: RwLock<TerranedState>,
 }
 
@@ -515,6 +518,7 @@ impl TerranedService {
                 pack_cache: std::sync::Mutex::new(PackLruCache::default()),
                 touch_tx: std::sync::Mutex::new(None),
                 persist_mutex: Mutex::new(()),
+                refresh_mutex: Mutex::new(()),
                 state: RwLock::new(state),
             }),
         })
@@ -601,6 +605,7 @@ impl TerranedService {
                 pack_cache: std::sync::Mutex::new(pack_cache),
                 touch_tx: std::sync::Mutex::new(None),
                 persist_mutex: Mutex::new(()),
+                refresh_mutex: Mutex::new(()),
                 state: RwLock::new(state),
             }),
         })

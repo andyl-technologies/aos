@@ -517,12 +517,12 @@ impl SeccompAllowlist {
     }
 
     /// Allows `ioctl(2)` for each request code in `cmds`.
+    ///
+    /// Passing an empty iterator registers an unsatisfiable argument constraint
+    /// so `ioctl(2)` fails closed rather than falling back to an unconditional
+    /// allow.
     #[must_use]
     pub fn allow_ioctl_commands(self, cmds: impl IntoIterator<Item = u32>) -> Self {
-        let cmds: Vec<u32> = cmds.into_iter().collect();
-        if cmds.is_empty() {
-            return self;
-        }
         self.allow_syscall_arg_values(libc::SYS_ioctl as u32, SyscallArg::Arg1, cmds)
     }
 
@@ -1110,5 +1110,25 @@ mod tests {
         );
         // Empty value allowlist overrides unconditional allow and fails closed.
         assert_eq!(evaluate_bpf(&program, arch, 302, [0; 6]), eperm);
+    }
+
+    #[test]
+    fn allow_ioctl_commands_empty_iterator_fails_closed() {
+        let arch = current_audit_arch();
+        let eperm = seccomp_ret_errno(libc::EPERM as u16);
+
+        let program = SeccompAllowlist::new()
+            .allow_syscall(libc::SYS_ioctl as u32)
+            .allow_ioctl_commands([])
+            .compile()
+            .unwrap_or_else(|err| panic!("compile empty ioctl allowlist: {err}"));
+
+        for cmd in [0u64, u64::from(FS_IOC_GETFLAGS), libc::FIONBIO] {
+            assert_eq!(
+                evaluate_bpf(&program, arch, libc::SYS_ioctl as u32, [0, cmd, 0, 0, 0, 0]),
+                eperm,
+                "empty allow_ioctl_commands must fail closed for ioctl {cmd:#x}"
+            );
+        }
     }
 }

@@ -9,7 +9,7 @@
 //! <64-hex-version>/<escNul(normalizeKey key)>   metadata = [contentRef]
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use terrane_cache_core::layout::valid_hash;
 use terrane_catalog::multimap::{
@@ -747,23 +747,58 @@ pub fn reserve(st: &CatalogState, version: &[u8], key: &[u8]) -> Result<Upload, 
     })
 }
 
-/// Assembles blocks in `block_list` order, using the newest staged data for
-/// each `block_id` (`Terrane.Cache.Actions.assembleBlocks`).
+/// Assembles blocks in `block_list` order, rejecting duplicate block IDs,
+/// missing blocks, or cumulative sizes exceeding `max_bytes` before allocating
+/// the assembled archive buffer.
 #[must_use]
-pub fn assemble_blocks(blocks: &[(Vec<u8>, Vec<u8>)], block_list: &[Vec<u8>]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
+pub fn assemble_blocks_bounded(
+    blocks: &[(Vec<u8>, Vec<u8>)],
+    block_list: &[Vec<u8>],
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
+    let mut resolved: Vec<&[u8]> = Vec::with_capacity(block_list.len());
+    let mut total: usize = 0;
+
     for block_id in block_list {
+        if !seen.insert(block_id.as_slice()) {
+            return None;
+        }
         let (_, data) = blocks.iter().find(|(id, _)| id == block_id)?;
+        total = total.checked_add(data.len())?;
+        if total > max_bytes {
+            return None;
+        }
+        resolved.push(data.as_slice());
+    }
+
+    let mut out = Vec::with_capacity(total);
+    for data in resolved {
         out.extend_from_slice(data);
     }
     Some(out)
 }
 
+/// Assembles blocks in `block_list` order, using the newest staged data for
+/// each unique `block_id` (`Terrane.Cache.Actions.assembleBlocks`).
+#[must_use]
+pub fn assemble_blocks(blocks: &[(Vec<u8>, Vec<u8>)], block_list: &[Vec<u8>]) -> Option<Vec<u8>> {
+    assemble_blocks_bounded(blocks, block_list, usize::MAX)
+}
+
 impl Upload {
-    /// Stages a block under `block_id` (last write wins) (`Upload.stageBlock`).
+    /// Stages a block under `block_id` in place (last write wins), replacing
+    /// any previously staged bytes for the same `block_id`.
+    pub fn stage_block_in_place(&mut self, block_id: Vec<u8>, data: Vec<u8>) {
+        self.blocks.retain(|(id, _)| id != &block_id);
+        self.blocks.insert(0, (block_id, data));
+    }
+
+    /// Stages a block under `block_id` (last write wins), replacing any prior
+    /// staged bytes for the same `block_id` (`Upload.stageBlock`).
     #[must_use]
     pub fn stage_block(mut self, block_id: Vec<u8>, data: Vec<u8>) -> Self {
-        self.blocks.insert(0, (block_id, data));
+        self.stage_block_in_place(block_id, data);
         self
     }
 
@@ -771,7 +806,7 @@ impl Upload {
     #[must_use]
     pub fn stage_all(mut self, staged: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) -> Self {
         for (block_id, data) in staged {
-            self = self.stage_block(block_id, data);
+            self.stage_block_in_place(block_id, data);
         }
         self
     }
@@ -782,22 +817,53 @@ impl Upload {
         assemble_blocks(&self.blocks, block_list)
     }
 
+    /// Assembles staged blocks in `block_list` order while enforcing
+    /// `assembled_len <= max_bytes` before allocating.
+    #[must_use]
+    pub fn assemble_bounded(&self, block_list: &[Vec<u8>], max_bytes: usize) -> Option<Vec<u8>> {
+        assemble_blocks_bounded(&self.blocks, block_list, max_bytes)
+    }
+
     /// Completes a block-staged upload (`Upload.commitBlocks`).
     #[must_use]
     pub fn commit_blocks(&self, block_list: &[Vec<u8>]) -> Option<Op> {
-        self.assemble(block_list).map(|archive| Op::Commit {
-            version: self.version.clone(),
-            key: self.key.clone(),
-            archive,
-        })
+        self.commit_blocks_bounded(block_list, usize::MAX)
+    }
+
+    /// Completes a block-staged upload while enforcing `assembled_len <= max_bytes`
+    /// before allocating.
+    #[must_use]
+    pub fn commit_blocks_bounded(&self, block_list: &[Vec<u8>], max_bytes: usize) -> Option<Op> {
+        self.assemble_bounded(block_list, max_bytes)
+            .map(|archive| Op::Commit {
+                version: self.version.clone(),
+                key: self.key.clone(),
+                archive,
+            })
     }
 
     /// Completes a block-staged upload and verifies declared byte size
     /// (`Upload.commitBlocksSized`).
     #[must_use]
     pub fn commit_blocks_sized(&self, block_list: &[Vec<u8>], size: u64) -> Option<Op> {
-        let archive = self.assemble(block_list)?;
-        if archive.len() as u64 == size {
+        self.commit_blocks_sized_bounded(block_list, size, usize::MAX)
+    }
+
+    /// Completes a block-staged upload, verifying both declared `size` and the
+    /// hard `max_bytes` cap before allocating the assembled archive.
+    #[must_use]
+    pub fn commit_blocks_sized_bounded(
+        &self,
+        block_list: &[Vec<u8>],
+        size: u64,
+        max_bytes: usize,
+    ) -> Option<Op> {
+        let declared = usize::try_from(size).ok()?;
+        if declared > max_bytes {
+            return None;
+        }
+        let archive = self.assemble_bounded(block_list, declared)?;
+        if archive.len() == declared {
             Some(Op::Commit {
                 version: self.version.clone(),
                 key: self.key.clone(),
@@ -1076,6 +1142,51 @@ mod tests {
         assert_eq!(
             lookup(&st, ver, b"linux-v3", &[b"Linux-".to_vec()]),
             Some((b"linux-v1".to_vec(), b"arch1".to_vec()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn upload_deduplicates_overwrites_and_rejects_duplicate_or_oversized_block_list()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ver = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let st = CatalogState::empty();
+        let mut upload = reserve(&st, ver, b"k1")?;
+
+        // Overwriting the same block_id must replace the prior entry rather than leaking it.
+        upload.stage_block_in_place(b"b1".to_vec(), b"old-data-12345".to_vec());
+        upload.stage_block_in_place(b"b1".to_vec(), b"new1".to_vec());
+        upload.stage_block_in_place(b"b2".to_vec(), b"part2".to_vec());
+        assert_eq!(upload.blocks.len(), 2);
+        assert_eq!(
+            upload.assemble(&[b"b1".to_vec(), b"b2".to_vec()]),
+            Some(b"new1part2".to_vec())
+        );
+
+        // Duplicate block_id in BlockList (OOM amplification vector) must be rejected.
+        assert_eq!(upload.assemble(&[b"b1".to_vec(), b"b1".to_vec()]), None);
+        assert_eq!(
+            upload.commit_blocks_sized(&[b"b1".to_vec(), b"b1".to_vec()], 8),
+            None
+        );
+
+        // Exceeding max_bytes must be rejected before allocating.
+        assert_eq!(
+            upload.assemble_bounded(&[b"b1".to_vec(), b"b2".to_vec()], 8),
+            None
+        );
+        assert_eq!(
+            upload.assemble_bounded(&[b"b1".to_vec(), b"b2".to_vec()], 9),
+            Some(b"new1part2".to_vec())
+        );
+        assert_eq!(
+            upload.commit_blocks_sized_bounded(&[b"b1".to_vec(), b"b2".to_vec()], 9, 8),
+            None
+        );
+        assert!(
+            upload
+                .commit_blocks_sized_bounded(&[b"b1".to_vec(), b"b2".to_vec()], 9, 9)
+                .is_some()
         );
         Ok(())
     }

@@ -62,6 +62,7 @@ pub(crate) struct HpackDecoder {
     dynamic: VecDeque<HeaderEntry>,
     dynamic_size: usize,
     max_dynamic_size: usize,
+    protocol_max_dynamic_size: usize,
 }
 
 impl HpackDecoder {
@@ -70,6 +71,7 @@ impl HpackDecoder {
             dynamic: VecDeque::new(),
             dynamic_size: 0,
             max_dynamic_size,
+            protocol_max_dynamic_size: max_dynamic_size,
         }
     }
 
@@ -93,8 +95,12 @@ impl HpackDecoder {
                 self.insert_dynamic(name.clone(), value.clone());
                 headers.push((name, value));
             } else if (first & 0xe0) == 0x20 {
-                // RFC 7541 section 6.3: Dynamic Table Size Update.
+                // RFC 7541 sections 4.2 & 6.3: Dynamic Table Size Update must
+                // not exceed SETTINGS_HEADER_TABLE_SIZE.
                 let new_size = decode_int(&mut input, 5)?;
+                if new_size > self.protocol_max_dynamic_size {
+                    return Err(());
+                }
                 self.max_dynamic_size = new_size;
                 self.evict_to_limit();
             } else {
@@ -653,5 +659,19 @@ mod tests {
                 (b":authority".to_vec(), b"www.example.com".to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn rejects_dynamic_table_size_update_above_protocol_limit() {
+        let mut decoder = HpackDecoder::new(DEFAULT_DYNAMIC_TABLE_SIZE);
+        // Encode dynamic table size update = 4097 (> DEFAULT_DYNAMIC_TABLE_SIZE = 4096).
+        let mut oversized = Vec::new();
+        encode_int(&mut oversized, 0x20, 5, DEFAULT_DYNAMIC_TABLE_SIZE + 1);
+        assert_eq!(decoder.decode(&oversized), Err(()));
+
+        // Exact limit 4096 is accepted.
+        let mut exact = Vec::new();
+        encode_int(&mut exact, 0x20, 5, DEFAULT_DYNAMIC_TABLE_SIZE);
+        assert_eq!(decoder.decode(&exact), Ok(Vec::new()));
     }
 }

@@ -35,8 +35,12 @@ pub struct SurfaceAuthContext<'a> {
     /// Fresh 16-byte nonce for unpredictable upload session identifiers.
     pub nonce: [u8; 16],
     /// Already-verified writer metadata reused on internal WAL retry attempts
-    /// after the original request's proof nonce was recorded.
+    /// or host-UID Unix-socket REAPI requests.
     pub preverified_writer: Option<SurfaceWriter>,
+    /// Disclosure [`Domain`] to which [`Self::preverified_writer`] is strictly
+    /// scoped (`None` allows any domain only when explicitly intended; Unix
+    /// REAPI peers and WAL retries always bind this to a concrete domain).
+    pub preverified_domain: Option<Domain>,
 }
 
 /// Outcome of a failed surface authentication or authorization check.
@@ -61,7 +65,12 @@ pub(super) fn check_auth(
     auth: &mut SurfaceAuthContext<'_>,
     writer_out: &mut Option<SurfaceWriter>,
 ) -> Result<(), AuthCheckError> {
-    if let Some(verified) = &auth.preverified_writer {
+    if let Some(verified) = &auth.preverified_writer
+        && auth
+            .preverified_domain
+            .as_ref()
+            .is_none_or(|allowed| allowed == &policy.domain)
+    {
         if !policy.enabled {
             return Err(AuthCheckError::Forbidden);
         }
@@ -171,6 +180,74 @@ pub(super) fn check_auth(
         origin_claims: token.root.claims,
     });
     Ok(())
+}
+
+/// Cryptographically pre-verifies a surface request's token, active revocation,
+/// possession proof, and authorization scope WITHOUT mutating the replay cache.
+///
+/// Used before triggering any backing-store pack-cache warmups for private
+/// REAPI domains so unauthenticated or unauthorized callers cannot observe
+/// timing/S3 side effects.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn preverify_surface_auth(
+    surface: SurfaceId,
+    policy: &SurfaceExposurePolicy,
+    verb: Verb,
+    method: &Method,
+    raw_target: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    issuers: &[Vec<u8>],
+    replay: &ReplayCache,
+    active_recalls: &RecallSet,
+    now: u64,
+) -> bool {
+    if !policy.enabled || (verb == Verb::Commit && !policy.writable) {
+        return false;
+    }
+    let Some(token_hdr) = headers.get(header::AUTHORIZATION) else {
+        return false;
+    };
+    let Ok(token) = parse_authorization_header_within_limits(token_hdr.as_bytes()) else {
+        return false;
+    };
+    let Some(proof_hdr) = headers.get("terrane-proof") else {
+        return false;
+    };
+    let Ok(proof) = Proof::parse_header(proof_hdr.as_bytes()) else {
+        return false;
+    };
+    if !replay.accepts(now, proof.timestamp, &proof.nonce) {
+        return false;
+    }
+    let envelope = Envelope::of(
+        method.as_str().as_bytes(),
+        raw_target.as_bytes(),
+        body,
+        &proof,
+    );
+    let scheme = Ed25519TokenScheme::new(&envelope);
+    if now >= token.root.expiry || !token.verified(&scheme, issuers) {
+        return false;
+    }
+    let Ok(token_id) = token.id() else {
+        return false;
+    };
+    if active_recalls.is_token_revoked(token_id) {
+        return false;
+    }
+    let ref_name = Some(
+        policy
+            .ref_path
+            .clone()
+            .unwrap_or_else(|| surface_storage_ref_path(surface)),
+    );
+    let authz_req = AuthzRequest {
+        domain: policy.domain.clone(),
+        ref_name,
+        verb,
+    };
+    authorize(&scheme, issuers, now, &token, &authz_req, &proof.signature)
 }
 
 /// Attaches `Cache-Control: private, no-store` to `resp` when `domain` is a
