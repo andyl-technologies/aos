@@ -330,6 +330,7 @@ private def runNetLinkExec (input : Json) : Except String Json := do
         ("effective_latency_ticks", Json.num link.effectiveLatencyTicks.toNat),
         ("next_seq", Json.num link.nextSeq.toNat),
         ("rng_position", Json.num link.rngPosition.toNat),
+        ("tx_free_at", Json.num link.txFreeAt.toNat),
         ("inflight_len", Json.num link.inflight.len),
         ("next_event", optJson (fun v => Json.num v.toNat) link.inflight.nextExactLocalEvent),
         ("lookahead_recompute_pending", Json.bool link.lookaheadRecomputePending)])]

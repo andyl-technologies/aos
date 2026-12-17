@@ -172,14 +172,18 @@ private def parseNetLinkEvent (j : Json) : Except String Crucible.Device.NetLink
   | "emit_frame" =>
     let dir ← parseDirection (fieldOr String j "direction" "a_to_b")
     return .emitFrame dir (nat j "emit_tick") (nat j "added_latency") (nat j "payload_id")
+      (nat j "frame_len_bytes") (nat j "jitter_ticks") (nat j "reorder_ticks")
   | "advance_to" => return .advanceTo (nat j "limit")
   | "configure_latency" =>
     return .configureLatency (nat j "floor_ticks") (nat j "base_latency_ticks")
+  | "configure_bandwidth" =>
+    return .configureBandwidth (fieldOr (List Nat) j "bandwidth_bits_per_sec" [])
   | other => .error s!"unknown net_link op '{other}'"
 
 private def runNetLink (input : Json) : Except String Json := do
   let rules : Crucible.Device.NetLink.Rules :=
-    { enforceMinLatency := fieldOr Bool input "enforce_min_latency" true }
+    { enforceMinLatency := fieldOr Bool input "enforce_min_latency" true
+      trackTxFreeAt := fieldOr Bool input "track_tx_free_at" true }
   let baseLat := fieldOr Nat input "base_latency_ticks" Crucible.Device.NetLink.minLinkLatency
   let events ← (items input "steps").mapM parseNetLinkEvent
   let m := Crucible.Device.NetLink.machineWith rules
@@ -193,7 +197,9 @@ private def runNetLink (input : Json) : Except String Json := do
        [("floor_ticks", Json.num finalState.floorTicks),
         ("base_latency_ticks", Json.num finalState.baseLatencyTicks),
         ("current_tick", Json.num finalState.currentTick),
+        ("tx_free_at", Json.num finalState.txFreeAt),
         ("inflight_len", Json.num finalState.inflight.length),
+        ("inflight_delivery_ticks", listJson (fun d => Json.num d.deliveryTick) finalState.inflight),
         ("delivered_count", Json.num finalState.deliveredCount),
         ("same_tick_loops", Json.num finalState.sameTickLoops),
         ("min_link_latency", Json.num Crucible.Device.NetLink.minLinkLatency)])]
