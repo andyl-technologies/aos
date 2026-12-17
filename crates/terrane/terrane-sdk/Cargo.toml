@@ -1,0 +1,103 @@
+[package]
+name = "terrane-sdk"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Ergonomic, capability-safe Rust SDK for Terrane stores, gateways, streaming I/O, and deterministic test support"
+
+[features]
+default = ["gateway", "serde"]
+serde = ["dep:serde"]
+gateway = [
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:rustix",
+    "dep:terrane-config",
+    "dep:terrane-pack",
+    "dep:terrane-store",
+    "terrane-store/gateway",
+    "dep:terrane-wire",
+    "dep:tokio",
+    "dep:tokio-util",
+]
+direct-fs = [
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:rustix",
+    "dep:terrane-config",
+    "dep:terrane-pack",
+    "dep:terrane-store",
+    "terrane-store/fs",
+    "dep:tokio",
+    "dep:tokio-util",
+]
+direct-s3 = [
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:rustix",
+    "dep:terrane-config",
+    "dep:terrane-pack",
+    "dep:terrane-store",
+    "terrane-store/s3",
+    "dep:tokio",
+    "dep:tokio-util",
+]
+direct-gcs = [
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:rustix",
+    "dep:terrane-config",
+    "dep:terrane-pack",
+    "dep:terrane-store",
+    "terrane-store/gcs",
+    "dep:tokio",
+    "dep:tokio-util",
+]
+direct-all = ["direct-fs", "direct-s3", "direct-gcs"]
+test-support = [
+    "dep:async-trait",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:rustix",
+    "dep:terrane-config",
+    "dep:terrane-pack",
+    "dep:terrane-store",
+    "terrane-store/memory",
+    "dep:tokio",
+    "dep:tokio-util",
+]
+full = ["gateway", "direct-all", "serde"]
+
+[dependencies]
+async-trait = { workspace = true, optional = true }
+blake3.workspace = true
+bytes = { workspace = true, optional = true }
+ed25519-dalek.workspace = true
+futures-util = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["fs", "rand"], optional = true }
+serde = { workspace = true, optional = true }
+terrane-authz.workspace = true
+terrane-catalog.workspace = true
+terrane-cbor.workspace = true
+terrane-config = { workspace = true, optional = true }
+terrane-core.workspace = true
+terrane-format.workspace = true
+terrane-pack = { path = "../terrane-pack", optional = true }
+terrane-store = { path = "../terrane-store", default-features = false, optional = true }
+terrane-wire = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

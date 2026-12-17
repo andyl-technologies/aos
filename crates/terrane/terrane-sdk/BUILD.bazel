@@ -1,0 +1,191 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "terrane-sdk",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Ergonomic, capability-safe Rust SDK for Terrane stores, gateways, streaming I/O, and deterministic test support",
+)
+
+TYPES_INTERNAL_DEPS = [
+    "//crates/terrane/terrane-authz:terrane_authz",
+    "//crates/terrane/terrane-catalog:terrane_catalog",
+    "//crates/terrane/terrane-cbor:terrane_cbor",
+    "//crates/terrane/terrane-core:terrane_core",
+    "//crates/terrane/terrane-format:terrane_format",
+]
+
+TYPES_CRATE_DEPS = [
+    "blake3",
+    "ed25519-dalek",
+    "serde",
+    "url",
+    "zeroize",
+]
+
+RUNTIME_INTERNAL_DEPS = [
+    "//crates/terrane/terrane-config:terrane_config",
+    "//crates/terrane/terrane-pack:terrane_pack",
+]
+
+RUNTIME_CRATE_DEPS = [
+    "bytes",
+    "futures-util",
+    "rustix",
+    "tokio",
+    "tokio-util",
+]
+
+rust_library(
+    name = "terrane_sdk_types",
+    crate_name = "terrane_sdk",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = ["serde"],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = TYPES_INTERNAL_DEPS + aos_crates_deps(TYPES_CRATE_DEPS),
+)
+
+rust_library(
+    name = "terrane_sdk",
+    crate_name = "terrane_sdk",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = [
+        "gateway",
+        "serde",
+    ],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = TYPES_INTERNAL_DEPS + RUNTIME_INTERNAL_DEPS + [
+        "//crates/terrane/terrane-store:terrane_store_gateway",
+        "//crates/terrane/terrane-wire:terrane_wire",
+    ] + aos_crates_deps(TYPES_CRATE_DEPS + RUNTIME_CRATE_DEPS),
+)
+
+rust_library(
+    name = "terrane_sdk_local",
+    crate_name = "terrane_sdk",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = [
+        "gateway",
+        "direct-fs",
+        "serde",
+    ],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = TYPES_INTERNAL_DEPS + RUNTIME_INTERNAL_DEPS + [
+        "//crates/terrane/terrane-store:terrane_store_local",
+        "//crates/terrane/terrane-wire:terrane_wire",
+    ] + aos_crates_deps(TYPES_CRATE_DEPS + RUNTIME_CRATE_DEPS),
+)
+
+rust_library(
+    name = "terrane_sdk_full",
+    crate_name = "terrane_sdk",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = [
+        "full",
+        "gateway",
+        "direct-all",
+        "direct-fs",
+        "direct-s3",
+        "direct-gcs",
+        "serde",
+    ],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = TYPES_INTERNAL_DEPS + RUNTIME_INTERNAL_DEPS + [
+        "//crates/terrane/terrane-store:terrane_store",
+        "//crates/terrane/terrane-wire:terrane_wire",
+    ] + aos_crates_deps(TYPES_CRATE_DEPS + RUNTIME_CRATE_DEPS),
+)
+
+rust_library(
+    name = "terrane_sdk_test_support",
+    testonly = True,
+    crate_name = "terrane_sdk",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = [
+        "full",
+        "gateway",
+        "direct-all",
+        "direct-fs",
+        "direct-s3",
+        "direct-gcs",
+        "serde",
+        "test-support",
+    ],
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = TYPES_INTERNAL_DEPS + RUNTIME_INTERNAL_DEPS + [
+        "//crates/terrane/terrane-store:terrane_store",
+        "//crates/terrane/terrane-wire:terrane_wire",
+    ] + aos_crates_deps(TYPES_CRATE_DEPS + RUNTIME_CRATE_DEPS),
+)
+
+rust_test(
+    name = "terrane_sdk_test",
+    crate = ":terrane_sdk_test_support",
+    deps = aos_crates_deps([
+        "serde_json",
+        "tempfile",
+    ]),
+)
+
+rust_test(
+    name = "sdk_public_api_test",
+    srcs = ["tests/sdk_public_api.rs"],
+    crate_features = [
+        "serde",
+        "test-support",
+    ],
+    edition = "2024",
+    deps = [
+        ":terrane_sdk_test_support",
+    ] + aos_crates_deps([
+        "serde_json",
+        "tokio",
+    ]),
+)
+
+aos_rust_clippy(
+    name = "terrane_sdk_clippy",
+    testonly = True,
+    deps = [
+        ":terrane_sdk_types",
+        ":terrane_sdk",
+        ":terrane_sdk_local",
+        ":terrane_sdk_full",
+        ":terrane_sdk_test_support",
+    ],
+)
+
+aos_rust_doc(
+    name = "terrane_sdk_doc",
+    crate = ":terrane_sdk_full",
+    rustdoc_flags = [
+        "-D",
+        "warnings",
+    ],
+)
+
+aos_rust_doc_test(
+    name = "terrane_sdk_doc_test",
+    crate = ":terrane_sdk_full",
+)
