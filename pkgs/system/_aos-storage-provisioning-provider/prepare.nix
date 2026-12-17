@@ -102,6 +102,7 @@ in {
               input = {
                 required = children.detect.outputs.need_network;
                 scope = "address-configured";
+                families = ["ipv4"];
               };
             };
             acquire = {

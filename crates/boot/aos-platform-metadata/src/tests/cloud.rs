@@ -281,7 +281,7 @@ fn native_cloud_fetchers_acquire_provider_user_data() {
     let cases: Vec<(Box<dyn PlatformFetcher>, &str, &[u8])> = vec![
         (
             Box::new(GcpFetcher),
-            "http://metadata.google.internal/computeMetadata/v1/instance/attributes/user-data",
+            "http://169.254.169.254/computeMetadata/v1/instance/attributes/user-data",
             b"{ gcp = true; }",
         ),
         (
@@ -306,7 +306,7 @@ fn native_cloud_fetchers_acquire_provider_user_data() {
         if fetcher.platform_id() == "gcp" {
             http = http.on(
                 RecordedMethod::Get,
-                "http://metadata.google.internal/computeMetadata/v1/instance/attributes/user-data-sig",
+                "http://169.254.169.254/computeMetadata/v1/instance/attributes/user-data-sig",
                 404,
                 b"",
             );
@@ -327,7 +327,7 @@ fn native_cloud_fetchers_acquire_provider_user_data() {
 
 #[test]
 fn gcp_fetcher_reads_optional_detached_user_data_sig_and_pointer_preserves_outer_sig() {
-    let base = "http://metadata.google.internal/computeMetadata/v1/instance/attributes";
+    let base = "http://169.254.169.254/computeMetadata/v1/instance/attributes";
     let http_with_sig = RecordedHttp::new()
         .on(
             RecordedMethod::Get,
@@ -410,6 +410,36 @@ fn gcp_fetcher_reads_optional_detached_user_data_sig_and_pointer_preserves_outer
     let resolved = block_on(ud_pointer.resolve(&http_pointer)).unwrap();
     assert_eq!(resolved.payload, target_body);
     assert_eq!(resolved.sig.as_deref(), Some("OUTER-GCP-SIG"));
+
+    // GcpFetcher::fetch_facts also queries link-local 169.254.169.254 without DNS.
+    let instance_base = "http://169.254.169.254/computeMetadata/v1/instance";
+    let http_facts = RecordedHttp::new()
+        .on(
+            RecordedMethod::Get,
+            &format!("{instance_base}/zone"),
+            200,
+            b"projects/123456/zones/us-central1-a",
+        )
+        .on(
+            RecordedMethod::Get,
+            &format!("{instance_base}/hostname"),
+            200,
+            b"aos-gce-node.c.proj.internal",
+        )
+        .on(
+            RecordedMethod::Get,
+            &format!("{instance_base}/id"),
+            200,
+            b"9876543210",
+        );
+    let facts = block_on(GcpFetcher.fetch_facts(&http_facts)).unwrap();
+    assert_eq!(
+        facts.hostname.as_deref(),
+        Some("aos-gce-node.c.proj.internal")
+    );
+    assert_eq!(facts.instance_id.as_deref(), Some("9876543210"));
+    assert_eq!(facts.availability_zone.as_deref(), Some("us-central1-a"));
+    assert_eq!(facts.region.as_deref(), Some("us-central1"));
 }
 
 #[test]

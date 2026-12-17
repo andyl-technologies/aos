@@ -55,20 +55,30 @@ def selector(match):
 
 
 def addressing(policy):
-    text = "DHCP=" + ("yes" if policy["dhcp"] else "no") + "\n"
+    link_local = policy.get("link_local", "ipv6")
+    require(link_local in ("no", "ipv4", "ipv6", "yes"), "invalid link-local policy")
+    has_ipv6_address = False
+    address_lines = []
     for address in policy["addresses"]:
-        ipaddress.ip_interface(address)
+        parsed = ipaddress.ip_interface(address)
+        if parsed.version == 6:
+            has_ipv6_address = True
         # networkd's IP parsers receive raw values without removing quotes.
-        text += "Address=" + value(address, quoted=False) + "\n"
+        address_lines.append("Address=" + value(address, quoted=False) + "\n")
+    if policy["dhcp"]:
+        dhcp = "ipv4" if link_local == "ipv4" and not has_ipv6_address else "yes"
+    else:
+        dhcp = "no"
+    text = "DHCP=" + dhcp + "\n" + "".join(address_lines)
     if policy.get("gateway"):
         ipaddress.ip_address(policy["gateway"])
         text += "Gateway=" + value(policy["gateway"], quoted=False) + "\n"
     for address in policy["dns"]:
         ipaddress.ip_address(address)
         text += "DNS=" + value(address, quoted=False) + "\n"
-    link_local = policy.get("link_local", "ipv6")
-    require(link_local in ("no", "ipv4", "ipv6", "yes"), "invalid link-local policy")
     text += "LinkLocalAddressing=" + link_local + "\n"
+    if link_local == "ipv4" and not has_ipv6_address:
+        text += "IPv6AcceptRA=no\n"
     dhcp_options = []
     for field, directive in (("dhcp_use_dns", "UseDNS"), ("dhcp_use_ntp", "UseNTP")):
         configured = policy.get(field)
