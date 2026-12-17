@@ -431,7 +431,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     src = aosWorkspaceVendorSource;
     name = "aos-workspace-vendor";
     sourceRoot = "source";
-    hash = "sha256-PsJnqVYj9KOZblBfW9cN4AOKZRD/+HzBXTLkk1pzH+w=";
+    hash = "sha256-+YD2yNNpdJ0sHj3aklQe0lu6/jj1UdOUMIlFtUTe4eo=";
   };
 
   # Auto-discover package recipes and their source-owner paths in a single

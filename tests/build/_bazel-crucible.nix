@@ -32,6 +32,7 @@
       "//crates/crucible/crucible-sqlite-heap:crucible_sqlite_heap_test"
       "//crates/crucible/crucible-store:crucible_store_test"
       "//crates/crucible/crucible-store-s3:crucible_store_s3_test"
+      "//crates/crucible/crucible-symbolize:crucible_symbolize_test"
       "//crates/crucible/crucible-test-support:crucible_test_support_test"
     ];
   };
