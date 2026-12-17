@@ -3560,6 +3560,7 @@ dependencies = [
  "crucible-qemu-protocol",
  "crucible-qemu-shmem",
  "crucible-store",
+ "crucible-symbolize",
  "crucible-test-support",
  "regex",
  "serde",
