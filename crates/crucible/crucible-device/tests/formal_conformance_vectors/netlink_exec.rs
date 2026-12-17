@@ -413,6 +413,7 @@ pub fn replay_netlink_exec(name: &str, input: &Value, expected: &Value) -> TestR
             "effective_latency_ticks": link.effective_latency_ticks(),
             "next_seq": snap.next_seq,
             "rng_position": link.rng_position(),
+            "tx_free_at": link.tx_free_at(),
             "inflight_len": link.inflight_len(),
             "next_event": link.next_exact_local_event(),
             "lookahead_recompute_pending": link.lookahead_recompute_pending(),

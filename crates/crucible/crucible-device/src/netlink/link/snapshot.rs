@@ -32,6 +32,8 @@ pub struct LinkSnapshot {
     pub lookahead_recompute_pending: bool,
     /// The per-device RNG stream cursor (draws consumed so far).
     pub rng_position: u64,
+    /// Per-link FIFO transmitter serialization frontier in exact virtual ticks.
+    pub tx_free_at: u64,
     /// The in-flight deliveries, in delivery order.
     pub inflight: Vec<PendingResponse>,
 }
@@ -113,6 +115,7 @@ impl LinkSnapshot {
         put_link_u32(&mut bytes, self.next_seq);
         bytes.push(u8::from(self.lookahead_recompute_pending));
         put_link_u64(&mut bytes, self.rng_position);
+        put_link_u64(&mut bytes, self.tx_free_at);
         write_link_count(&mut bytes, self.inflight.len())?;
         for pending in &self.inflight {
             put_link_u64(&mut bytes, pending.key.delivery_icount);
@@ -223,6 +226,7 @@ impl LinkSnapshot {
         let next_seq = reader.u32("next sequence")?;
         let lookahead_recompute_pending = reader.boolean("lookahead recompute")?;
         let rng_position = reader.u64("RNG position")?;
+        let tx_free_at = reader.u64("tx free at")?;
         let inflight_count = reader.count("in-flight frames")?;
         let mut inflight = link_snapshot_vector("in-flight frames", inflight_count)?;
         for _ in 0..inflight_count {
@@ -279,6 +283,7 @@ impl LinkSnapshot {
             next_seq,
             lookahead_recompute_pending,
             rng_position,
+            tx_free_at,
             inflight,
         };
         validate_link_snapshot(&snapshot)?;
@@ -289,7 +294,7 @@ impl LinkSnapshot {
     }
 }
 
-const LINK_SNAPSHOT_MAGIC: &[u8] = b"crucible.link-snapshot.v4\0";
+const LINK_SNAPSHOT_MAGIC: &[u8] = b"crucible.link-snapshot.v5\0";
 const HARD_LINK_SNAPSHOT_ENTRIES: usize = 65_536;
 const HARD_LINK_SNAPSHOT_BYTES: usize = 1 << 30;
 

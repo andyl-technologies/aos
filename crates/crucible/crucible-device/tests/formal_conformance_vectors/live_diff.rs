@@ -81,6 +81,21 @@ pub fn run_live_differential_corpus(model_bin: &Path) -> TestResult {
                 ]
             }),
         ),
+        (
+            "live_netlink_fifo_tx_free_at_large_then_small",
+            json!({
+                "op": "netlink_exec",
+                "src_node": 3,
+                "base_latency_ticks": 1000,
+                "floor_ticks": 1000,
+                "faults": {"bandwidth_bits_per_sec": [30_000_000, 10_000_000]},
+                "steps": [
+                    {"op": "emit", "emit_icount": 0, "frame_id": 1, "payload_hex": "aa".repeat(1500)},
+                    {"op": "emit", "emit_icount": 1, "frame_id": 2, "payload_hex": "bb".repeat(64)},
+                    {"op": "deliver_due", "limit": 2_000_000_000}
+                ]
+            }),
+        ),
     ];
 
     for (label, input) in &netlink_cases {

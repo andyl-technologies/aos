@@ -84,6 +84,7 @@ impl NetLink {
             next_seq: self.next_seq,
             lookahead_recompute_pending: self.lookahead_recompute_pending,
             rng_position: self.rng_position,
+            tx_free_at: self.tx_free_at,
             inflight: self.inflight.entries().to_vec(),
         }
     }
@@ -124,6 +125,7 @@ impl NetLink {
             next_seq: snapshot.next_seq,
             lookahead_recompute_pending: snapshot.lookahead_recompute_pending,
             rng_position: snapshot.rng_position,
+            tx_free_at: snapshot.tx_free_at,
         })
     }
 }

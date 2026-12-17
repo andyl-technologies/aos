@@ -16,10 +16,12 @@
 //!
 //! ```text
 //! resolve(frame, t_emit_tick, draws):
-//!   delivery_tick  = t_emit_tick + effective_latency_ticks        // base, clamped to floor
-//!   delivery_tick += serialization_delay_ticks(len, bandwidth)  // bandwidth (exact ticks, no float)
-//!   delivery_tick += draw(jitter)  % (jitter_window_ticks + 1)  // jitter   (seeded, shift later)
-//!   delivery_tick += draw(reorder) % (reorder_window_ticks + 1) // reorder  (seeded, shift later)
+//!   tx_start       = max(tx_free_at, t_emit_tick)
+//!   tx_end         = tx_start + serialization_delay_ticks(len, min(bandwidths))
+//!   tx_free_at     = tx_end                                      // per-link FIFO serializer
+//!   delivery_tick  = tx_end + effective_latency_ticks            // base, clamped to floor
+//!   delivery_tick += draw(jitter)  % (jitter_window_ticks + 1)   // jitter   (seeded, shift later)
+//!   delivery_tick += draw(reorder) % (reorder_window_ticks + 1)  // reorder  (seeded, shift later)
 //!   if loss      and any draw(loss)  < loss_num/loss_den    : DROP (no delivery)
 //!   if duplicate and draw(dup)       < dup_num/dup_den      : emit a 2nd copy at
 //!                                                             delivery_tick + duplicate_gap_ticks
@@ -108,9 +110,11 @@ pub struct LinkFaults {
 
     /// Active serialization-rate caps in bits per virtual second.
     ///
-    /// Each nonzero cap contributes its own integer serialization delay, and the
-    /// delays are summed. This keeps model-level `bits_per_second` limits exact
-    /// even when they are not divisible by eight.
+    /// When multiple caps are active simultaneously, the link bottlenecks on
+    /// the minimum active rate (`min(bandwidth_bits_per_sec)`) rather than
+    /// summing separate serialization delays. This keeps model-level
+    /// `bits_per_second` limits exact even when they are not divisible by
+    /// eight.
     pub bandwidth_bits_per_sec: Vec<u64>,
 
     /// The probability a frame is dropped (lost) entirely.
@@ -159,18 +163,26 @@ impl LinkFaults {
         self.added_latency_ticks != 0
     }
 
-    /// Returns the total serialization delay from every active bandwidth cap.
+    /// Returns the bottleneck active bandwidth cap in bits per virtual second.
     ///
-    /// Every active exact bit-rate cap contributes independently. Overlapping
-    /// bandwidth faults therefore add their delays rather than replacing each
-    /// other.
+    /// Multiple simultaneous bandwidth limits compose by minimum rate
+    /// (`min(bandwidth_bits_per_sec)`). Returns `None` when no bandwidth limit
+    /// is active.
+    #[must_use]
+    pub fn effective_bandwidth_bits_per_sec(&self) -> Option<u64> {
+        self.bandwidth_bits_per_sec.iter().copied().min()
+    }
+
+    /// Returns the serialization delay at the bottleneck active bandwidth cap.
+    ///
+    /// Multiple active bandwidth limits bottleneck on the minimum active rate
+    /// rather than summing separate serialization delays. Returns `0` when no
+    /// bandwidth limit is active.
     #[must_use]
     pub fn serialization_delay_ticks(&self, len_bytes: u64) -> u64 {
-        self.bandwidth_bits_per_sec
-            .iter()
-            .copied()
-            .fold(0, |total, bits_per_sec| {
-                total.saturating_add(serialization_delay_bits_per_sec(len_bytes, bits_per_sec))
+        self.effective_bandwidth_bits_per_sec()
+            .map_or(0, |bits_per_sec| {
+                serialization_delay_bits_per_sec(len_bytes, bits_per_sec)
             })
     }
 
@@ -321,16 +333,24 @@ mod tests {
     }
 
     #[test]
-    fn bandwidth_delays_sum_across_exact_bit_caps() {
+    fn bandwidth_bottlenecks_on_minimum_active_rate() {
         let mut faults = LinkFaults::none();
         faults.bandwidth_bits_per_sec = vec![
-            8_000,  // 100 bytes => 100_000_000 ns
             16_000, // 100 bytes => 50_000_000 ns
+            8_000,  // 100 bytes => 100_000_000 ns (bottleneck)
         ];
 
+        assert_eq!(faults.effective_bandwidth_bits_per_sec(), Some(8_000));
         assert_eq!(
             faults.serialization_delay_ticks(100),
-            150_000_000 * crucible_qemu_shmem::TICKS_PER_NS
+            100_000_000 * crucible_qemu_shmem::TICKS_PER_NS
+        );
+
+        faults.bandwidth_bits_per_sec.reverse();
+        assert_eq!(faults.effective_bandwidth_bits_per_sec(), Some(8_000));
+        assert_eq!(
+            faults.serialization_delay_ticks(100),
+            100_000_000 * crucible_qemu_shmem::TICKS_PER_NS
         );
     }
 }
