@@ -204,11 +204,11 @@ impl UserData {
                 // This also gives GCP the legacy size-cap pointer AWS already
                 // accepts, with the same integrity and authorization semantics.
                 if let Ok(pointer) = serde_json::from_slice::<PointerDoc>(&payload) {
-                    return resolve_pointer(pointer, http).await;
+                    return resolve_pointer(pointer, sig, http).await;
                 }
                 Ok(ResolvedUserData { payload, sig })
             }
-            Self::Pointer(p) => resolve_pointer(p, http).await,
+            Self::Pointer(p) => resolve_pointer(p, None, http).await,
         }
     }
 }
@@ -237,7 +237,11 @@ fn validate_lowercase_sha256(value: &str) -> Result<()> {
     Ok(())
 }
 
-async fn resolve_pointer(pointer: PointerDoc, http: &dyn MetadataHttp) -> Result<ResolvedUserData> {
+async fn resolve_pointer(
+    pointer: PointerDoc,
+    outer_sig: Option<String>,
+    http: &dyn MetadataHttp,
+) -> Result<ResolvedUserData> {
     validate_bundle_url(&pointer.host_nix_url)?;
     validate_lowercase_sha256(&pointer.sha256)?;
     if let Some(sig_url) = pointer.sig_url.as_deref() {
@@ -270,7 +274,7 @@ async fn resolve_pointer(pointer: PointerDoc, http: &dyn MetadataHttp) -> Result
                 .into_ok_string()
                 .context("signature pointer returned no UTF-8 body")?,
         ),
-        None => None,
+        None => outer_sig,
     };
     Ok(ResolvedUserData { payload, sig })
 }

@@ -612,6 +612,18 @@ in {
         description = "Maximum validated HTTP redirect hops followed per upstream URL attempt.";
       };
 
+      deniedCidrs = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Additional IPv4 CIDRs unconditionally denied for every outbound proxy request.";
+      };
+
+      deniedHostSuffixes = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [".internal" ".run.app" ".googleapis.com"];
+        description = "DNS hostname suffixes denied for guest-supplied CONNECT and arbitrary URL fetches (host-pinned mirrors remain exempt).";
+      };
+
       extraCaBundle = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;

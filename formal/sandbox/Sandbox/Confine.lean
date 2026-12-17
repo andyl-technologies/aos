@@ -124,8 +124,14 @@ def deniedSyscalls : List Text :=
 
 /-- Additional system calls denied for direct-PID-1 ephemeral build workers. -/
 def ephemeralExtraDeniedSyscalls : List Text :=
-  [t!"unshare", t!"setns", t!"bpf", t!"perf_event_open", t!"ptrace", t!"mount", t!"fsopen",
-   t!"fsmount", t!"move_mount", t!"open_tree"]
+  [t!"unshare", t!"setns", t!"clone3", t!"bpf", t!"perf_event_open", t!"ptrace", t!"mount",
+   t!"fsopen", t!"fsmount", t!"move_mount", t!"open_tree"]
+
+/-- Linux `clone(2)` namespace-creation flags denied in ephemeral build workers
+(`CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER |
+CLONE_NEWPID | CLONE_NEWNET`). -/
+def ephemeralBlockedCloneFlags : Nat :=
+  0x7e020000
 
 /-- System calls removed from nspawn's allow list for ephemeral workers. -/
 def ephemeralDeniedSyscalls : List Text :=
@@ -164,11 +170,23 @@ inductive InitRule where
   | netfilterSocket
   /-- `ioctl(_, TIOCSTI, _)`: injecting input into a terminal. -/
   | terminalInject
+  /-- `clone3` (unconditionally `ENOSYS`) and `clone(flags, ...)` with any
+  `CLONE_NEW*` namespace-creation bit set (`EPERM`) in ephemeral workers. -/
+  | cloneNamespace
   deriving Repr, DecidableEq
 
-/-- The filter PID 1 installs, in order. -/
+/-- The filter PID 1 installs in standard (`systemd`) mode, in order. -/
 def initRules : List InitRule :=
   [.foreignAbi, .netfilterSocket, .terminalInject]
+
+/-- The filter PID 1 installs in ephemeral build workers (`InitMode.ephemeral`). -/
+def ephemeralInitRules : List InitRule :=
+  initRules ++ [.cloneNamespace]
+
+/-- PID 1 seccomp rules for the given `InitMode`. -/
+def initRulesFor : Spec.InitMode → List InitRule
+  | .systemd => initRules
+  | .ephemeral => ephemeralInitRules
 
 /-- The device nodes in a sandbox's `/dev`, made by nspawn. No other device
 node can be created (`CAP_MKNOD` is dropped) or opened (the unit's device
@@ -246,15 +264,20 @@ theorem profile_lists_nodup :
     deniedSyscalls.Nodup ∧ families.Nodup ∧ initRules.Nodup ∧ devices.Nodup ∧
       keptCaps.Nodup ∧ droppedCaps.Nodup ∧
       ephemeralDeniedSyscalls.Nodup ∧ ephemeralFamilies.Nodup ∧
-      ephemeralKeptCaps.Nodup ∧ ephemeralDroppedCaps.Nodup := by decide
+      ephemeralKeptCaps.Nodup ∧ ephemeralDroppedCaps.Nodup ∧
+      ephemeralInitRules.Nodup := by decide
 
 /-- Ephemeral confinement strictly tightens systemd confinement: every standard
-dropped cap and denied syscall remains blocked, and `AF_NETLINK` is removed. -/
+dropped cap, denied syscall, and PID 1 seccomp rule remains enforced, `clone3`
+and `clone` namespace flags are blocked, and `AF_NETLINK` is removed. -/
 theorem ephemeral_hardening_tighter :
     (∀ cap ∈ droppedCaps, cap ∈ ephemeralDroppedCaps) ∧
       (∀ sc ∈ deniedSyscalls, sc ∈ ephemeralDeniedSyscalls) ∧
+      t!"clone3" ∈ ephemeralDeniedSyscalls ∧
       (∀ fam ∈ ephemeralFamilies, fam ∈ families) ∧
-      t!"AF_NETLINK" ∉ ephemeralFamilies := by decide
+      t!"AF_NETLINK" ∉ ephemeralFamilies ∧
+      (∀ rule ∈ initRules, rule ∈ ephemeralInitRules) ∧
+      .cloneNamespace ∈ ephemeralInitRules := by decide
 
 /-- The host sysctl profile disables legacy `TIOCSTI` injection and
 unprivileged eBPF, and restricts `dmesg` and kernel pointer exposure. -/

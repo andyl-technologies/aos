@@ -825,22 +825,105 @@ pub fn build_nspawn_argv_with_options(
             PathBuf::from(sandbox_dir(host.id)).join("work")
         };
 
-        let mut extra_binds = Vec::with_capacity(1 + ephemeral_output_binds.len());
+        let store_work_bind = format!(
+            "--bind={}:/nix/store",
+            work_root.join(".aos-store").display()
+        );
+        let input_source_dir = scoped_nix_parent.map_or_else(
+            || PathBuf::from(aos_sandbox_core::layout::Runtime::Store.path(host.id)),
+            |nix_parent| nix_parent.join("store"),
+        );
+
+        // Replace the read-only `/nix/store` (or scoped `/nix`) bind with the
+        // worker's writable `<work>/.aos-store:/nix/store` so declared `$out`
+        // paths do not pre-exist before the builder creates them (whether as a
+        // regular file, symlink, or directory).
+        let old_store_ro = format!(
+            "--bind-ro={}:/nix/store",
+            aos_sandbox_core::layout::Runtime::Store.path(host.id)
+        );
+        let old_nix_ro =
+            scoped_nix_parent.map(|nix_parent| format!("--bind-ro={}:/nix", nix_parent.display()));
+        let mut store_bind_idx: Option<usize> = None;
+        for (idx, arg) in full_argv.iter_mut().enumerate() {
+            if arg == "--" {
+                break;
+            }
+            if *arg == old_store_ro || old_nix_ro.as_deref() == Some(arg.as_str()) {
+                *arg = store_work_bind.clone();
+                store_bind_idx = Some(idx);
+                break;
+            }
+        }
+
+        let output_bases: std::collections::BTreeSet<&str> = ephemeral_output_binds
+            .iter()
+            .filter_map(|b| b.store_path.strip_prefix("/nix/store/"))
+            .collect();
+        let init_base = Path::new(&host.init).file_name().and_then(|s| s.to_str());
+
+        let mut input_entries: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        if let Ok(entries) = fs::read_dir(&input_source_dir) {
+            for entry in entries.flatten() {
+                let name_os = entry.file_name();
+                let Some(name_str) = name_os.to_str() else {
+                    continue;
+                };
+                if name_str.starts_with('.')
+                    || output_bases.contains(name_str)
+                    || init_base == Some(name_str)
+                {
+                    continue;
+                }
+                if fs::symlink_metadata(entry.path())
+                    .ok()
+                    .is_some_and(|m| m.file_type().is_symlink())
+                {
+                    continue;
+                }
+                input_entries.insert(name_str.to_string());
+            }
+        }
+        for root in &spec.roots {
+            if let Some(base) = root.strip_prefix("/nix/store/")
+                && !base.is_empty()
+                && !base.contains('/')
+                && !base.starts_with('.')
+                && !output_bases.contains(base)
+                && init_base != Some(base)
+            {
+                let src = input_source_dir.join(base);
+                let is_symlink = fs::symlink_metadata(&src)
+                    .ok()
+                    .is_some_and(|m| m.file_type().is_symlink());
+                if !is_symlink {
+                    input_entries.insert(base.to_string());
+                }
+            }
+        }
+
+        let mut extra_binds = Vec::with_capacity(2 + input_entries.len());
+        if store_bind_idx.is_none() {
+            extra_binds.push(store_work_bind);
+        }
         extra_binds.push(format!(
             "--bind={}:/build",
             work_root.join(".aos-build").display()
         ));
-        for bind in ephemeral_output_binds {
+        for entry in input_entries {
             extra_binds.push(format!(
-                "--bind={}:{}",
-                work_root.join(".aos-out").join(&bind.name).display(),
-                bind.store_path
+                "--bind-ro={}:/nix/store/{entry}",
+                input_source_dir.join(&entry).display()
             ));
         }
 
-        if let Some(sep_idx) = full_argv.iter().position(|arg| arg == "--") {
+        let insert_at = store_bind_idx
+            .map(|idx| idx + 1)
+            .or_else(|| full_argv.iter().position(|arg| arg == "--"));
+        if let Some(pos) = insert_at {
             for (offset, bind_arg) in extra_binds.into_iter().enumerate() {
-                full_argv.insert(sep_idx + offset, bind_arg);
+                full_argv.insert(pos + offset, bind_arg);
             }
         } else {
             full_argv.extend(extra_binds);
@@ -996,7 +1079,7 @@ mod tests {
             version: 1,
             name: "wrk".to_string(),
             base: "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-base".to_string(),
-            roots: Vec::new(),
+            roots: vec!["/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-input-dep".to_string()],
             attachments: Vec::new(),
             caches: Vec::new(),
             secrets: Vec::new(),
@@ -1039,12 +1122,19 @@ mod tests {
             false,
         );
         assert!(!denied_kvm.contains(&"--bind=/dev/kvm".to_string()));
+        assert!(
+            denied_kvm
+                .iter()
+                .any(|a| a.ends_with("/.aos-store:/nix/store"))
+        );
         assert!(denied_kvm.iter().any(|a| a.ends_with("/.aos-build:/build")));
         assert!(denied_kvm.iter().any(|a| {
-            a.ends_with("/.aos-out/out:/nix/store/cccccccccccccccccccccccccccccccc-hello")
+            a == "--bind-ro=/run/aos-sandbox/11/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-input-dep:/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-input-dep"
         }));
-        assert!(denied_kvm.iter().any(|a| {
-            a.ends_with("/.aos-out/dev:/nix/store/dddddddddddddddddddddddddddddddd-hello-dev")
+        // Declared `$out` paths must NOT be pre-bound as mountpoints.
+        assert!(!denied_kvm.iter().any(|a| {
+            a.contains("cccccccccccccccccccccccccccccccc-hello")
+                || a.contains("dddddddddddddddddddddddddddddddd-hello-dev")
         }));
 
         // Host policy allows KVM -> `--bind=/dev/kvm` retained.

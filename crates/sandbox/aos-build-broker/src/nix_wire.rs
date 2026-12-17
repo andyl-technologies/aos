@@ -24,17 +24,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{Read as _, Seek as _, SeekFrom};
+use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use aos_net_proxy::{FetchHashAlg, FetchMode, FetchProxyClient, FetchRequestContext};
+use aos_net_proxy::{
+    DnsResolver, EgressClass, FetchHashAlg, FetchMode, FetchProxyClient, FetchRequestContext,
+    HttpClient, HyperPinnedHttpClient, PinnedHttpRequest, TokioDnsResolver, parse_target_url,
+};
 use aos_sandbox_core::net_proxy::offline_network;
 use aos_sandbox_core::spec::{Network, Spec, valid_store_path};
 use sha2::{Digest as _, Sha256, Sha512};
 use terrane_nar::{Lit, base32};
+use terrane_pack::{HardenedZstdCodec, ZstdCodec as _};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::UnixListener;
@@ -46,8 +52,8 @@ use crate::drv::{
     try_plan_ephemeral_build_spec_attenuated, valid_output_name,
 };
 use crate::promote::{
-    DEFAULT_MAX_PROMOTE_BYTES, parse_expected_digest, scan_output_tree_under_anchor,
-    serialize_canonical_nar,
+    DEFAULT_MAX_PROMOTE_BYTES, DEFAULT_MAX_PROMOTE_ENTRIES, parse_expected_digest,
+    scan_output_tree_under_anchor, serialize_canonical_nar, validate_lit_tree,
 };
 use crate::scope::{
     BoundedMap, BuildScope, ScopeError, ScopedPathInfo, SessionStoreEntry, UidRange, domain_join,
@@ -334,12 +340,38 @@ pub fn make_text_store_path(name: &str, text: &[u8], refs: &[String]) -> String 
     make_nix_store_path(&prefix, &text_sha, name)
 }
 
+/// Computes the deterministic `AddToStore` recursive source store path for `name`,
+/// uncompressed `nar_bytes`, and sorted/deduplicated `refs`.
+#[must_use]
+pub fn make_source_store_path_with_refs(name: &str, nar_bytes: &[u8], refs: &[String]) -> String {
+    let nar_sha = hex::encode(Sha256::digest(nar_bytes));
+    let mut sorted_refs: Vec<&str> = refs.iter().map(String::as_str).collect();
+    sorted_refs.sort_unstable();
+    sorted_refs.dedup();
+    let prefix = if sorted_refs.is_empty() {
+        "source".to_string()
+    } else {
+        format!("source:{}", sorted_refs.join(":"))
+    };
+    make_nix_store_path(&prefix, &nar_sha, name)
+}
+
 /// Computes the deterministic `AddToStore` source store path for `name` and
-/// uncompressed `nar_bytes`.
+/// uncompressed `nar_bytes` with no references.
 #[must_use]
 pub fn make_source_store_path(name: &str, nar_bytes: &[u8]) -> String {
-    let nar_sha = hex::encode(Sha256::digest(nar_bytes));
-    make_nix_store_path("source", &nar_sha, name)
+    make_source_store_path_with_refs(name, nar_bytes, &[])
+}
+
+/// Computes the deterministic `AddToStore` flat fixed-output (`fixed:sha256`)
+/// store path matching Nix's two-step `makeFixedOutputPath`:
+/// `inner = sha256("fixed:out:sha256:<hex>:")` followed by
+/// `makeStorePath("output:out", hex(inner), name)`.
+#[must_use]
+pub fn make_fixed_flat_store_path(name: &str, flat_bytes: &[u8]) -> String {
+    let flat_hex = hex::encode(Sha256::digest(flat_bytes));
+    let inner: [u8; 32] = Sha256::digest(format!("fixed:out:sha256:{flat_hex}:").as_bytes()).into();
+    make_nix_store_path("output:out", &hex::encode(inner), name)
 }
 
 /// Computes Nix's deterministic fixed-output derivation (FOD) store path from
@@ -1014,14 +1046,33 @@ pub struct SubstitutablePathInfo {
     pub nar_size: u64,
 }
 
+/// Verified store path payload fetched from a binary-cache substituter.
+#[derive(Debug, Clone)]
+pub struct FetchedSubstitution {
+    /// Parsed `.narinfo` metadata for this store path.
+    pub info: SubstitutablePathInfo,
+    /// Verified canonical NAR tree.
+    pub tree: Lit,
+    /// Verified SHA-256 digest of the canonical uncompressed NAR bytes.
+    pub nar_hash_sha256: [u8; 32],
+    /// BLAKE3 digest of the canonical uncompressed NAR bytes.
+    pub content_digest: [u8; 32],
+    /// Uncompressed NAR byte length.
+    pub nar_size: u64,
+}
+
 /// Boxed future returned by [`SubstituterClient::query_substitutable_infos`].
 pub type SubstituterQueryFuture<'a> = Pin<
     Box<dyn Future<Output = Result<BTreeMap<String, SubstitutablePathInfo>, String>> + Send + 'a>,
 >;
 
-/// Pluggable remote substituter metadata client queried by
-/// `QuerySubstitutablePaths` (32) and `QuerySubstitutablePathInfos` (30) when
-/// `scope.allow_on_demand_substitute` is `true`.
+/// Boxed future returned by [`SubstituterClient::fetch_nar`].
+pub type SubstituterFetchFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<FetchedSubstitution>, String>> + Send + 'a>>;
+
+/// Pluggable remote substituter client queried by `QuerySubstitutablePaths`
+/// (32), `QuerySubstitutablePathInfos` (30), `QueryMissing` (40), `EnsurePath`
+/// (10), and `BuildPaths` (9) when `scope.allow_on_demand_substitute` is `true`.
 pub trait SubstituterClient: Send + Sync {
     /// Queries remote substituters for metadata on `paths` within `domain`.
     fn query_substitutable_infos<'a>(
@@ -1029,40 +1080,207 @@ pub trait SubstituterClient: Send + Sync {
         domain: &'a str,
         paths: &'a [String],
     ) -> SubstituterQueryFuture<'a>;
+
+    /// Fetches, verifies, and parses the canonical NAR for `store_path` within
+    /// `domain`, enforcing `max_bytes` on both compressed and uncompressed sizes.
+    fn fetch_nar<'a>(
+        &'a self,
+        _domain: &'a str,
+        _store_path: &'a str,
+        _max_bytes: u64,
+    ) -> SubstituterFetchFuture<'a> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
-/// File-backed binary cache substituter reading `<dir>/<hash>.narinfo` files
-/// from configured `file://` substituter URLs.
-#[derive(Debug, Clone)]
+/// Maximum size accepted for a single `.narinfo` metadata document (`64 KiB`).
+const MAX_NARINFO_BYTES: u64 = 64 * 1024;
+/// TCP/TLS connect timeout for HTTP(S) binary-cache requests.
+const SUBSTITUTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// HTTP response header timeout for HTTP(S) binary-cache requests.
+const SUBSTITUTER_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per-chunk body read timeout for HTTP(S) binary-cache requests.
+const SUBSTITUTER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Binary-cache substituter supporting local `file://` directories as well as
+/// remote `http://` and `https://` Nix binary caches (`<hash>.narinfo` + NAR
+/// fetch, hash verification, and `none`/`zstd` decompression).
+#[derive(Clone)]
 pub struct FileBinaryCacheSubstituter {
     /// Local binary-cache root directories parsed from `--substituter-url file://...`.
     pub cache_dirs: Vec<PathBuf>,
+    /// Remote HTTP(S) binary-cache base URLs (without trailing `/`).
+    pub http_caches: Vec<String>,
+    http_client: Option<Arc<dyn HttpClient>>,
+    dns: Arc<dyn DnsResolver>,
+}
+
+impl std::fmt::Debug for FileBinaryCacheSubstituter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileBinaryCacheSubstituter")
+            .field("cache_dirs", &self.cache_dirs)
+            .field("http_caches", &self.http_caches)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FileBinaryCacheSubstituter {
     /// Constructs a [`FileBinaryCacheSubstituter`] from configured substituter
-    /// URLs, retaining `file://` paths and absolute directory paths.
+    /// URLs, retaining `file://` directories, absolute paths, and validated
+    /// `http://`/`https://` binary-cache base URLs.
     #[must_use]
     pub fn from_urls(urls: &[String]) -> Self {
         let mut cache_dirs = Vec::new();
+        let mut http_caches = Vec::new();
         for url in urls {
-            if let Some(path) = url.strip_prefix("file://") {
+            let trimmed = url.trim().trim_end_matches('/');
+            if let Some(path) = trimmed.strip_prefix("file://") {
                 cache_dirs.push(PathBuf::from(path));
-            } else if url.starts_with('/') {
-                cache_dirs.push(PathBuf::from(url));
+            } else if trimmed.starts_with('/') {
+                cache_dirs.push(PathBuf::from(trimmed));
+            } else if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                && parse_target_url(trimmed, true, 4096).is_ok()
+            {
+                http_caches.push(trimmed.to_string());
             }
         }
-        Self { cache_dirs }
+        let http_client = if http_caches.is_empty() {
+            None
+        } else {
+            HyperPinnedHttpClient::with_defaults()
+                .ok()
+                .map(|c| Arc::new(c) as Arc<dyn HttpClient>)
+        };
+        Self {
+            cache_dirs,
+            http_caches,
+            http_client,
+            dns: Arc::new(TokioDnsResolver),
+        }
+    }
+
+    /// Overrides the HTTP client and DNS resolver used for `http://`/`https://`
+    /// binary-cache requests (primarily for deterministic unit testing).
+    #[must_use]
+    pub fn with_http_transport(
+        mut self,
+        client: Arc<dyn HttpClient>,
+        dns: Arc<dyn DnsResolver>,
+    ) -> Self {
+        self.http_client = Some(client);
+        self.dns = dns;
+        self
+    }
+
+    async fn http_get_bounded(&self, url: &str, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+        let Some(client) = &self.http_client else {
+            return Err("HTTP binary-cache client not initialized".to_string());
+        };
+        let target = parse_target_url(url, true, 4096)
+            .map_err(|e| format!("invalid cache URL `{url}`: {e}"))?;
+        let pinned_addr = if let Some(lit) = target.literal_ip {
+            SocketAddr::new(lit, target.port)
+        } else {
+            let addrs = self
+                .dns
+                .resolve(&target.host, target.port)
+                .await
+                .map_err(|e| format!("resolve cache host `{}`: {e}", target.host))?;
+            addrs
+                .into_iter()
+                .next()
+                .ok_or_else(|| format!("no DNS addresses for cache host `{}`", target.host))?
+        };
+        let req = PinnedHttpRequest {
+            method: "GET".to_string(),
+            url: target.url,
+            scheme: target.scheme,
+            host_header: target.host,
+            pinned_addr,
+            egress_class: EgressClass::Mirror {
+                origin: target.origin,
+            },
+            extra_headers: Vec::new(),
+            connect_timeout: SUBSTITUTER_CONNECT_TIMEOUT,
+            header_timeout: SUBSTITUTER_HEADER_TIMEOUT,
+            read_timeout: SUBSTITUTER_READ_TIMEOUT,
+            max_bytes,
+        };
+        let mut resp = client
+            .send(req)
+            .await
+            .map_err(|e| format!("HTTP GET `{url}`: {e}"))?;
+        if resp.status == 404 {
+            return Ok(None);
+        }
+        if resp.status != 200 {
+            return Err(format!("HTTP GET `{url}` returned status {}", resp.status));
+        }
+        if let Some(cl) = resp.content_length
+            && cl > max_bytes
+        {
+            return Err(format!(
+                "binary cache response `{url}` declared size {cl} exceeds limit {max_bytes}"
+            ));
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk_res) = resp.body.next_chunk().await {
+            let chunk = chunk_res.map_err(|e| format!("read body from `{url}`: {e}"))?;
+            let next_len = (buf.len() as u64).saturating_add(chunk.len() as u64);
+            if next_len > max_bytes {
+                return Err(format!(
+                    "binary cache response `{url}` exceeded size limit {max_bytes}"
+                ));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(Some(buf))
     }
 }
 
-/// Parses a Nix `.narinfo` document into a [`SubstitutablePathInfo`].
-#[must_use]
-pub fn parse_narinfo(text: &str) -> Option<SubstitutablePathInfo> {
+#[derive(Debug, Clone)]
+struct ParsedNarinfo {
+    info: SubstitutablePathInfo,
+    url: String,
+    compression: String,
+    file_hash: Option<[u8; 32]>,
+    file_size: Option<u64>,
+    nar_hash: Option<[u8; 32]>,
+}
+
+fn parse_narinfo_sha256(val: &str) -> Option<[u8; 32]> {
+    let raw = val.strip_prefix("sha256:").unwrap_or(val);
+    parse_expected_digest("sha256", raw).ok()
+}
+
+fn validate_nar_relative_url(rel: &str) -> Result<&str, String> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains("://")
+        || rel.contains('\\')
+        || rel.contains('?')
+        || rel.contains('#')
+        || rel.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!("invalid relative NAR URL `{rel}` in .narinfo"));
+    }
+    for segment in rel.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(format!("unsafe path segment in .narinfo NAR URL `{rel}`"));
+        }
+    }
+    Ok(rel)
+}
+
+fn parse_narinfo_full(text: &str) -> Option<ParsedNarinfo> {
     let mut store_path = String::new();
     let mut deriver = String::new();
     let mut references = Vec::new();
-    let mut download_size = 0u64;
+    let mut url = String::new();
+    let mut compression = "none".to_string();
+    let mut file_hash = None;
+    let mut file_size = None;
+    let mut nar_hash = None;
     let mut nar_size = 0u64;
 
     for line in text.lines() {
@@ -1073,8 +1291,18 @@ pub fn parse_narinfo(text: &str) -> Option<SubstitutablePathInfo> {
         let val = v.trim();
         match key {
             "StorePath" => store_path = val.to_string(),
-            "Deriver" => {
+            "URL" => url = val.to_string(),
+            "Compression" => {
                 if !val.is_empty() {
+                    compression = val.to_ascii_lowercase();
+                }
+            }
+            "FileHash" => file_hash = parse_narinfo_sha256(val),
+            "FileSize" => file_size = val.parse().ok(),
+            "NarHash" => nar_hash = parse_narinfo_sha256(val),
+            "NarSize" => nar_size = val.parse().unwrap_or(0),
+            "Deriver" => {
+                if !val.is_empty() && val != "unknown-deriver" {
                     deriver = if val.starts_with("/nix/store/") {
                         val.to_string()
                     } else {
@@ -1095,25 +1323,144 @@ pub fn parse_narinfo(text: &str) -> Option<SubstitutablePathInfo> {
                     })
                     .collect();
             }
-            "FileSize" => download_size = val.parse().unwrap_or(0),
-            "NarSize" => nar_size = val.parse().unwrap_or(0),
             _ => {}
         }
     }
 
-    if !valid_store_path(&store_path) {
+    if !valid_store_path(&store_path) || !references.iter().all(|r| valid_store_path(r)) {
         return None;
     }
-    if download_size == 0 {
-        download_size = nar_size;
+    let download_size = file_size.filter(|&s| s > 0).unwrap_or(nar_size);
+    Some(ParsedNarinfo {
+        info: SubstitutablePathInfo {
+            store_path,
+            deriver,
+            references,
+            download_size,
+            nar_size,
+        },
+        url,
+        compression,
+        file_hash,
+        file_size,
+        nar_hash,
+    })
+}
+
+fn verify_and_decode_substituted_nar(
+    parsed: ParsedNarinfo,
+    raw_bytes: &[u8],
+    max_bytes: u64,
+) -> Result<FetchedSubstitution, String> {
+    if let Some(expected_file_size) = parsed.file_size
+        && raw_bytes.len() as u64 != expected_file_size
+    {
+        return Err(format!(
+            "substituted NAR FileSize mismatch for `{}`: expected {expected_file_size}, got {}",
+            parsed.info.store_path,
+            raw_bytes.len()
+        ));
     }
-    Some(SubstitutablePathInfo {
-        store_path,
-        deriver,
-        references,
-        download_size,
+    if let Some(expected_file_hash) = parsed.file_hash {
+        let actual_file_hash: [u8; 32] = Sha256::digest(raw_bytes).into();
+        if actual_file_hash != expected_file_hash {
+            return Err(format!(
+                "substituted NAR FileHash mismatch for `{}`",
+                parsed.info.store_path
+            ));
+        }
+    }
+
+    let expected_nar_hash = parsed.nar_hash.ok_or_else(|| {
+        format!(
+            ".narinfo for `{}` missing valid sha256 NarHash",
+            parsed.info.store_path
+        )
+    })?;
+
+    let max_usize = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let nar_bytes: Vec<u8> = match parsed.compression.as_str() {
+        "none" | "" => {
+            if raw_bytes.len() as u64 > max_bytes {
+                return Err(format!(
+                    "uncompressed NAR for `{}` exceeds limit {max_bytes}",
+                    parsed.info.store_path
+                ));
+            }
+            raw_bytes.to_vec()
+        }
+        "zstd" => HardenedZstdCodec::default()
+            .decompress_bounded(raw_bytes, max_usize)
+            .map_err(|e| format!("decompress zstd NAR for `{}`: {e}", parsed.info.store_path))?,
+        other => {
+            return Err(format!(
+                "unsupported binary-cache NAR compression `{other}` for `{}` (supported: none, zstd)",
+                parsed.info.store_path
+            ));
+        }
+    };
+
+    if parsed.info.nar_size > 0 && nar_bytes.len() as u64 != parsed.info.nar_size {
+        return Err(format!(
+            "substituted NarSize mismatch for `{}`: expected {}, got {}",
+            parsed.info.store_path,
+            parsed.info.nar_size,
+            nar_bytes.len()
+        ));
+    }
+
+    let actual_nar_hash: [u8; 32] = Sha256::digest(&nar_bytes).into();
+    if actual_nar_hash != expected_nar_hash {
+        return Err(format!(
+            "substituted NarHash mismatch for `{}`: expected {}, got {}",
+            parsed.info.store_path,
+            hex::encode(expected_nar_hash),
+            hex::encode(actual_nar_hash),
+        ));
+    }
+
+    let tree = terrane_nar::parse(&nar_bytes).ok_or_else(|| {
+        format!(
+            "substituted payload for `{}` is not a valid canonical NAR",
+            parsed.info.store_path
+        )
+    })?;
+    let mut allowed_refs: BTreeSet<String> = parsed.info.references.iter().cloned().collect();
+    allowed_refs.insert(parsed.info.store_path.clone());
+    validate_lit_tree(
+        &tree,
+        &allowed_refs,
+        &parsed.info.store_path,
+        DEFAULT_MAX_PROMOTE_ENTRIES,
+    )
+    .map_err(|e| {
+        format!(
+            "substituted NAR validation failed for `{}`: {e}",
+            parsed.info.store_path
+        )
+    })?;
+
+    let content_digest: [u8; 32] = *blake3::hash(&nar_bytes).as_bytes();
+    let nar_size = u64::try_from(nar_bytes.len()).unwrap_or(u64::MAX);
+    Ok(FetchedSubstitution {
+        info: parsed.info,
+        tree,
+        nar_hash_sha256: actual_nar_hash,
+        content_digest,
         nar_size,
     })
+}
+
+/// Parses a Nix `.narinfo` document into a [`SubstitutablePathInfo`].
+#[must_use]
+pub fn parse_narinfo(text: &str) -> Option<SubstitutablePathInfo> {
+    parse_narinfo_full(text).map(|p| p.info)
+}
+
+fn store_path_hash_part(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/nix/store/")?;
+    let (hash_part, _) = rest.split_once('-')?;
+    (hash_part.len() == 32).then_some(hash_part)
 }
 
 impl SubstituterClient for FileBinaryCacheSubstituter {
@@ -1125,27 +1472,114 @@ impl SubstituterClient for FileBinaryCacheSubstituter {
         Box::pin(async move {
             let mut found = BTreeMap::new();
             for path in paths {
-                let Some(rest) = path.strip_prefix("/nix/store/") else {
+                let Some(hash_part) = store_path_hash_part(path) else {
                     continue;
                 };
-                let Some((hash_part, _)) = rest.split_once('-') else {
-                    continue;
-                };
-                if hash_part.len() != 32 {
-                    continue;
-                }
+                let mut hit = None;
                 for dir in &self.cache_dirs {
                     let narinfo_path = dir.join(format!("{hash_part}.narinfo"));
                     if let Ok(raw) = std::fs::read_to_string(&narinfo_path)
                         && let Some(info) = parse_narinfo(&raw)
                         && info.store_path == *path
                     {
-                        found.insert(path.clone(), info);
+                        hit = Some(info);
                         break;
                     }
                 }
+                if hit.is_none() {
+                    for base_url in &self.http_caches {
+                        let url = format!("{base_url}/{hash_part}.narinfo");
+                        if let Ok(Some(bytes)) =
+                            self.http_get_bounded(&url, MAX_NARINFO_BYTES).await
+                            && let Ok(text) = std::str::from_utf8(&bytes)
+                            && let Some(info) = parse_narinfo(text)
+                            && info.store_path == *path
+                        {
+                            hit = Some(info);
+                            break;
+                        }
+                    }
+                }
+                if let Some(info) = hit {
+                    found.insert(path.clone(), info);
+                }
             }
             Ok(found)
+        })
+    }
+
+    fn fetch_nar<'a>(
+        &'a self,
+        _domain: &'a str,
+        store_path: &'a str,
+        max_bytes: u64,
+    ) -> SubstituterFetchFuture<'a> {
+        Box::pin(async move {
+            let Some(hash_part) = store_path_hash_part(store_path) else {
+                return Ok(None);
+            };
+
+            // 1. Try local `file://` binary-cache directories.
+            for dir in &self.cache_dirs {
+                let narinfo_path = dir.join(format!("{hash_part}.narinfo"));
+                let Ok(raw_info) = std::fs::read_to_string(&narinfo_path) else {
+                    continue;
+                };
+                let Some(parsed) = parse_narinfo_full(&raw_info) else {
+                    continue;
+                };
+                if parsed.info.store_path != store_path {
+                    continue;
+                }
+                let rel_url = validate_nar_relative_url(&parsed.url)?;
+                let nar_path = dir.join(rel_url);
+                let mut f = std::fs::File::open(&nar_path).map_err(|e| {
+                    format!("open local binary cache NAR {}: {e}", nar_path.display())
+                })?;
+                let mut raw = Vec::new();
+                f.by_ref()
+                    .take(max_bytes.saturating_add(1))
+                    .read_to_end(&mut raw)
+                    .map_err(|e| {
+                        format!("read local binary cache NAR {}: {e}", nar_path.display())
+                    })?;
+                if raw.len() as u64 > max_bytes {
+                    return Err(format!(
+                        "local binary cache NAR `{store_path}` exceeded size limit {max_bytes}"
+                    ));
+                }
+                return verify_and_decode_substituted_nar(parsed, &raw, max_bytes).map(Some);
+            }
+
+            // 2. Try remote `http://`/`https://` binary caches.
+            for base_url in &self.http_caches {
+                let narinfo_url = format!("{base_url}/{hash_part}.narinfo");
+                let Some(info_bytes) = self
+                    .http_get_bounded(&narinfo_url, MAX_NARINFO_BYTES)
+                    .await?
+                else {
+                    continue;
+                };
+                let text = std::str::from_utf8(&info_bytes)
+                    .map_err(|_| format!("non-UTF-8 .narinfo from `{narinfo_url}`"))?;
+                let Some(parsed) = parse_narinfo_full(text) else {
+                    return Err(format!("malformed .narinfo from `{narinfo_url}`"));
+                };
+                if parsed.info.store_path != store_path {
+                    return Err(format!(
+                        ".narinfo StorePath `{}` does not match requested `{store_path}`",
+                        parsed.info.store_path
+                    ));
+                }
+                let rel_url = validate_nar_relative_url(&parsed.url)?;
+                let nar_url = format!("{base_url}/{rel_url}");
+                let Some(raw) = self.http_get_bounded(&nar_url, max_bytes).await? else {
+                    return Err(format!("binary cache NAR `{nar_url}` returned 404"));
+                };
+                return verify_and_decode_substituted_nar(parsed, &raw, max_bytes).map(Some);
+            }
+
+            Ok(None)
         })
     }
 }
@@ -1556,7 +1990,17 @@ async fn handle_ensure_path<S: AsyncRead + AsyncWrite + Unpin>(
     state: &NixWorkerState,
 ) -> Result<(), NixWireError> {
     let path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
-    let valid = state.scope.read().await.contains_path(&path);
+    let mut valid = state.scope.read().await.contains_path(&path);
+    if !valid && valid_store_path(&path) {
+        match substitute_store_path_closure(state, &path).await {
+            Ok(Some(_)) => valid = true,
+            Ok(None) => {}
+            Err(err) => {
+                write_stderr_error(stream, &err.to_string()).await?;
+                return Ok(());
+            }
+        }
+    }
     if !valid {
         write_stderr_error(stream, &format!("path `{path}` is not valid in scope")).await?;
         return Ok(());
@@ -1758,9 +2202,11 @@ async fn handle_collect_garbage<S: AsyncRead + AsyncWrite + Unpin>(
     let _obsolete_2 = read_u64(stream).await?;
     let _obsolete_3 = read_u64(stream).await?;
 
+    // CollectGarbage is strictly scoped to session-private state (`session_built`
+    // and session `drv_store`): it never unlinks shared `.broker-store` entries
+    // that may still be live in concurrent sibling sandboxes.
     let (result_paths, bytes_freed) = {
         let mut scope = state.scope.write().await;
-        let domain_slug = domain_store_slug(&scope.domain).ok();
         match action {
             // 0 = gcReturnLive
             0 => (scope.all_visible_paths().into_iter().collect(), 0u64),
@@ -1782,7 +2228,8 @@ async fn handle_collect_garbage<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 (dead, freed)
             }
-            // 2 = gcDeleteDead (strictly scoped to unpinned `session_built`, never host `/nix/store`)
+            // 2 = gcDeleteDead (strictly scoped to unpinned `session_built`, never
+            //     mutating shared `.broker-store` or host `/nix/store`)
             2 => {
                 let referenced: BTreeSet<String> = scope
                     .session_built
@@ -1802,11 +2249,6 @@ async fn handle_collect_garbage<S: AsyncRead + AsyncWrite + Unpin>(
                         break;
                     }
                     if scope.session_built.remove(&path).is_some() {
-                        remove_broker_store_entry(
-                            state.broker_store_dir.as_deref(),
-                            domain_slug.as_deref(),
-                            &path,
-                        );
                         deleted.push(path);
                         freed = freed.saturating_add(size);
                     }
@@ -1822,11 +2264,6 @@ async fn handle_collect_garbage<S: AsyncRead + AsyncWrite + Unpin>(
                         continue;
                     }
                     if let Some(entry) = scope.session_built.remove(&path) {
-                        remove_broker_store_entry(
-                            state.broker_store_dir.as_deref(),
-                            domain_slug.as_deref(),
-                            &path,
-                        );
                         deleted.push(path);
                         freed = freed.saturating_add(entry.nar_size);
                     }
@@ -1843,44 +2280,23 @@ async fn handle_collect_garbage<S: AsyncRead + AsyncWrite + Unpin>(
     write_u64(stream, 0).await
 }
 
-fn remove_broker_store_entry(
-    broker_store_dir: Option<&std::path::Path>,
-    domain_slug: Option<&str>,
-    store_path: &str,
-) {
-    let (Some(root), Some(slug), Some(base)) = (
-        broker_store_dir,
-        domain_slug,
-        store_path.strip_prefix("/nix/store/"),
-    ) else {
-        return;
-    };
-    if base.is_empty() || base.contains('/') || base.starts_with('.') {
-        return;
-    }
-    let dom_dir = root.join(slug);
-    let entry_path = dom_dir.join(base);
-    if let Ok(meta) = std::fs::symlink_metadata(&entry_path) {
-        if meta.is_dir() {
-            let _ = std::fs::remove_dir_all(&entry_path);
-        } else {
-            let _ = std::fs::remove_file(&entry_path);
-        }
-    }
-    let _ = std::fs::remove_file(dom_dir.join(format!(".{base}.refs")));
-}
-
 async fn handle_nar_from_path<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     state: &NixWorkerState,
 ) -> Result<(), NixWireError> {
     let path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
-    let (in_scope, in_closure, domain) = {
+    let (in_scope, in_closure, domain, scope_refs, closure_paths) = {
         let scope = state.scope.read().await;
+        let refs = scope
+            .query_path_info(&path)
+            .map(|info| info.references)
+            .unwrap_or_default();
         (
             scope.contains_path(&path),
             scope.closure_paths.contains(&path),
             scope.domain.clone(),
+            refs,
+            scope.closure_paths.clone(),
         )
     };
     if !in_scope || !valid_store_path(&path) {
@@ -1893,16 +2309,28 @@ async fn handle_nar_from_path<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(());
     };
 
-    // 1. Try domain-partitioned `.broker-store/<domain_slug>/<base_name>`.
+    // 1. Try domain-partitioned `.broker-store/<domain_slug>/<base_name>`,
+    //    loading real allowed references from scope metadata and the `.refs`
+    //    sidecar so store paths with symlinks to dependencies export cleanly.
     let mut nar_bytes_opt: Option<Vec<u8>> = None;
     if let (Some(root), Ok(slug)) = (&state.broker_store_dir, domain_store_slug(&domain)) {
         let dom_dir = root.join(&slug);
         if dom_dir.join(base_name).symlink_metadata().is_ok() {
-            let empty_refs = BTreeSet::new();
+            let mut allowed_refs: BTreeSet<String> = scope_refs.iter().cloned().collect();
+            allowed_refs.insert(path.clone());
+            let sidecar = dom_dir.join(format!(".{base_name}.refs"));
+            if let Ok(raw) = std::fs::read_to_string(&sidecar) {
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && valid_store_path(trimmed) {
+                        allowed_refs.insert(trimmed.to_string());
+                    }
+                }
+            }
             let tree = scan_output_tree_under_anchor(
                 &dom_dir,
                 &[base_name],
-                &empty_refs,
+                &allowed_refs,
                 &path,
                 DEFAULT_MAX_PROMOTE_BYTES,
             )
@@ -1929,11 +2357,13 @@ async fn handle_nar_from_path<S: AsyncRead + AsyncWrite + Unpin>(
     if nar_bytes_opt.is_none() && in_closure {
         let store_root = std::path::Path::new("/nix/store");
         if store_root.join(base_name).symlink_metadata().is_ok() {
-            let empty_refs = BTreeSet::new();
+            let mut allowed_refs = closure_paths;
+            allowed_refs.extend(scope_refs);
+            allowed_refs.insert(path.clone());
             if let Ok(tree) = scan_output_tree_under_anchor(
                 store_root,
                 &[base_name],
-                &empty_refs,
+                &allowed_refs,
                 &path,
                 DEFAULT_MAX_PROMOTE_BYTES,
             ) && let Ok(bytes) = serialize_canonical_nar(&tree)
@@ -2006,6 +2436,152 @@ async fn query_substitutable_infos_for_scope(
     }
 
     found
+}
+
+fn substitute_store_path_inner<'a>(
+    state: &'a NixWorkerState,
+    path: &'a str,
+    depth: usize,
+    visits: &'a mut usize,
+    active: &'a mut BTreeSet<String>,
+) -> Pin<Box<dyn Future<Output = Result<Option<SessionStoreEntry>, NixWireError>> + Send + 'a>> {
+    Box::pin(async move {
+        if !valid_store_path(path) {
+            return Ok(None);
+        }
+        if depth > MAX_DRV_RECURSION_DEPTH {
+            return Err(NixWireError::Build(format!(
+                "substitution reference depth exceeds maximum ({MAX_DRV_RECURSION_DEPTH}) at `{path}`"
+            )));
+        }
+        *visits = visits.saturating_add(1);
+        if *visits > MAX_DRV_DAG_VISITS {
+            return Err(NixWireError::Build(format!(
+                "substitution closure exceeded maximum visits ({MAX_DRV_DAG_VISITS}) at `{path}`"
+            )));
+        }
+
+        let (allow_sub, domain, already_valid) = {
+            let scope = state.scope.read().await;
+            (
+                scope.allow_on_demand_substitute,
+                scope.domain.clone(),
+                scope.contains_path(path),
+            )
+        };
+        if already_valid || !allow_sub {
+            return Ok(None);
+        }
+        if !active.insert(path.to_string()) {
+            return Ok(None);
+        }
+
+        let res: Result<Option<SessionStoreEntry>, NixWireError> = async {
+            // 1. Check in-memory scoped catalog cache first.
+            let cached = {
+                let catalog = state.catalog_cache.read().await;
+                catalog
+                    .get(&(domain.clone(), path.to_string()))
+                    .or_else(|| catalog.get(&("public".to_string(), path.to_string())))
+                    .cloned()
+            };
+            if let Some(entry) = cached {
+                for r in &entry.references {
+                    if r != path && !state.scope.read().await.contains_path(r) {
+                        let _ = substitute_store_path_inner(state, r, depth + 1, visits, active)
+                            .await?;
+                    }
+                }
+                let mut scope = state.scope.write().await;
+                let mut scoped_entry = entry;
+                scoped_entry.domain = domain.clone();
+                scope.record_session_entry(scoped_entry.clone())?;
+                return Ok(Some(scoped_entry));
+            }
+
+            // 2. Fetch and verify NAR from configured binary-cache substituter.
+            let Some(sub) = state.substituter.as_ref() else {
+                return Ok(None);
+            };
+            let fetch_permit = state
+                .fetch_semaphore
+                .acquire()
+                .await
+                .map_err(|_| NixWireError::Build("fetch semaphore closed".to_string()))?;
+            let fetched_opt = sub
+                .fetch_nar(&domain, path, DEFAULT_MAX_PROMOTE_BYTES)
+                .await
+                .map_err(|e| NixWireError::Build(format!("substitute `{path}`: {e}")))?;
+            drop(fetch_permit);
+
+            let Some(fetched) = fetched_opt else {
+                return Ok(None);
+            };
+
+            // Recursively substitute every dependency reference before publishing
+            // this path into the session scope.
+            for r in &fetched.info.references {
+                if r == path {
+                    continue;
+                }
+                if !state.scope.read().await.contains_path(r) && !active.contains(r) {
+                    let _ =
+                        substitute_store_path_inner(state, r, depth + 1, visits, active).await?;
+                    if !state.scope.read().await.contains_path(r) {
+                        return Err(NixWireError::Build(format!(
+                            "substituted path `{path}` requires unavailable reference `{r}`"
+                        )));
+                    }
+                }
+            }
+
+            if let Some(publisher) = &state.publisher {
+                let pub_res = match &fetched.tree {
+                    Lit::File {
+                        executable: false,
+                        contents,
+                    } => publisher.publish_file(&domain, path, contents, &fetched.info.references),
+                    _ => publisher.publish_tree(
+                        &domain,
+                        path,
+                        &fetched.tree,
+                        fetched.nar_hash_sha256,
+                        &fetched.info.references,
+                    ),
+                };
+                pub_res.map_err(NixWireError::Build)?;
+            }
+
+            let entry = SessionStoreEntry {
+                store_path: path.to_string(),
+                nar_hash_sha256: fetched.nar_hash_sha256,
+                nar_size: fetched.nar_size,
+                references: fetched.info.references,
+                deriver: (!fetched.info.deriver.is_empty()).then_some(fetched.info.deriver),
+                domain: domain.clone(),
+                content_digest: fetched.content_digest,
+                ca: None,
+            };
+
+            let mut scope = state.scope.write().await;
+            let mut catalog = state.catalog_cache.write().await;
+            record_verified_output(&mut scope, &mut catalog, &domain, entry.clone())?;
+            Ok(Some(entry))
+        }
+        .await;
+
+        active.remove(path);
+        res
+    })
+}
+
+async fn substitute_store_path_closure(
+    state: &NixWorkerState,
+    root_path: &str,
+) -> Result<Option<SessionStoreEntry>, NixWireError> {
+    let mut active = BTreeSet::new();
+    let mut visits = 0usize;
+    substitute_store_path_inner(state, root_path, 0, &mut visits, &mut active).await
 }
 
 async fn handle_query_substitutable_paths<S: AsyncRead + AsyncWrite + Unpin>(
@@ -2246,7 +2822,7 @@ async fn handle_add_to_store<S: AsyncRead + AsyncWrite + Unpin>(
         };
         let nar = terrane_nar::encode(&tree);
         let flat_sha = Sha256::digest(&payload_bytes);
-        let path = make_nix_store_path("fixed:out:sha256", &hex::encode(flat_sha), &name);
+        let path = make_fixed_flat_store_path(&name, &payload_bytes);
         let ca_val = format!("fixed:sha256:{}", base32::encode_string(&flat_sha));
         (path, nar, Some(ca_val), tree, Some(payload_bytes))
     } else if cam_str == "fixed:r:sha256" {
@@ -2254,13 +2830,13 @@ async fn handle_add_to_store<S: AsyncRead + AsyncWrite + Unpin>(
             write_stderr_error(stream, "AddToStore payload is not a valid canonical NAR").await?;
             return Ok(());
         };
-        let path = make_source_store_path(&name, &payload_bytes);
+        let path = make_source_store_path_with_refs(&name, &payload_bytes, &refs);
         let allowed_refs_set: BTreeSet<String> = refs.iter().cloned().collect();
-        if let Err(err) = crate::promote::validate_lit_tree(
+        if let Err(err) = validate_lit_tree(
             &parsed_nar,
             &allowed_refs_set,
             &path,
-            crate::promote::DEFAULT_MAX_PROMOTE_ENTRIES,
+            DEFAULT_MAX_PROMOTE_ENTRIES,
         ) {
             write_stderr_error(stream, &format!("AddToStore NAR validation failed: {err}")).await?;
             return Ok(());
@@ -2470,38 +3046,55 @@ async fn handle_query_missing<S: AsyncRead + AsyncWrite + Unpin>(
     let mut download_size = 0u64;
     let mut nar_size = 0u64;
 
-    let scope = state.scope.read().await;
-    let catalog = state.catalog_cache.read().await;
-    let drvs = state.drv_store.read().await;
+    let mut sub_candidates = Vec::new();
+    let allow_sub = {
+        let scope = state.scope.read().await;
+        let catalog = state.catalog_cache.read().await;
+        let drvs = state.drv_store.read().await;
 
-    for target in targets {
-        let base_path = target.split('!').next().unwrap_or(&target);
-        if scope.contains_path(base_path) && !base_path.ends_with(".drv") {
-            continue;
-        }
-        if base_path.ends_with(".drv") {
-            if drvs.contains_key(base_path) && scope.contains_path(base_path) {
-                will_build.push(base_path.to_string());
+        for target in targets {
+            let base_path = target.split('!').next().unwrap_or(&target);
+            if scope.contains_path(base_path) && !base_path.ends_with(".drv") {
+                continue;
+            }
+            if base_path.ends_with(".drv") {
+                if drvs.contains_key(base_path) && scope.contains_path(base_path) {
+                    will_build.push(base_path.to_string());
+                } else {
+                    unknown.push(base_path.to_string());
+                }
+                continue;
+            }
+            if scope.allow_on_demand_substitute {
+                if let Some(entry) = catalog
+                    .get(&(scope.domain.clone(), base_path.to_string()))
+                    .or_else(|| catalog.get(&("public".to_string(), base_path.to_string())))
+                {
+                    will_substitute.push(base_path.to_string());
+                    download_size = download_size.saturating_add(entry.nar_size);
+                    nar_size = nar_size.saturating_add(entry.nar_size);
+                } else {
+                    sub_candidates.push(base_path.to_string());
+                }
             } else {
                 unknown.push(base_path.to_string());
             }
-            continue;
         }
-        if scope.allow_on_demand_substitute
-            && let Some(entry) = catalog
-                .get(&(scope.domain.clone(), base_path.to_string()))
-                .or_else(|| catalog.get(&("public".to_string(), base_path.to_string())))
-        {
-            will_substitute.push(base_path.to_string());
-            download_size = download_size.saturating_add(entry.nar_size);
-            nar_size = nar_size.saturating_add(entry.nar_size);
-        } else {
-            unknown.push(base_path.to_string());
+        scope.allow_on_demand_substitute
+    };
+
+    if allow_sub && !sub_candidates.is_empty() {
+        let remote_infos = query_substitutable_infos_for_scope(state, &sub_candidates).await;
+        for candidate in sub_candidates {
+            if let Some(info) = remote_infos.get(&candidate) {
+                will_substitute.push(candidate);
+                download_size = download_size.saturating_add(info.download_size);
+                nar_size = nar_size.saturating_add(info.nar_size);
+            } else {
+                unknown.push(candidate);
+            }
         }
     }
-    drop(drvs);
-    drop(catalog);
-    drop(scope);
 
     write_stderr_last(stream).await?;
     write_string_list(stream, &will_build).await?;
@@ -2822,6 +3415,143 @@ async fn execute_scoped_derivation_body(
 ) -> Result<WireBuildResult, NixWireError> {
     validate_derivation_outputs(state, drv_path, &drv).await?;
 
+    // Validate direct inputs and `drv.builder` BEFORE realizing `input_drvs`
+    // so unauthorized inputs fail closed immediately and `AlreadyValid`,
+    // `catalog_cache`, or on-demand substitution hits skip realizing `input_drvs`.
+    let mut direct_inputs = drv.direct_input_paths();
+    if drv.builder.starts_with("/nix/store/") {
+        let builder_root = extract_store_path_root(&drv.builder).ok_or_else(|| {
+            NixWireError::Scope(ScopeError::InvalidStorePath {
+                path: drv.builder.clone(),
+            })
+        })?;
+        direct_inputs.push(builder_root);
+    } else if drv.builder != "builtin:fetchurl" && drv.builder != "/bin/sh" {
+        return Err(NixWireError::Scope(ScopeError::PathNotInScope {
+            path: drv.builder.clone(),
+        }));
+    }
+    if state.scope.read().await.contains_path(drv_path) {
+        direct_inputs.push(drv_path.to_string());
+    }
+
+    let (pre_output_domain, allow_on_demand_sub) = {
+        let scope = state.scope.read().await;
+        scope.validate_input_closure(&direct_inputs)?;
+        let input_taint = if direct_inputs.is_empty() || drv.is_fod() {
+            scope.domain.clone()
+        } else {
+            scope.compute_output_taint(&direct_inputs)?
+        };
+        let taint = domain_join(&scope.domain, &input_taint)?;
+        (taint, scope.allow_on_demand_substitute)
+    };
+
+    // Fast path 1: Every declared output is already valid in `Scope(S)`.
+    {
+        let scope = state.scope.read().await;
+        let all_valid = drv
+            .outputs
+            .values()
+            .all(|o| !o.path.is_empty() && scope.contains_path(&o.path));
+        if all_valid {
+            let built_outputs = drv
+                .outputs
+                .iter()
+                .map(|(k, o)| (k.clone(), o.path.clone()))
+                .collect();
+            return Ok(WireBuildResult {
+                status: BuildStatus::AlreadyValid,
+                error_msg: String::new(),
+                times_built: 0,
+                is_non_deterministic: false,
+                start_time: 0,
+                stop_time: 0,
+                built_outputs,
+            });
+        }
+    }
+
+    // Fast path 2: Every declared output is cached in the scoped Terrane catalog
+    // under `pre_output_domain`.
+    {
+        let cached_entries: Option<Vec<(String, SessionStoreEntry)>> = {
+            let catalog = state.catalog_cache.read().await;
+            let mut found = Vec::with_capacity(drv.outputs.len());
+            let mut all_hit = true;
+            for (name, out) in &drv.outputs {
+                if let Some(entry) = catalog.get(&(pre_output_domain.clone(), out.path.clone())) {
+                    found.push((name.clone(), entry.clone()));
+                } else {
+                    all_hit = false;
+                    break;
+                }
+            }
+            if all_hit { Some(found) } else { None }
+        };
+
+        if let Some(entries) = cached_entries {
+            let mut built_outputs = BTreeMap::new();
+            let mut scope = state.scope.write().await;
+            for (name, entry) in entries {
+                built_outputs.insert(name, entry.store_path.clone());
+                scope.record_session_entry(entry)?;
+            }
+            return Ok(WireBuildResult {
+                status: BuildStatus::Substituted,
+                error_msg: String::new(),
+                times_built: 0,
+                is_non_deterministic: false,
+                start_time: 0,
+                stop_time: 0,
+                built_outputs,
+            });
+        }
+    }
+
+    // Fast path 3: On-demand substitution from configured binary caches before
+    // realizing any `input_drvs`.
+    if allow_on_demand_sub && state.substituter.is_some() {
+        let missing_outs: Vec<String> = {
+            let scope = state.scope.read().await;
+            drv.outputs
+                .values()
+                .map(|o| o.path.clone())
+                .filter(|p| !p.is_empty() && !scope.contains_path(p))
+                .collect()
+        };
+        if !missing_outs.is_empty() {
+            let infos = query_substitutable_infos_for_scope(state, &missing_outs).await;
+            if missing_outs.iter().all(|p| infos.contains_key(p)) {
+                let mut all_substituted = true;
+                for p in &missing_outs {
+                    if !matches!(substitute_store_path_closure(state, p).await, Ok(Some(_)))
+                        && !state.scope.read().await.contains_path(p)
+                    {
+                        all_substituted = false;
+                        break;
+                    }
+                }
+                if all_substituted {
+                    let built_outputs = drv
+                        .outputs
+                        .iter()
+                        .map(|(k, o)| (k.clone(), o.path.clone()))
+                        .collect();
+                    return Ok(WireBuildResult {
+                        status: BuildStatus::Substituted,
+                        error_msg: String::new(),
+                        times_built: 0,
+                        is_non_deterministic: false,
+                        start_time: 0,
+                        stop_time: 0,
+                        built_outputs,
+                    });
+                }
+            }
+        }
+    }
+
     // Realize independent `input_drvs` concurrently across `build_semaphore`
     // (never holding a build permit while waiting on dependencies, so zero
     // deadlock risk even at `max_active_builds = 1`).
@@ -2920,28 +3650,8 @@ async fn execute_scoped_derivation_body(
         }
     }
 
-    let mut inputs = drv.direct_input_paths();
+    let mut inputs = direct_inputs;
     inputs.extend(realized_dep_outputs.iter().cloned());
-
-    // Validate `drv.builder` strictly: `/nix/store/...` builders MUST belong
-    // to `Scope(S)` and enter taint propagation; non-store builders are limited
-    // to the explicit safe allowlist (`builtin:fetchurl`, `/bin/sh`).
-    if drv.builder.starts_with("/nix/store/") {
-        let builder_root = extract_store_path_root(&drv.builder).ok_or_else(|| {
-            NixWireError::Scope(ScopeError::InvalidStorePath {
-                path: drv.builder.clone(),
-            })
-        })?;
-        inputs.push(builder_root);
-    } else if drv.builder != "builtin:fetchurl" && drv.builder != "/bin/sh" {
-        return Err(NixWireError::Scope(ScopeError::PathNotInScope {
-            path: drv.builder.clone(),
-        }));
-    }
-
-    if state.scope.read().await.contains_path(drv_path) {
-        inputs.push(drv_path.to_string());
-    }
 
     let (output_domain, parent_id, allow_fod_net, closure_roots) = {
         let scope = state.scope.read().await;
@@ -3580,6 +4290,48 @@ async fn resolve_derived_path(
     Ok((drv_path.to_string(), drv))
 }
 
+async fn realize_derived_or_opaque_path(
+    state: &Arc<NixWorkerState>,
+    derived: &str,
+) -> Result<WireBuildResult, NixWireError> {
+    let base_path = derived.split('!').next().unwrap_or(derived);
+    if !base_path.ends_with(".drv") && !derived.contains('!') {
+        if !valid_store_path(base_path) {
+            return Err(NixWireError::Scope(ScopeError::InvalidStorePath {
+                path: base_path.to_string(),
+            }));
+        }
+        if state.scope.read().await.contains_path(base_path) {
+            return Ok(WireBuildResult {
+                status: BuildStatus::AlreadyValid,
+                error_msg: String::new(),
+                times_built: 0,
+                is_non_deterministic: false,
+                start_time: 0,
+                stop_time: 0,
+                built_outputs: BTreeMap::new(),
+            });
+        }
+        if let Some(_entry) = substitute_store_path_closure(state, base_path).await? {
+            return Ok(WireBuildResult {
+                status: BuildStatus::Substituted,
+                error_msg: String::new(),
+                times_built: 0,
+                is_non_deterministic: false,
+                start_time: 0,
+                stop_time: 0,
+                built_outputs: BTreeMap::new(),
+            });
+        }
+        return Err(NixWireError::Scope(ScopeError::PathNotInScope {
+            path: base_path.to_string(),
+        }));
+    }
+
+    let (drv_path, drv) = resolve_derived_path(state, derived).await?;
+    execute_scoped_derivation(state, &drv_path, drv).await
+}
+
 async fn handle_build_paths<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     state: &Arc<NixWorkerState>,
@@ -3588,14 +4340,7 @@ async fn handle_build_paths<S: AsyncRead + AsyncWrite + Unpin>(
     let _build_mode = read_u64(stream).await?;
 
     for derived in &paths {
-        let (drv_path, drv) = match resolve_derived_path(state, derived).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                write_stderr_error(stream, &err.to_string()).await?;
-                return Ok(());
-            }
-        };
-        match execute_scoped_derivation(state, &drv_path, drv).await {
+        match realize_derived_or_opaque_path(state, derived).await {
             Ok(res)
                 if matches!(
                     res.status,
@@ -3836,28 +4581,8 @@ async fn handle_build_paths_with_results<S: AsyncRead + AsyncWrite + Unpin>(
 
     let mut results: Vec<(String, WireBuildResult)> = Vec::with_capacity(paths.len());
     for derived in paths {
-        let res = match resolve_derived_path(state, &derived).await {
-            Ok((drv_path, drv)) => match execute_scoped_derivation(state, &drv_path, drv).await {
-                Ok(r) => r,
-                Err(NixWireError::Scope(err)) => WireBuildResult {
-                    status: BuildStatus::InputRejected,
-                    error_msg: err.to_string(),
-                    times_built: 0,
-                    is_non_deterministic: false,
-                    start_time: 0,
-                    stop_time: 0,
-                    built_outputs: BTreeMap::new(),
-                },
-                Err(err) => WireBuildResult {
-                    status: BuildStatus::PermanentFailure,
-                    error_msg: err.to_string(),
-                    times_built: 0,
-                    is_non_deterministic: false,
-                    start_time: 0,
-                    stop_time: 0,
-                    built_outputs: BTreeMap::new(),
-                },
-            },
+        let res = match realize_derived_or_opaque_path(state, &derived).await {
+            Ok(r) => r,
             Err(NixWireError::Scope(err)) => WireBuildResult {
                 status: BuildStatus::InputRejected,
                 error_msg: err.to_string(),
@@ -4015,6 +4740,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NixWireClient<S> {
         self.stream.flush().await?;
         let _ = read_stderr_until_last(&mut self.stream).await?;
         read_bool(&mut self.stream).await
+    }
+
+    /// Sends `EnsurePath` (opcode `10`) for `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NixWireError`] on transport or remote error.
+    pub async fn ensure_path(&mut self, path: &str) -> Result<(), NixWireError> {
+        write_u64(&mut self.stream, WorkerOp::EnsurePath as u64).await?;
+        write_string(&mut self.stream, path).await?;
+        self.stream.flush().await?;
+        let _ = read_stderr_until_last(&mut self.stream).await?;
+        let _ = read_u64(&mut self.stream).await?;
+        Ok(())
     }
 
     /// Sends `AddTextToStore` (opcode `8`) and returns the resulting store path.
@@ -5909,6 +6648,485 @@ mod tests {
         assert_eq!(freed, 77);
         assert!(!client.is_valid_path(session_dead).await.unwrap());
         assert!(client.is_valid_path(dep_path).await.unwrap());
+
+        let _ = tx.send(true);
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn add_to_store_fixed_flat_and_recursive_with_refs_match_stock_nix_formulas() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("build.sock");
+
+        let ref_a = "/nix/store/11111111111111111111111111111111-dep-a".to_string();
+        let ref_b = "/nix/store/22222222222222222222222222222222-dep-b".to_string();
+        let mut scope = BuildScope::new(Some(1), "public", "dev").unwrap();
+        for r in [&ref_a, &ref_b] {
+            scope
+                .insert_closure_entry(SessionStoreEntry {
+                    store_path: r.clone(),
+                    nar_hash_sha256: [0x11; 32],
+                    nar_size: 16,
+                    references: Vec::new(),
+                    deriver: None,
+                    domain: "public".to_string(),
+                    content_digest: [0x11; 32],
+                    ca: None,
+                })
+                .unwrap();
+        }
+
+        let state = Arc::new(NixWorkerState::new(
+            scope,
+            crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+            Arc::new(RejectingBuildExecutor),
+        ));
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let server_task =
+            tokio::spawn(async move { serve_nix_worker_socket(listener, state, rx).await });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let mut client = NixWireClient::handshake(stream).await.unwrap();
+
+        // 1. `fixed:sha256` uses Nix's two-step `makeFixedOutputPath` formula
+        //    (identical to `make_fod_store_path(..., "sha256", ...)`).
+        let flat_payload = b"hello world\n";
+        let flat_hex = hex::encode(Sha256::digest(flat_payload));
+        let expected_flat = make_fod_store_path("hello.txt", "sha256", &flat_hex).unwrap();
+        assert_eq!(
+            make_fixed_flat_store_path("hello.txt", flat_payload),
+            expected_flat
+        );
+        let (wire_flat_path, _) = client
+            .add_to_store_with_cam("hello.txt", "fixed:sha256", flat_payload, &[])
+            .await
+            .unwrap();
+        assert_eq!(wire_flat_path, expected_flat);
+
+        // 2. `fixed:r:sha256` includes sorted, deduplicated `refs` in `source:<ref1>:<ref2>`.
+        let nar = terrane_nar::encode(&Lit::File {
+            executable: false,
+            contents: format!("uses {ref_a} and {ref_b}\n").into_bytes(),
+        });
+        let nar_hex = hex::encode(Sha256::digest(&nar));
+        let expected_with_refs =
+            make_nix_store_path(&format!("source:{ref_a}:{ref_b}"), &nar_hex, "pkg");
+        let without_refs = make_source_store_path("pkg", &nar);
+        assert_ne!(expected_with_refs, without_refs);
+        assert_eq!(
+            make_source_store_path_with_refs(
+                "pkg",
+                &nar,
+                &[ref_b.clone(), ref_a.clone(), ref_a.clone()]
+            ),
+            expected_with_refs
+        );
+        let (wire_rec_path, _) = client
+            .add_to_store_with_cam(
+                "pkg",
+                "fixed:r:sha256",
+                &nar,
+                &[ref_b.clone(), ref_a.clone()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(wire_rec_path, expected_with_refs);
+
+        let _ = tx.send(true);
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    struct VecBodyStream {
+        chunk: Option<bytes::Bytes>,
+    }
+
+    impl aos_net_proxy::BodyStream for VecBodyStream {
+        fn next_chunk<'a>(
+            &'a mut self,
+        ) -> aos_net_proxy::BoxFuture<'a, Option<Result<bytes::Bytes, aos_net_proxy::ProxyError>>>
+        {
+            let next = self.chunk.take().map(Ok);
+            Box::pin(async move { next })
+        }
+    }
+
+    struct StaticHttpCacheClient {
+        routes: BTreeMap<String, Vec<u8>>,
+    }
+
+    impl HttpClient for StaticHttpCacheClient {
+        fn send<'a>(
+            &'a self,
+            request: PinnedHttpRequest,
+        ) -> aos_net_proxy::BoxFuture<
+            'a,
+            Result<aos_net_proxy::PinnedHttpResponse, aos_net_proxy::ProxyError>,
+        > {
+            Box::pin(async move {
+                if let Some(body) = self.routes.get(&request.url) {
+                    Ok(aos_net_proxy::PinnedHttpResponse {
+                        status: 200,
+                        location: None,
+                        content_length: Some(body.len() as u64),
+                        content_type: Some("application/octet-stream".to_string()),
+                        body: Box::new(VecBodyStream {
+                            chunk: Some(bytes::Bytes::from(body.clone())),
+                        }),
+                    })
+                } else {
+                    Ok(aos_net_proxy::PinnedHttpResponse {
+                        status: 404,
+                        location: None,
+                        content_length: Some(0),
+                        content_type: None,
+                        body: Box::new(VecBodyStream { chunk: None }),
+                    })
+                }
+            })
+        }
+    }
+
+    struct StaticDnsResolver;
+
+    impl DnsResolver for StaticDnsResolver {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            port: u16,
+        ) -> aos_net_proxy::BoxFuture<'a, Result<Vec<SocketAddr>, aos_net_proxy::ProxyError>>
+        {
+            Box::pin(async move {
+                Ok(vec![SocketAddr::new(
+                    std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    port,
+                )])
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn http_binary_cache_substituter_queries_fetches_verifies_and_unpacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("build.sock");
+        let broker_store = dir.path().join("broker-store");
+
+        // Dependency path (uncompressed NAR) + dependent path (zstd NAR) + corrupt path.
+        let dep_hash = "11111111111111111111111111111111";
+        let dep_path = format!("/nix/store/{dep_hash}-sub-dep");
+        let dep_nar = terrane_nar::encode(&Lit::File {
+            executable: false,
+            contents: b"dep-from-http-cache\n".to_vec(),
+        });
+        let dep_sha = hex::encode(Sha256::digest(&dep_nar));
+        let dep_narinfo = format!(
+            "StorePath: {dep_path}\n\
+             URL: nar/dep.nar\n\
+             Compression: none\n\
+             FileHash: sha256:{dep_sha}\n\
+             FileSize: {}\n\
+             NarHash: sha256:{dep_sha}\n\
+             NarSize: {}\n\
+             References:\n",
+            dep_nar.len(),
+            dep_nar.len()
+        );
+
+        let app_hash = "22222222222222222222222222222222";
+        let app_path = format!("/nix/store/{app_hash}-sub-app");
+        let app_tree = Lit::Dir(vec![(
+            b"link-to-dep".to_vec(),
+            Lit::Symlink(dep_path.as_bytes().to_vec()),
+        )]);
+        let app_nar = terrane_nar::encode(&app_tree);
+        let app_zst = HardenedZstdCodec::default().compress(&app_nar).unwrap();
+        let app_file_sha = hex::encode(Sha256::digest(&app_zst));
+        let app_nar_sha = hex::encode(Sha256::digest(&app_nar));
+        let app_narinfo = format!(
+            "StorePath: {app_path}\n\
+             URL: nar/app.nar.zst\n\
+             Compression: zstd\n\
+             FileHash: sha256:{app_file_sha}\n\
+             FileSize: {}\n\
+             NarHash: sha256:{app_nar_sha}\n\
+             NarSize: {}\n\
+             References: {dep_hash}-sub-dep\n",
+            app_zst.len(),
+            app_nar.len()
+        );
+
+        let bad_hash = "33333333333333333333333333333333";
+        let bad_path = format!("/nix/store/{bad_hash}-corrupt");
+        let bad_narinfo = format!(
+            "StorePath: {bad_path}\n\
+             URL: nar/bad.nar\n\
+             Compression: none\n\
+             NarHash: sha256:{dep_sha}\n\
+             NarSize: {}\n\
+             References:\n",
+            dep_nar.len()
+        );
+
+        let base = "http://cache.test";
+        let routes = BTreeMap::from([
+            (
+                format!("{base}/{dep_hash}.narinfo"),
+                dep_narinfo.into_bytes(),
+            ),
+            (format!("{base}/nar/dep.nar"), dep_nar.clone()),
+            (
+                format!("{base}/{app_hash}.narinfo"),
+                app_narinfo.into_bytes(),
+            ),
+            (format!("{base}/nar/app.nar.zst"), app_zst),
+            (
+                format!("{base}/{bad_hash}.narinfo"),
+                bad_narinfo.into_bytes(),
+            ),
+            (format!("{base}/nar/bad.nar"), b"tampered-bytes".to_vec()),
+        ]);
+
+        let substituter = Arc::new(
+            FileBinaryCacheSubstituter::from_urls(&[base.to_string()]).with_http_transport(
+                Arc::new(StaticHttpCacheClient { routes }),
+                Arc::new(StaticDnsResolver),
+            ),
+        );
+        let publisher = Arc::new(crate::sandbox_exec::HostBrokerStorePublisher::new(
+            broker_store.clone(),
+            None,
+        ));
+        let mut scope = BuildScope::new(Some(1), "public", "dev").unwrap();
+        scope.allow_on_demand_substitute = true;
+
+        let state = Arc::new(
+            NixWorkerState::new(
+                scope,
+                crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+                Arc::new(RejectingBuildExecutor),
+            )
+            .with_broker_store_dir(broker_store.clone())
+            .with_publisher(publisher)
+            .with_substituter(substituter),
+        );
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let server_task =
+            tokio::spawn(async move { serve_nix_worker_socket(listener, state, rx).await });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let mut client = NixWireClient::handshake(stream).await.unwrap();
+
+        // 1. QueryMissing reports HTTP binary-cache hits in `will_substitute`.
+        let missing = client
+            .query_missing(&[app_path.clone(), dep_path.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            missing.will_substitute,
+            vec![app_path.clone(), dep_path.clone()]
+        );
+        assert!(missing.unknown.is_empty());
+        assert!(missing.nar_size >= (app_nar.len() + dep_nar.len()) as u64);
+
+        // 2. BuildPaths on opaque store path recursively substitutes `dep_path` + `app_path`
+        //    (zstd-compressed) and materializes both in `.broker-store`.
+        client
+            .build_paths(std::slice::from_ref(&app_path))
+            .await
+            .unwrap();
+        assert!(client.is_valid_path(&dep_path).await.unwrap());
+        assert!(client.is_valid_path(&app_path).await.unwrap());
+
+        // 3. NarFromPath exports `app_path` containing a symlink to `dep_path` by loading
+        //    real `allowed_refs` from scope / `.refs` sidecar!
+        let exported_app_nar = client
+            .nar_from_path(&app_path, app_nar.len())
+            .await
+            .unwrap();
+        assert_eq!(exported_app_nar, app_nar);
+
+        // 4. CollectGarbage only removes session-private scope entries and NEVER deletes
+        //    shared `.broker-store` entries that sibling sandboxes may still reference.
+        let (deleted, _) = client
+            .collect_garbage(3, std::slice::from_ref(&app_path), 0)
+            .await
+            .unwrap();
+        assert_eq!(deleted, vec![app_path.clone()]);
+        assert!(!client.is_valid_path(&app_path).await.unwrap());
+        assert!(
+            broker_store
+                .join("public")
+                .join(format!("{app_hash}-sub-app"))
+                .symlink_metadata()
+                .is_ok(),
+            "CollectGarbage must not unlink shared .broker-store entries"
+        );
+
+        // 5. EnsurePath re-substitutes cleanly from catalog/cache, and rejects corrupt NAR hash.
+        client.ensure_path(&app_path).await.unwrap();
+        assert!(client.is_valid_path(&app_path).await.unwrap());
+        let bad_err = client.ensure_path(&bad_path).await.unwrap_err();
+        assert!(
+            bad_err.to_string().contains("mismatch"),
+            "expected hash mismatch error, got: {bad_err}"
+        );
+
+        let _ = tx.send(true);
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_derivation_skips_input_drvs_when_already_valid_or_catalog_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("build.sock");
+
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        struct CountingExecutor(Arc<AtomicUsize>);
+        impl BuildExecutor for CountingExecutor {
+            fn execute<'a>(&'a self, _req: BuildExecutionRequest) -> BuildExecuteFuture<'a> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(BuildExecutionOutcome {
+                        status: BuildStatus::PermanentFailure,
+                        error_msg: "executor must not be called on AlreadyValid or catalog hit"
+                            .to_string(),
+                        built_outputs: BTreeMap::new(),
+                    })
+                })
+            }
+        }
+
+        // Build valid deterministic dependency `.drv` + outer `.drv` referencing it.
+        let mut dep_drv = Derivation {
+            outputs: BTreeMap::from([(
+                "out".to_string(),
+                DrvOutput {
+                    path: String::new(),
+                    hash_algo: String::new(),
+                    hash: String::new(),
+                },
+            )]),
+            input_drvs: BTreeMap::new(),
+            input_srcs: Vec::new(),
+            platform: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "echo dep > $out".to_string()],
+            env: BTreeMap::from([
+                ("name".to_string(), "dep-pkg".to_string()),
+                ("out".to_string(), String::new()),
+            ]),
+        };
+        let dep_out_path = compute_non_fod_output_paths(&dep_drv, "dep-pkg", BTreeMap::new())
+            .remove("out")
+            .unwrap();
+        dep_drv.outputs.get_mut("out").unwrap().path = dep_out_path.clone();
+        dep_drv.env.insert("out".to_string(), dep_out_path.clone());
+        let dep_aterm = dep_drv.to_aterm();
+        let dep_drv_path = make_text_store_path("dep-pkg.drv", dep_aterm.as_bytes(), &[]);
+        let dep_mod = hash_derivation_modulo_resolved(&dep_drv, BTreeMap::new()).unwrap();
+
+        let mut outer_drv = Derivation {
+            outputs: BTreeMap::from([(
+                "out".to_string(),
+                DrvOutput {
+                    path: String::new(),
+                    hash_algo: String::new(),
+                    hash: String::new(),
+                },
+            )]),
+            input_drvs: BTreeMap::from([(dep_drv_path.clone(), vec!["out".to_string()])]),
+            input_srcs: Vec::new(),
+            platform: "x86_64-linux".to_string(),
+            builder: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "echo outer > $out".to_string()],
+            env: BTreeMap::from([
+                ("name".to_string(), "outer-pkg".to_string()),
+                ("out".to_string(), String::new()),
+            ]),
+        };
+        let outer_out_path = compute_non_fod_output_paths(
+            &outer_drv,
+            "outer-pkg",
+            BTreeMap::from([(hex::encode(dep_mod), vec!["out".to_string()])]),
+        )
+        .remove("out")
+        .unwrap();
+        outer_drv.outputs.get_mut("out").unwrap().path = outer_out_path.clone();
+        outer_drv
+            .env
+            .insert("out".to_string(), outer_out_path.clone());
+        let outer_aterm = outer_drv.to_aterm();
+        let outer_drv_path = make_text_store_path(
+            "outer-pkg.drv",
+            outer_aterm.as_bytes(),
+            std::slice::from_ref(&dep_drv_path),
+        );
+
+        let scope = BuildScope::new(Some(1), "public", "dev").unwrap();
+        let state = Arc::new(NixWorkerState::new(
+            scope,
+            crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+            Arc::new(CountingExecutor(Arc::clone(&exec_calls))),
+        ));
+
+        // Pre-populate `catalog_cache` with `outer_out_path` (while `dep_out_path` is NOT valid).
+        state
+            .insert_catalog_entry(SessionStoreEntry {
+                store_path: outer_out_path.clone(),
+                nar_hash_sha256: [0xaa; 32],
+                nar_size: 42,
+                references: Vec::new(),
+                deriver: Some(outer_drv_path.clone()),
+                domain: "public".to_string(),
+                content_digest: [0xbb; 32],
+                ca: None,
+            })
+            .await;
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let server_task =
+            tokio::spawn(async move { serve_nix_worker_socket(listener, state, rx).await });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let mut client = NixWireClient::handshake(stream).await.unwrap();
+
+        let uploaded_dep = client
+            .add_text_to_store("dep-pkg.drv", dep_aterm.as_bytes(), &[])
+            .await
+            .unwrap();
+        assert_eq!(uploaded_dep, dep_drv_path);
+        let uploaded_outer = client
+            .add_text_to_store(
+                "outer-pkg.drv",
+                outer_aterm.as_bytes(),
+                std::slice::from_ref(&dep_drv_path),
+            )
+            .await
+            .unwrap();
+        assert_eq!(uploaded_outer, outer_drv_path);
+
+        // 1. First build hits `catalog_cache` BEFORE realizing `dep_drv_path`.
+        let res1 = client
+            .build_paths_with_results(std::slice::from_ref(&outer_drv_path))
+            .await
+            .unwrap();
+        assert_eq!(res1[0].1.status, BuildStatus::Substituted);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+        assert!(!client.is_valid_path(&dep_out_path).await.unwrap());
+
+        // 2. Second build hits `AlreadyValid` BEFORE realizing `dep_drv_path`.
+        let res2 = client
+            .build_paths_with_results(std::slice::from_ref(&outer_drv_path))
+            .await
+            .unwrap();
+        assert_eq!(res2[0].1.status, BuildStatus::AlreadyValid);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
 
         let _ = tx.send(true);
         drop(client);

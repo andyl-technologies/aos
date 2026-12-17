@@ -826,9 +826,9 @@ fn prepare_ephemeral_output_binds(
         .map_err(|_| "slot host UID overflow".to_string())?;
     let work_dir = PathBuf::from(sandbox_dir(id)).join("work");
     let build_dir = work_dir.join(".aos-build");
-    let out_root = work_dir.join(".aos-out");
+    let store_work_dir = work_dir.join(".aos-store");
 
-    for dir in [&build_dir, &out_root] {
+    for dir in [&build_dir, &store_work_dir] {
         fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
         let _ = chown(dir, Some(guest_root_uid), Some(guest_root_uid));
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
@@ -841,20 +841,47 @@ fn prepare_ephemeral_output_binds(
         let _ = fs::set_permissions(&root_build, fs::Permissions::from_mode(0o755));
     }
 
-    let store_stage = PathBuf::from(Runtime::Store.path(id));
-    for bind in binds {
-        let out_dir = out_root.join(&bind.name);
-        fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
-        let _ = chown(&out_dir, Some(guest_root_uid), Some(guest_root_uid));
-        let _ = fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o755));
+    // Declared `$out` paths MUST NOT pre-exist inside `<work>/.aos-store` so
+    // builders can freely create them as regular files, symlinks, or
+    // directories (and `rm -rf $out` / `is_raw_unpack` never hits `EISDIR` or
+    // `EBUSY`). Clean any stale leftovers from a prior aborted run.
+    let output_bases: BTreeSet<&str> = binds
+        .iter()
+        .filter_map(|b| b.store_path.strip_prefix("/nix/store/"))
+        .collect();
+    for base_name in &output_bases {
+        let stale = store_work_dir.join(base_name);
+        if let Ok(meta) = fs::symlink_metadata(&stale) {
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(&stale);
+            } else {
+                let _ = fs::remove_file(&stale);
+            }
+        }
+    }
 
-        if let Some(base_name) = bind.store_path.strip_prefix("/nix/store/")
-            && store_stage.is_dir()
-        {
-            let mountpoint = store_stage.join(base_name);
-            if fs::symlink_metadata(&mountpoint).is_err() {
-                let _ = fs::create_dir(&mountpoint);
-                let _ = fs::set_permissions(&mountpoint, fs::Permissions::from_mode(0o755));
+    // Linux `mount --bind` cannot bind-mount a symlink onto a path; mirror any
+    // symlink input entries from the mounted store stage directly into
+    // `<work>/.aos-store` (regular files and directories are bind-mounted
+    // read-only on top by `systemd-nspawn`).
+    let store_stage = PathBuf::from(Runtime::Store.path(id));
+    if let Ok(entries) = fs::read_dir(&store_stage) {
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let Some(name_str) = name_os.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') || output_bases.contains(name_str) {
+                continue;
+            }
+            let src_path = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&src_path)
+                && meta.file_type().is_symlink()
+                && let Ok(target) = fs::read_link(&src_path)
+            {
+                let dst_link = store_work_dir.join(name_str);
+                let _ = fs::remove_file(&dst_link);
+                let _ = std::os::unix::fs::symlink(&target, &dst_link);
             }
         }
     }

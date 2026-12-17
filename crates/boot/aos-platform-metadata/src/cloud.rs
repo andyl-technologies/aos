@@ -8,7 +8,8 @@ use anyhow::{Context, Result};
 
 use super::fetcher::{Facts, PlatformFetcher, StaticNetwork, UserData};
 use super::http::{
-    MAX_ENCODED_USER_DATA_BYTES, MAX_FACT_DOCUMENT_BYTES, MAX_USER_DATA_BYTES, MetadataHttp,
+    MAX_ENCODED_USER_DATA_BYTES, MAX_FACT_DOCUMENT_BYTES, MAX_SIGNATURE_BYTES, MAX_USER_DATA_BYTES,
+    MetadataHttp,
 };
 
 const LINK_LOCAL_BASE: &str = "http://169.254.169.254";
@@ -100,12 +101,32 @@ impl PlatformFetcher for GcpFetcher {
     }
 
     async fn fetch_user_data(&self, http: &dyn MetadataHttp) -> Result<Option<UserData>> {
-        plain_user_data(
-            http,
-            "http://metadata.google.internal/computeMetadata/v1/instance/attributes/user-data",
-            &[("Metadata-Flavor", "Google")],
-        )
-        .await
+        let headers = [("Metadata-Flavor", "Google")];
+        let base = "http://metadata.google.internal/computeMetadata/v1/instance/attributes";
+        let response = http
+            .get(&format!("{base}/user-data"), &headers, MAX_USER_DATA_BYTES)
+            .await
+            .context("fetching GCP user-data")?;
+        if response.status == 404 {
+            return Ok(None);
+        }
+        let Some(payload) = response.into_ok_body() else {
+            return Ok(None);
+        };
+        let sig_response = http
+            .get(
+                &format!("{base}/user-data-sig"),
+                &headers,
+                MAX_SIGNATURE_BYTES,
+            )
+            .await
+            .context("fetching GCP user-data-sig")?;
+        let sig = if sig_response.status == 404 {
+            None
+        } else {
+            sig_response.into_ok_string()
+        };
+        Ok(Some(UserData::Inline { payload, sig }))
     }
 
     async fn fetch_facts(&self, http: &dyn MetadataHttp) -> Result<Facts> {

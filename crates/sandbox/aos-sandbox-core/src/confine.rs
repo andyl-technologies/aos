@@ -112,7 +112,7 @@ pub const DENIED_SYSCALLS: [&str; 7] = [
 
 /// System calls removed from nspawn's allow list for direct-PID-1 ephemeral
 /// build workers (`InitMode::Ephemeral`).
-pub const EPHEMERAL_DENIED_SYSCALLS: [&str; 17] = [
+pub const EPHEMERAL_DENIED_SYSCALLS: [&str; 18] = [
     "io_uring_setup",
     "io_uring_enter",
     "io_uring_register",
@@ -122,6 +122,7 @@ pub const EPHEMERAL_DENIED_SYSCALLS: [&str; 17] = [
     "request_key",
     "unshare",
     "setns",
+    "clone3",
     "bpf",
     "perf_event_open",
     "ptrace",
@@ -131,6 +132,12 @@ pub const EPHEMERAL_DENIED_SYSCALLS: [&str; 17] = [
     "move_mount",
     "open_tree",
 ];
+
+/// Linux `clone(2)` namespace-creation flags denied in ephemeral build workers
+/// (`CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC |
+/// CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET`).
+pub const EPHEMERAL_BLOCKED_CLONE_FLAGS: u32 =
+    0x0002_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000 | 0x1000_0000 | 0x2000_0000 | 0x4000_0000;
 
 /// Returns the denied system call list for `mode`.
 #[must_use]
@@ -167,14 +174,35 @@ pub enum InitRule {
     NetfilterSocket,
     /// Reject `ioctl(_, TIOCSTI, _)` with `EPERM`.
     TerminalInject,
+    /// Reject `clone3` (`ENOSYS`) and `clone` with any `CLONE_NEW*` namespace
+    /// flag (`EPERM`) in ephemeral build workers.
+    CloneNamespace,
 }
 
-/// Ordered seccomp filter rules installed by PID 1.
+/// Ordered seccomp filter rules installed by PID 1 in standard (`systemd`) mode.
 pub const INIT_RULES: [InitRule; 3] = [
     InitRule::ForeignAbi,
     InitRule::NetfilterSocket,
     InitRule::TerminalInject,
 ];
+
+/// Ordered seccomp filter rules installed by PID 1 in direct-PID-1 ephemeral
+/// build workers (`InitMode::Ephemeral`).
+pub const EPHEMERAL_INIT_RULES: [InitRule; 4] = [
+    InitRule::ForeignAbi,
+    InitRule::NetfilterSocket,
+    InitRule::TerminalInject,
+    InitRule::CloneNamespace,
+];
+
+/// Returns the PID 1 seccomp rule list for `mode`.
+#[must_use]
+pub const fn init_rules_for(mode: InitMode) -> &'static [InitRule] {
+    match mode {
+        InitMode::Systemd => &INIT_RULES,
+        InitMode::Ephemeral => &EPHEMERAL_INIT_RULES,
+    }
+}
 
 /// Device nodes permitted in a sandbox's `/dev`.
 pub const DEVICES: [&str; 7] = ["null", "zero", "full", "random", "urandom", "tty", "ptmx"];
@@ -281,6 +309,7 @@ mod tests {
         for sc in [
             "unshare",
             "setns",
+            "clone3",
             "bpf",
             "perf_event_open",
             "ptrace",
@@ -292,5 +321,8 @@ mod tests {
         ] {
             assert!(EPHEMERAL_DENIED_SYSCALLS.contains(&sc));
         }
+        assert_eq!(EPHEMERAL_BLOCKED_CLONE_FLAGS, 0x7e02_0000);
+        assert!(init_rules_for(InitMode::Ephemeral).contains(&InitRule::CloneNamespace));
+        assert!(!init_rules_for(InitMode::Systemd).contains(&InitRule::CloneNamespace));
     }
 }
