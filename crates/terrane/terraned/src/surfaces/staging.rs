@@ -677,10 +677,10 @@ impl SurfaceStaging {
     }
 
     /// Loads a REAPI upload session from disk if missing in memory (shared staging).
+    /// Loads or refreshes a REAPI ByteStream upload session from `staging_dir`
+    /// so shared-staging multi-replica routing observes chunks written by peer
+    /// replicas immediately.
     pub fn ensure_reapi_session_loaded(&mut self, resource_name: &str) {
-        if self.reapi_uploads.contains_key(resource_name) {
-            return;
-        }
         let Some(root) = &self.staging_dir else {
             return;
         };
@@ -702,6 +702,8 @@ impl SurfaceStaging {
                     created_at: meta.created_at,
                 },
             );
+        } else {
+            self.reapi_uploads.remove(resource_name);
         }
     }
 
@@ -737,10 +739,10 @@ impl SurfaceStaging {
     }
 
     /// Loads an OCI upload session from disk if missing in memory (shared staging).
+    /// Loads or refreshes an OCI upload session from `staging_dir` so
+    /// round-robin multi-replica `POST` -> `PATCH` -> `PUT` uploads stay
+    /// coherent across replicas sharing one staging directory.
     pub fn ensure_oci_session_loaded(&mut self, uuid: &str) {
-        if self.oci_uploads.contains_key(uuid) {
-            return;
-        }
         let Some(root) = &self.staging_dir else {
             return;
         };
@@ -762,6 +764,8 @@ impl SurfaceStaging {
                     created_at: meta.created_at,
                 },
             );
+        } else {
+            self.oci_uploads.remove(uuid);
         }
     }
 
@@ -812,10 +816,9 @@ impl SurfaceStaging {
     }
 
     /// Loads an Actions upload session from disk if missing in memory.
+    /// Loads or refreshes an Actions upload session from `staging_dir` so
+    /// multi-replica block uploads and blocklist assembly stay coherent.
     pub fn ensure_actions_upload_loaded(&mut self, token: &str) {
-        if self.actions_uploads.contains_key(token) {
-            return;
-        }
         let Some(root) = &self.staging_dir else {
             return;
         };
@@ -850,6 +853,8 @@ impl SurfaceStaging {
                     created_at: meta.created_at,
                 },
             );
+        } else {
+            self.actions_uploads.remove(token);
         }
     }
 

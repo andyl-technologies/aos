@@ -533,6 +533,14 @@
     memory_max_bytes = parseMemoryMax value;
   };
 
+  allocatorEnvironment = {
+    variables = {
+      MALLOC_MMAP_THRESHOLD_ = "131072";
+      MALLOC_ARENA_MAX = "2";
+    };
+    search_path = [];
+  };
+
   storeGcInaccessibleMount = lib.optional (cfg.storeKind == "directory") {
     name = "store-gc-inaccessible";
     source = "${localStorePath}/gc";
@@ -1701,6 +1709,7 @@ in {
             stop_timeout_millis = 30000;
           };
           supervision = notifySupervision;
+          environment = allocatorEnvironment;
           resources = memoryMaxResources cfg.gateway.memoryMax;
           dependencies = {
             after = ["network-online.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"];
@@ -1764,6 +1773,7 @@ in {
             stop_timeout_millis = 30000;
           };
           supervision = notifySupervision;
+          environment = allocatorEnvironment;
           resources = memoryMaxResources cfg.collector.memoryMax;
           dependencies = {
             after =
@@ -1820,6 +1830,7 @@ in {
             stop_timeout_millis = 30000;
           };
           supervision = notifySupervision;
+          environment = allocatorEnvironment;
           resources = memoryMaxResources cfg.compactor.memoryMax;
           dependencies = {
             after =

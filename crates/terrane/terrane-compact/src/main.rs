@@ -257,6 +257,8 @@ fn render_report_json(
         "shardsUploaded": report.shards_uploaded,
         "packDirShardsUploaded": report.pack_dir_shards_uploaded,
         "activeRecalls": report.active_recalls,
+        "sparsePacksRepacked": report.sparse_packs_repacked,
+        "repackPacksCreated": report.repack_packs_created,
     })
 }
 
