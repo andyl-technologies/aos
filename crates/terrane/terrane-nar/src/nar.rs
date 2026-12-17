@@ -62,6 +62,10 @@ pub const TOK_NAME: &[u8] = b"name";
 /// Directory entry node tag (`node`).
 pub const TOK_NODE: &[u8] = b"node";
 
+/// Maximum directory nesting depth accepted by [`parse`] to bound parser
+/// worklist growth on adversarial archives.
+pub const MAX_NAR_DEPTH: usize = 512;
+
 /// Returns the number of zero padding bytes needed after a string of `len`
 /// bytes to reach the next 8-byte boundary (`Terrane.Nar.pad`).
 #[must_use]
@@ -135,6 +139,27 @@ pub enum Lit {
     Symlink(Vec<u8>),
     /// A directory holding `(name, child)` pairs.
     Dir(Vec<(Vec<u8>, Lit)>),
+}
+
+impl Drop for Lit {
+    fn drop(&mut self) {
+        let Self::Dir(entries) = self else {
+            return;
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let mut stack = vec![std::mem::take(entries)];
+        while let Some(dir_entries) = stack.pop() {
+            for (_, mut child) in dir_entries {
+                if let Self::Dir(child_entries) = &mut child
+                    && !child_entries.is_empty()
+                {
+                    stack.push(std::mem::take(child_entries));
+                }
+            }
+        }
+    }
 }
 
 impl Lit {
@@ -293,6 +318,9 @@ fn parse_node(mut bytes: &[u8]) -> Option<(Lit, &[u8])> {
                     bytes = expect(TOK_CLOSE, rest)?;
                     Some(Lit::Symlink(target.to_vec()))
                 } else if kind == TOK_DIRECTORY {
+                    if frames.len() >= MAX_NAR_DEPTH {
+                        return None;
+                    }
                     frames.push(DirFrame {
                         entries: Vec::new(),
                         previous: None,
@@ -598,5 +626,35 @@ mod tests {
             &stored,
         );
         assert_eq!(restored, Some(tree));
+    }
+
+    #[test]
+    fn parse_enforces_max_nar_depth_and_iterative_drop_handles_very_deep_trees() {
+        let mut at_limit = Lit::File {
+            executable: false,
+            contents: b"ok".to_vec(),
+        };
+        for _ in 0..MAX_NAR_DEPTH {
+            at_limit = Lit::Dir(vec![(b"d".to_vec(), at_limit)]);
+        }
+        let encoded_at_limit = encode(&at_limit);
+        assert_eq!(parse(&encoded_at_limit), Some(at_limit));
+
+        let mut over_limit = Lit::File {
+            executable: false,
+            contents: b"too-deep".to_vec(),
+        };
+        for _ in 0..=MAX_NAR_DEPTH {
+            over_limit = Lit::Dir(vec![(b"d".to_vec(), over_limit)]);
+        }
+        let encoded_over_limit = encode(&over_limit);
+        assert_eq!(parse(&encoded_over_limit), None);
+
+        // Dropping a 20,000-level tree must not overflow the call stack.
+        let mut very_deep = Lit::Symlink(b"leaf".to_vec());
+        for _ in 0..20_000 {
+            very_deep = Lit::Dir(vec![(b"x".to_vec(), very_deep)]);
+        }
+        drop(very_deep);
     }
 }

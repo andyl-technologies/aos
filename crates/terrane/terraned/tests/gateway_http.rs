@@ -16,7 +16,7 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::http::{Method as HttpMethod, Request, StatusCode, header};
+use axum::http::{Method as HttpMethod, Request, Response, StatusCode, header};
 use bytes::Bytes;
 use ed25519_dalek::{Signer as _, SigningKey};
 use http_body_util::BodyExt;
@@ -176,6 +176,41 @@ fn make_exposure_with_token(
         freshness: None,
         quota_bytes: None,
     }
+}
+
+/// Collects a gRPC HTTP/2 response and returns `(status_code, body_bytes)`,
+/// verifying strict gRPC-over-HTTP/2 wire framing:
+/// - Non-empty responses carry `grpc-status` strictly in HTTP/2 trailers (never
+///   initial headers).
+/// - Empty Trailers-Only responses carry `grpc-status` in initial headers.
+async fn grpc_status_and_body(resp: Response<Body>) -> (Option<String>, Bytes) {
+    let initial_status = resp
+        .headers()
+        .get("grpc-status")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let Ok(collected) = resp.into_body().collect().await else {
+        panic!("collect grpc body");
+    };
+    let trailer_status = collected
+        .trailers()
+        .and_then(|t| t.get("grpc-status"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let bytes = collected.to_bytes();
+    if !bytes.is_empty() {
+        assert_eq!(
+            initial_status, None,
+            "non-empty gRPC response must NOT set grpc-status in initial headers"
+        );
+        (trailer_status, bytes)
+    } else {
+        (initial_status.or(trailer_status), bytes)
+    }
+}
+
+async fn grpc_status_of(resp: Response<Body>) -> Option<String> {
+    grpc_status_and_body(resp).await.0
 }
 
 fn make_exposure(surface: SurfaceKind, view: &str, domain: Domain, writable: bool) -> Exposure {
@@ -1287,16 +1322,8 @@ async fn reapi_v2_grpc_full_round_trip() {
     };
     let Ok(resp) = app.clone().oneshot(req).await;
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(
-        resp.headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok()),
-        Some("0")
-    );
-    let Ok(body) = resp.into_body().collect().await else {
-        panic!("caps collect");
-    };
-    let raw = body.to_bytes();
+    let (grpc_status, raw) = grpc_status_and_body(resp).await;
+    assert_eq!(grpc_status.as_deref(), Some("0"));
     let Ok(frames) = decode_grpc_frames(&raw) else {
         panic!("decode frames");
     };
@@ -1331,12 +1358,7 @@ async fn reapi_v2_grpc_full_round_trip() {
         panic!("unauth reapi");
     };
     let Ok(resp) = app.clone().oneshot(unauth_req).await;
-    assert_eq!(
-        resp.headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok()),
-        Some("16")
-    );
+    assert_eq!(grpc_status_of(resp).await.as_deref(), Some("16"));
 
     // Authenticated BatchUpdateBlobs succeeds.
     let signed_update = make_signed_surface_request(
@@ -1351,16 +1373,8 @@ async fn reapi_v2_grpc_full_round_trip() {
         [71u8; 16],
     );
     let Ok(resp) = app.clone().oneshot(signed_update).await;
-    assert_eq!(
-        resp.headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok()),
-        Some("0")
-    );
-    let Ok(body) = resp.into_body().collect().await else {
-        panic!("collect");
-    };
-    let raw = body.to_bytes();
+    let (grpc_status, raw) = grpc_status_and_body(resp).await;
+    assert_eq!(grpc_status.as_deref(), Some("0"));
     let Ok(frames) = decode_grpc_frames(&raw) else {
         panic!("frames");
     };
@@ -1437,6 +1451,7 @@ async fn reapi_v2_grpc_full_round_trip() {
             digest: Some(proto_d),
             is_executable: false,
             contents: Vec::new(),
+            ..Default::default()
         }],
         output_directories: Vec::new(),
         exit_code: 0,
@@ -1444,6 +1459,7 @@ async fn reapi_v2_grpc_full_round_trip() {
         stdout_digest: None,
         stderr_raw: Vec::new(),
         stderr_digest: None,
+        ..Default::default()
     };
     let uar_body = encode_grpc_frame(&UpdateActionResultRequest {
         instance_name: String::new(),
@@ -1463,12 +1479,7 @@ async fn reapi_v2_grpc_full_round_trip() {
         [72u8; 16],
     );
     let Ok(resp) = app.clone().oneshot(signed_uar).await;
-    assert_eq!(
-        resp.headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok()),
-        Some("0")
-    );
+    assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
     let gar_body = encode_grpc_frame(&GetActionResultRequest {
         instance_name: String::new(),
@@ -1487,16 +1498,8 @@ async fn reapi_v2_grpc_full_round_trip() {
         panic!("gar");
     };
     let Ok(resp) = app.clone().oneshot(gar_req).await;
-    assert_eq!(
-        resp.headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok()),
-        Some("0")
-    );
-    let Ok(body) = resp.into_body().collect().await else {
-        panic!("collect");
-    };
-    let raw = body.to_bytes();
+    let (grpc_status, raw) = grpc_status_and_body(resp).await;
+    assert_eq!(grpc_status.as_deref(), Some("0"));
     let Ok(frames) = decode_grpc_frames(&raw) else {
         panic!("frames");
     };
@@ -2035,6 +2038,7 @@ async fn all_four_surfaces_persist_across_fs_store_restart() {
             digest: Some(reapi_blob_d.clone()),
             is_executable: true,
             contents: Vec::new(),
+            ..Default::default()
         }],
         output_directories: Vec::new(),
         exit_code: 0,
@@ -2042,6 +2046,7 @@ async fn all_four_surfaces_persist_across_fs_store_restart() {
         stdout_digest: None,
         stderr_raw: Vec::new(),
         stderr_digest: None,
+        ..Default::default()
     };
 
     // Prepare OCI fixtures.
@@ -2123,12 +2128,7 @@ async fn all_four_surfaces_persist_across_fs_store_restart() {
             [3u8; 16],
         );
         let Ok(resp) = app1.clone().oneshot(req).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
         let uar_body = encode_grpc_frame(&UpdateActionResultRequest {
             instance_name: String::new(),
@@ -2148,12 +2148,7 @@ async fn all_four_surfaces_persist_across_fs_store_restart() {
             [4u8; 16],
         );
         let Ok(resp) = app1.clone().oneshot(req).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
         // 3. OCI upload (monolithic blob + tagged manifest)
         let put_blob = make_signed_surface_request(
@@ -2403,16 +2398,8 @@ async fn all_four_surfaces_persist_across_fs_store_restart() {
             panic!("reapi gar req");
         };
         let Ok(resp) = app2.clone().oneshot(req).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
-        let Ok(body) = resp.into_body().collect().await else {
-            panic!("collect gar");
-        };
-        let raw = body.to_bytes();
+        let (grpc_status, raw) = grpc_status_and_body(resp).await;
+        assert_eq!(grpc_status.as_deref(), Some("0"));
         let Ok(frames) = decode_grpc_frames(&raw) else {
             panic!("frames");
         };
@@ -3200,7 +3187,7 @@ async fn unconfigured_surfaces_fail_closed_and_ref_scoped_tokens_cannot_mutate_s
         panic!("unauth write");
     };
     let Ok(resp) = priv_app.clone().oneshot(unauth_write).await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         resp.headers()
             .get(header::CACHE_CONTROL)
@@ -3216,7 +3203,7 @@ async fn unconfigured_surfaces_fail_closed_and_ref_scoped_tokens_cannot_mutate_s
         panic!("unauth bad method");
     };
     let Ok(resp) = priv_app.clone().oneshot(unauth_bad_method).await;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         resp.headers()
             .get(header::CACHE_CONTROL)
@@ -3283,22 +3270,13 @@ async fn reapi_zstd_decompression_bomb_is_rejected_by_max_pack() {
         [1u8; 16],
     );
     let Ok(resp) = app.clone().oneshot(signed).await;
-    let Ok(body) = resp.into_body().collect().await else {
-        panic!("collect");
-    };
-    let raw = body.to_bytes();
-    let Ok(frames) = decode_grpc_frames(&raw) else {
-        panic!("frames");
-    };
-    let Ok(batch_resp) = BatchUpdateBlobsResponse::decode(frames[0]) else {
-        panic!("decode BatchUpdateBlobsResponse");
-    };
-    assert_eq!(batch_resp.responses.len(), 1);
+    let (grpc_status, raw) = grpc_status_and_body(resp).await;
     assert_eq!(
-        batch_resp.responses[0].status.as_ref().map(|s| s.code),
-        Some(3), // GRPC_INVALID_ARGUMENT
-        "zstd bomb must be rejected with INVALID_ARGUMENT"
+        grpc_status.as_deref(),
+        Some("8"), // GRPC_RESOURCE_EXHAUSTED
+        "zstd bomb exceeding cumulative decompressed cap must be rejected with RESOURCE_EXHAUSTED"
     );
+    assert!(raw.is_empty());
 }
 
 #[tokio::test]
@@ -3633,12 +3611,7 @@ async fn reapi_bytestream_negative_read_limit_and_multiframe_write_atomicity() {
         [2u8; 16],
     );
     let Ok(resp) = app.clone().oneshot(write_ok_req).await;
-    assert_eq!(
-        resp.headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok()),
-        Some("0")
-    );
+    assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
     // 3. ByteStream/Read with negative read_limit must return GRPC_INVALID_ARGUMENT (3).
     let read_body = encode_grpc_frame(&ReadRequest {
@@ -4144,16 +4117,11 @@ async fn reapi_cross_domain_authz_and_private_cache_control() {
     let Ok(resp) = app.clone().oneshot(write_a_req).await;
     assert_eq!(
         resp.headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok()),
-        Some("0")
-    );
-    assert_eq!(
-        resp.headers()
             .get(header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
         Some("private, no-store")
     );
+    assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
     // 2. Unauthenticated `public_read` MUST be DENIED on `private/tenant-a` across all read RPCs,
     //    and every rejection MUST carry `Cache-Control: private, no-store`.
@@ -4227,8 +4195,8 @@ async fn reapi_cross_domain_authz_and_private_cache_control() {
             resp.headers()
                 .get("grpc-status")
                 .and_then(|v| v.to_str().ok()),
-            Some("16"),
-            "unauthenticated read on private/tenant-a ({uri}) must return UNAUTHENTICATED"
+            Some("5"),
+            "unauthenticated read on private/tenant-a ({uri}) must collapse to NOT_FOUND (hide_existence)"
         );
         assert_eq!(
             resp.headers()
@@ -4259,8 +4227,8 @@ async fn reapi_cross_domain_authz_and_private_cache_control() {
         resp.headers()
             .get("grpc-status")
             .and_then(|v| v.to_str().ok()),
-        Some("7"),
-        "public token reading private/tenant-a must return PERMISSION_DENIED"
+        Some("5"),
+        "public token reading private/tenant-a must collapse to NOT_FOUND (hide_existence)"
     );
     assert_eq!(
         resp.headers()
@@ -4287,8 +4255,8 @@ async fn reapi_cross_domain_authz_and_private_cache_control() {
         resp.headers()
             .get("grpc-status")
             .and_then(|v| v.to_str().ok()),
-        Some("16"),
-        "public token with public proof writing private/tenant-a must return UNAUTHENTICATED"
+        Some("5"),
+        "public token with public proof writing private/tenant-a must collapse to NOT_FOUND (hide_existence)"
     );
     assert_eq!(
         resp.headers()
@@ -4316,8 +4284,8 @@ async fn reapi_cross_domain_authz_and_private_cache_control() {
         resp.headers()
             .get("grpc-status")
             .and_then(|v| v.to_str().ok()),
-        Some("7"),
-        "tenant-b token reading private/tenant-a must return PERMISSION_DENIED"
+        Some("5"),
+        "tenant-b token reading private/tenant-a must collapse to NOT_FOUND (hide_existence)"
     );
     assert_eq!(
         resp.headers()
@@ -4352,8 +4320,8 @@ async fn reapi_cross_domain_authz_and_private_cache_control() {
         resp.headers()
             .get("grpc-status")
             .and_then(|v| v.to_str().ok()),
-        Some("7"),
-        "tenant-b token writing private/tenant-a via ByteStream must return PERMISSION_DENIED"
+        Some("5"),
+        "tenant-b token writing private/tenant-a via ByteStream must collapse to NOT_FOUND (hide_existence)"
     );
     assert_eq!(
         resp.headers()
@@ -4380,20 +4348,12 @@ async fn reapi_cross_domain_authz_and_private_cache_control() {
     let Ok(resp) = app.clone().oneshot(a_read_a).await;
     assert_eq!(
         resp.headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok()),
-        Some("0")
-    );
-    assert_eq!(
-        resp.headers()
             .get(header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
         Some("private, no-store")
     );
-    let Ok(collected) = resp.into_body().collect().await else {
-        panic!("collect");
-    };
-    let raw = collected.to_bytes();
+    let (grpc_status, raw) = grpc_status_and_body(resp).await;
+    assert_eq!(grpc_status.as_deref(), Some("0"));
     let Ok(frames) = decode_grpc_frames(&raw) else {
         panic!("frames");
     };
@@ -4424,16 +4384,11 @@ async fn reapi_cross_domain_authz_and_private_cache_control() {
     let Ok(resp) = app.clone().oneshot(fmb_b).await;
     assert_eq!(
         resp.headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok()),
-        Some("0")
-    );
-    assert_eq!(
-        resp.headers()
             .get(header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
         Some("private, no-store")
     );
+    assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
     let (has_tenant_b, hydrated_tenant_b) = service
         .with_state_mut(|s| {
             (
@@ -4467,6 +4422,7 @@ async fn reapi_cross_domain_authz_and_private_cache_control() {
                     digest: Some(missing_out),
                     is_executable: false,
                     contents: Vec::new(),
+                    ..Default::default()
                 }],
                 output_directories: Vec::new(),
                 exit_code: 0,
@@ -4474,6 +4430,7 @@ async fn reapi_cross_domain_authz_and_private_cache_control() {
                 stdout_digest: None,
                 stderr_raw: Vec::new(),
                 stderr_digest: None,
+                ..Default::default()
             }),
             digest_function: DIGEST_FUNCTION_SHA256,
         }),
@@ -4545,9 +4502,11 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             name: "leaf.txt".to_owned(),
             digest: Some(leaf_proto.clone()),
             is_executable: false,
+            ..Default::default()
         }],
         directories: Vec::new(),
         symlinks: Vec::new(),
+        ..Default::default()
     }
     .encode_to_vec();
     let sub_dir_digest = reapi_digest_of(DigestAlg::Sha256, &sub_dir_bytes);
@@ -4560,6 +4519,7 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             digest: Some(sub_dir_proto.clone()),
         }],
         symlinks: Vec::new(),
+        ..Default::default()
     }
     .encode_to_vec();
     let root_dir_digest = reapi_digest_of(DigestAlg::Sha256, &root_dir_bytes);
@@ -4578,6 +4538,7 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             digest: Some(bs_proto.clone()),
             is_executable: true,
             contents: Vec::new(),
+            ..Default::default()
         }],
         output_directories: vec![OutputDirectory {
             path: "out_tree".to_owned(),
@@ -4590,6 +4551,7 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
         stdout_digest: None,
         stderr_raw: Vec::new(),
         stderr_digest: None,
+        ..Default::default()
     };
 
     // --- Instance 1: write CAS blobs + ActionResult to `private/team-a` ---
@@ -4636,12 +4598,7 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             [1u8; 16],
         );
         let Ok(resp) = app1.clone().oneshot(batch_dirs).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
         let bs_write = make_signed_surface_request_for(
             HttpMethod::POST,
@@ -4665,12 +4622,7 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             [2u8; 16],
         );
         let Ok(resp) = app1.clone().oneshot(bs_write).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
         // 2. Transitive check: UpdateActionResult MUST fail with FAILED_PRECONDITION (9)
         //    while nested `leaf.txt` inside `root_dir -> sub_dir` is still missing!
@@ -4725,12 +4677,7 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             [4u8; 16],
         );
         let Ok(resp) = app1.clone().oneshot(batch_leaf).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
         let uar_ok = make_signed_surface_request_for(
             HttpMethod::POST,
@@ -4748,16 +4695,11 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
         let Ok(resp) = app1.clone().oneshot(uar_ok).await;
         assert_eq!(
             resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
-        assert_eq!(
-            resp.headers()
                 .get(header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
             Some("private, no-store")
         );
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
     }
 
     // Verify real signed WAL segments and TRNPACK delta packs exist on FsStore under
@@ -4868,16 +4810,8 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             [10u8; 16],
         );
         let Ok(resp) = app2.clone().oneshot(fmb_pub).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
-        let Ok(collected) = resp.into_body().collect().await else {
-            panic!("collect public fmb");
-        };
-        let raw = collected.to_bytes();
+        let (grpc_status, raw) = grpc_status_and_body(resp).await;
+        assert_eq!(grpc_status.as_deref(), Some("0"));
         let Ok(frames) = decode_grpc_frames(&raw) else {
             panic!("frames public fmb");
         };
@@ -4911,16 +4845,8 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             [11u8; 16],
         );
         let Ok(resp) = app2.clone().oneshot(fmb_b).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
-        let Ok(collected) = resp.into_body().collect().await else {
-            panic!("collect team-b fmb");
-        };
-        let raw = collected.to_bytes();
+        let (grpc_status, raw) = grpc_status_and_body(resp).await;
+        assert_eq!(grpc_status.as_deref(), Some("0"));
         let Ok(frames) = decode_grpc_frames(&raw) else {
             panic!("frames team-b fmb");
         };
@@ -4974,20 +4900,12 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
         let Ok(resp) = app2.clone().oneshot(fmb_a).await;
         assert_eq!(
             resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
-        assert_eq!(
-            resp.headers()
                 .get(header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
             Some("private, no-store")
         );
-        let Ok(collected) = resp.into_body().collect().await else {
-            panic!("collect team-a fmb");
-        };
-        let raw = collected.to_bytes();
+        let (grpc_status, raw) = grpc_status_and_body(resp).await;
+        assert_eq!(grpc_status.as_deref(), Some("0"));
         let Ok(frames) = decode_grpc_frames(&raw) else {
             panic!("frames team-a fmb");
         };
@@ -5026,16 +4944,8 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             [13u8; 16],
         );
         let Ok(resp) = app2.clone().oneshot(bs_read).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
-        let Ok(collected) = resp.into_body().collect().await else {
-            panic!("collect bs read");
-        };
-        let raw = collected.to_bytes();
+        let (grpc_status, raw) = grpc_status_and_body(resp).await;
+        assert_eq!(grpc_status.as_deref(), Some("0"));
         let Ok(frames) = decode_grpc_frames(&raw) else {
             panic!("frames bs read");
         };
@@ -5066,16 +4976,8 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             [14u8; 16],
         );
         let Ok(resp) = app2.clone().oneshot(gar_a).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
-        let Ok(collected) = resp.into_body().collect().await else {
-            panic!("collect gar");
-        };
-        let raw = collected.to_bytes();
+        let (grpc_status, raw) = grpc_status_and_body(resp).await;
+        assert_eq!(grpc_status.as_deref(), Some("0"));
         let Ok(frames) = decode_grpc_frames(&raw) else {
             panic!("frames gar");
         };
@@ -5118,12 +5020,7 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             [15u8; 16],
         );
         let Ok(resp) = app_replica.clone().oneshot(warm_replica).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
         // Append WAL seq 5 on `svc2`.
         let write_post = make_signed_surface_request_for(
@@ -5148,12 +5045,7 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             [16u8; 16],
         );
         let Ok(resp) = app2.clone().oneshot(write_post).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
         // Refresh `svc_replica` and verify `hydrate_dirty_surfaces` reloaded `private/team-a`!
         assert!(svc_replica.refresh_from_store().await.is_ok());
@@ -5176,16 +5068,8 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             [17u8; 16],
         );
         let Ok(resp) = app_replica.oneshot(read_post_replica).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
-        let Ok(collected) = resp.into_body().collect().await else {
-            panic!("collect replica read");
-        };
-        let raw = collected.to_bytes();
+        let (grpc_status, raw) = grpc_status_and_body(resp).await;
+        assert_eq!(grpc_status.as_deref(), Some("0"));
         let Ok(frames) = decode_grpc_frames(&raw) else {
             panic!("frames replica read");
         };
@@ -5313,12 +5197,7 @@ async fn reapi_per_domain_single_domain_token_bundles_persist_independently_acro
             [1u8; 16],
         );
         let Ok(resp) = app1.clone().oneshot(write_pub).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
         let write_a = make_signed_surface_request_for(
             HttpMethod::POST,
@@ -5342,12 +5221,7 @@ async fn reapi_per_domain_single_domain_token_bundles_persist_independently_acro
             [2u8; 16],
         );
         let Ok(resp) = app1.clone().oneshot(write_a).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
         // `private/team-b` has no per-domain bundle and the default bundle only covers `public`:
         // persistence MUST fail closed with GRPC_INTERNAL ("13") and roll back in-memory state.
@@ -5445,16 +5319,8 @@ async fn reapi_per_domain_single_domain_token_bundles_persist_independently_acro
             [4u8; 16],
         );
         let Ok(resp) = app2.clone().oneshot(read_pub).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
-        let Ok(collected) = resp.into_body().collect().await else {
-            panic!("collect pub");
-        };
-        let raw = collected.to_bytes();
+        let (grpc_status, raw) = grpc_status_and_body(resp).await;
+        assert_eq!(grpc_status.as_deref(), Some("0"));
         let Ok(frames) = decode_grpc_frames(&raw) else {
             panic!("frames pub");
         };
@@ -5482,16 +5348,8 @@ async fn reapi_per_domain_single_domain_token_bundles_persist_independently_acro
             [5u8; 16],
         );
         let Ok(resp) = app2.oneshot(read_a).await;
-        assert_eq!(
-            resp.headers()
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok()),
-            Some("0")
-        );
-        let Ok(collected) = resp.into_body().collect().await else {
-            panic!("collect team-a");
-        };
-        let raw = collected.to_bytes();
+        let (grpc_status, raw) = grpc_status_and_body(resp).await;
+        assert_eq!(grpc_status.as_deref(), Some("0"));
         let Ok(frames) = decode_grpc_frames(&raw) else {
             panic!("frames team-a");
         };
@@ -5500,4 +5358,523 @@ async fn reapi_per_domain_single_domain_token_bundles_persist_independently_acro
         };
         assert_eq!(brb.responses[0].data, team_a_blob);
     }
+}
+
+#[tokio::test]
+async fn actions_blocklist_oom_duplicate_rejection_unpredictable_tokens_and_writer_isolation() {
+    let issuer_key = SigningKey::from_bytes(&[0xB1; 32]);
+    let writer_a_key = SigningKey::from_bytes(&[0xB2; 32]);
+    let writer_b_key = SigningKey::from_bytes(&[0xB3; 32]);
+    let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
+    let now = 1_700_200_000u64;
+
+    let token_a = issue_public_rw_token(&issuer_key, &writer_a_key, now);
+    let token_b = issue_public_rw_token(&issuer_key, &writer_b_key, now);
+    let Ok(store_bytes) = StoreRecord::new([0xB0; 16]).encode() else {
+        panic!("store encode");
+    };
+
+    let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
+    cfg.max_pack = 1024; // Tight cap to test cumulative BlockList OOM rejection.
+    cfg.exposures = vec![make_exposure(
+        SurfaceKind::Actions,
+        "heads/surface/actions",
+        Domain::Public,
+        true,
+    )];
+    cfg.exposure_bundles = all_surface_bundles(&token_a, &writer_a_key);
+    let Ok(service) = TerranedService::new(
+        cfg,
+        Arc::new(ManualClock::new(now, now)),
+        Arc::new(CounterNonceSource::new([0xB4; 8], 1)),
+    ) else {
+        panic!("new actions svc");
+    };
+    let app = build_router(service);
+
+    // 1. Writer A creates an upload session -> URL must use a 32-char hex token, not "1".
+    let version = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let create_body = serde_json::to_vec(&serde_json::json!({
+        "key": "cache-sec-test",
+        "version": version
+    }))
+    .unwrap_or_default();
+    let create_req = make_signed_surface_request_for(
+        HttpMethod::POST,
+        "/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry",
+        Some("application/json"),
+        create_body,
+        &token_a,
+        &writer_a_key,
+        Domain::Public,
+        "heads/surface/actions",
+        Verb::Commit,
+        now,
+        [1u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(create_req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let Ok(body) = resp.into_body().collect().await else {
+        panic!("collect create");
+    };
+    let Ok(created): Result<serde_json::Value, _> = serde_json::from_slice(&body.to_bytes()) else {
+        panic!("parse create json");
+    };
+    let upload_url = created["signed_upload_url"].as_str().unwrap_or_default();
+    let token_part = upload_url
+        .strip_prefix("/_terrane/actions-upload/")
+        .unwrap_or_default();
+    assert_eq!(
+        token_part.len(),
+        32,
+        "upload token must be a 32-char hex nonce, got {token_part:?}"
+    );
+    assert!(
+        token_part.bytes().all(|b| b.is_ascii_hexdigit()),
+        "upload token must be hex: {token_part:?}"
+    );
+
+    // 2. Writer B MUST NOT be able to PUT blocks into Writer A's upload session.
+    let block_uri_1 = format!("{upload_url}?comp=block&blockid=YmxrMQ%3D%3D");
+    let b_put = make_signed_surface_request_for(
+        HttpMethod::PUT,
+        &block_uri_1,
+        Some("application/octet-stream"),
+        vec![0xAA; 600],
+        &token_b,
+        &writer_b_key,
+        Domain::Public,
+        "heads/surface/actions",
+        Verb::Commit,
+        now,
+        [2u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(b_put).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "different writer token must be denied staging blocks into writer A's session"
+    );
+
+    // 3. Writer A stages blk1 (600 bytes), overwrites blk1 (600 bytes -> MUST NOT leak
+    //    into cumulative staged_bytes and hit 413), then stages blk2 (500 bytes -> 1100 > 1024 -> 413).
+    let a_put1 = make_signed_surface_request_for(
+        HttpMethod::PUT,
+        &block_uri_1,
+        Some("application/octet-stream"),
+        vec![0x11; 600],
+        &token_a,
+        &writer_a_key,
+        Domain::Public,
+        "heads/surface/actions",
+        Verb::Commit,
+        now,
+        [3u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(a_put1).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let a_put1_overwrite = make_signed_surface_request_for(
+        HttpMethod::PUT,
+        &block_uri_1,
+        Some("application/octet-stream"),
+        vec![0x33; 600],
+        &token_a,
+        &writer_a_key,
+        Domain::Public,
+        "heads/surface/actions",
+        Verb::Commit,
+        now,
+        [4u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(a_put1_overwrite).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "overwriting same block_id must replace prior block in place without double-counting size"
+    );
+
+    let block_uri_2 = format!("{upload_url}?comp=block&blockid=YmxrMg%3D%3D");
+    let a_put2_oversized = make_signed_surface_request_for(
+        HttpMethod::PUT,
+        &block_uri_2,
+        Some("application/octet-stream"),
+        vec![0x22; 500],
+        &token_a,
+        &writer_a_key,
+        Domain::Public,
+        "heads/surface/actions",
+        Verb::Commit,
+        now,
+        [5u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(a_put2_oversized).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "staging cumulative blocks > max_pack must return 413"
+    );
+
+    // 4. Duplicate block IDs in `<BlockList>` MUST be rejected with 400 Bad Request
+    //    (preventing OOM bomb from repeating a staged block thousands of times).
+    let blocklist_uri = format!("{upload_url}?comp=blocklist");
+    let dup_xml =
+        b"<BlockList><Latest>YmxrMQ==</Latest><Latest>YmxrMQ==</Latest></BlockList>".to_vec();
+    let dup_req = make_signed_surface_request_for(
+        HttpMethod::PUT,
+        &blocklist_uri,
+        Some("application/xml"),
+        dup_xml,
+        &token_a,
+        &writer_a_key,
+        Domain::Public,
+        "heads/surface/actions",
+        Verb::Commit,
+        now,
+        [6u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(dup_req).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "duplicate block IDs in <BlockList> must be rejected"
+    );
+
+    // 5. Writer A overwrites blk1 with a small payload, commits valid blocklist, and
+    //    Writer B MUST NOT be able to finalize Writer A's session.
+    let a_overwrite = make_signed_surface_request_for(
+        HttpMethod::PUT,
+        &block_uri_1,
+        Some("application/octet-stream"),
+        b"small-archive".to_vec(),
+        &token_a,
+        &writer_a_key,
+        Domain::Public,
+        "heads/surface/actions",
+        Verb::Commit,
+        now,
+        [7u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(a_overwrite).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let ok_xml = b"<BlockList><Latest>YmxrMQ==</Latest></BlockList>".to_vec();
+    let ok_bl = make_signed_surface_request_for(
+        HttpMethod::PUT,
+        &blocklist_uri,
+        Some("application/xml"),
+        ok_xml,
+        &token_a,
+        &writer_a_key,
+        Domain::Public,
+        "heads/surface/actions",
+        Verb::Commit,
+        now,
+        [8u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(ok_bl).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let fin_body = serde_json::to_vec(&serde_json::json!({
+        "key": "cache-sec-test",
+        "version": version,
+        "size_bytes": 13
+    }))
+    .unwrap_or_default();
+    let b_fin = make_signed_surface_request_for(
+        HttpMethod::POST,
+        "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload",
+        Some("application/json"),
+        fin_body,
+        &token_b,
+        &writer_b_key,
+        Domain::Public,
+        "heads/surface/actions",
+        Verb::Commit,
+        now,
+        [9u8; 16],
+    );
+    let Ok(resp) = app.oneshot(b_fin).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::NOT_FOUND,
+        "different writer must not be able to finalize writer A's upload session"
+    );
+}
+
+#[tokio::test]
+async fn gateway_selector_ordering_exact_private_cache_control_closure_and_private_hide_existence()
+{
+    let issuer_key = SigningKey::from_bytes(&[0xE1; 32]);
+    let holder_key = SigningKey::from_bytes(&[0xE2; 32]);
+    let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
+    let now = 1_700_300_000u64;
+    let catalog_uuid = [0xE0; 16];
+    let Ok(store_bytes) = StoreRecord::new(catalog_uuid).encode() else {
+        panic!("store encode");
+    };
+
+    let Ok(priv_domain) = Domain::private_from_str("corp") else {
+        panic!("priv domain");
+    };
+    let pub_token =
+        issue_public_rw_token_with_writer(&issuer_key, &holder_key, now, b"closure-writer");
+
+    let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
+    cfg.exposures = vec![
+        make_exposure(
+            SurfaceKind::Oci,
+            "heads/surface/oci",
+            priv_domain.clone(),
+            true,
+        ),
+        make_exposure(
+            SurfaceKind::Actions,
+            "heads/surface/actions",
+            priv_domain,
+            true,
+        ),
+    ];
+    let Ok(service) = TerranedService::new(
+        cfg,
+        Arc::new(ManualClock::new(now, now)),
+        Arc::new(CounterNonceSource::new([0xE3; 8], 1)),
+    ) else {
+        panic!("new svc");
+    };
+    let app = build_router(service);
+
+    // 1. Exact `/v1/private` (without trailing slash) MUST carry `Cache-Control: private, no-store`.
+    let Ok(exact_priv_req) = Request::builder()
+        .method(HttpMethod::GET)
+        .uri("/v1/private")
+        .body(Body::empty())
+    else {
+        panic!("exact priv req");
+    };
+    let Ok(resp) = app.clone().oneshot(exact_priv_req).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store"),
+        "exact /v1/private must carry Cache-Control: private, no-store"
+    );
+
+    // 2. Private OCI and Actions exposures collapse unauthenticated errors to 404 + private, no-store.
+    let Ok(oci_unauth) = Request::builder()
+        .method(HttpMethod::GET)
+        .uri("/v2/")
+        .body(Body::empty())
+    else {
+        panic!("oci unauth");
+    };
+    let Ok(resp) = app.clone().oneshot(oci_unauth).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+
+    let Ok(actions_unauth) = Request::builder()
+        .method(HttpMethod::POST)
+        .uri("/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(b"{\"key\":\"k\",\"version\":\"v\"}".to_vec()))
+    else {
+        panic!("actions unauth");
+    };
+    let Ok(resp) = app.clone().oneshot(actions_unauth).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
+
+    // 3. Malformed `Terrane-Selector` on non-catalog `/v1/store` MUST NOT return 400.
+    let Ok(store_req) = Request::builder()
+        .method(HttpMethod::GET)
+        .uri("/v1/store")
+        .header(SELECTOR_HEADER, "!!!not-base64url!!!")
+        .body(Body::empty())
+    else {
+        panic!("store req");
+    };
+    let Ok(resp) = app.clone().oneshot(store_req).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "malformed Terrane-Selector must be ignored on non-catalog /v1/store"
+    );
+
+    // 4. Malformed `Terrane-Selector` on a MISSING catalog key returns 400 (no 404 oracle)
+    //    AND does NOT consume the caller's replay nonce!
+    let target_cat = "/v1/public/catalog/demo/does-not-exist";
+    let reused_nonce = [0x5Au8; 16];
+    let mut bad_sel_req = make_signed_request(
+        HttpMethod::GET,
+        target_cat,
+        Vec::new(),
+        &pub_token,
+        &holder_key,
+        now,
+        reused_nonce,
+    );
+    bad_sel_req.headers_mut().insert(
+        SELECTOR_HEADER,
+        axum::http::HeaderValue::from_static("!!!malformed-selector!!!"),
+    );
+    let Ok(resp) = app.clone().oneshot(bad_sel_req).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "authenticated malformed Terrane-Selector must return 400 even for missing keys"
+    );
+
+    // Reusing the exact same proof/nonce with no malformed selector must be accepted
+    // (returning 404 for the missing key, proving the nonce was NOT burned on 400).
+    let retry_req = make_signed_request(
+        HttpMethod::GET,
+        target_cat,
+        Vec::new(),
+        &pub_token,
+        &holder_key,
+        now,
+        reused_nonce,
+    );
+    let Ok(resp) = app.clone().oneshot(retry_req).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 5. `WireAdapter::closure_of` enforces `Domains.Sound` on `POST /v1/public/wal/<writer>`:
+    //    an entry in `ns = "refs"` pointing to a missing object MUST be rejected, while
+    //    pointing to a live object in `Domain::Public` MUST be accepted!
+    let missing_commit = object_id(Kind::Commit, b"missing-commit-payload");
+    let writer_id = b"closure-writer".to_vec();
+    let bad_entry = WalEntry {
+        ns: b"refs".to_vec(),
+        key: b"heads/main".to_vec(),
+        content_id: missing_commit,
+        metadata: Vec::new(),
+        attested_at: now,
+        kind: EntryKind::Live,
+    };
+    let mut bad_hdr = SegmentHeader {
+        catalog_id: catalog_uuid.to_vec(),
+        domain: Domain::Public,
+        writer_id: writer_id.clone(),
+        seq: 1,
+        prev_wal_hash: GENESIS_HASH,
+        base_l1_epoch: 0,
+        delta_packs: Vec::new(),
+        token: pub_token.clone(),
+        segment_merkle_root: merkle_root(std::slice::from_ref(&bad_entry))
+            .unwrap_or_else(|e| panic!("merkle: {e}")),
+        filter_summary: Vec::new(),
+        signer: holder_key.verifying_key().to_bytes().to_vec(),
+        signature: Vec::new(),
+    };
+    let bad_pre = segment_preimage(&bad_hdr).unwrap_or_else(|e| panic!("pre: {e}"));
+    bad_hdr.signature = holder_key.sign(&bad_pre).to_bytes().to_vec();
+    let bad_seg_bytes = WalSegment {
+        header: bad_hdr,
+        entries: vec![bad_entry],
+    }
+    .encode()
+    .unwrap_or_else(|e| panic!("encode bad seg: {e}"));
+
+    let mut bad_wal_req = make_signed_request(
+        HttpMethod::POST,
+        "/v1/public/wal/closure-writer",
+        bad_seg_bytes,
+        &pub_token,
+        &holder_key,
+        now,
+        [0x61; 16],
+    );
+    bad_wal_req.headers_mut().insert(
+        header::IF_NONE_MATCH,
+        axum::http::HeaderValue::from_static("*"),
+    );
+    let Ok(resp) = app.clone().oneshot(bad_wal_req).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::BAD_REQUEST,
+        "WAL append in ns=refs pointing to missing object must be rejected by closure_of with 400"
+    );
+
+    // Upload a valid pack containing an empty tree node + signed commit in Domain::Public,
+    // then append a `refs` WAL entry pointing to that commit -> MUST succeed!
+    let token_id = pub_token
+        .id()
+        .unwrap_or_else(|e| panic!("pub token id: {e}"));
+    let (commit_id, pack_id, pack_bytes) =
+        build_test_commit_pack(&holder_key, token_id, now, "init");
+    let put_pack_req = make_signed_request(
+        HttpMethod::PUT,
+        &format!("/v1/public/packs/{}", format_digest(&pack_id)),
+        pack_bytes,
+        &pub_token,
+        &holder_key,
+        now,
+        [0x62; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(put_pack_req).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let good_entry = WalEntry {
+        ns: b"refs".to_vec(),
+        key: b"heads/main".to_vec(),
+        content_id: commit_id,
+        metadata: Vec::new(),
+        attested_at: now,
+        kind: EntryKind::Live,
+    };
+    let mut good_hdr = SegmentHeader {
+        catalog_id: catalog_uuid.to_vec(),
+        domain: Domain::Public,
+        writer_id,
+        seq: 1,
+        prev_wal_hash: GENESIS_HASH,
+        base_l1_epoch: 0,
+        delta_packs: Vec::new(),
+        token: pub_token.clone(),
+        segment_merkle_root: merkle_root(std::slice::from_ref(&good_entry))
+            .unwrap_or_else(|e| panic!("merkle: {e}")),
+        filter_summary: Vec::new(),
+        signer: holder_key.verifying_key().to_bytes().to_vec(),
+        signature: Vec::new(),
+    };
+    let good_pre = segment_preimage(&good_hdr).unwrap_or_else(|e| panic!("pre: {e}"));
+    good_hdr.signature = holder_key.sign(&good_pre).to_bytes().to_vec();
+    let good_seg_bytes = WalSegment {
+        header: good_hdr,
+        entries: vec![good_entry],
+    }
+    .encode()
+    .unwrap_or_else(|e| panic!("encode good seg: {e}"));
+
+    let mut good_wal_req = make_signed_request(
+        HttpMethod::POST,
+        "/v1/public/wal/closure-writer",
+        good_seg_bytes,
+        &pub_token,
+        &holder_key,
+        now,
+        [0x63; 16],
+    );
+    good_wal_req.headers_mut().insert(
+        header::IF_NONE_MATCH,
+        axum::http::HeaderValue::from_static("*"),
+    );
+    let Ok(resp) = app.oneshot(good_wal_req).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "WAL append in ns=refs pointing to live public commit closure must succeed"
+    );
 }

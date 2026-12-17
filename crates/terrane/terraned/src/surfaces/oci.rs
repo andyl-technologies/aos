@@ -55,6 +55,9 @@ impl SurfaceRegistry {
             auth,
             writer_out,
         ) {
+            if self.oci_policy.hide_existence {
+                return oci_error_response(StatusCode::NOT_FOUND, "NAME_UNKNOWN", "not found");
+            }
             return match err {
                 AuthCheckError::Unauthenticated => oci_error_response(
                     StatusCode::UNAUTHORIZED,

@@ -302,7 +302,7 @@
   isValidDomainCacheSlug = slug:
     builtins.stringLength slug
     >= 1
-    && builtins.stringLength slug <= 63
+    && builtins.stringLength slug <= 134
     && builtins.match "[a-z0-9-]+" slug != null;
 
   isValidCacheDomainName = domain:

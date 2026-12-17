@@ -11,9 +11,10 @@ use axum::extract::{DefaultBodyLimit, OriginalUri, Request as AxumRequest, State
 use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, Response, StatusCode, header};
 use http_body_util::{BodyExt as _, Limited};
 use terrane_authz::{
-    Proof, SELECTOR_HEADER, parse_authorization_header_within_limits, parse_selector_header_bytes,
+    Proof, SELECTOR_HEADER, Verb, parse_authorization_header_within_limits,
+    parse_selector_header_bytes,
 };
-use terrane_catalog::{ACCESS_NAMESPACE, AccessTouch};
+use terrane_catalog::{ACCESS_NAMESPACE, AccessTouch, Selector};
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::object_id;
 use terrane_format::domain::Domain;
@@ -31,7 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::surfaces::{
     SurfaceAuthContext, SurfaceDispatch, SurfaceId, SurfaceWriter, is_potentially_mutating,
-    persistence_failure_response, route_to_surface,
+    persistence_failure_response, preverify_surface_auth, route_to_surface,
 };
 
 use super::persist::{
@@ -103,7 +104,9 @@ fn parse_selector_header(headers: &HeaderMap) -> Result<Vec<u8>, ()> {
     if values.next().is_some() {
         return Err(());
     }
-    parse_selector_header_bytes(first.as_bytes()).map_err(|_| ())
+    let bytes = parse_selector_header_bytes(first.as_bytes()).map_err(|_| ())?;
+    Selector::decode(&bytes).map_err(|_| ())?;
+    Ok(bytes)
 }
 
 fn parse_wire_method(method: &HttpMethod) -> Option<Method> {
@@ -159,7 +162,21 @@ fn handle_metrics(service: &TerranedService, method: &HttpMethod) -> Response<Bo
 /// Pre-warms `pack_cache` from the backing object store (with no state lock
 /// held) if a lazily-hydrated non-default REAPI domain has shelves in
 /// `gateway.store` whose pack payloads were evicted from the bounded LRU cache.
-async fn ensure_reapi_domain_packs_cached(service: &TerranedService, raw_path: &str, body: &[u8]) {
+///
+/// Cryptographically pre-verifies caller credentials against the target domain
+/// before touching `pack_cache` or issuing any backing-store reads so
+/// unauthenticated or unauthorized callers never trigger an S3/timing oracle.
+#[allow(clippy::too_many_arguments)]
+async fn ensure_reapi_domain_packs_cached(
+    service: &TerranedService,
+    method: &HttpMethod,
+    raw_target: &str,
+    raw_path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    now: u64,
+    unix_preverified_domain: Option<&Domain>,
+) {
     let missing_packs: Vec<(Domain, Digest, String)> = {
         let state = service.inner.state.read().await;
         let Some((Some(domain_key), target_domain)) =
@@ -167,6 +184,44 @@ async fn ensure_reapi_domain_packs_cached(service: &TerranedService, raw_path: &
         else {
             return;
         };
+        let effective_policy = state.surfaces.effective_reapi_policy(&target_domain);
+        let verb = if is_potentially_mutating(SurfaceId::Reapi, method, raw_path) {
+            Verb::Commit
+        } else {
+            Verb::Read
+        };
+        let authorized = if unix_preverified_domain.is_some_and(|d| d == &target_domain) {
+            effective_policy.enabled && (verb != Verb::Commit || effective_policy.writable)
+        } else if verb == Verb::Read
+            && effective_policy.public_read
+            && effective_policy.domain == Domain::Public
+            && !headers.contains_key(header::AUTHORIZATION)
+        {
+            effective_policy.enabled
+        } else {
+            let active_recalls = state.active_recalls_for(&target_domain, &service.inner.config);
+            let replay = service
+                .inner
+                .replay
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            preverify_surface_auth(
+                SurfaceId::Reapi,
+                &effective_policy,
+                verb,
+                method,
+                raw_target,
+                headers,
+                body,
+                &service.inner.config.issuers,
+                &replay,
+                &active_recalls,
+                now,
+            )
+        };
+        if !authorized {
+            return;
+        }
         if state.hydrated_reapi_domains.contains(&domain_key)
             || state.gateway.store.get_shelf(&target_domain).is_none()
         {
@@ -191,17 +246,17 @@ async fn ensure_reapi_domain_packs_cached(service: &TerranedService, raw_path: &
             for ((pack_id, _), _) in &shelf.packs {
                 let key = (dom.clone(), *pack_id);
                 if pack_cache.peek(&key).is_none()
-                    && let Some((store_key, _)) = state.pack_locations.get(&key)
+                    && let Some((store_key, _)) = state.any_pack_location(dom, pack_id)
                 {
-                    missing.push((dom.clone(), *pack_id, store_key.clone()));
+                    missing.push((dom.clone(), *pack_id, store_key));
                 }
             }
             for ((_, pack_id, _), _) in &shelf.wal_packs {
                 let key = (dom.clone(), *pack_id);
                 if pack_cache.peek(&key).is_none()
-                    && let Some((store_key, _)) = state.pack_locations.get(&key)
+                    && let Some((store_key, _)) = state.any_pack_location(dom, pack_id)
                 {
-                    missing.push((dom.clone(), *pack_id, store_key.clone()));
+                    missing.push((dom.clone(), *pack_id, store_key));
                 }
             }
         }
@@ -236,6 +291,7 @@ fn dispatch_surface_with_state(
     now: u64,
     nonce: [u8; 16],
     preverified_writer: Option<SurfaceWriter>,
+    preverified_domain: Option<Domain>,
 ) -> Option<SurfaceDispatch> {
     let recall_domain = if surface_hint == SurfaceId::Reapi && raw_path != "/reapi/v2/capabilities"
     {
@@ -270,6 +326,7 @@ fn dispatch_surface_with_state(
         now,
         nonce,
         preverified_writer,
+        preverified_domain,
     };
     let mut reapi_loader = |target_domain: &Domain, domain_key: &str| {
         let pack_cache = service
@@ -323,29 +380,63 @@ async fn handle_surface_request(
         return empty_error_response(Outcome::Absent, None, now);
     };
 
-    let unix_preverified_writer = if surface_hint == SurfaceId::Reapi
+    let (default_surface_domain, surface_fallback_cc) = {
+        let state = service.inner.state.read().await;
+        let default_dom = state.surfaces.policy(surface_hint).domain.clone();
+        let target_dom = if surface_hint == SurfaceId::Reapi && raw_path != "/reapi/v2/capabilities"
+        {
+            state
+                .surfaces
+                .peek_reapi_target_domain(raw_path, body)
+                .map(|(_, d)| d)
+                .unwrap_or_else(|| default_dom.clone())
+        } else {
+            default_dom.clone()
+        };
+        let cc = if matches!(target_dom, Domain::Private(_)) {
+            Some(PRIVATE_CACHE_CONTROL)
+        } else {
+            None
+        };
+        (default_dom, cc)
+    };
+
+    let (unix_preverified_writer, unix_preverified_domain) = if surface_hint == SurfaceId::Reapi
         && !headers.contains_key(header::AUTHORIZATION)
         && let Some(peer) = local_unix_peer
         && peer.uid < SANDBOX_UID_BASE_MIN
     {
         let tag = format!("terraned-local-unix-uid:{}", peer.uid);
-        Some(SurfaceWriter {
-            token_id: terrane_core::ident::object_id(
-                terrane_core::base::Kind::Chunk,
-                tag.as_bytes(),
-            ),
-            author: format!("unix-uid-{}", peer.uid),
-            origin_claims: Vec::new(),
-        })
+        (
+            Some(SurfaceWriter {
+                token_id: terrane_core::ident::object_id(
+                    terrane_core::base::Kind::Chunk,
+                    tag.as_bytes(),
+                ),
+                author: format!("unix-uid-{}", peer.uid),
+                origin_claims: Vec::new(),
+            }),
+            Some(default_surface_domain),
+        )
     } else {
-        None
+        (None, None)
     };
 
     if surface_hint == SurfaceId::Reapi
         && raw_path != "/reapi/v2/capabilities"
         && (unix_preverified_writer.is_some() || headers.contains_key(header::AUTHORIZATION))
     {
-        ensure_reapi_domain_packs_cached(service, raw_path, body).await;
+        ensure_reapi_domain_packs_cached(
+            service,
+            method,
+            raw_target,
+            raw_path,
+            headers,
+            body,
+            now,
+            unix_preverified_domain.as_ref(),
+        )
+        .await;
     }
 
     let needs_persist_lock =
@@ -353,7 +444,7 @@ async fn handle_surface_request(
 
     if !needs_persist_lock {
         let Ok(nonce) = service.inner.nonces.next_nonce() else {
-            return empty_error_response(Outcome::Unavailable(5), None, now);
+            return empty_error_response(Outcome::Unavailable(5), surface_fallback_cc, now);
         };
         let mut state = service.inner.state.write().await;
         let dispatch = dispatch_surface_with_state(
@@ -369,9 +460,10 @@ async fn handle_surface_request(
             now,
             nonce,
             unix_preverified_writer,
+            unix_preverified_domain,
         );
         let Some(dispatch) = dispatch else {
-            return empty_error_response(Outcome::Absent, None, now);
+            return empty_error_response(Outcome::Absent, surface_fallback_cc, now);
         };
         service.inner.metrics.inc_surface_request(dispatch.surface);
         return dispatch.response;
@@ -380,10 +472,12 @@ async fn handle_surface_request(
     let _persist_guard = service.inner.persist_mutex.lock().await;
     let catalog_id = service.inner.config.catalog_id();
     let mut preverified_writer: Option<SurfaceWriter> = unix_preverified_writer;
+    let mut preverified_domain: Option<Domain> = unix_preverified_domain;
+    let mut uploaded_delta_packs: Vec<(Digest, Vec<u8>)> = Vec::new();
 
     for attempt in 0..MAX_SURFACE_WAL_RETRIES {
         let Ok(nonce) = service.inner.nonces.next_nonce() else {
-            return empty_error_response(Outcome::Unavailable(5), None, now);
+            return empty_error_response(Outcome::Unavailable(5), surface_fallback_cc, now);
         };
 
         let prepared = {
@@ -401,9 +495,10 @@ async fn handle_surface_request(
                 now,
                 nonce,
                 preverified_writer.clone(),
+                preverified_domain.clone(),
             );
             let Some(dispatch) = dispatch else {
-                return empty_error_response(Outcome::Absent, None, now);
+                return empty_error_response(Outcome::Absent, surface_fallback_cc, now);
             };
             if attempt == 0 {
                 service.inner.metrics.inc_surface_request(dispatch.surface);
@@ -415,8 +510,9 @@ async fn handle_surface_request(
                 .target_domain
                 .clone()
                 .unwrap_or_else(|| state.surfaces.policy(dispatch.surface).domain.clone());
-            if preverified_writer.is_none() {
+            if preverified_writer.is_none() && dispatch.writer.is_some() {
                 preverified_writer = dispatch.writer.clone();
+                preverified_domain = Some(surface_domain.clone());
             }
             let Some(ref rollback) = dispatch.rollback else {
                 return persistence_failure_response(dispatch.surface, &surface_domain);
@@ -427,6 +523,7 @@ async fn handle_surface_request(
                 dispatch.surface,
                 &surface_domain,
                 rollback,
+                &uploaded_delta_packs,
                 now,
                 service.inner.nonces.as_ref(),
             );
@@ -471,6 +568,14 @@ async fn handle_surface_request(
                 return dispatch.response;
             }
             Err(err) => {
+                for applied in &effects[..err.applied_count] {
+                    if let Effect::PutWalPack { pack, nonce, .. } = applied {
+                        let pair = (*pack, nonce.to_vec());
+                        if !uploaded_delta_packs.contains(&pair) {
+                            uploaded_delta_packs.push(pair);
+                        }
+                    }
+                }
                 {
                     let mut state = service.inner.state.write().await;
                     if err.applied_count > 0 {
@@ -487,7 +592,24 @@ async fn handle_surface_request(
                         );
                     }
                     if let Some(rb) = dispatch.rollback {
-                        state.surfaces.rollback_surface(dispatch.surface, rb);
+                        if state.store_refresh_epoch != start_refresh_epoch {
+                            state
+                                .surfaces
+                                .restore_consumed_uploads(dispatch.surface, rb);
+                            let pack_cache = service
+                                .inner
+                                .pack_cache
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            hydrate_all_surfaces(
+                                &mut state,
+                                &pack_cache,
+                                &service.inner.config,
+                                now,
+                            );
+                        } else {
+                            state.surfaces.rollback_surface(dispatch.surface, rb);
+                        }
                     }
                     service.inner.metrics.sync_public_gauges(&state);
                 }
@@ -502,7 +624,7 @@ async fn handle_surface_request(
         }
     }
 
-    empty_error_response(Outcome::Unavailable(5), None, now)
+    empty_error_response(Outcome::Unavailable(5), surface_fallback_cc, now)
 }
 
 /// Bounded background queue capacity for asynchronous `ns = "access"` LRU touch
@@ -716,28 +838,60 @@ async fn handle_raw_http(
         return handle_metrics(&service, &method);
     }
 
-    let is_private_path = raw_path_bytes.starts_with(b"/v1/private/");
+    let is_v1_path = raw_path.starts_with("/v1/") || raw_path == "/v1";
+    let is_private_path =
+        raw_path_bytes == b"/v1/private" || raw_path_bytes.starts_with(b"/v1/private/");
     let fallback_cc = if is_private_path {
         Some(PRIVATE_CACHE_CONTROL)
     } else {
         None
     };
 
-    // Enforce `max_pack` inside the handler so oversized `/v1/private/*`
-    // requests always receive a CBOR 413 with `Cache-Control: private, no-store`.
+    // Reject unauthenticated GETs on `/v1/` (other than unauthenticated
+    // `GET /v1/store`) before reading any request body so malformed or
+    // missing credentials cannot probe body-size handling.
+    if is_v1_path && method == HttpMethod::GET && raw_path != "/v1/store" {
+        let has_valid_auth = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| parse_authorization_header_within_limits(v.as_bytes()).ok())
+            .is_some();
+        let has_valid_proof = headers
+            .get("terrane-proof")
+            .and_then(|v| Proof::parse_header(v.as_bytes()).ok())
+            .is_some();
+        if !has_valid_auth || !has_valid_proof {
+            service.inner.metrics.inc_gateway_request();
+            return empty_error_response(Outcome::Absent, fallback_cc, now);
+        }
+    }
+
+    // Enforce `max_pack` inside the handler so oversized `/v1/private/*` and
+    // private-surface requests always receive a CBOR 413 with
+    // `Cache-Control: private, no-store`.
     let limited = Limited::new(request.into_body(), service.inner.config.max_pack);
     let body = match limited.collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
-            if raw_path.starts_with("/v1/") || raw_path == "/v1" {
+            if is_v1_path {
                 service.inner.metrics.inc_gateway_request();
+                return empty_error_response(Outcome::TooLarge, fallback_cc, now);
             }
-            return empty_error_response(Outcome::TooLarge, fallback_cc, now);
+            let surface_cc = if let Some(surface_id) = route_to_surface(raw_path) {
+                let state = service.inner.state.read().await;
+                if matches!(state.surfaces.policy(surface_id).domain, Domain::Private(_)) {
+                    Some(PRIVATE_CACHE_CONTROL)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            return empty_error_response(Outcome::TooLarge, surface_cc, now);
         }
     };
 
     // Dispatch non-/v1 routes to mounted protocol surfaces first.
-    if !raw_path.starts_with("/v1/") && raw_path != "/v1" {
+    if !is_v1_path {
         return handle_surface_request(
             &service,
             &method,
@@ -764,11 +918,22 @@ async fn handle_raw_http(
         .and_then(cache_control_header)
         .or(fallback_cc);
 
-    // Parse Terrane-Selector lazily after authentication + revocation so
-    // unauthenticated or revoked callers never observe a 400 validation oracle.
-    let selector_parse = parse_selector_header(&headers);
-    let selector_malformed = selector_parse.is_err();
-    let selector_bytes = selector_parse.unwrap_or_default();
+    // Only catalog read routes accept `Terrane-Selector`; validate it strictly
+    // after authentication and before key lookup / replay recording so
+    // unauthenticated callers never see 400 and authenticated callers never
+    // observe a 404-vs-400 existence oracle or burn a nonce on malformed input.
+    let is_catalog_route = matches!(
+        &parsed_route,
+        Some(Route::CatalogGet { .. } | Route::CatalogScan { .. } | Route::CatalogManifest { .. })
+    );
+    let (selector_malformed, selector_bytes) = if is_catalog_route {
+        match parse_selector_header(&headers) {
+            Ok(bytes) => (false, bytes),
+            Err(()) => (true, Vec::new()),
+        }
+    } else {
+        (false, Vec::new())
+    };
 
     let token = headers
         .get(header::AUTHORIZATION)
@@ -806,9 +971,6 @@ async fn handle_raw_http(
         Some(Route::CatalogGet { ns, .. } | Route::CatalogScan { ns, .. })
             if ns.as_slice() == ACCESS_NAMESPACE
     );
-    if is_access_read {
-        flush_access_touches(&service).await;
-    }
 
     let is_mutating_route = matches!(
         parsed_route,
@@ -882,7 +1044,7 @@ async fn handle_raw_http(
                 if !replay_ok {
                     (GatewayResponse::absent(), Vec::new(), None)
                 } else {
-                    let (response, proof_opt, loc) = {
+                    let auth_result = {
                         let state = service.inner.state.read().await;
                         let adapter = WireAdapter {
                             config: &service.inner.config,
@@ -893,15 +1055,40 @@ async fn handle_raw_http(
                             nonce,
                             now,
                         };
-                        match authenticate_read(
+                        authenticate_read(
                             &adapter,
                             &state.gateway.store,
                             state.gateway.backing.as_ref(),
                             now,
                             &wire_req,
                             route,
-                        ) {
-                            Some((token, proof)) => {
+                        )
+                    };
+                    match auth_result {
+                        None => (GatewayResponse::absent(), Vec::new(), None),
+                        Some((_token, _proof)) if is_catalog_route && selector_malformed => (
+                            GatewayResponse {
+                                outcome: Outcome::Invalid,
+                                body: GatewayBody::None,
+                            },
+                            Vec::new(),
+                            None,
+                        ),
+                        Some((token, proof)) => {
+                            if is_access_read {
+                                flush_access_touches(&service).await;
+                            }
+                            let (response, loc) = {
+                                let state = service.inner.state.read().await;
+                                let adapter = WireAdapter {
+                                    config: &service.inner.config,
+                                    catalog_id: &catalog_id,
+                                    global_recalls: &state.global_recalls,
+                                    index: &state.index,
+                                    codec: HardenedZstdCodec::default(),
+                                    nonce,
+                                    now,
+                                };
                                 let readable = token.readable_domains();
                                 let resp = serve_read(
                                     &adapter,
@@ -915,48 +1102,36 @@ async fn handle_raw_http(
                                     route,
                                 );
                                 let loc = if let GatewayBody::Pack { domain, id, .. } = &resp.body {
-                                    state.pack_locations.get(&(domain.clone(), *id)).cloned()
+                                    state.any_pack_location(domain, id)
                                 } else {
                                     None
                                 };
-                                (resp, Some(proof), loc)
-                            }
-                            None => (GatewayResponse::absent(), None, None),
-                        }
-                    };
-                    if let Some(proof) = proof_opt {
-                        let accepted = {
-                            let mut replay = service
-                                .inner
-                                .replay
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if replay.accepts(now, proof.timestamp, &proof.nonce) {
-                                let _ = replay.record(now, proof.timestamp, proof.nonce);
-                                true
+                                (resp, loc)
+                            };
+                            let accepted = {
+                                let mut replay = service
+                                    .inner
+                                    .replay
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if replay.accepts(now, proof.timestamp, &proof.nonce) {
+                                    let _ = replay.record(now, proof.timestamp, proof.nonce);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if accepted {
+                                (response, Vec::new(), loc)
                             } else {
-                                false
+                                (GatewayResponse::absent(), Vec::new(), None)
                             }
-                        };
-                        if accepted {
-                            (response, Vec::new(), loc)
-                        } else {
-                            (GatewayResponse::absent(), Vec::new(), None)
                         }
-                    } else {
-                        (response, Vec::new(), None)
                     }
                 }
             }
         }
     };
-
-    if selector_malformed {
-        if response.outcome == Outcome::Absent {
-            return empty_error_response(Outcome::Absent, cache_control, now);
-        }
-        return empty_error_response(Outcome::Invalid, cache_control, now);
-    }
 
     // Phase 2: persist accepted immutable effects to TypedStore with NO `state` lock held.
     if !effects.is_empty() {
@@ -1000,7 +1175,7 @@ async fn handle_raw_http(
                 }
                 service.inner.metrics.sync_public_gauges(&state);
                 if let GatewayBody::Pack { domain, id, .. } = &response.body {
-                    pack_location = state.pack_locations.get(&(domain.clone(), *id)).cloned();
+                    pack_location = state.any_pack_location(domain, id);
                 }
             }
             Err(err) => {
@@ -1297,6 +1472,248 @@ mod tests {
         assert_eq!(
             parse_range_headers(&headers),
             ParsedRangeHeader::Unsatisfiable
+        );
+    }
+
+    #[tokio::test]
+    async fn unix_reapi_peercred_is_scoped_to_default_domain_and_denied_on_private_tenants() {
+        use std::sync::Arc;
+
+        use axum::http::Request;
+        use ed25519_dalek::SigningKey;
+        use terrane_authz::{Grant, Pattern, RootBlock, TokenBundle, issue_token_ed25519};
+        use terrane_config::{Exposure, ReaderMode, SurfaceKind, WriterMode};
+        use terrane_format::records::StoreRecord;
+        use terrane_store::clock::{CounterNonceSource, ManualClock};
+        use terrane_surfaces::reapi::{DigestAlg, digest_of};
+        use terrane_surfaces::reapi_proto::{
+            BatchUpdateBlobsRequest, BatchUpdateBlobsRequestEntry, COMPRESSOR_IDENTITY,
+            DIGEST_FUNCTION_SHA256, FindMissingBlobsRequest, ProtoDigest,
+        };
+        use tower::ServiceExt as _;
+
+        use crate::service::{TerranedConfig, build_single_object_pack};
+        use crate::surfaces::encode_grpc_frame;
+
+        let issuer_key = SigningKey::from_bytes(&[0x71; 32]);
+        let holder_key = SigningKey::from_bytes(&[0x72; 32]);
+        let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
+        let now = 1_700_000_000u64;
+        let priv_domain =
+            Domain::private_from_str("tenant-secret").unwrap_or_else(|e| panic!("domain: {e}"));
+        let pat = Pattern::parse(b"**").unwrap_or_else(|| panic!("pat"));
+        let exposure_token = issue_token_ed25519(
+            &issuer_key,
+            RootBlock {
+                subject: b"reapi-surface".to_vec(),
+                grants: vec![
+                    Grant {
+                        domain: Domain::Public,
+                        pattern: pat.clone(),
+                        verbs: vec![Verb::Read, Verb::Commit],
+                    },
+                    Grant {
+                        domain: priv_domain.clone(),
+                        pattern: pat,
+                        verbs: vec![Verb::Read, Verb::Commit],
+                    },
+                ],
+                expiry: now + 3600,
+                holder: holder_key.verifying_key().to_bytes().to_vec(),
+                claims: Vec::new(),
+            },
+        )
+        .unwrap_or_else(|e| panic!("issue token: {e}"));
+
+        let store_bytes = StoreRecord::new([0x70; 16])
+            .encode()
+            .unwrap_or_else(|e| panic!("store: {e}"));
+        let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
+        cfg.exposures = vec![Exposure {
+            view: "heads/surface/reapi".to_owned(),
+            surface: SurfaceKind::Reapi,
+            endpoint: "127.0.0.1:0".to_owned(),
+            reader: ReaderMode::Following,
+            writer: Some(WriterMode::OnFsync),
+            token_file: String::new(),
+            retention: None,
+            domain: Domain::Public,
+            selector: None,
+            freshness: None,
+            quota_bytes: None,
+        }];
+        cfg.exposure_bundles.insert(
+            SurfaceId::Reapi,
+            TokenBundle {
+                token: exposure_token,
+                secret_key: holder_key.to_bytes().to_vec(),
+            },
+        );
+
+        let svc = TerranedService::new(
+            cfg,
+            Arc::new(ManualClock::new(now, now)),
+            Arc::new(CounterNonceSource::new([0x77; 8], 1)),
+        )
+        .unwrap_or_else(|e| panic!("new svc: {e}"));
+
+        // Seed a pack in the backing store + shelf for `private/tenant-secret`
+        // while keeping `pack_cache` empty and `hydrated_reapi_domains` empty,
+        // so we can ALSO verify no pre-auth S3/store pack-cache warmup happens!
+        let (priv_pack_id, priv_pack_bytes) =
+            build_single_object_pack(Kind::Chunk, b"private-oracle-probe".to_vec())
+                .unwrap_or_else(|| panic!("pack"));
+        let priv_idx = terrane_pack::PackVerifier::verify(
+            priv_pack_id,
+            &priv_pack_bytes,
+            &HardenedZstdCodec::default(),
+        )
+        .unwrap_or_else(|e| panic!("verify: {e}"));
+        let priv_nonce = [0x99u8; 16];
+        let priv_pack_key = terrane_format::keys::StoreKey::Pack {
+            domain: priv_domain.clone(),
+            id: priv_pack_id,
+            nonce: priv_nonce,
+        }
+        .render()
+        .unwrap_or_else(|e| panic!("render: {e}"));
+        let _ = svc
+            .inner
+            .store
+            .backend()
+            .create(&priv_pack_key, Bytes::from(priv_pack_bytes))
+            .await
+            .unwrap_or_else(|e| panic!("create pack: {e}"));
+        svc.with_state_mut(|s| {
+            let mut shelf = s.gateway.store.shelf(&priv_domain);
+            shelf.packs.push(((priv_pack_id, priv_nonce), priv_idx));
+            s.gateway.store.insert_shelf(priv_domain.clone(), shelf);
+            s.insert_pack_location(priv_domain.clone(), priv_pack_id, priv_pack_key, 128);
+        })
+        .await;
+
+        let app = build_router(svc.clone());
+        let blob = b"unix-peer-public-blob".to_vec();
+        let proto_d = ProtoDigest::from_blob(&digest_of(DigestAlg::Sha256, &blob));
+
+        // 1. Local host-UID Unix peer (no Authorization header) succeeds on the
+        //    configured default `public` domain.
+        let mut pub_req = Request::builder()
+            .method(HttpMethod::POST)
+            .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs")
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .body(Body::from(encode_grpc_frame(&BatchUpdateBlobsRequest {
+                instance_name: String::new(),
+                requests: vec![BatchUpdateBlobsRequestEntry {
+                    digest: Some(proto_d.clone()),
+                    data: blob.clone(),
+                    compressor: COMPRESSOR_IDENTITY,
+                }],
+                digest_function: DIGEST_FUNCTION_SHA256,
+            })))
+            .unwrap_or_else(|e| panic!("pub req: {e}"));
+        pub_req
+            .extensions_mut()
+            .insert(LocalUnixReapiPeer { uid: 1000 });
+        let resp = app
+            .clone()
+            .oneshot(pub_req)
+            .await
+            .unwrap_or_else(|e| panic!("pub oneshot: {e}"));
+        let collected = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("collect pub: {e}"));
+        assert_eq!(
+            collected
+                .trailers()
+                .and_then(|t| t.get("grpc-status"))
+                .and_then(|v| v.to_str().ok()),
+            Some("0"),
+            "host-UID Unix peer must succeed on configured default public domain"
+        );
+
+        // 2. Same local host-UID Unix peer WITHOUT a token targeting
+        //    `private/tenant-secret` MUST be DENIED (NOT_FOUND / 5 + private, no-store)
+        //    and MUST NOT warm `pack_cache` from the backing store!
+        let mut priv_write = Request::builder()
+            .method(HttpMethod::POST)
+            .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs")
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .body(Body::from(encode_grpc_frame(&BatchUpdateBlobsRequest {
+                instance_name: "private/tenant-secret".to_owned(),
+                requests: vec![BatchUpdateBlobsRequestEntry {
+                    digest: Some(proto_d.clone()),
+                    data: blob,
+                    compressor: COMPRESSOR_IDENTITY,
+                }],
+                digest_function: DIGEST_FUNCTION_SHA256,
+            })))
+            .unwrap_or_else(|e| panic!("priv write req: {e}"));
+        priv_write
+            .extensions_mut()
+            .insert(LocalUnixReapiPeer { uid: 1000 });
+        let resp = app
+            .clone()
+            .oneshot(priv_write)
+            .await
+            .unwrap_or_else(|e| panic!("priv write oneshot: {e}"));
+        assert_eq!(
+            resp.headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("5"),
+            "Unix SO_PEERCRED must NOT bypass auth on private/* domains"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+
+        let mut priv_read = Request::builder()
+            .method(HttpMethod::POST)
+            .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs")
+            .header(header::CONTENT_TYPE, "application/grpc")
+            .body(Body::from(encode_grpc_frame(&FindMissingBlobsRequest {
+                instance_name: "private/tenant-secret".to_owned(),
+                blob_digests: vec![proto_d],
+                digest_function: DIGEST_FUNCTION_SHA256,
+            })))
+            .unwrap_or_else(|e| panic!("priv read req: {e}"));
+        priv_read
+            .extensions_mut()
+            .insert(LocalUnixReapiPeer { uid: 1000 });
+        let resp = app
+            .oneshot(priv_read)
+            .await
+            .unwrap_or_else(|e| panic!("priv read oneshot: {e}"));
+        assert_eq!(
+            resp.headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("5"),
+            "Unix SO_PEERCRED must NOT read private/* domains without token"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+
+        let warmed = svc
+            .inner
+            .pack_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peek(&(priv_domain, priv_pack_id))
+            .is_some();
+        assert!(
+            !warmed,
+            "unauthorized private REAPI probe must NOT trigger backing-store pack_cache warmup"
         );
     }
 }

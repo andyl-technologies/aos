@@ -55,6 +55,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use aos_sandbox_core::alloc::UID_SPAN;
 use aos_sandbox_core::host_policy::TerranePolicy;
 use aos_sandbox_core::layout::{Item, sandbox_dir};
 use aos_sandbox_core::spec::{valid_base, valid_store_path};
@@ -283,10 +284,17 @@ pub fn replay_upper_meta(upper_dir: &Path, meta: &UpperMeta) -> Result<(), Strin
     let root_fd = open_dir_nofollow(upper_dir)
         .map_err(|e| format!("open upper dir {}: {e}", upper_dir.display()))?;
 
-    // Pass 1 (fail-closed validation): parse every path and verify containment
-    // beneath `upper_dir` via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
+    // Pass 1 (fail-closed validation): parse every path, validate guest
+    // userns uid/gid bounds (`0..UID_SPAN`), and verify containment beneath
+    // `upper_dir` via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`.
     let mut validated: Vec<(Vec<&str>, &UpperMetaEntry)> = Vec::with_capacity(meta.entries.len());
     for entry in &meta.entries {
+        if u64::from(entry.uid) >= UID_SPAN || u64::from(entry.gid) >= UID_SPAN {
+            return Err(format!(
+                "upper-meta entry `{}` has out-of-range uid/gid ({}:{}, must be < {UID_SPAN})",
+                entry.path, entry.uid, entry.gid
+            ));
+        }
         let segments = validate_relative_meta_path(&entry.path)?;
         let (leaf, parent_segs) = segments
             .split_last()
@@ -329,7 +337,9 @@ pub fn replay_upper_meta(upper_dir: &Path, meta: &UpperMeta) -> Result<(), Strin
             .map_err(|e| format!("open parent for `{}`: {e}", entry.path))?;
         let c_leaf =
             CString::new(*leaf).map_err(|_| format!("NUL in upper-meta path `{}`", entry.path))?;
-        let perm_mode = entry.mode & 0o7777;
+        // Strip S_ISUID (0o4000) and S_ISGID (0o2000) unconditionally on
+        // restore so untrusted snapshots cannot introduce setuid/setgid files.
+        let perm_mode = entry.mode & 0o1777;
 
         if entry.whiteout {
             // Recreate overlayfs whiteout character device (major 0, minor 0).
@@ -541,21 +551,7 @@ pub fn restore_snapshot_from_terrane(
         let staged_work = stage_dir.join("work");
         replay_upper_meta(&staged_upper, &upper_meta)?;
 
-        let out_upper = target_dir.join("upper");
-        let out_work = target_dir.join("work");
-        if out_upper.exists() {
-            make_tree_removable(&out_upper);
-            let _ = fs::remove_dir_all(&out_upper);
-        }
-        if out_work.exists() {
-            make_tree_removable(&out_work);
-            let _ = fs::remove_dir_all(&out_work);
-        }
-
-        fs::rename(&staged_upper, &out_upper)
-            .map_err(|e| format!("move restored upper/ to target: {e}"))?;
-        fs::rename(&staged_work, &out_work)
-            .map_err(|e| format!("move restored work/ to target: {e}"))?;
+        swap_restored_dirs(target_dir, &staged_upper, &staged_work)?;
 
         Ok(manifest)
     })();
@@ -565,6 +561,72 @@ pub fn restore_snapshot_from_terrane(
         let _ = fs::remove_dir_all(&stage_dir);
     }
     res
+}
+
+/// Atomically swaps staged `upper/` and `work/` into `target_dir`, preserving
+/// prior `target_dir/{upper,work}` backups and rolling them back if either
+/// rename fails.
+fn swap_restored_dirs(
+    target_dir: &Path,
+    staged_upper: &Path,
+    staged_work: &Path,
+) -> Result<(), String> {
+    let pid = std::process::id();
+    let out_upper = target_dir.join("upper");
+    let out_work = target_dir.join("work");
+    let backup_upper = target_dir.join(format!(".terrane-old-upper-{pid}"));
+    let backup_work = target_dir.join(format!(".terrane-old-work-{pid}"));
+
+    for stale in [&backup_upper, &backup_work] {
+        if stale.exists() {
+            make_tree_removable(stale);
+            let _ = fs::remove_dir_all(stale);
+        }
+    }
+
+    let had_upper = out_upper.exists();
+    if had_upper {
+        fs::rename(&out_upper, &backup_upper)
+            .map_err(|e| format!("backup existing upper/ before restore: {e}"))?;
+    }
+
+    let had_work = out_work.exists();
+    if had_work && let Err(err) = fs::rename(&out_work, &backup_work) {
+        if had_upper {
+            let _ = fs::rename(&backup_upper, &out_upper);
+        }
+        return Err(format!("backup existing work/ before restore: {err}"));
+    }
+
+    if let Err(err) = fs::rename(staged_upper, &out_upper) {
+        if had_work {
+            let _ = fs::rename(&backup_work, &out_work);
+        }
+        if had_upper {
+            let _ = fs::rename(&backup_upper, &out_upper);
+        }
+        return Err(format!("move restored upper/ to target: {err}"));
+    }
+
+    if let Err(err) = fs::rename(staged_work, &out_work) {
+        let _ = fs::rename(&out_upper, staged_upper);
+        if had_upper {
+            let _ = fs::rename(&backup_upper, &out_upper);
+        }
+        if had_work {
+            let _ = fs::rename(&backup_work, &out_work);
+        }
+        return Err(format!("move restored work/ to target: {err}"));
+    }
+
+    for backup in [&backup_upper, &backup_work] {
+        if backup.exists() {
+            make_tree_removable(backup);
+            let _ = fs::remove_dir_all(backup);
+        }
+    }
+
+    Ok(())
 }
 
 fn stage_upper_recursive(
@@ -1047,6 +1109,116 @@ mod tests {
             fs::read(target_dir.join("work/src/main.rs")).unwrap(),
             b"fn main() {}\n"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replay_upper_meta_strips_setuid_setgid_and_rejects_out_of_range_ids() {
+        let root = temp_dir("sec");
+        let upper = root.join("upper");
+        fs::create_dir_all(upper.join("bin")).unwrap();
+        fs::create_dir_all(upper.join("tmp")).unwrap();
+        fs::write(upper.join("bin/suid"), b"binary").unwrap();
+
+        // Out-of-range UID (>= UID_SPAN = 65536) must fail closed before mutating anything.
+        let bad_uid_meta = UpperMeta {
+            schema: SNAPSHOT_SCHEMA.to_string(),
+            entries: vec![UpperMetaEntry {
+                path: "bin/suid".to_string(),
+                whiteout: false,
+                opaque: false,
+                uid: 65_536,
+                gid: 0,
+                mode: 0o755,
+            }],
+        };
+        assert!(replay_upper_meta(&upper, &bad_uid_meta).is_err());
+
+        // Out-of-range GID (>= UID_SPAN = 65536) must also fail closed.
+        let bad_gid_meta = UpperMeta {
+            schema: SNAPSHOT_SCHEMA.to_string(),
+            entries: vec![UpperMetaEntry {
+                path: "bin/suid".to_string(),
+                whiteout: false,
+                opaque: false,
+                uid: 0,
+                gid: 100_000,
+                mode: 0o755,
+            }],
+        };
+        assert!(replay_upper_meta(&upper, &bad_gid_meta).is_err());
+
+        // S_ISUID (0o4000) and S_ISGID (0o2000) must be stripped while sticky (0o1000) survives.
+        let suid_meta = UpperMeta {
+            schema: SNAPSHOT_SCHEMA.to_string(),
+            entries: vec![
+                UpperMetaEntry {
+                    path: "bin/suid".to_string(),
+                    whiteout: false,
+                    opaque: false,
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o6755,
+                },
+                UpperMetaEntry {
+                    path: "tmp".to_string(),
+                    whiteout: false,
+                    opaque: false,
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o7777,
+                },
+            ],
+        };
+        let res = replay_upper_meta(&upper, &suid_meta);
+        assert!(res.is_ok(), "replay suid_meta failed: {res:?}");
+        let suid_mode = fs::symlink_metadata(upper.join("bin/suid"))
+            .map(|m| m.mode() & 0o7777)
+            .ok();
+        assert_eq!(
+            suid_mode,
+            Some(0o0755),
+            "S_ISUID and S_ISGID must be stripped on restored files"
+        );
+        let tmp_mode = fs::symlink_metadata(upper.join("tmp"))
+            .map(|m| m.mode() & 0o7777)
+            .ok();
+        assert_eq!(
+            tmp_mode,
+            Some(0o1777),
+            "S_ISUID and S_ISGID must be stripped on restored directories while preserving sticky bit"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn swap_restored_dirs_rolls_back_on_second_rename_failure() {
+        let root = temp_dir("atomic-swap");
+        let target = root.join("target");
+        let stage = root.join("stage");
+        assert!(fs::create_dir_all(target.join("upper")).is_ok());
+        assert!(fs::create_dir_all(target.join("work")).is_ok());
+        assert!(fs::write(target.join("upper/old.txt"), b"original-upper").is_ok());
+        assert!(fs::write(target.join("work/old.txt"), b"original-work").is_ok());
+
+        assert!(fs::create_dir_all(stage.join("upper")).is_ok());
+        assert!(fs::write(stage.join("upper/new.txt"), b"new-upper").is_ok());
+        // Intentionally omit `stage/work` so the second rename fails!
+        let err = swap_restored_dirs(&target, &stage.join("upper"), &stage.join("work"));
+        assert!(err.is_err());
+
+        // Prior target upper/ and work/ must be completely restored intact.
+        assert_eq!(
+            fs::read(target.join("upper/old.txt")).ok().as_deref(),
+            Some(b"original-upper".as_slice())
+        );
+        assert_eq!(
+            fs::read(target.join("work/old.txt")).ok().as_deref(),
+            Some(b"original-work".as_slice())
+        );
+        assert!(!target.join("upper/new.txt").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

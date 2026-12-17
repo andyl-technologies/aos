@@ -20,12 +20,15 @@
 //! trailing space). [`fingerprint`] sorts and deduplicates `References` to match
 //! stock Nix's `ValidPathInfo::fingerprint`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
 use crate::base32;
 use crate::store_path::StorePath;
+
+/// Maximum accepted raw `.narinfo` byte length (`1 MiB`).
+pub const MAX_NARINFO_BYTES: usize = 1024 * 1024;
 
 /// One parsed `(key, value)` narinfo line (`Terrane.Nix.Narinfo.Line`).
 pub type Line = (Vec<u8>, Vec<u8>);
@@ -174,6 +177,9 @@ pub fn split_field(line: &[u8]) -> Option<Line> {
 /// Every line must terminate with `\n` (`0x0A`) and parse via [`split_field`].
 #[must_use]
 pub fn parse(text: &[u8]) -> Option<Narinfo> {
+    if text.len() > MAX_NARINFO_BYTES {
+        return None;
+    }
     if text.is_empty() {
         return Some(Narinfo {
             text: Vec::new(),
@@ -282,16 +288,26 @@ pub fn split_words(value: &[u8]) -> Vec<&[u8]> {
 /// required key, invalid `StorePath`, invalid `NarHash`, invalid `NarSize`, or
 /// invalid `References` entry.
 pub fn check(store_dir: &[u8], lines: &[Line]) -> Result<Facts, Problem> {
-    // 1. Report the first non-`Sig` key that appears again later.
+    // 1. Report the earliest non-`Sig` key that appears more than once in O(N log N).
+    let mut first_seen: BTreeMap<&[u8], usize> = BTreeMap::new();
+    let mut earliest_dup: Option<usize> = None;
     for (idx, (key, _)) in lines.iter().enumerate() {
-        if key.as_slice() != KEY_SIG && lines[idx + 1..].iter().any(|(other, _)| other == key) {
-            return Err(Problem::Repeated(key.clone()));
+        if key.as_slice() == KEY_SIG {
+            continue;
         }
+        if let Some(&first_idx) = first_seen.get(key.as_slice()) {
+            earliest_dup = Some(earliest_dup.map_or(first_idx, |cur| cur.min(first_idx)));
+        } else {
+            first_seen.insert(key.as_slice(), idx);
+        }
+    }
+    if let Some(dup_idx) = earliest_dup {
+        return Err(Problem::Repeated(lines[dup_idx].0.clone()));
     }
 
     // 2. Check all required keys in specification order.
     for &req in REQUIRED_KEYS {
-        if !lines.iter().any(|(key, _)| key.as_slice() == req) {
+        if !first_seen.contains_key(req) {
             return Err(Problem::Missing(req.to_vec()));
         }
     }
@@ -522,5 +538,46 @@ mod tests {
                     .to_vec()
             )
         );
+    }
+
+    #[test]
+    fn check_reports_earliest_repeated_key_and_parse_enforces_byte_cap() {
+        // [A, B, B, A] must still report A (earliest repeated non-Sig key) in O(N log N).
+        let lines = vec![
+            (b"KeyA".to_vec(), b"1".to_vec()),
+            (b"KeyB".to_vec(), b"2".to_vec()),
+            (b"KeyB".to_vec(), b"3".to_vec()),
+            (b"KeyA".to_vec(), b"4".to_vec()),
+        ];
+        assert_eq!(
+            check(DEFAULT_STORE_DIR, &lines),
+            Err(Problem::Repeated(b"KeyA".to_vec()))
+        );
+
+        // Large narinfo line lists must validate without quadratic blowup.
+        let mut many_lines: Vec<Line> = (0..10_000)
+            .map(|i| (format!("Extra{i}").into_bytes(), b"v".to_vec()))
+            .collect();
+        many_lines.push((
+            KEY_STORE_PATH.to_vec(),
+            b"/nix/store/7rjj86a15146cq1d3qy068lml7n7ykzm-hello-2.12.1".to_vec(),
+        ));
+        many_lines.push((KEY_URL.to_vec(), b"nar/x.nar".to_vec()));
+        many_lines.push((KEY_COMPRESSION.to_vec(), b"none".to_vec()));
+        many_lines.push((
+            KEY_NAR_HASH.to_vec(),
+            b"sha256:0000000000000000000000000000000000000000000000000001".to_vec(),
+        ));
+        many_lines.push((KEY_NAR_SIZE.to_vec(), b"1".to_vec()));
+        assert!(check(DEFAULT_STORE_DIR, &many_lines).is_ok());
+
+        // Oversized raw narinfo text exceeding MAX_NARINFO_BYTES is rejected.
+        let mut oversized = vec![b'a'; MAX_NARINFO_BYTES + 1];
+        oversized[0] = b'K';
+        oversized[1] = b':';
+        oversized[2] = b' ';
+        let last = oversized.len() - 1;
+        oversized[last] = b'\n';
+        assert_eq!(parse(&oversized), None);
     }
 }

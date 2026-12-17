@@ -37,6 +37,7 @@ use self::oci::oci_error_response;
 use self::reapi::{ReapiDispatchOut, grpc_error};
 
 pub use self::auth::SurfaceAuthContext;
+pub(crate) use self::auth::preverify_surface_auth;
 pub use self::reapi::{decode_grpc_frames, encode_grpc_frame, encode_grpc_frame_raw};
 
 /// Default maximum payload size per upload session or decompressed blob (128 MiB).
@@ -197,7 +198,7 @@ pub struct SurfaceRollback {
     /// OCI blob upload session consumed during finalizing PUT.
     pub restored_oci_upload: Option<(String, OciUploadSession)>,
     /// Actions upload session consumed during `FinalizeCacheEntryUpload`.
-    pub restored_actions_upload: Option<(u64, ActionsUploadSession)>,
+    pub restored_actions_upload: Option<(String, ActionsUploadSession)>,
 }
 
 /// Result of dispatching one HTTP request to a mounted protocol surface.
@@ -243,6 +244,10 @@ pub struct OciUploadSession {
 pub struct ActionsUploadSession {
     /// Staged block-addressed upload.
     pub upload: ActionsUpload,
+    /// Monotonic Twirp `entry_id` returned upon finalization.
+    pub entry_id: u64,
+    /// Authorizing writer token identifier that created this upload session.
+    pub writer_token_id: Digest,
     /// Committed ordered block list from `comp=blocklist`, if received.
     pub block_list: Option<Vec<Vec<u8>>>,
     /// Insertion-order list of staged block IDs for fallback if `blocklist` is omitted.
@@ -297,11 +302,11 @@ pub struct SurfaceRegistry {
 
     /// Unified GitHub Actions WAL/L1 catalog state.
     pub actions_state: ActionsCatalogState,
-    /// Active Actions upload reservations keyed by numeric upload ID.
-    pub actions_uploads: BTreeMap<u64, ActionsUploadSession>,
-    /// Download tokens keyed by numeric download ID.
-    pub actions_downloads: BTreeMap<u64, ActionsDownloadEntry>,
-    /// Next monotonically increasing Actions upload/download ID.
+    /// Active Actions upload reservations keyed by unpredictable hex upload token.
+    pub actions_uploads: BTreeMap<String, ActionsUploadSession>,
+    /// Download tokens keyed by unpredictable hex download token.
+    pub actions_downloads: BTreeMap<String, ActionsDownloadEntry>,
+    /// Next monotonically increasing Actions Twirp `entry_id`.
     pub next_actions_id: u64,
     /// Authorization policy for the Actions surface.
     pub actions_policy: SurfaceExposurePolicy,
@@ -445,8 +450,36 @@ impl SurfaceRegistry {
                 if let Some(prev) = rollback.prev_actions_state {
                     self.actions_state = prev;
                 }
-                if let Some((upload_id, session)) = rollback.restored_actions_upload {
-                    self.actions_uploads.insert(upload_id, session);
+                if let Some((upload_token, session)) = rollback.restored_actions_upload {
+                    self.actions_uploads.insert(upload_token, session);
+                }
+            }
+        }
+    }
+
+    /// Restores only consumed upload sessions from `rollback` without clobbering
+    /// catalog state (used when a concurrent store refresh has already advanced
+    /// `TerranedState` and surfaces are about to be re-hydrated from fresher data).
+    pub(crate) fn restore_consumed_uploads(
+        &mut self,
+        surface: SurfaceId,
+        rollback: SurfaceRollback,
+    ) {
+        match surface {
+            SurfaceId::Nix => {}
+            SurfaceId::Reapi => {
+                if let Some((resource, session)) = rollback.restored_reapi_upload {
+                    self.reapi_uploads.insert(resource, session);
+                }
+            }
+            SurfaceId::Oci => {
+                if let Some((uuid, session)) = rollback.restored_oci_upload {
+                    self.oci_uploads.insert(uuid, session);
+                }
+            }
+            SurfaceId::Actions => {
+                if let Some((upload_token, session)) = rollback.restored_actions_upload {
+                    self.actions_uploads.insert(upload_token, session);
                 }
             }
         }
@@ -562,7 +595,7 @@ impl SurfaceRegistry {
         let mut writer = None;
         let mut restored_reapi_upload: Option<(String, ReapiUploadSession)> = None;
         let mut restored_oci_upload: Option<(String, OciUploadSession)> = None;
-        let mut restored_actions_upload: Option<(u64, ActionsUploadSession)> = None;
+        let mut restored_actions_upload: Option<(String, ActionsUploadSession)> = None;
 
         let mut resolved_domain = self.policy(surface).domain.clone();
         let mut response = match surface {
