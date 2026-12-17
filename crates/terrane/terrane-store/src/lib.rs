@@ -103,6 +103,7 @@ pub use terrane_pack;
 pub use terrane_wire;
 pub use url;
 pub use writer::{
-    MAX_WAL_PUBLISH_RETRIES, ObjectExistsCheck, PublishedWalSegment, StreamingPackWriter,
-    UploadedDeltaPack, WalPublisher,
+    BoundedWriterPool, DEFAULT_WRITER_POOL_SIZE, MAX_WAL_PUBLISH_RETRIES, MAX_WRITER_POOL_SIZE,
+    ObjectExistsCheck, PublishedWalSegment, StreamingPackWriter, UploadedDeltaPack, WalPublisher,
+    WriterSlotLease,
 };

@@ -70,7 +70,7 @@ use terrane_pack::{
     max_decompressed, span,
 };
 use terrane_store::{
-    Clock, CreateOutcome, NonceSource, ObjectStore, OpenMode, SwapOutcome, TypedStore,
+    Clock, CreateOutcome, LeaseTiming, NonceSource, ObjectStore, OpenMode, SwapOutcome, TypedStore,
 };
 
 use crate::error::GcError;
@@ -334,8 +334,15 @@ struct LoadedManifest {
     has_verified_snapshot: bool,
     key_and_catalog_valid: bool,
     meta_artifacts: Vec<String>,
-    root_digests: Vec<Digest>,
-    variants: Vec<Variant>,
+    shard_keys: Vec<String>,
+}
+
+/// Compact per-unique-shard summary retained during a GC cycle instead of
+/// cloning full `Vec<Variant>` allocations into every historical manifest.
+#[derive(Debug, Default)]
+struct ShardSummary {
+    roots: Vec<Digest>,
+    matched_recalled_tokens: BTreeSet<Digest>,
 }
 
 #[derive(Debug, Clone)]
@@ -349,7 +356,8 @@ struct LoadedWal {
     corrupt: bool,
     quarantined_at: Option<u64>,
     quarantine_key: Option<StoreKey>,
-    variants: Vec<Variant>,
+    root_digests: Vec<Digest>,
+    matched_recalled_tokens: BTreeSet<Digest>,
 }
 
 #[derive(Debug, Clone)]
@@ -375,9 +383,12 @@ struct LoadedRecall {
 
 type ObjectIndex = BTreeMap<(Domain, Kind, Digest), Vec<(PackIdent, IndexRow)>>;
 
-/// Maximum number of concurrent object-store `GET`/`get_range` calls issued in
-/// flight during Phase 1 inventory and Phase 2 object-graph mark.
+/// Maximum number of concurrent object-store `GET`/`get_range`/`DELETE` calls
+/// issued in flight during GC mark and sweep phases.
 const GC_IO_CONCURRENCY: usize = 16;
+
+/// Number of store operations per chunk between proactive lease-renewal checks.
+const GC_LEASE_RENEW_BATCH: usize = GC_IO_CONCURRENCY * 4;
 
 /// Executes `futs` concurrently with at most `concurrency` futures in flight,
 /// preserving deterministic input order without requiring `'static`.
@@ -628,18 +639,20 @@ impl<B: ObjectStore> Collector<B> {
         Ok(store_res.store_now)
     }
 
-    /// Renews `active` if less than half of its remaining fenced window is left.
+    /// Renews `active` if half of its safe `CLOCK_BOOTTIME` fencing window has
+    /// elapsed (matching [`terrane_store::FencedLease`]).
     async fn maybe_renew_lease(&self, active: &mut ActiveLease) -> Result<(), GcError> {
         let now_boot = self.clock.boottime_secs();
         if now_boot >= active.fencing_deadline_boottime {
             return Err(GcError::LeaseFencingExpired);
         }
-        let half_window = self
-            .config
-            .lease_term_secs
-            .saturating_sub(self.config.safety_margin_secs)
-            / 2;
-        if active.fencing_deadline_boottime.saturating_sub(now_boot) <= half_window {
+        let Ok(timing) = LeaseTiming::new(
+            self.config.lease_term_secs,
+            self.config.safety_margin_secs.max(1),
+        ) else {
+            return Ok(());
+        };
+        if active.fencing_deadline_boottime.saturating_sub(now_boot) <= timing.renewal_lead_secs() {
             self.renew_lease(active).await?;
         }
         Ok(())
@@ -703,12 +716,12 @@ impl<B: ObjectStore> Collector<B> {
         let all_entries = self.store.list_prefix("").await?;
         let mark_taken = lease.store_now;
 
+        type WalSlotKey = (Domain, Vec<u8>, u64);
         let mut pack_born: BTreeMap<PackIdent, u64> = BTreeMap::new();
         let mut idx_born: BTreeMap<PackIdent, u64> = BTreeMap::new();
-        let mut pack_tombstones: BTreeMap<PackIdent, (StoreKey, u64)> = BTreeMap::new();
-        let mut meta_tombstones: Vec<LoadedMetaTombstone> = Vec::new();
-        let mut wal_quarantines: BTreeMap<(Domain, Vec<u8>, u64), (StoreKey, u64)> =
-            BTreeMap::new();
+        let mut pack_tombstone_specs: Vec<(PackIdent, StoreKey, String, u64)> = Vec::new();
+        let mut meta_tombstone_specs: Vec<(StoreKey, String, u64)> = Vec::new();
+        let mut wal_quarantine_specs: Vec<(WalSlotKey, StoreKey, String, u64)> = Vec::new();
         let mut manifest_entries: Vec<(Domain, u64, u64, String, u64)> = Vec::new();
         let mut snapshot_keys_by_slot: BTreeMap<(Domain, u64, u64), String> = BTreeMap::new();
         let mut wal_entries: Vec<(Domain, Vec<u8>, u64, String, u64)> = Vec::new();
@@ -735,17 +748,12 @@ impl<B: ObjectStore> Collector<B> {
                             id,
                             nonce,
                         };
-                        let res = self.store.get(&tkey).await?.ok_or_else(|| {
-                            GcError::CorruptStoreObject {
-                                key: entry.key.clone(),
-                                detail: "listed pack tombstone missing during mark".to_owned(),
-                            }
-                        })?;
-                        let tomb = Tombstone::decode(&res.value)?;
-                        pack_tombstones.insert(
+                        pack_tombstone_specs.push((
                             PackIdent::Main { domain, id, nonce },
-                            (tkey, tomb.since(entry.modified)),
-                        );
+                            tkey,
+                            entry.key.clone(),
+                            entry.modified,
+                        ));
                     }
                     StoreKey::WalTombstone {
                         domain,
@@ -760,45 +768,22 @@ impl<B: ObjectStore> Collector<B> {
                             id,
                             nonce,
                         };
-                        let res = self.store.get(&tkey).await?.ok_or_else(|| {
-                            GcError::CorruptStoreObject {
-                                key: entry.key.clone(),
-                                detail: "listed WAL pack tombstone missing during mark".to_owned(),
-                            }
-                        })?;
-                        let tomb = Tombstone::decode(&res.value)?;
-                        pack_tombstones.insert(
+                        pack_tombstone_specs.push((
                             PackIdent::WalDelta {
                                 domain,
                                 writer,
                                 id,
                                 nonce,
                             },
-                            (tkey, tomb.since(entry.modified)),
-                        );
+                            tkey,
+                            entry.key.clone(),
+                            entry.modified,
+                        ));
                     }
                     StoreKey::MetaTombstone { domain, id } => {
                         domains.insert(domain.clone());
                         let tkey = StoreKey::MetaTombstone { domain, id };
-                        let res = self.store.get(&tkey).await?.ok_or_else(|| {
-                            GcError::CorruptStoreObject {
-                                key: entry.key.clone(),
-                                detail: "listed metadata tombstone missing during mark".to_owned(),
-                            }
-                        })?;
-                        let tomb = MetaTombstone::decode(&res.value)?;
-                        let target_key = String::from_utf8(tomb.target_key).map_err(|_| {
-                            GcError::CorruptStoreObject {
-                                key: entry.key.clone(),
-                                detail: "metadata tombstone target key is not valid UTF-8"
-                                    .to_owned(),
-                            }
-                        })?;
-                        meta_tombstones.push(LoadedMetaTombstone {
-                            tombstone_key: tkey,
-                            target_key,
-                            since: tomb.written.max(entry.modified),
-                        });
+                        meta_tombstone_specs.push((tkey, entry.key.clone(), entry.modified));
                     }
                     StoreKey::WalQuarantine {
                         domain,
@@ -811,20 +796,18 @@ impl<B: ObjectStore> Collector<B> {
                             writer: writer.clone(),
                             seq,
                         };
-                        let res = self.store.get(&qkey).await?.ok_or_else(|| {
-                            GcError::CorruptStoreObject {
-                                key: entry.key.clone(),
-                                detail: "listed WAL quarantine record missing during mark"
-                                    .to_owned(),
-                            }
-                        })?;
-                        let q = WalQuarantine::decode(&res.value)?;
-                        wal_quarantines.insert(
+                        wal_quarantine_specs.push((
                             (domain, writer, seq),
-                            (qkey, q.quarantined_at.max(entry.modified)),
-                        );
+                            qkey,
+                            entry.key.clone(),
+                            entry.modified,
+                        ));
                     }
-                    StoreKey::Probe { .. } => {
+                    StoreKey::Probe(_) => {
+                        probe_entries.push((entry.key.clone(), entry.modified));
+                    }
+                    StoreKey::DomainProbe { domain, .. } => {
+                        domains.insert(domain);
                         probe_entries.push((entry.key.clone(), entry.modified));
                     }
                     _ => {}
@@ -941,6 +924,139 @@ impl<B: ObjectStore> Collector<B> {
 
         report.domains_scanned = domains.len();
 
+        // Load pack tombstones, metadata tombstones, and WAL quarantine
+        // markers concurrently in bounded chunks with proactive lease renewal.
+        let mut pack_tombstones: BTreeMap<PackIdent, (StoreKey, u64)> = BTreeMap::new();
+        for chunk in pack_tombstone_specs.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let futs: Vec<_> = chunk
+                .iter()
+                .map(|(ident, tkey, raw_key, modified)| {
+                    let ident = ident.clone();
+                    let tkey = tkey.clone();
+                    let raw_key = raw_key.clone();
+                    let modified = *modified;
+                    async move {
+                        let res = self.store.get(&tkey).await?.ok_or_else(|| {
+                            GcError::CorruptStoreObject {
+                                key: raw_key,
+                                detail: "listed pack tombstone missing during mark".to_owned(),
+                            }
+                        })?;
+                        let tomb = Tombstone::decode(&res.value)?;
+                        Ok::<_, GcError>((ident, (tkey, tomb.since(modified))))
+                    }
+                })
+                .collect();
+            for item in run_bounded(futs, GC_IO_CONCURRENCY).await {
+                let (ident, val) = item?;
+                pack_tombstones.insert(ident, val);
+            }
+        }
+
+        let mut meta_tombstones: Vec<LoadedMetaTombstone> =
+            Vec::with_capacity(meta_tombstone_specs.len());
+        for chunk in meta_tombstone_specs.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let futs: Vec<_> = chunk
+                .iter()
+                .map(|(tkey, raw_key, modified)| {
+                    let tkey = tkey.clone();
+                    let raw_key = raw_key.clone();
+                    let modified = *modified;
+                    async move {
+                        let res = self.store.get(&tkey).await?.ok_or_else(|| {
+                            GcError::CorruptStoreObject {
+                                key: raw_key.clone(),
+                                detail: "listed metadata tombstone missing during mark".to_owned(),
+                            }
+                        })?;
+                        let tomb = MetaTombstone::decode(&res.value)?;
+                        let target_key = String::from_utf8(tomb.target_key).map_err(|_| {
+                            GcError::CorruptStoreObject {
+                                key: raw_key,
+                                detail: "metadata tombstone target key is not valid UTF-8"
+                                    .to_owned(),
+                            }
+                        })?;
+                        Ok::<_, GcError>(LoadedMetaTombstone {
+                            tombstone_key: tkey,
+                            target_key,
+                            since: tomb.written.max(modified),
+                        })
+                    }
+                })
+                .collect();
+            for item in run_bounded(futs, GC_IO_CONCURRENCY).await {
+                meta_tombstones.push(item?);
+            }
+        }
+
+        let mut wal_quarantines: BTreeMap<(Domain, Vec<u8>, u64), (StoreKey, u64)> =
+            BTreeMap::new();
+        for chunk in wal_quarantine_specs.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let futs: Vec<_> = chunk
+                .iter()
+                .map(|(slot_key, qkey, raw_key, modified)| {
+                    let slot_key = slot_key.clone();
+                    let qkey = qkey.clone();
+                    let raw_key = raw_key.clone();
+                    let modified = *modified;
+                    async move {
+                        let res = self.store.get(&qkey).await?.ok_or_else(|| {
+                            GcError::CorruptStoreObject {
+                                key: raw_key,
+                                detail: "listed WAL quarantine record missing during mark"
+                                    .to_owned(),
+                            }
+                        })?;
+                        let q = WalQuarantine::decode(&res.value)?;
+                        Ok::<_, GcError>((slot_key, (qkey, q.quarantined_at.max(modified))))
+                    }
+                })
+                .collect();
+            for item in run_bounded(futs, GC_IO_CONCURRENCY).await {
+                let (slot_key, val) = item?;
+                wal_quarantines.insert(slot_key, val);
+            }
+        }
+
+        // Load global and per-domain recalls FIRST so shard and WAL streaming
+        // only track the small set of recalled `TokenId`s instead of retaining
+        // full `Vec<Variant>` allocations across all historical manifests.
+        let mut loaded_recalls: Vec<LoadedRecall> = Vec::with_capacity(recall_entries.len());
+        for chunk in recall_entries.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let recall_futs: Vec<_> = chunk
+                .iter()
+                .map(|(domain, key)| {
+                    let domain = domain.clone();
+                    let key = key.clone();
+                    async move {
+                        let res = self.store.backend().get(&key).await?.ok_or_else(|| {
+                            GcError::CorruptStoreObject {
+                                key: key.clone(),
+                                detail: "listed recall entry missing during mark".to_owned(),
+                            }
+                        })?;
+                        let entry = RecallEntry::decode(&res.value)?;
+                        Ok::<_, GcError>(LoadedRecall { key, domain, entry })
+                    }
+                })
+                .collect();
+            for item in run_bounded(recall_futs, GC_IO_CONCURRENCY).await {
+                loaded_recalls.push(item?);
+            }
+        }
+        let recalled_token_ids: BTreeSet<Digest> = loaded_recalls
+            .iter()
+            .filter_map(|r| match r.entry.target {
+                RecallTarget::TokenId { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+
         // Sweep orphan pack tombstones whose `.idx` is already absent and whose
         // tombstone has aged past `grace` before building the complete-pack inventory.
         let mut swept_idents = Vec::new();
@@ -956,6 +1072,7 @@ impl<B: ObjectStore> Collector<B> {
         }
         for (ident, tkey) in swept_idents {
             if !self.config.dry_run {
+                self.maybe_renew_lease(lease).await?;
                 lease.ensure_fenced(self.clock.as_ref())?;
                 if pack_born.contains_key(&ident) {
                     let _ = self.store.backend().delete(&ident.pack_key()?).await?;
@@ -971,29 +1088,32 @@ impl<B: ObjectStore> Collector<B> {
         // or corrupt manifest, hotcache, shard, or pack-dir index so GC never
         // under-marks), deduplicating content-addressed Hotcache, PackDir, and
         // HotcacheShard fetches across historical manifests.
-        let manifest_futs: Vec<_> = manifest_entries
-            .iter()
-            .map(|(domain, epoch, seq, key, modified)| async move {
-                let res = self.store.backend().get(key).await?.ok_or_else(|| {
-                    GcError::CorruptStoreObject {
-                        key: key.clone(),
-                        detail: "listed L1 manifest missing during mark".to_owned(),
-                    }
-                })?;
-                let manifest = Manifest::decode(&res.value)?;
-                Ok::<_, GcError>((
-                    domain.clone(),
-                    *epoch,
-                    *seq,
-                    key.clone(),
-                    *modified,
-                    manifest,
-                ))
-            })
-            .collect();
         let mut raw_loaded_manifests = Vec::with_capacity(manifest_entries.len());
-        for item in run_bounded(manifest_futs, GC_IO_CONCURRENCY).await {
-            raw_loaded_manifests.push(item?);
+        for chunk in manifest_entries.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let manifest_futs: Vec<_> = chunk
+                .iter()
+                .map(|(domain, epoch, seq, key, modified)| async move {
+                    let res = self.store.backend().get(key).await?.ok_or_else(|| {
+                        GcError::CorruptStoreObject {
+                            key: key.clone(),
+                            detail: "listed L1 manifest missing during mark".to_owned(),
+                        }
+                    })?;
+                    let manifest = Manifest::decode(&res.value)?;
+                    Ok::<_, GcError>((
+                        domain.clone(),
+                        *epoch,
+                        *seq,
+                        key.clone(),
+                        *modified,
+                        manifest,
+                    ))
+                })
+                .collect();
+            for item in run_bounded(manifest_futs, GC_IO_CONCURRENCY).await {
+                raw_loaded_manifests.push(item?);
+            }
         }
 
         // Collect unique pack-dir root keys and hotcache keys across all manifests.
@@ -1020,74 +1140,90 @@ impl<B: ObjectStore> Collector<B> {
         }
 
         // Fetch unique pack-dir root indexes concurrently.
-        let pd_futs: Vec<_> = unique_pd_roots
-            .iter()
-            .map(|(pd_root_key, (domain, expected_root))| {
-                let listed = meta_objects.contains_key(pd_root_key);
-                async move {
-                    let mut shard_keys = Vec::new();
-                    if let Some(pd_res) = self.store.backend().get(pd_root_key).await? {
-                        let pd_metas = decode_pack_dir_index(&pd_res.value)?;
-                        if pack_dir_tree_root(&pd_metas)? != *expected_root {
-                            return Err(GcError::CorruptStoreObject {
-                                key: pd_root_key.clone(),
-                                detail: "pack-dir root index digest mismatch".to_owned(),
-                            });
-                        }
-                        for sm in pd_metas {
-                            shard_keys.push(
-                                (CatalogKey::PackDir {
-                                    domain: domain.clone(),
-                                    node_id: sm.node_id,
-                                })
-                                .render()?,
-                            );
-                        }
-                    } else if listed {
-                        return Err(GcError::CorruptStoreObject {
-                            key: pd_root_key.clone(),
-                            detail: "listed pack-dir root index vanished during mark".to_owned(),
-                        });
-                    }
-                    Ok::<_, GcError>((pd_root_key.clone(), shard_keys))
-                }
-            })
+        let unique_pd_vec: Vec<(String, Domain, Digest)> = unique_pd_roots
+            .into_iter()
+            .map(|(k, (d, r))| (k, d, r))
             .collect();
         let mut pd_shard_keys_by_root: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for item in run_bounded(pd_futs, GC_IO_CONCURRENCY).await {
-            let (k, sk) = item?;
-            pd_shard_keys_by_root.insert(k, sk);
+        for chunk in unique_pd_vec.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let pd_futs: Vec<_> = chunk
+                .iter()
+                .map(|(pd_root_key, domain, expected_root)| {
+                    let listed = meta_objects.contains_key(pd_root_key);
+                    async move {
+                        let mut shard_keys = Vec::new();
+                        if let Some(pd_res) = self.store.backend().get(pd_root_key).await? {
+                            let pd_metas = decode_pack_dir_index(&pd_res.value)?;
+                            if pack_dir_tree_root(&pd_metas)? != *expected_root {
+                                return Err(GcError::CorruptStoreObject {
+                                    key: pd_root_key.clone(),
+                                    detail: "pack-dir root index digest mismatch".to_owned(),
+                                });
+                            }
+                            for sm in pd_metas {
+                                shard_keys.push(
+                                    (CatalogKey::PackDir {
+                                        domain: domain.clone(),
+                                        node_id: sm.node_id,
+                                    })
+                                    .render()?,
+                                );
+                            }
+                        } else if listed {
+                            return Err(GcError::CorruptStoreObject {
+                                key: pd_root_key.clone(),
+                                detail: "listed pack-dir root index vanished during mark"
+                                    .to_owned(),
+                            });
+                        }
+                        Ok::<_, GcError>((pd_root_key.clone(), shard_keys))
+                    }
+                })
+                .collect();
+            for item in run_bounded(pd_futs, GC_IO_CONCURRENCY).await {
+                let (k, sk) = item?;
+                pd_shard_keys_by_root.insert(k, sk);
+            }
         }
 
         // Fetch and verify unique Hotcache blobs concurrently.
-        let hc_futs: Vec<_> = unique_hotcaches
-            .iter()
-            .map(|(hc_key, (_, expected_digest))| async move {
-                let hc_res = self.store.backend().get(hc_key).await?.ok_or_else(|| {
-                    GcError::CorruptStoreObject {
-                        key: hc_key.clone(),
-                        detail: "manifest hotcache missing during mark".to_owned(),
-                    }
-                })?;
-                let hc = Hotcache::decode(&hc_res.value)?;
-                if hotcache_digest(&hc)? != *expected_digest {
-                    return Err(GcError::CorruptStoreObject {
-                        key: hc_key.clone(),
-                        detail: "hotcache digest does not match manifest.hotcache_hash".to_owned(),
-                    });
-                }
-                let computed_tree_root = shard_tree_root(&hc.shards)?;
-                Ok::<_, GcError>((hc_key.clone(), hc, computed_tree_root))
-            })
+        let unique_hc_vec: Vec<(String, Digest)> = unique_hotcaches
+            .into_iter()
+            .map(|(k, (_, d))| (k, d))
             .collect();
         let mut hotcache_cache: BTreeMap<String, (Hotcache, Digest)> = BTreeMap::new();
-        for item in run_bounded(hc_futs, GC_IO_CONCURRENCY).await {
-            let (k, hc, computed_root) = item?;
-            hotcache_cache.insert(k, (hc, computed_root));
+        for chunk in unique_hc_vec.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let hc_futs: Vec<_> = chunk
+                .iter()
+                .map(|(hc_key, expected_digest)| async move {
+                    let hc_res = self.store.backend().get(hc_key).await?.ok_or_else(|| {
+                        GcError::CorruptStoreObject {
+                            key: hc_key.clone(),
+                            detail: "manifest hotcache missing during mark".to_owned(),
+                        }
+                    })?;
+                    let hc = Hotcache::decode(&hc_res.value)?;
+                    if hotcache_digest(&hc)? != *expected_digest {
+                        return Err(GcError::CorruptStoreObject {
+                            key: hc_key.clone(),
+                            detail: "hotcache digest does not match manifest.hotcache_hash"
+                                .to_owned(),
+                        });
+                    }
+                    let computed_tree_root = shard_tree_root(&hc.shards)?;
+                    Ok::<_, GcError>((hc_key.clone(), hc, computed_tree_root))
+                })
+                .collect();
+            for item in run_bounded(hc_futs, GC_IO_CONCURRENCY).await {
+                let (k, hc, computed_root) = item?;
+                hotcache_cache.insert(k, (hc, computed_root));
+            }
         }
 
         // Collect unique HotcacheShard keys across all verified Hotcaches and
-        // fetch/verify each distinct shard at most ONCE across historical manifests.
+        // stream/summarize each distinct shard ONCE (never retaining `Vec<Variant>`).
         let mut unique_shards: BTreeMap<String, Digest> = BTreeMap::new();
         for (domain, _, _, _, _, manifest) in &raw_loaded_manifests {
             let hc_key = (CatalogKey::Hotcache {
@@ -1117,77 +1253,103 @@ impl<B: ObjectStore> Collector<B> {
             }
         }
 
-        let shard_futs: Vec<_> = unique_shards
-            .iter()
-            .map(|(sh_key, expected_node_id)| async move {
-                let sh_res = self.store.backend().get(sh_key).await?.ok_or_else(|| {
-                    GcError::CorruptStoreObject {
-                        key: sh_key.clone(),
-                        detail: "hotcache shard missing during mark".to_owned(),
+        let unique_shard_vec: Vec<(String, Digest)> = unique_shards.into_iter().collect();
+        let mut shard_summary_cache: BTreeMap<String, ShardSummary> = BTreeMap::new();
+        for chunk in unique_shard_vec.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let shard_futs: Vec<_> = chunk
+                .iter()
+                .map(|(sh_key, expected_node_id)| {
+                    let recalled_ref = &recalled_token_ids;
+                    async move {
+                        let sh_res = self.store.backend().get(sh_key).await?.ok_or_else(|| {
+                            GcError::CorruptStoreObject {
+                                key: sh_key.clone(),
+                                detail: "hotcache shard missing during mark".to_owned(),
+                            }
+                        })?;
+                        let records = decode_shard(&sh_res.value)?;
+                        if shard_digest(&records)? != *expected_node_id {
+                            return Err(GcError::CorruptStoreObject {
+                                key: sh_key.clone(),
+                                detail: "hotcache shard digest mismatch".to_owned(),
+                            });
+                        }
+                        let mut root_set: BTreeSet<Digest> = BTreeSet::new();
+                        let mut matched_recalled_tokens: BTreeSet<Digest> = BTreeSet::new();
+                        for rec in &records {
+                            if recalled_ref.contains(&rec.val.writer_token_id) {
+                                matched_recalled_tokens.insert(rec.val.writer_token_id);
+                            }
+                            let variant = record_to_variant(rec);
+                            for r in live_object_roots(&variant) {
+                                root_set.insert(r);
+                            }
+                        }
+                        Ok::<_, GcError>((
+                            sh_key.clone(),
+                            ShardSummary {
+                                roots: root_set.into_iter().collect(),
+                                matched_recalled_tokens,
+                            },
+                        ))
                     }
-                })?;
-                let records = decode_shard(&sh_res.value)?;
-                if shard_digest(&records)? != *expected_node_id {
-                    return Err(GcError::CorruptStoreObject {
-                        key: sh_key.clone(),
-                        detail: "hotcache shard digest mismatch".to_owned(),
-                    });
-                }
-                let mut shard_roots = Vec::new();
-                let mut shard_variants = Vec::with_capacity(records.len());
-                for rec in &records {
-                    let variant = record_to_variant(rec);
-                    shard_roots.extend(live_object_roots(&variant));
-                    shard_variants.push(variant);
-                }
-                Ok::<_, GcError>((sh_key.clone(), shard_roots, shard_variants))
-            })
-            .collect();
-        let mut shard_cache: BTreeMap<String, (Vec<Digest>, Vec<Variant>)> = BTreeMap::new();
-        for item in run_bounded(shard_futs, GC_IO_CONCURRENCY).await {
-            let (sh_key, s_roots, s_variants) = item?;
-            shard_cache.insert(sh_key, (s_roots, s_variants));
+                })
+                .collect();
+            for item in run_bounded(shard_futs, GC_IO_CONCURRENCY).await {
+                let (sh_key, summary) = item?;
+                shard_summary_cache.insert(sh_key, summary);
+            }
         }
 
         // Fetch and verify companion `Snapshot` objects for listed manifests
         // concurrently so snapshot-less, corrupted, or unsigned manifests are
         // never treated as accepted / latest.
         let catalog_id = lease.store_record.catalog_id();
-        let snap_futs: Vec<_> = raw_loaded_manifests
+        let snap_specs: Vec<(Domain, u64, u64, String, Manifest)> = raw_loaded_manifests
             .iter()
             .filter_map(|(domain, epoch, seq, _, _, manifest)| {
                 let snap_key = snapshot_keys_by_slot
                     .get(&(domain.clone(), *epoch, *seq))?
                     .clone();
-                let cid = catalog_id;
-                let dom = domain.clone();
-                let ep = *epoch;
-                let sq = *seq;
-                let m_clone = manifest.clone();
-                Some(async move {
-                    let Some(snap_res) = self.store.backend().get(&snap_key).await? else {
-                        return Ok::<_, GcError>(((dom, ep, sq), false));
-                    };
-                    let verified = match Snapshot::decode(&snap_res.value) {
-                        Ok(snap) => self.verify_companion_snapshot(&cid, &dom, &m_clone, &snap),
-                        Err(_) => false,
-                    };
-                    Ok(((dom, ep, sq), verified))
-                })
+                Some((domain.clone(), *epoch, *seq, snap_key, manifest.clone()))
             })
             .collect();
         let mut verified_snapshots: BTreeMap<(Domain, u64, u64), bool> = BTreeMap::new();
-        for item in run_bounded(snap_futs, GC_IO_CONCURRENCY).await {
-            let (slot, ok) = item?;
-            verified_snapshots.insert(slot, ok);
+        for chunk in snap_specs.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let snap_futs: Vec<_> = chunk
+                .iter()
+                .map(|(domain, epoch, seq, snap_key, manifest)| {
+                    let cid = catalog_id;
+                    let dom = domain.clone();
+                    let ep = *epoch;
+                    let sq = *seq;
+                    async move {
+                        let Some(snap_res) = self.store.backend().get(snap_key).await? else {
+                            return Ok::<_, GcError>(((dom, ep, sq), false));
+                        };
+                        let verified = match Snapshot::decode(&snap_res.value) {
+                            Ok(snap) => self.verify_companion_snapshot(&cid, &dom, manifest, &snap),
+                            Err(_) => false,
+                        };
+                        Ok(((dom, ep, sq), verified))
+                    }
+                })
+                .collect();
+            for item in run_bounded(snap_futs, GC_IO_CONCURRENCY).await {
+                let (slot, ok) = item?;
+                verified_snapshots.insert(slot, ok);
+            }
         }
 
+        // Store ONLY lightweight `shard_keys` on each `LoadedManifest` — zero
+        // cloned `Vec<Variant>` or `Vec<Digest>` per historical manifest!
         let mut loaded_manifests: Vec<LoadedManifest> =
             Vec::with_capacity(raw_loaded_manifests.len());
         for (domain, epoch, seq, key, modified, manifest) in raw_loaded_manifests {
             let mut meta_artifacts = Vec::new();
-            let mut root_digests = Vec::new();
-            let mut variants = Vec::new();
+            let mut shard_keys = Vec::new();
 
             let snap_key = (CatalogKey::Snapshot {
                 domain: domain.clone(),
@@ -1214,17 +1376,14 @@ impl<B: ObjectStore> Collector<B> {
             .render()?;
             meta_artifacts.push(hc_key.clone());
             if let Some((hc, _)) = hotcache_cache.get(&hc_key) {
+                shard_keys.reserve(hc.shards.len());
                 for sm in &hc.shards {
                     let sh_key = (CatalogKey::HotcacheShard {
                         domain: domain.clone(),
                         node_id: sm.node_id,
                     })
                     .render()?;
-                    meta_artifacts.push(sh_key.clone());
-                    if let Some((s_roots, s_variants)) = shard_cache.get(&sh_key) {
-                        root_digests.extend_from_slice(s_roots);
-                        variants.extend(s_variants.iter().cloned());
-                    }
+                    shard_keys.push(sh_key);
                 }
             }
 
@@ -1248,32 +1407,35 @@ impl<B: ObjectStore> Collector<B> {
                 has_verified_snapshot,
                 key_and_catalog_valid,
                 meta_artifacts,
-                root_digests,
-                variants,
+                shard_keys,
             });
         }
+        drop(hotcache_cache);
         report.manifests_scanned = loaded_manifests.len();
 
-        // Compute per-domain accepted & latest accepted manifests using
-        // `resolve_latest_manifest_keyed` semantics requiring a verified
-        // companion Snapshot, matching key `(epoch, seq)`, matching
-        // `catalog_id`, and an uncorrupted contiguous manifest chain.
-        let mut latest_manifest_by_domain: BTreeMap<Domain, LoadedManifest> = BTreeMap::new();
-        let mut accepted_manifests_by_domain: BTreeMap<Domain, Vec<LoadedManifest>> =
-            BTreeMap::new();
+        // Compute per-domain accepted & latest accepted manifest indices using
+        // `resolve_latest_manifest_keyed` (without cloning `LoadedManifest`).
+        let mut latest_manifest_by_domain: BTreeMap<Domain, usize> = BTreeMap::new();
+        let mut accepted_manifests_by_domain: BTreeMap<Domain, Vec<usize>> = BTreeMap::new();
         for domain in &domains {
-            let domain_raw: Vec<&LoadedManifest> = loaded_manifests
+            let domain_indices: Vec<usize> = loaded_manifests
                 .iter()
-                .filter(|m| &m.domain == domain)
+                .enumerate()
+                .filter(|(_, m)| &m.domain == domain)
+                .map(|(idx, _)| idx)
                 .collect();
-            let verified_hashes: BTreeSet<Digest> = domain_raw
+            let verified_hashes: BTreeSet<Digest> = domain_indices
                 .iter()
+                .map(|&idx| &loaded_manifests[idx])
                 .filter(|m| m.has_verified_snapshot && m.key_and_catalog_valid)
                 .filter_map(|m| manifest_hash(&m.manifest).ok())
                 .collect();
-            let keyed: Vec<(Vec<u8>, Manifest)> = domain_raw
+            let keyed: Vec<(Vec<u8>, Manifest)> = domain_indices
                 .iter()
-                .map(|m| (m.key.as_bytes().to_vec(), m.manifest.clone()))
+                .map(|&idx| {
+                    let m = &loaded_manifests[idx];
+                    (m.key.as_bytes().to_vec(), m.manifest.clone())
+                })
                 .collect();
 
             if let Some(latest_m) = resolve_latest_manifest_keyed(
@@ -1288,20 +1450,19 @@ impl<B: ObjectStore> Collector<B> {
                 &keyed,
             ) {
                 let max_ep = latest_m.compactor_epoch;
-                let mut accepted: Vec<LoadedManifest> = domain_raw
+                let mut accepted: Vec<usize> = domain_indices
                     .into_iter()
-                    .filter(|m| {
+                    .filter(|&idx| {
+                        let m = &loaded_manifests[idx];
                         m.has_verified_snapshot && m.key_and_catalog_valid && m.epoch == max_ep
                     })
-                    .cloned()
                     .collect();
-                accepted.sort_by_key(|m| m.seq);
-                if let Some(latest) = accepted
-                    .iter()
-                    .find(|m| m.epoch == latest_m.compactor_epoch && m.seq == latest_m.seq)
-                    .cloned()
-                {
-                    latest_manifest_by_domain.insert(domain.clone(), latest);
+                accepted.sort_by_key(|&idx| loaded_manifests[idx].seq);
+                if let Some(&latest_idx) = accepted.iter().find(|&&idx| {
+                    let m = &loaded_manifests[idx];
+                    m.epoch == latest_m.compactor_epoch && m.seq == latest_m.seq
+                }) {
+                    latest_manifest_by_domain.insert(domain.clone(), latest_idx);
                 }
                 accepted_manifests_by_domain.insert(domain.clone(), accepted);
             } else {
@@ -1309,111 +1470,116 @@ impl<B: ObjectStore> Collector<B> {
             }
         }
 
-        // Load L0 WAL segments concurrently, enforcing structural header checks
-        // always and full cryptographic `validate_segment` verification when
-        // `issuer_keys` are configured. Corrupt or unauthenticated WALs are
-        // isolated with `segment: None` so they never inject live roots.
-        let wal_futs: Vec<_> = wal_entries
-            .into_iter()
-            .map(|(domain, writer, seq, key, modified)| {
-                let qinfo = wal_quarantines
-                    .get(&(domain.clone(), writer.clone(), seq))
-                    .map(|(k, ts)| (k.clone(), *ts));
-                let cid = catalog_id;
-                async move {
-                    let Some(res) = self.store.backend().get(&key).await? else {
-                        return Ok::<_, GcError>(None);
-                    };
-                    let (qkey, quarantined_at) =
-                        qinfo.map_or((None, None), |(k, ts)| (Some(k), Some(ts)));
-                    let dummy_env = empty_envelope();
-                    let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
-                    let loaded = match WalSegment::decode(&res.value) {
-                        Ok(seg) => {
-                            let ps = PulledSegment {
-                                key_seq: seq,
-                                server_created_at: modified,
-                                segment: seg.clone(),
-                            };
-                            if self.validate_wal_segment(&cid, &domain, &writer, &ps, &auth_scheme)
-                            {
-                                let attributed = attribute_segment(&ps);
-                                let mut variants = Vec::new();
-                                for attr in &attributed {
-                                    if let Ok(rec) = record_of_attributed(&auth_scheme, attr) {
-                                        variants.push(record_to_variant(&rec));
+        // Load L0 WAL segments concurrently, retaining only extracted roots and
+        // matched recalled token IDs (dropping full `Vec<Variant>` immediately).
+        let mut loaded_wals: Vec<LoadedWal> = Vec::with_capacity(wal_entries.len());
+        for chunk in wal_entries.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let wal_futs: Vec<_> = chunk
+                .iter()
+                .map(|(domain, writer, seq, key, modified)| {
+                    let domain = domain.clone();
+                    let writer = writer.clone();
+                    let seq = *seq;
+                    let key = key.clone();
+                    let modified = *modified;
+                    let qinfo = wal_quarantines
+                        .get(&(domain.clone(), writer.clone(), seq))
+                        .map(|(k, ts)| (k.clone(), *ts));
+                    let cid = catalog_id;
+                    let recalled_ref = &recalled_token_ids;
+                    async move {
+                        let Some(res) = self.store.backend().get(&key).await? else {
+                            return Ok::<_, GcError>(None);
+                        };
+                        let (qkey, quarantined_at) =
+                            qinfo.map_or((None, None), |(k, ts)| (Some(k), Some(ts)));
+                        let dummy_env = empty_envelope();
+                        let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
+                        let loaded = match WalSegment::decode(&res.value) {
+                            Ok(seg) => {
+                                let ps = PulledSegment {
+                                    key_seq: seq,
+                                    server_created_at: modified,
+                                    segment: seg.clone(),
+                                };
+                                if self.validate_wal_segment(
+                                    &cid,
+                                    &domain,
+                                    &writer,
+                                    &ps,
+                                    &auth_scheme,
+                                ) {
+                                    let attributed = attribute_segment(&ps);
+                                    let mut root_set: BTreeSet<Digest> = BTreeSet::new();
+                                    let mut matched_recalled_tokens: BTreeSet<Digest> =
+                                        BTreeSet::new();
+                                    for attr in &attributed {
+                                        if let Ok(rec) = record_of_attributed(&auth_scheme, attr) {
+                                            if recalled_ref.contains(&rec.val.writer_token_id) {
+                                                matched_recalled_tokens
+                                                    .insert(rec.val.writer_token_id);
+                                            }
+                                            let variant = record_to_variant(&rec);
+                                            for r in live_object_roots(&variant) {
+                                                root_set.insert(r);
+                                            }
+                                        }
+                                    }
+                                    LoadedWal {
+                                        key,
+                                        domain,
+                                        writer,
+                                        seq,
+                                        created_at: modified,
+                                        segment: Some(seg),
+                                        corrupt: false,
+                                        quarantined_at,
+                                        quarantine_key: qkey,
+                                        root_digests: root_set.into_iter().collect(),
+                                        matched_recalled_tokens,
+                                    }
+                                } else {
+                                    LoadedWal {
+                                        key,
+                                        domain,
+                                        writer,
+                                        seq,
+                                        created_at: modified,
+                                        segment: None,
+                                        corrupt: true,
+                                        quarantined_at,
+                                        quarantine_key: qkey,
+                                        root_digests: Vec::new(),
+                                        matched_recalled_tokens: BTreeSet::new(),
                                     }
                                 }
-                                LoadedWal {
-                                    key,
-                                    domain,
-                                    writer,
-                                    seq,
-                                    created_at: modified,
-                                    segment: Some(seg),
-                                    corrupt: false,
-                                    quarantined_at,
-                                    quarantine_key: qkey,
-                                    variants,
-                                }
-                            } else {
-                                LoadedWal {
-                                    key,
-                                    domain,
-                                    writer,
-                                    seq,
-                                    created_at: modified,
-                                    segment: None,
-                                    corrupt: true,
-                                    quarantined_at,
-                                    quarantine_key: qkey,
-                                    variants: Vec::new(),
-                                }
                             }
-                        }
-                        Err(_) => LoadedWal {
-                            key,
-                            domain,
-                            writer,
-                            seq,
-                            created_at: modified,
-                            segment: None,
-                            corrupt: true,
-                            quarantined_at,
-                            quarantine_key: qkey,
-                            variants: Vec::new(),
-                        },
-                    };
-                    Ok(Some(loaded))
+                            Err(_) => LoadedWal {
+                                key,
+                                domain,
+                                writer,
+                                seq,
+                                created_at: modified,
+                                segment: None,
+                                corrupt: true,
+                                quarantined_at,
+                                quarantine_key: qkey,
+                                root_digests: Vec::new(),
+                                matched_recalled_tokens: BTreeSet::new(),
+                            },
+                        };
+                        Ok(Some(loaded))
+                    }
+                })
+                .collect();
+            for item in run_bounded(wal_futs, GC_IO_CONCURRENCY).await {
+                if let Some(w) = item? {
+                    loaded_wals.push(w);
                 }
-            })
-            .collect();
-        let mut loaded_wals: Vec<LoadedWal> = Vec::new();
-        for item in run_bounded(wal_futs, GC_IO_CONCURRENCY).await {
-            if let Some(w) = item? {
-                loaded_wals.push(w);
             }
         }
         report.wals_scanned = loaded_wals.len();
-
-        // Load global and per-domain recalls concurrently (fail-closed on corrupt recall).
-        let recall_futs: Vec<_> = recall_entries
-            .into_iter()
-            .map(|(domain, key)| async move {
-                let res = self.store.backend().get(&key).await?.ok_or_else(|| {
-                    GcError::CorruptStoreObject {
-                        key: key.clone(),
-                        detail: "listed recall entry missing during mark".to_owned(),
-                    }
-                })?;
-                let entry = RecallEntry::decode(&res.value)?;
-                Ok::<_, GcError>(LoadedRecall { key, domain, entry })
-            })
-            .collect();
-        let mut loaded_recalls: Vec<LoadedRecall> = Vec::new();
-        for item in run_bounded(recall_futs, GC_IO_CONCURRENCY).await {
-            loaded_recalls.push(item?);
-        }
 
         // Enforce Phase 1 mark budget strictly before descending into Phase 2.
         let phase1_elapsed = self.clock.boottime_secs().saturating_sub(mark_start_boot);
@@ -1430,7 +1596,7 @@ impl<B: ObjectStore> Collector<B> {
         let mut live_meta: BTreeSet<String> = BTreeSet::new();
         let mut live_delta_packs: BTreeSet<PackIdent> = BTreeSet::new();
         let mut live_wal_base_seqs: BTreeSet<(Domain, u64)> = BTreeSet::new();
-        let mut domain_roots: BTreeMap<Domain, Vec<Digest>> = BTreeMap::new();
+        let mut domain_roots: BTreeMap<Domain, BTreeSet<Digest>> = BTreeMap::new();
 
         // Mark delta packs, pinned base epochs, and variant roots of ALL listed
         // WALs (including compacted-but-unaged segments until `deleteWal`
@@ -1449,36 +1615,38 @@ impl<B: ObjectStore> Collector<B> {
                     }
                 }
                 let entry_roots = domain_roots.entry(w.domain.clone()).or_default();
-                for variant in &w.variants {
-                    entry_roots.extend(live_object_roots(variant));
+                for &root in &w.root_digests {
+                    entry_roots.insert(root);
                 }
             }
         }
 
-        // Seed roots from ALL live manifests (latest accepted, within `grace`,
-        // pinned by a listed WAL's `base_l1_epoch`, or not yet superseded past
-        // `grace` — matching `gc_model::manifest_live`). Verified-snapshot
-        // manifests in an equivocating domain stay live (fail-closed), while
-        // orphaned unverified/snapshot-less manifests only pin objects while
-        // within `grace` or pinned by a WAL.
-        let accepted_manifest_keys: BTreeSet<&str> = accepted_manifests_by_domain
+        // Seed roots from ALL live manifests, deduplicating shard traversal so
+        // each unique `(domain, shard_key)` contributes its roots ONCE even
+        // across thousands of historical manifests.
+        let accepted_manifest_indices: BTreeSet<usize> = accepted_manifests_by_domain
             .values()
-            .flat_map(|v| v.iter().map(|m| m.key.as_str()))
+            .flat_map(|v| v.iter().copied())
             .collect();
-        for m in &loaded_manifests {
+        let mut live_shards_by_domain: BTreeMap<Domain, BTreeSet<&str>> = BTreeMap::new();
+        for (idx, m) in loaded_manifests.iter().enumerate() {
             for mk in &m.meta_artifacts {
                 live_meta.insert(mk.clone());
             }
+            for sk in &m.shard_keys {
+                live_meta.insert(sk.clone());
+            }
             let within_grace = m.created_at.saturating_add(self.config.timing.grace) > mark_taken;
             let pinned_by_wal = live_wal_base_seqs.contains(&(m.domain.clone(), m.seq));
-            let is_live_manifest = if accepted_manifest_keys.contains(m.key.as_str()) {
+            let is_live_manifest = if accepted_manifest_indices.contains(&idx) {
                 let is_latest = latest_manifest_by_domain
                     .get(&m.domain)
-                    .is_some_and(|latest| latest.epoch == m.epoch && latest.seq == m.seq);
+                    .is_some_and(|&latest_idx| latest_idx == idx);
                 let superseded_past_grace = accepted_manifests_by_domain
                     .get(&m.domain)
                     .is_some_and(|acc| {
-                        acc.iter().any(|succ| {
+                        acc.iter().any(|&succ_idx| {
+                            let succ = &loaded_manifests[succ_idx];
                             succ.seq > m.seq
                                 && succ.created_at.saturating_add(self.config.timing.list_lag)
                                     < mark_taken
@@ -1489,11 +1657,12 @@ impl<B: ObjectStore> Collector<B> {
                 is_latest || within_grace || pinned_by_wal || !superseded_past_grace
             } else if m.has_verified_snapshot && m.key_and_catalog_valid {
                 match latest_manifest_by_domain.get(&m.domain) {
-                    Some(latest) if m.epoch < latest.epoch => {
+                    Some(&latest_idx) if m.epoch < loaded_manifests[latest_idx].epoch => {
                         let has_aged_accepted = accepted_manifests_by_domain
                             .get(&m.domain)
                             .is_some_and(|acc| {
-                                acc.iter().any(|m2| {
+                                acc.iter().any(|&m2_idx| {
+                                    let m2 = &loaded_manifests[m2_idx];
                                     m2.created_at.saturating_add(self.config.timing.list_lag)
                                         < mark_taken
                                         && m2.created_at.saturating_add(self.config.timing.grace)
@@ -1509,10 +1678,20 @@ impl<B: ObjectStore> Collector<B> {
                 within_grace || pinned_by_wal
             };
             if is_live_manifest {
-                domain_roots
-                    .entry(m.domain.clone())
-                    .or_default()
-                    .extend_from_slice(&m.root_digests);
+                let dom_shards = live_shards_by_domain.entry(m.domain.clone()).or_default();
+                for sk in &m.shard_keys {
+                    dom_shards.insert(sk.as_str());
+                }
+            }
+        }
+        for (domain, shard_set) in live_shards_by_domain {
+            let entry_roots = domain_roots.entry(domain).or_default();
+            for sk in shard_set {
+                if let Some(summary) = shard_summary_cache.get(sk) {
+                    for &root in &summary.roots {
+                        entry_roots.insert(root);
+                    }
+                }
             }
         }
 
@@ -1533,27 +1712,36 @@ impl<B: ObjectStore> Collector<B> {
                 orphan_packs.push((ident.clone(), born));
             }
         }
-        let idx_futs: Vec<_> = complete_pack_specs
-            .into_iter()
-            .map(|(ident, born, idx_key, tombstone_since)| async move {
-                let res = self.store.backend().get(&idx_key).await?.ok_or_else(|| {
-                    GcError::CorruptStoreObject {
-                        key: idx_key.clone(),
-                        detail: "listed pack index vanished during mark".to_owned(),
+        for chunk in complete_pack_specs.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let idx_futs: Vec<_> = chunk
+                .iter()
+                .map(|(ident, born, idx_key, tombstone_since)| {
+                    let ident = ident.clone();
+                    let born = *born;
+                    let idx_key = idx_key.clone();
+                    let tombstone_since = *tombstone_since;
+                    async move {
+                        let res = self.store.backend().get(&idx_key).await?.ok_or_else(|| {
+                            GcError::CorruptStoreObject {
+                                key: idx_key.clone(),
+                                detail: "listed pack index vanished during mark".to_owned(),
+                            }
+                        })?;
+                        let index = decode_index(&res.value)?;
+                        Ok::<_, GcError>(LivePack {
+                            ident,
+                            index,
+                            born,
+                            tombstone_since,
+                        })
                     }
-                })?;
-                let index = decode_index(&res.value)?;
-                Ok::<_, GcError>(LivePack {
-                    ident,
-                    index,
-                    born,
-                    tombstone_since,
                 })
-            })
-            .collect();
-        for item in run_bounded(idx_futs, GC_IO_CONCURRENCY).await {
-            let pack = item?;
-            complete_packs.insert(pack.ident.clone(), pack);
+                .collect();
+            for item in run_bounded(idx_futs, GC_IO_CONCURRENCY).await {
+                let pack = item?;
+                complete_packs.insert(pack.ident.clone(), pack);
+            }
         }
         for (ident, &born) in &idx_born {
             if !pack_born.contains_key(ident) {
@@ -1612,6 +1800,7 @@ impl<B: ObjectStore> Collector<B> {
             lease,
             mark_taken,
             &loaded_wals,
+            &loaded_manifests,
             &latest_manifest_by_domain,
             &mut report,
         )
@@ -1645,6 +1834,7 @@ impl<B: ObjectStore> Collector<B> {
             mark_taken,
             &loaded_recalls,
             &loaded_manifests,
+            &shard_summary_cache,
             &loaded_wals,
             &mut report,
         )
@@ -1661,12 +1851,25 @@ impl<B: ObjectStore> Collector<B> {
         if !stale_probes.is_empty() && !self.config.dry_run {
             let _ = self.verify_store_uuid(lease).await?;
         }
-        for probe_key in stale_probes {
-            if !self.config.dry_run {
-                lease.ensure_fenced(self.clock.as_ref())?;
-                let _ = self.store.backend().delete(&probe_key).await?;
+        if self.config.dry_run {
+            report.probes_deleted += stale_probes.len();
+        } else {
+            for chunk in stale_probes.chunks(GC_LEASE_RENEW_BATCH) {
+                self.maybe_renew_lease(lease).await?;
+                let lease_ref: &ActiveLease = lease;
+                let futs: Vec<_> = chunk
+                    .iter()
+                    .map(|probe_key| async move {
+                        lease_ref.ensure_fenced(self.clock.as_ref())?;
+                        let _ = self.store.backend().delete(probe_key).await?;
+                        Ok::<(), GcError>(())
+                    })
+                    .collect();
+                for item in run_bounded(futs, GC_IO_CONCURRENCY).await {
+                    item?;
+                    report.probes_deleted += 1;
+                }
             }
-            report.probes_deleted += 1;
         }
 
         Ok(report)
@@ -1754,7 +1957,7 @@ impl<B: ObjectStore> Collector<B> {
         &self,
         lease: &mut ActiveLease,
         object_index: &ObjectIndex,
-        domain_roots: &BTreeMap<Domain, Vec<Digest>>,
+        domain_roots: &BTreeMap<Domain, BTreeSet<Digest>>,
     ) -> Result<BTreeSet<(Domain, Digest)>, GcError> {
         let mut live: BTreeSet<(Domain, Digest)> = BTreeSet::new();
         let mut queue: VecDeque<(Domain, Digest)> = VecDeque::new();
@@ -1797,6 +2000,7 @@ impl<B: ObjectStore> Collector<B> {
                 continue;
             }
 
+            self.maybe_renew_lease(lease).await?;
             let fetch_futs: Vec<_> = batch
                 .iter()
                 .map(|(domain, digest)| async move {
@@ -1976,6 +2180,7 @@ impl<B: ObjectStore> Collector<B> {
                 && !pack_tombstones.contains_key(ident)
             {
                 if !self.config.dry_run {
+                    self.maybe_renew_lease(lease).await?;
                     lease.ensure_fenced(self.clock.as_ref())?;
                     let tomb = Tombstone {
                         epoch: lease.lease.epoch,
@@ -1992,6 +2197,7 @@ impl<B: ObjectStore> Collector<B> {
         for (ident, born) in orphan_indexes {
             if born.saturating_add(self.config.timing.grace) <= mark_taken {
                 if !self.config.dry_run {
+                    self.maybe_renew_lease(lease).await?;
                     lease.ensure_fenced(self.clock.as_ref())?;
                     let _ = self.store.backend().delete(&ident.index_key()?).await?;
                 }
@@ -2000,23 +2206,70 @@ impl<B: ObjectStore> Collector<B> {
         }
 
         // 3. Sequentially tombstone spare non-tombstoned packs older than `grace`.
-        let candidate_idents: Vec<PackIdent> = complete_packs
+        //    Order candidates to reclaim ephemeral `WalDelta` packs before
+        //    consolidated `Main` packs, sparser (lower live-byte ratio) packs
+        //    before denser packs, and older packs before newer ones so online
+        //    repacking converges cleanly instead of tombstoning newly
+        //    consolidated packs.
+        let mut durable_witness_counts: BTreeMap<(Domain, Digest), usize> = BTreeMap::new();
+        for pack in complete_packs.values() {
+            if pack.tombstone_since.is_none() && !live_delta_packs.contains(&pack.ident) {
+                for row in &pack.index.rows {
+                    *durable_witness_counts
+                        .entry((pack.ident.domain().clone(), row.id))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut candidate_specs: Vec<(u8, u64, u64, PackIdent)> = complete_packs
             .values()
             .filter(|p| {
                 p.tombstone_since.is_none()
                     && p.born.saturating_add(self.config.timing.grace) <= mark_taken
             })
-            .map(|p| p.ident.clone())
+            .map(|p| {
+                let is_main = u8::from(matches!(p.ident, PackIdent::Main { .. }));
+                let domain = p.ident.domain();
+                let mut total_bytes = 0u64;
+                let mut live_bytes = 0u64;
+                for row in &p.index.rows {
+                    total_bytes = total_bytes.saturating_add(row.length);
+                    let is_live = live_objects.contains(&(domain.clone(), row.id))
+                        || (*domain == Domain::Public && live_any_domain.contains(&row.id));
+                    if is_live {
+                        live_bytes = live_bytes.saturating_add(row.length);
+                    }
+                }
+                let density_bps = if total_bytes == 0 {
+                    0
+                } else {
+                    live_bytes
+                        .saturating_mul(10_000)
+                        .checked_div(total_bytes)
+                        .unwrap_or(0)
+                };
+                (is_main, density_bps, p.born, p.ident.clone())
+            })
             .collect();
+        candidate_specs.sort_unstable();
 
-        for ident in candidate_idents {
+        for (_, _, _, ident) in candidate_specs {
             if live_delta_packs.contains(&ident) {
                 continue;
             }
             let Some(pack) = complete_packs.get(&ident) else {
                 continue;
             };
-            let is_spare = pack_is_spare(pack, live_objects, &live_any_domain, &witness_counts);
+            // Never tombstone a consolidated `Main` pack solely because a
+            // soon-to-be-drained WAL delta pack in `live_delta_packs` holds a
+            // temporary duplicate copy.
+            let counts_for_pack = if matches!(ident, PackIdent::Main { .. }) {
+                &durable_witness_counts
+            } else {
+                &witness_counts
+            };
+            let is_spare = pack_is_spare(pack, live_objects, &live_any_domain, counts_for_pack);
             if !is_spare {
                 continue;
             }
@@ -2034,13 +2287,16 @@ impl<B: ObjectStore> Collector<B> {
                     .await?;
             }
 
-            // Immediately remove this pack from the live witness set before
+            // Immediately remove this pack from the live witness sets before
             // evaluating the next pack (sequential `Spare` tracking).
             if let Some(p) = complete_packs.get_mut(&ident) {
                 p.tombstone_since = Some(lease.store_now);
                 for row in &p.index.rows {
                     let key = (p.ident.domain().clone(), row.id);
                     if let Some(count) = witness_counts.get_mut(&key) {
+                        *count = count.saturating_sub(1);
+                    }
+                    if let Some(count) = durable_witness_counts.get_mut(&key) {
                         *count = count.saturating_sub(1);
                     }
                 }
@@ -2060,54 +2316,104 @@ impl<B: ObjectStore> Collector<B> {
         live_meta: &BTreeSet<String>,
         report: &mut GcReport,
     ) -> Result<(), GcError> {
-        let mut already_tombstoned: BTreeSet<String> = BTreeSet::new();
+        let mut already_tombstoned: BTreeSet<&str> = BTreeSet::new();
+        let mut restores: Vec<&StoreKey> = Vec::new();
+        let mut deletes: Vec<(&str, &StoreKey)> = Vec::new();
         for tomb in meta_tombstones {
-            already_tombstoned.insert(tomb.target_key.clone());
+            already_tombstoned.insert(tomb.target_key.as_str());
             if tomb.since.saturating_add(self.config.timing.grace) > mark_taken {
                 continue;
             }
             if live_meta.contains(&tomb.target_key) {
-                if !self.config.dry_run {
-                    lease.ensure_fenced(self.clock.as_ref())?;
-                    let _ = self.store.delete(&tomb.tombstone_key).await?;
-                }
-                report.meta_restored += 1;
+                restores.push(&tomb.tombstone_key);
             } else {
-                if !self.config.dry_run {
-                    lease.ensure_fenced(self.clock.as_ref())?;
-                    let _ = self.store.backend().delete(&tomb.target_key).await?;
-                    lease.ensure_fenced(self.clock.as_ref())?;
-                    let _ = self.store.delete(&tomb.tombstone_key).await?;
-                }
-                report.meta_deleted += 1;
+                deletes.push((tomb.target_key.as_str(), &tomb.tombstone_key));
             }
         }
 
-        for meta in meta_objects.values() {
-            if live_meta.contains(&meta.key)
-                || already_tombstoned.contains(&meta.key)
-                || meta.born.saturating_add(self.config.timing.grace) > mark_taken
-            {
-                continue;
+        if self.config.dry_run {
+            report.meta_restored += restores.len();
+            report.meta_deleted += deletes.len();
+        } else {
+            for chunk in restores.chunks(GC_LEASE_RENEW_BATCH) {
+                self.maybe_renew_lease(lease).await?;
+                let lease_ref: &ActiveLease = lease;
+                let futs: Vec<_> = chunk
+                    .iter()
+                    .map(|tkey| async move {
+                        lease_ref.ensure_fenced(self.clock.as_ref())?;
+                        let _ = self.store.delete(tkey).await?;
+                        Ok::<(), GcError>(())
+                    })
+                    .collect();
+                for item in run_bounded(futs, GC_IO_CONCURRENCY).await {
+                    item?;
+                    report.meta_restored += 1;
+                }
             }
-            if !self.config.dry_run {
-                lease.ensure_fenced(self.clock.as_ref())?;
-                let id = Digest::new(*blake3::hash(meta.key.as_bytes()).as_bytes());
-                let tkey = StoreKey::MetaTombstone {
-                    domain: meta.domain.clone(),
-                    id,
-                };
-                let record = MetaTombstone {
-                    epoch: lease.lease.epoch,
-                    written: lease.store_now,
-                    target_key: meta.key.as_bytes().to_vec(),
-                };
-                let _ = self
-                    .store
-                    .create(&tkey, Bytes::from(record.encode()?))
-                    .await?;
+            for chunk in deletes.chunks(GC_LEASE_RENEW_BATCH) {
+                self.maybe_renew_lease(lease).await?;
+                let lease_ref: &ActiveLease = lease;
+                let futs: Vec<_> = chunk
+                    .iter()
+                    .map(|(target_key, tkey)| async move {
+                        lease_ref.ensure_fenced(self.clock.as_ref())?;
+                        let _ = self.store.backend().delete(target_key).await?;
+                        lease_ref.ensure_fenced(self.clock.as_ref())?;
+                        let _ = self.store.delete(tkey).await?;
+                        Ok::<(), GcError>(())
+                    })
+                    .collect();
+                for item in run_bounded(futs, GC_IO_CONCURRENCY).await {
+                    item?;
+                    report.meta_deleted += 1;
+                }
             }
-            report.meta_tombstoned += 1;
+        }
+
+        let to_tombstone: Vec<&LoadedMeta> = meta_objects
+            .values()
+            .filter(|meta| {
+                !live_meta.contains(&meta.key)
+                    && !already_tombstoned.contains(meta.key.as_str())
+                    && meta.born.saturating_add(self.config.timing.grace) <= mark_taken
+            })
+            .collect();
+
+        if self.config.dry_run {
+            report.meta_tombstoned += to_tombstone.len();
+        } else {
+            for chunk in to_tombstone.chunks(GC_LEASE_RENEW_BATCH) {
+                self.maybe_renew_lease(lease).await?;
+                let epoch = lease.lease.epoch;
+                let written = lease.store_now;
+                let lease_ref: &ActiveLease = lease;
+                let futs: Vec<_> = chunk
+                    .iter()
+                    .map(|meta| async move {
+                        lease_ref.ensure_fenced(self.clock.as_ref())?;
+                        let id = Digest::new(*blake3::hash(meta.key.as_bytes()).as_bytes());
+                        let tkey = StoreKey::MetaTombstone {
+                            domain: meta.domain.clone(),
+                            id,
+                        };
+                        let record = MetaTombstone {
+                            epoch,
+                            written,
+                            target_key: meta.key.as_bytes().to_vec(),
+                        };
+                        let _ = self
+                            .store
+                            .create(&tkey, Bytes::from(record.encode()?))
+                            .await?;
+                        Ok::<(), GcError>(())
+                    })
+                    .collect();
+                for item in run_bounded(futs, GC_IO_CONCURRENCY).await {
+                    item?;
+                    report.meta_tombstoned += 1;
+                }
+            }
         }
 
         Ok(())
@@ -2118,32 +2424,32 @@ impl<B: ObjectStore> Collector<B> {
         lease: &mut ActiveLease,
         mark_taken: u64,
         loaded_wals: &[LoadedWal],
-        latest_manifest_by_domain: &BTreeMap<Domain, LoadedManifest>,
+        loaded_manifests: &[LoadedManifest],
+        latest_manifest_by_domain: &BTreeMap<Domain, usize>,
         report: &mut GcReport,
     ) -> Result<(), GcError> {
-        let existing_slots: BTreeSet<(Domain, Vec<u8>, u64)> = loaded_wals
+        let existing_slots: BTreeSet<(&Domain, &[u8], u64)> = loaded_wals
             .iter()
-            .map(|w| (w.domain.clone(), w.writer.clone(), w.seq))
+            .map(|w| (&w.domain, w.writer.as_slice(), w.seq))
             .collect();
+
+        let mut quarantined_deletes: Vec<(&str, &StoreKey)> = Vec::new();
+        let mut normal_deletes: Vec<&str> = Vec::new();
+        let mut new_quarantines: Vec<(&LoadedWal, &'static str)> = Vec::new();
 
         for w in loaded_wals {
             // 1. Delete previously quarantined WAL once quarantine grace elapsed.
             if let (Some(q_at), Some(q_key)) = (w.quarantined_at, &w.quarantine_key) {
                 if q_at.saturating_add(self.config.timing.grace) <= mark_taken {
-                    if !self.config.dry_run {
-                        lease.ensure_fenced(self.clock.as_ref())?;
-                        let _ = self.store.backend().delete(&w.key).await?;
-                        lease.ensure_fenced(self.clock.as_ref())?;
-                        let _ = self.store.delete(q_key).await?;
-                    }
-                    report.quarantined_wals_deleted += 1;
+                    quarantined_deletes.push((w.key.as_str(), q_key));
                 }
                 continue;
             }
 
-            let Some(latest) = latest_manifest_by_domain.get(&w.domain) else {
+            let Some(&latest_idx) = latest_manifest_by_domain.get(&w.domain) else {
                 continue;
             };
+            let latest = &loaded_manifests[latest_idx];
             let wm = latest
                 .manifest
                 .watermarks
@@ -2158,11 +2464,7 @@ impl<B: ObjectStore> Collector<B> {
                 if latest.created_at.saturating_add(self.config.timing.grace) <= mark_taken
                     && w.created_at.saturating_add(self.config.timing.grace) <= mark_taken
                 {
-                    if !self.config.dry_run {
-                        lease.ensure_fenced(self.clock.as_ref())?;
-                        let _ = self.store.backend().delete(&w.key).await?;
-                    }
-                    report.wals_deleted += 1;
+                    normal_deletes.push(w.key.as_str());
                 }
                 continue;
             }
@@ -2181,7 +2483,7 @@ impl<B: ObjectStore> Collector<B> {
             let reason = if w.seq == next_seq && w.corrupt {
                 Some("corrupt")
             } else if w.seq > next_seq
-                && !existing_slots.contains(&(w.domain.clone(), w.writer.clone(), next_seq))
+                && !existing_slots.contains(&(&w.domain, w.writer.as_slice(), next_seq))
             {
                 Some("gap")
             } else if w.seq == next_seq
@@ -2195,20 +2497,78 @@ impl<B: ObjectStore> Collector<B> {
             };
 
             if let Some(reason_str) = reason {
-                if !self.config.dry_run {
-                    lease.ensure_fenced(self.clock.as_ref())?;
+                new_quarantines.push((w, reason_str));
+            }
+        }
+
+        if self.config.dry_run {
+            report.quarantined_wals_deleted += quarantined_deletes.len();
+            report.wals_deleted += normal_deletes.len();
+            report.wals_quarantined += new_quarantines.len();
+            return Ok(());
+        }
+
+        for chunk in quarantined_deletes.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let lease_ref: &ActiveLease = lease;
+            let futs: Vec<_> = chunk
+                .iter()
+                .map(|(wal_key, q_key)| async move {
+                    lease_ref.ensure_fenced(self.clock.as_ref())?;
+                    let _ = self.store.backend().delete(wal_key).await?;
+                    lease_ref.ensure_fenced(self.clock.as_ref())?;
+                    let _ = self.store.delete(q_key).await?;
+                    Ok::<(), GcError>(())
+                })
+                .collect();
+            for item in run_bounded(futs, GC_IO_CONCURRENCY).await {
+                item?;
+                report.quarantined_wals_deleted += 1;
+            }
+        }
+
+        for chunk in normal_deletes.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let lease_ref: &ActiveLease = lease;
+            let futs: Vec<_> = chunk
+                .iter()
+                .map(|wal_key| async move {
+                    lease_ref.ensure_fenced(self.clock.as_ref())?;
+                    let _ = self.store.backend().delete(wal_key).await?;
+                    Ok::<(), GcError>(())
+                })
+                .collect();
+            for item in run_bounded(futs, GC_IO_CONCURRENCY).await {
+                item?;
+                report.wals_deleted += 1;
+            }
+        }
+
+        for chunk in new_quarantines.chunks(GC_LEASE_RENEW_BATCH) {
+            self.maybe_renew_lease(lease).await?;
+            let epoch = lease.lease.epoch;
+            let quarantined_at = lease.store_now;
+            let lease_ref: &ActiveLease = lease;
+            let futs: Vec<_> = chunk
+                .iter()
+                .map(|(w, reason_str)| async move {
+                    lease_ref.ensure_fenced(self.clock.as_ref())?;
                     let qkey = StoreKey::WalQuarantine {
                         domain: w.domain.clone(),
                         writer: w.writer.clone(),
                         seq: w.seq,
                     };
                     let rec = WalQuarantine {
-                        epoch: lease.lease.epoch,
-                        quarantined_at: lease.store_now,
-                        reason: reason_str.to_owned(),
+                        epoch,
+                        quarantined_at,
+                        reason: (*reason_str).to_owned(),
                     };
                     let _ = self.store.create(&qkey, Bytes::from(rec.encode()?)).await?;
-                }
+                    Ok::<(), GcError>(())
+                })
+                .collect();
+            for item in run_bounded(futs, GC_IO_CONCURRENCY).await {
+                item?;
                 report.wals_quarantined += 1;
             }
         }
@@ -2222,27 +2582,29 @@ impl<B: ObjectStore> Collector<B> {
         lease: &mut ActiveLease,
         mark_taken: u64,
         loaded_manifests: &[LoadedManifest],
-        accepted_by_domain: &BTreeMap<Domain, Vec<LoadedManifest>>,
-        latest_by_domain: &BTreeMap<Domain, LoadedManifest>,
+        accepted_by_domain: &BTreeMap<Domain, Vec<usize>>,
+        latest_by_domain: &BTreeMap<Domain, usize>,
         live_wal_base_seqs: &BTreeSet<(Domain, u64)>,
         report: &mut GcReport,
     ) -> Result<(), GcError> {
-        let mut accepted_keys: BTreeSet<&str> = BTreeSet::new();
+        let mut accepted_indices: BTreeSet<usize> = BTreeSet::new();
 
         // 1. Accepted manifests (`max_epoch`): enforce strict `min(seq)`
         //    tail-only deletion per domain matching `gc_model.rs` so no
-        //    interior chain hole can ever be created to brick
-        //    `resolve_from_trusted`.
+        //    interior chain hole can ever be created on a mid-delete crash.
+        let mut accepted_tail_by_domain: Vec<Vec<&str>> = Vec::new();
         for (domain, accepted) in accepted_by_domain {
-            for m in accepted {
-                accepted_keys.insert(m.key.as_str());
+            for &idx in accepted {
+                accepted_indices.insert(idx);
             }
-            let Some(latest) = latest_by_domain.get(domain) else {
+            let Some(&latest_idx) = latest_by_domain.get(domain) else {
                 continue;
             };
+            let mut domain_deletes: Vec<&str> = Vec::new();
             // `accepted` is sorted ascending by `seq` within `max_epoch`.
-            for m in accepted {
-                if latest.epoch == m.epoch && latest.seq == m.seq {
+            for &idx in accepted {
+                let m = &loaded_manifests[idx];
+                if idx == latest_idx {
                     break;
                 }
                 if live_wal_base_seqs.contains(&(m.domain.clone(), m.seq)) {
@@ -2251,7 +2613,8 @@ impl<B: ObjectStore> Collector<B> {
                 if m.created_at.saturating_add(self.config.timing.grace) > mark_taken {
                     break;
                 }
-                let superseded_past_grace = accepted.iter().any(|succ| {
+                let superseded_past_grace = accepted.iter().any(|&succ_idx| {
+                    let succ = &loaded_manifests[succ_idx];
                     succ.seq > m.seq
                         && succ.created_at.saturating_add(self.config.timing.list_lag) < mark_taken
                         && succ.created_at.saturating_add(self.config.timing.grace) <= mark_taken
@@ -2259,10 +2622,22 @@ impl<B: ObjectStore> Collector<B> {
                 if !superseded_past_grace {
                     break;
                 }
+                domain_deletes.push(m.key.as_str());
+            }
+            if !domain_deletes.is_empty() {
+                accepted_tail_by_domain.push(domain_deletes);
+            }
+        }
 
+        // Execute per-domain ascending tail deletions sequentially within each
+        // domain (preserving tail-only crash safety) while renewing the lease
+        // across batches.
+        for domain_deletes in accepted_tail_by_domain {
+            for m_key in domain_deletes {
                 if !self.config.dry_run {
+                    self.maybe_renew_lease(lease).await?;
                     lease.ensure_fenced(self.clock.as_ref())?;
-                    let _ = self.store.backend().delete(&m.key).await?;
+                    let _ = self.store.backend().delete(m_key).await?;
                 }
                 report.manifests_deleted += 1;
             }
@@ -2273,8 +2648,9 @@ impl<B: ObjectStore> Collector<B> {
         //    snapshot-less / wrong-key / wrong-catalog-id manifests aged past
         //    `grace`. Verified-snapshot manifests in an equivocating domain
         //    (`latest_by_domain` absent) are never deleted (fail-closed).
-        for m in loaded_manifests {
-            if accepted_keys.contains(m.key.as_str()) {
+        let mut zombie_deletes: Vec<&str> = Vec::new();
+        for (idx, m) in loaded_manifests.iter().enumerate() {
+            if accepted_indices.contains(&idx) {
                 continue;
             }
             if live_wal_base_seqs.contains(&(m.domain.clone(), m.seq)) {
@@ -2285,14 +2661,15 @@ impl<B: ObjectStore> Collector<B> {
             }
 
             if m.has_verified_snapshot && m.key_and_catalog_valid {
-                let Some(latest) = latest_by_domain.get(&m.domain) else {
+                let Some(&latest_idx) = latest_by_domain.get(&m.domain) else {
                     continue;
                 };
-                if m.epoch >= latest.epoch {
+                if m.epoch >= loaded_manifests[latest_idx].epoch {
                     continue;
                 }
                 let has_aged_accepted = accepted_by_domain.get(&m.domain).is_some_and(|acc| {
-                    acc.iter().any(|m2| {
+                    acc.iter().any(|&m2_idx| {
+                        let m2 = &loaded_manifests[m2_idx];
                         m2.created_at.saturating_add(self.config.timing.list_lag) < mark_taken
                             && m2.created_at.saturating_add(self.config.timing.grace) <= mark_taken
                     })
@@ -2302,57 +2679,158 @@ impl<B: ObjectStore> Collector<B> {
                 }
             }
 
-            if !self.config.dry_run {
-                lease.ensure_fenced(self.clock.as_ref())?;
-                let _ = self.store.backend().delete(&m.key).await?;
+            zombie_deletes.push(m.key.as_str());
+        }
+
+        if self.config.dry_run {
+            report.manifests_deleted += zombie_deletes.len();
+        } else {
+            for chunk in zombie_deletes.chunks(GC_LEASE_RENEW_BATCH) {
+                self.maybe_renew_lease(lease).await?;
+                let lease_ref: &ActiveLease = lease;
+                let futs: Vec<_> = chunk
+                    .iter()
+                    .map(|m_key| async move {
+                        lease_ref.ensure_fenced(self.clock.as_ref())?;
+                        let _ = self.store.backend().delete(m_key).await?;
+                        Ok::<(), GcError>(())
+                    })
+                    .collect();
+                for item in run_bounded(futs, GC_IO_CONCURRENCY).await {
+                    item?;
+                    report.manifests_deleted += 1;
+                }
             }
-            report.manifests_deleted += 1;
         }
 
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prune_drained_recalls(
         &self,
         lease: &mut ActiveLease,
         mark_taken: u64,
         loaded_recalls: &[LoadedRecall],
         loaded_manifests: &[LoadedManifest],
+        shard_summary_cache: &BTreeMap<String, ShardSummary>,
         loaded_wals: &[LoadedWal],
         report: &mut GcReport,
     ) -> Result<(), GcError> {
+        let has_token_recalls = loaded_recalls
+            .iter()
+            .any(|r| matches!(r.entry.target, RecallTarget::TokenId { .. }));
+        if !has_token_recalls {
+            return Ok(());
+        }
+
+        // Accumulate active recalled token IDs per domain by visiting each
+        // UNIQUE shard key ONCE across all listed manifests + each listed WAL
+        // ONCE (`O(unique shards + wals)` RAM and time instead of cloning
+        // `Vec<Variant>` per recall * manifest).
+        let mut active_l1_tokens_by_domain: BTreeMap<Domain, BTreeSet<Digest>> = BTreeMap::new();
+        let mut active_l1_tokens_global: BTreeSet<Digest> = BTreeSet::new();
+        let mut visited_shards_by_domain: BTreeMap<&Domain, BTreeSet<&str>> = BTreeMap::new();
+        for m in loaded_manifests {
+            let seen = visited_shards_by_domain.entry(&m.domain).or_default();
+            for sk in &m.shard_keys {
+                if seen.insert(sk.as_str())
+                    && let Some(summary) = shard_summary_cache.get(sk)
+                    && !summary.matched_recalled_tokens.is_empty()
+                {
+                    let dom_tokens = active_l1_tokens_by_domain
+                        .entry(m.domain.clone())
+                        .or_default();
+                    for &tok_id in &summary.matched_recalled_tokens {
+                        dom_tokens.insert(tok_id);
+                        active_l1_tokens_global.insert(tok_id);
+                    }
+                }
+            }
+        }
+
+        let mut active_wal_tokens_by_domain: BTreeMap<Domain, BTreeSet<Digest>> = BTreeMap::new();
+        let mut active_wal_tokens_global: BTreeSet<Digest> = BTreeSet::new();
+        for w in loaded_wals {
+            if !w.matched_recalled_tokens.is_empty() {
+                let dom_tokens = active_wal_tokens_by_domain
+                    .entry(w.domain.clone())
+                    .or_default();
+                for &tok_id in &w.matched_recalled_tokens {
+                    dom_tokens.insert(tok_id);
+                    active_wal_tokens_global.insert(tok_id);
+                }
+            }
+        }
+
+        let mut prunable_keys: Vec<&str> = Vec::new();
         for recall in loaded_recalls {
             // Never auto-prune content-digest or unsigned-payload recalls.
-            if !matches!(recall.entry.target, RecallTarget::TokenId { .. }) {
+            let RecallTarget::TokenId { id, .. } = recall.entry.target else {
                 continue;
-            }
-            // Include ALL already-listed manifests and WALs regardless of age
-            // so young listed artifacts carrying revoked-token variants are
-            // never omitted from `DrainState`.
-            let l1_variants: Vec<Variant> = loaded_manifests
-                .iter()
-                .filter(|m| recall.domain.as_ref().is_none_or(|d| &m.domain == d))
-                .flat_map(|m| m.variants.clone())
-                .collect();
-            let listed_wal_variants: Vec<Variant> = loaded_wals
-                .iter()
-                .filter(|w| recall.domain.as_ref().is_none_or(|d| &w.domain == d))
-                .flat_map(|w| w.variants.clone())
-                .collect();
+            };
+            let has_l1_match = match &recall.domain {
+                Some(dom) => active_l1_tokens_by_domain
+                    .get(dom)
+                    .is_some_and(|set| set.contains(&id)),
+                None => active_l1_tokens_global.contains(&id),
+            };
+            let has_wal_match = match &recall.domain {
+                Some(dom) => active_wal_tokens_by_domain
+                    .get(dom)
+                    .is_some_and(|set| set.contains(&id)),
+                None => active_wal_tokens_global.contains(&id),
+            };
+
+            let synthetic_marker = |present: bool| -> Vec<Variant> {
+                if !present {
+                    return Vec::new();
+                }
+                vec![Variant {
+                    ns: Vec::new(),
+                    key: Vec::new(),
+                    variant_id: Digest::ZERO,
+                    content_id: Digest::ZERO,
+                    unsigned_payload_hash: Digest::ZERO,
+                    writer_token_id: id,
+                    raw_signature: Vec::new(),
+                    labels: Vec::new(),
+                    attested_at: 0,
+                    metadata: Vec::new(),
+                    kind: terrane_catalog::wal::EntryKind::Live,
+                }]
+            };
 
             let drain = DrainState {
-                l1_variants,
-                listed_wal_variants,
+                l1_variants: synthetic_marker(has_l1_match),
+                listed_wal_variants: synthetic_marker(has_wal_match),
                 now: mark_taken,
                 list_lag: self.config.timing.list_lag,
                 grace: self.config.timing.grace,
             };
             if may_prune_tombstone(&recall.entry, &drain) {
-                if !self.config.dry_run {
-                    lease.ensure_fenced(self.clock.as_ref())?;
-                    let _ = self.store.backend().delete(&recall.key).await?;
+                prunable_keys.push(recall.key.as_str());
+            }
+        }
+
+        if self.config.dry_run {
+            report.recalls_pruned += prunable_keys.len();
+        } else {
+            for chunk in prunable_keys.chunks(GC_LEASE_RENEW_BATCH) {
+                self.maybe_renew_lease(lease).await?;
+                let lease_ref: &ActiveLease = lease;
+                let futs: Vec<_> = chunk
+                    .iter()
+                    .map(|recall_key| async move {
+                        lease_ref.ensure_fenced(self.clock.as_ref())?;
+                        let _ = self.store.backend().delete(recall_key).await?;
+                        Ok::<(), GcError>(())
+                    })
+                    .collect();
+                for item in run_bounded(futs, GC_IO_CONCURRENCY).await {
+                    item?;
+                    report.recalls_pruned += 1;
                 }
-                report.recalls_pruned += 1;
             }
         }
 
@@ -3374,6 +3852,270 @@ mod tests {
         let err = collector.run_cycle_with_lease(&mut held).await;
         assert!(matches!(err, Err(GcError::LeaseLost)));
         assert!(collector.store().backend().get(&probe_key).await?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn collector_sweeps_domain_scoped_probes_after_grace() -> TestResult {
+        let timing = CatalogTiming::standard();
+        let bucket = MemoryBucket::with_clock(1_000, 0);
+        let store_rec = StoreRecord::new([0xA6; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let root_probe = StoreKey::Probe([0x11; 16]).render()?;
+        let pub_probe = StoreKey::DomainProbe {
+            domain: Domain::Public,
+            nonce: [0x22; 16],
+        }
+        .render()?;
+        let priv_probe = StoreKey::DomainProbe {
+            domain: Domain::Private(b"team-a".to_vec()),
+            nonce: [0x33; 16],
+        }
+        .render()?;
+        assert_eq!(pub_probe, "public/PROBE/22222222222222222222222222222222");
+        assert_eq!(
+            priv_probe,
+            "private/team-a/PROBE/33333333333333333333333333333333"
+        );
+
+        for key in [&root_probe, &pub_probe, &priv_probe] {
+            let _ = bucket.create(key, Bytes::from_static(b"probe")).await?;
+        }
+
+        let nonces = Arc::new(CounterNonceSource::default());
+        let store = TypedStore::open(bucket, nonces.as_ref()).await?;
+
+        // Before grace: none of the 3 probes should be deleted.
+        let clock = Arc::new(ManualClock::new(100, 1_000));
+        let collector = Collector::new(store, clock.clone(), nonces, GcConfig::default());
+        let r_early = collector.run_cycle().await?;
+        assert_eq!(r_early.probes_deleted, 0);
+
+        // After grace: all 3 probes (root, public/PROBE, private/team-a/PROBE) are swept!
+        collector.store().backend().advance(timing.grace + 100);
+        clock.advance(10);
+        let r_after = collector.run_cycle().await?;
+        assert_eq!(r_after.probes_deleted, 3);
+        for key in [&root_probe, &pub_probe, &priv_probe] {
+            assert!(collector.store().backend().get(key).await?.is_none());
+        }
+        Ok(())
+    }
+
+    struct CountingSlowDeleteStore {
+        inner: MemoryBucket,
+        clock: Arc<ManualClock>,
+        advance_on_delete_secs: u64,
+        shard_gets: std::sync::atomic::AtomicUsize,
+        lease_swaps: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for CountingSlowDeleteStore {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> Result<Option<terrane_store::GetResult>, terrane_store::StoreError> {
+            if key.contains("/catalog/shards/") {
+                self.shard_gets
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.get(key).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Option<Bytes>, terrane_store::StoreError> {
+            self.inner.get_range(key, offset, len).await
+        }
+
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<Option<terrane_store::HeadResult>, terrane_store::StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn create(
+            &self,
+            key: &str,
+            value: Bytes,
+        ) -> Result<CreateOutcome, terrane_store::StoreError> {
+            self.inner.create(key, value).await
+        }
+
+        async fn swap(
+            &self,
+            key: &str,
+            expected_etag: &str,
+            value: Bytes,
+        ) -> Result<SwapOutcome, terrane_store::StoreError> {
+            if key == "gc/lease" {
+                self.lease_swaps
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            self.inner.swap(key, expected_etag, value).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<u64, terrane_store::StoreError> {
+            // Advance monotonic clock on every deletion in Steps 5–9 so the
+            // total cycle duration exceeds the fencing window unless
+            // `maybe_renew_lease` proactively renews `gc/lease`!
+            if !key.starts_with("PROBE/") {
+                self.clock.advance(self.advance_on_delete_secs);
+            }
+            self.inner.delete(key).await
+        }
+
+        async fn list_prefix(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<terrane_store::ListEntry>, terrane_store::StoreError> {
+            self.inner.list_prefix(prefix).await
+        }
+    }
+
+    #[tokio::test]
+    async fn collector_deduplicates_shared_shards_across_many_manifests_and_renews_leases_in_steps_5_to_9()
+    -> TestResult {
+        use terrane_catalog::multimap::{EntryValue, RecordKey};
+        use terrane_catalog::recall::RecallSet;
+        use terrane_catalog::wal::EntryKind;
+        use terrane_surfaces::reapi::{REAPI_CAS_NAMESPACE, encode_reapi_blob_meta_with_size};
+
+        let timing = CatalogTiming::standard();
+        let inner = MemoryBucket::with_clock(1_000, 0);
+        let store_rec = StoreRecord::new([0xA7; 16]);
+        let _ = inner
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let snap_sk = ed25519_dalek::SigningKey::from_bytes(&[0x61; 32]);
+        let chunk_id = put_chunk_pack(&inner, b"shared-live-payload", [0x77; 16]).await?;
+        let cas_meta = encode_reapi_blob_meta_with_size(&ContentRef::Inline(chunk_id), 19)
+            .ok_or("encode cas meta")?;
+        let shared_rec = Record {
+            rkey: RecordKey {
+                ns: REAPI_CAS_NAMESPACE.to_vec(),
+                key: b"sha256:shared".to_vec(),
+                variant_id: Digest::new([0x88; 32]),
+            },
+            val: EntryValue {
+                content_id: chunk_id,
+                unsigned_payload_hash: Digest::ZERO,
+                writer_token_id: Digest::new([0x10; 32]),
+                metadata: cas_meta,
+                origin_claims: Vec::new(),
+                attested_at: 1_000,
+                kind: EntryKind::Live,
+            },
+        };
+
+        // Seed 60 historical manifests sharing the EXACT same external HotcacheShard!
+        let mut prev_seq = 0u64;
+        let mut prev_hash = GENESIS_HASH;
+        for seq in 1u64..=60 {
+            let (_mkey, _m, mh) = put_manifest_with_optional_snapshot(
+                &inner,
+                &store_rec.catalog_id(),
+                1,
+                seq,
+                prev_seq,
+                prev_hash,
+                std::slice::from_ref(&shared_rec),
+                Vec::new(),
+                RecallSet::empty(),
+                1_000 + seq,
+                Some(&snap_sk),
+            )
+            .await?;
+            prev_seq = seq;
+            prev_hash = mh;
+        }
+
+        // Seed 10 stale domain probes and 1 drained TokenId recall.
+        for i in 0u8..10 {
+            let pkey = StoreKey::DomainProbe {
+                domain: Domain::Public,
+                nonce: [i.wrapping_add(0xA0); 16],
+            }
+            .render()?;
+            let _ = inner.create(&pkey, Bytes::from_static(b"stale")).await?;
+        }
+        let recall = RecallEntry {
+            target: RecallTarget::TokenId {
+                id: Digest::new([0x99; 32]),
+                token_expiry: 1_000,
+            },
+            reason: b"expired-ci-token".to_vec(),
+            recalled_at: 1_000,
+        };
+        let recall_key = (CatalogKey::Recall {
+            domain: Domain::Public,
+            id: Digest::new([0x55; 32]),
+        })
+        .render()?;
+        let _ = inner
+            .create(&recall_key, Bytes::from(recall.encode()?))
+            .await?;
+
+        // Advance store clock well past `list_lag + grace`.
+        let advance_by = timing.list_lag + timing.grace + 500;
+        inner.advance(advance_by);
+        let clock = Arc::new(ManualClock::new(100, 1_000 + advance_by));
+
+        // Fencing window = 60 - 20 = 40s (half-window = 20s). Advancing 3s on
+        // each of 59 manifest deletions + 10 probes + 1 recall = 210s > 40s!
+        // Cycle succeeds ONLY if `maybe_renew_lease` runs during Steps 5–9.
+        let wrapped = CountingSlowDeleteStore {
+            inner,
+            clock: Arc::clone(&clock),
+            advance_on_delete_secs: 3,
+            shard_gets: std::sync::atomic::AtomicUsize::new(0),
+            lease_swaps: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let nonces = Arc::new(CounterNonceSource::default());
+        let store = TypedStore::open(wrapped, nonces.as_ref()).await?;
+
+        let cfg = GcConfig {
+            lease_term_secs: 60,
+            safety_margin_secs: 20,
+            snapshot_keys: vec![snap_sk.verifying_key().to_bytes().to_vec()],
+            ..GcConfig::default()
+        };
+        let collector = Collector::new(store, clock, nonces, cfg);
+        let report = collector.run_cycle().await?;
+
+        assert_eq!(report.manifests_scanned, 60);
+        // The single shared shard across all 60 historical manifests was
+        // fetched ONCE (not 60 times!).
+        assert_eq!(
+            collector
+                .store()
+                .backend()
+                .shard_gets
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        // Proactive lease renewals kept the cycle fenced across Steps 5–9!
+        assert!(
+            collector
+                .store()
+                .backend()
+                .lease_swaps
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 2
+        );
+        assert_eq!(report.manifests_deleted, 59);
+        assert_eq!(report.probes_deleted, 10);
+        assert_eq!(report.recalls_pruned, 1);
+        assert_eq!(report.live_objects, 1);
         Ok(())
     }
 }

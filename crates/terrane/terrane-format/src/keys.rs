@@ -5,6 +5,7 @@
 //! ```text
 //! STORE                                            the store record
 //! PROBE/<nonce>                                    a per-invocation startup probe key
+//! <domain>/PROBE/<nonce>                           a domain-scoped startup probe key
 //! <domain>/packs/<aa>/<id>-<nonce>.pack            a pack
 //! <domain>/packs/<aa>/<id>-<nonce>.idx             its index
 //! gc/lease                                         the collector's lease
@@ -81,6 +82,13 @@ pub enum StoreKey {
     Store,
     /// `PROBE/<nonce>`: per-invocation startup capability probe key.
     Probe([u8; NONCE_BYTES]),
+    /// `<domain>/PROBE/<nonce>`: per-invocation domain-scoped startup capability probe key.
+    DomainProbe {
+        /// Owning disclosure domain.
+        domain: Domain,
+        /// Per-invocation 128-bit random probe nonce.
+        nonce: [u8; NONCE_BYTES],
+    },
     /// `<domain>/packs/<aa>/<id>-<nonce>.pack`: an immutable pack object.
     Pack {
         /// Owning disclosure domain.
@@ -145,7 +153,8 @@ impl StoreKey {
     pub fn is_valid(&self) -> bool {
         match self {
             Self::Store | Self::Probe(_) | Self::Lease => true,
-            Self::Pack { domain, .. }
+            Self::DomainProbe { domain, .. }
+            | Self::Pack { domain, .. }
             | Self::Index { domain, .. }
             | Self::Tombstone { domain, .. }
             | Self::MetaTombstone { domain, .. } => domain.is_valid(),
@@ -162,7 +171,7 @@ impl StoreKey {
 
     /// Returns the request discipline class of this key (`Terrane.Format.Keys.Key.keyClass`).
     ///
-    /// Returns `None` for [`Self::Probe`] alone.
+    /// Returns `None` for [`Self::Probe`] and [`Self::DomainProbe`].
     #[must_use]
     pub const fn key_class(&self) -> Option<KeyClass> {
         match self {
@@ -172,7 +181,7 @@ impl StoreKey {
             | Self::WalTombstone { .. }
             | Self::MetaTombstone { .. }
             | Self::WalQuarantine { .. } => Some(KeyClass::Tombstone),
-            Self::Probe(_) => None,
+            Self::Probe(_) | Self::DomainProbe { .. } => None,
         }
     }
 
@@ -184,7 +193,9 @@ impl StoreKey {
     #[must_use]
     pub const fn domain(&self) -> Option<&Domain> {
         match self {
-            Self::Pack { domain, .. } | Self::Index { domain, .. } => Some(domain),
+            Self::DomainProbe { domain, .. }
+            | Self::Pack { domain, .. }
+            | Self::Index { domain, .. } => Some(domain),
             Self::Store
             | Self::Probe(_)
             | Self::Lease
@@ -210,6 +221,10 @@ impl StoreKey {
         match self {
             Self::Store => Ok("STORE".to_owned()),
             Self::Probe(nonce) => Ok(format!("PROBE/{}", hex_encode(nonce))),
+            Self::DomainProbe { domain, nonce } => {
+                let dom = domain.render()?;
+                Ok(format!("{dom}/PROBE/{}", hex_encode(nonce)))
+            }
             Self::Pack { domain, id, nonce } => {
                 let dom = domain.render()?;
                 let id_hex = hex_encode(id.as_bytes());
@@ -718,6 +733,15 @@ fn parse_epoch_seq41(stem: &str) -> Option<(u64, u64)> {
 fn parse_within(domain: Domain, rest: &[&str]) -> Option<StoreKey> {
     let (&area, tail) = rest.split_first()?;
     match area {
+        "PROBE" => {
+            if tail.len() != 1 {
+                return None;
+            }
+            Some(StoreKey::DomainProbe {
+                domain,
+                nonce: parse_nonce(tail[0])?,
+            })
+        }
         "packs" => {
             if tail.len() != 2 {
                 return None;
@@ -895,6 +919,14 @@ mod tests {
         let keys = vec![
             StoreKey::Store,
             StoreKey::Probe(nonce),
+            StoreKey::DomainProbe {
+                domain: Domain::Public,
+                nonce,
+            },
+            StoreKey::DomainProbe {
+                domain: Domain::Private(b"team-a".to_vec()),
+                nonce,
+            },
             StoreKey::Lease,
             StoreKey::Pack {
                 domain: Domain::Public,

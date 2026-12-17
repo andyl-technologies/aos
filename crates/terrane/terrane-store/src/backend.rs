@@ -1,6 +1,7 @@
 //! Asynchronous [`ObjectStore`] trait and key-class/mode-enforcing [`TypedStore`].
 
 use std::pin::Pin;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -185,6 +186,78 @@ pub trait ObjectStore: Send + Sync {
                 next_cursor: None,
             })
         }
+    }
+}
+
+#[async_trait]
+impl<B: ObjectStore + ?Sized> ObjectStore for Arc<B> {
+    async fn get(&self, key: &str) -> Result<Option<GetResult>, StoreError> {
+        (**self).get(key).await
+    }
+
+    async fn get_stream(&self, key: &str) -> Result<Option<(HeadResult, ByteStream)>, StoreError> {
+        (**self).get_stream(key).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        (**self).get_range(key, offset, len).await
+    }
+
+    async fn get_range_stream(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<ByteStream>, StoreError> {
+        (**self).get_range_stream(key, offset, len).await
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
+        (**self).head(key).await
+    }
+
+    async fn create(&self, key: &str, value: Bytes) -> Result<CreateOutcome, StoreError> {
+        (**self).create(key, value).await
+    }
+
+    async fn create_stream(
+        &self,
+        key: &str,
+        content_len: u64,
+        body: ByteStream,
+    ) -> Result<CreateOutcome, StoreError> {
+        (**self).create_stream(key, content_len, body).await
+    }
+
+    async fn swap(
+        &self,
+        key: &str,
+        expected_etag: &str,
+        value: Bytes,
+    ) -> Result<SwapOutcome, StoreError> {
+        (**self).swap(key, expected_etag, value).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<u64, StoreError> {
+        (**self).delete(key).await
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<ListEntry>, StoreError> {
+        (**self).list_prefix(prefix).await
+    }
+
+    async fn list_prefix_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        max_keys: usize,
+    ) -> Result<ListPage, StoreError> {
+        (**self).list_prefix_page(prefix, cursor, max_keys).await
     }
 }
 

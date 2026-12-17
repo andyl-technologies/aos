@@ -9,7 +9,7 @@
 //!                 bytes(targetVariantId(32B)), uint(lastUsed)]
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
 use terrane_core::base::Digest;
@@ -17,7 +17,7 @@ use terrane_format::keys::valid_catalog_namespace;
 
 use crate::error::CatalogError;
 use crate::provenance::Variant;
-use crate::recall::{RecallSet, is_recalled};
+use crate::recall::{RecallSet, RecallTarget, is_recalled};
 use crate::wal::{EntryKind, digest_from_cbor};
 
 /// Namespace carrying lock-free LRU access touch records (`b"access"`).
@@ -331,85 +331,333 @@ pub fn tombstone_guards_live(pol: &RetentionPolicy<'_>, live: &[Variant], t: &Va
     })
 }
 
-fn ttl_expired(pol: &RetentionPolicy<'_>, touches: &TouchMap, now: u64, v: &Variant) -> bool {
-    match (pol.by_ns)(&v.ns).idle_ttl {
-        None => false,
-        Some(ttl) => effective_last_used(touches, v).saturating_add(ttl) <= now,
+type BorrowedTouchMap<'a> = BTreeMap<(&'a [u8], &'a [u8], Digest), u64>;
+type VariantsByKey<'a> = BTreeMap<(&'a [u8], &'a [u8]), Vec<&'a Variant>>;
+type VariantBuckets<'a> = BTreeMap<(&'a [u8], &'a [u8], Digest), Vec<&'a Variant>>;
+
+/// Pre-indexed `O(log R)` view over [`RecallSet`] avoiding `O(N * R)` scans
+/// during compaction retention sweeps.
+struct RecallIndex {
+    content_digests: BTreeSet<Digest>,
+    unsigned_payloads: BTreeSet<Digest>,
+    token_ids: BTreeSet<Digest>,
+}
+
+impl RecallIndex {
+    fn build(recalls: &RecallSet) -> Self {
+        let mut idx = Self {
+            content_digests: BTreeSet::new(),
+            unsigned_payloads: BTreeSet::new(),
+            token_ids: BTreeSet::new(),
+        };
+        for entry in &recalls.entries {
+            match entry.target {
+                RecallTarget::ContentDigest(d) => {
+                    idx.content_digests.insert(d);
+                }
+                RecallTarget::UnsignedPayload(d) => {
+                    idx.unsigned_payloads.insert(d);
+                }
+                RecallTarget::TokenId { id, .. } => {
+                    idx.token_ids.insert(id);
+                }
+            }
+        }
+        idx
+    }
+
+    fn matches(&self, v: &Variant) -> bool {
+        self.content_digests.contains(&v.content_id)
+            || self.unsigned_payloads.contains(&v.unsigned_payload_hash)
+            || self.token_ids.contains(&v.writer_token_id)
     }
 }
 
-fn evict_cmp(
-    pol: &RetentionPolicy<'_>,
-    touches: &TouchMap,
-    a: &Variant,
-    b: &Variant,
-) -> std::cmp::Ordering {
-    (pol.eviction_priority)(a)
-        .cmp(&(pol.eviction_priority)(b))
-        .then_with(|| effective_last_used(touches, a).cmp(&effective_last_used(touches, b)))
-        .then_with(|| a.variant_id.as_bytes().cmp(b.variant_id.as_bytes()))
+fn merge_touches_borrowed(touches: &[AccessTouch]) -> BorrowedTouchMap<'_> {
+    let mut map = BorrowedTouchMap::new();
+    for t in touches {
+        let k = (
+            t.target_ns.as_slice(),
+            t.target_key.as_slice(),
+            t.target_variant_id,
+        );
+        map.entry(k)
+            .and_modify(|ts| *ts = (*ts).max(t.last_used))
+            .or_insert(t.last_used);
+    }
+    map
 }
 
-fn is_effectively_protected(pol: &RetentionPolicy<'_>, live: &[Variant], v: &Variant) -> bool {
-    (pol.protected_by_live)(live, v) || tombstone_guards_live(pol, live, v)
+fn effective_last_used_borrowed(touches: &BorrowedTouchMap<'_>, v: &Variant) -> u64 {
+    let touched = touches
+        .get(&(v.ns.as_slice(), v.key.as_slice(), v.variant_id))
+        .copied()
+        .unwrap_or(0);
+    v.attested_at.max(touched)
 }
 
-fn select_quota_victims(
+fn build_live_by_key(live: &[Variant]) -> VariantsByKey<'_> {
+    let mut by_key: VariantsByKey<'_> = BTreeMap::new();
+    for v in live {
+        if v.kind == EntryKind::Live {
+            by_key
+                .entry((v.ns.as_slice(), v.key.as_slice()))
+                .or_default()
+                .push(v);
+        }
+    }
+    by_key
+}
+
+fn tombstone_guards_live_indexed(
     pol: &RetentionPolicy<'_>,
-    touches: &TouchMap,
-    ns: &[u8],
-    ns_live: &[Variant],
-    all_live: &[Variant],
-) -> Vec<Variant> {
-    let Some(quota) = (pol.by_ns)(ns).quota_bytes else {
-        return Vec::new();
+    live_by_key: &VariantsByKey<'_>,
+    t: &Variant,
+) -> bool {
+    if t.kind != EntryKind::Tombstone {
+        return false;
+    }
+    let Some(same_key_live) = live_by_key.get(&(t.ns.as_slice(), t.key.as_slice())) else {
+        return false;
     };
-    let mut total: u64 = ns_live
-        .iter()
-        .fold(0u64, |acc, v| acc.saturating_add((pol.size_of)(v)));
-    if total <= quota {
-        return Vec::new();
-    }
-    let mut evictable: Vec<Variant> = ns_live
-        .iter()
-        .filter(|v| !is_effectively_protected(pol, all_live, v))
-        .cloned()
-        .collect();
-    evictable.sort_by(|a, b| evict_cmp(pol, touches, a, b));
+    let prio_t = (pol.eviction_priority)(t);
+    same_key_live.iter().any(|v| {
+        let prio_v = (pol.eviction_priority)(v);
+        prio_v < prio_t
+            || (prio_v == prio_t
+                && (tombstone_beats(t, v) || !t.labels.iter().all(|l| v.labels.contains(l))))
+    })
+}
 
-    let mut victims = Vec::new();
-    for cand in evictable {
+fn build_variant_buckets(variants: &[Variant]) -> VariantBuckets<'_> {
+    let mut buckets: VariantBuckets<'_> = BTreeMap::new();
+    for v in variants {
+        buckets
+            .entry((v.ns.as_slice(), v.key.as_slice(), v.variant_id))
+            .or_default()
+            .push(v);
+    }
+    buckets
+}
+
+fn variant_in_buckets(buckets: &VariantBuckets<'_>, v: &Variant) -> bool {
+    buckets
+        .get(&(v.ns.as_slice(), v.key.as_slice(), v.variant_id))
+        .is_some_and(|bucket| bucket.contains(&v))
+}
+
+fn ttl_expired_borrowed(
+    idle_ttl: Option<u64>,
+    touches: &BorrowedTouchMap<'_>,
+    now: u64,
+    v: &Variant,
+) -> bool {
+    match idle_ttl {
+        None => false,
+        Some(ttl) => effective_last_used_borrowed(touches, v).saturating_add(ttl) <= now,
+    }
+}
+
+fn sweep_namespace_indexed<B, P>(
+    pol: &RetentionPolicy<'_>,
+    build_protected: &B,
+    touches: &BorrowedTouchMap<'_>,
+    now: u64,
+    live: Vec<Variant>,
+    ns: &[u8],
+) -> Vec<Variant>
+where
+    B: Fn(&[Variant]) -> P,
+    P: Fn(&Variant) -> bool,
+{
+    let rules = (pol.by_ns)(ns);
+    if rules.idle_ttl.is_none() && rules.quota_bytes.is_none() {
+        return live;
+    }
+
+    // 1. Idle-TTL pass (skip building protection/live indexes when no TTL is set).
+    let after_ttl: Vec<Variant> = if rules.idle_ttl.is_some() {
+        let live_by_key = build_live_by_key(&live);
+        let is_protected = build_protected(&live);
+        live.iter()
+            .filter(|u| {
+                u.ns != ns
+                    || !ttl_expired_borrowed(rules.idle_ttl, touches, now, u)
+                    || is_protected(u)
+                    || tombstone_guards_live_indexed(pol, &live_by_key, u)
+            })
+            .cloned()
+            .collect()
+    } else {
+        live
+    };
+
+    // 2. Priority-LRU quota pass.
+    let Some(quota) = rules.quota_bytes else {
+        return after_ttl;
+    };
+    let mut total: u64 = 0;
+    for u in &after_ttl {
+        if u.ns == ns {
+            total = total.saturating_add((pol.size_of)(u));
+        }
+    }
+    if total <= quota {
+        return after_ttl;
+    }
+
+    let live_by_key = build_live_by_key(&after_ttl);
+    let is_protected = build_protected(&after_ttl);
+    let mut evictable: Vec<(u64, u64, Digest, usize)> = Vec::new();
+    for (idx, u) in after_ttl.iter().enumerate() {
+        if u.ns == ns && !is_protected(u) && !tombstone_guards_live_indexed(pol, &live_by_key, u) {
+            evictable.push((
+                (pol.eviction_priority)(u),
+                effective_last_used_borrowed(touches, u),
+                u.variant_id,
+                idx,
+            ));
+        }
+    }
+    evictable.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.as_bytes().cmp(b.2.as_bytes()))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+
+    let mut victim_indices: Vec<usize> = Vec::new();
+    for (_, _, _, idx) in evictable {
         if total <= quota {
             break;
         }
-        total = total.saturating_sub((pol.size_of)(&cand));
-        victims.push(cand);
+        total = total.saturating_sub((pol.size_of)(&after_ttl[idx]));
+        victim_indices.push(idx);
     }
-    victims
+    if victim_indices.is_empty() {
+        return after_ttl;
+    }
+
+    let mut victim_buckets: VariantBuckets<'_> = BTreeMap::new();
+    for &idx in &victim_indices {
+        let v = &after_ttl[idx];
+        victim_buckets
+            .entry((v.ns.as_slice(), v.key.as_slice(), v.variant_id))
+            .or_default()
+            .push(v);
+    }
+
+    let mut kept = Vec::with_capacity(after_ttl.len().saturating_sub(victim_indices.len()));
+    for u in &after_ttl {
+        if !variant_in_buckets(&victim_buckets, u) {
+            kept.push(u.clone());
+        }
+    }
+    kept
 }
 
-fn sweep_namespace(
+/// Single-pass `O(N log N)` dependency-ranked compaction retention planner
+/// using a caller-supplied precomputed protection-index builder `build_protected`.
+///
+/// `build_protected(live)` is invoked once per TTL pass and once per quota pass
+/// so callers backed by an `O(N log N)` index (such as
+/// `terrane_surfaces::descriptor::ProtectionIndex`) avoid `O(N^2)` per-candidate
+/// index rebuilds while producing bit-for-bit identical output to
+/// [`plan_compaction_retention`].
+#[must_use]
+pub fn plan_compaction_retention_indexed<B, P>(
     pol: &RetentionPolicy<'_>,
-    touches: &TouchMap,
+    build_protected: B,
+    recalls: &RecallSet,
+    touches: &[AccessTouch],
     now: u64,
-    live: &[Variant],
-    ns: &[u8],
-) -> Vec<Variant> {
-    let after_ttl: Vec<Variant> = live
+    variants: &[Variant],
+) -> RetentionPlan
+where
+    B: Fn(&[Variant]) -> P,
+    P: Fn(&Variant) -> bool,
+{
+    let touch_map = merge_touches_borrowed(touches);
+    let recall_idx = RecallIndex::build(recalls);
+
+    // 1. Unconditionally drop recalled variants (`O(N log R)`).
+    let not_recalled: Vec<Variant> = variants
         .iter()
-        .filter(|u| {
-            u.ns != ns
-                || is_effectively_protected(pol, live, u)
-                || !ttl_expired(pol, touches, now, u)
+        .filter(|v| !recall_idx.matches(v))
+        .cloned()
+        .collect();
+
+    // 2. Drop live variants superseded by a non-recalled tombstone, and
+    //    redundant older tombstones, indexed by `(ns, key)` (`O(N log N)`).
+    let mut tombstones_by_key: VariantsByKey<'_> = BTreeMap::new();
+    for t in &not_recalled {
+        if t.kind == EntryKind::Tombstone {
+            tombstones_by_key
+                .entry((t.ns.as_slice(), t.key.as_slice()))
+                .or_default()
+                .push(t);
+        }
+    }
+    let after_tombstones: Vec<Variant> = not_recalled
+        .iter()
+        .filter(|v| {
+            let Some(same_key_tombs) = tombstones_by_key.get(&(v.ns.as_slice(), v.key.as_slice()))
+            else {
+                return true;
+            };
+            !same_key_tombs
+                .iter()
+                .any(|t| tombstone_supersedes(t, v) || tombstone_subsumes_tombstone(pol, t, v))
         })
         .cloned()
         .collect();
-    let ns_remaining: Vec<Variant> = after_ttl.iter().filter(|u| u.ns == ns).cloned().collect();
-    let victims = select_quota_victims(pol, touches, ns, &ns_remaining, &after_ttl);
-    after_ttl
-        .into_iter()
-        .filter(|u| !victims.contains(u))
-        .collect()
+
+    // 3. Collect distinct namespaces and sort ascending by `(ns_rank(ns), ns)`.
+    let ns_set: BTreeSet<&[u8]> = after_tombstones.iter().map(|v| v.ns.as_slice()).collect();
+    let mut nss: Vec<Vec<u8>> = ns_set.into_iter().map(<[u8]>::to_vec).collect();
+    nss.sort_by(|a, b| {
+        (pol.ns_rank)(a)
+            .cmp(&(pol.ns_rank)(b))
+            .then_with(|| a.cmp(b))
+    });
+
+    // 4. Sequentially sweep each namespace (TTL + priority-LRU quota).
+    let mut survivors = after_tombstones;
+    for ns in &nss {
+        survivors = sweep_namespace_indexed(pol, &build_protected, &touch_map, now, survivors, ns);
+    }
+
+    finalize_retention_plan(variants, touches, survivors)
+}
+
+fn finalize_retention_plan(
+    variants: &[Variant],
+    touches: &[AccessTouch],
+    survivors: Vec<Variant>,
+) -> RetentionPlan {
+    let survivor_buckets = build_variant_buckets(&survivors);
+    let evicted: Vec<Variant> = variants
+        .iter()
+        .filter(|v| !variant_in_buckets(&survivor_buckets, v))
+        .cloned()
+        .collect();
+    let surviving_touches: Vec<AccessTouch> = touches
+        .iter()
+        .filter(|t| {
+            survivor_buckets.contains_key(&(
+                t.target_ns.as_slice(),
+                t.target_key.as_slice(),
+                t.target_variant_id,
+            ))
+        })
+        .cloned()
+        .collect();
+
+    RetentionPlan {
+        surviving_variants: survivors,
+        evicted_variants: evicted,
+        surviving_touches,
+    }
 }
 
 /// Single-pass dependency-ranked compaction retention planner
@@ -422,65 +670,49 @@ pub fn plan_compaction_retention(
     now: u64,
     variants: &[Variant],
 ) -> RetentionPlan {
-    let touch_map = merge_touches(touches);
+    plan_compaction_retention_indexed(
+        pol,
+        |live| {
+            // Preserve exact per-candidate callback semantics for callers that
+            // pass a `RetentionPolicy::protected_by_live` closure.
+            let live_snapshot: Vec<Variant> = live.to_vec();
+            move |v: &Variant| (pol.protected_by_live)(&live_snapshot, v)
+        },
+        recalls,
+        touches,
+        now,
+        variants,
+    )
+}
 
-    // 1. Unconditionally drop recalled variants.
-    let not_recalled: Vec<Variant> = variants
-        .iter()
-        .filter(|v| !is_recalled(recalls, v))
-        .cloned()
-        .collect();
-
-    // 2. Drop live variants superseded by a non-recalled tombstone, and redundant older tombstones.
-    let after_tombstones: Vec<Variant> = not_recalled
-        .iter()
-        .filter(|v| {
-            !not_recalled
-                .iter()
-                .any(|t| tombstone_supersedes(t, v) || tombstone_subsumes_tombstone(pol, t, v))
-        })
-        .cloned()
-        .collect();
-
-    // 3. Collect distinct namespaces and sort ascending by `(ns_rank(ns), ns)`.
-    let mut nss: Vec<Vec<u8>> = Vec::new();
-    for v in &after_tombstones {
-        if !nss.contains(&v.ns) {
-            nss.push(v.ns.clone());
+/// Fixed-point `O(K * N log N)` compaction retention planner iterating
+/// [`plan_compaction_retention_indexed`] until convergence.
+#[must_use]
+pub fn plan_compaction_retention_fixpoint_indexed<B, P>(
+    pol: &RetentionPolicy<'_>,
+    build_protected: B,
+    recalls: &RecallSet,
+    touches: &[AccessTouch],
+    now: u64,
+    variants: &[Variant],
+) -> RetentionPlan
+where
+    B: Fn(&[Variant]) -> P,
+    P: Fn(&Variant) -> bool,
+{
+    let mut cur = variants.to_vec();
+    for _ in 0..=variants.len() {
+        let next =
+            plan_compaction_retention_indexed(pol, &build_protected, recalls, touches, now, &cur)
+                .surviving_variants;
+        if next.len() == cur.len() {
+            cur = next;
+            break;
         }
-    }
-    nss.sort_by(|a, b| {
-        (pol.ns_rank)(a)
-            .cmp(&(pol.ns_rank)(b))
-            .then_with(|| a.cmp(b))
-    });
-
-    // 4. Sequentially sweep each namespace (TTL + priority-LRU quota).
-    let mut survivors = after_tombstones;
-    for ns in &nss {
-        survivors = sweep_namespace(pol, &touch_map, now, &survivors, ns);
+        cur = next;
     }
 
-    let evicted: Vec<Variant> = variants
-        .iter()
-        .filter(|v| !survivors.contains(v))
-        .cloned()
-        .collect();
-    let surviving_touches: Vec<AccessTouch> = touches
-        .iter()
-        .filter(|t| {
-            survivors.iter().any(|v| {
-                v.ns == t.target_ns && v.key == t.target_key && v.variant_id == t.target_variant_id
-            })
-        })
-        .cloned()
-        .collect();
-
-    RetentionPlan {
-        surviving_variants: survivors,
-        evicted_variants: evicted,
-        surviving_touches,
-    }
+    finalize_retention_plan(variants, touches, cur)
 }
 
 /// Fixed-point compaction retention planner iterating [`plan_compaction_retention`]
@@ -493,36 +725,17 @@ pub fn plan_compaction_retention_fixpoint(
     now: u64,
     variants: &[Variant],
 ) -> RetentionPlan {
-    let mut cur = variants.to_vec();
-    for _ in 0..=variants.len() {
-        let next = plan_compaction_retention(pol, recalls, touches, now, &cur).surviving_variants;
-        if next.len() == cur.len() {
-            cur = next;
-            break;
-        }
-        cur = next;
-    }
-
-    let evicted: Vec<Variant> = variants
-        .iter()
-        .filter(|v| !cur.contains(v))
-        .cloned()
-        .collect();
-    let surviving_touches: Vec<AccessTouch> = touches
-        .iter()
-        .filter(|t| {
-            cur.iter().any(|v| {
-                v.ns == t.target_ns && v.key == t.target_key && v.variant_id == t.target_variant_id
-            })
-        })
-        .cloned()
-        .collect();
-
-    RetentionPlan {
-        surviving_variants: cur,
-        evicted_variants: evicted,
-        surviving_touches,
-    }
+    plan_compaction_retention_fixpoint_indexed(
+        pol,
+        |live| {
+            let live_snapshot: Vec<Variant> = live.to_vec();
+            move |v: &Variant| (pol.protected_by_live)(&live_snapshot, v)
+        },
+        recalls,
+        touches,
+        now,
+        variants,
+    )
 }
 
 /// Evaluates [`plan_compaction_retention`] under a TTL-only policy
