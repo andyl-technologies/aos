@@ -7,7 +7,10 @@
 //! [`BackendQuantumLoop`].
 
 use super::branch_sequence::{configured_branches, first_configured_branch};
-use super::hydration::{PreparedConstructionBasis, hydrate_checkpoint_signal_artifacts};
+use super::hydration::{
+    PreparedConstructionBasis, hydrate_checkpoint_signal_artifacts,
+    validate_restored_fault_replay_alignment,
+};
 use super::node_assembly::AssembledNodes;
 use super::*;
 
@@ -130,6 +133,7 @@ pub(super) fn wire_scheduler_and_faults(
         network_interceptor,
         pending_network_outputs,
         restored_committed_frontier,
+        restored_future_signal_fault_branches,
     ) = build_or_restore_fault_runtime(FaultRuntimeBuildInput {
         scenario,
         source,
@@ -168,7 +172,15 @@ pub(super) fn wire_scheduler_and_faults(
         |checkpoint| (checkpoint.branch.clone(), VecDeque::new()),
     );
     let signal_fault_branches = if basis.restore_checkpoint.is_some() {
-        VecDeque::new()
+        let branches: VecDeque<_> = restored_future_signal_fault_branches.into_iter().collect();
+        if let Some(first_future) = branches.front() {
+            scheduler
+                .set_branch_frontier_cap(first_future.frontier())
+                .map_err(|error| {
+                    loop_factory_error(format!("cap restored QEMU branch frontier: {error}"))
+                })?;
+        }
+        branches
     } else {
         config
             .signal_fault_replay
@@ -431,6 +443,7 @@ type RestoredFaultRuntime = (
     ProductionFaultNetworkInterceptor,
     Vec<crucible_engine::BackendNetworkOutput>,
     VirtualTime,
+    Vec<crucible_engine::SignalFaultCampaignBranch>,
 );
 
 struct FaultRuntimeBuildInput<'a> {
@@ -514,6 +527,7 @@ fn build_or_restore_fault_runtime(
         mut network_interceptor,
         pending_network_outputs,
         restored_committed_frontier,
+        restored_future_signal_fault_branches,
     ) = if let Some(checkpoint) = &mut basis.restore_checkpoint {
         for (node, target) in &checkpoint.targets {
             let scheduler_time = scheduler.scheduler_time_for_node(node).map_err(|error| {
@@ -529,6 +543,11 @@ fn build_or_restore_fault_runtime(
                 )));
             }
         }
+        let restored_alignment = config
+            .signal_fault_replay
+            .as_ref()
+            .map(|replay| validate_restored_fault_replay_alignment(checkpoint, replay))
+            .transpose()?;
         let mut pending_outputs = Vec::new();
         let fault_checkpoint = checkpoint.fault_checkpoint.take().ok_or_else(|| {
             loop_factory_error("production exact checkpoint lost its fault continuation")
@@ -557,6 +576,22 @@ fn build_or_restore_fault_runtime(
             ))
         })?;
         let restored_runtime = interceptor.shared_runtime();
+        let future_branches = if let Some(alignment) = restored_alignment {
+            if signal_plan_active || !alignment.future_overrides.is_empty() {
+                restored_runtime
+                    .lock()
+                    .map_err(|_| loop_factory_error("production fault runtime lock is poisoned"))?
+                    .install_future_search_overrides(alignment.future_overrides)
+                    .map_err(|error| {
+                        loop_factory_error(format!(
+                            "splice future signal-fault search overrides onto restored runtime: {error}"
+                        ))
+                    })?;
+            }
+            alignment.future_branches
+        } else {
+            Vec::new()
+        };
         if let Some(sink) = config.formal_sink() {
             let mut guard = restored_runtime
                 .lock()
@@ -570,6 +605,7 @@ fn build_or_restore_fault_runtime(
             interceptor,
             pending_outputs,
             committed_frontier,
+            future_branches,
         )
     } else {
         let mut runtime = ProductionFaultRuntime::new_with_search_overrides(
@@ -608,6 +644,7 @@ fn build_or_restore_fault_runtime(
             interceptor,
             Vec::new(),
             VirtualTime::default(),
+            Vec::new(),
         )
     };
 
@@ -630,6 +667,7 @@ fn build_or_restore_fault_runtime(
         network_interceptor,
         pending_network_outputs,
         restored_committed_frontier,
+        restored_future_signal_fault_branches,
     ))
 }
 

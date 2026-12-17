@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use crucible_campaign::CampaignLineageId;
 #[cfg(test)]
 use crucible_campaign::ExecutorCompatibilityProfile;
-use crucible_engine::{Configuration, ContentHash, Decision, NodeId, SchedulerError};
+use crucible_engine::{Configuration, ContentHash, Decision, NodeId, SchedulerError, VirtualTime};
 
 use crate::qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary;
 #[cfg(test)]
@@ -53,6 +53,7 @@ pub struct HotForkAnchorRoot {
     boundary: QemuHotForkSourceWorldBoundary,
     state_root_v0: StateRootV0,
     node_ids: Vec<NodeId>,
+    frontier: Option<VirtualTime>,
 }
 
 impl HotForkAnchorRoot {
@@ -73,13 +74,14 @@ impl HotForkAnchorRoot {
             .iter()
             .map(|node| node.node().clone())
             .collect::<Vec<_>>();
-        Self::new(
+        Ok(Self::new(
             lineage,
             continuation.configuration().clone(),
             boundary,
             state_root_v0,
             node_ids,
-        )
+        )?
+        .with_frontier(continuation.scheduler().frontier()))
     }
 
     /// Constructs an anchor root from explicit authenticated metadata.
@@ -107,7 +109,21 @@ impl HotForkAnchorRoot {
             boundary,
             state_root_v0,
             node_ids,
+            frontier: None,
         })
+    }
+
+    /// Attaches the scheduler virtual-time frontier captured at this anchor.
+    #[must_use]
+    pub const fn with_frontier(mut self, frontier: VirtualTime) -> Self {
+        self.frontier = Some(frontier);
+        self
+    }
+
+    /// Returns the scheduler virtual-time frontier captured at this anchor, if recorded.
+    #[must_use]
+    pub const fn frontier(&self) -> Option<VirtualTime> {
+        self.frontier
     }
 
     /// Returns the campaign lineage owning this anchor.
@@ -352,6 +368,18 @@ impl HotForkAnchorCatalog {
         lineage: CampaignLineageId,
         target: &Configuration,
     ) -> Option<HotForkAnchorSelection> {
+        self.select_deepest_ancestor_matching(lineage, target, |_| true)
+    }
+
+    /// Selects the deepest retained ancestor anchor whose schedule is a prefix of
+    /// `target` and satisfies `predicate`.
+    #[must_use]
+    pub fn select_deepest_ancestor_matching(
+        &self,
+        lineage: CampaignLineageId,
+        target: &Configuration,
+        mut predicate: impl FnMut(&HotForkAnchorRoot) -> bool,
+    ) -> Option<HotForkAnchorSelection> {
         let scenario = target.def.id();
         let decisions = target.schedule.decisions();
         for prefix_len in (0..=decisions.len()).rev() {
@@ -365,6 +393,7 @@ impl HotForkAnchorCatalog {
             let key = HotForkAnchorKey::new(lineage, scenario, prefix_config.id());
             if let Some(anchor) = self.anchors.get(&key)
                 && anchor.configuration() == &prefix_config
+                && predicate(anchor)
             {
                 return Some(HotForkAnchorSelection {
                     anchor: anchor.clone(),

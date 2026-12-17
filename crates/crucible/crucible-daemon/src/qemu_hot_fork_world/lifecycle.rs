@@ -11,9 +11,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 // crucible-lint: allow host-nondeterminism-state -- The lifecycle owns canonical scheduler progress; host observations only govern process cleanup and never select modeled transitions.
+use crate::vm_lifecycle::build_production_vm_lifecycle_loop_from_hot_fork_with_launcher_and_replay;
 use crate::{
     ProductionVmHotForkNodeServiceState, ProductionVmHotForkSourceWorld, ProductionVmLifecycleLoop,
-    ProductionVmNodeGeneration, build_production_vm_lifecycle_loop_from_hot_fork_with_launcher,
+    ProductionVmNodeGeneration,
 };
 use crucible_control_api::LifecycleApiError;
 use crucible_engine::{
@@ -48,6 +49,7 @@ pub(crate) struct QemuHotForkProductionLifecycleContext<'a> {
     run_state_root: PathBuf,
     terminal_checkpoints: Option<Arc<ExactCheckpointStore>>,
     cancellation: Option<ExecutionCancellation>,
+    signal_fault_replay: Option<&'a crucible_engine::SignalFaultCampaignReplayPlan>,
 }
 
 impl<'a> QemuHotForkProductionLifecycleContext<'a> {
@@ -65,6 +67,7 @@ impl<'a> QemuHotForkProductionLifecycleContext<'a> {
             run_state_root,
             terminal_checkpoints: None,
             cancellation: None,
+            signal_fault_replay: None,
         }
     }
 
@@ -75,6 +78,14 @@ impl<'a> QemuHotForkProductionLifecycleContext<'a> {
     ) -> Self {
         self.terminal_checkpoints = checkpoints;
         self.cancellation = Some(cancellation);
+        self
+    }
+
+    pub(crate) const fn with_signal_fault_replay(
+        mut self,
+        replay: Option<&'a crucible_engine::SignalFaultCampaignReplayPlan>,
+    ) -> Self {
+        self.signal_fault_replay = replay;
         self
     }
 }
@@ -558,6 +569,7 @@ where
             run_state_root,
             terminal_checkpoints,
             cancellation,
+            signal_fault_replay,
         } = context;
         let boundaries = self
             .continuation
@@ -685,20 +697,22 @@ where
             };
             adoptions.push(adoption);
         }
-        let lifecycle = match build_production_vm_lifecycle_loop_from_hot_fork_with_launcher(
-            scenario,
-            source,
-            continuation,
-            adoptions,
-            run_state_root,
-            launcher,
-        ) {
-            Ok(lifecycle) => lifecycle,
-            Err(error) => {
-                retain_remaining_install_failure(source_world, resources, completed, children);
-                return Err(error);
-            }
-        };
+        let lifecycle =
+            match build_production_vm_lifecycle_loop_from_hot_fork_with_launcher_and_replay(
+                scenario,
+                source,
+                continuation,
+                adoptions,
+                run_state_root,
+                launcher,
+                signal_fault_replay,
+            ) {
+                Ok(lifecycle) => lifecycle,
+                Err(error) => {
+                    retain_remaining_install_failure(source_world, resources, completed, children);
+                    return Err(error);
+                }
+            };
         Ok(QemuProductionHotForkWorldLifecycle {
             runtime_basis,
             lifecycle,

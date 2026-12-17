@@ -535,6 +535,47 @@ impl ProductionFaultRuntime {
             .is_some_and(|runtime| runtime.search_override_consumed(choice, expected))
     }
 
+    /// Returns the exact finite search overrides already consumed by execution.
+    #[must_use]
+    pub fn consumed_search_overrides(&self) -> BTreeMap<SearchChoiceId, SearchOverride> {
+        self.runtime.as_ref().map_or_else(
+            BTreeMap::new,
+            OwnedFaultExecutionRuntime::consumed_search_overrides,
+        )
+    }
+
+    /// Returns the last committed scheduler cursor recorded by the signal runtime.
+    #[must_use]
+    pub fn scheduler_cursor(&self) -> Option<FaultSchedulerCursor> {
+        self.runtime
+            .as_ref()
+            .and_then(OwnedFaultExecutionRuntime::scheduler_cursor)
+    }
+
+    /// Splices strictly future finite explorer overrides into a live or restored
+    /// production fault continuation while keeping consumed overrides intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProductionFaultRuntimeError`] when the runtime is poisoned,
+    /// an inert plan receives non-empty overrides, or any override violates
+    /// future-only splicing, uniqueness, or resource-limit invariants.
+    pub fn install_future_search_overrides(
+        &mut self,
+        future_overrides: impl IntoIterator<Item = FutureSearchOverride>,
+    ) -> Result<(), ProductionFaultRuntimeError> {
+        self.require_usable()?;
+        let future_overrides: Vec<FutureSearchOverride> = future_overrides.into_iter().collect();
+        match self.runtime.as_mut() {
+            Some(runtime) => {
+                runtime.install_future_search_overrides(future_overrides)?;
+                Ok(())
+            }
+            None if future_overrides.is_empty() => Ok(()),
+            None => Err(FaultExecutionError::CheckpointPresence.into()),
+        }
+    }
+
     /// Returns every committed production effect as an unconsumed replay trace.
     ///
     /// # Errors

@@ -1,6 +1,7 @@
 //! Checkpoint and network-outcome tests for fault execution.
 
 mod cross_domain_campaign;
+mod future_overrides;
 mod replay;
 pub(super) mod support;
 

@@ -305,7 +305,13 @@ impl<'a> FaultBindingRuntime<'a> {
         &self,
         evaluation: &BindingEvaluation,
     ) -> Result<ContentHash, BindingRuntimeError> {
-        let checkpoint = self.checkpoint()?;
+        let mut checkpoint = self.checkpoint()?;
+        // Unconsumed future search overrides have not influenced this boundary;
+        // excluding them keeps past derivation fingerprints causally invariant
+        // when strictly future overrides are spliced after a hot-fork restore.
+        checkpoint
+            .search_overrides
+            .retain(|choice_id, _| checkpoint.consumed_search_overrides.contains(choice_id));
         let mut encoded = Vec::new();
         ciborium::ser::into_writer(&checkpoint, &mut encoded).map_err(|_error| {
             BindingRuntimeError::Runtime(FaultRuntimeError::CheckpointEncoding)

@@ -257,8 +257,11 @@ impl CampaignRunHotForkPoolOwner {
         store: CampaignExecutorStore,
         checkpoints: Arc<ExactCheckpointStore>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
-        let (max_templates, limits) =
-            compute_campaign_hot_fork_limits(&request.scenario, request.resources)?;
+        let (max_templates, limits) = compute_campaign_hot_fork_limits(
+            &request.scenario,
+            request.resources,
+            request.hot_fork_pool_policy,
+        )?;
         let anchors: SharedHotForkAnchorCatalog = Arc::new(Mutex::new(HotForkAnchorCatalog::new()));
         let descendants: Arc<
             Mutex<Vec<(QemuHotForkSourceWorldKey, Box<dyn DescendantSourceRetirer>)>>,

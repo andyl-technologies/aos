@@ -197,6 +197,7 @@ pub struct GuardedDefaultCampaignRunRequest {
     pub(super) supplemental_finding_oracle: Option<Arc<dyn GuardedCampaignFindingOracle>>,
     pub(super) formal_oracle: Option<Arc<dyn GuardedCampaignFormalOracleEvaluator>>,
     pub(super) limits: GuardedCampaignRunLimits,
+    pub(super) hot_fork_pool_policy: HotForkPoolPolicy,
 }
 
 impl GuardedDefaultCampaignRunRequest {
@@ -232,6 +233,7 @@ impl GuardedDefaultCampaignRunRequest {
             supplemental_finding_oracle: None,
             formal_oracle: None,
             limits: GuardedCampaignRunLimits::default(),
+            hot_fork_pool_policy: HotForkPoolPolicy::default(),
         }
     }
 
@@ -246,6 +248,19 @@ impl GuardedDefaultCampaignRunRequest {
     #[must_use]
     pub const fn limits(&self) -> GuardedCampaignRunLimits {
         self.limits
+    }
+
+    /// Configures the RAM-budget-aware hot-fork pool policy for exploration runs.
+    #[must_use]
+    pub const fn with_hot_fork_pool_policy(mut self, policy: HotForkPoolPolicy) -> Self {
+        self.hot_fork_pool_policy = policy;
+        self
+    }
+
+    /// Returns the configured hot-fork pool policy.
+    #[must_use]
+    pub const fn hot_fork_pool_policy(&self) -> HotForkPoolPolicy {
+        self.hot_fork_pool_policy
     }
 
     /// Uses one caller-owned cancellation signal for every campaign attempt.

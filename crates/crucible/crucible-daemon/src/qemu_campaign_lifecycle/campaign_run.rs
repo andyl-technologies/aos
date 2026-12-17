@@ -111,6 +111,7 @@ pub use formal_guidance::{
     GuardedCampaignFormalOracleError, GuardedCampaignFormalOracleEvaluator,
     GuardedCampaignFormalOracleOutcome,
 };
+pub use hot_fork::HotForkPoolPolicy;
 use oracle::SUPPLEMENTAL_FINDING_SOURCE_SCHEMA;
 pub use oracle::{
     GuardedCampaignFindingOracle, GuardedCampaignFindingOracleError,
