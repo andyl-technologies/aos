@@ -62,11 +62,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crucible_device::block::BlockFaultWriteDisposition;
 use crucible_device::block::{
-    BlockArrayDirtyRange, BlockDeliveryOpportunity, BlockDurabilityConfig,
-    BlockExecutionOpportunity, BlockExternalDurabilityDependency, BlockFaultState, BlockOp,
-    BlockPersistenceMediaOutcome, BlockPersistenceOpportunity, BlockRequestPersistenceOpportunity,
-    BlockRetainedRelease, BlockRetainedReleaseOutcome, BlockServiceCompletion, BlockStorageOutcome,
-    ResolvedBlockControllerTransition, ResolvedBlockDeliveryDirective,
+    BlockArrayDirtyRange, BlockCompletionDurability, BlockDeliveryOpportunity,
+    BlockDurabilityConfig, BlockErrorCode, BlockExecutionOpportunity,
+    BlockExternalDurabilityDependency, BlockFaultState, BlockOp, BlockPersistenceMediaOutcome,
+    BlockPersistenceOpportunity, BlockRequestPersistenceOpportunity, BlockResponse,
+    BlockRetainedRelease, BlockRetainedReleaseOutcome, BlockServiceCompletion, BlockStatus,
+    BlockStorageOutcome, ResolvedBlockControllerTransition, ResolvedBlockDeliveryDirective,
     ResolvedBlockExecutionDirective, ResolvedBlockFaultDirective, ResolvedBlockMediaRule,
     ResolvedBlockPersistenceMediaDirective, ResolvedBlockRequestPersistenceDirective,
     install_cross_device_misdirected_persistence,
@@ -77,7 +78,8 @@ use crucible_device::{
 };
 use crucible_engine::ContentHash;
 use crucible_engine::formal_trace::{
-    FormalEventSink, FormalSinkSlot, FormalTraceEvent, TraceChannel,
+    DEFAULT_DISK_OP_PAYLOAD_PREFIX_BYTES, FormalEventSink, FormalSinkSlot, FormalTraceEvent,
+    TraceChannel, encode_bounded_hex_prefix,
 };
 use crucible_qemu_shmem::{
     MappedDirectedRingMut, MappedNodeRingPairMut, MappedSetupRegion, MappedSetupRegionAccessError,
@@ -107,6 +109,7 @@ use servicer::*;
 pub use servicer::{
     QemuLiveBlockIoDeliveryStep, QemuLiveBlockIoHostWorkPin, QemuLiveBlockIoIntakeStep,
     QemuLiveBlockIoObservedRequest, QemuLiveBlockIoServiceStep, QemuLiveBlockIoServicer,
+    block_op_is_fua, block_op_payload_prefix_hex, block_response_status_fields,
 };
 pub use shared_device::QemuSharedBlockDevice;
 

@@ -93,6 +93,8 @@ mod checkpoint;
 mod concurrent_prepare;
 mod fixed_input;
 pub use fixed_input::{BackendFixedInputResult, BackendFixedInputState, PreparedHostFixedInput};
+mod formal_trace_emitters;
+pub use formal_trace_emitters::format_resolved_fault_target;
 mod control_state;
 mod device_group_selection;
 mod event_codec;

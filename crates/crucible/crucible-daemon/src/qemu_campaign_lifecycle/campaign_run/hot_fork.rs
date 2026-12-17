@@ -467,13 +467,19 @@ where
 
     let shared_evidence = QemuAttemptExecutionEvidence::default();
 
+    let formal_sink =
+        super::formal_trace_emitters::formal_sink_slot_from_option(request.lifecycle.formal_sink());
+
     let fresh_production = QemuAttemptProductionVmLifecycleFactory::new(
         request.lifecycle.clone(),
         ComposedQemuAttemptResourceGuardFactory::new(host.clone()),
     )
     .with_terminal_checkpoints(Arc::clone(&checkpoints));
-    let promoting_fresh =
-        CampaignRunFreshPromotingLifecycleFactory::new(fresh_production, Arc::clone(&pool_owner));
+    let promoting_fresh = CampaignRunFreshPromotingLifecycleFactory::new(
+        fresh_production,
+        Arc::clone(&pool_owner),
+        formal_sink.clone(),
+    );
     let observed_fresh = QemuObservedFreshAttemptLifecycleFactory::with_shared_evidence(
         promoting_fresh,
         shared_evidence.clone(),
@@ -489,8 +495,11 @@ where
         ComposedQemuAttemptResourceGuardFactory::new(host.clone()),
     )
     .with_terminal_checkpoints(Arc::clone(&checkpoints));
-    let source_provider =
-        CampaignRunHotForkSourceProvider::new(Arc::clone(&pool_owner), post_boot_factory);
+    let source_provider = CampaignRunHotForkSourceProvider::new(
+        Arc::clone(&pool_owner),
+        post_boot_factory,
+        formal_sink.clone(),
+    );
     let shutdown_policy = hot_fork_shutdown_policy(&request.lifecycle);
     let async_policy = hot_fork_async_policy(&request.lifecycle);
     let production_hot_fork = QemuProductionHotForkWorldLifecycleFactory::new(
@@ -501,8 +510,11 @@ where
         async_policy,
     )
     .with_terminal_checkpoints(checkpoints);
-    let promoting_hot_fork =
-        CampaignRunHotForkLifecycleFactory::new(production_hot_fork, Arc::clone(&pool_owner));
+    let promoting_hot_fork = CampaignRunHotForkLifecycleFactory::new(
+        production_hot_fork,
+        Arc::clone(&pool_owner),
+        formal_sink,
+    );
     let observed_hot_fork = QemuObservedFreshAttemptLifecycleFactory::with_shared_evidence(
         promoting_hot_fork,
         shared_evidence.clone(),

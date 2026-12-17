@@ -360,7 +360,7 @@ impl ProductionVmLifecycleLoop {
                 ));
             }
         }
-        let (lifecycle_at, lifecycle_events) = {
+        let (lifecycle_at, lifecycle_events, extra_lifecycle_traces) = {
             let scheduler = self.authority.inner.loop_impl();
             let at = scheduler.frontier();
             let events = super::super::runtime::lifecycle_transition_node_state_events(
@@ -368,7 +368,36 @@ impl ProductionVmLifecycleLoop {
                 lifecycle_release.boot_requests(),
                 at,
             );
-            (at, events)
+            // `lifecycle_transition_node_state_events` covers `Crash`,
+            // `PermanentFailure`, and `Boot` via `NodeState` observations.
+            // Emit `NodeLifecycleObserved` directly for `PowerOff`,
+            // `PowerCycle`, and `Reset` transitions so every lifecycle phase
+            // reaches formal oracles without duplicating `NodeState` events.
+            let extra = if scheduler
+                .formal_sink_slot()
+                .is_enabled(crucible_engine::TraceChannel::LIFECYCLE)
+            {
+                lifecycle_release
+                    .decisions()
+                    .iter()
+                    .filter_map(|decision| {
+                        let phase = match decision.effective_transition {
+                            crucible_engine::model::NodeLifecycleTransition::PowerOff => {
+                                "power_off"
+                            }
+                            crucible_engine::model::NodeLifecycleTransition::PowerCycle => {
+                                "power_cycle"
+                            }
+                            crucible_engine::model::NodeLifecycleTransition::Reset => "restart",
+                            _ => return None,
+                        };
+                        Some((decision.node.name.clone(), phase))
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (at, events, extra)
         };
         if let Err(release) = release_runtime.complete_node_lifecycle_release(lifecycle_release) {
             release_runtime.poison();
@@ -384,6 +413,18 @@ impl ProductionVmLifecycleLoop {
             ));
         }
         drop(release_runtime);
+        if !extra_lifecycle_traces.is_empty() {
+            let sink = self.authority.inner.loop_impl().formal_sink_slot();
+            for (node_id, phase) in extra_lifecycle_traces {
+                sink.emit(crucible_engine::TraceChannel::LIFECYCLE, || {
+                    crucible_engine::FormalTraceEvent::NodeLifecycleObserved {
+                        virtual_time_ticks: lifecycle_at.ticks,
+                        node_id,
+                        phase: phase.to_owned(),
+                    }
+                });
+            }
+        }
         if !lifecycle_events.is_empty() {
             self.invalidate_settled_trigger_graph_cache();
             // Stamp black-box NodeState observations at the conservative

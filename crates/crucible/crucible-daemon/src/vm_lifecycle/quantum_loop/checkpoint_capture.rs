@@ -782,6 +782,18 @@ impl ProductionVmLifecycleLoop {
                 resolved.committed() == candidate.parent && resolved.candidate().is_none()
             }
         };
+        let vm_state = match disposition {
+            ExactCaptureDisposition::Published => "paused_published",
+            ExactCaptureDisposition::Unpublished => "paused_aborted",
+        };
+        let epoch = self.authority.inner.loop_impl().quanta();
+        crate::qemu_campaign_lifecycle::campaign_run::formal_trace_emitters::emit_checkpoint_epoch_transition(
+            self.authority.inner.loop_impl().formal_sink_slot(),
+            &node.name,
+            epoch,
+            vm_state,
+            valid,
+        );
         if !valid {
             return Err(SchedulerError::BoundaryViolation {
                 message: format!(

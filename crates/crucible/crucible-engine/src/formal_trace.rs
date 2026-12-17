@@ -103,6 +103,36 @@ pub const DEFAULT_DISK_PAYLOAD_PREFIX_BYTES: u32 = 512;
 /// Default payload prefix capture length for [`TraceProfile::FullDebug`].
 pub const FULL_DEBUG_PAYLOAD_PREFIX_BYTES: u32 = 4096;
 
+/// Default bounded payload-prefix byte cap for live [`FormalTraceEvent::DiskOpObserved`]
+/// `payload_prefix_hex` fields (64 bytes = 128 lowercase hex characters).
+pub const DEFAULT_DISK_OP_PAYLOAD_PREFIX_BYTES: usize = 64;
+
+/// Default bounded payload-prefix byte cap for live [`FormalTraceEvent::NetFrameObserved`]
+/// `payload_prefix_hex` fields (64 bytes = 128 lowercase hex characters).
+pub const DEFAULT_NET_FRAME_PAYLOAD_PREFIX_BYTES: usize = 64;
+
+/// Encodes up to `max_bytes` leading bytes of `bytes` as lowercase hexadecimal.
+///
+/// Returns an empty string when `bytes` is empty or `max_bytes == 0`.
+#[must_use]
+pub fn encode_bounded_hex_prefix(bytes: &[u8], max_bytes: usize) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let count = bytes.len().min(max_bytes);
+    if count == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(count * 2);
+    for &byte in &bytes[..count] {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// Named preset selecting a standard [`TraceChannelMask`] and payload budget.
 #[derive(
     Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
@@ -760,14 +790,33 @@ pub enum FormalTraceEvent {
         virtual_time_ticks: u64,
         /// Logical node identifier owning the block device.
         node_id: String,
-        /// Canonical operation kind (`"read"`, `"write"`, `"flush"`, `"discard"`, etc.).
+        /// Canonical operation kind (`"read"`, `"write"`, `"flush"`, `"discard"`, `"power_loss"`, etc.).
         op_kind: String,
         /// Logical block address targeted by the operation.
         lba: u64,
         /// Byte length of the operation.
         len_bytes: u32,
-        /// Monotonic storage or crash-consistency epoch.
+        /// Authoritative persisted durability epoch (`actual_durable_frontier()`).
         epoch: u64,
+        /// `true` when the storage operation completed with an OK status; `false` on error.
+        #[serde(default = "default_true")]
+        status_ok: bool,
+        /// Wire-level completion status code (`0` = OK, non-zero on error/reset).
+        #[serde(default)]
+        status_code: u32,
+        /// Signed POSIX errno (`0` on success, e.g. `5` for `EIO`).
+        #[serde(default)]
+        errno: i32,
+        /// Authoritative persisted durability frontier (`actual_durable_frontier()`),
+        /// never the transport/controller generation (`transport_epoch()`).
+        #[serde(default)]
+        durable_frontier_epoch: u64,
+        /// `true` when a write bypassed volatile buffering via FUA or durable completion.
+        #[serde(default)]
+        fua: bool,
+        /// Bounded lowercase hex prefix of the transferred payload.
+        #[serde(default)]
+        payload_prefix_hex: String,
     },
 
     /// One workload node transitioned between lifecycle phases.
@@ -1247,6 +1296,30 @@ pub enum FormalTraceEvent {
 }
 
 impl FormalTraceEvent {
+    /// Constructs a [`FormalTraceEvent::DiskOpObserved`] record representing
+    /// volatile-cache discard during sudden power loss or coupled power-cycle reset.
+    #[must_use]
+    pub fn disk_power_loss(
+        virtual_time_ticks: u64,
+        node_id: impl Into<String>,
+        durable_frontier_epoch: u64,
+    ) -> Self {
+        Self::DiskOpObserved {
+            virtual_time_ticks,
+            node_id: node_id.into(),
+            op_kind: String::from("power_loss"),
+            lba: 0,
+            len_bytes: 0,
+            epoch: durable_frontier_epoch,
+            status_ok: true,
+            status_code: 0,
+            errno: 0,
+            durable_frontier_epoch,
+            fua: false,
+            payload_prefix_hex: String::new(),
+        }
+    }
+
     /// Returns the [`TraceChannel`] that owns this event variant.
     #[must_use]
     pub const fn channel(&self) -> TraceChannel {
@@ -2191,6 +2264,12 @@ mod tests {
                     lba: 4096,
                     len_bytes: 512,
                     epoch: 3,
+                    status_ok: true,
+                    status_code: 0,
+                    errno: 0,
+                    durable_frontier_epoch: 3,
+                    fua: false,
+                    payload_prefix_hex: "deadbeef".to_owned(),
                 },
                 TraceChannel::DISK_IO,
                 "disk_op_observed",
@@ -3227,6 +3306,92 @@ mod tests {
         assert!(parsed_v1.suggested_choices.is_empty());
         let reencoded = serde_json::to_value(&parsed_v1)?;
         assert!(reencoded.get("suggested_choices").is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn disk_op_observed_extended_fields_power_loss_and_legacy_compat() -> Result<(), Box<dyn Error>>
+    {
+        let failed_flush = FormalTraceEvent::DiskOpObserved {
+            virtual_time_ticks: 250,
+            node_id: String::from("node-0"),
+            op_kind: String::from("flush"),
+            lba: 0,
+            len_bytes: 0,
+            epoch: 3,
+            status_ok: false,
+            status_code: 1,
+            errno: 5,
+            durable_frontier_epoch: 3,
+            fua: false,
+            payload_prefix_hex: String::new(),
+        };
+        let fua_write = FormalTraceEvent::DiskOpObserved {
+            virtual_time_ticks: 260,
+            node_id: String::from("node-0"),
+            op_kind: String::from("write"),
+            lba: 64,
+            len_bytes: 4096,
+            epoch: 4,
+            status_ok: true,
+            status_code: 0,
+            errno: 0,
+            durable_frontier_epoch: 4,
+            fua: true,
+            payload_prefix_hex: encode_bounded_hex_prefix(
+                &[0xab; 128],
+                DEFAULT_DISK_OP_PAYLOAD_PREFIX_BYTES,
+            ),
+        };
+        let power_loss = FormalTraceEvent::disk_power_loss(300, "node-0", 4);
+
+        for event in [&failed_flush, &fua_write, &power_loss] {
+            assert_eq!(event.channel(), TraceChannel::DISK_IO);
+            assert_eq!(event.kind_name(), "disk_op_observed");
+            let json = serde_json::to_string(event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&json)?;
+            assert_eq!(&decoded, event);
+        }
+
+        if let FormalTraceEvent::DiskOpObserved {
+            payload_prefix_hex, ..
+        } = &fua_write
+        {
+            assert_eq!(
+                payload_prefix_hex.len(),
+                DEFAULT_DISK_OP_PAYLOAD_PREFIX_BYTES * 2
+            );
+        }
+
+        // Backward-compatibility: minimal legacy JSON without the 6 extended fields.
+        let legacy_json = serde_json::json!({
+            "kind": "disk_op_observed",
+            "virtual_time_ticks": 200,
+            "node_id": "sat-tx",
+            "op_kind": "write",
+            "lba": 64,
+            "len_bytes": 4096,
+            "epoch": 1
+        });
+        let legacy: FormalTraceEvent = serde_json::from_value(legacy_json)?;
+        assert_eq!(
+            legacy,
+            FormalTraceEvent::DiskOpObserved {
+                virtual_time_ticks: 200,
+                node_id: String::from("sat-tx"),
+                op_kind: String::from("write"),
+                lba: 64,
+                len_bytes: 4096,
+                epoch: 1,
+                status_ok: true,
+                status_code: 0,
+                errno: 0,
+                durable_frontier_epoch: 0,
+                fua: false,
+                payload_prefix_hex: String::new(),
+            }
+        );
 
         Ok(())
     }

@@ -1438,3 +1438,316 @@ fn live_storage_choice_pause_halts_pre_commit_for_write_and_flush_and_skips_when
     assert_eq!(overridden_step.delivered, 1);
     assert!(choice_pause.pending().is_none());
 }
+
+#[test]
+fn block_coordinator_emits_actual_durable_frontier_eio_fua_payload_prefix_and_power_loss() {
+    let fixture = build_searchable_storage_choice_fixture();
+    let mut write_payload = vec![0xab_u8; 512];
+    write_payload[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let write_req = BlockRequest::write(1, 0, write_payload);
+    let flush_req = BlockRequest::flush(2);
+    let requests = vec![(150, write_req), (250, flush_req)];
+    let (file, region_len) = create_region_with_requests(&requests);
+
+    let mut servicer = QemuLiveBlockIoServicer::from_shmem_fd_with_base_and_latency(
+        file.as_file().as_fd(),
+        region_len,
+        0,
+        BaseImage::new(vec![0_u8; 4096]),
+        BlockLatency::new(0, 0, 0, 0, 0),
+    )
+    .unwrap_or_else(|error| panic!("servicer: {error}"));
+    let mut volatile_cfg = test_block_durability_config();
+    volatile_cfg.volatile_cache_bytes = 4096;
+    volatile_cfg.cache_entries = 64;
+    volatile_cfg.completion_durability =
+        crucible_device::block::BlockCompletionDurability::VolatileCacheAccepted;
+    servicer
+        .configure_storage_faults(volatile_cfg, true)
+        .unwrap_or_else(|error| panic!("configure volatile durability: {error}"));
+
+    let mut nodes = QemuNodeSet::new();
+    let mut inner_runtime = ProductionFaultRuntime::new(
+        fixture.signal_plan.clone(),
+        Some(Arc::new(EmptySignalArtifacts)),
+        SignalBoundarySnapshot::default(),
+        fixture.seed,
+        super::super::fault_implementation::test_host_manifests(),
+        &nodes,
+    )
+    .unwrap_or_else(|error| panic!("runtime: {error}"));
+    inner_runtime
+        .evaluate_boundary(
+            FaultCoordinate {
+                virtual_ticks: 0,
+                retired_instructions: None,
+            },
+            0,
+            &mut nodes,
+        )
+        .unwrap_or_else(|error| panic!("initial boundary: {error}"));
+
+    let formal_sink = Arc::new(VecFormalEventSink::new(TraceChannel::DISK_IO.mask()));
+    let runtime = Arc::new(Mutex::new(inner_runtime));
+    let choice_pause = SharedLiveStorageChoicePause::new();
+    choice_pause.set_enabled(true);
+    let mut coordinator = ProductionBlockFaultCoordinator::new(
+        Arc::clone(&runtime),
+        Arc::new(Mutex::new(ProductionFaultEvaluationCursor::default())),
+        Arc::new(Mutex::new(ProductionFaultObservationJournal::default())),
+        Arc::new(Mutex::new(BTreeMap::new())),
+        fixture.world.clone(),
+        fixture.owner.clone(),
+        fixture.target.clone(),
+        &fixture.signal_plan,
+        fixture.seed,
+    )
+    .with_choice_pause(choice_pause.clone())
+    .with_formal_sink(Arc::clone(&formal_sink) as Arc<dyn FormalEventSink>);
+
+    // 1. Pause at WRITE, install Outcome(false) override so WRITE succeeds into volatile cache.
+    let step = coordinator
+        .service_block_io(&mut servicer, 150)
+        .unwrap_or_else(|error| panic!("pause write: {error}"));
+    assert_eq!(step.choice_pause_icount, Some(150));
+    let write_cutpoint = choice_pause
+        .pending()
+        .unwrap_or_else(|| panic!("pending write cutpoint"));
+    choice_pause.clear_pending();
+    runtime
+        .lock()
+        .unwrap_or_else(|_| panic!("runtime lock"))
+        .install_future_search_overrides(vec![
+            crucible_engine::model::FutureSearchOverride::unpinned(
+                write_cutpoint.choice.id,
+                crucible_engine::model::SearchOverride {
+                    candidate_index: 0,
+                    candidates_digest: write_cutpoint.choice.candidates_digest,
+                    candidate: crucible_engine::model::BindingSearchCandidate::Outcome(false),
+                    parent_branch: None,
+                },
+            ),
+        ])
+        .unwrap_or_else(|error| panic!("install write override: {error}"));
+    let write_settled = coordinator
+        .service_block_io(&mut servicer, 150)
+        .unwrap_or_else(|error| panic!("settle write: {error}"));
+    assert_eq!(write_settled.delivered, 1);
+
+    // 2. Pause at FLUSH, let default Outcome(true) fire EIO on flush.
+    let flush_pause = coordinator
+        .service_block_io(&mut servicer, 250)
+        .unwrap_or_else(|error| panic!("pause flush: {error}"));
+    assert_eq!(flush_pause.choice_pause_icount, Some(250));
+    let _taken = choice_pause
+        .take_for_default_settlement()
+        .unwrap_or_else(|error| panic!("take flush default: {error}"));
+    let flush_settled = coordinator
+        .service_block_io(&mut servicer, 250)
+        .unwrap_or_else(|error| panic!("settle EIO flush: {error}"));
+    assert_eq!(flush_settled.delivered, 1);
+
+    let expected_durable_frontier = servicer
+        .storage_fault_state()
+        .unwrap_or_else(|error| panic!("state: {error}"))
+        .actual_durable_frontier();
+    assert_eq!(
+        expected_durable_frontier, 0,
+        "failed flush must leave actual_durable_frontier at 0"
+    );
+
+    // 3. Apply coupled PowerCycle + VolatileCacheLoss boundary action.
+    let power_cycle_effect = EffectRequest::new(
+        EFFECT_SEMANTIC_VERSION,
+        EffectLifetime::Impulse,
+        EffectSpecification::Node(crucible_engine::model::NodeEffectSpecification::Lifecycle {
+            transition: crucible_engine::model::NodeLifecycleTransition::PowerCycle,
+            downtime_nanos: 0,
+            boot_policy: crucible_engine::model::NodeBootPolicy::Immediate,
+            volatile_state_policy: crucible_engine::model::NodeStatePolicy::Clear,
+            device_state_policy: crucible_engine::model::NodeStatePolicy::Preserve,
+            coupled_volatile_cache_loss: true,
+        }),
+    )
+    .unwrap_or_else(|error| panic!("power-cycle effect: {error}"));
+    let power_cycle_action = crucible_engine::model::ResolvedBindingAction {
+        binding: FaultObjectId::parse("coupled-power-cut")
+            .unwrap_or_else(|error| panic!("binding id: {error}")),
+        kind: crucible_engine::model::BindingActionKind::Apply,
+        target: ResolvedFaultTarget::Node {
+            node: FaultObjectId::parse(&fixture.owner.name)
+                .unwrap_or_else(|error| panic!("node target: {error}")),
+        },
+        phase: FaultPhase::Boundary,
+        coordinate: FaultCoordinate {
+            virtual_ticks: 300,
+            retired_instructions: None,
+        },
+        opportunity: None,
+        effect: Arc::new(power_cycle_effect),
+        mapping_output: Arc::new(crucible_engine::model::ResolvedMappingOutput::Activation {
+            active: true,
+        }),
+        mapped_digest: ContentHash::from_bytes(b"power-cut-mapped"),
+        transition_sequence: 1,
+        cause: crucible_engine::model::BindingActionCause::Signal,
+        expected_precondition: None,
+    };
+    let wake_file = tempfile::tempfile().unwrap_or_else(|error| panic!("wake file: {error}"));
+    let mut host_io = QemuLiveHostIoRuntime::from_shmem_fd(
+        file.as_file().as_fd(),
+        wake_file.as_fd(),
+        region_len,
+        0,
+    )
+    .unwrap_or_else(|error| panic!("host io runtime: {error}"))
+    .with_block_servicer(servicer, crucible_qemu_host::BlockIoDiagnostics::shared())
+    .unwrap_or_else(|error| panic!("attach block servicer: {error}"));
+    host_io
+        .install_block_fault_coordinator(Box::new(coordinator))
+        .unwrap_or_else(|error| panic!("install block coordinator: {error}"));
+    crucible_qemu_host::QemuHostIoRuntime::apply_block_boundary_actions(
+        &mut host_io,
+        FaultCoordinate {
+            virtual_ticks: 300,
+            retired_instructions: None,
+        },
+        1,
+        &[power_cycle_action],
+    )
+    .unwrap_or_else(|error| panic!("coupled power-cycle boundary: {error}"));
+
+    let disk_ops: Vec<FormalTraceEvent> = formal_sink.snapshot();
+    assert_eq!(
+        disk_ops.len(),
+        3,
+        "expected write, failed flush, and power_loss"
+    );
+
+    // Verify volatile write DiskOpObserved.
+    match &disk_ops[0] {
+        FormalTraceEvent::DiskOpObserved {
+            op_kind,
+            status_ok,
+            status_code,
+            errno,
+            epoch,
+            durable_frontier_epoch,
+            fua,
+            payload_prefix_hex,
+            ..
+        } => {
+            assert_eq!(op_kind, "write");
+            assert!(*status_ok);
+            assert_eq!(*status_code, 0);
+            assert_eq!(*errno, 0);
+            assert_eq!(*epoch, 0);
+            assert_eq!(*durable_frontier_epoch, 0);
+            assert!(!*fua);
+            assert!(payload_prefix_hex.starts_with("deadbeef"));
+            assert_eq!(
+                payload_prefix_hex.len(),
+                crucible_engine::DEFAULT_DISK_OP_PAYLOAD_PREFIX_BYTES * 2
+            );
+        }
+        other => panic!("expected DiskOpObserved write, got {other:?}"),
+    }
+
+    // Verify EIO flush reports status_ok=false, errno=5 (EIO), and actual_durable_frontier=0.
+    match &disk_ops[1] {
+        FormalTraceEvent::DiskOpObserved {
+            op_kind,
+            status_ok,
+            status_code,
+            errno,
+            epoch,
+            durable_frontier_epoch,
+            ..
+        } => {
+            assert_eq!(op_kind, "flush");
+            assert!(!*status_ok);
+            assert_eq!(*status_code, 1);
+            assert_eq!(*errno, 5);
+            assert_eq!(*epoch, 0);
+            assert_eq!(*durable_frontier_epoch, 0);
+        }
+        other => panic!("expected DiskOpObserved failed flush, got {other:?}"),
+    }
+
+    // Verify coupled power-cycle emitted DiskOpObserved { op_kind: "power_loss" }.
+    match &disk_ops[2] {
+        FormalTraceEvent::DiskOpObserved {
+            virtual_time_ticks,
+            op_kind,
+            status_ok,
+            errno,
+            epoch,
+            durable_frontier_epoch,
+            ..
+        } => {
+            assert_eq!(*virtual_time_ticks, 300);
+            assert_eq!(op_kind, "power_loss");
+            assert!(*status_ok);
+            assert_eq!(*errno, 0);
+            assert_eq!(*epoch, 0);
+            assert_eq!(*durable_frontier_epoch, 0);
+        }
+        other => panic!("expected DiskOpObserved power_loss, got {other:?}"),
+    }
+
+    // 4. Verify durable-completion write reports fua=true and positive actual_durable_frontier.
+    let fua_sink = Arc::new(VecFormalEventSink::new(TraceChannel::DISK_IO.mask()));
+    let fua_requests = vec![(100, BlockRequest::write(1, 0, vec![0x42_u8; 512]))];
+    let (fua_file, fua_region_len) = create_region_with_requests(&fua_requests);
+    let mut fua_servicer = QemuLiveBlockIoServicer::from_shmem_fd_with_base_and_latency(
+        fua_file.as_file().as_fd(),
+        fua_region_len,
+        0,
+        BaseImage::new(vec![0_u8; 4096]),
+        BlockLatency::new(0, 0, 0, 0, 0),
+    )
+    .unwrap_or_else(|error| panic!("fua servicer: {error}"));
+    let mut durable_cfg = test_block_durability_config();
+    durable_cfg.completion_durability = crucible_device::block::BlockCompletionDurability::Durable;
+    fua_servicer
+        .configure_storage_faults(durable_cfg, false)
+        .unwrap_or_else(|error| panic!("configure durable cfg: {error}"));
+    fua_servicer.set_formal_sink(Some(Arc::clone(&fua_sink) as Arc<dyn FormalEventSink>));
+    let fua_step = fua_servicer
+        .service(100)
+        .unwrap_or_else(|error| panic!("service fua write: {error}"));
+    assert_eq!(fua_step.delivered, 1);
+    let fua_state = fua_servicer
+        .storage_fault_state()
+        .unwrap_or_else(|error| panic!("fua state: {error}"));
+    let fua_transport_epoch = fua_state.transport_epoch().unwrap_or(0);
+    let fua_actual_frontier = fua_state.actual_durable_frontier();
+    assert!(
+        fua_actual_frontier > fua_transport_epoch,
+        "test requires actual_durable_frontier ({fua_actual_frontier}) != transport_epoch ({fua_transport_epoch})"
+    );
+    let fua_events = fua_sink.snapshot();
+    assert_eq!(fua_events.len(), 1);
+    match &fua_events[0] {
+        FormalTraceEvent::DiskOpObserved {
+            op_kind,
+            status_ok,
+            errno,
+            durable_frontier_epoch,
+            epoch,
+            fua,
+            payload_prefix_hex,
+            ..
+        } => {
+            assert_eq!(op_kind, "write");
+            assert!(*status_ok);
+            assert_eq!(*errno, 0);
+            assert_eq!(*durable_frontier_epoch, fua_actual_frontier);
+            assert_ne!(*durable_frontier_epoch, fua_transport_epoch);
+            assert_eq!(*epoch, fua_actual_frontier);
+            assert!(*fua);
+            assert!(payload_prefix_hex.starts_with("42424242"));
+        }
+        other => panic!("expected DiskOpObserved FUA write, got {other:?}"),
+    }
+}

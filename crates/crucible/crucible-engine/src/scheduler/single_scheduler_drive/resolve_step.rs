@@ -705,7 +705,9 @@ impl SingleScheduler {
             ));
         }
 
-        self.event_log.append_entries(entries)
+        let append = self.event_log.append_entries(entries)?;
+        self.emit_formal_trace_for_resolved_step(resolved_events, dropped_messages);
+        Ok(append)
     }
 
     pub(in crate::scheduler) fn step_quantum(

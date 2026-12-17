@@ -101,13 +101,20 @@ where
     validate_fresh_qemu_scenario_resources(&request.scenario, request.resources)
         .map_err(GuardedDefaultCampaignRunError::Resource)?;
 
-    let repository = Arc::new(CampaignRepository::new(
-        Arc::new(MemoryBlobBackend::new(
-            "guarded-campaign-run-campaign",
-            DEFAULT_RUN_REPOSITORY_BYTES,
-        )),
-        Arc::new(MemoryRefBackend::new()),
-    ));
+    let formal_sink =
+        super::formal_trace_emitters::formal_sink_slot_from_option(request.lifecycle.formal_sink());
+    let repository = Arc::new(
+        super::formal_trace_emitters::attach_campaign_fact_formal_trace_observer(
+            CampaignRepository::new(
+                Arc::new(MemoryBlobBackend::new(
+                    "guarded-campaign-run-campaign",
+                    DEFAULT_RUN_REPOSITORY_BYTES,
+                )),
+                Arc::new(MemoryRefBackend::new()),
+            ),
+            &formal_sink,
+        ),
+    );
     let store = CampaignExecutorStore::new(Arc::clone(&repository));
     let checkpoints = campaign_run_exact_checkpoint_store(&request)?;
     let exact_retention = Arc::new(CampaignRunFindingExactRetentionSource::new(
@@ -227,13 +234,20 @@ where
     validate_fresh_qemu_scenario_resources(&request.scenario, request.resources)
         .map_err(GuardedDefaultCampaignRunError::Resource)?;
 
-    let repository = Arc::new(CampaignRepository::new(
-        Arc::new(MemoryBlobBackend::new(
-            "guarded-campaign-run-campaign",
-            request.limits.repository_max_bytes,
-        )),
-        Arc::new(MemoryRefBackend::new()),
-    ));
+    let formal_sink =
+        super::formal_trace_emitters::formal_sink_slot_from_option(request.lifecycle.formal_sink());
+    let repository = Arc::new(
+        super::formal_trace_emitters::attach_campaign_fact_formal_trace_observer(
+            CampaignRepository::new(
+                Arc::new(MemoryBlobBackend::new(
+                    "guarded-campaign-run-campaign",
+                    request.limits.repository_max_bytes,
+                )),
+                Arc::new(MemoryRefBackend::new()),
+            ),
+            &formal_sink,
+        ),
+    );
     let store = CampaignExecutorStore::new(Arc::clone(&repository));
     let checkpoints = campaign_run_exact_checkpoint_store(&request)?;
     let exact_retention = Arc::new(CampaignRunFindingExactRetentionSource::new(
@@ -351,7 +365,14 @@ where
     R: CrucibleExecutionRunner,
     R::Error: Error + Send + Sync + 'static,
 {
-    let repository = Arc::new(CampaignRepository::new(blobs, refs));
+    let formal_sink =
+        super::formal_trace_emitters::formal_sink_slot_from_option(request.lifecycle.formal_sink());
+    let repository = Arc::new(
+        super::formal_trace_emitters::attach_campaign_fact_formal_trace_observer(
+            CampaignRepository::new(blobs, refs),
+            &formal_sink,
+        ),
+    );
     let checkpoints = campaign_run_exact_checkpoint_store(&request)?;
     let exact_retention = Arc::new(CampaignRunFindingExactRetentionSource::new(
         CampaignExecutorStore::new(Arc::clone(&repository)),

@@ -547,6 +547,7 @@ pub struct SingleScheduler {
     pub(super) last_advance: Option<NodeAdvance>,
     pub(super) last_topology_recompute: bool,
     pub(super) formal_sink: crate::formal_trace::FormalSinkSlot,
+    pub(super) stream_tap: Option<Box<crate::formal_trace::PassiveStreamTap>>,
     pub(super) guest_tape_slot: crate::guest_tape::GuestTapeSlot,
     pub(super) guest_tape_storage: crate::guest_tape::GuestTapeStorageBuffer,
 }

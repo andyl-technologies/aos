@@ -616,6 +616,18 @@ impl SingleScheduler {
                         link: route.link.clone(),
                         reason: String::from(reason),
                     });
+                } else {
+                    self.emit_net_frame_observed_tx(
+                        emit_time.ticks,
+                        &output.source,
+                        &route.destination,
+                        &route.link,
+                        output.sequence,
+                        &output.payload,
+                        frame.resolved_effects(),
+                        &record.draws,
+                        record.outcome.deliveries.len(),
+                    );
                 }
                 let mut projected = record.decisions;
                 if let Some((_, selection)) = selected_here
@@ -731,6 +743,7 @@ impl SingleScheduler {
             crucible_device::Frame::new(logical_emit_tick, frame_id, output.payload.clone())
                 .with_resolved_effects(output.fault_continuation.resolved_frame_effects().clone());
         let mut preview = self.clone();
+        preview.set_formal_sink(None);
         let resolution =
             preview.resolve_live_world_network_frame(LiveNetworkFrameResolutionRequest {
                 link: &route.link,

@@ -114,7 +114,8 @@ pub use example_corpus::{
 };
 pub use formal_trace::{
     AbstractDedupMode, AdversarialSeed, ChannelRequirement, ChoiceCandidate,
-    DEFAULT_DISK_PAYLOAD_PREFIX_BYTES, DEFAULT_NET_PAYLOAD_PREFIX_BYTES,
+    DEFAULT_DISK_OP_PAYLOAD_PREFIX_BYTES, DEFAULT_DISK_PAYLOAD_PREFIX_BYTES,
+    DEFAULT_NET_FRAME_PAYLOAD_PREFIX_BYTES, DEFAULT_NET_PAYLOAD_PREFIX_BYTES,
     DEFAULT_STREAM_TAP_MAX_DETAIL_BYTES, DEFAULT_STREAM_TAP_MAX_FLOWS,
     DEFAULT_STREAM_TAP_MAX_OOO_SEGMENTS, DEFAULT_STREAM_TAP_MAX_REASSEMBLY_BYTES,
     FORMAL_ORACLE_PROTOCOL_V1, FORMAL_ORACLE_PROTOCOL_V2, FORMAL_ORACLE_SCHEMA_VERSION,
@@ -124,6 +125,7 @@ pub use formal_trace::{
     OracleGuidance, OracleHelloCapabilities, OracleProtocolVersion, ParseTraceNameError,
     PassiveStreamTap, StreamTapCheckpoint, StreamTapConfig, StreamTapStats, SuggestedChoice,
     TraceChannel, TraceChannelMask, TraceConfig, TraceProfile, VecFormalEventSink,
+    encode_bounded_hex_prefix,
 };
 pub use guest_tape::{
     CLOSED_WORLD_TAPE_SCHEMA, ClosedWorldRamMerkleDigest, ClosedWorldSignalInput,
@@ -255,6 +257,7 @@ pub use node_contract::{
 pub use node_time::NodeTimeMapping;
 #[cfg(feature = "test-double")]
 pub use scheduler::SchedulerRunCeilingHandoffError;
+pub use scheduler::format_resolved_fault_target;
 /// Shared-memory ABI version used by Crucible backends and artifacts.
 pub const SHMEM_ABI_VERSION: u32 = include!("../../crucible-qemu-shmem/src/abi_version.in");
 pub use scheduler::{

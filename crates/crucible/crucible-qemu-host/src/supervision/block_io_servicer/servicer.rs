@@ -142,19 +142,45 @@ impl QemuLiveBlockIoServicer {
         &self,
         virtual_time_ticks: u64,
         request: &BlockRequest,
+        response: &BlockResponse,
         logical_block_bytes: u32,
-        epoch: u64,
+        durable_frontier_epoch: u64,
+        fua: bool,
     ) {
         self.formal_sink.emit(TraceChannel::DISK_IO, || {
             let block_bytes = u64::from(logical_block_bytes.max(1));
+            let (status_ok, status_code, errno) = block_response_status_fields(response);
             FormalTraceEvent::DiskOpObserved {
                 virtual_time_ticks,
                 node_id: self.trace_node_id(),
                 op_kind: block_op_kind_name(request.op).to_owned(),
                 lba: request.offset / block_bytes,
                 len_bytes: request.count,
-                epoch,
+                epoch: durable_frontier_epoch,
+                status_ok,
+                status_code,
+                errno,
+                durable_frontier_epoch,
+                fua,
+                payload_prefix_hex: block_op_payload_prefix_hex(request, response),
             }
+        });
+    }
+
+    /// Emits a [`FormalTraceEvent::DiskOpObserved`] with `op_kind = "power_loss"`
+    /// recording the surviving `actual_durable_frontier()` after volatile cache
+    /// discard.
+    pub fn emit_disk_power_loss_observed(
+        &self,
+        virtual_time_ticks: u64,
+        durable_frontier_epoch: u64,
+    ) {
+        self.formal_sink.emit(TraceChannel::DISK_IO, || {
+            FormalTraceEvent::disk_power_loss(
+                virtual_time_ticks,
+                self.trace_node_id(),
+                durable_frontier_epoch,
+            )
         });
     }
 
@@ -675,8 +701,37 @@ impl QemuLiveBlockIoServicer {
         &mut self,
         guest_icount: u64,
     ) -> Result<QemuLiveBlockIoServiceStep, QemuLiveBlockIoServicerError> {
+        let pending_disk_op = self
+            .formal_sink
+            .is_enabled(TraceChannel::DISK_IO)
+            .then(|| self.peek_head_block_request())
+            .flatten();
         let intake = self.process_one_storage_request()?;
         let delivery = self.advance_storage_to(guest_icount)?;
+        if intake.processed > 0
+            && let Some(request) = pending_disk_op
+            && let Ok(device) = self.device.lock()
+        {
+            let state = device.storage_fault_state();
+            let logical_block_bytes = state.config().atomic_write_bytes;
+            let completion_durability = state.config().completion_durability;
+            let durable_frontier_epoch = state.actual_durable_frontier();
+            drop(device);
+            let ticks = intake
+                .computed_completion_icount
+                .or(intake.first_request_icount)
+                .unwrap_or(guest_icount);
+            let fua = block_op_is_fua(request.op, None, completion_durability);
+            let response = BlockResponse::ok_for(request.identity(), Vec::new());
+            self.emit_disk_op_observed(
+                ticks,
+                &request,
+                &response,
+                logical_block_bytes,
+                durable_frontier_epoch,
+                fua,
+            );
+        }
         Ok(QemuLiveBlockIoServiceStep {
             processed: intake.processed,
             write_frames_processed: intake.write_frames_processed,
@@ -686,6 +741,18 @@ impl QemuLiveBlockIoServicer {
             next_completion_icount: delivery.next_completion_icount,
             choice_pause_icount: None,
         })
+    }
+
+    fn peek_head_block_request(&mut self) -> Option<BlockRequest> {
+        let vm_slot = self.vm_slot;
+        let blk_slot = SLOT_BLK_IO as u32;
+        let pair = self
+            .region
+            .node_directed_ring_pair_mut(vm_slot, vm_slot, blk_slot, blk_slot, vm_slot)
+            .ok()?;
+        let frame = pair.first.header.peek(pair.first.entries).ok()??;
+        let payload = frame.payload().ok()?;
+        BlockRequest::decode(payload).ok()
     }
 
     /// Services pre-ready guest discovery with explicit fault-free decisions.
@@ -761,19 +828,27 @@ impl QemuLiveBlockIoServicer {
             let mut delivered_disk_ops = Vec::new();
             while let Some(opportunity) = self.next_storage_delivery_opportunity(now_tick)? {
                 if self.formal_sink.is_enabled(TraceChannel::DISK_IO) {
-                    let (logical_block_bytes, epoch) = {
+                    let (logical_block_bytes, completion_durability, fallback_frontier) = {
                         let device = self.device.lock()?;
                         let state = device.storage_fault_state();
                         (
                             state.config().atomic_write_bytes,
-                            state.transport_epoch().unwrap_or(0),
+                            state.config().completion_durability,
+                            state.actual_durable_frontier(),
                         )
                     };
+                    let fua = block_op_is_fua(
+                        opportunity.request.op,
+                        opportunity.required_durable_frontier,
+                        completion_durability,
+                    );
                     delivered_disk_ops.push((
                         opportunity.ready_ticks,
                         opportunity.request.clone(),
+                        opportunity.response.clone(),
                         logical_block_bytes,
-                        epoch,
+                        fallback_frontier,
+                        fua,
                     ));
                 }
                 let directive = opportunity.resolved.clone();
@@ -784,8 +859,25 @@ impl QemuLiveBlockIoServicer {
                 installed = true;
             }
             let delivery = self.advance_storage_to(guest_icount)?;
-            for (ticks, request, logical_block_bytes, epoch) in delivered_disk_ops {
-                self.emit_disk_op_observed(ticks, &request, logical_block_bytes, epoch);
+            if !delivered_disk_ops.is_empty() {
+                let post_frontier = self
+                    .device
+                    .lock()
+                    .ok()
+                    .map(|device| device.storage_fault_state().actual_durable_frontier());
+                for (ticks, request, response, logical_block_bytes, fallback_frontier, fua) in
+                    delivered_disk_ops
+                {
+                    let durable_frontier_epoch = post_frontier.unwrap_or(fallback_frontier);
+                    self.emit_disk_op_observed(
+                        ticks,
+                        &request,
+                        &response,
+                        logical_block_bytes,
+                        durable_frontier_epoch,
+                        fua,
+                    );
+                }
             }
             aggregate.absorb_delivery(delivery)?;
             if intake.processed == 0 && !installed && delivery.delivered == 0 {
@@ -1533,6 +1625,63 @@ pub struct QemuLiveBlockIoHostWorkPin {
     pub observed: Option<QemuLiveBlockIoObservedRequest>,
     /// Earliest safe wake horizon across observed and already-computed work.
     pub next_completion_icount: Option<u64>,
+}
+
+/// Returns `(status_ok, status_code, errno)` for one completed [`BlockResponse`].
+///
+/// Maps protocol-neutral [`BlockErrorCode`] values to standard Linux POSIX errno
+/// integers (`EIO = 5`, `EROFS = 30`, `EINVAL = 22`, `EBUSY = 16`, `ETIMEDOUT = 110`,
+/// `ENOSPC = 28`, `ENOENT = 2`, `ENODEV = 19`, `ESTALE = 116`).
+#[must_use]
+pub fn block_response_status_fields(response: &BlockResponse) -> (bool, u32, i32) {
+    let status_ok = response.status == BlockStatus::Ok;
+    let status_code = u32::from(response.status.to_wire());
+    let errno = if status_ok {
+        0
+    } else if let Ok(code) = response.error_code() {
+        match code {
+            BlockErrorCode::Offline => 19,
+            BlockErrorCode::ReadOnly => 30,
+            BlockErrorCode::InvalidRange => 22,
+            BlockErrorCode::Busy => 16,
+            BlockErrorCode::Timeout => 110,
+            BlockErrorCode::MediumError
+            | BlockErrorCode::IntegrityError
+            | BlockErrorCode::IoError => 5,
+            BlockErrorCode::NoSpace => 28,
+            BlockErrorCode::NotFound => 2,
+            BlockErrorCode::Stale => 116,
+        }
+    } else {
+        5
+    };
+    (status_ok, status_code, errno)
+}
+
+/// Returns whether a block request bypassed volatile buffering via Force Unit
+/// Access (`fua`) or durable completion semantics.
+#[must_use]
+pub const fn block_op_is_fua(
+    op: BlockOp,
+    required_durable_frontier: Option<u64>,
+    completion_durability: BlockCompletionDurability,
+) -> bool {
+    matches!(op, BlockOp::Write)
+        && (required_durable_frontier.is_some()
+            || matches!(completion_durability, BlockCompletionDurability::Durable))
+}
+
+/// Returns the bounded lowercase hex payload prefix for one completed block op
+/// (write data for `BlockOp::Write`, OK read data for `BlockOp::Read`, empty
+/// otherwise), capped at [`DEFAULT_DISK_OP_PAYLOAD_PREFIX_BYTES`] bytes.
+#[must_use]
+pub fn block_op_payload_prefix_hex(request: &BlockRequest, response: &BlockResponse) -> String {
+    let payload: &[u8] = match request.op {
+        BlockOp::Write => &request.data,
+        BlockOp::Read if response.status == BlockStatus::Ok => &response.data,
+        BlockOp::Read | BlockOp::Flush | BlockOp::GetLength | BlockOp::Discard => &[],
+    };
+    encode_bounded_hex_prefix(payload, DEFAULT_DISK_OP_PAYLOAD_PREFIX_BYTES)
 }
 
 /// Returns the canonical `snake_case` operation label for `DiskOpObserved`.

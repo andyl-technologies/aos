@@ -3,6 +3,9 @@
 use crucible_engine::formal_trace::{
     FormalEventSink, FormalSinkSlot, FormalTraceEvent, TraceChannel,
 };
+use crucible_qemu_host::{
+    block_op_is_fua, block_op_payload_prefix_hex, block_response_status_fields,
+};
 
 use super::*;
 
@@ -1216,22 +1219,44 @@ impl ProductionBlockFaultCoordinator {
                 }
                 let disk_op_record =
                     self.formal_sink.is_enabled(TraceChannel::DISK_IO).then(|| {
-                        let (logical_block_bytes, epoch) = servicer
-                            .storage_fault_state()
-                            .map(|state| {
-                                (
-                                    state.config().atomic_write_bytes,
-                                    state.transport_epoch().unwrap_or(0),
-                                )
-                            })
-                            .unwrap_or((512, 0));
+                        let (logical_block_bytes, completion_durability, fallback_frontier) =
+                            servicer
+                                .storage_fault_state()
+                                .map(|state| {
+                                    (
+                                        state.config().atomic_write_bytes,
+                                        state.config().completion_durability,
+                                        state.actual_durable_frontier(),
+                                    )
+                                })
+                                .unwrap_or((
+                                    512,
+                                    crucible_device::block::BlockCompletionDurability::VolatileCacheAccepted,
+                                    0,
+                                ));
                         let block_bytes = u64::from(logical_block_bytes.max(1));
+                        let (status_ok, status_code, errno) =
+                            block_response_status_fields(&opportunity.response);
+                        let fua = block_op_is_fua(
+                            opportunity.request.op,
+                            opportunity.required_durable_frontier,
+                            completion_durability,
+                        );
+                        let payload_prefix_hex = block_op_payload_prefix_hex(
+                            &opportunity.request,
+                            &opportunity.response,
+                        );
                         (
                             opportunity.ready_ticks,
                             block_op_kind_name(opportunity.request.op),
                             opportunity.request.offset / block_bytes,
                             opportunity.request.count,
-                            epoch,
+                            fallback_frontier,
+                            status_ok,
+                            status_code,
+                            errno,
+                            fua,
+                            payload_prefix_hex,
                         )
                     });
                 self.after_evaluation(
@@ -1269,17 +1294,42 @@ impl ProductionBlockFaultCoordinator {
                 }
                 absorb_delivery(aggregate, delivery)?;
                 self.record_device_outcomes(servicer, guest_icount)?;
-                for (virtual_time_ticks, op_kind, lba, len_bytes, epoch) in delivered_disk_ops {
-                    self.formal_sink.emit(TraceChannel::DISK_IO, || {
-                        FormalTraceEvent::DiskOpObserved {
-                            virtual_time_ticks,
-                            node_id: self.owner.name.clone(),
-                            op_kind: op_kind.to_owned(),
-                            lba,
-                            len_bytes,
-                            epoch,
-                        }
-                    });
+                if !delivered_disk_ops.is_empty() {
+                    let post_frontier = servicer
+                        .storage_fault_state()
+                        .ok()
+                        .map(|state| state.actual_durable_frontier());
+                    for (
+                        virtual_time_ticks,
+                        op_kind,
+                        lba,
+                        len_bytes,
+                        fallback_frontier,
+                        status_ok,
+                        status_code,
+                        errno,
+                        fua,
+                        payload_prefix_hex,
+                    ) in delivered_disk_ops
+                    {
+                        let durable_frontier_epoch = post_frontier.unwrap_or(fallback_frontier);
+                        self.formal_sink.emit(TraceChannel::DISK_IO, || {
+                            FormalTraceEvent::DiskOpObserved {
+                                virtual_time_ticks,
+                                node_id: self.owner.name.clone(),
+                                op_kind: op_kind.to_owned(),
+                                lba,
+                                len_bytes,
+                                epoch: durable_frontier_epoch,
+                                status_ok,
+                                status_code,
+                                errno,
+                                durable_frontier_epoch,
+                                fua,
+                                payload_prefix_hex,
+                            }
+                        });
+                    }
                 }
             }
             let has_more_due = servicer

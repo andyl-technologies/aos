@@ -68,6 +68,7 @@ mod executor;
 mod exploration;
 mod finding_export;
 mod formal_guidance;
+pub mod formal_trace_emitters;
 mod hot_fork;
 mod oracle;
 mod replay_closure;

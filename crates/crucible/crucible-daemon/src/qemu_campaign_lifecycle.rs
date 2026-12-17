@@ -209,7 +209,7 @@ pub(crate) use evidence::{
     map_observed_evidence_failure, map_observed_inner_failure,
 };
 
-mod campaign_run;
+pub(crate) mod campaign_run;
 pub(crate) use campaign_run::GuardedCampaignReplaySelection;
 #[cfg(any(test, feature = "test-support"))]
 pub use campaign_run::test_support::{

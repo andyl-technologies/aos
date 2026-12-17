@@ -377,8 +377,29 @@ impl SingleScheduler {
         at: VirtualTime,
         kind: SchedulerEvaluationBoundaryKind,
     ) -> Result<SchedulerEventLogAppend, SchedulerError> {
-        self.event_log
-            .append_observations_at_boundary(events, at, kind)
+        let needs_formal = self
+            .formal_sink
+            .is_enabled(crate::formal_trace::TraceChannel::NET_FRAMES)
+            || self
+                .formal_sink
+                .is_enabled(crate::formal_trace::TraceChannel::NET_STREAM)
+            || self
+                .formal_sink
+                .is_enabled(crate::formal_trace::TraceChannel::GUEST_MARKERS)
+            || self
+                .formal_sink
+                .is_enabled(crate::formal_trace::TraceChannel::LIFECYCLE);
+        if !needs_formal {
+            return self
+                .event_log
+                .append_observations_at_boundary(events, at, kind);
+        }
+        let collected: Vec<ObservableEvent> = events.into_iter().collect();
+        let append =
+            self.event_log
+                .append_observations_at_boundary(collected.iter().cloned(), at, kind)?;
+        self.emit_formal_trace_for_observable_events(&collected);
+        Ok(append)
     }
 
     /// Records the current VM node counter as its last checkpoint anchor.
@@ -422,6 +443,8 @@ impl SingleScheduler {
             at: self.node_time_for_counter(&self.nodes[index], counter)?,
         };
         self.nodes[index].last_checkpoint = Some(checkpoint.clone());
+        let epoch = self.quanta;
+        self.emit_formal_trace_for_node_checkpoint(node, epoch, "paused", true);
         Ok(checkpoint)
     }
 

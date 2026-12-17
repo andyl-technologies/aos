@@ -327,6 +327,10 @@ impl SingleScheduler {
             if let Some(activation_time) = activation_time {
                 self.record_rendezvous(SchedulerRendezvousPurpose::TopologySwap, activation_time)?;
             }
+            let formal_effect = self
+                .formal_sink
+                .is_enabled(crate::formal_trace::TraceChannel::NET_FRAMES)
+                .then(|| effect.clone());
             let graph = match effect {
                 SchedulerTopologyChangeEffect::ReplaceEffectiveEdges(effective_edges) => {
                     SchedulerLookaheadGraph::from_edges(effective_edges)
@@ -383,6 +387,10 @@ impl SingleScheduler {
                         active_routes,
                     }
                 });
+            if let Some(effect) = formal_effect.as_ref() {
+                let change_ticks = activation_time.map_or(self.frontier.ticks, |at| at.ticks);
+                self.emit_formal_trace_for_topology_effect(change_ticks, effect);
+            }
             applied = true;
         }
 

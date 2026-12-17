@@ -219,6 +219,7 @@ impl SingleScheduler {
             last_advance: None,
             last_topology_recompute: false,
             formal_sink: crate::formal_trace::FormalSinkSlot::none(),
+            stream_tap: None,
             guest_tape_slot: crate::guest_tape::GuestTapeSlot::none(),
             guest_tape_storage: crate::guest_tape::GuestTapeStorageBuffer::new(),
         };
@@ -239,6 +240,12 @@ impl SingleScheduler {
         self.event_log
             .set_formal_sink(sink.as_ref().map(Arc::clone));
         self.formal_sink.set(sink);
+        if !self
+            .formal_sink
+            .is_enabled(crate::formal_trace::TraceChannel::NET_STREAM)
+        {
+            self.stream_tap = None;
+        }
     }
 
     /// Attaches a zero-perturbation [`GuestTapeSink`](crate::guest_tape::GuestTapeSink)
@@ -1423,7 +1430,27 @@ impl SingleScheduler {
         &mut self,
         events: impl IntoIterator<Item = ObservableEvent>,
     ) -> Result<SchedulerEventLogAppend, SchedulerError> {
-        self.event_log.append_observable_events(events)
+        let needs_formal = self
+            .formal_sink
+            .is_enabled(crate::formal_trace::TraceChannel::NET_FRAMES)
+            || self
+                .formal_sink
+                .is_enabled(crate::formal_trace::TraceChannel::NET_STREAM)
+            || self
+                .formal_sink
+                .is_enabled(crate::formal_trace::TraceChannel::GUEST_MARKERS)
+            || self
+                .formal_sink
+                .is_enabled(crate::formal_trace::TraceChannel::LIFECYCLE);
+        if !needs_formal {
+            return self.event_log.append_observable_events(events);
+        }
+        let collected: Vec<ObservableEvent> = events.into_iter().collect();
+        let append = self
+            .event_log
+            .append_observable_events(collected.iter().cloned())?;
+        self.emit_formal_trace_for_observable_events(&collected);
+        Ok(append)
     }
 
     /// Appends typed signal-driven fault evidence to the unified event log.
@@ -1436,7 +1463,18 @@ impl SingleScheduler {
         &mut self,
         observations: impl IntoIterator<Item = crate::model::FaultObservation>,
     ) -> Result<SchedulerEventLogAppend, SchedulerError> {
-        self.event_log.append_fault_observations(observations)
+        if !self
+            .formal_sink
+            .is_enabled(crate::formal_trace::TraceChannel::FAULT_SIGNAL)
+        {
+            return self.event_log.append_fault_observations(observations);
+        }
+        let collected: Vec<crate::model::FaultObservation> = observations.into_iter().collect();
+        let append = self
+            .event_log
+            .append_fault_observations(collected.iter().cloned())?;
+        self.emit_formal_trace_for_fault_observations(&collected);
+        Ok(append)
     }
 
     /// Appends causal `message_dropped` entries for modeled network frame drops.
@@ -1449,7 +1487,18 @@ impl SingleScheduler {
         &mut self,
         drops: impl IntoIterator<Item = NetworkMessageDrop>,
     ) -> Result<SchedulerEventLogAppend, SchedulerError> {
-        self.event_log.append_message_dropped_events(drops)
+        if !self
+            .formal_sink
+            .is_enabled(crate::formal_trace::TraceChannel::NET_FRAMES)
+        {
+            return self.event_log.append_message_dropped_events(drops);
+        }
+        let collected: Vec<NetworkMessageDrop> = drops.into_iter().collect();
+        let append = self
+            .event_log
+            .append_message_dropped_events(collected.iter().cloned())?;
+        self.emit_formal_trace_for_message_drops(&collected);
+        Ok(append)
     }
 
     /// Appends a deterministic trigger/assertion evaluation boundary.

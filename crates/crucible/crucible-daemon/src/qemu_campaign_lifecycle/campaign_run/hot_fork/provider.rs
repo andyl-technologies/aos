@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crucible_campaign::{CampaignHash, ConfigurationId, ExecutorCompatibilityProfile};
 use crucible_engine::{
-    Configuration, ContentHash, Decision, NodeId, PostBootReadinessEvaluator, QuantumRequest,
-    ScenarioDefForm, SchedulerError, SchedulerOperationalFailureClass,
+    Configuration, ContentHash, Decision, FormalSinkSlot, NodeId, PostBootReadinessEvaluator,
+    QuantumRequest, ScenarioDefForm, SchedulerError, SchedulerOperationalFailureClass,
     SignalFaultCampaignReplayPlan,
 };
 use crucible_qemu_host::{LinuxQemuHotForkChildProcessAuthority, QemuHotForkChildProcessOwner};
@@ -72,6 +72,7 @@ where
         ComposedQemuAttemptResourceGuardFactory<SharedQemuAttemptHostResourceFactory<H>>,
     >,
     active_provider: Option<CampaignRunHotForkPoolProvider>,
+    formal_sink: FormalSinkSlot,
 }
 
 impl<H> CampaignRunHotForkSourceProvider<H>
@@ -84,11 +85,13 @@ where
         post_boot_factory: QemuAttemptProductionVmLifecycleFactory<
             ComposedQemuAttemptResourceGuardFactory<SharedQemuAttemptHostResourceFactory<H>>,
         >,
+        formal_sink: FormalSinkSlot,
     ) -> Self {
         Self {
             owner,
             post_boot_factory,
             active_provider: None,
+            formal_sink,
         }
     }
 
@@ -274,12 +277,27 @@ where
             profile,
             anchor_id,
         );
+        let world_id = captured_config.id().to_hex();
         if self
             .owner
             .admit_source(key.clone(), source_world, config_artifact_id, true, None)
         {
+            super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+                &self.formal_sink,
+                &world_id,
+                "post_boot_template_admitted",
+                true,
+                0,
+            );
             Some(key)
         } else {
+            super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+                &self.formal_sink,
+                &world_id,
+                "post_boot_template_admitted",
+                false,
+                1,
+            );
             None
         }
     }
@@ -317,6 +335,13 @@ where
         match provider.checkout(key)? {
             Some(lease) => {
                 self.active_provider = Some(provider);
+                super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+                    &self.formal_sink,
+                    &key.configuration().to_hex(),
+                    "checkout",
+                    true,
+                    0,
+                );
                 Ok(Some(lease))
             }
             None => Ok(None),
@@ -400,6 +425,7 @@ where
     >,
     owner: Arc<CampaignRunHotForkPoolOwner>,
     staged: Option<StagedDecisionPointPromotion>,
+    formal_sink: FormalSinkSlot,
 }
 
 impl<H> CampaignRunFreshPromotingLifecycleFactory<H>
@@ -412,11 +438,13 @@ where
             ComposedQemuAttemptResourceGuardFactory<SharedQemuAttemptHostResourceFactory<H>>,
         >,
         owner: Arc<CampaignRunHotForkPoolOwner>,
+        formal_sink: FormalSinkSlot,
     ) -> Self {
         Self {
             inner,
             owner,
             staged: None,
+            formal_sink,
         }
     }
 }
@@ -506,24 +534,53 @@ where
                     descendant_retirer: None,
                     configuration_id: config_id,
                 });
+                super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+                    &self.formal_sink,
+                    &config_id.to_hex(),
+                    "promote_fresh_staged",
+                    true,
+                    0,
+                );
                 Ok(QemuDecisionPointPromotion::Promoted)
             }
-            Err(failure) => match failure.into_recovered_lifecycle() {
-                Ok(recovered) => Ok(QemuDecisionPointPromotion::Declined(recovered)),
-                Err(failure) => Err(SchedulerError::BoundaryViolation {
-                    message: format!("prepare fresh decision-point hot-fork anchor: {failure}"),
-                }),
-            },
+            Err(failure) => {
+                super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+                    &self.formal_sink,
+                    &config_id.to_hex(),
+                    "promote_fresh_staged",
+                    false,
+                    1,
+                );
+                match failure.into_recovered_lifecycle() {
+                    Ok(recovered) => Ok(QemuDecisionPointPromotion::Declined(recovered)),
+                    Err(failure) => Err(SchedulerError::BoundaryViolation {
+                        message: format!("prepare fresh decision-point hot-fork anchor: {failure}"),
+                    }),
+                }
+            }
         }
     }
 
     fn reconcile_promoted_decision_point(&mut self, disposition: AttemptExecutionDisposition) {
-        reconcile_staged_promotion(&self.owner, self.staged.take(), disposition);
+        reconcile_staged_promotion(
+            &self.owner,
+            &self.formal_sink,
+            self.staged.take(),
+            disposition,
+        );
     }
 
     fn quarantine_promoted_decision_point(&mut self) {
         if let Some(staged) = self.staged.take() {
+            let world_id = staged.configuration_id.to_hex();
             staged.retire();
+            super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+                &self.formal_sink,
+                &world_id,
+                "quarantine_promoted",
+                false,
+                1,
+            );
         }
     }
 }
@@ -542,6 +599,7 @@ where
     >,
     owner: Arc<CampaignRunHotForkPoolOwner>,
     staged: Option<StagedDecisionPointPromotion>,
+    formal_sink: FormalSinkSlot,
 }
 
 impl<H> CampaignRunHotForkLifecycleFactory<H>
@@ -557,11 +615,13 @@ where
             ComposedQemuAttemptResourceGuardFactory<SharedQemuAttemptHostResourceFactory<H>>,
         >,
         owner: Arc<CampaignRunHotForkPoolOwner>,
+        formal_sink: FormalSinkSlot,
     ) -> Self {
         Self {
             inner,
             owner,
             staged: None,
+            formal_sink,
         }
     }
 }
@@ -668,6 +728,13 @@ where
                     descendant_retirer: Some(retirer),
                     configuration_id: config_id,
                 });
+                super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+                    &self.formal_sink,
+                    &config_id.to_hex(),
+                    "promote_descendant_staged",
+                    true,
+                    0,
+                );
                 Ok(QemuDecisionPointPromotion::Promoted)
             }
             Err(error) => {
@@ -676,6 +743,13 @@ where
                 // provider slot so the pool marks the lease abandoned cleanly.
                 let mut abandoned = parent_provider;
                 abandoned.abandon();
+                super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+                    &self.formal_sink,
+                    &config_id.to_hex(),
+                    "promote_descendant_staged",
+                    false,
+                    1,
+                );
                 Err(SchedulerError::BoundaryViolation {
                     message: format!(
                         "promote hot-fork child into decision-point descendant anchor: {error}"
@@ -686,36 +760,72 @@ where
     }
 
     fn reconcile_promoted_decision_point(&mut self, disposition: AttemptExecutionDisposition) {
-        reconcile_staged_promotion(&self.owner, self.staged.take(), disposition);
+        reconcile_staged_promotion(
+            &self.owner,
+            &self.formal_sink,
+            self.staged.take(),
+            disposition,
+        );
     }
 
     fn quarantine_promoted_decision_point(&mut self) {
         if let Some(staged) = self.staged.take() {
+            let world_id = staged.configuration_id.to_hex();
             staged.retire();
+            super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+                &self.formal_sink,
+                &world_id,
+                "quarantine_promoted",
+                false,
+                1,
+            );
         }
     }
 }
 
 fn reconcile_staged_promotion(
     owner: &CampaignRunHotForkPoolOwner,
+    formal_sink: &FormalSinkSlot,
     staged: Option<StagedDecisionPointPromotion>,
     disposition: AttemptExecutionDisposition,
 ) {
     let Some(staged) = staged else {
         return;
     };
+    let world_id = staged.configuration_id.to_hex();
     let AttemptExecutionDisposition::Observation(observation_id) = disposition else {
         staged.retire();
+        super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+            formal_sink,
+            &world_id,
+            "reconcile_admit",
+            false,
+            1,
+        );
         return;
     };
     let Ok(observation) = owner.store.load_observation(observation_id) else {
         staged.retire();
+        super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+            formal_sink,
+            &world_id,
+            "reconcile_admit",
+            false,
+            1,
+        );
         return;
     };
     let expected =
         ConfigurationId::from_hash(CampaignHash::from_bytes(staged.configuration_id.bytes));
     if observation.child() != expected {
         staged.retire();
+        super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+            formal_sink,
+            &world_id,
+            "reconcile_admit",
+            false,
+            1,
+        );
         return;
     }
 
@@ -723,11 +833,18 @@ fn reconcile_staged_promotion(
     // decision point after Linux boot) so deep branch evictions never force a
     // cold reboot from genesis.
     let pinned = staged.descendant_retirer.is_none() && owner.should_pin_first_anchor();
-    let _admitted = owner.admit_source(
+    let admitted = owner.admit_source(
         staged.key,
         staged.source,
         observation.child_content(),
         pinned,
         staged.descendant_retirer,
+    );
+    super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
+        formal_sink,
+        &world_id,
+        "reconcile_admit",
+        admitted,
+        if admitted { 0 } else { 1 },
     );
 }

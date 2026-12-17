@@ -555,9 +555,22 @@ impl ProductionFaultNetworkInterceptor {
                     return Err(error);
                 }
             };
-            Ok(append)
+            let pending_link_state_events = if staged_scheduler
+                .formal_sink_slot()
+                .is_enabled(crucible_engine::TraceChannel::NET_FRAMES)
+            {
+                network_actions
+                    .iter()
+                    .filter_map(|action| {
+                        link_state_event_for_network_action(coordinate.virtual_ticks, action)
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            Ok((append, pending_link_state_events))
         })();
-        let append = match staged {
+        let (append, pending_link_state_events) = match staged {
             Ok(staged) => staged,
             Err(error) => {
                 runtime.poison();
@@ -567,6 +580,11 @@ impl ProductionFaultNetworkInterceptor {
         *scheduler = staged_scheduler;
         *pending_outputs = staged_pending;
         self.effect_state = staged_effect_state;
+        for event in pending_link_state_events {
+            scheduler
+                .formal_sink_slot()
+                .emit(crucible_engine::TraceChannel::NET_FRAMES, || event);
+        }
         Ok(append)
     }
 
@@ -731,5 +749,127 @@ impl ProductionFaultNetworkInterceptor {
             }
         }
         Ok(observations)
+    }
+}
+
+fn link_state_event_for_network_action(
+    virtual_time_ticks: u64,
+    action: &ResolvedBindingAction,
+) -> Option<crucible_engine::FormalTraceEvent> {
+    let EffectSpecification::Network(spec) = action.effect.specification() else {
+        return None;
+    };
+    let link_id = crucible_engine::format_resolved_fault_target(&action.target);
+    let active = action.kind != BindingActionKind::RemovePersistent;
+    match spec {
+        NetworkEffectSpecification::Availability { state, .. } => {
+            let up = if active {
+                *state == NetworkAvailabilityState::Up
+            } else {
+                true
+            };
+            Some(crucible_engine::FormalTraceEvent::LinkStateChanged {
+                virtual_time_ticks,
+                link_id,
+                up,
+                bandwidth_bps: 0,
+                rtt_us: 0,
+                loss_ppm: if up { 0 } else { 1_000_000 },
+                beam_id: String::new(),
+            })
+        }
+        NetworkEffectSpecification::Flap { .. } => {
+            Some(crucible_engine::FormalTraceEvent::LinkStateChanged {
+                virtual_time_ticks,
+                link_id,
+                up: !active,
+                bandwidth_bps: 0,
+                rtt_us: 0,
+                loss_ppm: if active { 1_000_000 } else { 0 },
+                beam_id: String::new(),
+            })
+        }
+        NetworkEffectSpecification::NegotiatedMode { rate_bps, .. } => {
+            Some(crucible_engine::FormalTraceEvent::LinkStateChanged {
+                virtual_time_ticks,
+                link_id,
+                up: true,
+                bandwidth_bps: if active { rate_bps.get() } else { 0 },
+                rtt_us: 0,
+                loss_ppm: 0,
+                beam_id: String::new(),
+            })
+        }
+        NetworkEffectSpecification::ProfileDelta {
+            latency_nanos,
+            rate_cap_bps,
+            ..
+        } => {
+            let rtt_us = if active {
+                latency_nanos
+                    .and_then(|ns| u64::try_from(ns).ok())
+                    .map_or(0, |ns| (ns / 1_000).saturating_mul(2))
+            } else {
+                0
+            };
+            let bandwidth_bps = if active {
+                rate_cap_bps.map_or(0, |cap| cap.get())
+            } else {
+                0
+            };
+            Some(crucible_engine::FormalTraceEvent::LinkStateChanged {
+                virtual_time_ticks,
+                link_id,
+                up: true,
+                bandwidth_bps,
+                rtt_us,
+                loss_ppm: 0,
+                beam_id: String::new(),
+            })
+        }
+        NetworkEffectSpecification::PropagationDelay { delay_nanos, .. } => {
+            let rtt_us = if active {
+                delay_nanos.map_or(0, |ns| (ns.get() / 1_000).saturating_mul(2))
+            } else {
+                0
+            };
+            Some(crucible_engine::FormalTraceEvent::LinkStateChanged {
+                virtual_time_ticks,
+                link_id,
+                up: true,
+                bandwidth_bps: 0,
+                rtt_us,
+                loss_ppm: 0,
+                beam_id: String::new(),
+            })
+        }
+        NetworkEffectSpecification::TokenBucket { rate_bps, .. } => {
+            Some(crucible_engine::FormalTraceEvent::LinkStateChanged {
+                virtual_time_ticks,
+                link_id,
+                up: true,
+                bandwidth_bps: if active { rate_bps.get() } else { 0 },
+                rtt_us: 0,
+                loss_ppm: 0,
+                beam_id: String::new(),
+            })
+        }
+        NetworkEffectSpecification::FrameLoss { probability, .. } => {
+            let loss_ppm = if active {
+                probability.map_or(0, |p| p.get())
+            } else {
+                0
+            };
+            Some(crucible_engine::FormalTraceEvent::LinkStateChanged {
+                virtual_time_ticks,
+                link_id,
+                up: true,
+                bandwidth_bps: 0,
+                rtt_us: 0,
+                loss_ppm,
+                beam_id: String::new(),
+            })
+        }
+        _ => None,
     }
 }

@@ -51,6 +51,7 @@ impl QemuBlockFaultCoordinator for ProductionBlockFaultCoordinator {
         let mut selected = Vec::new();
         let mut controller_transitions = Vec::new();
         let mut observations = Vec::new();
+        let mut power_loss_events = Vec::new();
         for action in matching {
             match action.effect.specification() {
                 EffectSpecification::Node(
@@ -74,6 +75,8 @@ impl QemuBlockFaultCoordinator for ProductionBlockFaultCoordinator {
                     })?;
                     let durable_frontier_after = staged.actual_durable_frontier();
                     selected.extend(lost_sequences.iter().copied());
+                    power_loss_events
+                        .push((action.coordinate.virtual_ticks, durable_frontier_after));
                     observations.push(FaultObservation {
                         semantic_version: FAULT_RUNTIME_STATE_VERSION,
                         kind: FaultObservationKind::EffectApplied,
@@ -107,7 +110,10 @@ impl QemuBlockFaultCoordinator for ProductionBlockFaultCoordinator {
                     staged
                         .lose_volatile(&resolved.selected_sequences)
                         .map_err(|error| storage_error("stage volatile-cache loss", error))?;
+                    let durable_frontier_after = staged.actual_durable_frontier();
                     selected.extend(resolved.selected_sequences.iter().copied());
+                    power_loss_events
+                        .push((action.coordinate.virtual_ticks, durable_frontier_after));
                     observations.push(FaultObservation {
                         semantic_version: FAULT_RUNTIME_STATE_VERSION,
                         kind: FaultObservationKind::EffectApplied,
@@ -182,6 +188,17 @@ impl QemuBlockFaultCoordinator for ProductionBlockFaultCoordinator {
             .map_err(|error| storage_error("apply storage boundary mutations", error))?;
         if !selected.is_empty() {
             servicer.record_guest_tape_power_loss();
+        }
+        if !power_loss_events.is_empty() && self.formal_sink.is_enabled(TraceChannel::DISK_IO) {
+            for (virtual_time_ticks, durable_frontier_after) in power_loss_events {
+                self.formal_sink.emit(TraceChannel::DISK_IO, || {
+                    FormalTraceEvent::disk_power_loss(
+                        virtual_time_ticks,
+                        self.owner.name.clone(),
+                        durable_frontier_after,
+                    )
+                });
+            }
         }
         queued.append(evaluation_sequence, observations)
     }

@@ -395,6 +395,7 @@ pub use supervision::{
     QemuRuntimeDeterminismTimerOwner, QemuRuntimeDeterminismTimerRecord,
     QemuRuntimeDeterminismTimerScope, QemuRuntimeDeterminismTraceError,
     QemuRuntimeDeterminismTraceRecord, QemuRuntimeDeterminismTraceValidator, QemuSharedBlockDevice,
+    block_op_is_fua, block_op_payload_prefix_hex, block_response_status_fields,
     launch_qemu_production_fresh_node, parse_qemu_rr_control_boundary_trace,
     parse_qemu_runtime_determinism_trace, qemu_rr_control_boundary_to_formal_events,
     qemu_rr_control_boundary_to_formal_ndjson, qemu_rr_exec_state_name,
