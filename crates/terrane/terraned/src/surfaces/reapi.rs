@@ -11,22 +11,26 @@
 //! with ranged/streaming pack fetches, and every write streams new blobs
 //! through `StreamingPackWriter` and publishes exact WAL deltas directly.
 
-use std::collections::BTreeSet;
-use std::io::Read as _;
+use std::collections::{BTreeSet, VecDeque};
+use std::io::{self, Read as _, Write as _};
+use std::path::Path;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};
 use bytes::Bytes;
+use flate2::read::GzDecoder;
 use futures_util::{StreamExt as _, stream};
 use http_body::Frame;
 use http_body_util::{BodyExt as _, Full, StreamBody};
 use prost::Message as _;
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use terrane_authz::Verb;
 use terrane_catalog::{EntryKind, WalEntry};
-use terrane_core::base::ContentRef;
-use terrane_core::ident::blake3_hash;
+use terrane_core::base::{ContentRef, Digest};
+use terrane_core::ident::{blake3_hash, hex_encode};
 use terrane_format::domain::Domain;
+use terrane_surfaces::nix::decompress_zstd_stream;
 use terrane_surfaces::reapi::{
     self, BlobDigest, Capabilities, Compressor, DEFAULT_MAX_TREE_DEPTH, DigestAlg,
     REAPI_AC_NAMESPACE, REAPI_CAS_NAMESPACE, action_key, action_result_content_id,
@@ -43,12 +47,13 @@ fn valid_digest(d: &BlobDigest) -> bool {
 use terrane_surfaces::reapi_proto::{
     ActionResult, BatchReadBlobsRequest, BatchReadBlobsResponse, BatchReadBlobsResponseEntry,
     BatchUpdateBlobsRequest, BatchUpdateBlobsResponse, BatchUpdateBlobsResponseEntry,
-    COMPRESSOR_IDENTITY, COMPRESSOR_ZSTD, FindMissingBlobsRequest, FindMissingBlobsResponse,
-    GRPC_FAILED_PRECONDITION, GRPC_INTERNAL, GRPC_INVALID_ARGUMENT, GRPC_NOT_FOUND, GRPC_OK,
-    GRPC_PERMISSION_DENIED, GRPC_UNAUTHENTICATED, GRPC_UNIMPLEMENTED, GetActionResultRequest,
-    GetCapabilitiesRequest, ProtoDigest, ProtoStatus, QueryWriteStatusRequest,
-    QueryWriteStatusResponse, ReadRequest, ReadResponse, ServerCapabilities, Tree,
-    UpdateActionResultRequest, WriteRequest, WriteResponse, digest_alg_from_proto,
+    COMPRESSOR_IDENTITY, COMPRESSOR_ZSTD, Directory, FindMissingBlobsRequest,
+    FindMissingBlobsResponse, GRPC_FAILED_PRECONDITION, GRPC_INTERNAL, GRPC_INVALID_ARGUMENT,
+    GRPC_NOT_FOUND, GRPC_OK, GRPC_PERMISSION_DENIED, GRPC_UNAUTHENTICATED, GRPC_UNIMPLEMENTED,
+    GetActionResultRequest, GetCapabilitiesRequest, GetTreeRequest, GetTreeResponse, ProtoDigest,
+    ProtoStatus, QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse,
+    ServerCapabilities, Tree, UpdateActionResultRequest, WriteRequest, WriteResponse,
+    digest_alg_from_proto,
 };
 
 use crate::service::TerranedService;
@@ -59,8 +64,8 @@ use super::auth::{
 };
 use super::staging::ReapiUploadSession;
 use super::{
-    MAX_UPLOAD_SESSIONS_PER_SURFACE, SurfaceExposurePolicy, SurfaceId, SurfaceWriter,
-    persistence_failure_response, record_auth_error_metric,
+    MAX_UPLOAD_SESSIONS_PER_SURFACE, StreamedUploadFile, SurfaceExposurePolicy, SurfaceId,
+    SurfaceWriter, persistence_failure_response, record_auth_error_metric,
 };
 
 /// Maximum aggregate batch size advertised in REAPI `CacheCapabilities` (64 MiB).
@@ -77,11 +82,39 @@ const MAX_BATCH_READ_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 /// (2 MiB, staying comfortably below standard 4 MiB gRPC `max_recv_message_size`).
 const BYTESTREAM_READ_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
+/// Maximum cumulative bytes inlined into an `ActionResult` when honoring
+/// `inline_stdout`, `inline_stderr`, and `inline_output_files` (4 MiB).
+const MAX_ACTION_RESULT_INLINE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Maximum number of directories visited during one `ContentAddressableStorage/GetTree` RPC.
+const MAX_GET_TREE_DIRECTORIES: usize = 16_384;
+
+/// Maximum explicit `page_size` honored per `GetTree` request.
+const MAX_GET_TREE_PAGE_SIZE: usize = 1024;
+
+/// Number of `Directory` messages grouped per streamed `GetTreeResponse` gRPC frame.
+const DEFAULT_GET_TREE_FRAME_DIRS: usize = 64;
+
+/// Maximum decompressed size of a single compressed gRPC frame (64 MiB).
+const MAX_GRPC_DECOMPRESSED_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
 /// Standard gRPC `RESOURCE_EXHAUSTED` status code.
 const GRPC_RESOURCE_EXHAUSTED: i32 = 8;
 
 /// Payload threshold above which zstd encode/decode is offloaded via `spawn_blocking`.
 const SPAWN_BLOCKING_ZSTD_THRESHOLD: usize = 64 * 1024;
+
+/// Metadata extracted incrementally from a disk-backed streaming `ByteStream/Write`
+/// request without buffering all frames in RAM.
+struct StreamedByteStreamWrite {
+    resource_name: String,
+    digest: BlobDigest,
+    zstd_compressed: bool,
+    first_offset: u64,
+    total_data_len: u64,
+    finish_write: bool,
+    data_file: tempfile::NamedTempFile,
+}
 
 /// Decoded REAPI v2 or Google ByteStream request ready for domain-scoped
 /// authorization and execution.
@@ -90,6 +123,7 @@ enum ParsedReapiCall {
     FindMissingBlobs(FindMissingBlobsRequest),
     BatchReadBlobs(BatchReadBlobsRequest),
     BatchUpdateBlobs(BatchUpdateBlobsRequest),
+    GetTree(GetTreeRequest),
     GetActionResult(GetActionResultRequest),
     UpdateActionResult {
         req: Box<UpdateActionResultRequest>,
@@ -141,6 +175,7 @@ fn parse_reapi_call(
     default_instance_name: &[u8],
     default_domain: &Domain,
     raw_path: &str,
+    headers: &HeaderMap,
     body: &[u8],
 ) -> Result<(ParsedReapiCall, Domain), ReapiParseFailure> {
     let fail =
@@ -155,6 +190,7 @@ fn parse_reapi_call(
         "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities"
             | "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs"
             | "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs"
+            | "/build.bazel.remote.execution.v2.ContentAddressableStorage/GetTree"
             | "/build.bazel.remote.execution.v2.ActionCache/GetActionResult"
             | "/google.bytestream.ByteStream/Read"
             | "/google.bytestream.ByteStream/QueryWriteStatus"
@@ -165,7 +201,16 @@ fn parse_reapi_call(
         return Err(fail(None, GRPC_UNIMPLEMENTED, "unknown REAPI method"));
     }
 
-    let frames = match decode_grpc_frames(body) {
+    let grpc_encoding = headers
+        .get("grpc-encoding")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+
+    let frames = match decode_grpc_frames_with_encoding(
+        body,
+        grpc_encoding,
+        MAX_GRPC_DECOMPRESSED_FRAME_BYTES,
+    ) {
         Ok(frames) if !frames.is_empty() => frames,
         _ => {
             return Err(fail(
@@ -178,7 +223,7 @@ fn parse_reapi_call(
 
     match raw_path {
         "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities" => {
-            let req = GetCapabilitiesRequest::decode(frames[0]).map_err(|_| {
+            let req = GetCapabilitiesRequest::decode(frames[0].as_slice()).map_err(|_| {
                 fail(
                     None,
                     GRPC_INVALID_ARGUMENT,
@@ -191,7 +236,7 @@ fn parse_reapi_call(
             Ok((ParsedReapiCall::GetCapabilities(req), resolved))
         }
         "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs" => {
-            let req = FindMissingBlobsRequest::decode(frames[0]).map_err(|_| {
+            let req = FindMissingBlobsRequest::decode(frames[0].as_slice()).map_err(|_| {
                 fail(
                     None,
                     GRPC_INVALID_ARGUMENT,
@@ -204,15 +249,23 @@ fn parse_reapi_call(
             Ok((ParsedReapiCall::FindMissingBlobs(req), resolved))
         }
         "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs" => {
-            let req = BatchReadBlobsRequest::decode(frames[0])
+            let req = BatchReadBlobsRequest::decode(frames[0].as_slice())
                 .map_err(|_| fail(None, GRPC_INVALID_ARGUMENT, "invalid BatchReadBlobsRequest"))?;
             let resolved =
                 resolve_reapi_instance(default_instance_name, default_domain, &req.instance_name)
                     .ok_or_else(|| fail(None, GRPC_NOT_FOUND, "unknown instance_name"))?;
             Ok((ParsedReapiCall::BatchReadBlobs(req), resolved))
         }
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/GetTree" => {
+            let req = GetTreeRequest::decode(frames[0].as_slice())
+                .map_err(|_| fail(None, GRPC_INVALID_ARGUMENT, "invalid GetTreeRequest"))?;
+            let resolved =
+                resolve_reapi_instance(default_instance_name, default_domain, &req.instance_name)
+                    .ok_or_else(|| fail(None, GRPC_NOT_FOUND, "unknown instance_name"))?;
+            Ok((ParsedReapiCall::GetTree(req), resolved))
+        }
         "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs" => {
-            let req = BatchUpdateBlobsRequest::decode(frames[0]).map_err(|_| {
+            let req = BatchUpdateBlobsRequest::decode(frames[0].as_slice()).map_err(|_| {
                 fail(
                     None,
                     GRPC_INVALID_ARGUMENT,
@@ -225,7 +278,7 @@ fn parse_reapi_call(
             Ok((ParsedReapiCall::BatchUpdateBlobs(req), resolved))
         }
         "/build.bazel.remote.execution.v2.ActionCache/GetActionResult" => {
-            let req = GetActionResultRequest::decode(frames[0]).map_err(|_| {
+            let req = GetActionResultRequest::decode(frames[0].as_slice()).map_err(|_| {
                 fail(
                     None,
                     GRPC_INVALID_ARGUMENT,
@@ -238,14 +291,14 @@ fn parse_reapi_call(
             Ok((ParsedReapiCall::GetActionResult(req), resolved))
         }
         "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult" => {
-            let req = UpdateActionResultRequest::decode(frames[0]).map_err(|_| {
+            let req = UpdateActionResultRequest::decode(frames[0].as_slice()).map_err(|_| {
                 fail(
                     None,
                     GRPC_INVALID_ARGUMENT,
                     "invalid UpdateActionResultRequest",
                 )
             })?;
-            let raw_action_result = extract_proto_length_delimited_field(frames[0], 3);
+            let raw_action_result = extract_proto_length_delimited_field(&frames[0], 3);
             let resolved =
                 resolve_reapi_instance(default_instance_name, default_domain, &req.instance_name)
                     .ok_or_else(|| fail(None, GRPC_NOT_FOUND, "unknown instance_name"))?;
@@ -258,7 +311,7 @@ fn parse_reapi_call(
             ))
         }
         "/google.bytestream.ByteStream/Read" => {
-            let req = ReadRequest::decode(frames[0]).map_err(|_| {
+            let req = ReadRequest::decode(frames[0].as_slice()).map_err(|_| {
                 fail(
                     None,
                     GRPC_INVALID_ARGUMENT,
@@ -285,10 +338,11 @@ fn parse_reapi_call(
             ))
         }
         "/google.bytestream.ByteStream/Write" => {
-            parse_bytestream_write_frames(default_instance_name, default_domain, &frames)
+            let frame_slices: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+            parse_bytestream_write_frames(default_instance_name, default_domain, &frame_slices)
         }
         "/google.bytestream.ByteStream/QueryWriteStatus" => {
-            let req = QueryWriteStatusRequest::decode(frames[0]).map_err(|_| {
+            let req = QueryWriteStatusRequest::decode(frames[0].as_slice()).map_err(|_| {
                 fail(
                     None,
                     GRPC_INVALID_ARGUMENT,
@@ -425,6 +479,7 @@ async fn authorize_reapi_call(
                     body,
                     precomputed_body_hash,
                     &service.inner.config.issuers,
+                    &service.inner.config.surface_bearer_tokens,
                     &service.inner.replay,
                     &global_recalls,
                     now,
@@ -449,6 +504,7 @@ async fn authorize_reapi_call(
         precomputed_body_hash,
         preverified_writer,
         preverified_domain,
+        bearer_tokens: &service.inner.config.surface_bearer_tokens,
     };
     let mut writer_out = None;
     if let Err(err) = check_auth(
@@ -740,6 +796,7 @@ pub(super) async fn handle_reapi_capabilities_json(
         precomputed_body_hash,
         preverified_writer,
         preverified_domain,
+        bearer_tokens: &service.inner.config.surface_bearer_tokens,
     };
     let mut unused_writer = None;
     if let Err(err) = check_auth(
@@ -791,6 +848,7 @@ pub(super) async fn handle_reapi_grpc(
     raw_path: &str,
     headers: &HeaderMap,
     body: &[u8],
+    streamed_body: Option<StreamedUploadFile>,
     precomputed_body_hash: Option<[u8; 32]>,
     now: u64,
     nonce: [u8; 16],
@@ -806,6 +864,7 @@ pub(super) async fn handle_reapi_grpc(
             state.surfaces.effective_staging_age(SurfaceId::Reapi),
         )
     };
+    let upload_limit = service.effective_surface_upload_limit();
 
     let required_verb = match raw_path {
         "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs"
@@ -848,10 +907,109 @@ pub(super) async fn handle_reapi_grpc(
         );
     }
 
+    // Streaming disk-backed path for `google.bytestream.ByteStream/Write` (> 128 MiB).
+    if raw_path == "/google.bytestream.ByteStream/Write"
+        && let Some(sf) = streamed_body
+    {
+        let grpc_encoding = headers
+            .get("grpc-encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .map(str::to_owned);
+        let default_instance = reapi_config.instance_name.clone();
+        let default_dom = default_policy.domain.clone();
+        let staging_dir = service.inner.config.staging_dir.clone();
+        let parse_res = tokio::task::spawn_blocking(move || {
+            parse_bytestream_write_from_file(
+                sf.file.path(),
+                grpc_encoding.as_deref(),
+                &default_instance,
+                &default_dom,
+                staging_dir.as_deref(),
+                upload_limit,
+            )
+        })
+        .await;
+
+        let parsed_streamed = match parse_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(failure)) => {
+                let target_domain = failure
+                    .resolved_domain
+                    .unwrap_or_else(|| default_policy.domain.clone());
+                let eff_policy = {
+                    let state = service.inner.state.read().await;
+                    state.surfaces.effective_reapi_policy(&target_domain)
+                };
+                if let Err(resp) = authorize_reapi_call(
+                    service,
+                    &eff_policy,
+                    required_verb,
+                    method,
+                    raw_target,
+                    headers,
+                    body,
+                    precomputed_body_hash,
+                    now,
+                    nonce,
+                    preverified_writer,
+                    preverified_domain,
+                )
+                .await
+                {
+                    return (*resp, target_domain);
+                }
+                return (grpc_error(failure.code, failure.message), target_domain);
+            }
+            Err(_) => {
+                return (
+                    grpc_error(GRPC_INTERNAL, "ByteStream frame parser task failed"),
+                    default_policy.domain,
+                );
+            }
+        };
+
+        let (streamed_write, target_domain) = parsed_streamed;
+        let eff_policy = {
+            let state = service.inner.state.read().await;
+            state.surfaces.effective_reapi_policy(&target_domain)
+        };
+        if let Err(resp) = authorize_reapi_call(
+            service,
+            &eff_policy,
+            required_verb,
+            method,
+            raw_target,
+            headers,
+            body,
+            precomputed_body_hash,
+            now,
+            nonce,
+            preverified_writer,
+            preverified_domain,
+        )
+        .await
+        {
+            return (*resp, target_domain);
+        }
+
+        let resp = handle_bytestream_write_streamed(
+            service,
+            &target_domain,
+            streamed_write,
+            upload_limit,
+            reapi_age,
+            now,
+        )
+        .await;
+        return (resp, target_domain);
+    }
+
     let (parsed_call, target_domain) = match parse_reapi_call(
         &reapi_config.instance_name,
         &default_policy.domain,
         raw_path,
+        headers,
         body,
     ) {
         Ok(parsed) => parsed,
@@ -922,6 +1080,9 @@ pub(super) async fn handle_reapi_grpc(
         ParsedReapiCall::BatchReadBlobs(req) => {
             handle_batch_read_blobs(service, &target_domain, &eff_policy, req, now).await
         }
+        ParsedReapiCall::GetTree(req) => {
+            handle_get_tree(service, &target_domain, &eff_policy, req, now).await
+        }
         ParsedReapiCall::BatchUpdateBlobs(req) => {
             handle_batch_update_blobs(service, &target_domain, req, max_pack, now).await
         }
@@ -972,7 +1133,7 @@ pub(super) async fn handle_reapi_grpc(
                 resource_name,
                 digest,
                 zstd_compressed,
-                max_pack,
+                usize::try_from(upload_limit).unwrap_or(usize::MAX),
                 reapi_age,
                 now,
             )
@@ -1114,6 +1275,120 @@ async fn handle_batch_read_blobs(
         }
     }
     grpc_ok(&BatchReadBlobsResponse { responses })
+}
+
+/// Implements `ContentAddressableStorage/GetTree`: walks `Directory` protobufs
+/// recursively via BFS from `root_digest` using on-demand ranged pack reads,
+/// honoring bounded depth, cycle dedup, `page_size`, and `page_token`.
+async fn handle_get_tree(
+    service: &TerranedService,
+    domain: &Domain,
+    policy: &SurfaceExposurePolicy,
+    req: GetTreeRequest,
+    now: u64,
+) -> Response<Body> {
+    let Some(alg) = digest_alg_from_proto(req.digest_function) else {
+        return grpc_error(GRPC_INVALID_ARGUMENT, "unsupported digest_function");
+    };
+    let Some(root_digest) = req.root_digest.and_then(|d| d.into_blob(alg)) else {
+        return grpc_error(GRPC_INVALID_ARGUMENT, "missing or invalid root_digest");
+    };
+    if !valid_digest(&root_digest) {
+        return grpc_error(GRPC_INVALID_ARGUMENT, "invalid root_digest");
+    }
+    if req.page_size < 0 {
+        return grpc_error(GRPC_INVALID_ARGUMENT, "negative page_size");
+    }
+    let start_offset: usize = if req.page_token.is_empty() {
+        0
+    } else {
+        match req.page_token.parse::<usize>() {
+            Ok(offset) => offset,
+            Err(_) => return grpc_error(GRPC_INVALID_ARGUMENT, "invalid page_token"),
+        }
+    };
+
+    let Some(root_raw) = read_cas_blob_bytes(service, domain, policy, &root_digest, now).await
+    else {
+        return grpc_error(GRPC_NOT_FOUND, "root directory not found");
+    };
+    let Ok(root_dir) = Directory::decode(root_raw.as_slice()) else {
+        return grpc_error(GRPC_INVALID_ARGUMENT, "corrupt root Directory protobuf");
+    };
+
+    // Deterministic BFS traversal bounded by depth and total directory count.
+    let mut visited: BTreeSet<Vec<u8>> = BTreeSet::new();
+    visited.insert(root_digest.hash.clone());
+    let mut directories: Vec<Directory> = Vec::new();
+    let mut queue: VecDeque<(Directory, usize)> = VecDeque::new();
+    queue.push_back((root_dir, 0));
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        let children = dir.directories.clone();
+        directories.push(dir);
+        if directories.len() >= MAX_GET_TREE_DIRECTORIES {
+            break;
+        }
+        if depth >= DEFAULT_MAX_TREE_DEPTH {
+            continue;
+        }
+        for sub in children {
+            let Some(sub_proto) = sub.digest else {
+                continue;
+            };
+            let Some(sub_bd) = sub_proto.into_blob(alg) else {
+                continue;
+            };
+            if !valid_digest(&sub_bd) || !visited.insert(sub_bd.hash.clone()) {
+                continue;
+            }
+            if let Some(sub_raw) = read_cas_blob_bytes(service, domain, policy, &sub_bd, now).await
+                && let Ok(sub_dir) = Directory::decode(sub_raw.as_slice())
+            {
+                queue.push_back((sub_dir, depth + 1));
+            }
+        }
+    }
+
+    if start_offset >= directories.len() {
+        return grpc_ok(&GetTreeResponse {
+            directories: Vec::new(),
+            next_page_token: String::new(),
+        });
+    }
+
+    let (slice, next_page_token) = if req.page_size > 0 {
+        let page_limit = usize::try_from(req.page_size)
+            .unwrap_or(MAX_GET_TREE_PAGE_SIZE)
+            .min(MAX_GET_TREE_PAGE_SIZE);
+        let end = start_offset
+            .saturating_add(page_limit)
+            .min(directories.len());
+        let token = if end < directories.len() {
+            end.to_string()
+        } else {
+            String::new()
+        };
+        (&directories[start_offset..end], token)
+    } else {
+        (&directories[start_offset..], String::new())
+    };
+
+    let mut framed = Vec::new();
+    let chunks: Vec<&[Directory]> = slice.chunks(DEFAULT_GET_TREE_FRAME_DIRS).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let msg = GetTreeResponse {
+            directories: chunk.to_vec(),
+            next_page_token: if is_last {
+                next_page_token.clone()
+            } else {
+                String::new()
+            },
+        };
+        framed.extend_from_slice(&encode_grpc_frame(&msg));
+    }
+    grpc_ok_framed(framed)
 }
 
 async fn zstd_decompress_bounded(
@@ -1344,7 +1619,59 @@ async fn handle_get_action_result(
     {
         return grpc_error(GRPC_NOT_FOUND, "action result not found");
     }
-    grpc_ok_raw(&raw_ar)
+
+    let wants_inline =
+        req.inline_stdout || req.inline_stderr || !req.inline_output_files.is_empty();
+    if !wants_inline {
+        return grpc_ok_raw(&raw_ar);
+    }
+
+    let Ok(mut ar) = ActionResult::decode(raw_ar.as_slice()) else {
+        return grpc_ok_raw(&raw_ar);
+    };
+    let mut inlined_total: u64 = 0;
+
+    if req.inline_stdout
+        && ar.stdout_raw.is_empty()
+        && let Some(d) = &ar.stdout_digest
+        && let Some(bd) = d.clone().into_blob(alg)
+        && inlined_total.saturating_add(bd.size) <= MAX_ACTION_RESULT_INLINE_BYTES
+        && let Some(bytes) = read_cas_blob_bytes(service, domain, policy, &bd, now).await
+    {
+        inlined_total = inlined_total.saturating_add(bytes.len() as u64);
+        ar.stdout_raw = bytes;
+    }
+
+    if req.inline_stderr
+        && ar.stderr_raw.is_empty()
+        && let Some(d) = &ar.stderr_digest
+        && let Some(bd) = d.clone().into_blob(alg)
+        && inlined_total.saturating_add(bd.size) <= MAX_ACTION_RESULT_INLINE_BYTES
+        && let Some(bytes) = read_cas_blob_bytes(service, domain, policy, &bd, now).await
+    {
+        inlined_total = inlined_total.saturating_add(bytes.len() as u64);
+        ar.stderr_raw = bytes;
+    }
+
+    if !req.inline_output_files.is_empty() {
+        let requested_paths: BTreeSet<&str> =
+            req.inline_output_files.iter().map(String::as_str).collect();
+        for file in &mut ar.output_files {
+            if !requested_paths.contains(file.path.as_str()) || !file.contents.is_empty() {
+                continue;
+            }
+            if let Some(d) = &file.digest
+                && let Some(bd) = d.clone().into_blob(alg)
+                && inlined_total.saturating_add(bd.size) <= MAX_ACTION_RESULT_INLINE_BYTES
+                && let Some(bytes) = read_cas_blob_bytes(service, domain, policy, &bd, now).await
+            {
+                inlined_total = inlined_total.saturating_add(bytes.len() as u64);
+                file.contents = bytes;
+            }
+        }
+    }
+
+    grpc_ok(&ar)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1747,6 +2074,517 @@ async fn handle_bytestream_write(
     grpc_ok(&WriteResponse { committed_size })
 }
 
+/// Incrementally parses 5-byte gRPC `WriteRequest` frames from a disk-backed
+/// temp file (supporting `grpc-encoding: gzip` / `zstd`), streaming decoded
+/// `WriteRequest.data` chunks directly into a disk-backed temp file without
+/// buffering multi-hundred-MiB uploads in RAM.
+fn parse_bytestream_write_from_file(
+    wire_path: &Path,
+    grpc_encoding: Option<&str>,
+    default_instance_name: &[u8],
+    default_domain: &Domain,
+    staging_dir: Option<&Path>,
+    upload_limit: u64,
+) -> Result<(StreamedByteStreamWrite, Domain), ReapiParseFailure> {
+    let fail =
+        |resolved_domain: Option<Domain>, code: i32, message: &'static str| ReapiParseFailure {
+            resolved_domain,
+            code,
+            message,
+        };
+
+    let wire_file = std::fs::File::open(wire_path).map_err(|_| {
+        fail(
+            None,
+            GRPC_INTERNAL,
+            "failed to open streamed ByteStream body",
+        )
+    })?;
+    let mut reader = io::BufReader::new(wire_file);
+
+    let mut data_tmp = match staging_dir {
+        Some(dir) => {
+            let incoming = dir.join("incoming");
+            let _ = std::fs::create_dir_all(&incoming);
+            tempfile::NamedTempFile::new_in(&incoming).map_err(|_| {
+                fail(
+                    None,
+                    GRPC_INTERNAL,
+                    "failed to create ByteStream staging file",
+                )
+            })?
+        }
+        None => tempfile::NamedTempFile::new().map_err(|_| {
+            fail(
+                None,
+                GRPC_INTERNAL,
+                "failed to create ByteStream staging file",
+            )
+        })?,
+    };
+
+    let mut first_resolved_domain: Option<Domain> = None;
+    let mut resource_name = String::new();
+    let mut first_offset: Option<u64> = None;
+    let mut expected_offset: u64 = 0;
+    let mut total_data_len: u64 = 0;
+    let mut finish_write = false;
+    let mut frame_count = 0usize;
+
+    let mut hdr = [0u8; 5];
+    loop {
+        let mut read_so_far = 0usize;
+        while read_so_far < 5 {
+            match reader.read(&mut hdr[read_so_far..]) {
+                Ok(0) => break,
+                Ok(n) => read_so_far += n,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    return Err(fail(
+                        first_resolved_domain,
+                        GRPC_INVALID_ARGUMENT,
+                        "failed reading gRPC frame header",
+                    ));
+                }
+            }
+        }
+        if read_so_far == 0 {
+            break;
+        }
+        if read_so_far < 5 {
+            return Err(fail(
+                first_resolved_domain,
+                GRPC_INVALID_ARGUMENT,
+                "truncated gRPC frame header",
+            ));
+        }
+
+        let compressed_flag = hdr[0];
+        let frame_len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        if frame_len > MAX_GRPC_DECOMPRESSED_FRAME_BYTES {
+            return Err(fail(
+                first_resolved_domain,
+                GRPC_INVALID_ARGUMENT,
+                "gRPC frame exceeds per-frame size limit",
+            ));
+        }
+        let mut raw_frame = vec![0u8; frame_len];
+        if reader.read_exact(&mut raw_frame).is_err() {
+            return Err(fail(
+                first_resolved_domain,
+                GRPC_INVALID_ARGUMENT,
+                "truncated gRPC frame payload",
+            ));
+        }
+        let frame_bytes = match compressed_flag {
+            0 => raw_frame,
+            1 => {
+                decompress_grpc_frame(&raw_frame, grpc_encoding, MAX_GRPC_DECOMPRESSED_FRAME_BYTES)
+                    .map_err(|msg| {
+                        fail(first_resolved_domain.clone(), GRPC_INVALID_ARGUMENT, msg)
+                    })?
+            }
+            _ => {
+                return Err(fail(
+                    first_resolved_domain,
+                    GRPC_INVALID_ARGUMENT,
+                    "invalid gRPC compression flag",
+                ));
+            }
+        };
+
+        let req = WriteRequest::decode(frame_bytes.as_slice()).map_err(|_| {
+            fail(
+                first_resolved_domain.clone(),
+                GRPC_INVALID_ARGUMENT,
+                "invalid ByteStream WriteRequest",
+            )
+        })?;
+        frame_count += 1;
+
+        if first_resolved_domain.is_none()
+            && !req.resource_name.is_empty()
+            && let Some((instance, _, _)) = parse_bytestream_write_resource(&req.resource_name)
+            && let Some(resolved) =
+                resolve_reapi_instance(default_instance_name, default_domain, &instance)
+        {
+            first_resolved_domain = Some(resolved);
+        }
+
+        if !req.resource_name.is_empty() {
+            if resource_name.is_empty() {
+                resource_name.clone_from(&req.resource_name);
+            } else if resource_name != req.resource_name {
+                return Err(fail(
+                    first_resolved_domain,
+                    GRPC_INVALID_ARGUMENT,
+                    "mismatched resource_name across ByteStream frames",
+                ));
+            }
+        }
+        if resource_name.is_empty() {
+            return Err(fail(
+                first_resolved_domain,
+                GRPC_INVALID_ARGUMENT,
+                "missing resource_name",
+            ));
+        }
+        if finish_write {
+            return Err(fail(
+                first_resolved_domain,
+                GRPC_INVALID_ARGUMENT,
+                "trailing frame after finish_write",
+            ));
+        }
+        let Ok(offset) = u64::try_from(req.write_offset) else {
+            return Err(fail(
+                first_resolved_domain,
+                GRPC_INVALID_ARGUMENT,
+                "negative write_offset",
+            ));
+        };
+        if let Some(first) = first_offset {
+            let _ = first;
+            if offset != expected_offset {
+                return Err(fail(
+                    first_resolved_domain,
+                    GRPC_INVALID_ARGUMENT,
+                    "out-of-order write_offset",
+                ));
+            }
+        } else {
+            first_offset = Some(offset);
+            expected_offset = offset;
+        }
+        let chunk_len = req.data.len() as u64;
+        let next_offset = expected_offset.checked_add(chunk_len).ok_or_else(|| {
+            fail(
+                first_resolved_domain.clone(),
+                GRPC_INVALID_ARGUMENT,
+                "ByteStream upload exceeds maximum allowed size",
+            )
+        })?;
+        if next_offset > upload_limit {
+            return Err(fail(
+                first_resolved_domain,
+                GRPC_INVALID_ARGUMENT,
+                "ByteStream upload exceeds maximum allowed size",
+            ));
+        }
+        if !req.data.is_empty() {
+            data_tmp.as_file_mut().write_all(&req.data).map_err(|_| {
+                fail(
+                    first_resolved_domain.clone(),
+                    GRPC_INTERNAL,
+                    "failed staging ByteStream data",
+                )
+            })?;
+        }
+        expected_offset = next_offset;
+        total_data_len = total_data_len.saturating_add(chunk_len);
+        if req.finish_write {
+            finish_write = true;
+        }
+    }
+
+    if frame_count == 0 {
+        return Err(fail(
+            None,
+            GRPC_INVALID_ARGUMENT,
+            "malformed gRPC length-prefixed frame",
+        ));
+    }
+    data_tmp
+        .as_file_mut()
+        .flush()
+        .map_err(|_| fail(first_resolved_domain.clone(), GRPC_INTERNAL, "flush failed"))?;
+
+    let (instance, digest, zstd_compressed) = parse_bytestream_write_resource(&resource_name)
+        .ok_or_else(|| fail(None, GRPC_INVALID_ARGUMENT, "invalid write resource_name"))?;
+    let resolved = resolve_reapi_instance(default_instance_name, default_domain, &instance)
+        .ok_or_else(|| fail(None, GRPC_NOT_FOUND, "unknown instance_name"))?;
+
+    Ok((
+        StreamedByteStreamWrite {
+            resource_name,
+            digest,
+            zstd_compressed,
+            first_offset: first_offset.unwrap_or(0),
+            total_data_len,
+            finish_write,
+            data_file: data_tmp,
+        },
+        resolved,
+    ))
+}
+
+fn stream_hash_file_for_reapi(path: &Path, alg: DigestAlg) -> io::Result<(BlobDigest, Digest)> {
+    let mut file = std::fs::File::open(path)?;
+    let mut sha256 = Sha256::new();
+    let mut blake3_hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut size: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if alg == DigestAlg::Sha256 {
+            sha256.update(&buf[..n]);
+        }
+        blake3_hasher.update(&buf[..n]);
+        size = size.saturating_add(n as u64);
+    }
+    let blake3_bytes = *blake3_hasher.finalize().as_bytes();
+    let hash_hex = match alg {
+        DigestAlg::Sha256 => {
+            let s: [u8; 32] = sha256.finalize().into();
+            hex_encode(&s).into_bytes()
+        }
+        DigestAlg::Blake3 => hex_encode(&blake3_bytes).into_bytes(),
+    };
+    let blob_digest = BlobDigest {
+        alg,
+        hash: hash_hex,
+        size,
+    };
+    let content_id = Digest::new(blake3_bytes);
+    Ok((blob_digest, content_id))
+}
+
+/// Commits a disk-backed streaming `ByteStream/Write` session directly into
+/// `StreamingPackWriter` without buffering the whole blob in RAM.
+#[allow(clippy::too_many_arguments)]
+async fn handle_bytestream_write_streamed(
+    service: &TerranedService,
+    domain: &Domain,
+    streamed: StreamedByteStreamWrite,
+    upload_limit: u64,
+    reapi_age: u64,
+    now: u64,
+) -> Response<Body> {
+    let StreamedByteStreamWrite {
+        resource_name,
+        digest,
+        zstd_compressed,
+        first_offset,
+        total_data_len,
+        finish_write,
+        data_file,
+    } = streamed;
+
+    if digest.size > upload_limit {
+        return grpc_error(
+            GRPC_INVALID_ARGUMENT,
+            "blob size exceeds maximum allowed payload",
+        );
+    }
+
+    // Phase 1: append into disk-backed upload session under staging lock.
+    let staged_payload = {
+        let mut staging = service.inner.staging.lock().await;
+        staging.prune_expired(now, |_| reapi_age);
+        staging.ensure_reapi_session_loaded(&resource_name);
+
+        if !staging.reapi_uploads.contains_key(&resource_name)
+            && staging.reapi_uploads.len() >= MAX_UPLOAD_SESSIONS_PER_SURFACE
+        {
+            return grpc_error(
+                GRPC_RESOURCE_EXHAUSTED,
+                "too many active ByteStream upload sessions",
+            );
+        }
+
+        let current_len = staging
+            .reapi_uploads
+            .get(&resource_name)
+            .map_or(0u64, |s| s.payload.len() as u64);
+        if first_offset != current_len {
+            return grpc_error(GRPC_INVALID_ARGUMENT, "out-of-order write_offset");
+        }
+        let Some(next_total) = current_len.checked_add(total_data_len) else {
+            return grpc_error(
+                GRPC_INVALID_ARGUMENT,
+                "ByteStream upload exceeds maximum allowed size",
+            );
+        };
+        if next_total > upload_limit {
+            return grpc_error(
+                GRPC_INVALID_ARGUMENT,
+                "ByteStream upload exceeds maximum allowed size",
+            );
+        }
+
+        if !staging.reapi_uploads.contains_key(&resource_name) {
+            let payload = staging.new_payload("reapi", resource_name.as_bytes());
+            staging.persist_reapi_meta(&resource_name, now);
+            staging.reapi_uploads.insert(
+                resource_name.clone(),
+                ReapiUploadSession {
+                    payload,
+                    created_at: now,
+                },
+            );
+        }
+        let fallback = staging.spill_path("reapi", resource_name.as_bytes());
+        let Some(session) = staging.reapi_uploads.get_mut(&resource_name) else {
+            return persistence_failure_response(SurfaceId::Reapi, domain);
+        };
+        if session
+            .payload
+            .append_from_file(data_file.path(), fallback)
+            .is_err()
+        {
+            return persistence_failure_response(SurfaceId::Reapi, domain);
+        }
+        let committed_len = session.payload.len();
+        if !finish_write {
+            return grpc_ok(&WriteResponse {
+                committed_size: i64::try_from(committed_len).unwrap_or(i64::MAX),
+            });
+        }
+        session.payload.clone()
+    };
+
+    let cleanup_session = || async {
+        let mut staging = service.inner.staging.lock().await;
+        if let Some(removed) = staging.reapi_uploads.remove(&resource_name) {
+            removed.payload.cleanup_disk();
+        }
+        staging.remove_reapi_meta_disk(&resource_name);
+    };
+
+    if !valid_digest(&digest) {
+        cleanup_session().await;
+        return grpc_error(GRPC_INVALID_ARGUMENT, "invalid digest");
+    }
+
+    // Phase 2: materialize uncompressed file path (streaming zstd decode if needed)
+    // and stream-hash without buffering the whole blob in RAM!
+    let staging_dir = service.inner.config.staging_dir.clone();
+    let expected_size = digest.size;
+    let alg = digest.alg;
+    let prepared = tokio::task::spawn_blocking(
+        move || -> Result<(Option<tempfile::NamedTempFile>, std::path::PathBuf, BlobDigest, Digest), &'static str> {
+            let make_tmp = || -> Result<tempfile::NamedTempFile, &'static str> {
+                match &staging_dir {
+                    Some(dir) => {
+                        let incoming = dir.join("incoming");
+                        let _ = std::fs::create_dir_all(&incoming);
+                        tempfile::NamedTempFile::new_in(&incoming)
+                            .map_err(|_| "failed creating temp file")
+                    }
+                    None => tempfile::NamedTempFile::new().map_err(|_| "failed creating temp file"),
+                }
+            };
+
+            let (owned_tmp, raw_path) = if zstd_compressed {
+                let mut decomp_tmp = make_tmp()?;
+                let cap = expected_size.min(upload_limit);
+                let written = match &staged_payload {
+                    super::staging::StagedPayload::Memory(buf) => {
+                        let mut out = io::BufWriter::new(decomp_tmp.as_file_mut());
+                        let n = decompress_zstd_stream(io::Cursor::new(buf), &mut out, cap)
+                            .map_err(|_| "zstd decode failed or size mismatch")?;
+                        out.flush().map_err(|_| "zstd flush failed")?;
+                        n
+                    }
+                    super::staging::StagedPayload::File { path, .. } => {
+                        let src = std::fs::File::open(path)
+                            .map_err(|_| "zstd decode failed or size mismatch")?;
+                        let mut out = io::BufWriter::new(decomp_tmp.as_file_mut());
+                        let n = decompress_zstd_stream(io::BufReader::new(src), &mut out, cap)
+                            .map_err(|_| "zstd decode failed or size mismatch")?;
+                        out.flush().map_err(|_| "zstd flush failed")?;
+                        n
+                    }
+                };
+                if written != expected_size {
+                    return Err("zstd decode failed or size mismatch");
+                }
+                let p = decomp_tmp.path().to_path_buf();
+                (Some(decomp_tmp), p)
+            } else {
+                match &staged_payload {
+                    super::staging::StagedPayload::File { path, .. } => (None, path.clone()),
+                    super::staging::StagedPayload::Memory(buf) => {
+                        let mut tmp = make_tmp()?;
+                        tmp.as_file_mut()
+                            .write_all(buf)
+                            .map_err(|_| "failed writing temp file")?;
+                        tmp.as_file_mut()
+                            .flush()
+                            .map_err(|_| "failed flushing temp file")?;
+                        let p = tmp.path().to_path_buf();
+                        (Some(tmp), p)
+                    }
+                }
+            };
+
+            let (computed_digest, content_id) = stream_hash_file_for_reapi(&raw_path, alg)
+                .map_err(|_| "failed hashing staged blob")?;
+            Ok((owned_tmp, raw_path, computed_digest, content_id))
+        },
+    )
+    .await;
+
+    let (_keep_alive_tmp, raw_path, computed_digest, content_id) = match prepared {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(msg)) => {
+            cleanup_session().await;
+            return grpc_error(GRPC_INVALID_ARGUMENT, msg);
+        }
+        Err(_) => {
+            cleanup_session().await;
+            return persistence_failure_response(SurfaceId::Reapi, domain);
+        }
+    };
+
+    if computed_digest != digest {
+        cleanup_session().await;
+        return grpc_error(GRPC_INVALID_ARGUMENT, "digest mismatch");
+    }
+
+    let Ok((bundle, writer)) = service
+        .resolve_surface_writer(SurfaceId::Reapi, domain, now)
+        .await
+    else {
+        return persistence_failure_response(SurfaceId::Reapi, domain);
+    };
+    let mut pack_writer = service.open_surface_pack_writer(domain, writer.clone());
+    let Ok(async_file) = tokio::fs::File::open(&raw_path).await else {
+        return persistence_failure_response(SurfaceId::Reapi, domain);
+    };
+    let Ok((cref, written_size)) = pack_writer.write_content_stream(async_file).await else {
+        return persistence_failure_response(SurfaceId::Reapi, domain);
+    };
+    let Some(meta) = encode_reapi_blob_meta(&cref) else {
+        return persistence_failure_response(SurfaceId::Reapi, domain);
+    };
+    let entry = WalEntry {
+        ns: REAPI_CAS_NAMESPACE.to_vec(),
+        key: action_key(&digest),
+        content_id,
+        metadata: meta,
+        attested_at: now,
+        kind: EntryKind::Live,
+    };
+    let Ok(uploaded_packs) = pack_writer.finish_with_indexes().await else {
+        return persistence_failure_response(SurfaceId::Reapi, domain);
+    };
+    if service
+        .publish_surface_delta(domain, &bundle, &writer, vec![entry], uploaded_packs, now)
+        .await
+        .is_err()
+    {
+        return persistence_failure_response(SurfaceId::Reapi, domain);
+    }
+
+    cleanup_session().await;
+    let committed_size = i64::try_from(written_size).unwrap_or(i64::MAX);
+    grpc_ok(&WriteResponse { committed_size })
+}
+
 async fn handle_bytestream_query_write_status(
     service: &TerranedService,
     domain: &Domain,
@@ -1793,12 +2631,85 @@ pub fn encode_grpc_frame_raw(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decodes one or more concatenated 5-byte gRPC length-prefixed frames.
+/// Decodes one or more concatenated 5-byte gRPC length-prefixed frames,
+/// decompressing frames with `flag == 1` according to `grpc_encoding`
+/// (`"gzip"` or `"zstd"`) with a strict `max_decompressed_per_frame` cap.
 ///
 /// # Errors
 ///
-/// Returns an error description if any frame is truncated or uses unsupported
-/// compression.
+/// Returns an error description if any frame is truncated, exceeds the
+/// decompressed cap, or uses an unsupported `grpc-encoding`.
+pub fn decode_grpc_frames_with_encoding(
+    mut body: &[u8],
+    grpc_encoding: Option<&str>,
+    max_decompressed_per_frame: usize,
+) -> Result<Vec<Vec<u8>>, &'static str> {
+    let mut frames = Vec::new();
+    while !body.is_empty() {
+        if body.len() < 5 {
+            return Err("truncated gRPC frame header");
+        }
+        let compressed = body[0];
+        let len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+        let rest = &body[5..];
+        if rest.len() < len {
+            return Err("truncated gRPC frame payload");
+        }
+        let payload = &rest[..len];
+        let decoded = match compressed {
+            0 => payload.to_vec(),
+            1 => decompress_grpc_frame(payload, grpc_encoding, max_decompressed_per_frame)?,
+            _ => return Err("invalid gRPC compression flag"),
+        };
+        frames.push(decoded);
+        body = &rest[len..];
+    }
+    Ok(frames)
+}
+
+fn decompress_grpc_frame(
+    payload: &[u8],
+    grpc_encoding: Option<&str>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let enc = grpc_encoding.unwrap_or("").trim();
+    if enc.eq_ignore_ascii_case("gzip") {
+        let mut decoder = GzDecoder::new(payload).take(limit);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|_| "corrupt gzip gRPC frame")?;
+        if out.len() > max_bytes {
+            return Err("decompressed gzip gRPC frame exceeds limit");
+        }
+        Ok(out)
+    } else if enc.eq_ignore_ascii_case("zstd") {
+        let decoder = zstd::stream::read::Decoder::new(payload)
+            .map_err(|_| "corrupt zstd gRPC frame")?
+            .take(limit);
+        let mut out = Vec::new();
+        let mut limited = decoder;
+        limited
+            .read_to_end(&mut out)
+            .map_err(|_| "corrupt zstd gRPC frame")?;
+        if out.len() > max_bytes {
+            return Err("decompressed zstd gRPC frame exceeds limit");
+        }
+        Ok(out)
+    } else {
+        Err("unsupported grpc-encoding for compressed gRPC frame")
+    }
+}
+
+/// Decodes one or more concatenated uncompressed 5-byte gRPC length-prefixed frames.
+///
+/// # Errors
+///
+/// Returns an error description if any frame is truncated or uses compressed
+/// framing (use [`decode_grpc_frames_with_encoding`] for compressed frames).
 pub fn decode_grpc_frames(mut body: &[u8]) -> Result<Vec<&[u8]>, &'static str> {
     let mut frames = Vec::new();
     while !body.is_empty() {
@@ -1897,6 +2808,7 @@ fn grpc_ok_framed(framed: Vec<u8>) -> Response<Body> {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/grpc")
+        .header("grpc-accept-encoding", "identity, gzip, zstd")
         .body(Body::new(body))
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
@@ -1919,6 +2831,7 @@ where
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/grpc")
+        .header("grpc-accept-encoding", "identity, gzip, zstd")
         .body(Body::new(stream_body))
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
@@ -1927,6 +2840,11 @@ where
 /// in initial headers with an empty DATA body).
 pub(super) fn grpc_error(code: i32, message: &str) -> Response<Body> {
     let mut resp = status_response(StatusCode::OK, "application/grpc", Vec::new());
+    set_header(
+        &mut resp,
+        HeaderName::from_static("grpc-accept-encoding"),
+        "identity, gzip, zstd",
+    );
     set_header(
         &mut resp,
         HeaderName::from_static("grpc-status"),

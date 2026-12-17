@@ -57,9 +57,9 @@ use terrane_surfaces::reapi_proto::{
     ActionResult, BatchReadBlobsRequest, BatchReadBlobsResponse, BatchUpdateBlobsRequest,
     BatchUpdateBlobsRequestEntry, BatchUpdateBlobsResponse, COMPRESSOR_IDENTITY, COMPRESSOR_ZSTD,
     DIGEST_FUNCTION_SHA256, Directory, DirectoryNode, FileNode, FindMissingBlobsRequest,
-    FindMissingBlobsResponse, GetActionResultRequest, GetCapabilitiesRequest, OutputDirectory,
-    OutputFile, ProtoDigest, QueryWriteStatusRequest, ReadRequest, ReadResponse,
-    ServerCapabilities, UpdateActionResultRequest, WriteRequest,
+    FindMissingBlobsResponse, GetActionResultRequest, GetCapabilitiesRequest, GetTreeRequest,
+    GetTreeResponse, OutputDirectory, OutputFile, ProtoDigest, QueryWriteStatusRequest,
+    ReadRequest, ReadResponse, ServerCapabilities, UpdateActionResultRequest, WriteRequest,
 };
 use terrane_wire::body::{
     PresignRange, decode_catalog_row, decode_catalog_scan, decode_presign_response,
@@ -68,7 +68,10 @@ use terrane_wire::body::{
 };
 use terrane_wire::route::{Method as WireMethod, Route, cut_target};
 use terraned::surfaces::{SurfaceId, decode_grpc_frames, encode_grpc_frame, encode_grpc_frame_raw};
-use terraned::{DynStore, TerranedConfig, TerranedService, build_router, load_tls_acceptor};
+use terraned::{
+    DynStore, SurfaceBearerRule, TerranedConfig, TerranedService, bind_loopback_nix_listener,
+    build_router, load_tls_acceptor, serve_loopback_nix, validate_loopback_socket_addr,
+};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use url::Url;
@@ -6987,4 +6990,1751 @@ async fn tls_hot_reload_readyz_draining_metrics_and_disk_staging_across_restart(
             "expected Prometheus metric `{expected}` in /metrics output:\n{metrics_text}"
         );
     }
+}
+
+fn issue_pr6_token(
+    issuer_key: &SigningKey,
+    holder_key: &SigningKey,
+    domain: Domain,
+    expiry: u64,
+) -> Token {
+    let pattern = Pattern::parse(b"**").unwrap_or_else(|| panic!("pattern"));
+    issue_token_ed25519(
+        issuer_key,
+        RootBlock {
+            subject: b"pr6-test".to_vec(),
+            grants: vec![Grant {
+                domain,
+                pattern,
+                verbs: vec![Verb::Read, Verb::Commit],
+            }],
+            expiry,
+            holder: holder_key.verifying_key().to_bytes().to_vec(),
+            claims: vec![(b"writer_id".to_vec(), b"pr6-w1".to_vec())],
+        },
+    )
+    .unwrap_or_else(|e| panic!("issue token: {e}"))
+}
+
+#[tokio::test]
+async fn pr6_nix_zstd_narinfo_realisations_logs_and_loopback_sidecar() {
+    use std::io::Write as _;
+
+    // Non-loopback bind addresses must be rejected fail-closed.
+    assert!(validate_loopback_socket_addr("0.0.0.0:8090").is_err());
+    assert!(validate_loopback_socket_addr("10.0.0.1:8090").is_err());
+    assert!(validate_loopback_socket_addr("[::]:8090").is_err());
+    assert!(validate_loopback_socket_addr("127.0.0.1:0").is_ok());
+
+    let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let issuer_key = SigningKey::from_bytes(&[0x71; 32]);
+    let holder_key = SigningKey::from_bytes(&[0x72; 32]);
+    let now = SystemClock.realtime_secs();
+    let token = issue_pr6_token(&issuer_key, &holder_key, Domain::Public, now + 86_400);
+
+    let open_svc = |seed: u8| {
+        let store_path = dir.path().to_path_buf();
+        let issuer_pk = issuer_key.verifying_key().to_bytes().to_vec();
+        let bundles = all_surface_bundles(&token, &holder_key);
+        async move {
+            let fs_store = FsStore::open(&store_path).unwrap_or_else(|e| panic!("fs: {e}"));
+            let nonces = Arc::new(CounterNonceSource::new([seed; 8], 1));
+            let typed =
+                TypedStore::open_create_only(DynStore(Arc::new(fs_store)), "", nonces.as_ref())
+                    .await
+                    .unwrap_or_else(|e| panic!("typed: {e}"));
+            let mut cfg = TerranedConfig::new(
+                StoreRecord::new([0x71; 16])
+                    .encode()
+                    .unwrap_or_else(|e| panic!("store record: {e}")),
+                vec![issuer_pk],
+            );
+            cfg.exposures = vec![make_exposure(
+                SurfaceKind::Nix,
+                "heads/surface/nix",
+                Domain::Public,
+                true,
+            )];
+            cfg.exposure_bundles = bundles;
+            TerranedService::open(cfg, typed, Arc::new(ManualClock::new(now, now)), nonces)
+                .await
+                .unwrap_or_else(|e| panic!("open service: {e}"))
+        }
+    };
+
+    let svc = open_svc(0x11).await;
+
+    // Bind a real TCP loopback Nix sidecar listener on 127.0.0.1:0.
+    let listener = bind_loopback_nix_listener("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind loopback nix: {e}"));
+    let addr = listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("local addr: {e}"));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let serve_handle = tokio::spawn(serve_loopback_nix(listener, svc.clone(), shutdown_rx));
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|e| panic!("reqwest client: {e}"));
+    let base = format!("http://{addr}");
+
+    // 1. Stock unauthenticated GET /nix-cache-info works on loopback listener,
+    //    while non-Nix /v1/* routes are rejected with 404.
+    let info_resp = client
+        .get(format!("{base}/nix-cache-info"))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("nix-cache-info: {e}"));
+    assert_eq!(info_resp.status(), StatusCode::OK);
+    let wire_resp = client
+        .get(format!("{base}/v1/public/heads"))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("wire blocked: {e}"));
+    assert_eq!(wire_resp.status(), StatusCode::NOT_FOUND);
+
+    // 2. Upload a highly compressible NAR + narinfo with ZERO auth headers via loopback sidecar.
+    let raw_nar = nar::encode(&Lit::File {
+        executable: false,
+        contents: b"compressible-nix-payload-repeated-".repeat(200),
+    });
+    let nar_hash = String::from_utf8(base32::encode(&sha256_hash(&raw_nar)))
+        .unwrap_or_else(|e| panic!("utf8: {e}"));
+    let store_hash = "00000000000000000000000000000007";
+    let mut zst_enc =
+        zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap_or_else(|e| panic!("zstd: {e}"));
+    zst_enc
+        .write_all(&raw_nar)
+        .unwrap_or_else(|e| panic!("zstd write: {e}"));
+    let uploaded_zst = zst_enc
+        .finish()
+        .unwrap_or_else(|e| panic!("zstd finish: {e}"));
+    let uploaded_zst_hash = String::from_utf8(base32::encode(&sha256_hash(&uploaded_zst)))
+        .unwrap_or_else(|e| panic!("utf8: {e}"));
+    let narinfo_body = format!(
+        "StorePath: /nix/store/{store_hash}-zstd-demo\n\
+         URL: nar/{uploaded_zst_hash}.nar.zst\n\
+         Compression: zstd\n\
+         FileHash: sha256:{uploaded_zst_hash}\n\
+         FileSize: {}\n\
+         NarHash: sha256:{nar_hash}\n\
+         NarSize: {}\n\
+         References:\n",
+        uploaded_zst.len(),
+        raw_nar.len()
+    );
+
+    let put_nar = client
+        .put(format!("{base}/nar/{uploaded_zst_hash}.nar.zst"))
+        .body(uploaded_zst)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("put nar.zst: {e}"));
+    assert_eq!(put_nar.status(), StatusCode::OK);
+
+    let put_info = client
+        .put(format!("{base}/{store_hash}.narinfo"))
+        .body(narinfo_body)
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("put narinfo: {e}"));
+    assert_eq!(put_info.status(), StatusCode::OK);
+
+    // 3. GET /<hash>.narinfo must advertise `Compression: zstd`, `URL: nar/<hash>.nar.zst`,
+    //    `FileHash`, and `FileSize` matching GET/HEAD /nar/<hash>.nar.zst!
+    let get_info = client
+        .get(format!("{base}/{store_hash}.narinfo"))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("get narinfo: {e}"));
+    assert_eq!(get_info.status(), StatusCode::OK);
+    let served_info = get_info
+        .text()
+        .await
+        .unwrap_or_else(|e| panic!("info text: {e}"));
+    assert!(
+        served_info.contains("Compression: zstd\n"),
+        "expected Compression: zstd in narinfo:\n{served_info}"
+    );
+    assert!(
+        served_info.contains(&format!("URL: nar/{nar_hash}.nar.zst\n")),
+        "expected .nar.zst URL in narinfo:\n{served_info}"
+    );
+    let advertised_file_hash = served_info
+        .lines()
+        .find_map(|l| l.strip_prefix("FileHash: sha256:"))
+        .unwrap_or_else(|| panic!("missing FileHash in narinfo:\n{served_info}"));
+    let advertised_file_size: u64 = served_info
+        .lines()
+        .find_map(|l| l.strip_prefix("FileSize: "))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| panic!("missing FileSize in narinfo:\n{served_info}"));
+    assert!(
+        advertised_file_size < raw_nar.len() as u64,
+        "zstd FileSize ({advertised_file_size}) should be smaller than uncompressed NAR ({})",
+        raw_nar.len()
+    );
+
+    let head_zst = client
+        .head(format!("{base}/nar/{nar_hash}.nar.zst"))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("head nar.zst: {e}"));
+    assert_eq!(head_zst.status(), StatusCode::OK);
+    assert_eq!(
+        head_zst
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some(advertised_file_size.to_string().as_str())
+    );
+
+    let get_zst = client
+        .get(format!("{base}/nar/{nar_hash}.nar.zst"))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("get nar.zst: {e}"));
+    assert_eq!(get_zst.status(), StatusCode::OK);
+    let served_zst = get_zst
+        .bytes()
+        .await
+        .unwrap_or_else(|e| panic!("zst bytes: {e}"));
+    assert_eq!(served_zst.len() as u64, advertised_file_size);
+    let actual_zst_hash = String::from_utf8(base32::encode(&sha256_hash(&served_zst)))
+        .unwrap_or_else(|e| panic!("utf8: {e}"));
+    assert_eq!(actual_zst_hash, advertised_file_hash);
+    let decoded_nar =
+        zstd::stream::decode_all(Cursor::new(&served_zst)).unwrap_or_else(|e| panic!("dec: {e}"));
+    assert_eq!(decoded_nar, raw_nar);
+
+    // Uncompressed `/nar/<hash>.nar` fallback remains intact.
+    let get_raw = client
+        .get(format!("{base}/nar/{nar_hash}.nar"))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("get raw nar: {e}"));
+    assert_eq!(get_raw.status(), StatusCode::OK);
+    assert_eq!(
+        get_raw
+            .bytes()
+            .await
+            .unwrap_or_else(|e| panic!("raw bytes: {e}"))
+            .as_ref(),
+        raw_nar.as_slice()
+    );
+
+    // 4. `/realisations/<drv-output-id>.doi` and `/log/<drv-name>.drv` round-trip.
+    let drv_output_id =
+        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!out";
+    let doi_json = br#"{"id":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!out","outPath":"/nix/store/00000000000000000000000000000007-zstd-demo","signatures":[]}"#;
+    let put_doi = client
+        .put(format!("{base}/realisations/{drv_output_id}.doi"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(doi_json.to_vec())
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("put doi: {e}"));
+    assert_eq!(put_doi.status(), StatusCode::OK);
+
+    let log_name = "00000000000000000000000000000007-zstd-demo.drv";
+    let log_bytes = b"building derivation...\nfinished ok\n".to_vec();
+    let put_log = client
+        .put(format!("{base}/log/{log_name}"))
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CONTENT_ENCODING, "br")
+        .body(log_bytes.clone())
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("put log: {e}"));
+    assert_eq!(put_log.status(), StatusCode::OK);
+
+    let _ = shutdown_tx.send(true);
+    let _ = serve_handle.await;
+
+    // 5. Reopen from FsStore and verify realisations + logs + zstd narinfo survived restart!
+    let svc2 = open_svc(0x22).await;
+    let app2 = build_router(svc2);
+
+    let resp = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri(format!("/realisations/{drv_output_id}.doi"))
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("get doi: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let got_doi = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("collect: {e}"))
+        .to_bytes();
+    assert_eq!(got_doi.as_ref(), doi_json.as_slice());
+
+    let resp = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri(format!("/log/{log_name}"))
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("get log: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok()),
+        Some("br")
+    );
+    let got_log = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("collect: {e}"))
+        .to_bytes();
+    assert_eq!(got_log.as_ref(), log_bytes.as_slice());
+}
+
+#[tokio::test]
+async fn pr6_reapi_get_tree_inline_action_result_grpc_encoding_and_streaming_write() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+
+    let issuer_key = SigningKey::from_bytes(&[0x73; 32]);
+    let holder_key = SigningKey::from_bytes(&[0x74; 32]);
+    let now = 1_700_051_000u64;
+    let token = issue_pr6_token(&issuer_key, &holder_key, Domain::Public, now + 86_400);
+
+    let mut cfg = TerranedConfig::new(
+        StoreRecord::new([0x73; 16])
+            .encode()
+            .unwrap_or_else(|e| panic!("store record: {e}")),
+        vec![issuer_key.verifying_key().to_bytes().to_vec()],
+    );
+    cfg.exposures = vec![make_exposure(
+        SurfaceKind::Reapi,
+        "heads/surface/reapi",
+        Domain::Public,
+        true,
+    )];
+    cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
+    let svc = TerranedService::new(
+        cfg,
+        Arc::new(ManualClock::new(now, now)),
+        Arc::new(CounterNonceSource::new([0x33; 8], 1)),
+    )
+    .unwrap_or_else(|e| panic!("service: {e}"));
+    let app = build_router(svc);
+
+    let make_proto_digest = |data: &[u8]| -> ProtoDigest {
+        ProtoDigest::from_blob(&reapi_digest_of(DigestAlg::Sha256, data))
+    };
+
+    // Build a diamond Directory tree:
+    //   root -> child_a -> leaf
+    //        -> child_b -> leaf
+    let leaf_dir = Directory {
+        files: vec![FileNode {
+            name: "leaf.txt".to_owned(),
+            digest: Some(make_proto_digest(b"leaf-content")),
+            is_executable: false,
+            node_properties: None,
+        }],
+        directories: Vec::new(),
+        symlinks: Vec::new(),
+        node_properties: None,
+    };
+    let leaf_bytes = leaf_dir.encode_to_vec();
+    let leaf_digest = make_proto_digest(&leaf_bytes);
+
+    let child_a = Directory {
+        files: Vec::new(),
+        directories: vec![DirectoryNode {
+            name: "shared".to_owned(),
+            digest: Some(leaf_digest.clone()),
+        }],
+        symlinks: Vec::new(),
+        node_properties: None,
+    };
+    let child_a_bytes = child_a.encode_to_vec();
+    let child_a_digest = make_proto_digest(&child_a_bytes);
+
+    let child_b = Directory {
+        files: vec![FileNode {
+            name: "b.txt".to_owned(),
+            digest: Some(make_proto_digest(b"b-content")),
+            is_executable: false,
+            node_properties: None,
+        }],
+        directories: vec![DirectoryNode {
+            name: "shared".to_owned(),
+            digest: Some(leaf_digest.clone()),
+        }],
+        symlinks: Vec::new(),
+        node_properties: None,
+    };
+    let child_b_bytes = child_b.encode_to_vec();
+    let child_b_digest = make_proto_digest(&child_b_bytes);
+
+    let root_dir = Directory {
+        files: Vec::new(),
+        directories: vec![
+            DirectoryNode {
+                name: "a".to_owned(),
+                digest: Some(child_a_digest.clone()),
+            },
+            DirectoryNode {
+                name: "b".to_owned(),
+                digest: Some(child_b_digest.clone()),
+            },
+        ],
+        symlinks: Vec::new(),
+        node_properties: None,
+    };
+    let root_bytes = root_dir.encode_to_vec();
+    let root_digest = make_proto_digest(&root_bytes);
+
+    // 1. Upload `root_bytes` via streaming multi-frame uncompressed ByteStream/Write.
+    let split = root_bytes.len() / 2;
+    let resource_raw = format!(
+        "public/uploads/u-stream-raw/blobs/{}/{}",
+        root_digest.hash, root_digest.size_bytes
+    );
+    let mut frames_raw = encode_grpc_frame(&WriteRequest {
+        resource_name: resource_raw,
+        write_offset: 0,
+        finish_write: false,
+        data: root_bytes[..split].to_vec(),
+    });
+    frames_raw.extend_from_slice(&encode_grpc_frame(&WriteRequest {
+        resource_name: String::new(),
+        write_offset: split as i64,
+        finish_write: true,
+        data: root_bytes[split..].to_vec(),
+    }));
+    let resp = app
+        .clone()
+        .oneshot(make_signed_surface_request(
+            HttpMethod::POST,
+            "/google.bytestream.ByteStream/Write",
+            Some("application/grpc"),
+            frames_raw,
+            &token,
+            &holder_key,
+            Verb::Commit,
+            now,
+            [0x01; 16],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("bs write raw: {e}"));
+    assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
+
+    // 2. Upload `child_a_bytes` via streaming multi-frame zstd-compressed ByteStream/Write!
+    let mut zst_enc =
+        zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap_or_else(|e| panic!("zstd: {e}"));
+    zst_enc
+        .write_all(&child_a_bytes)
+        .unwrap_or_else(|e| panic!("zstd write: {e}"));
+    let child_a_zst = zst_enc
+        .finish()
+        .unwrap_or_else(|e| panic!("zstd finish: {e}"));
+    let zsplit = child_a_zst.len() / 2;
+    let resource_zst = format!(
+        "public/uploads/u-stream-zst/compressed-blobs/zstd/{}/{}",
+        child_a_digest.hash, child_a_digest.size_bytes
+    );
+    let mut frames_zst = encode_grpc_frame(&WriteRequest {
+        resource_name: resource_zst,
+        write_offset: 0,
+        finish_write: false,
+        data: child_a_zst[..zsplit].to_vec(),
+    });
+    frames_zst.extend_from_slice(&encode_grpc_frame(&WriteRequest {
+        resource_name: String::new(),
+        write_offset: zsplit as i64,
+        finish_write: true,
+        data: child_a_zst[zsplit..].to_vec(),
+    }));
+    let resp = app
+        .clone()
+        .oneshot(make_signed_surface_request(
+            HttpMethod::POST,
+            "/google.bytestream.ByteStream/Write",
+            Some("application/grpc"),
+            frames_zst,
+            &token,
+            &holder_key,
+            Verb::Commit,
+            now,
+            [0x02; 16],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("bs write zst: {e}"));
+    assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
+
+    // 3. Upload remaining directories and action outputs using `grpc-encoding: gzip` frame compression!
+    let stdout_bytes = b"build stdout output\n".to_vec();
+    let stderr_bytes = b"build stderr warning\n".to_vec();
+    let out_a_bytes = b"inline file a content".to_vec();
+    let out_b_bytes = b"not-inlined file b content".to_vec();
+    let stdout_digest = make_proto_digest(&stdout_bytes);
+    let stderr_digest = make_proto_digest(&stderr_bytes);
+    let out_a_digest = make_proto_digest(&out_a_bytes);
+    let out_b_digest = make_proto_digest(&out_b_bytes);
+
+    let batch_req = BatchUpdateBlobsRequest {
+        instance_name: "public".to_owned(),
+        requests: vec![
+            BatchUpdateBlobsRequestEntry {
+                digest: Some(child_b_digest),
+                data: child_b_bytes,
+                compressor: COMPRESSOR_IDENTITY,
+            },
+            BatchUpdateBlobsRequestEntry {
+                digest: Some(leaf_digest.clone()),
+                data: leaf_bytes,
+                compressor: COMPRESSOR_IDENTITY,
+            },
+            BatchUpdateBlobsRequestEntry {
+                digest: Some(stdout_digest.clone()),
+                data: stdout_bytes.clone(),
+                compressor: COMPRESSOR_IDENTITY,
+            },
+            BatchUpdateBlobsRequestEntry {
+                digest: Some(stderr_digest.clone()),
+                data: stderr_bytes.clone(),
+                compressor: COMPRESSOR_IDENTITY,
+            },
+            BatchUpdateBlobsRequestEntry {
+                digest: Some(out_a_digest.clone()),
+                data: out_a_bytes.clone(),
+                compressor: COMPRESSOR_IDENTITY,
+            },
+            BatchUpdateBlobsRequestEntry {
+                digest: Some(out_b_digest.clone()),
+                data: out_b_bytes.clone(),
+                compressor: COMPRESSOR_IDENTITY,
+            },
+        ],
+        digest_function: DIGEST_FUNCTION_SHA256,
+    };
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&batch_req.encode_to_vec())
+        .unwrap_or_else(|e| panic!("gzip: {e}"));
+    let gz_payload = gz.finish().unwrap_or_else(|e| panic!("gzip finish: {e}"));
+    let mut gz_frame = Vec::with_capacity(5 + gz_payload.len());
+    gz_frame.push(1u8); // compressed flag = 1
+    gz_frame.extend_from_slice(&(gz_payload.len() as u32).to_be_bytes());
+    gz_frame.extend_from_slice(&gz_payload);
+
+    let mut req = make_signed_surface_request(
+        HttpMethod::POST,
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+        Some("application/grpc"),
+        gz_frame,
+        &token,
+        &holder_key,
+        Verb::Commit,
+        now,
+        [0x03; 16],
+    );
+    req.headers_mut().insert(
+        axum::http::HeaderName::from_static("grpc-encoding"),
+        axum::http::HeaderValue::from_static("gzip"),
+    );
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .unwrap_or_else(|e| panic!("gzip batch update: {e}"));
+    assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
+
+    // 4. Test `grpc-encoding: zstd` on `FindMissingBlobs`.
+    let fmb_req = FindMissingBlobsRequest {
+        instance_name: "public".to_owned(),
+        blob_digests: vec![root_digest.clone(), leaf_digest],
+        digest_function: DIGEST_FUNCTION_SHA256,
+    };
+    let mut zf =
+        zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap_or_else(|e| panic!("zstd: {e}"));
+    zf.write_all(&fmb_req.encode_to_vec())
+        .unwrap_or_else(|e| panic!("zstd: {e}"));
+    let zf_payload = zf.finish().unwrap_or_else(|e| panic!("zstd: {e}"));
+    let mut zf_frame = Vec::with_capacity(5 + zf_payload.len());
+    zf_frame.push(1u8);
+    zf_frame.extend_from_slice(&(zf_payload.len() as u32).to_be_bytes());
+    zf_frame.extend_from_slice(&zf_payload);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .header("grpc-encoding", "zstd")
+                .body(Body::from(zf_frame))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("zstd fmb: {e}"));
+    let (status, body) = grpc_status_and_body(resp).await;
+    assert_eq!(status.as_deref(), Some("0"));
+    let frames = decode_grpc_frames(&body).unwrap_or_else(|e| panic!("frames: {e:?}"));
+    let fmb_resp =
+        FindMissingBlobsResponse::decode(frames[0]).unwrap_or_else(|e| panic!("decode fmb: {e}"));
+    assert!(fmb_resp.missing_blob_digests.is_empty());
+
+    // 5. Test `ContentAddressableStorage/GetTree` pagination & diamond deduplication!
+    let page1_req = GetTreeRequest {
+        instance_name: "public".to_owned(),
+        root_digest: Some(root_digest.clone()),
+        page_size: 2,
+        page_token: String::new(),
+        digest_function: DIGEST_FUNCTION_SHA256,
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/GetTree")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::from(encode_grpc_frame(&page1_req)))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("get_tree p1: {e}"));
+    let (status, body) = grpc_status_and_body(resp).await;
+    assert_eq!(status.as_deref(), Some("0"));
+    let frames = decode_grpc_frames(&body).unwrap_or_else(|e| panic!("frames: {e:?}"));
+    let mut seen_dirs = Vec::new();
+    let mut next_token = String::new();
+    for f in frames {
+        let r = GetTreeResponse::decode(f).unwrap_or_else(|e| panic!("dec: {e}"));
+        seen_dirs.extend(r.directories);
+        if !r.next_page_token.is_empty() {
+            next_token = r.next_page_token;
+        }
+    }
+    assert_eq!(seen_dirs.len(), 2);
+    assert!(!next_token.is_empty());
+
+    let page2_req = GetTreeRequest {
+        instance_name: "public".to_owned(),
+        root_digest: Some(root_digest),
+        page_size: 2,
+        page_token: next_token,
+        digest_function: DIGEST_FUNCTION_SHA256,
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/GetTree")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::from(encode_grpc_frame(&page2_req)))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("get_tree p2: {e}"));
+    let (status, body) = grpc_status_and_body(resp).await;
+    assert_eq!(status.as_deref(), Some("0"));
+    let frames = decode_grpc_frames(&body).unwrap_or_else(|e| panic!("frames: {e:?}"));
+    for f in frames {
+        let r = GetTreeResponse::decode(f).unwrap_or_else(|e| panic!("dec: {e}"));
+        seen_dirs.extend(r.directories);
+        assert!(r.next_page_token.is_empty());
+    }
+    assert_eq!(
+        seen_dirs.len(),
+        4,
+        "4 unique dirs across both pages (diamond deduplicated)"
+    );
+
+    // Missing root digest returns gRPC NOT_FOUND (5).
+    let missing_req = GetTreeRequest {
+        instance_name: "public".to_owned(),
+        root_digest: Some(make_proto_digest(b"not-uploaded")),
+        page_size: 10,
+        page_token: String::new(),
+        digest_function: DIGEST_FUNCTION_SHA256,
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/GetTree")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::from(encode_grpc_frame(&missing_req)))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("get_tree missing: {e}"));
+    assert_eq!(grpc_status_of(resp).await.as_deref(), Some("5"));
+
+    // 6. Test `GetActionResult` inline flags: `inline_stdout`, `inline_stderr`,
+    //    and `inline_output_files`.
+    let action_digest = make_proto_digest(b"action-inline-test");
+    let update_ar = UpdateActionResultRequest {
+        instance_name: "public".to_owned(),
+        action_digest: Some(action_digest.clone()),
+        action_result: Some(ActionResult {
+            output_files: vec![
+                OutputFile {
+                    path: "out/a.txt".to_owned(),
+                    digest: Some(out_a_digest),
+                    is_executable: false,
+                    contents: Vec::new(),
+                    node_properties: None,
+                },
+                OutputFile {
+                    path: "out/b.txt".to_owned(),
+                    digest: Some(out_b_digest),
+                    is_executable: false,
+                    contents: Vec::new(),
+                    node_properties: None,
+                },
+            ],
+            output_file_symlinks: Vec::new(),
+            output_symlinks: Vec::new(),
+            output_directories: Vec::new(),
+            output_directory_symlinks: Vec::new(),
+            exit_code: 0,
+            stdout_raw: Vec::new(),
+            stdout_digest: Some(stdout_digest),
+            stderr_raw: Vec::new(),
+            stderr_digest: Some(stderr_digest),
+            execution_metadata: None,
+        }),
+        digest_function: DIGEST_FUNCTION_SHA256,
+    };
+    let resp = app
+        .clone()
+        .oneshot(make_signed_surface_request(
+            HttpMethod::POST,
+            "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult",
+            Some("application/grpc"),
+            encode_grpc_frame(&update_ar),
+            &token,
+            &holder_key,
+            Verb::Commit,
+            now,
+            [0x04; 16],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("update ar: {e}"));
+    assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
+
+    let get_ar = GetActionResultRequest {
+        instance_name: "public".to_owned(),
+        action_digest: Some(action_digest),
+        inline_stdout: true,
+        inline_stderr: true,
+        inline_output_files: vec!["out/a.txt".to_owned()],
+        digest_function: DIGEST_FUNCTION_SHA256,
+    };
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/build.bazel.remote.execution.v2.ActionCache/GetActionResult")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::from(encode_grpc_frame(&get_ar)))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("get ar: {e}"));
+    let (status, body) = grpc_status_and_body(resp).await;
+    assert_eq!(status.as_deref(), Some("0"));
+    let frames = decode_grpc_frames(&body).unwrap_or_else(|e| panic!("frames: {e:?}"));
+    let ar = ActionResult::decode(frames[0]).unwrap_or_else(|e| panic!("dec ar: {e}"));
+    assert_eq!(ar.stdout_raw, stdout_bytes);
+    assert_eq!(ar.stderr_raw, stderr_bytes);
+    assert_eq!(ar.output_files[0].path, "out/a.txt");
+    assert_eq!(ar.output_files[0].contents, out_a_bytes);
+    assert_eq!(ar.output_files[1].path, "out/b.txt");
+    assert!(
+        ar.output_files[1].contents.is_empty(),
+        "unrequested output file must NOT be inlined"
+    );
+}
+
+#[tokio::test]
+async fn pr6_bearer_auth_and_read_only_write_gateway_forwarding() {
+    let dir = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let issuer_key = SigningKey::from_bytes(&[0x75; 32]);
+    let holder_key = SigningKey::from_bytes(&[0x76; 32]);
+    let now = SystemClock.realtime_secs();
+    let token = issue_pr6_token(&issuer_key, &holder_key, Domain::Public, now + 86_400);
+
+    let bearer_rules = vec![
+        SurfaceBearerRule {
+            token: "rw-bearer-secret".to_owned(),
+            subject: "ci-writer".to_owned(),
+            domain: Domain::Public,
+            surfaces: vec![
+                SurfaceId::Nix,
+                SurfaceId::Reapi,
+                SurfaceId::Oci,
+                SurfaceId::Actions,
+            ],
+            can_read: true,
+            can_commit: true,
+            oci_repos: Vec::new(),
+        },
+        SurfaceBearerRule {
+            token: "ro-bearer-secret".to_owned(),
+            subject: "ci-reader".to_owned(),
+            domain: Domain::Public,
+            surfaces: vec![SurfaceId::Reapi, SurfaceId::Oci],
+            can_read: true,
+            can_commit: false,
+            oci_repos: Vec::new(),
+        },
+    ];
+
+    // 1. Start central writable `terraned` write gateway backed by FsStore + BoundedWriterPool.
+    let fs_gw = FsStore::open(dir.path()).unwrap_or_else(|e| panic!("fs gw: {e}"));
+    let gw_nonces = Arc::new(CounterNonceSource::new([0x41; 8], 1));
+    let gw_typed = TypedStore::open_create_only(DynStore(Arc::new(fs_gw)), "", gw_nonces.as_ref())
+        .await
+        .unwrap_or_else(|e| panic!("gw typed: {e}"));
+    let mut gw_cfg = TerranedConfig::new(
+        StoreRecord::new([0x75; 16])
+            .encode()
+            .unwrap_or_else(|e| panic!("store record: {e}")),
+        vec![issuer_key.verifying_key().to_bytes().to_vec()],
+    );
+    gw_cfg.exposures = vec![
+        make_exposure(SurfaceKind::Nix, "heads/surface/nix", Domain::Public, true),
+        make_exposure(
+            SurfaceKind::Reapi,
+            "heads/surface/reapi",
+            Domain::Public,
+            true,
+        ),
+        make_exposure(SurfaceKind::Oci, "heads/surface/oci", Domain::Public, true),
+    ];
+    gw_cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
+    gw_cfg.surface_bearer_tokens = bearer_rules.clone();
+    gw_cfg.writer_pool_size = Some(4);
+    let gw_svc = TerranedService::open(
+        gw_cfg,
+        gw_typed,
+        Arc::new(ManualClock::new(now, now)),
+        gw_nonces,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("open gw: {e}"));
+
+    let gw_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind gw: {e}"));
+    let gw_addr = gw_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("gw local addr: {e}"));
+    let gw_app = build_router(gw_svc);
+    let gw_task = tokio::spawn(async move {
+        let _ = axum::serve(gw_listener, gw_app).await;
+    });
+
+    // 2. Start read-only zonal sidecar with `--read-only --write-gateway http://<gw_addr>`
+    //    opening the SAME FsStore in `OpenMode::ReadOnly` (zero write probes!).
+    let fs_ro = FsStore::open(dir.path()).unwrap_or_else(|e| panic!("fs ro: {e}"));
+    let ro_typed = TypedStore::open_read_only(DynStore(Arc::new(fs_ro)));
+    let mut ro_cfg = TerranedConfig::new(
+        StoreRecord::new([0x75; 16])
+            .encode()
+            .unwrap_or_else(|e| panic!("store record: {e}")),
+        vec![issuer_key.verifying_key().to_bytes().to_vec()],
+    );
+    ro_cfg.writable = false;
+    ro_cfg.read_only = true;
+    ro_cfg.write_gateway = Some(format!("http://{gw_addr}"));
+    ro_cfg.write_gateway_bearer_token = Some("rw-bearer-secret".to_owned());
+    ro_cfg.exposures = vec![
+        make_exposure(SurfaceKind::Nix, "heads/surface/nix", Domain::Public, false),
+        make_exposure(
+            SurfaceKind::Reapi,
+            "heads/surface/reapi",
+            Domain::Public,
+            false,
+        ),
+        make_exposure(SurfaceKind::Oci, "heads/surface/oci", Domain::Public, false),
+    ];
+    ro_cfg.surface_bearer_tokens = bearer_rules;
+    let ro_svc = TerranedService::open(
+        ro_cfg,
+        ro_typed,
+        Arc::new(ManualClock::new(now, now)),
+        Arc::new(CounterNonceSource::new([0x42; 8], 1)),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("open ro: {e}"));
+    let ro_app = build_router(ro_svc.clone());
+
+    // 3. Read-only bearer token is rejected on writes (forwarded to write gateway -> PERMISSION_DENIED).
+    let blob = b"forwarded-via-write-gateway".to_vec();
+    let blob_d = ProtoDigest::from_blob(&reapi_digest_of(DigestAlg::Sha256, &blob));
+    let batch_req = BatchUpdateBlobsRequest {
+        instance_name: "public".to_owned(),
+        requests: vec![BatchUpdateBlobsRequestEntry {
+            digest: Some(blob_d.clone()),
+            data: blob.clone(),
+            compressor: COMPRESSOR_IDENTITY,
+        }],
+        digest_function: DIGEST_FUNCTION_SHA256,
+    };
+    let resp = ro_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .header(header::AUTHORIZATION, "Bearer ro-bearer-secret")
+                .body(Body::from(encode_grpc_frame(&batch_req)))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("ro bearer write: {e}"));
+    assert_eq!(
+        grpc_status_of(resp).await.as_deref(),
+        Some("7"),
+        "read-only bearer token must be rejected with PERMISSION_DENIED (7)"
+    );
+
+    // 4. Read-write bearer token writes through the read-only sidecar -> forwarded to central write gateway!
+    let resp = ro_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .header(header::AUTHORIZATION, "Bearer rw-bearer-secret")
+                .body(Body::from(encode_grpc_frame(&batch_req)))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("rw bearer write: {e}"));
+    assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
+
+    // 5. Read back locally from the read-only sidecar via `BatchReadBlobs` with read-only bearer token!
+    let read_req = BatchReadBlobsRequest {
+        instance_name: "public".to_owned(),
+        digests: vec![blob_d],
+        acceptable_compressors: vec![COMPRESSOR_IDENTITY],
+        digest_function: DIGEST_FUNCTION_SHA256,
+    };
+    let resp = ro_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .header(header::AUTHORIZATION, "Bearer ro-bearer-secret")
+                .body(Body::from(encode_grpc_frame(&read_req)))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("local read: {e}"));
+    let (status, body) = grpc_status_and_body(resp).await;
+    assert_eq!(status.as_deref(), Some("0"));
+    let frames = decode_grpc_frames(&body).unwrap_or_else(|e| panic!("frames: {e:?}"));
+    let br = BatchReadBlobsResponse::decode(frames[0]).unwrap_or_else(|e| panic!("dec br: {e}"));
+    assert_eq!(br.responses.len(), 1);
+    assert_eq!(br.responses[0].data, blob);
+
+    // 6. Loopback Nix sidecar on the read-only instance transparently forwards unauthenticated
+    //    local PUTs to the central write gateway using `write_gateway_bearer_token`!
+    let nix_listener = bind_loopback_nix_listener("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|e| panic!("bind loopback nix: {e}"));
+    let nix_addr = nix_listener
+        .local_addr()
+        .unwrap_or_else(|e| panic!("nix local addr: {e}"));
+    let (nix_stop_tx, nix_stop_rx) = tokio::sync::watch::channel(false);
+    let nix_task = tokio::spawn(serve_loopback_nix(nix_listener, ro_svc, nix_stop_rx));
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|e| panic!("reqwest: {e}"));
+    let put_log = http
+        .put(format!(
+            "http://{nix_addr}/log/00000000000000000000000000000008-fwd.drv"
+        ))
+        .body(b"forwarded build log".to_vec())
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("fwd put log: {e}"));
+    assert_eq!(put_log.status(), StatusCode::OK);
+
+    let get_log = http
+        .get(format!(
+            "http://{nix_addr}/log/00000000000000000000000000000008-fwd.drv"
+        ))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("fwd get log: {e}"));
+    assert_eq!(get_log.status(), StatusCode::OK);
+    assert_eq!(
+        get_log
+            .bytes()
+            .await
+            .unwrap_or_else(|e| panic!("log bytes: {e}"))
+            .as_ref(),
+        b"forwarded build log"
+    );
+
+    let _ = nix_stop_tx.send(true);
+    let _ = nix_task.await;
+    gw_task.abort();
+}
+
+#[tokio::test]
+async fn pr6_oci_v1_1_content_range_www_auth_range_repo_scoping_mount_link_and_referrers() {
+    let issuer_key = SigningKey::from_bytes(&[0x77; 32]);
+    let holder_key = SigningKey::from_bytes(&[0x78; 32]);
+    let now = 1_700_053_000u64;
+    let domain = Domain::Public;
+    let token = issue_pr6_token(&issuer_key, &holder_key, domain.clone(), now + 86_400);
+
+    let mut cfg = TerranedConfig::new(
+        StoreRecord::new([0x77; 16])
+            .encode()
+            .unwrap_or_else(|e| panic!("store record: {e}")),
+        vec![issuer_key.verifying_key().to_bytes().to_vec()],
+    );
+    cfg.public_url = Some("https://registry.example.org".to_owned());
+    cfg.exposures = vec![make_exposure(
+        SurfaceKind::Oci,
+        "heads/surface/oci",
+        domain.clone(),
+        true,
+    )];
+    cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
+    cfg.surface_bearer_tokens = vec![
+        SurfaceBearerRule {
+            token: "oci-all".to_owned(),
+            subject: "oci-all-user".to_owned(),
+            domain: domain.clone(),
+            surfaces: vec![SurfaceId::Oci],
+            can_read: true,
+            can_commit: true,
+            oci_repos: Vec::new(),
+        },
+        SurfaceBearerRule {
+            token: "oci-only-b".to_owned(),
+            subject: "oci-b-user".to_owned(),
+            domain,
+            surfaces: vec![SurfaceId::Oci],
+            can_read: true,
+            can_commit: true,
+            oci_repos: vec!["team/b".to_owned()],
+        },
+    ];
+    let svc = TerranedService::new(
+        cfg,
+        Arc::new(ManualClock::new(now, now)),
+        Arc::new(CounterNonceSource::new([0x55; 8], 1)),
+    )
+    .unwrap_or_else(|e| panic!("service: {e}"));
+    let app = build_router(svc);
+
+    // 1. Unauthenticated write returns 401 + `WWW-Authenticate: Bearer ...`!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/v2/team/a/blobs/uploads/")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("unauth upload: {e}"));
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let www_auth = resp
+        .headers()
+        .get(header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(
+        www_auth,
+        "Bearer realm=\"https://registry.example.org/v2/token\",service=\"terrane\""
+    );
+
+    // 2. Chunked upload with strict `Content-Range` validation (416 on mismatch/retry).
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/v2/team/a/blobs/uploads/")
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("start upload: {e}"));
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let upload_loc = resp
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+
+    let chunk1 = b"01234";
+    let chunk2 = b"56789abcde";
+    let mut full_blob = Vec::new();
+    full_blob.extend_from_slice(chunk1);
+    full_blob.extend_from_slice(chunk2);
+    let full_digest =
+        String::from_utf8(OciNames::digest_of(&full_blob)).unwrap_or_else(|e| panic!("utf8: {e}"));
+
+    // Valid first PATCH: Content-Range: 0-4
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::PATCH)
+                .uri(&upload_loc)
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .header(header::CONTENT_RANGE, "0-4")
+                .body(Body::from(chunk1.to_vec()))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("patch 1: {e}"));
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        resp.headers()
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("0-4")
+    );
+
+    // Duplicate/misaligned retry PATCH (Content-Range: 0-4 when offset is 5) -> 416 with Range: 0-4!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::PATCH)
+                .uri(&upload_loc)
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .header(header::CONTENT_RANGE, "0-4")
+                .body(Body::from(chunk1.to_vec()))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("patch mismatch: {e}"));
+    assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        resp.headers()
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("0-4")
+    );
+
+    // Mismatched length PATCH (Content-Range: 5-20 with 10 bytes) -> 416!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::PATCH)
+                .uri(&upload_loc)
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .header(header::CONTENT_RANGE, "5-20")
+                .body(Body::from(chunk2.to_vec()))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("patch bad len: {e}"));
+    assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // Finalize with valid Content-Range: 5-14
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::PUT)
+                .uri(format!("{upload_loc}?digest={full_digest}"))
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .header(header::CONTENT_RANGE, "5-14")
+                .body(Body::from(chunk2.to_vec()))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("put finalize: {e}"));
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // 3. HTTP `Range` on `GET /v2/team/a/blobs/<digest>` -> 206 Partial Content + 416 on invalid range!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri(format!("/v2/team/a/blobs/{full_digest}"))
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .header(header::RANGE, "bytes=3-8")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("range get: {e}"));
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers()
+            .get(header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 3-8/15")
+    );
+    let slice = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("collect: {e}"))
+        .to_bytes();
+    assert_eq!(slice.as_ref(), b"345678");
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri(format!("/v2/team/a/blobs/{full_digest}"))
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .header(header::RANGE, "bytes=500-600")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("range 416: {e}"));
+    assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes */15")
+    );
+
+    // 4. Repo-scoped blob isolation: `team/b` MUST NOT see `team/a`'s blob!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri(format!("/v2/team/b/blobs/{full_digest}"))
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("repo isolation: {e}"));
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 5. `MountBlob` source-repo authorization:
+    //    `oci-only-b` cannot read `team/a`, so mount falls back to 202 Accepted!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri(format!(
+                    "/v2/team/b/blobs/uploads/?mount={full_digest}&from=team/a"
+                ))
+                .header(header::AUTHORIZATION, "Bearer oci-only-b")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("unauth mount: {e}"));
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    //    `oci-all` CAN read `team/a`, so mount succeeds with 201 Created and makes blob visible in `team/b`!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri(format!(
+                    "/v2/team/b/blobs/uploads/?mount={full_digest}&from=team/a"
+                ))
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("auth mount: {e}"));
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::HEAD)
+                .uri(format!("/v2/team/b/blobs/{full_digest}"))
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("head mounted: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 6. Push manifests for paginated `tags/list` (`Link` header) and `referrers?artifactType=...`.
+    let base_manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": { "mediaType": "application/vnd.oci.image.config.v1+json", "digest": full_digest, "size": 15 },
+        "layers": []
+    }))
+    .unwrap_or_default();
+    let subject_digest = String::from_utf8(OciNames::digest_of(&base_manifest))
+        .unwrap_or_else(|e| panic!("utf8: {e}"));
+    for tag in ["v1", "v2", "v3"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(HttpMethod::PUT)
+                    .uri(format!("/v2/team/a/manifests/{tag}"))
+                    .header(header::AUTHORIZATION, "Bearer oci-all")
+                    .header(
+                        header::CONTENT_TYPE,
+                        "application/vnd.oci.image.manifest.v1+json",
+                    )
+                    .body(Body::from(base_manifest.clone()))
+                    .unwrap_or_else(|e| panic!("req: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("put tag {tag}: {e}"));
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    // `tags/list?n=2` must return `["v1", "v2"]` and RFC 5988 `Link` header!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri("/v2/team/a/tags/list?n=2")
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("tags list p1: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::LINK)
+            .and_then(|v| v.to_str().ok()),
+        Some("</v2/team/a/tags/list?n=2&last=v2>; rel=\"next\"")
+    );
+
+    // Next page has no `Link` header.
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri("/v2/team/a/tags/list?n=2&last=v2")
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("tags list p2: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get(header::LINK).is_none());
+
+    // Push two referrers with distinct `artifactType` values.
+    let sbom_manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "artifactType": "application/vnd.example.sbom",
+        "config": { "mediaType": "application/vnd.oci.empty.v1+json", "digest": full_digest, "size": 15 },
+        "layers": [],
+        "subject": { "mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": subject_digest, "size": base_manifest.len() }
+    }))
+    .unwrap_or_default();
+    let sbom_digest = String::from_utf8(OciNames::digest_of(&sbom_manifest))
+        .unwrap_or_else(|e| panic!("utf8: {e}"));
+    let sig_manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "artifactType": "application/vnd.example.sig",
+        "config": { "mediaType": "application/vnd.oci.empty.v1+json", "digest": full_digest, "size": 15 },
+        "layers": [],
+        "subject": { "mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": subject_digest, "size": base_manifest.len() }
+    }))
+    .unwrap_or_default();
+    let sig_digest = String::from_utf8(OciNames::digest_of(&sig_manifest))
+        .unwrap_or_else(|e| panic!("utf8: {e}"));
+
+    for (dig, bytes) in [(&sbom_digest, sbom_manifest), (&sig_digest, sig_manifest)] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(HttpMethod::PUT)
+                    .uri(format!("/v2/team/a/manifests/{dig}"))
+                    .header(header::AUTHORIZATION, "Bearer oci-all")
+                    .header(
+                        header::CONTENT_TYPE,
+                        "application/vnd.oci.image.manifest.v1+json",
+                    )
+                    .body(Body::from(bytes))
+                    .unwrap_or_else(|e| panic!("req: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("put referrer: {e}"));
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+
+    // Filtered referrers query returns ONLY the matching artifactType + `OCI-Filters-Applied: artifactType`!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri(format!(
+                    "/v2/team/a/referrers/{subject_digest}?artifactType=application%2Fvnd.example.sbom"
+                ))
+                .header(header::AUTHORIZATION, "Bearer oci-all")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("referrers filtered: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("oci-filters-applied")
+            .and_then(|v| v.to_str().ok()),
+        Some("artifactType")
+    );
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("collect: {e}"))
+        .to_bytes();
+    let idx: serde_json::Value =
+        serde_json::from_slice(&body).unwrap_or_else(|e| panic!("json: {e}"));
+    let manifests = idx["manifests"]
+        .as_array()
+        .unwrap_or_else(|| panic!("manifests array"));
+    assert_eq!(manifests.len(), 1);
+    assert_eq!(manifests[0]["digest"].as_str(), Some(sbom_digest.as_str()));
+    assert_eq!(
+        manifests[0]["artifactType"].as_str(),
+        Some("application/vnd.example.sbom")
+    );
+}
+
+#[tokio::test]
+async fn pr6_actions_v2_absolute_sas_urls_range_downloads_and_bearer_auth() {
+    let issuer_key = SigningKey::from_bytes(&[0x79; 32]);
+    let holder_key = SigningKey::from_bytes(&[0x7a; 32]);
+    let now = 1_700_054_000u64;
+    let domain = Domain::private_from_str("actions-pr6").unwrap_or_else(|e| panic!("domain: {e}"));
+    let token = issue_pr6_token(&issuer_key, &holder_key, domain.clone(), now + 86_400);
+
+    let mut cfg = TerranedConfig::new(
+        StoreRecord::new([0x79; 16])
+            .encode()
+            .unwrap_or_else(|e| panic!("store record: {e}")),
+        vec![issuer_key.verifying_key().to_bytes().to_vec()],
+    );
+    cfg.public_url = Some("https://cache.example.org".to_owned());
+    cfg.exposures = vec![make_exposure(
+        SurfaceKind::Actions,
+        "heads/surface/actions",
+        domain.clone(),
+        true,
+    )];
+    cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
+    cfg.surface_bearer_tokens = vec![SurfaceBearerRule {
+        token: "gh-actions-oidc-jwt".to_owned(),
+        subject: "github-runner".to_owned(),
+        domain,
+        surfaces: vec![SurfaceId::Actions],
+        can_read: true,
+        can_commit: true,
+        oci_repos: Vec::new(),
+    }];
+    let svc = TerranedService::new(
+        cfg,
+        Arc::new(ManualClock::new(now, now)),
+        Arc::new(CounterNonceSource::new([0x66; 8], 1)),
+    )
+    .unwrap_or_else(|e| panic!("service: {e}"));
+    let app = build_router(svc);
+
+    let version = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let key = "cargo-linux-v1";
+
+    // 1. Twirp `CreateCacheEntry` authenticated solely with `Authorization: Bearer ...`!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer gh-actions-oidc-jwt")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "key": key,
+                        "version": version,
+                    }))
+                    .unwrap_or_default(),
+                ))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("create: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let create_json: serde_json::Value = serde_json::from_slice(
+        &resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("collect: {e}"))
+            .to_bytes(),
+    )
+    .unwrap_or_else(|e| panic!("json: {e}"));
+    assert_eq!(create_json["ok"].as_bool(), Some(true));
+    let upload_url = create_json["signed_upload_url"].as_str().unwrap_or("");
+    assert!(
+        upload_url.starts_with("https://cache.example.org/_terrane/actions-upload/"),
+        "expected absolute SAS upload URL, got `{upload_url}`"
+    );
+    let upload_path = upload_url
+        .strip_prefix("https://cache.example.org")
+        .unwrap_or_else(|| panic!("strip prefix"));
+
+    // 2. Upload blocks & namespaced XML BlockList WITHOUT ANY `Authorization` or `Terrane-Proof`!
+    let part1 = b"ACTIONS-PART-ONE-";
+    let part2 = b"ACTIONS-PART-TWO!";
+    let mut expected_archive = Vec::new();
+    expected_archive.extend_from_slice(part1);
+    expected_archive.extend_from_slice(part2);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::PUT)
+                .uri(format!("{upload_path}?comp=block&blockid=blk%261"))
+                .body(Body::from(part1.to_vec()))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("put blk1: {e}"));
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::PUT)
+                .uri(format!("{upload_path}?comp=block&blockid=blk2"))
+                .body(Body::from(part2.to_vec()))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("put blk2: {e}"));
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let blocklist_xml = concat!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+        "<az:BlockList xmlns:az=\"http://schemas.microsoft.com/azure\">",
+        "  <az:Latest attr=\"x\">blk&amp;1</az:Latest>",
+        "  <Latest><![CDATA[blk2]]></Latest>",
+        "</az:BlockList>"
+    );
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::PUT)
+                .uri(format!("{upload_path}?comp=blocklist"))
+                .body(Body::from(blocklist_xml))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("put blocklist: {e}"));
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // 3. Finalize via Twirp using `Authorization: Bearer ...`!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer gh-actions-oidc-jwt")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "key": key,
+                        "version": version,
+                        "size_bytes": expected_archive.len(),
+                    }))
+                    .unwrap_or_default(),
+                ))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("finalize: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // 4. Request download URL via Twirp with `Bearer` auth -> absolute SAS URL!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer gh-actions-oidc-jwt")
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "key": key,
+                        "version": version,
+                        "restore_keys": [],
+                    }))
+                    .unwrap_or_default(),
+                ))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("get download url: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dl_json: serde_json::Value = serde_json::from_slice(
+        &resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("collect: {e}"))
+            .to_bytes(),
+    )
+    .unwrap_or_else(|e| panic!("json: {e}"));
+    let download_url = dl_json["signed_download_url"].as_str().unwrap_or("");
+    assert!(
+        download_url.starts_with("https://cache.example.org/_terrane/actions-download/"),
+        "expected absolute SAS download URL, got `{download_url}`"
+    );
+    let download_path = download_url
+        .strip_prefix("https://cache.example.org")
+        .unwrap_or_else(|| panic!("strip prefix"));
+
+    // 5. Download archive WITHOUT `Authorization` / `Terrane-Proof`, testing HEAD,
+    //    HTTP `Range` (206 Partial Content), invalid `Range` (416), and full GET!
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::HEAD)
+                .uri(download_path)
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("head dl: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri(download_path)
+                .header(header::RANGE, "bytes=8-16")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("range dl: {e}"));
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok()),
+        Some(format!("bytes 8-16/{}", expected_archive.len()).as_str())
+    );
+    let partial = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("collect: {e}"))
+        .to_bytes();
+    assert_eq!(partial.as_ref(), &expected_archive[8..=16]);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri(download_path)
+                .header(header::RANGE, "bytes=9999-")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("range 416 dl: {e}"));
+    assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri(download_path)
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("full dl: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let full = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("collect: {e}"))
+        .to_bytes();
+    assert_eq!(full.as_ref(), expected_archive.as_slice());
 }

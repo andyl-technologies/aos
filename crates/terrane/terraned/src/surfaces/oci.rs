@@ -1,37 +1,97 @@
 //! Zero-hydration OCI Distribution Spec v1.1 HTTP surface adapter for `terraned`.
 //!
-//! Handles `/v2/`, tag listings, referrers, monolithic and chunked blob
-//! uploads, cross-repository mounts, streaming blob fetches/deletes, and
-//! manifest operations directly against the unified `ns = "oci"` catalog with
-//! zero in-RAM blob maps and zero full-state cloning.
+//! Handles `/v2/`, paginated tag listings (`Link` header), referrers with
+//! `?artifactType=` filtering, monolithic and chunked streaming blob uploads
+//! with `Content-Range` validation, repo-scoped blobs and authorized
+//! cross-repository mounts, ranged (`206 Partial Content`) blob fetches,
+//! `WWW-Authenticate` challenges, and manifest operations directly against the
+//! unified `ns = "oci"` catalog with zero in-RAM blob maps and zero full-state
+//! cloning.
+
+use std::io::Read as _;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};
 use serde_json::json;
+use sha2::{Digest as Sha2Digest, Sha256};
 use terrane_authz::Verb;
 use terrane_catalog::{EntryKind, GENESIS_HASH, WalEntry};
-use terrane_core::ident::hex_encode;
+use terrane_core::base::Digest;
+use terrane_core::ident::{FILE_DOMAIN, hex_encode};
 use terrane_format::domain::Domain;
 use terrane_surfaces::oci::{
-    BlobMeta, DEFAULT_MEDIA_TYPE, ManifestMeta, OCI_NAMESPACE, OciError, OciKey, OciNames,
-    ReferrerMeta, blob_key, decode_blob_meta, decode_manifest_meta, decode_referrer_meta,
-    decode_tag_meta, encode_blob_meta, encode_manifest_meta, encode_referrer_meta, encode_tag_meta,
-    manifest_key, mk_oci_wal_entry, oci_blob_content_id, oci_manifest_content_id,
-    oci_referrer_content_id, oci_tag_content_id, parse_manifest_metadata, referrer_key,
-    referrer_prefix, tag_key, tag_prefix,
+    BlobMeta, DEFAULT_MEDIA_TYPE, DIGEST_PREFIX, ManifestMeta, OCI_NAMESPACE, OciError, OciKey,
+    OciNames, ReferrerMeta, blob_key, decode_blob_meta, decode_manifest_meta,
+    decode_referrer_meta_with_artifact_type, decode_repo_blob_key, decode_tag_meta,
+    encode_blob_meta, encode_manifest_meta, encode_referrer_meta_with_artifact_type,
+    encode_tag_meta, manifest_key, mk_oci_wal_entry, oci_manifest_content_id,
+    oci_referrer_content_id, oci_repo_blob_content_id, oci_tag_content_id, parse_manifest_metadata,
+    referrer_key, referrer_prefix, repo_blob_key, tag_key, tag_prefix,
 };
 
-use crate::service::TerranedService;
+use crate::service::{SurfaceKeyLookup, TerranedService};
 
 use super::auth::{
-    AuthCheckError, SurfaceAuthContext, check_auth, parse_query_params, set_header,
-    status_response, streaming_response,
+    AuthCheckError, ParsedHttpRange, SurfaceAuthContext, caller_can_read_oci_source_repo,
+    check_auth, derive_public_base_url, parse_http_range_header, parse_query_params,
+    percent_decode_bytes, set_header, status_response, streaming_response,
 };
-use super::staging::OciUploadSession;
+use super::staging::{OciUploadSession, StagedPayload};
 use super::{
-    MAX_UPLOAD_SESSIONS_PER_SURFACE, SurfaceExposurePolicy, SurfaceId, SurfaceWriter,
-    persistence_failure_response, record_auth_error_metric,
+    MAX_UPLOAD_SESSIONS_PER_SURFACE, StreamedUploadFile, SurfaceExposurePolicy, SurfaceId,
+    SurfaceWriter, persistence_failure_response, record_auth_error_metric,
 };
+
+/// Validates an optional OCI `PATCH` / `PUT` `Content-Range: <start>-<end>`
+/// header against the session's `current_offset` and incoming `chunk_len`.
+///
+/// Returns `true` if no `Content-Range` header is present or if the range
+/// strictly matches `start == current_offset` and `end - start + 1 == chunk_len`.
+fn validate_upload_content_range(headers: &HeaderMap, current_offset: u64, chunk_len: u64) -> bool {
+    let Some(raw_hdr) = headers.get(header::CONTENT_RANGE) else {
+        return true;
+    };
+    let Ok(raw) = raw_hdr.to_str() else {
+        return false;
+    };
+    let spec = raw.trim();
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return false;
+    };
+    if start_s.is_empty()
+        || end_s.is_empty()
+        || !start_s.bytes().all(|b| b.is_ascii_digit())
+        || !end_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let (Ok(start), Ok(end)) = (start_s.parse::<u64>(), end_s.parse::<u64>()) else {
+        return false;
+    };
+    if start > end || start != current_offset {
+        return false;
+    }
+    end.checked_sub(start)
+        .and_then(|d| d.checked_add(1))
+        .is_some_and(|expected_len| expected_len == chunk_len)
+}
+
+async fn next_oci_attested_at(
+    service: &TerranedService,
+    domain: &Domain,
+    policy: &SurfaceExposurePolicy,
+    key: &[u8],
+    now: u64,
+) -> u64 {
+    match service
+        .lookup_surface_record_with_tombstone(domain, policy, OCI_NAMESPACE, key, now)
+        .await
+    {
+        SurfaceKeyLookup::Live(rec, _) => now.max(rec.val.attested_at.saturating_add(1)),
+        SurfaceKeyLookup::Tombstone { attested_at } => now.max(attested_at.saturating_add(1)),
+        SurfaceKeyLookup::Absent => now,
+    }
+}
 
 async fn lookup_live_blob_meta(
     service: &TerranedService,
@@ -44,6 +104,28 @@ async fn lookup_live_blob_meta(
         .lookup_surface_record(domain, policy, OCI_NAMESPACE, &blob_key(hash_hex), now)
         .await?;
     decode_blob_meta(&rec.val.metadata)
+}
+
+/// Looks up a blob that is BOTH live in `b/<hash>` AND linked into `repo` via
+/// `l/<repo>:<hash>`, enforcing repository-scoped blob isolation.
+async fn lookup_live_repo_blob_meta(
+    service: &TerranedService,
+    domain: &Domain,
+    policy: &SurfaceExposurePolicy,
+    repo: &[u8],
+    hash_hex: &[u8],
+    now: u64,
+) -> Option<BlobMeta> {
+    service
+        .lookup_surface_record(
+            domain,
+            policy,
+            OCI_NAMESPACE,
+            &repo_blob_key(repo, hash_hex),
+            now,
+        )
+        .await?;
+    lookup_live_blob_meta(service, domain, policy, hash_hex, now).await
 }
 
 async fn lookup_live_manifest_meta(
@@ -81,21 +163,53 @@ async fn lookup_live_tag(
 }
 
 fn manifest_prefix_for_repo(repo: &[u8]) -> Vec<u8> {
-    let rk = OciNames::repo_key(repo);
-    let mut out = Vec::with_capacity(2 + rk.len() + 1);
+    let mut out = Vec::with_capacity(2 + repo.len() + 1);
     out.extend_from_slice(b"m/");
-    out.extend_from_slice(&rk);
+    out.extend_from_slice(repo);
     out.push(b':');
     out
 }
 
-async fn is_blob_referenced(
+async fn is_blob_referenced_in_repo(
     service: &TerranedService,
     domain: &Domain,
     policy: &SurfaceExposurePolicy,
+    repo: &[u8],
     hash_hex: &[u8],
     now: u64,
 ) -> bool {
+    let manifests = service
+        .scan_surface_records(
+            domain,
+            policy,
+            OCI_NAMESPACE,
+            &manifest_prefix_for_repo(repo),
+            now,
+        )
+        .await;
+    manifests.into_iter().any(|(rec, _)| {
+        decode_manifest_meta(&rec.val.metadata)
+            .is_some_and(|m| m.blob_refs.iter().any(|h| h.as_slice() == hash_hex))
+    })
+}
+
+async fn is_blob_referenced_outside_repo(
+    service: &TerranedService,
+    domain: &Domain,
+    policy: &SurfaceExposurePolicy,
+    excluded_repo: &[u8],
+    hash_hex: &[u8],
+    now: u64,
+) -> bool {
+    let links = service
+        .scan_surface_records(domain, policy, OCI_NAMESPACE, b"l/", now)
+        .await;
+    if links.into_iter().any(|(rec, _)| {
+        decode_repo_blob_key(&rec.rkey.key)
+            .is_some_and(|(r, h)| h.as_slice() == hash_hex && r.as_slice() != excluded_repo)
+    }) {
+        return true;
+    }
     let manifests = service
         .scan_surface_records(domain, policy, OCI_NAMESPACE, b"m/", now)
         .await;
@@ -143,24 +257,57 @@ async fn is_manifest_referenced_by_tag(
         .any(|(rec, _)| decode_tag_meta(&rec.val.metadata).is_some_and(|d| d.as_slice() == digest))
 }
 
-async fn commit_oci_blob(
+/// Computes both `sha256:<64-hex>` and `oci_blob_content_id` (`file_id`) in a
+/// single bounded-RAM streaming pass over a staged payload.
+fn hash_oci_payload_streaming(payload: &StagedPayload) -> std::io::Result<(Vec<u8>, Digest)> {
+    let mut sha = Sha256::new();
+    let mut b3 = blake3::Hasher::new();
+    b3.update(FILE_DOMAIN.as_bytes());
+    b3.update(&[0x00]);
+    match payload {
+        StagedPayload::Memory(bytes) => {
+            sha.update(bytes);
+            b3.update(bytes);
+        }
+        StagedPayload::File { path, .. } => {
+            let mut file = std::fs::File::open(path)?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = file.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                sha.update(&buf[..n]);
+                b3.update(&buf[..n]);
+            }
+        }
+    }
+    let sha_hex = hex_encode(&sha.finalize());
+    let mut digest_bytes = Vec::with_capacity(DIGEST_PREFIX.len() + sha_hex.len());
+    digest_bytes.extend_from_slice(DIGEST_PREFIX);
+    digest_bytes.extend_from_slice(sha_hex.as_bytes());
+    Ok((digest_bytes, Digest::new(*b3.finalize().as_bytes())))
+}
+
+async fn commit_oci_blob_payload(
     service: &TerranedService,
-    domain: &Domain,
+    policy: &SurfaceExposurePolicy,
     repo: &str,
     digest_str: &str,
-    blob_bytes: Vec<u8>,
+    payload: StagedPayload,
     now: u64,
 ) -> Response<Body> {
+    let domain = &policy.domain;
     let Some(hash_hex) = OciNames::parse_digest(digest_str.as_bytes()) else {
         return oci_error_from_domain(OciError::DigestInvalid);
     };
-    let computed_bytes = blob_bytes.clone();
-    let expected = digest_str.as_bytes().to_vec();
-    let digest_ok =
-        tokio::task::spawn_blocking(move || OciNames::digest_of(&computed_bytes) == expected)
-            .await
-            .unwrap_or(false);
-    if !digest_ok {
+    let hash_payload = payload.clone();
+    let Ok(Ok((computed_digest, content_id))) =
+        tokio::task::spawn_blocking(move || hash_oci_payload_streaming(&hash_payload)).await
+    else {
+        return persistence_failure_response(SurfaceId::Oci, domain);
+    };
+    if computed_digest.as_slice() != digest_str.as_bytes() {
         return oci_error_from_domain(OciError::DigestInvalid);
     }
 
@@ -170,11 +317,11 @@ async fn commit_oci_blob(
     else {
         return persistence_failure_response(SurfaceId::Oci, domain);
     };
+    let Ok(reader) = payload.open_async_reader().await else {
+        return persistence_failure_response(SurfaceId::Oci, domain);
+    };
     let mut pack_writer = service.open_surface_pack_writer(domain, writer.clone());
-    let Ok((cref, total_size)) = pack_writer
-        .write_content_stream(std::io::Cursor::new(&blob_bytes))
-        .await
-    else {
+    let Ok((cref, total_size)) = pack_writer.write_content_stream(reader).await else {
         return persistence_failure_response(SurfaceId::Oci, domain);
     };
     let Some(meta) = encode_blob_meta(&BlobMeta {
@@ -183,17 +330,26 @@ async fn commit_oci_blob(
     }) else {
         return persistence_failure_response(SurfaceId::Oci, domain);
     };
-    let entry = mk_oci_wal_entry(
-        &blob_key(&hash_hex),
-        oci_blob_content_id(&blob_bytes),
-        meta,
-        now,
-    );
+
+    let bkey = blob_key(&hash_hex);
+    let rkey = repo_blob_key(repo.as_bytes(), &hash_hex);
+    let blob_at = next_oci_attested_at(service, domain, policy, &bkey, now).await;
+    let repo_at = next_oci_attested_at(service, domain, policy, &rkey, now).await;
+    let entries = vec![
+        mk_oci_wal_entry(&bkey, content_id, meta, blob_at),
+        mk_oci_wal_entry(
+            &rkey,
+            oci_repo_blob_content_id(repo.as_bytes(), &hash_hex),
+            Vec::new(),
+            repo_at,
+        ),
+    ];
+
     let Ok(uploaded_packs) = pack_writer.finish_with_indexes().await else {
         return persistence_failure_response(SurfaceId::Oci, domain);
     };
     if service
-        .publish_surface_delta(domain, &bundle, &writer, vec![entry], uploaded_packs, now)
+        .publish_surface_delta(domain, &bundle, &writer, entries, uploaded_packs, now)
         .await
         .is_err()
     {
@@ -226,6 +382,7 @@ pub(super) async fn handle_oci(
     raw_query: &str,
     headers: &HeaderMap,
     body: &[u8],
+    streamed_body: Option<StreamedUploadFile>,
     precomputed_body_hash: Option<[u8; 32]>,
     now: u64,
     nonce: [u8; 16],
@@ -237,17 +394,18 @@ pub(super) async fn handle_oci(
         _ => Verb::Read,
     };
 
-    let (active_recalls, max_pack, oci_age) = {
+    let (active_recalls, oci_age) = {
         let state = service.inner.state.read().await;
         (
             state.active_recalls_for(&policy.domain, &service.inner.config),
-            state.surfaces.max_pack,
             state.surfaces.effective_staging_age(SurfaceId::Oci),
         )
     };
+    let upload_limit = service.effective_surface_upload_limit();
 
     let auth = SurfaceAuthContext {
         issuers: &service.inner.config.issuers,
+        bearer_tokens: &service.inner.config.surface_bearer_tokens,
         replay: &service.inner.replay,
         active_recalls: &active_recalls,
         now,
@@ -273,11 +431,27 @@ pub(super) async fn handle_oci(
             return oci_error_response(StatusCode::NOT_FOUND, "NAME_UNKNOWN", "not found");
         }
         return match err {
-            AuthCheckError::Unauthenticated | AuthCheckError::ReplayRejected => oci_error_response(
-                StatusCode::UNAUTHORIZED,
-                "UNAUTHORIZED",
-                "authentication required",
-            ),
+            AuthCheckError::Unauthenticated | AuthCheckError::ReplayRejected => {
+                let mut resp = oci_error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "UNAUTHORIZED",
+                    "authentication required",
+                );
+                let realm = match derive_public_base_url(
+                    service.inner.config.public_url.as_deref(),
+                    service.inner.config.tls_enabled,
+                    headers,
+                ) {
+                    Some(base) => format!("{base}/v2/token"),
+                    None => "/v2/token".to_owned(),
+                };
+                set_header(
+                    &mut resp,
+                    header::WWW_AUTHENTICATE,
+                    &format!("Bearer realm=\"{realm}\",service=\"terrane\""),
+                );
+                resp
+            }
             AuthCheckError::Forbidden => oci_error_response(
                 StatusCode::FORBIDDEN,
                 "DENIED",
@@ -324,9 +498,9 @@ pub(super) async fn handle_oci(
         return handle_oci_tags_list(service, policy, method, repo, raw_query, now).await;
     }
 
-    // Referrers API: GET /v2/<repo>/referrers/<digest>
+    // Referrers API: GET /v2/<repo>/referrers/<digest>[?artifactType=]
     if let Some((repo, digest)) = rest.rsplit_once("/referrers/") {
-        return handle_oci_referrers(service, policy, method, repo, digest, now).await;
+        return handle_oci_referrers(service, policy, method, repo, digest, raw_query, now).await;
     }
 
     // Blob upload initiation: POST /v2/<repo>/blobs/uploads/ (or /blobs/uploads)
@@ -335,7 +509,18 @@ pub(super) async fn handle_oci(
         .or_else(|| rest.strip_suffix("/blobs/uploads"))
     {
         return handle_oci_blob_upload_start(
-            service, policy, method, repo, raw_query, body, now, nonce, oci_age,
+            service,
+            policy,
+            method,
+            repo,
+            raw_query,
+            headers,
+            body,
+            streamed_body,
+            now,
+            nonce,
+            upload_limit,
+            oci_age,
         )
         .await;
     }
@@ -343,14 +528,25 @@ pub(super) async fn handle_oci(
     // Active upload session operations: PATCH / PUT / GET / DELETE /v2/<repo>/blobs/uploads/<uuid>
     if let Some((repo, uuid)) = rest.rsplit_once("/blobs/uploads/") {
         return handle_oci_blob_upload_session(
-            service, policy, method, repo, uuid, raw_query, body, now, max_pack, oci_age,
+            service,
+            policy,
+            method,
+            repo,
+            uuid,
+            raw_query,
+            headers,
+            body,
+            streamed_body,
+            now,
+            upload_limit,
+            oci_age,
         )
         .await;
     }
 
     // Blob access: GET | HEAD | DELETE /v2/<repo>/blobs/<digest>
     if let Some((repo, digest)) = rest.rsplit_once("/blobs/") {
-        return handle_oci_blob(service, policy, method, repo, digest, now).await;
+        return handle_oci_blob(service, policy, method, repo, digest, headers, now).await;
     }
 
     // Manifest operations: GET | HEAD | PUT | DELETE /v2/<repo>/manifests/<ref>
@@ -414,15 +610,25 @@ async fn handle_oci_tags_list(
     if let Some(last) = params.get("last") {
         tags.retain(|t| t.as_str() > last.as_str());
     }
+    let mut next_link: Option<String> = None;
     if let Some(n_raw) = params.get("n")
         && let Ok(n) = n_raw.parse::<usize>()
     {
+        let has_more = tags.len() > n;
         tags.truncate(n);
+        if has_more && let Some(last_tag) = tags.last() {
+            next_link = Some(format!(
+                "</v2/{repo}/tags/list?n={n}&last={last_tag}>; rel=\"next\""
+            ));
+        }
     }
     let payload = json!({ "name": repo, "tags": tags });
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let mut resp = status_response(StatusCode::OK, "application/json", bytes);
     add_oci_api_version(&mut resp);
+    if let Some(link) = next_link {
+        set_header(&mut resp, header::LINK, &link);
+    }
     resp
 }
 
@@ -432,6 +638,7 @@ async fn handle_oci_referrers(
     method: &Method,
     repo: &str,
     subject: &str,
+    raw_query: &str,
     now: u64,
 ) -> Response<Body> {
     if *method != Method::GET {
@@ -447,6 +654,11 @@ async fn handle_oci_referrers(
     if OciNames::parse_digest(subject.as_bytes()).is_none() {
         return oci_error_from_domain(OciError::DigestInvalid);
     }
+    let params = parse_query_params(raw_query);
+    let filter_artifact_type = params
+        .get("artifactType")
+        .map(|raw| percent_decode_bytes(raw));
+
     let scanned = service
         .scan_surface_records(
             &policy.domain,
@@ -464,10 +676,10 @@ async fn handle_oci_referrers(
                 subject: s,
                 referrer: ref_digest,
             }),
-            Some(rm),
+            Some((rm, artifact_type)),
         ) = (
             OciKey::decode(&rec.rkey.key),
-            decode_referrer_meta(&rec.val.metadata),
+            decode_referrer_meta_with_artifact_type(&rec.val.metadata),
         ) && r == repo.as_bytes()
             && s == subject.as_bytes()
             && lookup_live_manifest_meta(
@@ -481,11 +693,25 @@ async fn handle_oci_referrers(
             .await
             .is_some()
         {
-            descriptors.push(json!({
+            if let Some(ref wanted) = filter_artifact_type
+                && artifact_type.as_deref() != Some(wanted.as_slice())
+            {
+                continue;
+            }
+            let mut desc = json!({
                 "mediaType": String::from_utf8_lossy(&rm.media_type),
                 "digest": String::from_utf8_lossy(&ref_digest),
                 "size": rm.size,
-            }));
+            });
+            if let Some(at) = artifact_type
+                && let Some(obj) = desc.as_object_mut()
+            {
+                obj.insert(
+                    "artifactType".to_owned(),
+                    json!(String::from_utf8_lossy(&at)),
+                );
+            }
+            descriptors.push(desc);
         }
     }
     let payload = json!({
@@ -500,6 +726,13 @@ async fn handle_oci_referrers(
         bytes,
     );
     add_oci_api_version(&mut http_resp);
+    if filter_artifact_type.is_some() {
+        set_header(
+            &mut http_resp,
+            HeaderName::from_static("oci-filters-applied"),
+            "artifactType",
+        );
+    }
     http_resp
 }
 
@@ -510,9 +743,12 @@ async fn handle_oci_blob_upload_start(
     method: &Method,
     repo: &str,
     raw_query: &str,
+    headers: &HeaderMap,
     body: &[u8],
+    streamed_body: Option<StreamedUploadFile>,
     now: u64,
     nonce: [u8; 16],
+    upload_limit: u64,
     oci_age: u64,
 ) -> Response<Body> {
     if *method != Method::POST {
@@ -537,10 +773,54 @@ async fn handle_oci_blob_upload_start(
         let Some(hash_hex) = OciNames::parse_digest(mount_digest.as_bytes()) else {
             return oci_error_from_domain(OciError::DigestInvalid);
         };
-        if lookup_live_blob_meta(service, &policy.domain, policy, &hash_hex, now)
+        let can_read_source = caller_can_read_oci_source_repo(
+            policy,
+            headers,
+            &service.inner.config.surface_bearer_tokens,
+            now,
+            from_repo,
+        );
+        if can_read_source
+            && lookup_live_repo_blob_meta(
+                service,
+                &policy.domain,
+                policy,
+                from_repo.as_bytes(),
+                &hash_hex,
+                now,
+            )
             .await
             .is_some()
         {
+            let Ok((bundle, writer)) = service
+                .resolve_surface_writer(SurfaceId::Oci, &policy.domain, now)
+                .await
+            else {
+                return persistence_failure_response(SurfaceId::Oci, &policy.domain);
+            };
+            let dest_link_key = repo_blob_key(repo.as_bytes(), &hash_hex);
+            let link_at =
+                next_oci_attested_at(service, &policy.domain, policy, &dest_link_key, now).await;
+            let entry = mk_oci_wal_entry(
+                &dest_link_key,
+                oci_repo_blob_content_id(repo.as_bytes(), &hash_hex),
+                Vec::new(),
+                link_at,
+            );
+            if service
+                .publish_surface_delta(
+                    &policy.domain,
+                    &bundle,
+                    &writer,
+                    vec![entry],
+                    Vec::new(),
+                    now,
+                )
+                .await
+                .is_err()
+            {
+                return persistence_failure_response(SurfaceId::Oci, &policy.domain);
+            }
             let mut r = status_response(StatusCode::CREATED, "application/json", Vec::new());
             add_oci_api_version(&mut r);
             set_header(
@@ -560,7 +840,24 @@ async fn handle_oci_blob_upload_start(
 
     // Monolithic upload: POST /v2/<repo>/blobs/uploads/?digest=<digest>
     if let Some(digest) = params.get("digest") {
-        return commit_oci_blob(service, &policy.domain, repo, digest, body.to_vec(), now).await;
+        let len = streamed_body
+            .as_ref()
+            .map_or(body.len() as u64, |sf| sf.len);
+        if len > upload_limit {
+            return oci_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "SIZE_INVALID",
+                "upload exceeds maximum allowed size",
+            );
+        }
+        let payload = match streamed_body {
+            Some(ref sf) => StagedPayload::File {
+                path: sf.file.path().to_path_buf(),
+                len: usize::try_from(sf.len).unwrap_or(usize::MAX),
+            },
+            None => StagedPayload::Memory(body.to_vec()),
+        };
+        return commit_oci_blob_payload(service, policy, repo, digest, payload, now).await;
     }
 
     start_oci_upload_session(service, repo, now, nonce, oci_age).await
@@ -603,6 +900,27 @@ async fn start_oci_upload_session(
     r
 }
 
+fn range_not_satisfiable_upload_response(
+    repo: &str,
+    uuid: &str,
+    current_offset: usize,
+) -> Response<Body> {
+    let range = format_upload_range(current_offset);
+    let mut r = oci_error_response(
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        "RANGE_INVALID",
+        "upload Content-Range does not match current offset or body length",
+    );
+    set_header(
+        &mut r,
+        header::LOCATION,
+        &format!("/v2/{repo}/blobs/uploads/{uuid}"),
+    );
+    set_header(&mut r, HeaderName::from_static("docker-upload-uuid"), uuid);
+    set_header(&mut r, header::RANGE, &range);
+    r
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_oci_blob_upload_session(
     service: &TerranedService,
@@ -611,9 +929,11 @@ async fn handle_oci_blob_upload_session(
     repo: &str,
     uuid: &str,
     raw_query: &str,
+    headers: &HeaderMap,
     body: &[u8],
+    streamed_body: Option<StreamedUploadFile>,
     now: u64,
-    max_pack: usize,
+    upload_limit: u64,
     oci_age: u64,
 ) -> Response<Body> {
     if !OciNames::valid_repo(repo.as_bytes()) {
@@ -646,9 +966,13 @@ async fn handle_oci_blob_upload_session(
             r
         }
         Method::PATCH => {
+            let chunk_len = streamed_body
+                .as_ref()
+                .map_or(body.len() as u64, |sf| sf.len);
             let mut staging = service.inner.staging.lock().await;
             staging.prune_expired(now, |_| oci_age);
             staging.ensure_oci_session_loaded(uuid);
+            let spill = staging.spill_path("oci", uuid.as_bytes());
             let Some(session) = staging.oci_uploads.get_mut(uuid) else {
                 return oci_error_response(
                     StatusCode::NOT_FOUND,
@@ -663,14 +987,25 @@ async fn handle_oci_blob_upload_session(
                     "upload session repo mismatch",
                 );
             }
-            if session.payload.len().saturating_add(body.len()) > max_pack {
+            let current_offset = session.payload.len();
+            if !validate_upload_content_range(headers, current_offset as u64, chunk_len) {
+                return range_not_satisfiable_upload_response(repo, uuid, current_offset);
+            }
+            if (current_offset as u64).saturating_add(chunk_len) > upload_limit {
                 return oci_error_response(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "SIZE_INVALID",
                     "upload exceeds maximum allowed size",
                 );
             }
-            if session.payload.append(body).is_err() {
+            let append_res = match streamed_body {
+                Some(ref sf) => session
+                    .payload
+                    .append_from_file(sf.file.path(), spill)
+                    .map(|_| ()),
+                None => session.payload.append(body),
+            };
+            if append_res.is_err() {
                 return persistence_failure_response(SurfaceId::Oci, &policy.domain);
             }
             let range = format_upload_range(session.payload.len());
@@ -694,11 +1029,15 @@ async fn handle_oci_blob_upload_session(
                     "missing required digest query parameter",
                 );
             };
-            let combined = {
+            let chunk_len = streamed_body
+                .as_ref()
+                .map_or(body.len() as u64, |sf| sf.len);
+            let payload_to_commit = {
                 let mut staging = service.inner.staging.lock().await;
                 staging.prune_expired(now, |_| oci_age);
                 staging.ensure_oci_session_loaded(uuid);
-                let Some(session) = staging.oci_uploads.get(uuid) else {
+                let spill = staging.spill_path("oci", uuid.as_bytes());
+                let Some(session) = staging.oci_uploads.get_mut(uuid) else {
                     return oci_error_response(
                         StatusCode::NOT_FOUND,
                         "BLOB_UPLOAD_UNKNOWN",
@@ -712,21 +1051,35 @@ async fn handle_oci_blob_upload_session(
                         "upload session repo mismatch",
                     );
                 }
-                if session.payload.len().saturating_add(body.len()) > max_pack {
+                let current_offset = session.payload.len();
+                if !validate_upload_content_range(headers, current_offset as u64, chunk_len) {
+                    return range_not_satisfiable_upload_response(repo, uuid, current_offset);
+                }
+                if (current_offset as u64).saturating_add(chunk_len) > upload_limit {
                     return oci_error_response(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "SIZE_INVALID",
                         "upload exceeds maximum allowed size",
                     );
                 }
-                let Ok(mut buf) = session.payload.read_all() else {
-                    return persistence_failure_response(SurfaceId::Oci, &policy.domain);
-                };
-                buf.extend_from_slice(body);
-                buf
+                if chunk_len > 0 {
+                    let append_res = match streamed_body {
+                        Some(ref sf) => session
+                            .payload
+                            .append_from_file(sf.file.path(), spill)
+                            .map(|_| ()),
+                        None => session.payload.append(body),
+                    };
+                    if append_res.is_err() {
+                        return persistence_failure_response(SurfaceId::Oci, &policy.domain);
+                    }
+                }
+                session.payload.clone()
             };
 
-            let resp = commit_oci_blob(service, &policy.domain, repo, digest, combined, now).await;
+            let resp =
+                commit_oci_blob_payload(service, policy, repo, digest, payload_to_commit, now)
+                    .await;
             if resp.status() == StatusCode::CREATED {
                 let mut staging = service.inner.staging.lock().await;
                 if let Some(removed) = staging.oci_uploads.remove(uuid) {
@@ -773,6 +1126,7 @@ async fn handle_oci_blob(
     method: &Method,
     repo: &str,
     digest: &str,
+    headers: &HeaderMap,
     now: u64,
 ) -> Response<Body> {
     if !OciNames::valid_repo(repo.as_bytes()) {
@@ -784,14 +1138,22 @@ async fn handle_oci_blob(
 
     match *method {
         Method::HEAD => {
-            let Some(meta) =
-                lookup_live_blob_meta(service, &policy.domain, policy, &hash_hex, now).await
+            let Some(meta) = lookup_live_repo_blob_meta(
+                service,
+                &policy.domain,
+                policy,
+                repo.as_bytes(),
+                &hash_hex,
+                now,
+            )
+            .await
             else {
                 return oci_error_from_domain(OciError::BlobUnknown);
             };
             let mut r = status_response(StatusCode::OK, "application/octet-stream", Vec::new());
             add_oci_api_version(&mut r);
             set_header(&mut r, header::CONTENT_LENGTH, &meta.size.to_string());
+            set_header(&mut r, header::ACCEPT_RANGES, "bytes");
             set_header(
                 &mut r,
                 HeaderName::from_static("docker-content-digest"),
@@ -800,39 +1162,117 @@ async fn handle_oci_blob(
             r
         }
         Method::GET => {
-            let Some(meta) =
-                lookup_live_blob_meta(service, &policy.domain, policy, &hash_hex, now).await
+            let Some(meta) = lookup_live_repo_blob_meta(
+                service,
+                &policy.domain,
+                policy,
+                repo.as_bytes(),
+                &hash_hex,
+                now,
+            )
+            .await
             else {
                 return oci_error_from_domain(OciError::BlobUnknown);
             };
-            let Ok(Some((total_len, stream))) = service
-                .read_content_stream_on_demand(&policy.domain, &meta.content_ref)
-                .await
-            else {
-                return oci_error_from_domain(OciError::BlobUnknown);
-            };
-            let mut r = streaming_response(
-                StatusCode::OK,
-                "application/octet-stream",
-                total_len,
-                Body::from_stream(stream),
-            );
-            add_oci_api_version(&mut r);
-            set_header(
-                &mut r,
-                HeaderName::from_static("docker-content-digest"),
-                digest,
-            );
-            r
+            match parse_http_range_header(headers, meta.size) {
+                ParsedHttpRange::Unsatisfiable => {
+                    let mut r = oci_error_response(
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        "RANGE_INVALID",
+                        "requested byte range is not satisfiable",
+                    );
+                    set_header(&mut r, header::ACCEPT_RANGES, "bytes");
+                    set_header(
+                        &mut r,
+                        header::CONTENT_RANGE,
+                        &format!("bytes */{}", meta.size),
+                    );
+                    r
+                }
+                ParsedHttpRange::Single {
+                    start,
+                    end_inclusive,
+                } => {
+                    let Ok(Some((total_len, stream))) = service
+                        .read_content_range_stream_on_demand(
+                            &policy.domain,
+                            &meta.content_ref,
+                            start,
+                            end_inclusive,
+                        )
+                        .await
+                    else {
+                        return oci_error_from_domain(OciError::BlobUnknown);
+                    };
+                    let slice_len = end_inclusive.saturating_sub(start).saturating_add(1);
+                    let mut r = streaming_response(
+                        StatusCode::PARTIAL_CONTENT,
+                        "application/octet-stream",
+                        slice_len,
+                        Body::from_stream(stream),
+                    );
+                    add_oci_api_version(&mut r);
+                    set_header(&mut r, header::ACCEPT_RANGES, "bytes");
+                    set_header(
+                        &mut r,
+                        header::CONTENT_RANGE,
+                        &format!("bytes {start}-{end_inclusive}/{total_len}"),
+                    );
+                    set_header(
+                        &mut r,
+                        HeaderName::from_static("docker-content-digest"),
+                        digest,
+                    );
+                    r
+                }
+                ParsedHttpRange::None => {
+                    let Ok(Some((total_len, stream))) = service
+                        .read_content_stream_on_demand(&policy.domain, &meta.content_ref)
+                        .await
+                    else {
+                        return oci_error_from_domain(OciError::BlobUnknown);
+                    };
+                    let mut r = streaming_response(
+                        StatusCode::OK,
+                        "application/octet-stream",
+                        total_len,
+                        Body::from_stream(stream),
+                    );
+                    add_oci_api_version(&mut r);
+                    set_header(&mut r, header::ACCEPT_RANGES, "bytes");
+                    set_header(
+                        &mut r,
+                        HeaderName::from_static("docker-content-digest"),
+                        digest,
+                    );
+                    r
+                }
+            }
         }
         Method::DELETE => {
-            if lookup_live_blob_meta(service, &policy.domain, policy, &hash_hex, now)
-                .await
-                .is_none()
+            if lookup_live_repo_blob_meta(
+                service,
+                &policy.domain,
+                policy,
+                repo.as_bytes(),
+                &hash_hex,
+                now,
+            )
+            .await
+            .is_none()
             {
                 return oci_error_from_domain(OciError::BlobUnknown);
             }
-            if is_blob_referenced(service, &policy.domain, policy, &hash_hex, now).await {
+            if is_blob_referenced_in_repo(
+                service,
+                &policy.domain,
+                policy,
+                repo.as_bytes(),
+                &hash_hex,
+                now,
+            )
+            .await
+            {
                 return oci_error_from_domain(OciError::Denied);
             }
             let Ok((bundle, writer)) = service
@@ -841,23 +1281,40 @@ async fn handle_oci_blob(
             else {
                 return persistence_failure_response(SurfaceId::Oci, &policy.domain);
             };
-            let tomb = WalEntry {
+            let rkey = repo_blob_key(repo.as_bytes(), &hash_hex);
+            let rkey_at = next_oci_attested_at(service, &policy.domain, policy, &rkey, now).await;
+            let mut entries = vec![WalEntry {
                 ns: OCI_NAMESPACE.to_vec(),
-                key: blob_key(&hash_hex),
+                key: rkey,
                 content_id: GENESIS_HASH,
                 metadata: Vec::new(),
-                attested_at: now,
+                attested_at: rkey_at,
                 kind: EntryKind::Tombstone,
-            };
+            }];
+            if !is_blob_referenced_outside_repo(
+                service,
+                &policy.domain,
+                policy,
+                repo.as_bytes(),
+                &hash_hex,
+                now,
+            )
+            .await
+            {
+                let bkey = blob_key(&hash_hex);
+                let bkey_at =
+                    next_oci_attested_at(service, &policy.domain, policy, &bkey, now).await;
+                entries.push(WalEntry {
+                    ns: OCI_NAMESPACE.to_vec(),
+                    key: bkey,
+                    content_id: GENESIS_HASH,
+                    metadata: Vec::new(),
+                    attested_at: bkey_at,
+                    kind: EntryKind::Tombstone,
+                });
+            }
             if service
-                .publish_surface_delta(
-                    &policy.domain,
-                    &bundle,
-                    &writer,
-                    vec![tomb],
-                    Vec::new(),
-                    now,
-                )
+                .publish_surface_delta(&policy.domain, &bundle, &writer, entries, Vec::new(), now)
                 .await
                 .is_err()
             {
@@ -994,15 +1451,22 @@ async fn handle_oci_manifest(
                 }
             }
 
-            // Validate every referenced blob digest exists in the live catalog.
+            // Validate every referenced blob digest exists in THIS repository.
             let mut blob_hashes = Vec::with_capacity(parsed.refs.len());
             for ref_d in &parsed.refs {
                 let Some(h) = OciNames::parse_digest(ref_d) else {
                     return oci_error_from_domain(OciError::ManifestBlobUnknown);
                 };
-                if lookup_live_blob_meta(service, &policy.domain, policy, &h, now)
-                    .await
-                    .is_none()
+                if lookup_live_repo_blob_meta(
+                    service,
+                    &policy.domain,
+                    policy,
+                    repo.as_bytes(),
+                    &h,
+                    now,
+                )
+                .await
+                .is_none()
                 {
                     return oci_error_from_domain(OciError::ManifestBlobUnknown);
                 }
@@ -1072,24 +1536,8 @@ async fn handle_oci_manifest(
             };
 
             let manifest_k = manifest_key(repo.as_bytes(), &computed_digest);
-            let manifest_attested_at = match service
-                .lookup_surface_record_with_tombstone(
-                    &policy.domain,
-                    policy,
-                    OCI_NAMESPACE,
-                    &manifest_k,
-                    now,
-                )
-                .await
-            {
-                crate::service::SurfaceKeyLookup::Live(rec, _) => {
-                    now.max(rec.val.attested_at.saturating_add(1))
-                }
-                crate::service::SurfaceKeyLookup::Tombstone { attested_at } => {
-                    now.max(attested_at.saturating_add(1))
-                }
-                crate::service::SurfaceKeyLookup::Absent => now,
-            };
+            let manifest_attested_at =
+                next_oci_attested_at(service, &policy.domain, policy, &manifest_k, now).await;
 
             let mut entries = vec![mk_oci_wal_entry(
                 &manifest_k,
@@ -1099,24 +1547,8 @@ async fn handle_oci_manifest(
             )];
             if !is_digest {
                 let tag_k = tag_key(repo.as_bytes(), reference.as_bytes());
-                let tag_attested_at = match service
-                    .lookup_surface_record_with_tombstone(
-                        &policy.domain,
-                        policy,
-                        OCI_NAMESPACE,
-                        &tag_k,
-                        now,
-                    )
-                    .await
-                {
-                    crate::service::SurfaceKeyLookup::Live(rec, _) => {
-                        now.max(rec.val.attested_at.saturating_add(1))
-                    }
-                    crate::service::SurfaceKeyLookup::Tombstone { attested_at } => {
-                        now.max(attested_at.saturating_add(1))
-                    }
-                    crate::service::SurfaceKeyLookup::Absent => now,
-                };
+                let tag_attested_at =
+                    next_oci_attested_at(service, &policy.domain, policy, &tag_k, now).await;
                 let tag_meta = encode_tag_meta(&computed_digest);
                 entries.push(mk_oci_wal_entry(
                     &tag_k,
@@ -1130,7 +1562,10 @@ async fn handle_oci_manifest(
                     size: total_size,
                     media_type,
                 };
-                let encoded_rmeta = encode_referrer_meta(&rmeta);
+                let encoded_rmeta = encode_referrer_meta_with_artifact_type(
+                    &rmeta,
+                    parsed.artifact_type.as_deref(),
+                );
                 entries.push(mk_oci_wal_entry(
                     &referrer_key(repo.as_bytes(), &subj, &computed_digest),
                     oci_referrer_content_id(&encoded_rmeta),
