@@ -301,6 +301,11 @@ struct DaemonState {
     draining_total: u64,
     /// Debounced last-access timestamp (60-second buckets) per digest for LRU telemetry.
     last_access: BTreeMap<Digest, u64>,
+    /// Adaptive filesystem non-data overhead watermark (e.g., ext4 `00..ff`
+    /// bucket directory blocks, extent trees, and `state/` lease journal)
+    /// learned reactively if kernel `prjquota` returns `EDQUOT` before the
+    /// logical ledger hits `limit_bytes`.
+    fs_overhead_bytes: u64,
 }
 
 /// Access-timestamp debounce granularity in seconds (one write per 60s bucket per digest).
@@ -312,6 +317,33 @@ const COVERED_STATE_FILE_NAME: &str = "covered";
 /// Maximum retry iterations in `reserve_with_eviction` when concurrent writers
 /// consume freshly evicted quota before a reservation is recorded.
 const MAX_RESERVE_RETRIES: usize = 8;
+
+/// Maximum emergency S3-FIFO eviction retries when a filesystem write hits
+/// kernel `EDQUOT` due to filesystem directory/extent/journal overhead.
+const MAX_EDQUOT_RETRIES: usize = 4;
+
+/// Minimum byte target evicted on a reactive kernel `EDQUOT` recovery pass.
+const MIN_EDQUOT_EVICT_BYTES: u64 = 1024 * 1024;
+
+/// Extra safety cushion added to `fs_overhead_bytes` after a kernel `EDQUOT`
+/// so subsequent writes and `state/leases.journal` appends always have free
+/// kernel project-quota headroom even if a new lease pins all resident files.
+const EDQUOT_OVERHEAD_CUSHION_BYTES: u64 = 1024 * 1024;
+
+/// Returns whether `err` represents a kernel project-quota exhaustion (`EDQUOT`).
+fn is_edquot_error(err: &CacheDaemonError) -> bool {
+    match err {
+        CacheDaemonError::Io { source, .. } => {
+            source.raw_os_error() == Some(rustix::io::Errno::DQUOT.raw_os_error())
+        }
+        CacheDaemonError::SealerRejected { code, message } => {
+            *code == IpcErrorCode::QuotaExceeded
+                || message.contains("Disk quota exceeded")
+                || message.contains("os error 122")
+        }
+        _ => false,
+    }
+}
 
 impl DaemonState {
     fn new(limit_bytes: u64) -> Self {
@@ -339,6 +371,7 @@ impl DaemonState {
             draining: BTreeMap::new(),
             draining_total: 0,
             last_access: BTreeMap::new(),
+            fs_overhead_bytes: 0,
         }
     }
 
@@ -1958,7 +1991,41 @@ impl HostCacheDaemon {
             }
         };
 
-        let sealed_res = self.sealer.seal(fd, expected_file_id, logical_len).await;
+        let mut sealed_res = Err(CacheDaemonError::QuotaExceeded {
+            needed: sealed_charge,
+        });
+        for attempt in 0..=MAX_EDQUOT_RETRIES {
+            let attempt_fd = fd.try_clone().map_err(|source| CacheDaemonError::Io {
+                operation: "clone source descriptor for seal",
+                source,
+            })?;
+            match self
+                .sealer
+                .seal(attempt_fd, expected_file_id, logical_len)
+                .await
+            {
+                Ok(outcome) => {
+                    sealed_res = Ok(outcome);
+                    break;
+                }
+                Err(err) if is_edquot_error(&err) && attempt < MAX_EDQUOT_RETRIES => {
+                    let evicted = self
+                        .evict_unpinned_for_edquot(sealed_charge.saturating_mul(16))
+                        .await?;
+                    if !evicted {
+                        sealed_res = Err(CacheDaemonError::QuotaExceeded {
+                            needed: sealed_charge,
+                        });
+                        break;
+                    }
+                }
+                Err(err) => {
+                    sealed_res = Err(err);
+                    break;
+                }
+            }
+        }
+        drop(fd);
         match sealed_res {
             Ok(outcome) => {
                 let charge = outcome
@@ -2246,15 +2313,38 @@ impl HostCacheDaemon {
 
         let res_id = self.reserve_with_eviction(charge).await?;
 
-        let chunk_store = Arc::clone(&self.chunk_store);
-        let body_for_disk = body.clone();
-        let write_res =
-            tokio::task::spawn_blocking(move || chunk_store.put_verified(kind, id, &body_for_disk))
-                .await
-                .map_err(|err| CacheDaemonError::Io {
-                    operation: "join chunk write task",
-                    source: std::io::Error::other(err.to_string()),
-                })?;
+        let mut write_res = Err(CacheDaemonError::QuotaExceeded { needed: charge });
+        for attempt in 0..=MAX_EDQUOT_RETRIES {
+            let chunk_store = Arc::clone(&self.chunk_store);
+            let body_for_disk = body.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                chunk_store.put_verified(kind, id, &body_for_disk)
+            })
+            .await
+            .map_err(|err| CacheDaemonError::Io {
+                operation: "join chunk write task",
+                source: std::io::Error::other(err.to_string()),
+            })?;
+            match res {
+                Ok(written_size) => {
+                    write_res = Ok(written_size);
+                    break;
+                }
+                Err(err) if is_edquot_error(&err) && attempt < MAX_EDQUOT_RETRIES => {
+                    let evicted = self
+                        .evict_unpinned_for_edquot(charge.saturating_mul(16))
+                        .await?;
+                    if !evicted {
+                        write_res = Err(CacheDaemonError::QuotaExceeded { needed: charge });
+                        break;
+                    }
+                }
+                Err(err) => {
+                    write_res = Err(err);
+                    break;
+                }
+            }
+        }
 
         match write_res {
             Ok(written_size) => {
@@ -2269,6 +2359,85 @@ impl HostCacheDaemon {
                 Err(err)
             }
         }
+    }
+
+    /// Runs reactive S3-FIFO eviction when a filesystem write hits kernel
+    /// `EDQUOT` (typically because ext4 directory/extent/journal blocks under
+    /// the same `project_id` push kernel `dqb_curspace` against `limit_bytes`
+    /// slightly ahead of the logical file-block ledger).
+    ///
+    /// Also raises `DaemonState::fs_overhead_bytes` so future calls to
+    /// [`Self::reserve_with_eviction`] evict proactively without repeatedly
+    /// hitting `EDQUOT`. Returns `Ok(true)` if at least one unpinned victim was
+    /// evicted, or `Ok(false)` when every resident entry is pinned.
+    async fn evict_unpinned_for_edquot(&self, min_bytes: u64) -> Result<bool, CacheDaemonError> {
+        let target = min_bytes
+            .max(MIN_EDQUOT_EVICT_BYTES)
+            .min(self.config.limit_bytes);
+        let now = self.clock.now_secs();
+
+        let victims_to_delete: Vec<(Digest, ResidentKind, u64)> = {
+            let mut st = self.lock_state()?;
+            let observed_overhead = self
+                .config
+                .limit_bytes
+                .saturating_sub(st.total_charge())
+                .saturating_add(EDQUOT_OVERHEAD_CUSHION_BYTES);
+            let max_overhead = self.config.limit_bytes / 2;
+            st.fs_overhead_bytes = st
+                .fs_overhead_bytes
+                .max(observed_overhead.min(max_overhead));
+
+            let effective_scan_limit = if self.config.scale_scan_limit_with_queue {
+                self.config
+                    .scan_limit
+                    .max(st.queues.len().saturating_mul(4).max(256))
+            } else {
+                self.config.scan_limit
+            };
+
+            let DaemonState {
+                queues,
+                lease_pin_counts,
+                lease_key_expiries,
+                handle_file_counts,
+                covered_chunk_counts,
+                ..
+            } = &mut *st;
+
+            let plan = queues.plan_preferring_in_place(
+                |k| {
+                    let lease_pinned = lease_pin_counts.get(k).copied().unwrap_or(0) > 0
+                        && lease_key_expiries
+                            .get(k)
+                            .is_some_and(|m| m.values().any(|&exp| now < exp));
+                    let handle_pinned = handle_file_counts.get(k).copied().unwrap_or(0) > 0;
+                    lease_pinned || handle_pinned
+                },
+                |k| covered_chunk_counts.get(k).copied().unwrap_or(0) > 0,
+                effective_scan_limit,
+                target,
+            );
+
+            if plan.victims.is_empty() {
+                return Ok(false);
+            }
+
+            let mut to_delete = Vec::with_capacity(plan.victims.len());
+            for victim in &plan.victims {
+                if let Some((kind, size)) = st.mark_entry_pending(&victim.key) {
+                    to_delete.push((victim.key, kind, size));
+                }
+            }
+            to_delete
+        };
+
+        if victims_to_delete.is_empty() {
+            return Ok(false);
+        }
+
+        self.execute_eviction_victims(victims_to_delete).await?;
+        Ok(true)
     }
 
     /// Reserves `amount` bytes, running bounded transactional S3-FIFO eviction
@@ -2294,10 +2463,15 @@ impl HostCacheDaemon {
             // Plan eviction & mark victims pending under the lock without holding lock across I/O.
             let victims_to_delete: Vec<(Digest, ResidentKind, u64)> = {
                 let mut st = self.lock_state()?;
+                let effective_limit = self
+                    .config
+                    .limit_bytes
+                    .saturating_sub(st.fs_overhead_bytes)
+                    .max(amount);
                 let need = st
                     .total_charge()
                     .saturating_add(amount)
-                    .saturating_sub(self.config.limit_bytes);
+                    .saturating_sub(effective_limit);
 
                 if need == 0 {
                     return Ok(st.add_reservation(amount));
@@ -2352,105 +2526,117 @@ impl HostCacheDaemon {
                 to_delete
             };
 
-            let mut covered_changed = false;
-            // Execute transactional two-phase delete for each victim outside the state mutex.
-            for (key, kind, size) in victims_to_delete {
-                match kind {
-                    ResidentKind::Chunk => {
-                        let store = Arc::clone(&self.chunk_store);
-                        let retire_res =
-                            tokio::task::spawn_blocking(move || store.retire_to_pending(key))
-                                .await
-                                .map_err(|err| CacheDaemonError::Io {
-                                    operation: "join chunk retire task",
-                                    source: std::io::Error::other(err.to_string()),
-                                })?;
-                        if let Err(err) = retire_res {
-                            tracing::warn!(%key, error = %err, "chunk retire_to_pending failed; restoring resident state");
-                            let mut st = self.lock_state()?;
-                            st.restore_pending_entry(key, size);
-                            continue;
-                        }
-
-                        let store = Arc::clone(&self.chunk_store);
-                        let unlink_res =
-                            tokio::task::spawn_blocking(move || store.unlink_pending(key))
-                                .await
-                                .map_err(|err| CacheDaemonError::Io {
-                                    operation: "join chunk unlink task",
-                                    source: std::io::Error::other(err.to_string()),
-                                })?;
-                        if let Err(err) = unlink_res {
-                            // File is in pending on disk; keep entry.pending = true so
-                            // ledger.pending retains its quota charge until recovery.
-                            tracing::warn!(%key, error = %err, "chunk unlink_pending failed; retaining pending charge");
-                            continue;
-                        }
-                    }
-                    ResidentKind::Sealed => {
-                        match self.sealer.rename_to_pending(key).await {
-                            Ok(())
-                            | Err(CacheDaemonError::SealerRejected {
-                                code: IpcErrorCode::NotFound,
-                                ..
-                            }) => {}
-                            Err(err) => {
-                                tracing::warn!(%key, error = %err, "sealer rename_to_pending failed; restoring resident state");
-                                let mut st = self.lock_state()?;
-                                st.restore_pending_entry(key, size);
-                                continue;
-                            }
-                        }
-
-                        match self.sealer.unlink_pending(key).await {
-                            Ok(())
-                            | Err(CacheDaemonError::SealerRejected {
-                                code: IpcErrorCode::NotFound,
-                                ..
-                            }) => {}
-                            Err(err) => {
-                                tracing::warn!(%key, error = %err, "sealer unlink_pending failed; retaining pending charge");
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                let mut st = self.lock_state()?;
-                if let Some(removed) = st.remove_entry(&key) {
-                    st.sealed_meta.remove(&key);
-                    if st.remove_covered_by(&key) {
-                        covered_changed = true;
-                    }
-                    // If an open handle appeared concurrently, shift its bytes into draining.
-                    if kind == ResidentKind::Sealed {
-                        let open_inodes: Vec<u64> = st
-                            .handles
-                            .values()
-                            .filter(|h| h.file_id == key)
-                            .map(|h| h.inode)
-                            .collect();
-                        for ino in open_inodes {
-                            st.insert_draining(ino, removed.size);
-                        }
-                    }
-                }
-            }
-
-            if covered_changed {
-                let covered_snapshot = self.lock_state()?.covered_by.clone();
-                self.persist_covered_map_async(covered_snapshot).await;
-            }
+            self.execute_eviction_victims(victims_to_delete).await?;
 
             // Final check and record reservation; retry if a concurrent writer
             // raced and consumed the freed room while we were deleting.
             let mut st = self.lock_state()?;
-            if st.total_charge().saturating_add(amount) <= self.config.limit_bytes {
+            let effective_limit = self
+                .config
+                .limit_bytes
+                .saturating_sub(st.fs_overhead_bytes)
+                .max(amount);
+            if st.total_charge().saturating_add(amount) <= effective_limit {
                 return Ok(st.add_reservation(amount));
             }
         }
 
         Err(CacheDaemonError::QuotaExceeded { needed: amount })
+    }
+
+    async fn execute_eviction_victims(
+        &self,
+        victims_to_delete: Vec<(Digest, ResidentKind, u64)>,
+    ) -> Result<(), CacheDaemonError> {
+        let mut covered_changed = false;
+        // Execute transactional two-phase delete for each victim outside the state mutex.
+        for (key, kind, size) in victims_to_delete {
+            match kind {
+                ResidentKind::Chunk => {
+                    let store = Arc::clone(&self.chunk_store);
+                    let retire_res =
+                        tokio::task::spawn_blocking(move || store.retire_to_pending(key))
+                            .await
+                            .map_err(|err| CacheDaemonError::Io {
+                                operation: "join chunk retire task",
+                                source: std::io::Error::other(err.to_string()),
+                            })?;
+                    if let Err(err) = retire_res {
+                        tracing::warn!(%key, error = %err, "chunk retire_to_pending failed; restoring resident state");
+                        let mut st = self.lock_state()?;
+                        st.restore_pending_entry(key, size);
+                        continue;
+                    }
+
+                    let store = Arc::clone(&self.chunk_store);
+                    let unlink_res = tokio::task::spawn_blocking(move || store.unlink_pending(key))
+                        .await
+                        .map_err(|err| CacheDaemonError::Io {
+                            operation: "join chunk unlink task",
+                            source: std::io::Error::other(err.to_string()),
+                        })?;
+                    if let Err(err) = unlink_res {
+                        // File is in pending on disk; keep entry.pending = true so
+                        // ledger.pending retains its quota charge until recovery.
+                        tracing::warn!(%key, error = %err, "chunk unlink_pending failed; retaining pending charge");
+                        continue;
+                    }
+                }
+                ResidentKind::Sealed => {
+                    match self.sealer.rename_to_pending(key).await {
+                        Ok(())
+                        | Err(CacheDaemonError::SealerRejected {
+                            code: IpcErrorCode::NotFound,
+                            ..
+                        }) => {}
+                        Err(err) => {
+                            tracing::warn!(%key, error = %err, "sealer rename_to_pending failed; restoring resident state");
+                            let mut st = self.lock_state()?;
+                            st.restore_pending_entry(key, size);
+                            continue;
+                        }
+                    }
+
+                    match self.sealer.unlink_pending(key).await {
+                        Ok(())
+                        | Err(CacheDaemonError::SealerRejected {
+                            code: IpcErrorCode::NotFound,
+                            ..
+                        }) => {}
+                        Err(err) => {
+                            tracing::warn!(%key, error = %err, "sealer unlink_pending failed; retaining pending charge");
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let mut st = self.lock_state()?;
+            if let Some(removed) = st.remove_entry(&key) {
+                st.sealed_meta.remove(&key);
+                if st.remove_covered_by(&key) {
+                    covered_changed = true;
+                }
+                // If an open handle appeared concurrently, shift its bytes into draining.
+                if kind == ResidentKind::Sealed {
+                    let open_inodes: Vec<u64> = st
+                        .handles
+                        .values()
+                        .filter(|h| h.file_id == key)
+                        .map(|h| h.inode)
+                        .collect();
+                    for ino in open_inodes {
+                        st.insert_draining(ino, removed.size);
+                    }
+                }
+            }
+        }
+
+        if covered_changed {
+            let covered_snapshot = self.lock_state()?.covered_by.clone();
+            self.persist_covered_map_async(covered_snapshot).await;
+        }
+        Ok(())
     }
 
     fn cancel_reservation(&self, res_id: u64) {
@@ -2464,13 +2650,33 @@ impl HostCacheDaemon {
         op: LeaseJournalOp,
         snapshot_if_compact: Vec<OwnedLease>,
     ) -> Result<(), CacheDaemonError> {
-        let store = Arc::clone(&self.lease_store);
-        tokio::task::spawn_blocking(move || store.append_op(&op, || snapshot_if_compact))
-            .await
-            .map_err(|err| CacheDaemonError::Io {
-                operation: "join lease journal persistence task",
-                source: std::io::Error::other(err.to_string()),
-            })?
+        for attempt in 0..=MAX_EDQUOT_RETRIES {
+            let store = Arc::clone(&self.lease_store);
+            let op_clone = op.clone();
+            let snap_clone = snapshot_if_compact.clone();
+            let res =
+                tokio::task::spawn_blocking(move || store.append_op(&op_clone, || snap_clone))
+                    .await
+                    .map_err(|err| CacheDaemonError::Io {
+                        operation: "join lease journal persistence task",
+                        source: std::io::Error::other(err.to_string()),
+                    })?;
+            match res {
+                Ok(()) => return Ok(()),
+                Err(err) if is_edquot_error(&err) && attempt < MAX_EDQUOT_RETRIES => {
+                    let evicted = self
+                        .evict_unpinned_for_edquot(MIN_EDQUOT_EVICT_BYTES)
+                        .await?;
+                    if !evicted {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(CacheDaemonError::QuotaExceeded {
+            needed: MIN_EDQUOT_EVICT_BYTES,
+        })
     }
 
     async fn persist_covered_map_async(&self, covered: BTreeMap<Digest, Vec<Digest>>) {

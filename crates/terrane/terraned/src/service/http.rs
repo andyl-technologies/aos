@@ -77,6 +77,10 @@ enum BodyReadError {
     TimeoutOrIo,
 }
 
+/// Growth quantum applied once an HTTP request body exceeds 4 MiB so large
+/// pack uploads avoid exponential `Vec` doubling slack (e.g. 32 -> 64 MiB).
+const LARGE_BODY_GROWTH_STEP: usize = 4 * 1024 * 1024;
+
 async fn read_body_bounded(mut body: Body, max_bytes: usize) -> Result<Bytes, BodyReadError> {
     let mut buf = Vec::new();
     loop {
@@ -84,12 +88,25 @@ async fn read_body_bounded(mut body: Body, max_bytes: usize) -> Result<Bytes, Bo
             .await
             .map_err(|_| BodyReadError::TimeoutOrIo)?;
         match next {
-            None => return Ok(Bytes::from(buf)),
+            None => {
+                if buf.capacity() > buf.len().saturating_add(1024 * 1024) {
+                    buf.shrink_to_fit();
+                }
+                return Ok(Bytes::from(buf));
+            }
             Some(Err(_)) => return Err(BodyReadError::TimeoutOrIo),
             Some(Ok(frame)) => {
                 if let Ok(data) = frame.into_data() {
-                    if buf.len().saturating_add(data.len()) > max_bytes {
+                    let needed = buf.len().saturating_add(data.len());
+                    if needed > max_bytes {
                         return Err(BodyReadError::TooLarge);
+                    }
+                    if needed > buf.capacity() && needed >= LARGE_BODY_GROWTH_STEP {
+                        let rounded = needed.saturating_add(LARGE_BODY_GROWTH_STEP - 1)
+                            / LARGE_BODY_GROWTH_STEP
+                            * LARGE_BODY_GROWTH_STEP;
+                        let target = rounded.min(max_bytes);
+                        buf.reserve_exact(target.saturating_sub(buf.len()));
                     }
                     buf.extend_from_slice(&data);
                 }
@@ -661,9 +678,9 @@ async fn persist_touch_batch(
         let Ok(Some(effect)) = effect_opt else {
             return;
         };
-        let effects = [effect];
-        match persist_effects(&service.inner.store, &effects).await {
-            Ok(()) => {
+        let mut effects = [effect];
+        match persist_effects(&service.inner.store, &mut effects).await {
+            Ok(persisted_packs) => {
                 let mut state = service.inner.state.write().await;
                 let mut pack_cache = service
                     .inner
@@ -681,6 +698,7 @@ async fn persist_touch_batch(
                     &mut object_index,
                     now,
                     &effects,
+                    &persisted_packs,
                 );
                 service.inner.metrics.sync_public_gauges(&state);
                 return;
@@ -1272,7 +1290,7 @@ async fn handle_raw_http_inner(
         proof,
         if_none_match,
         range,
-        body: body.to_vec(),
+        body: Vec::from(body),
         selector_bytes,
     };
 
@@ -1336,7 +1354,7 @@ async fn handle_raw_http_inner(
 
     // Phase 1: run pure gateway logic under a shared `state.read().await` lock
     // with the 64-shard `ShardedReplayCache` (zero write lock, zero global replay mutex!).
-    let (response, effects, mut pack_location) = if is_mutating_route {
+    let (response, mut effects, mut pack_location) = if is_mutating_route {
         let state = service.inner.state.read().await;
         let adapter = WireAdapter {
             config: &service.inner.config,
@@ -1469,10 +1487,14 @@ async fn handle_raw_http_inner(
         }
     };
 
+    // Release the raw request body immediately before persisting effects so
+    // large pack uploads never hold duplicate multi-megabyte buffers during I/O.
+    drop(wire_req);
+
     // Phase 2: persist accepted immutable effects to TypedStore with NO `state` lock held.
     if !effects.is_empty() {
-        match persist_effects(&service.inner.store, &effects).await {
-            Ok(()) => {
+        match persist_effects(&service.inner.store, &mut effects).await {
+            Ok(persisted_packs) => {
                 let mut state = service.inner.state.write().await;
                 let mut pack_cache = service
                     .inner
@@ -1490,6 +1512,7 @@ async fn handle_raw_http_inner(
                     &mut object_index,
                     now,
                     &effects,
+                    &persisted_packs,
                 );
                 service.inner.metrics.sync_public_gauges(&state);
                 service
@@ -1519,6 +1542,7 @@ async fn handle_raw_http_inner(
                         &mut object_index,
                         now,
                         &effects[..err.applied_count],
+                        &err.persisted_packs[..err.applied_count.min(err.persisted_packs.len())],
                     );
                     service.inner.metrics.sync_public_gauges(&state);
                     service
