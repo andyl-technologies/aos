@@ -47,6 +47,7 @@ use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt as _, TryStreamExt as _};
 use tokio_util::io::ReaderStream;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::backend::{ByteStream, ObjectStore};
 use crate::error::StoreError;
@@ -103,6 +104,10 @@ pub struct S3Config {
 }
 
 /// Static S3 access credentials.
+///
+/// All secret fields (`access_key_id`, `secret_access_key`, and optional
+/// `session_token`) are redacted in [`fmt::Debug`] output and zeroized in place
+/// on [`Drop`] via [`Zeroize`] and [`ZeroizeOnDrop`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct S3Credentials {
     /// AWS or GCS HMAC access key ID.
@@ -113,10 +118,28 @@ pub struct S3Credentials {
     pub session_token: Option<String>,
 }
 
+impl Zeroize for S3Credentials {
+    fn zeroize(&mut self) {
+        self.access_key_id.zeroize();
+        self.secret_access_key.zeroize();
+        if let Some(ref mut token) = self.session_token {
+            token.zeroize();
+        }
+    }
+}
+
+impl Drop for S3Credentials {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for S3Credentials {}
+
 impl fmt::Debug for S3Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("S3Credentials")
-            .field("access_key_id", &self.access_key_id)
+            .field("access_key_id", &"[REDACTED]")
             .field("secret_access_key", &"[REDACTED]")
             .field(
                 "session_token",
@@ -372,9 +395,9 @@ impl S3Store {
             .region(Region::new(config.region.clone()));
         if let Some(creds) = config.credentials {
             loader = loader.credentials_provider(Credentials::new(
-                creds.access_key_id,
-                creds.secret_access_key,
-                creds.session_token,
+                creds.access_key_id.clone(),
+                creds.secret_access_key.clone(),
+                creds.session_token.clone(),
                 None,
                 "terrane-store",
             ));
@@ -1404,17 +1427,25 @@ mod tests {
     }
 
     #[test]
-    fn credentials_debug_redacts_secrets() {
-        let creds = S3Credentials {
-            access_key_id: "AKIA_PUBLIC_ID".to_owned(),
+    fn credentials_debug_redacts_all_fields_and_zeroizes() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<S3Credentials>();
+
+        let mut creds = S3Credentials {
+            access_key_id: "AKIA_SECRET_ACCESS_ID".to_owned(),
             secret_access_key: "super-secret-key-value".to_owned(),
             session_token: Some("super-secret-session-token".to_owned()),
         };
         let rendered = format!("{creds:?}");
-        assert!(rendered.contains("AKIA_PUBLIC_ID"));
+        assert!(!rendered.contains("AKIA_SECRET_ACCESS_ID"));
         assert!(!rendered.contains("super-secret-key-value"));
         assert!(!rendered.contains("super-secret-session-token"));
         assert!(rendered.contains("[REDACTED]"));
+
+        creds.zeroize();
+        assert!(creds.access_key_id.is_empty());
+        assert!(creds.secret_access_key.is_empty());
+        assert_eq!(creds.session_token.as_deref(), Some(""));
     }
 
     #[test]

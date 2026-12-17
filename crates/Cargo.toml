@@ -233,7 +233,7 @@ rusqlite = "0.32"
 jsonwebtoken = "9"
 uuid = { version = "1", features = ["v4", "serde"] }
 rand = "0.9"
-ed25519-dalek = { version = "2", features = ["pkcs8"] }
+ed25519-dalek = { version = "2", features = ["pkcs8", "zeroize"] }
 # Pure-Rust Argon2id password hashing for the registry-hub password auth path.
 # PHC-string output, constant-time verify.
 argon2 = "0.5"

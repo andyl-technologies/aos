@@ -3,6 +3,7 @@
 //! conditional-write startup probe) and every [`ObjectStore`] primitive against
 //! an in-process HTTP/1.1 S3-compatible server.
 
+#![cfg(feature = "s3")]
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;

@@ -4181,4 +4181,153 @@ mod tests {
         );
         Ok(())
     }
+
+    #[tokio::test]
+    async fn custom_namespace_generic_cache_meta_enforces_quota_priority_and_cross_namespace_protection()
+    -> TestResult {
+        use terrane_core::base::ContentRef;
+        use terrane_surfaces::GenericCacheMeta;
+
+        let bucket = MemoryBucket::with_clock(5_000, 0);
+        let store_rec = StoreRecord::new([0xF1; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let issuer_sk = SigningKey::from_bytes(&[0x31; 32]);
+        let writer_sk = SigningKey::from_bytes(&[0x32; 32]);
+        let token = make_test_writer_token(&issuer_sk, &writer_sk, b"w-generic")?;
+
+        // Custom parent in `ns = "ml-models"` pins `("ml-weights", "layer-pinned")` across namespaces!
+        let parent_meta = GenericCacheMeta {
+            content_ref: ContentRef::Inline(Digest::new([0x11; 32])),
+            payload_size_bytes: 1_000,
+            eviction_priority: 10,
+            refs: vec![(b"ml-weights".to_vec(), b"layer-pinned".to_vec())],
+            user_metadata: Vec::new(),
+        }
+        .encode()?;
+
+        // Three entries in `ns = "ml-weights"` (5 MiB each => 15 MiB total > 11 MiB quota):
+        // - `layer-pinned`: oldest, priority 0, BUT protected by `ml-models/model-v1` -> MUST survive!
+        // - `layer-high-prio`: priority 20 -> MUST survive!
+        // - `layer-self-ref`: priority 0, lists ITSELF in `refs` -> MUST NOT self-protect -> evicted!
+        let pinned_meta = GenericCacheMeta {
+            content_ref: ContentRef::Chunked(Digest::new([0x21; 32])),
+            payload_size_bytes: 5 * 1024 * 1024,
+            eviction_priority: 0,
+            refs: Vec::new(),
+            user_metadata: Vec::new(),
+        }
+        .encode()?;
+        let high_prio_meta = GenericCacheMeta {
+            content_ref: ContentRef::Chunked(Digest::new([0x22; 32])),
+            payload_size_bytes: 5 * 1024 * 1024,
+            eviction_priority: 20,
+            refs: Vec::new(),
+            user_metadata: Vec::new(),
+        }
+        .encode()?;
+        let self_ref_meta = GenericCacheMeta {
+            content_ref: ContentRef::Chunked(Digest::new([0x23; 32])),
+            payload_size_bytes: 5 * 1024 * 1024,
+            eviction_priority: 0,
+            refs: vec![(b"ml-weights".to_vec(), b"layer-self-ref".to_vec())],
+            user_metadata: Vec::new(),
+        }
+        .encode()?;
+
+        let seg = make_multi_entry_wal_segment(
+            &store_rec.catalog_id(),
+            b"w-generic",
+            &writer_sk,
+            token,
+            1,
+            GENESIS_HASH,
+            vec![
+                WalEntry {
+                    ns: b"ml-models".to_vec(),
+                    key: b"model-v1".to_vec(),
+                    content_id: Digest::new([0x11; 32]),
+                    metadata: parent_meta,
+                    attested_at: 4_930,
+                    kind: EntryKind::Live,
+                },
+                WalEntry {
+                    ns: b"ml-weights".to_vec(),
+                    key: b"layer-pinned".to_vec(),
+                    content_id: Digest::new([0x21; 32]),
+                    metadata: pinned_meta,
+                    attested_at: 4_900,
+                    kind: EntryKind::Live,
+                },
+                WalEntry {
+                    ns: b"ml-weights".to_vec(),
+                    key: b"layer-high-prio".to_vec(),
+                    content_id: Digest::new([0x22; 32]),
+                    metadata: high_prio_meta,
+                    attested_at: 4_910,
+                    kind: EntryKind::Live,
+                },
+                WalEntry {
+                    ns: b"ml-weights".to_vec(),
+                    key: b"layer-self-ref".to_vec(),
+                    content_id: Digest::new([0x23; 32]),
+                    metadata: self_ref_meta,
+                    attested_at: 4_920,
+                    kind: EntryKind::Live,
+                },
+            ],
+            &[],
+        )?;
+        let wal_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"w-generic".to_vec(),
+            seq: 1,
+        })
+        .render()?;
+        let _ = bucket.create(&wal_key, Bytes::from(seg.encode()?)).await?;
+
+        let nonces = CounterNonceSource::default();
+        let clock = Arc::new(ManualClock::new(100, 5_000));
+        let keys = CompactorKeys::new([0x61; 32], [0x62; 32])?;
+        let mut config = CompactorConfig::with_defaults("compactor-generic", Domain::Public, keys);
+        config
+            .issuer_keys
+            .push(issuer_sk.verifying_key().to_bytes().to_vec());
+        config.retention_by_ns.insert(
+            b"ml-weights".to_vec(),
+            NsRetention {
+                idle_ttl: None,
+                quota_bytes: Some(11 * 1024 * 1024),
+            },
+        );
+
+        let compactor = Compactor::open(bucket, "", &nonces, clock, config).await?;
+        let report = compactor.run_once().await?;
+        assert!(report.compacted);
+        assert_eq!(report.variants_evicted, 1);
+        assert_eq!(report.records_retained, 3);
+
+        let recs = read_latest_manifest_records(
+            compactor.store(),
+            &Domain::Public,
+            report.lease_epoch,
+            report.manifest_seq,
+        )
+        .await?;
+        let kept: BTreeSet<(Vec<u8>, Vec<u8>)> = recs
+            .iter()
+            .map(|r| (r.rkey.ns.clone(), r.rkey.key.clone()))
+            .collect();
+
+        assert!(kept.contains(&(b"ml-models".to_vec(), b"model-v1".to_vec())));
+        assert!(kept.contains(&(b"ml-weights".to_vec(), b"layer-pinned".to_vec())));
+        assert!(kept.contains(&(b"ml-weights".to_vec(), b"layer-high-prio".to_vec())));
+        assert!(
+            !kept.contains(&(b"ml-weights".to_vec(), b"layer-self-ref".to_vec())),
+            "self-referencing entry must be evicted when quota_bytes is exceeded"
+        );
+        Ok(())
+    }
 }
