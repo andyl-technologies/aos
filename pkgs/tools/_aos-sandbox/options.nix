@@ -93,10 +93,22 @@
         description = "Whether to expose /dev/fuse inside the sandbox.";
       };
 
+      kvm = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Whether to expose /dev/kvm inside the sandbox (requires `aos.sandbox.allowKvm = true`).";
+      };
+
       allow = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [];
         description = "Egress allow rules in `aos sandbox` syntax (`DEST[:PORT][/tcp|/udp]`).";
+      };
+
+      hostAllowlist = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Optional `aos-net-proxy` hostname allowlist patterns (`host.example` or `*.example.com`).";
       };
 
       publish = lib.mkOption {
@@ -214,6 +226,18 @@ in {
       type = lib.types.int;
       default = 8;
       description = "Maximum live sandboxes per non-admin user.";
+    };
+
+    rootExemptFromMaxPerUser = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Whether host root / service-owner (UID 0) sandboxes are exempt from `maxPerUser` while still bounded by `capacity` and `pool`.";
+    };
+
+    allowKvm = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Whether host policy permits sandboxes to opt into `/dev/kvm` passthrough (default false; `DevicePolicy=closed` is always retained).";
     };
 
     maxDisk = lib.mkOption {
@@ -410,6 +434,90 @@ in {
         type = lib.types.bool;
         default = true;
         description = "Disable the host `nix-daemon` service when `aos.sandbox.buildBroker.enable` is true.";
+      };
+
+      closureManifest = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional JSON closure manifest file seeding the host `aos-build-broker` initial store scope.";
+      };
+
+      parentStoreStage = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional host `/nix/store` `MS_SHARED` staging directory receiving newly promoted outputs.";
+      };
+
+      workerMemoryBytes = lib.mkOption {
+        type = lib.types.int;
+        default = 536870912;
+        description = "Memory limit in bytes for each ephemeral build worker (default 512 MiB).";
+      };
+
+      workerDiskBytes = lib.mkOption {
+        type = lib.types.int;
+        default = 1073741824;
+        description = "XFS project disk quota in bytes for each ephemeral build worker (default 1 GiB).";
+      };
+
+      workerCpuPercent = lib.mkOption {
+        type = lib.types.int;
+        default = 200;
+        description = "CPU quota percentage for each ephemeral build worker (100 = 1 vCPU).";
+      };
+
+      workerTasks = lib.mkOption {
+        type = lib.types.int;
+        default = 256;
+        description = "Maximum task/thread count for each ephemeral build worker.";
+      };
+
+      maxActiveBuilds = lib.mkOption {
+        type = lib.types.int;
+        default = 4;
+        description = "Maximum concurrent ephemeral child builds on the host `aos-build-broker`.";
+      };
+
+      maxPromoteBytes = lib.mkOption {
+        type = lib.types.int;
+        default = 268435456;
+        description = "Maximum output bytes streamed/promoted per derivation output (default 256 MiB).";
+      };
+
+      maxAddToStoreBytes = lib.mkOption {
+        type = lib.types.int;
+        default = 536870912;
+        description = "Maximum payload bytes accepted by a single `AddToStore` RPC (default 512 MiB).";
+      };
+
+      substituterUrls = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [];
+        description = "Binary-cache substituter URLs queried by `aos-build-broker` when `allowOnDemandSubstitute` is enabled.";
+      };
+
+      allowOnDemandSubstitute = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Allow `aos-build-broker` to answer `QuerySubstitutablePaths` / `QuerySubstitutablePathInfos` against `substituterUrls`.";
+      };
+
+      readOnlyUpstream = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Treat the upstream REAPI / Terrane CAS as read-only and skip upstream CAS uploads without failing builds.";
+      };
+
+      socketGroup = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Host group owning the host `aos-build-broker` Unix sockets (defaults to `aos.sandbox.usersGroup`).";
+      };
+
+      socketMode = lib.mkOption {
+        type = lib.types.str;
+        default = "0660";
+        description = "Octal permission mode applied to the host `aos-build-broker` Unix sockets.";
       };
     };
 

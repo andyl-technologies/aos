@@ -64,6 +64,7 @@ fn internet_network() -> Network {
             proto: Some(Proto::Tcp),
         }],
         publish: Vec::new(),
+        host_allowlist: Vec::new(),
     }
 }
 
@@ -997,6 +998,7 @@ async fn fetch_socket_scm_rights_and_admin_socket_roundtrip() {
                 proto: Some(Proto::Tcp),
             }],
             publish: Vec::new(),
+            host_allowlist: Vec::new(),
         },
         host_allowlist: vec![HostPattern::Wildcard("example.org".to_string())],
         connect_allowed: true,
@@ -1326,6 +1328,7 @@ fn h4_authorizer_blocks_sandbox_subnet_and_local_interface_ips_even_on_cidr() {
                 proto: Some(Proto::Tcp),
             }],
             publish: Vec::new(),
+            host_allowlist: Vec::new(),
         },
         allow_fetch_network: true,
     };

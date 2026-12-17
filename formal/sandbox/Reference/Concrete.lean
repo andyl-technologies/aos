@@ -252,7 +252,7 @@ def effectText : Effect → String
 /-- A spec that stands in where a procedure does not depend on it. -/
 def anySpec : Spec.Spec :=
   { version := 1, name := t!"x", base := t!"/nix/store/x", roots := [],
-    limits := ⟨0, 0, 0, 0⟩, fuse := false, network := ⟨false, [], []⟩, attachments := [],
+    limits := ⟨0, 0, 0, 0⟩, fuse := false, network := ⟨false, [], [], []⟩, attachments := [],
     secrets := [], sockets := [], caches := [], user := 0, group := 0, workdir := t!"/work",
     env := [] }
 

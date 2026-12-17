@@ -79,7 +79,7 @@ def parsePublish (j : Json) : Except String Spec.Publish := do
 
 def parseNetwork (j : Json) : Except String Spec.Network := do
   return ⟨fieldOr Bool j "dns" false, ← (items j "allow").mapM parseAllow,
-    ← (items j "publish").mapM parsePublish⟩
+    ← (items j "publish").mapM parsePublish, textItems j "hostAllowlist"⟩
 
 def parseAttachment (j : Json) : Except String Spec.Attachment := do
   let name ← textField j "name"
@@ -118,7 +118,7 @@ def parseSpec (j : Json) : Except String Spec.Spec := do
   let limits ← j.getObjVal? "limits"
   let network ← match j.getObjVal? "network" with
     | .ok network => parseNetwork network
-    | .error _ => pure ⟨false, [], []⟩
+    | .error _ => pure ⟨false, [], [], []⟩
   let initMode ← match fieldOpt String j "initMode" with
     | none | some "systemd" => pure Spec.InitMode.systemd
     | some "ephemeral" => pure Spec.InitMode.ephemeral
@@ -138,6 +138,7 @@ def parseSpec (j : Json) : Except String Spec.Spec := do
     limits := ⟨← limits.getObjValAs? Nat "memory", ← limits.getObjValAs? Nat "cpu",
       ← limits.getObjValAs? Nat "tasks", ← limits.getObjValAs? Nat "disk"⟩
     fuse := fieldOr Bool j "fuse" false
+    kvm := fieldOr Bool j "kvm" false
     network
     attachments := ← (items j "attachments").mapM parseAttachment
     secrets := ← (items j "secrets").mapM parseSecret
@@ -195,6 +196,8 @@ def parsePolicy (j : Json) : Except String HostPolicy.HostPolicy := do
       | .ok t => textItems t "issuers"
       | .error _ => []
     hostRegistry := textOpt j "hostRegistry"
+    allowKvm := fieldOr Bool j "allowKvm" false
+    rootExemptFromMaxPerUser := fieldOr Bool j "rootExemptFromMaxPerUser" false
   }
 
 end Reference

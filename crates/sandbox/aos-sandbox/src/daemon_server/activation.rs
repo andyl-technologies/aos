@@ -5,25 +5,27 @@
 //! in exact reverse order, stages/unstages credentials around transient unit
 //! startup, and reconciles orphaned resources on daemon startup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aos_sandbox_core::addr::format_dotted;
+use aos_sandbox_core::alloc::host_uid;
 use aos_sandbox_core::firewall::remove_with_proxy as fw_remove_with_proxy;
 use aos_sandbox_core::helpers::HelperCall;
 use aos_sandbox_core::host_policy::{HostPolicy, Root};
 use aos_sandbox_core::layout::{
-    Item, RUN_ROOT, Runtime, SLICE, netns, publish_unit, sandbox_slice_for_chain, socket_unit, unit,
+    Item, RUN_ROOT, Runtime, SLICE, netns, publish_unit, run_dir, sandbox_dir,
+    sandbox_slice_for_chain, socket_unit, unit,
 };
 use aos_sandbox_core::report::UnitState;
-use aos_sandbox_core::spec::{MAX_SECRET_BYTES, SecretSource};
+use aos_sandbox_core::spec::{InitMode, MAX_SECRET_BYTES, SecretSource, valid_store_path};
 use aos_sandbox_core::unit::UnitHost;
 use base64::Engine;
 use serde_json::{Map, Value, json};
@@ -35,7 +37,7 @@ use crate::sys::{
     FileLock, atomic_write_file, create_pipe, open_under_allowed_roots_as_user,
     verify_socket_under_allowed_roots_as_user,
 };
-use crate::systemd::SystemdClient;
+use crate::systemd::{EphemeralOutputBind, SystemdClient};
 
 use super::DaemonConfig;
 use super::config_modules::list_config_modules;
@@ -146,6 +148,7 @@ pub(crate) async fn start_sandbox_locked(
     owner_gid: u32,
     owner_groups: &[u32],
     supplied_secrets: &BTreeMap<String, Vec<u8>>,
+    output_binds: &[EphemeralOutputBind],
 ) -> Result<(), (&'static str, String)> {
     let id = sbx.meta.id;
 
@@ -383,16 +386,25 @@ pub(crate) async fn start_sandbox_locked(
         init: policy.init.clone(),
     };
     let ancestors = ancestor_chain_for(all, sbx);
-    let self_slice_id = (sbx.spec.nesting.max_depth > 0).then_some(id);
+    let needs_parent_slice = sbx.spec.nesting.max_depth > 0 || sbx.spec.nesting.build_broker;
+    let self_slice_id = needs_parent_slice.then_some(id);
     let slice_name = sandbox_slice_for_chain(&ancestors, self_slice_id);
 
     // Hard-cap the parent slice (`aos-sandbox-p<...>-p<id>.slice`) with this
     // sandbox's MemoryMax, MemorySwapMax=0, CPUQuotaPerSecUSec, and TasksMax
-    // before starting the unit so the parent + all descendants share one ceiling.
-    if sbx.spec.nesting.max_depth > 0
+    // before starting the unit so the parent + all descendants (including
+    // ephemeral build workers spawned under `build_broker = true`) share one ceiling.
+    if needs_parent_slice
         && let Err(err) = systemd
             .set_slice_limits(&slice_name, &sbx.spec.limits)
             .await
+    {
+        unstage_secrets(id);
+        return Err(("unit", err));
+    }
+
+    if !output_binds.is_empty()
+        && let Err(err) = prepare_ephemeral_output_binds(id, policy, sbx, output_binds)
     {
         unstage_secrets(id);
         return Err(("unit", err));
@@ -408,6 +420,8 @@ pub(crate) async fn start_sandbox_locked(
             has_host_config,
             policy.host_registry.as_deref(),
             Some(&slice_name),
+            output_binds,
+            policy.allow_kvm,
         )
         .await;
     // Always unstage secrets immediately once the unit starts or fails.
@@ -720,4 +734,130 @@ pub(crate) fn cleanup_sandbox_views(id: u64) {
         }
         let _ = fs::remove_dir_all(&sbx_views);
     }
+}
+
+/// Extracts optional ephemeral derivation output bind mounts from a `start`
+/// request (`"output_binds": [{"name": "out", "store_path": "/nix/store/..."}]`).
+pub(crate) fn extract_output_binds(raw_req: &Value) -> Result<Vec<EphemeralOutputBind>, String> {
+    let Some(val) = raw_req.get("output_binds") else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "output_binds must be a JSON array".to_string())?;
+    let mut binds = Vec::with_capacity(arr.len());
+    for item in arr {
+        let obj = item
+            .as_object()
+            .ok_or_else(|| "each output_binds entry must be an object".to_string())?;
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "output_binds entry missing string `name`".to_string())?
+            .to_string();
+        let store_path = obj
+            .get("store_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "output_binds entry missing string `store_path`".to_string())?
+            .to_string();
+        binds.push(EphemeralOutputBind { name, store_path });
+    }
+    Ok(binds)
+}
+
+fn valid_ephemeral_output_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+}
+
+fn prepare_ephemeral_output_binds(
+    id: u64,
+    policy: &HostPolicy,
+    sbx: &LoadedSandbox,
+    binds: &[EphemeralOutputBind],
+) -> Result<(), String> {
+    if sbx.spec.init_mode != InitMode::Ephemeral {
+        return Err("output_binds are only permitted for ephemeral build workers".to_string());
+    }
+    let mut seen_names = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    let protected: BTreeSet<&str> = sbx
+        .spec
+        .roots
+        .iter()
+        .map(String::as_str)
+        .chain([sbx.spec.base.as_str(), policy.init.as_str()])
+        .collect();
+
+    for bind in binds {
+        if !valid_ephemeral_output_name(&bind.name) {
+            return Err(format!("invalid output_binds name `{}`", bind.name));
+        }
+        if !valid_store_path(&bind.store_path) {
+            return Err(format!(
+                "invalid output_binds store_path `{}`",
+                bind.store_path
+            ));
+        }
+        if !seen_names.insert(bind.name.as_str()) {
+            return Err(format!("duplicate output_binds name `{}`", bind.name));
+        }
+        if !seen_paths.insert(bind.store_path.as_str()) {
+            return Err(format!(
+                "duplicate output_binds store_path `{}`",
+                bind.store_path
+            ));
+        }
+        if protected.contains(bind.store_path.as_str()) {
+            return Err(format!(
+                "output_binds store_path `{}` collides with read-only sandbox input",
+                bind.store_path
+            ));
+        }
+    }
+
+    let guest_root_uid = u32::try_from(host_uid(policy.uid_base, sbx.meta.slot, 0))
+        .map_err(|_| "slot host UID overflow".to_string())?;
+    let work_dir = PathBuf::from(sandbox_dir(id)).join("work");
+    let build_dir = work_dir.join(".aos-build");
+    let out_root = work_dir.join(".aos-out");
+
+    for dir in [&build_dir, &out_root] {
+        fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        let _ = chown(dir, Some(guest_root_uid), Some(guest_root_uid));
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+    }
+
+    let root_build = PathBuf::from(run_dir(id)).join("root/build");
+    if PathBuf::from(run_dir(id)).join("root").is_dir() {
+        let _ = fs::create_dir_all(&root_build);
+        let _ = chown(&root_build, Some(guest_root_uid), Some(guest_root_uid));
+        let _ = fs::set_permissions(&root_build, fs::Permissions::from_mode(0o755));
+    }
+
+    let store_stage = PathBuf::from(Runtime::Store.path(id));
+    for bind in binds {
+        let out_dir = out_root.join(&bind.name);
+        fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir {}: {e}", out_dir.display()))?;
+        let _ = chown(&out_dir, Some(guest_root_uid), Some(guest_root_uid));
+        let _ = fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o755));
+
+        if let Some(base_name) = bind.store_path.strip_prefix("/nix/store/")
+            && store_stage.is_dir()
+        {
+            let mountpoint = store_stage.join(base_name);
+            if fs::symlink_metadata(&mountpoint).is_err() {
+                let _ = fs::create_dir(&mountpoint);
+                let _ = fs::set_permissions(&mountpoint, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    Ok(())
 }

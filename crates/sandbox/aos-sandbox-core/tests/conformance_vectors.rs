@@ -1185,6 +1185,7 @@ fn dummy_request(verb: &str, id: u64, fresh: u64, name: String, seed: bool) -> R
             disk: 0,
         },
         fuse: false,
+        kvm: false,
         network: Network::default(),
         attachments: Vec::new(),
         secrets: Vec::new(),

@@ -1214,6 +1214,7 @@ impl EgressAuthorizer for SandboxNetworkAuthorizer {
                     proto: Some(Proto::Tcp),
                 }],
                 publish: Vec::new(),
+                host_allowlist: Vec::new(),
             };
             if is_ip_allowed(&internet_only, addr.ip(), addr.port(), mode.allow_ipv6()) {
                 return Ok(());

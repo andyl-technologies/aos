@@ -583,7 +583,9 @@ pub fn admit(policy: &HostPolicy, existing: &[ExistingSandbox], owner: u32, disk
     let Some(total_disk) = committed_disk(existing).checked_add(disk) else {
         return false;
     };
-    owned < policy.max_per_user && count < policy.capacity && total_disk <= policy.pool
+    let under_per_user =
+        owned < policy.max_per_user || (policy.root_exempt_from_max_per_user && owner == 0);
+    under_per_user && count < policy.capacity && total_disk <= policy.pool
 }
 
 /// Total disk quota committed in an abstract `(id, quota)` list (`Sandbox.Limits.total`).

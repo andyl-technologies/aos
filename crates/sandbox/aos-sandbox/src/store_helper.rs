@@ -41,6 +41,11 @@ use crate::sys::{
 /// Store staging strategy used by `aos-sbx-store`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StoreMode {
+    /// Read-only `/nix/store` served via host `terrane-fuse --passthrough`
+    /// over a compiled `.trnindex` closure view (`scoped_store`), with clean
+    /// fallback to [`Self::Broker`] bind-mount staging if `terrane-fuse` or the
+    /// domain `terrane-cached` socket is unavailable.
+    ScopedFuse,
     /// Read-only `/nix/store` backed by the host `aos-build-broker`
     /// (`/run/host/build.sock`), with zero writable `nix-store-upper/` and
     /// zero `nix-store --dump-db | --load-db` SQLite seeding.
@@ -63,8 +68,9 @@ pub struct StoreSyncJob {
     pub slot: Option<u64>,
     /// Optional host policy `uidBase` (used for idmapped local store mounts).
     pub uid_base: Option<u64>,
-    /// Store mount mode (`Broker` for read-only `/nix/store` + build broker,
-    /// `Local` for legacy writable staging).
+    /// Store mount mode (`ScopedFuse` for `terrane-fuse` with bind-mount
+    /// fallback, `Broker` for read-only `/nix/store` + build broker, `Local`
+    /// for legacy writable staging).
     pub store_mode: StoreMode,
     /// When `true` (`InitMode::Ephemeral`), skips mounting guest systemd base
     /// roots (`/etc/aos-sandbox-roots`) so ephemeral build workers mount only
@@ -75,6 +81,11 @@ pub struct StoreSyncJob {
     /// omitted, `cmd_sync` loads the sandbox's authoritative domain from
     /// root-owned state on disk and defaults fail-closed to `"public"`.
     pub domain: Option<String>,
+    /// Optional root Terrane IPC directory (default `/run/terrane`) used when
+    /// `store_mode == StoreMode::ScopedFuse`.
+    pub terrane_ipc_dir: Option<String>,
+    /// Optional precompiled `.trnindex` file path for `StoreMode::ScopedFuse`.
+    pub scoped_index: Option<String>,
 }
 
 /// Runs the `aos-sbx-store` CLI helper.
@@ -123,6 +134,7 @@ pub fn parse_store_sync_job(job: &Value) -> Result<StoreSyncJob, (i32, String)> 
     let slot = job.get("slot").and_then(Value::as_u64);
     let uid_base = job.get("uidBase").and_then(Value::as_u64);
     let store_mode = match job.get("storeMode").and_then(Value::as_str) {
+        Some("scoped-fuse") => StoreMode::ScopedFuse,
         Some("broker") => StoreMode::Broker,
         None | Some("local") => StoreMode::Local,
         Some(other) => {
@@ -149,6 +161,20 @@ pub fn parse_store_sync_job(job: &Value) -> Result<StoreSyncJob, (i32, String)> 
         Some(_) => return Err((2, "job.domain must be a string".to_string())),
     };
 
+    let terrane_ipc_dir = match job.get("terraneIpcDir") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) if !raw.is_empty() => Some(raw.clone()),
+        Some(Value::String(_)) => None,
+        Some(_) => return Err((2, "job.terraneIpcDir must be a string".to_string())),
+    };
+
+    let scoped_index = match job.get("scopedIndex") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) if !raw.is_empty() => Some(raw.clone()),
+        Some(Value::String(_)) => None,
+        Some(_) => return Err((2, "job.scopedIndex must be a string".to_string())),
+    };
+
     Ok(StoreSyncJob {
         desired,
         init,
@@ -158,6 +184,8 @@ pub fn parse_store_sync_job(job: &Value) -> Result<StoreSyncJob, (i32, String)> 
         store_mode,
         ephemeral,
         domain,
+        terrane_ipc_dir,
+        scoped_index,
     })
 }
 
@@ -366,6 +394,130 @@ pub fn read_base_roots(lower_dir: &Path) -> Vec<String> {
     out
 }
 
+fn try_sync_scoped_fuse_store(
+    id: u64,
+    job: &StoreSyncJob,
+    domain: &str,
+    root_dir: &Path,
+    target: &[String],
+) -> Result<Option<crate::scoped_store::ScopedStoreState>, (i32, String)> {
+    let ipc_root = job
+        .terrane_ipc_dir
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/run/terrane"));
+    let Ok(cache_ipc_dir) = crate::scoped_store::domain_cache_ipc_dir(&ipc_root, domain) else {
+        return Ok(None);
+    };
+    if !cache_ipc_dir.join("cache.sock").exists() {
+        return Ok(None);
+    }
+
+    let compiled = if let Some(raw_idx) = &job.scoped_index {
+        let idx_path = Path::new(raw_idx);
+        if !idx_path.is_file() {
+            return Ok(None);
+        }
+        let Ok(index_bytes) = fs::read(idx_path) else {
+            return Ok(None);
+        };
+        let Ok(view) = terrane_index::IndexView::validate_mount(&index_bytes) else {
+            return Ok(None);
+        };
+        // Verify every required closure entry exists at the root of the precompiled index.
+        let mut closure_paths = Vec::with_capacity(target.len());
+        for path in target {
+            let Some(base) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
+                return Ok(None);
+            };
+            if view.lookup_child(0, base.as_bytes()).is_none() {
+                return Ok(None);
+            }
+            closure_paths.push(path.clone());
+        }
+        closure_paths.sort();
+        closure_paths.dedup();
+        crate::scoped_store::CompiledScopedStore {
+            index_bytes,
+            lease_keys: Vec::new(),
+            closure_paths,
+        }
+    } else if target.is_empty() {
+        let Ok(compiled) = crate::scoped_store::compile_scoped_store_index(
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            |cref| match cref {
+                terrane_core::base::ContentRef::Inline(d)
+                | terrane_core::base::ContentRef::Chunked(d) => *d,
+            },
+        ) else {
+            return Ok(None);
+        };
+        compiled
+    } else {
+        // Without a precompiled scoped index or Terrane Nix catalog covering `target`,
+        // fall back cleanly to read-only bind-mount staging (`StoreMode::Broker`).
+        return Ok(None);
+    };
+
+    let nix_parent = crate::scoped_store::scoped_nix_parent_dir(id);
+    let store_mp = crate::scoped_store::prepare_shared_nix_parent(&nix_parent)
+        .map_err(|e| (1, format!("prepare scoped nix parent: {e}")))?;
+    let state_path = crate::scoped_store::scoped_store_state_path(id);
+    let existing = crate::scoped_store::load_scoped_store_state(&state_path).unwrap_or(None);
+    let index_path = PathBuf::from(run_dir(id)).join("store.trnindex");
+    let slot_uid = job
+        .slot
+        .zip(job.uid_base)
+        .and_then(|(slot, base)| u32::try_from(host_uid(base, slot, 0)).ok())
+        .unwrap_or(0);
+
+    let active = crate::scoped_store::mount_or_reload_scoped_store(
+        &crate::scoped_store::ScopedStoreMountSpec {
+            domain,
+            terrane_ipc_dir: &ipc_root,
+            index_path: &index_path,
+            mountpoint: &store_mp,
+            slot_uid,
+            slot_gid: slot_uid,
+            fuse_uid: crate::scoped_store::DEFAULT_TERRANE_FUSE_UID,
+            existing_fuse_pid: existing.as_ref().map(|s| s.fuse_pid),
+            existing_proc_starttime: existing.as_ref().and_then(|s| s.proc_starttime),
+            existing_lease_id: existing.as_ref().and_then(|s| s.lease_id),
+        },
+        &compiled,
+    )
+    .map_err(|e| (1, format!("mount scoped terrane-fuse store: {e}")))?;
+
+    let state = crate::scoped_store::ScopedStoreState {
+        fuse_pid: active.fuse_pid,
+        proc_starttime: active.proc_starttime,
+        lease_id: active.lease_id,
+        domain: domain.to_string(),
+        cache_ipc_dir: active.cache_ipc_dir,
+        index_path,
+        mountpoint: store_mp,
+        closure_paths: compiled.closure_paths,
+    };
+    crate::scoped_store::save_scoped_store_state(&state_path, &state)
+        .map_err(|e| (1, format!("persist scoped store state: {e}")))?;
+
+    if root_dir.is_dir() && !job.ephemeral {
+        let nix_var = PathBuf::from(sandbox_dir(id)).join("nix-var");
+        for sub in [
+            nix_var.join("nix/db"),
+            nix_var.join("nix/gcroots/per-user"),
+            nix_var.join("nix/profiles/per-user"),
+            nix_var.join("nix/temproots"),
+            nix_var.join("nix/userpool"),
+        ] {
+            let _ = fs::create_dir_all(&sub);
+        }
+    }
+
+    Ok(Some(state))
+}
+
 fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
     let domain = resolve_sandbox_domain(id, job.domain.as_deref())?;
     let roots_dir = PathBuf::from(Item::GcRoots.path(id));
@@ -384,10 +536,6 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
     }
 
     let root_dir = PathBuf::from(Runtime::Root.path(id));
-    let store_dir = match job.store_mode {
-        StoreMode::Broker => prepare_broker_readonly_store_mount(id, job, &root_dir)?,
-        StoreMode::Local => prepare_local_store_mounts(id, job, &root_dir)?,
-    };
     let init_name = job
         .init
         .as_deref()
@@ -411,8 +559,6 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
     }
 
     let current_roots = discover_roots(&roots_dir)?;
-    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-    let mounted = parse_mounted_store_paths(&mountinfo, &store_dir, init_name);
 
     // Step 1: realize and register any newly desired roots atomically BEFORE
     // querying references, so every desired root is valid and GC-protected.
@@ -424,6 +570,48 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
             newly_added.insert(root.clone());
         }
     }
+
+    // Attempt `StoreMode::ScopedFuse` (`terrane-fuse` over `.trnindex`) before
+    // preparing bind-mount staging; fall back cleanly to `StoreMode::Broker`
+    // read-only bind-mounts whenever `terrane-fuse`, `cache.sock`, or a
+    // compiled closure index is unavailable.
+    if job.store_mode == StoreMode::ScopedFuse {
+        let graph = build_store_graph(&effective_desired, &[], &domain)?;
+        let target = if effective_desired.is_empty() {
+            Vec::new()
+        } else {
+            let fuel = graph.default_fuel(&effective_desired);
+            closure(&graph, &effective_desired, fuel)
+                .ok_or_else(|| (1, "failed to compute closed store closure".to_string()))?
+        };
+        match try_sync_scoped_fuse_store(id, job, &domain, &root_dir, &target) {
+            Ok(Some(_state)) => {
+                if !job.ephemeral {
+                    seed_local_nix_db(id, &target);
+                }
+                let host_profile = PathBuf::from(Runtime::HostProfile.path(id));
+                if host_profile.is_dir() {
+                    sync_host_profile_dir(&host_profile, &job.desired);
+                }
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err((_, err)) => {
+                eprintln!(
+                    "aos-sbx-store: scoped terrane-fuse unavailable for sandbox {id} ({err}); falling back to read-only bind-mount staging"
+                );
+            }
+        }
+    }
+
+    let store_dir = match job.store_mode {
+        StoreMode::ScopedFuse | StoreMode::Broker => {
+            prepare_broker_readonly_store_mount(id, job, &root_dir)?
+        }
+        StoreMode::Local => prepare_local_store_mounts(id, job, &root_dir)?,
+    };
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let mounted = parse_mounted_store_paths(&mountinfo, &store_dir, init_name);
 
     // Step 2: build the reference graph over all desired + currently mounted paths.
     let graph = build_store_graph(&effective_desired, &mounted, &domain)?;
@@ -454,7 +642,7 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
     // Step 4: execute mounts (dependency-first), unmounts (referrer-first),
     // and finally drop obsolete GC roots.
     let local_uid_first = match job.store_mode {
-        StoreMode::Broker => None,
+        StoreMode::ScopedFuse | StoreMode::Broker => None,
         StoreMode::Local => job
             .slot
             .zip(job.uid_base)
@@ -1477,5 +1665,31 @@ mod tests {
             .expect("file fd");
         assert!(store_upper.join(clean_dir).is_dir());
         assert!(store_upper.join(clean_file).is_file());
+    }
+
+    #[test]
+    fn parse_scoped_fuse_store_mode_and_fallback_when_cache_socket_absent() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let job_json = serde_json::json!({
+            "desired": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hello-1.0"],
+            "storeMode": "scoped-fuse",
+            "ephemeral": true,
+            "terraneIpcDir": tmp.path().to_string_lossy(),
+            "scopedIndex": tmp.path().join("store.trnindex").to_string_lossy(),
+        });
+        let job = parse_store_sync_job(&job_json).expect("parse scoped-fuse job");
+        assert_eq!(job.store_mode, StoreMode::ScopedFuse);
+        assert_eq!(
+            job.terrane_ipc_dir.as_deref(),
+            Some(tmp.path().to_string_lossy().as_ref())
+        );
+        assert!(job.scoped_index.is_some());
+
+        // When `cache.sock` is absent under `terrane_ipc_dir`, scoped FUSE returns
+        // `Ok(None)` so `cmd_sync` cleanly falls back to bind-mount staging.
+        let fallback =
+            super::try_sync_scoped_fuse_store(99, &job, "public", tmp.path(), &job.desired)
+                .expect("graceful fallback");
+        assert!(fallback.is_none());
     }
 }
