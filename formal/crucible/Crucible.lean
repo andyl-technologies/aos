@@ -96,6 +96,7 @@ import Crucible.Vm.RrQuantumWake
 import Crucible.Workload
 import Crucible.Workload.Env
 import Crucible.Workload.Guidance
+import Crucible.Workload.HotForkGuidancePool
 import Crucible.Workload.Main
 import Crucible.Workload.NetQueue
 import Crucible.Workload.OracleV2
@@ -450,4 +451,8 @@ privilege and license boundaries.
 * `Crucible.Workload` — barrel module re-exporting the zero-dependency Lean 4
   User SDK (`Env`, `Guidance`, `Spec`, `NetQueue`, `Storage`, `Main`,
   `SpatialPacing`).
+* `Crucible.Workload.HotForkGuidancePool` — persistent-rope `AnchorFormalTraceCache`
+  (`v2` checkpoint/restore vs `v1` rope replay vs cold-genesis equivalence),
+  `HotForkAnchorScore` priority eviction with protected `max_templates / 2` cliff
+  tier, and action-conditioned `"best-first"` choice guidance ordering.
 -/

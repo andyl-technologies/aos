@@ -240,7 +240,8 @@ def crucibleEngine : Program where
      "Crucible.NodeContract", "Crucible.Protocol.FaultCommandAbi",
      "Crucible.Protocol.NodeFaultCodec", "Crucible.Ram.MerkleExec",
      "Crucible.Vm.ClockModel", "Crucible.Vm.RrMachine",
-     "Crucible.Workload.Env", "Crucible.Workload.Guidance", "Crucible.Workload.OracleV2"]
+     "Crucible.Workload.Env", "Crucible.Workload.Guidance",
+     "Crucible.Workload.HotForkGuidancePool", "Crucible.Workload.OracleV2"]
   vectors :=
     ["accelerator-exec", "autonomous-world", "campaign", "clock-model", "closed-world",
      "codecs-exec", "crypto-blake3",
@@ -292,7 +293,8 @@ def crucibleDaemon : Program where
      "Crucible.NodeContract",
      "Crucible.Protocol.BlockRendezvous", "Crucible.Protocol.Cnp", "Crucible.Ram", "Crucible.Ram.MerkleExec",
      "Crucible.Store.Exec",
-     "Crucible.Vm.Checkpoint", "Crucible.Vm.HotFork", "Crucible.Vm.RamPaging"]
+     "Crucible.Vm.Checkpoint", "Crucible.Vm.HotFork", "Crucible.Vm.RamPaging",
+     "Crucible.Workload.HotForkGuidancePool"]
   vectors :=
     ["authority", "autonomous-world", "campaign", "closed-world", "cnp", "codecs-exec", "control",
      "crypto-blake3",
@@ -308,7 +310,8 @@ def crucibleCli : Program where
     "rendering read-only observations, traces, and campaign status."
   modules :=
     ["Crucible.Control", "Crucible.Core.Trace", "Crucible.Workload", "Crucible.Workload.Env",
-     "Crucible.Workload.Guidance", "Crucible.Workload.Main",
+     "Crucible.Workload.Guidance", "Crucible.Workload.HotForkGuidancePool",
+     "Crucible.Workload.Main",
      "Crucible.Workload.NetQueue", "Crucible.Workload.OracleV2",
      "Crucible.Workload.SpatialPacing",
      "Crucible.Workload.Spec", "Crucible.Workload.Storage"]
