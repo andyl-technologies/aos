@@ -1016,6 +1016,81 @@ pub(crate) async fn hybrid_publication_companion_pack(
         .ok_or_else(|| anyhow::anyhow!("publication companion pack is absent"))
 }
 
+/// Reads one immutable deployment-R2 object snapshot up to `max_bytes` along
+/// with its exact size, strong ETag, and provider upload version.
+///
+/// # Errors
+///
+/// Returns an error if the R2 read fails, returns invalid object metadata, or
+/// exceeds `max_bytes` or the reported object length.
+#[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
+pub(crate) async fn hybrid_r2_read_exact_snapshot(
+    bucket: Bucket,
+    key: &str,
+    max_bytes: usize,
+) -> Result<Option<(aos_hub_db::storage_work::StorageObjectIdentity, Vec<u8>)>> {
+    use futures_util::StreamExt as _;
+
+    let Some(object) = r2_get(bucket.as_ref(), key).await? else {
+        return Ok(None);
+    };
+    let provider_version = r2_object_version(&object, key)?;
+    let size_value = js_sys::Reflect::get(&object, &wasm_bindgen::JsValue::from_str("size"))
+        .ok()
+        .and_then(|value| value.as_f64())
+        .filter(|value| {
+            value.is_finite()
+                && *value >= 0.0
+                && value.fract() == 0.0
+                && *value <= ((1_u64 << 53) - 1) as f64
+        })
+        .context("R2 get returned an invalid object size")?;
+    let size = size_value as u64;
+    anyhow::ensure!(
+        size <= max_bytes as u64,
+        "R2 object size exceeds bounded snapshot limit"
+    );
+    let raw_etag = js_sys::Reflect::get(&object, &wasm_bindgen::JsValue::from_str("etag"))
+        .ok()
+        .and_then(|value| value.as_string())
+        .context("R2 get returned no ETag")?;
+    let etag = aos_hub_model::delivery_http::strong_if_match_etag(&raw_etag)
+        .with_context(|| format!("R2 get {key} returned an invalid strong ETag"))?;
+
+    let body_js = js_sys::Reflect::get(&object, &wasm_bindgen::JsValue::from_str("body"))
+        .unwrap_or(wasm_bindgen::JsValue::UNDEFINED);
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0).min(max_bytes));
+    if !body_js.is_null() && !body_js.is_undefined() {
+        let mut stream = r2_body_stream(body_js)?;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.context("reading R2 snapshot body stream")?;
+            let next_len = bytes
+                .len()
+                .checked_add(chunk.len())
+                .context("R2 snapshot body length overflow")?;
+            anyhow::ensure!(
+                next_len <= max_bytes,
+                "R2 snapshot body exceeds bounded limit"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+    }
+    anyhow::ensure!(
+        bytes.len() as u64 == size,
+        "R2 snapshot body length differs from object metadata size"
+    );
+
+    Ok(Some((
+        aos_hub_db::storage_work::StorageObjectIdentity {
+            key: key.to_owned(),
+            size,
+            etag,
+            provider_version: Some(provider_version),
+        },
+        bytes,
+    )))
+}
+
 impl R2SurfaceFetch {
     async fn fetch_snapshot(
         &self,
