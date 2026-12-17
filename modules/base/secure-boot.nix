@@ -41,6 +41,13 @@
     packages = [artifacts.pcrKeyForInitrd];
     configuration = [];
   };
+  hardenedProfile =
+    (config.aos.profiles.canonicalRelease.enable or false)
+    || (config.aos.security.level or null) == "hardened";
+  noSetupModePolicy = builtins.path {
+    path = ./_measured-var-no-setup-mode.nix;
+    name = "aos-measured-var-no-setup-mode.nix";
+  };
 in {
   imports = lib.optionals (!packageModulesAvailable) [../../pkgs/boot/_aos-boot-storage/measurement-options.nix];
   options.aos.boot.secureBoot = {
@@ -302,6 +309,7 @@ in {
       aos.config._artifactSources.pcr-public-key = artifacts.pcrKeyForInitrd;
       aos.activation.stages.host.configurationBuilders = [retainPcrPolicy];
       aos.activation.stages.initrd.configurationBuilders = [retainPcrPolicy];
+      aos.activation.stages.initrd.configuration = lib.optional hardenedProfile noSetupModePolicy;
       # Selection exposes the public path to image-only builders. Final stages
       # obtain the declaration solely from the selected native key module.
       aos.boot.secureBoot.measuredBoot._effectivePcrPublicKey = lib.mkIf (!packageModulesAvailable) "${artifacts.pcrKeyForInitrd}/pcr.pem";

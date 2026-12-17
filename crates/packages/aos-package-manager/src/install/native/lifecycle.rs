@@ -125,11 +125,12 @@ pub fn reconfigure_at(
         &Default::default(),
     )?;
     descriptor.runtime_configuration = runtime.entrypoints.clone();
-    let names = configuration::selected_packages(
+    let selection = configuration::host_package_selection(
         &descriptor,
         &packaged_path("AOS_NIX_STORE")?,
         &Default::default(),
     )?;
+    let names: BTreeSet<String> = selection.packages.into_iter().collect();
     if dry_run {
         let absent = names
             .iter()
@@ -155,7 +156,8 @@ pub fn reconfigure_at(
             return Ok(());
         }
     }
-    let packages = configuration::acquire(config, names, &installed, printer)?;
+    let effective_config = configuration::with_extra_caches(config, &selection.extra_caches);
+    let packages = configuration::acquire(&effective_config, names, &installed, printer)?;
     let obsolete = HashSet::new();
     let prepared = prepare_with_inputs(
         &super::PrepareRequest {

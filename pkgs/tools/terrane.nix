@@ -2,7 +2,12 @@
 {
   lib,
   mkAosBazelPackage,
+  aos-configuration-provider,
+  aos-filesystem-provider,
+  coreutils,
   gcc-libs,
+  service-management,
+  systemd,
   zstd,
 }: let
   version = "0.1.0";
@@ -28,7 +33,14 @@ in
     pname = "terrane";
     inherit version;
     packageLabel = "//crates/terrane:package";
-    runtimeDeps = [gcc-libs zstd];
+    module = ./_terrane;
+    moduleDeps = [
+      service-management
+      systemd
+      aos-configuration-provider
+      aos-filesystem-provider
+    ];
+    runtimeDeps = [gcc-libs zstd coreutils systemd];
     smokeTest = lib.qualification.commandProbe {
       "primary" = {
         "artifacts" = [];

@@ -13,14 +13,14 @@ use aos_cli_ui::output::Printer;
 
 use crate::profile::{Generation, Profile};
 use crate::resolve::ResolvedClosure;
-use aos_deployment::evaluation::Evaluation;
+use aos_deployment::evaluation::{Evaluation, HostPackageSelection};
 use aos_deployment::store::temp_roots::TemporaryRoots;
 use aos_deployment_format::input::EvaluationInput;
 use aos_deployment_format::inventory::{InstalledPackageRecord, PackageInventoryDetails};
 use aos_deployment_format::model::Deployment;
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::{RegistrySet, store_path_hash};
-use aos_registry_format::consumer::PackageMeta;
+use aos_registry_format::consumer::{CacheEntry, PackageMeta};
 
 pub(crate) struct DescriptorApplyRequest<'a> {
     pub(crate) config: &'a ApmConfig,
@@ -87,11 +87,11 @@ pub(super) struct ConfigurationPackages {
     pub(super) _temporary_roots: Option<TemporaryRoots>,
 }
 
-pub(crate) fn selected_packages(
+pub(crate) fn host_package_selection(
     descriptor: &EvaluationInput,
     executable: &Path,
     cancellation: &CancellationToken,
-) -> Result<BTreeSet<String>> {
+) -> Result<HostPackageSelection> {
     let declarations = crate::native_deployment::retained_declarations(
         &descriptor.package_envelopes,
         descriptor.os_release.as_ref(),
@@ -119,10 +119,33 @@ pub(crate) fn selected_packages(
         evaluation_input: None,
     };
     let scratch = tempfile::tempdir()?;
-    Ok(evaluation
-        .selected_packages(scratch.path(), cancellation)?
-        .into_iter()
-        .collect())
+    evaluation.host_package_selection(scratch.path(), cancellation)
+}
+
+/// Returns an in-memory clone of `config` with `extra_caches` prepended in
+/// declared priority order ahead of each registry's configured and committed
+/// cache mirrors, without mutating `/etc/apm` or `/var/lib/apm/config`.
+pub(crate) fn with_extra_caches(config: &ApmConfig, extra_caches: &[String]) -> ApmConfig {
+    let mut effective = config.clone();
+    if extra_caches.is_empty() {
+        return effective;
+    }
+
+    let prepended: Vec<CacheEntry> = extra_caches
+        .iter()
+        .enumerate()
+        .map(|(index, url)| CacheEntry {
+            url: url.clone(),
+            priority: u32::MAX.saturating_sub(u32::try_from(index).unwrap_or(u32::MAX)),
+        })
+        .collect();
+
+    for (registry, _) in &mut effective.registries {
+        let mut merged = prepended.clone();
+        merged.append(&mut registry.caches);
+        registry.caches = merged;
+    }
+    effective
 }
 
 pub(super) fn acquire(
@@ -293,4 +316,82 @@ pub(super) fn stage(
         crate::profile::meta::write_meta(&staged, hash, &metadata)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aos_registry_client::types::ProfileScope;
+    use aos_registry_format::consumer::RegistryConfig;
+
+    fn sample_registry(name: &str, url: &str, caches: Vec<CacheEntry>) -> RegistryConfig {
+        RegistryConfig {
+            name: name.into(),
+            url: url.into(),
+            priority: 100,
+            enabled: true,
+            commit: None,
+            branch: None,
+            channel: Some("stable".into()),
+            tag: None,
+            version: None,
+            pin: None,
+            max_staleness_seconds: None,
+            caches,
+            cache: Default::default(),
+            upload_auth: None,
+            signing_keys: Default::default(),
+            signing: None,
+        }
+    }
+
+    #[test]
+    fn with_extra_caches_prepends_in_priority_order_ahead_of_registry_cdn() {
+        let scratch = tempfile::tempdir().unwrap();
+        let reg_dir = scratch.path().join("andyl");
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::write(
+            reg_dir.join("registry.toml"),
+            "[registry]\nname = \"andyl/main\"\n\n[caches]\nendpoint = \"https://cdn.aos.andyl.org/\"\npriority = 500\n",
+        )
+        .unwrap();
+
+        let original = ApmConfig {
+            settings: Default::default(),
+            registries: vec![(
+                sample_registry(
+                    "andyl",
+                    "https://cdn.aos.andyl.org/",
+                    vec![CacheEntry {
+                        url: "https://client-fallback.example/cache".into(),
+                        priority: 900,
+                    }],
+                ),
+                None,
+            )],
+            scope: ProfileScope::System,
+        };
+
+        let effective = with_extra_caches(
+            &original,
+            &[
+                "http://10.0.0.1:8080/mirror/".into(),
+                "https://regional.internal.example/aos".into(),
+            ],
+        );
+
+        let chain =
+            crate::download::resolve_mirror_chain(scratch.path(), &effective.registries[0].0);
+        assert_eq!(
+            chain,
+            vec![
+                "http://10.0.0.1:8080/mirror",
+                "https://regional.internal.example/aos",
+                "https://client-fallback.example/cache",
+                "https://cdn.aos.andyl.org",
+            ]
+        );
+        // Original config remains completely unmodified.
+        assert_eq!(original.registries[0].0.caches.len(), 1);
+    }
 }
