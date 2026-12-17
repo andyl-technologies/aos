@@ -18,6 +18,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
@@ -32,7 +33,7 @@ use terrane_core::content::{CborManifestCodec, Manifest, ManifestCodec as _};
 use terrane_core::ident::object_id;
 use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme as _};
 use terrane_format::domain::Domain;
-use terrane_format::keys::{NONCE_BYTES, StoreKey};
+use terrane_format::keys::{NONCE_BYTES, StoreKey, valid_writer_name};
 use terrane_format::records::StoreRecord;
 use terrane_format::wal_keys::WalKey;
 use terrane_pack::{
@@ -49,6 +50,191 @@ use crate::model::CreateOutcome;
 
 /// Default maximum CAS retry attempts when appending a sequential WAL segment.
 pub const MAX_WAL_PUBLISH_RETRIES: usize = 16;
+
+/// Default number of writer slots in a [`BoundedWriterPool`].
+pub const DEFAULT_WRITER_POOL_SIZE: usize = 64;
+
+/// Maximum permitted writer slots in a [`BoundedWriterPool`] to keep
+/// `Manifest.watermarks` strictly bounded even under high ephemeral CI churn.
+pub const MAX_WRITER_POOL_SIZE: usize = 4096;
+
+/// Bounded writer-ID pool (`<prefix>-00`..`<prefix>-{N-1}`) for ephemeral CI
+/// runners and gateway tasks sharing a fixed set of WAL writer slots.
+///
+/// Prevents unbounded `Manifest.watermarks` growth when thousands of short-lived
+/// CI jobs publish artifacts without dedicated long-lived writer identities.
+/// Supports three selection modes:
+///
+/// - [`Self::next_slot`]: lock-free round-robin slot selection.
+/// - [`Self::slot_for_key`]: deterministic BLAKE3 affinity mapping so repeated
+///   publishes from the same runner/job stick to one slot.
+/// - [`Self::lease_slot`]: RAII least-loaded slot lease minimizing concurrent
+///   WAL CAS `CreateOutcome::Taken` retries across parallel tasks.
+#[derive(Debug)]
+pub struct BoundedWriterPool {
+    prefix: String,
+    slots: Vec<Vec<u8>>,
+    in_flight: Vec<AtomicUsize>,
+    cursor: AtomicUsize,
+}
+
+/// Active RAII lease over one writer slot returned by
+/// [`BoundedWriterPool::lease_slot`].
+#[derive(Debug)]
+pub struct WriterSlotLease<'a> {
+    pool: &'a BoundedWriterPool,
+    index: usize,
+}
+
+impl WriterSlotLease<'_> {
+    /// Returns the zero-based slot index within the pool.
+    #[must_use]
+    pub const fn index(&self) -> usize {
+        self.index
+    }
+
+    /// Returns the canonical UTF-8 writer identifier bytes for this slot.
+    #[must_use]
+    pub fn writer_id(&self) -> &[u8] {
+        &self.pool.slots[self.index]
+    }
+}
+
+impl Drop for WriterSlotLease<'_> {
+    fn drop(&mut self) {
+        self.pool.in_flight[self.index].fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl BoundedWriterPool {
+    /// Creates a [`BoundedWriterPool`] with `pool_size` slots named
+    /// `<prefix>-00`..`<prefix>-{pool_size - 1}` (zero-padded to at least 2
+    /// decimal digits).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidBackendKey`] if `pool_size` is `0` or
+    /// exceeds [`MAX_WRITER_POOL_SIZE`], or if `prefix` yields invalid WAL
+    /// writer names.
+    pub fn new(prefix: impl Into<String>, pool_size: usize) -> Result<Self, StoreError> {
+        let prefix = prefix.into();
+        if pool_size == 0 || pool_size > MAX_WRITER_POOL_SIZE {
+            return Err(StoreError::InvalidBackendKey {
+                key: prefix,
+                reason: "writer pool size must be in 1..=4096",
+            });
+        }
+        if prefix.is_empty() {
+            return Err(StoreError::InvalidBackendKey {
+                key: prefix,
+                reason: "writer pool prefix must be non-empty",
+            });
+        }
+        let max_index = pool_size - 1;
+        let width = max_index.to_string().len().max(2);
+        let mut slots = Vec::with_capacity(pool_size);
+        let mut in_flight = Vec::with_capacity(pool_size);
+        for idx in 0..pool_size {
+            let name = format!("{prefix}-{idx:0width$}");
+            if !valid_writer_name(name.as_bytes()) {
+                return Err(StoreError::InvalidBackendKey {
+                    key: name,
+                    reason: "writer pool prefix produces invalid WAL writer identifier",
+                });
+            }
+            slots.push(name.into_bytes());
+            in_flight.push(AtomicUsize::new(0));
+        }
+        Ok(Self {
+            prefix,
+            slots,
+            in_flight,
+            cursor: AtomicUsize::new(0),
+        })
+    }
+
+    /// Creates a [`BoundedWriterPool`] using the default `"writer"` prefix
+    /// (`writer-00`..`writer-{pool_size - 1}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::InvalidBackendKey`] if `pool_size` is out of range.
+    pub fn with_default_prefix(pool_size: usize) -> Result<Self, StoreError> {
+        Self::new("writer", pool_size)
+    }
+
+    /// Returns the configured slot prefix.
+    #[must_use]
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Returns the fixed number of writer slots in this pool.
+    #[must_use]
+    pub fn pool_size(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns all canonical writer slot identifiers in ascending order.
+    #[must_use]
+    pub fn all_slots(&self) -> &[Vec<u8>] {
+        &self.slots
+    }
+
+    /// Returns the writer slot identifier at `index % self.pool_size()`.
+    #[must_use]
+    pub fn slot_name(&self, index: usize) -> &[u8] {
+        &self.slots[index % self.slots.len()]
+    }
+
+    /// Selects the next writer slot in lock-free round-robin order.
+    #[must_use]
+    pub fn next_slot(&self) -> Vec<u8> {
+        let idx = self.cursor.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        self.slots[idx].clone()
+    }
+
+    /// Maps an arbitrary affinity key (e.g., CI runner hostname or token
+    /// subject) deterministically to one bounded writer slot via BLAKE3.
+    #[must_use]
+    pub fn slot_for_key(&self, affinity_key: &[u8]) -> Vec<u8> {
+        let digest = blake3::hash(affinity_key);
+        let b = digest.as_bytes();
+        let raw = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        let idx = (raw % (self.slots.len() as u64)) as usize;
+        self.slots[idx].clone()
+    }
+
+    /// Acquires an RAII lease on the least-loaded writer slot (breaking ties
+    /// round-robin) to minimize concurrent WAL sequence CAS contention.
+    #[must_use]
+    pub fn lease_slot(&self) -> WriterSlotLease<'_> {
+        let n = self.slots.len();
+        let start = self.cursor.fetch_add(1, Ordering::Relaxed) % n;
+        let mut best_idx = start;
+        let mut best_load = self.in_flight[start].load(Ordering::Acquire);
+
+        if best_load > 0 {
+            for offset in 1..n {
+                let cand = (start + offset) % n;
+                let load = self.in_flight[cand].load(Ordering::Acquire);
+                if load < best_load {
+                    best_load = load;
+                    best_idx = cand;
+                    if load == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.in_flight[best_idx].fetch_add(1, Ordering::AcqRel);
+        WriterSlotLease {
+            pool: self,
+            index: best_idx,
+        }
+    }
+}
 
 /// Read buffer size (64 KiB) used by [`StreamingPackWriter::write_content_stream`].
 const STREAM_CHUNK_READ_BUF: usize = 64 * 1024;
@@ -1007,5 +1193,65 @@ mod tests {
             seg2.header.delta_packs,
             vec![(Digest::new([0xDE; 32]), [0x42u8; NONCE_BYTES].to_vec())]
         );
+    }
+
+    #[test]
+    fn bounded_writer_pool_bounds_slots_and_balances_leases() {
+        assert!(BoundedWriterPool::with_default_prefix(0).is_err());
+        assert!(BoundedWriterPool::with_default_prefix(MAX_WRITER_POOL_SIZE + 1).is_err());
+        assert!(BoundedWriterPool::new("", 4).is_err());
+        assert!(BoundedWriterPool::new("bad/prefix", 4).is_err());
+
+        let Ok(pool) = BoundedWriterPool::with_default_prefix(4) else {
+            panic!("construct pool");
+        };
+        assert_eq!(pool.pool_size(), 4);
+        assert_eq!(
+            pool.all_slots(),
+            &[
+                b"writer-00".to_vec(),
+                b"writer-01".to_vec(),
+                b"writer-02".to_vec(),
+                b"writer-03".to_vec(),
+            ]
+        );
+
+        // Round-robin cycles through bounded slots.
+        assert_eq!(pool.next_slot(), b"writer-00");
+        assert_eq!(pool.next_slot(), b"writer-01");
+        assert_eq!(pool.next_slot(), b"writer-02");
+        assert_eq!(pool.next_slot(), b"writer-03");
+        assert_eq!(pool.next_slot(), b"writer-00");
+
+        // Affinity mapping is deterministic and stays strictly within the pool.
+        let mut seen = BTreeSet::new();
+        for runner in 0..500u32 {
+            let key = format!("ephemeral-ci-runner-{runner}");
+            let slot = pool.slot_for_key(key.as_bytes());
+            assert_eq!(slot, pool.slot_for_key(key.as_bytes()));
+            assert!(pool.all_slots().contains(&slot));
+            seen.insert(slot);
+        }
+        assert_eq!(seen.len(), 4);
+
+        // Least-loaded leases avoid busy slots and release on drop.
+        let l0 = pool.lease_slot();
+        let l1 = pool.lease_slot();
+        let l2 = pool.lease_slot();
+        let l3 = pool.lease_slot();
+        let active: BTreeSet<Vec<u8>> = [
+            l0.writer_id().to_vec(),
+            l1.writer_id().to_vec(),
+            l2.writer_id().to_vec(),
+            l3.writer_id().to_vec(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(active.len(), 4);
+        let freed = l1.writer_id().to_vec();
+        drop(l1);
+        let l4 = pool.lease_slot();
+        assert_eq!(l4.writer_id(), freed.as_slice());
+        drop((l0, l2, l3, l4));
     }
 }

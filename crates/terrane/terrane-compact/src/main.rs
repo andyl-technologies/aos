@@ -4,19 +4,19 @@
 //! Opens its store strictly via `TypedStore::open_create_swap` (9-step
 //! `probe_create_swap`, never issuing `DELETE`), loads distinct Ed25519
 //! `Snapshot` and `Timestamp` signing seeds, and runs either a single
-//! compaction/timestamp-refresh tick (`--once`) or a periodic loop with
-//! graceful `SIGTERM`/`SIGINT` shutdown.
+//! compaction/timestamp-refresh tick (`--once`) or a periodic loop across one
+//! or all configured disclosure domains with graceful `SIGTERM`/`SIGINT`
+//! shutdown and systemd `sd_notify` readiness signaling.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
-use std::fmt::{self, Write as _};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
@@ -26,107 +26,17 @@ use terrane_catalog::NsRetention;
 use terrane_compact::{
     ActiveCompactLease, CompactError, Compactor, CompactorConfig, CompactorKeys,
     DEFAULT_BLOOM_BITS, DEFAULT_LEASE_MARGIN_SECS, DEFAULT_LEASE_TERM_SECS,
-    DEFAULT_TIMESTAMP_TTL_SECS,
+    DEFAULT_REPACK_INTERVAL_SECS, DEFAULT_RETENTION_INTERVAL_SECS, DEFAULT_TIMESTAMP_TTL_SECS,
 };
+use terrane_config::daemon_rt::{init_tracing, sd_notify, shutdown_signal};
 use terrane_config::{SurfaceKind, parse_config_toml};
 use terrane_core::base::Digest;
 use terrane_core::ident::{hex_decode, hex_encode, parse_digest};
 use terrane_format::domain::Domain;
 use terrane_store::{
-    Clock, FsStore, NonceSource, OsNonceSource, S3Config, S3Store, SystemClock, parse_gs_url,
+    FsStore, GcsJsonConfig, GcsJsonStore, NonceSource, ObjectStore, OpenMode, OsNonceSource,
+    S3Config, S3Credentials, S3Store, SystemClock, TypedStore, parse_gs_url,
 };
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Metadata, Subscriber};
-
-/// Minimal zero-dependency structured stderr [`tracing::Subscriber`].
-struct StderrSubscriber {
-    next_span_id: AtomicU64,
-    clock: SystemClock,
-}
-
-impl StderrSubscriber {
-    fn install() {
-        let subscriber = Self {
-            next_span_id: AtomicU64::new(1),
-            clock: SystemClock::new(),
-        };
-        let _ = tracing::subscriber::set_global_default(subscriber);
-    }
-}
-
-struct FieldBuffer {
-    message: Option<String>,
-    fields: String,
-}
-
-impl FieldBuffer {
-    fn new() -> Self {
-        Self {
-            message: None,
-            fields: String::new(),
-        }
-    }
-}
-
-impl Visit for FieldBuffer {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
-        } else {
-            let _ = write!(self.fields, " {}={value:?}", field.name());
-        }
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = Some(value.to_owned());
-        } else {
-            let _ = write!(self.fields, " {}={value:?}", field.name());
-        }
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        let _ = write!(self.fields, " {}={value}", field.name());
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        let _ = write!(self.fields, " {}={value}", field.name());
-    }
-}
-
-impl Subscriber for StderrSubscriber {
-    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _span: &Attributes<'_>) -> Id {
-        let id = self.next_span_id.fetch_add(1, Ordering::Relaxed).max(1);
-        Id::from_u64(id)
-    }
-
-    fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-    fn event(&self, event: &Event<'_>) {
-        let meta = event.metadata();
-        let mut buf = FieldBuffer::new();
-        event.record(&mut buf);
-        let ts = self.clock.realtime_secs();
-        let msg = buf.message.as_deref().unwrap_or("");
-        eprintln!(
-            "ts={ts} level={} target={} msg={msg:?}{}",
-            meta.level(),
-            meta.target(),
-            buf.fields
-        );
-    }
-
-    fn enter(&self, _span: &Id) {}
-
-    fn exit(&self, _span: &Id) {}
-}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -174,7 +84,7 @@ struct Cli {
     #[arg(long, default_value = "")]
     gs_prefix: String,
 
-    /// Optional custom GCS XML API endpoint URL.
+    /// Optional custom GCS API endpoint URL.
     #[arg(long)]
     gs_endpoint: Option<String>,
 
@@ -182,9 +92,13 @@ struct Cli {
     #[arg(long)]
     holder: Option<String>,
 
-    /// Disclosure domain to compact (`public` or a private domain name).
-    #[arg(long, default_value = "public")]
-    domain: String,
+    /// Single disclosure domain to compact (`public`, `private/<name>`, or `<name>`).
+    #[arg(long, conflicts_with = "all_domains")]
+    domain: Option<String>,
+
+    /// Compact every disclosure domain declared in `--config` (`[[exposures]]`).
+    #[arg(long, default_value_t = false, conflicts_with = "domain")]
+    all_domains: bool,
 
     /// Path to 32-byte Ed25519 Snapshot signing seed (raw or 64-char hex).
     #[arg(long)]
@@ -206,7 +120,7 @@ struct Cli {
     #[arg(long)]
     timestamp_ttl: Option<u64>,
 
-    /// Hotcache Bloom filter size in bits.
+    /// Minimum Hotcache Bloom filter size in bits.
     #[arg(long)]
     bloom_bits: Option<usize>,
 
@@ -218,7 +132,19 @@ struct Cli {
     #[arg(long)]
     lease_margin: Option<u64>,
 
-    /// Run a single compaction/timestamp-refresh tick and exit.
+    /// Interval in seconds between full retention sweeps (decoupled from incremental WAL ticks).
+    #[arg(long)]
+    retention_interval_secs: Option<u64>,
+
+    /// Enable online non-deleting sparse-pack repacking below this live-byte ratio (`0.0..1.0`).
+    #[arg(long)]
+    repack_threshold: Option<f64>,
+
+    /// Interval in seconds between online sparse-pack repacking passes.
+    #[arg(long)]
+    repack_interval_secs: Option<u64>,
+
+    /// Run a single compaction/timestamp-refresh tick per domain and exit.
     #[arg(long, default_value_t = false)]
     once: bool,
 
@@ -241,16 +167,33 @@ fn install_seccomp_profile() -> Result<(), String> {
     Ok(())
 }
 
+/// Parses a CLI disclosure-domain argument accepting `"public"`,
+/// `"private/<name>"`, or a bare private domain name `"<name>"`.
 fn parse_domain_arg(raw: &str) -> Result<Domain, String> {
-    let domain = if raw == "public" {
+    let trimmed = raw.trim();
+    let domain = if trimmed == "public" {
         Domain::Public
+    } else if let Some(priv_name) = trimmed.strip_prefix("private/") {
+        Domain::Private(priv_name.as_bytes().to_vec())
     } else {
-        Domain::Private(raw.as_bytes().to_vec())
+        Domain::Private(trimmed.as_bytes().to_vec())
     };
     if !domain.is_valid() {
         return Err(format!("invalid domain `{raw}`"));
     }
     Ok(domain)
+}
+
+/// Computes the startup probe prefix: domain-scoped `<domain>/` when compacting
+/// a single domain (so domain-scoped IAM policies work), or root `""` when
+/// compacting multiple domains.
+fn probe_prefix_for_domains(domains: &[Domain]) -> Result<String, String> {
+    if domains.len() == 1 {
+        let dom_str = domains[0].render().map_err(|err| err.to_string())?;
+        Ok(format!("{dom_str}/"))
+    } else {
+        Ok(String::new())
+    }
 }
 
 fn is_transient_error(err: &CompactError) -> bool {
@@ -265,108 +208,99 @@ fn is_transient_error(err: &CompactError) -> bool {
     )
 }
 
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let ctrl_c = tokio::signal::ctrl_c();
-        tokio::pin!(ctrl_c);
-
-        match sigterm.as_mut() {
-            Some(term) => {
-                tokio::select! {
-                    _ = &mut ctrl_c => {}
-                    _ = term.recv() => {}
-                }
-            }
-            None => {
-                let _ = ctrl_c.await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+fn log_report(domain: &str, report: &terrane_compact::CompactReport) {
+    tracing::info!(
+        domain = %domain,
+        lease_epoch = report.lease_epoch,
+        manifest_seq = report.manifest_seq,
+        compacted = report.compacted,
+        timestamp_refreshed = report.timestamp_refreshed,
+        wal_segments_folded = report.wal_segments_folded,
+        quarantined_writers = report.quarantined_writers,
+        records_retained = report.records_retained,
+        variants_evicted = report.variants_evicted,
+        touches_pruned = report.touches_pruned,
+        shards_uploaded = report.shards_uploaded,
+        pack_dir_shards_uploaded = report.pack_dir_shards_uploaded,
+        active_recalls = report.active_recalls,
+        sparse_packs_repacked = report.sparse_packs_repacked,
+        repack_packs_created = report.repack_packs_created,
+        "completed Terrane compaction tick"
+    );
 }
 
-async fn run_loop<B: terrane_store::ObjectStore>(
-    compactor: Compactor<B>,
+async fn run_loop<B: ObjectStore>(
+    compactors: Vec<Compactor<B>>,
     once: bool,
     poll_seconds: u64,
 ) -> Result<(), CompactError> {
     if once {
-        let report = compactor.run_once().await?;
-        tracing::info!(
-            lease_epoch = report.lease_epoch,
-            manifest_seq = report.manifest_seq,
-            compacted = report.compacted,
-            timestamp_refreshed = report.timestamp_refreshed,
-            wal_segments_folded = report.wal_segments_folded,
-            quarantined_writers = report.quarantined_writers,
-            records_retained = report.records_retained,
-            variants_evicted = report.variants_evicted,
-            shards_uploaded = report.shards_uploaded,
-            pack_dir_shards_uploaded = report.pack_dir_shards_uploaded,
-            active_recalls = report.active_recalls,
-            "completed Terrane compaction tick"
-        );
+        for compactor in &compactors {
+            let dom_str = compactor.domain().render()?;
+            let report = compactor.run_once().await?;
+            log_report(&dom_str, &report);
+        }
         return Ok(());
     }
 
-    let shutdown = wait_for_shutdown_signal();
+    let _ = sd_notify("READY=1");
+    let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
-    let mut held_lease: Option<ActiveCompactLease> = None;
+    let mut held_leases: Vec<Option<ActiveCompactLease>> = vec![None; compactors.len()];
     let mut consecutive_errors: u32 = 0;
     let max_backoff_secs = poll_seconds.max(60);
 
     loop {
-        let tick_result = tokio::select! {
-            biased;
-            () = &mut shutdown => {
-                tracing::info!("received shutdown signal; exiting terrane-compact");
-                return Ok(());
-            }
-            res = compactor.run_once_with_lease(&mut held_lease) => res,
-        };
+        let mut had_transient_error = false;
+        for (compactor, held_lease) in compactors.iter().zip(held_leases.iter_mut()) {
+            let dom_str = compactor.domain().render()?;
+            let tick_result = tokio::select! {
+                biased;
+                () = &mut shutdown => {
+                    tracing::info!("received shutdown signal; exiting terrane-compact");
+                    let _ = sd_notify("STOPPING=1");
+                    return Ok(());
+                }
+                res = compactor.run_once_with_lease(held_lease) => res,
+            };
 
-        let sleep_secs = match tick_result {
-            Ok(report) => {
-                consecutive_errors = 0;
-                tracing::info!(
-                    lease_epoch = report.lease_epoch,
-                    manifest_seq = report.manifest_seq,
-                    compacted = report.compacted,
-                    timestamp_refreshed = report.timestamp_refreshed,
-                    wal_segments_folded = report.wal_segments_folded,
-                    quarantined_writers = report.quarantined_writers,
-                    records_retained = report.records_retained,
-                    "completed Terrane compaction tick"
-                );
-                poll_seconds.max(1)
+            match tick_result {
+                Ok(report) => {
+                    log_report(&dom_str, &report);
+                }
+                Err(err) if is_transient_error(&err) => {
+                    had_transient_error = true;
+                    tracing::warn!(
+                        domain = %dom_str,
+                        error = %err,
+                        "transient compaction tick failure for domain"
+                    );
+                }
+                Err(err) => return Err(err),
             }
-            Err(err) if is_transient_error(&err) => {
-                let shift = consecutive_errors.min(6);
-                consecutive_errors = consecutive_errors.saturating_add(1);
-                let backoff = (5u64 << shift).min(max_backoff_secs);
-                tracing::warn!(
-                    error = %err,
-                    consecutive_errors,
-                    retry_in_secs = backoff,
-                    "transient compaction tick failure; retrying with backoff"
-                );
-                backoff
-            }
-            Err(err) => return Err(err),
+        }
+
+        let sleep_secs = if had_transient_error {
+            let shift = consecutive_errors.min(6);
+            consecutive_errors = consecutive_errors.saturating_add(1);
+            let backoff = (5u64 << shift).min(max_backoff_secs);
+            tracing::warn!(
+                consecutive_errors,
+                retry_in_secs = backoff,
+                "backing off after transient compaction failure"
+            );
+            backoff
+        } else {
+            consecutive_errors = 0;
+            poll_seconds.max(1)
         };
 
         tokio::select! {
             biased;
             () = &mut shutdown => {
                 tracing::info!("received shutdown signal during sleep; exiting terrane-compact");
+                let _ = sd_notify("STOPPING=1");
                 return Ok(());
             }
             () = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
@@ -382,6 +316,16 @@ fn non_empty_trimmed(val: Option<String>) -> Option<String> {
         } else {
             Some(trimmed.to_owned())
         }
+    })
+}
+
+fn gcs_hmac_credentials_from_env() -> Option<S3Credentials> {
+    let access_key_id = non_empty_trimmed(std::env::var("GCS_ACCESS_KEY_ID").ok())?;
+    let secret_access_key = non_empty_trimmed(std::env::var("GCS_SECRET_ACCESS_KEY").ok())?;
+    Some(S3Credentials {
+        access_key_id,
+        secret_access_key,
+        session_token: non_empty_trimmed(std::env::var("GCS_SESSION_TOKEN").ok()),
     })
 }
 
@@ -411,8 +355,35 @@ fn build_s3_config(
     }
 }
 
+async fn open_gcs_backend(
+    bucket: String,
+    prefix: String,
+    cli_endpoint: Option<String>,
+) -> Result<Arc<dyn ObjectStore>, String> {
+    if let Some(hmac_creds) = gcs_hmac_credentials_from_env() {
+        let endpoint_url = non_empty_trimmed(cli_endpoint)
+            .or_else(|| non_empty_trimmed(std::env::var("GCS_ENDPOINT_URL").ok()))
+            .or_else(|| non_empty_trimmed(std::env::var("AWS_ENDPOINT_URL").ok()));
+        let mut gcs_cfg =
+            S3Config::for_gcs(bucket, prefix, endpoint_url, None).map_err(|err| err.to_string())?;
+        gcs_cfg.credentials = Some(hmac_creds);
+        Ok(Arc::new(S3Store::from_config(gcs_cfg).await))
+    } else {
+        let mut gcs_cfg = GcsJsonConfig::new(bucket, prefix);
+        if let Some(ep) = non_empty_trimmed(cli_endpoint)
+            .or_else(|| non_empty_trimmed(std::env::var("GCS_JSON_ENDPOINT").ok()))
+            .or_else(|| non_empty_trimmed(std::env::var("GCS_ENDPOINT_URL").ok()))
+        {
+            gcs_cfg = gcs_cfg.with_endpoint(ep);
+        }
+        let store = GcsJsonStore::with_default_auth(gcs_cfg).map_err(|err| err.to_string())?;
+        Ok(Arc::new(store))
+    }
+}
+
 struct ResolvedCompactorArgs {
     store_url: Option<String>,
+    domains: Vec<Domain>,
     holder_prefix: String,
     snapshot_key_file: PathBuf,
     ts_key_file: PathBuf,
@@ -421,9 +392,12 @@ struct ResolvedCompactorArgs {
     bloom_bits: usize,
     lease_term: u64,
     lease_margin: u64,
+    retention_interval_secs: u64,
+    repack_threshold: Option<f64>,
+    repack_interval_secs: u64,
     issuer_keys: Vec<Vec<u8>>,
-    trusted_touch_writers: std::collections::BTreeSet<Digest>,
-    retention_by_ns: std::collections::BTreeMap<Vec<u8>, NsRetention>,
+    trusted_touch_writers: BTreeSet<Digest>,
+    retention_by_domain: BTreeMap<Domain, BTreeMap<Vec<u8>, NsRetention>>,
 }
 
 fn parse_touch_writer_digest(raw: &[u8]) -> Option<Digest> {
@@ -454,7 +428,7 @@ fn surface_namespaces(surface: SurfaceKind) -> &'static [&'static [u8]] {
     }
 }
 
-fn resolve_args(cli: &Cli, domain: &Domain) -> Result<ResolvedCompactorArgs, String> {
+fn resolve_args(cli: &Cli) -> Result<ResolvedCompactorArgs, String> {
     let loaded = match &cli.config {
         Some(path) => {
             let text = fs::read_to_string(path)
@@ -464,6 +438,29 @@ fn resolve_args(cli: &Cli, domain: &Domain) -> Result<ResolvedCompactorArgs, Str
             Some(cfg)
         }
         None => None,
+    };
+
+    let domains: Vec<Domain> = if let Some(raw_dom) = &cli.domain {
+        vec![parse_domain_arg(raw_dom)?]
+    } else if cli.all_domains || loaded.is_some() {
+        let mut discovered: BTreeSet<Domain> = BTreeSet::new();
+        if let Some(cfg) = &loaded {
+            for exp in &cfg.exposures {
+                if exp.domain.is_valid() {
+                    discovered.insert(exp.domain.clone());
+                }
+            }
+        }
+        if discovered.is_empty() {
+            if cli.all_domains && loaded.is_none() {
+                return Err("--all-domains requires --config <PATH>".to_owned());
+            }
+            vec![Domain::Public]
+        } else {
+            discovered.into_iter().collect()
+        }
+    } else {
+        vec![Domain::Public]
     };
 
     let cfg_comp = loaded.as_ref().and_then(|c| c.compactor.as_ref());
@@ -533,6 +530,14 @@ fn resolve_args(cli: &Cli, domain: &Domain) -> Result<ResolvedCompactorArgs, Str
         .or_else(|| cfg_cat.map(|c| c.compact_lease_margin))
         .unwrap_or(DEFAULT_LEASE_MARGIN_SECS);
 
+    let retention_interval_secs = cli
+        .retention_interval_secs
+        .unwrap_or(DEFAULT_RETENTION_INTERVAL_SECS);
+    let repack_threshold = cli.repack_threshold;
+    let repack_interval_secs = cli
+        .repack_interval_secs
+        .unwrap_or(DEFAULT_REPACK_INTERVAL_SECS);
+
     let mut issuer_keys = loaded
         .as_ref()
         .map(|c| c.issuers.clone())
@@ -551,7 +556,7 @@ fn resolve_args(cli: &Cli, domain: &Domain) -> Result<ResolvedCompactorArgs, Str
         }
     }
 
-    let mut trusted_touch_writers = std::collections::BTreeSet::new();
+    let mut trusted_touch_writers = BTreeSet::new();
     if let Some(c) = cfg_comp {
         for raw in &c.trusted_touch_writers {
             if let Some(d) = parse_touch_writer_digest(raw) {
@@ -560,18 +565,20 @@ fn resolve_args(cli: &Cli, domain: &Domain) -> Result<ResolvedCompactorArgs, Str
         }
     }
 
-    let mut retention_by_ns = std::collections::BTreeMap::new();
+    let mut retention_by_domain: BTreeMap<Domain, BTreeMap<Vec<u8>, NsRetention>> = BTreeMap::new();
     if let Some(cfg) = &loaded {
         for exp in &cfg.exposures {
-            if exp.domain == *domain && (exp.retention.is_some() || exp.quota_bytes.is_some()) {
+            if exp.retention.is_some() || exp.quota_bytes.is_some() {
+                let dom_map = retention_by_domain.entry(exp.domain.clone()).or_default();
                 for &ns in surface_namespaces(exp.surface) {
-                    retention_by_ns.insert(
-                        ns.to_vec(),
-                        NsRetention {
-                            idle_ttl: exp.retention,
-                            quota_bytes: exp.quota_bytes,
-                        },
-                    );
+                    let entry = dom_map.entry(ns.to_vec()).or_default();
+                    if let Some(ttl) = exp.retention {
+                        entry.idle_ttl = Some(entry.idle_ttl.map_or(ttl, |cur| cur.min(ttl)));
+                    }
+                    if let Some(quota) = exp.quota_bytes {
+                        entry.quota_bytes =
+                            Some(entry.quota_bytes.map_or(quota, |cur| cur.min(quota)));
+                    }
                 }
             }
         }
@@ -579,6 +586,7 @@ fn resolve_args(cli: &Cli, domain: &Domain) -> Result<ResolvedCompactorArgs, Str
 
     Ok(ResolvedCompactorArgs {
         store_url,
+        domains,
         holder_prefix,
         snapshot_key_file,
         ts_key_file,
@@ -587,15 +595,79 @@ fn resolve_args(cli: &Cli, domain: &Domain) -> Result<ResolvedCompactorArgs, Str
         bloom_bits,
         lease_term,
         lease_margin,
+        retention_interval_secs,
+        repack_threshold,
+        repack_interval_secs,
         issuer_keys,
         trusted_touch_writers,
-        retention_by_ns,
+        retention_by_domain,
     })
 }
 
+async fn open_backend(
+    cli: &Cli,
+    resolved: &ResolvedCompactorArgs,
+) -> Result<Arc<dyn ObjectStore>, String> {
+    if let Some(store_url) = &resolved.store_url {
+        if let Some(path) = store_url.strip_prefix("file://") {
+            let backend = FsStore::open(PathBuf::from(path)).map_err(|err| err.to_string())?;
+            return Ok(Arc::new(backend));
+        } else if let Some(rest) = store_url.strip_prefix("s3://") {
+            let (bucket, prefix) = match rest.split_once('/') {
+                Some((b, p)) => (b.to_owned(), p.trim_matches('/').to_owned()),
+                None => (rest.to_owned(), String::new()),
+            };
+            let s3_cfg = build_s3_config(
+                bucket,
+                prefix,
+                cli.s3_region.clone(),
+                cli.s3_endpoint.clone(),
+                cli.s3_path_style,
+            );
+            return Ok(Arc::new(S3Store::from_config(s3_cfg).await));
+        } else if store_url.starts_with("gs://") {
+            let (bucket, prefix) = parse_gs_url(store_url)
+                .ok_or_else(|| format!("invalid gs:// URL `{store_url}`"))?;
+            return open_gcs_backend(bucket, prefix, cli.gs_endpoint.clone()).await;
+        }
+        return Err(format!(
+            "unsupported --store URL `{store_url}` (expected file://, s3://, or gs://)"
+        ));
+    }
+
+    if let Some(root) = &cli.fs_root {
+        let backend = FsStore::open(root.clone()).map_err(|err| err.to_string())?;
+        Ok(Arc::new(backend))
+    } else if let Some(bucket) = &cli.s3_bucket {
+        let s3_cfg = build_s3_config(
+            bucket.clone(),
+            cli.s3_prefix.clone(),
+            cli.s3_region.clone(),
+            cli.s3_endpoint.clone(),
+            cli.s3_path_style,
+        );
+        Ok(Arc::new(S3Store::from_config(s3_cfg).await))
+    } else if let Some(gs_bucket) = &cli.gs_bucket {
+        let url = if gs_bucket.starts_with("gs://") {
+            gs_bucket.clone()
+        } else if cli.gs_prefix.trim_matches('/').is_empty() {
+            format!("gs://{gs_bucket}")
+        } else {
+            format!("gs://{gs_bucket}/{}", cli.gs_prefix.trim_matches('/'))
+        };
+        let (bucket, prefix) =
+            parse_gs_url(&url).ok_or_else(|| format!("invalid GCS target `{url}`"))?;
+        open_gcs_backend(bucket, prefix, cli.gs_endpoint.clone()).await
+    } else {
+        Err(
+            "specify one of --store <URL>, --fs-root <PATH>, --s3-bucket <BUCKET>, --gs-bucket <BUCKET>, or --config <PATH>"
+                .to_owned(),
+        )
+    }
+}
+
 async fn execute(cli: Cli) -> Result<(), String> {
-    let domain = parse_domain_arg(&cli.domain)?;
-    let resolved = resolve_args(&cli, &domain)?;
+    let resolved = resolve_args(&cli)?;
 
     let clock = Arc::new(SystemClock::new());
     let nonces = OsNonceSource::new();
@@ -609,130 +681,59 @@ async fn execute(cli: Cli) -> Result<(), String> {
 
     let keys = CompactorKeys::from_files(&resolved.snapshot_key_file, &resolved.ts_key_file)
         .map_err(|err| err.to_string())?;
-    let mut config = CompactorConfig::with_defaults(holder, domain, keys);
-    config.issuer_keys = resolved.issuer_keys;
-    config.bloom_bits = resolved.bloom_bits;
-    config.timestamp_ttl_secs = resolved.timestamp_ttl;
-    config.lease_term_secs = resolved.lease_term;
-    config.lease_margin_secs = resolved.lease_margin;
-    config.dry_run = cli.dry_run;
-    config.trusted_touch_writers = resolved.trusted_touch_writers;
-    config.retention_by_ns = resolved.retention_by_ns;
-    config.validate().map_err(|err| err.to_string())?;
 
-    if let Some(store_url) = resolved.store_url {
-        if let Some(path) = store_url.strip_prefix("file://") {
-            let backend = FsStore::open(PathBuf::from(path)).map_err(|err| err.to_string())?;
-            let compactor = Compactor::open(backend, "", &nonces, clock, config)
-                .await
-                .map_err(|err| err.to_string())?;
-            install_seccomp_profile()?;
-            return run_loop(compactor, cli.once, resolved.poll_seconds)
-                .await
-                .map_err(|err| err.to_string());
-        } else if let Some(rest) = store_url.strip_prefix("s3://") {
-            let (bucket, prefix) = match rest.split_once('/') {
-                Some((b, p)) => (b.to_owned(), p.trim_matches('/').to_owned()),
-                None => (rest.to_owned(), String::new()),
-            };
-            let s3_cfg = build_s3_config(
-                bucket,
-                prefix,
-                cli.s3_region,
-                cli.s3_endpoint,
-                cli.s3_path_style,
-            );
-            let backend = S3Store::from_config(s3_cfg).await;
-            let compactor = Compactor::open(backend, "", &nonces, clock, config)
-                .await
-                .map_err(|err| err.to_string())?;
-            install_seccomp_profile()?;
-            return run_loop(compactor, cli.once, resolved.poll_seconds)
-                .await
-                .map_err(|err| err.to_string());
-        } else if store_url.starts_with("gs://") {
-            let (bucket, prefix) = parse_gs_url(&store_url)
-                .ok_or_else(|| format!("invalid gs:// URL `{store_url}`"))?;
-            let endpoint_url = cli
-                .gs_endpoint
-                .or_else(|| std::env::var("GCS_ENDPOINT_URL").ok())
-                .filter(|val| !val.trim().is_empty());
-            let gcs_cfg = S3Config::for_gcs(bucket, prefix, endpoint_url, None)
-                .map_err(|err| err.to_string())?;
-            let backend = S3Store::from_config(gcs_cfg).await;
-            let compactor = Compactor::open(backend, "", &nonces, clock, config)
-                .await
-                .map_err(|err| err.to_string())?;
-            install_seccomp_profile()?;
-            return run_loop(compactor, cli.once, resolved.poll_seconds)
-                .await
-                .map_err(|err| err.to_string());
-        }
-        return Err(format!(
-            "unsupported --store URL `{store_url}` (expected file://, s3://, or gs://)"
-        ));
+    let mut configs = Vec::with_capacity(resolved.domains.len());
+    for domain in &resolved.domains {
+        let mut config =
+            CompactorConfig::with_defaults(holder.clone(), domain.clone(), keys.clone());
+        config.issuer_keys = resolved.issuer_keys.clone();
+        config.bloom_bits = resolved.bloom_bits;
+        config.timestamp_ttl_secs = resolved.timestamp_ttl;
+        config.lease_term_secs = resolved.lease_term;
+        config.lease_margin_secs = resolved.lease_margin;
+        config.retention_interval_secs = resolved.retention_interval_secs;
+        config.repack_threshold = resolved.repack_threshold;
+        config.repack_interval_secs = resolved.repack_interval_secs;
+        config.dry_run = cli.dry_run;
+        config.trusted_touch_writers = resolved.trusted_touch_writers.clone();
+        config.retention_by_ns = resolved
+            .retention_by_domain
+            .get(domain)
+            .cloned()
+            .unwrap_or_default();
+        config.validate().map_err(|err| err.to_string())?;
+        configs.push(config);
     }
 
-    if let Some(root) = cli.fs_root {
-        let backend = FsStore::open(root).map_err(|err| err.to_string())?;
-        let compactor = Compactor::open(backend, "", &nonces, clock, config)
-            .await
-            .map_err(|err| err.to_string())?;
-        install_seccomp_profile()?;
-        run_loop(compactor, cli.once, resolved.poll_seconds)
-            .await
-            .map_err(|err| err.to_string())
-    } else if let Some(bucket) = cli.s3_bucket {
-        let s3_cfg = build_s3_config(
-            bucket,
-            cli.s3_prefix,
-            cli.s3_region,
-            cli.s3_endpoint,
-            cli.s3_path_style,
-        );
-        let backend = S3Store::from_config(s3_cfg).await;
-        let compactor = Compactor::open(backend, "", &nonces, clock, config)
-            .await
-            .map_err(|err| err.to_string())?;
-        install_seccomp_profile()?;
-        run_loop(compactor, cli.once, resolved.poll_seconds)
-            .await
-            .map_err(|err| err.to_string())
-    } else if let Some(gs_bucket) = cli.gs_bucket {
-        let url = if gs_bucket.starts_with("gs://") {
-            gs_bucket
-        } else if cli.gs_prefix.trim_matches('/').is_empty() {
-            format!("gs://{gs_bucket}")
-        } else {
-            format!("gs://{gs_bucket}/{}", cli.gs_prefix.trim_matches('/'))
-        };
-        let (bucket, prefix) =
-            parse_gs_url(&url).ok_or_else(|| format!("invalid GCS target `{url}`"))?;
-        let endpoint_url = cli
-            .gs_endpoint
-            .or_else(|| std::env::var("GCS_ENDPOINT_URL").ok())
-            .filter(|val| !val.trim().is_empty());
-        let gcs_cfg =
-            S3Config::for_gcs(bucket, prefix, endpoint_url, None).map_err(|err| err.to_string())?;
-        let backend = S3Store::from_config(gcs_cfg).await;
-        let compactor = Compactor::open(backend, "", &nonces, clock, config)
-            .await
-            .map_err(|err| err.to_string())?;
-        install_seccomp_profile()?;
-        run_loop(compactor, cli.once, resolved.poll_seconds)
-            .await
-            .map_err(|err| err.to_string())
-    } else {
-        Err(
-            "specify one of --store <URL>, --fs-root <PATH>, --s3-bucket <BUCKET>, --gs-bucket <BUCKET>, or --config <PATH>"
-                .to_owned(),
+    let probe_prefix = probe_prefix_for_domains(&resolved.domains)?;
+    let backend = open_backend(&cli, &resolved).await?;
+    let store = TypedStore::open_create_swap(backend, &probe_prefix, &nonces)
+        .await
+        .map_err(|err| err.to_string())?;
+    if store.mode() != OpenMode::CreateSwap && store.mode() != OpenMode::ReadWrite {
+        return Err(CompactError::UnsupportedStoreMode.to_string());
+    }
+
+    let mut compactors = Vec::with_capacity(configs.len());
+    for config in configs {
+        let c = Compactor::from_store(
+            store.clone(),
+            Arc::clone(&clock) as Arc<dyn terrane_store::Clock>,
+            config,
         )
+        .map_err(|err| err.to_string())?;
+        compactors.push(c);
     }
+
+    install_seccomp_profile()?;
+    run_loop(compactors, cli.once, resolved.poll_seconds)
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    StderrSubscriber::install();
+    init_tracing(tracing::Level::INFO);
     let cli = Cli::parse();
     match execute(cli).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -776,23 +777,58 @@ mod tests {
             "120",
             "--lease-margin",
             "20",
+            "--retention-interval-secs",
+            "60",
+            "--repack-threshold",
+            "0.40",
+            "--repack-interval-secs",
+            "900",
             "--once",
             "--dry-run",
         ])?;
         assert_eq!(cli.store.as_deref(), Some("file:///tmp/store"));
-        assert_eq!(cli.domain, "public");
+        assert_eq!(cli.domain.as_deref(), Some("public"));
         assert_eq!(cli.poll_seconds, Some(15));
         assert_eq!(cli.timestamp_ttl, Some(300));
         assert_eq!(cli.bloom_bits, Some(8192));
         assert_eq!(cli.lease_term, Some(120));
         assert_eq!(cli.lease_margin, Some(20));
+        assert_eq!(cli.retention_interval_secs, Some(60));
+        assert_eq!(cli.repack_threshold, Some(0.40));
+        assert_eq!(cli.repack_interval_secs, Some(900));
         assert!(cli.once);
         assert!(cli.dry_run);
         Ok(())
     }
 
     #[test]
-    fn config_toml_resolves_store_keys_and_lease_parameters() -> TestResult {
+    fn parse_domain_arg_handles_public_private_prefix_and_bare_names() -> TestResult {
+        assert_eq!(parse_domain_arg("public")?, Domain::Public);
+        assert_eq!(
+            parse_domain_arg("private/team-a")?,
+            Domain::Private(b"team-a".to_vec())
+        );
+        assert_eq!(
+            parse_domain_arg("team-a")?,
+            Domain::Private(b"team-a".to_vec())
+        );
+        assert!(parse_domain_arg("private/").is_err());
+        assert!(parse_domain_arg("bad/nested/name").is_err());
+
+        assert_eq!(probe_prefix_for_domains(&[Domain::Public])?, "public/");
+        assert_eq!(
+            probe_prefix_for_domains(&[Domain::Private(b"team-a".to_vec())])?,
+            "private/team-a/"
+        );
+        assert_eq!(
+            probe_prefix_for_domains(&[Domain::Public, Domain::Private(b"team-a".to_vec())])?,
+            ""
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn config_toml_resolves_multi_domain_exposures_retention_and_keys() -> TestResult {
         let tmp = tempfile::TempDir::new()?;
         let cfg_path = tmp.path().join("config.toml");
         fs::write(
@@ -805,6 +841,26 @@ ipcDir = "/run/terrane"
 kind = "directory"
 location = "file:///var/lib/terrane/store"
 home = true
+
+[[exposures]]
+view = "nix-public"
+domain = "public"
+surface = "nix"
+endpoint = "https://cache.example.test/nix"
+reader = "following"
+tokenFile = "/var/lib/terrane/tokens/nix.token"
+retention = 86400
+quotaBytes = 1073741824
+
+[[exposures]]
+view = "reapi-team-a"
+domain = "team-a"
+surface = "reapi"
+endpoint = "https://cache.example.test/reapi"
+reader = "following"
+tokenFile = "/var/lib/terrane/tokens/reapi.token"
+retention = 3600
+quotaBytes = 536870912
 
 [catalog]
 catalogId = "0102030405060708090a0b0c0d0e0f10"
@@ -828,11 +884,49 @@ trustedTouchWriters = ["cccccccccccccccccccccccccccccccccccccccccccccccccccccccc
             "--config",
             &cfg_path.display().to_string(),
         ])?;
-        let resolved = resolve_args(&cli, &Domain::Public)?;
+        let resolved = resolve_args(&cli)?;
         assert_eq!(
             resolved.store_url.as_deref(),
             Some("file:///var/lib/terrane/store")
         );
+        assert_eq!(resolved.domains.len(), 2);
+        assert!(resolved.domains.contains(&Domain::Public));
+        assert!(
+            resolved
+                .domains
+                .contains(&Domain::Private(b"team-a".to_vec()))
+        );
+
+        let pub_ret = resolved
+            .retention_by_domain
+            .get(&Domain::Public)
+            .ok_or("missing public retention")?;
+        assert_eq!(
+            pub_ret.get(b"nix".as_slice()),
+            Some(&NsRetention {
+                idle_ttl: Some(86_400),
+                quota_bytes: Some(1_073_741_824),
+            })
+        );
+        let priv_ret = resolved
+            .retention_by_domain
+            .get(&Domain::Private(b"team-a".to_vec()))
+            .ok_or("missing private retention")?;
+        assert_eq!(
+            priv_ret.get(b"reapi-cas".as_slice()),
+            Some(&NsRetention {
+                idle_ttl: Some(3_600),
+                quota_bytes: Some(536_870_912),
+            })
+        );
+        assert_eq!(
+            priv_ret.get(b"reapi-ac".as_slice()),
+            Some(&NsRetention {
+                idle_ttl: Some(3_600),
+                quota_bytes: Some(536_870_912),
+            })
+        );
+
         assert_eq!(resolved.holder_prefix, "compact-node-1");
         assert_eq!(
             resolved.snapshot_key_file,

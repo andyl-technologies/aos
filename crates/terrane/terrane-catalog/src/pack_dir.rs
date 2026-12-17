@@ -34,7 +34,7 @@ pub const PACK_DIR_INNER_DOMAIN: &[u8] = b"terrane-pack-dir-inner-v1";
 pub const PACK_DIR_ROOT_DOMAIN: &[u8] = b"terrane-pack-dir-root-v1";
 
 /// Storage location of a pack holding an object (`Terrane.Multimap.PackLocation`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PackLocation {
     /// Main compacted pack under `<domain>/packs/<pack_id>-<nonce>`.
     Main {
@@ -512,14 +512,20 @@ pub fn is_pack_dir_canonical(rows: &[(Digest, PackDirEntry)]) -> bool {
 /// keeping the last-inserted entry on duplicate digests (`Terrane.Multimap.normalizePackDir`).
 #[must_use]
 pub fn normalize_pack_dir(rows: &[(Digest, PackDirEntry)]) -> Vec<(Digest, PackDirEntry)> {
-    let mut out: Vec<(Digest, PackDirEntry)> = Vec::with_capacity(rows.len());
-    for (id, entry) in rows {
-        match out.binary_search_by_key(id, |(k, _)| *k) {
-            Ok(idx) => out[idx].1 = entry.clone(),
-            Err(idx) => out.insert(idx, (*id, entry.clone())),
-        }
-    }
-    out
+    // Sort `(digest, original_index)` in `O(M log M)` ascending by digest and
+    // descending by original index so `dedup_by` retains the last-inserted row
+    // for every duplicate digest without cloning overwritten entries.
+    let mut order: Vec<(Digest, usize)> = rows
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, _))| (*id, idx))
+        .collect();
+    order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    order.dedup_by(|a, b| a.0 == b.0);
+    order
+        .into_iter()
+        .map(|(id, idx)| (id, rows[idx].1.clone()))
+        .collect()
 }
 
 /// Encodes a `pack-dir` Prolly leaf shard into canonical CBOR bytes.
