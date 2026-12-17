@@ -36,12 +36,15 @@ use crate::client::transport::{
 use crate::error::{Error, ErrorKind, Result, RetryAdvice};
 use crate::io::{BlobChunk, BlobReader};
 use crate::types::crypto::{Credentials, PublicKey, SigningKey};
-use crate::types::ids::{BlobId, CatalogId, ObjectDigest, ObjectKind};
+use crate::types::ids::{BlobId, CatalogId, CommitId, ObjectDigest, ObjectKind, TreeId};
 use crate::types::naming::{Domain, Namespace, WriterId};
 use crate::types::provenance::{
     AdminCapability, FreshnessPolicy, RecallRequest, Selector, SignedEndorsement, SnapshotTrust,
     TrustPolicy, WriteCapability,
 };
+
+#[cfg(feature = "host-cache")]
+pub use crate::test_host_cache::{HostCacheVerb, TestHostCache};
 
 const DEFAULT_TEST_START_SECS: u64 = 1_700_000_000;
 
@@ -719,6 +722,35 @@ impl ReadTransport for FaultingReadTransport {
             .catalog_scan_page(domain, namespace, prefix, after, limit, selector)
             .await
     }
+
+    fn effective_catalog_selector(
+        &self,
+        selector: Option<&Selector>,
+    ) -> terrane_catalog::provenance::Selector {
+        self.inner.effective_catalog_selector(selector)
+    }
+
+    async fn load_raw_catalog_variants(
+        &self,
+        domain: &Domain,
+        namespace: &[u8],
+        key: &[u8],
+        selector: Option<&Selector>,
+    ) -> Result<(
+        Vec<terrane_catalog::provenance::Variant>,
+        terrane_catalog::recall::RecallSet,
+    )> {
+        if let Some(fault) = self.faults.take(FaultTarget::CatalogRead) {
+            return Err(fault.into_error("resolve_ref"));
+        }
+        self.inner
+            .load_raw_catalog_variants(domain, namespace, key, selector)
+            .await
+    }
+
+    async fn load_recall_set(&self, domain: &Domain) -> Result<terrane_catalog::recall::RecallSet> {
+        self.inner.load_recall_set(domain).await
+    }
 }
 
 struct FaultingWriteTransport {
@@ -771,5 +803,18 @@ impl WriteTransport for FaultingWriteTransport {
             return Err(fault.into_error("recall_global"));
         }
         self.inner.recall_global(admin, recall).await
+    }
+
+    fn build_signed_commit(
+        &self,
+        writer_id: &WriterId,
+        tree_id: TreeId,
+        parents: Vec<CommitId>,
+        author: &str,
+        message: &str,
+        time: Option<u64>,
+    ) -> Result<(CommitId, Vec<u8>)> {
+        self.inner
+            .build_signed_commit(writer_id, tree_id, parents, author, message, time)
     }
 }
