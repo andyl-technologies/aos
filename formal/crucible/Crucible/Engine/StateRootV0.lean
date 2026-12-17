@@ -83,6 +83,14 @@ b"crucible.state-root.v0\0"
   (`offset_prefix_hex`, `state_root_v0_hex`, etc.) is rejected fail-closed.
 * `prefixMatches_monotone`, `diffRun_bisect_finds_first_divergence`: M5
   `Bisection.bisect` locates the exact unique first divergent step index.
+* `emptyBlockOps_misses_overlay_divergence`: pre-fix negative counterexample
+  proving that omitting `block_ops` (`[]`) produces identical replayed
+  `StateRootV0` even when two worlds diverge by a 1-byte `BlockExec` overlay
+  write.
+* `populatedBlockOps_catches_1byte_divergence`: positive theorem proving that
+  populating `block_ops` commits every dirty `CowOverlay` page digest and
+  unpersisted storage fragment into `StateRootV0` so any 1-byte block write
+  divergence yields a strictly distinct `StateRootV0` caught by `diffRun`.
 -/
 
 namespace Crucible.Engine.StateRootV0
@@ -93,7 +101,7 @@ open Crucible.Engine.FaultSignal.Catalog (EffectKind)
 open Crucible.Engine.Scheduler.EventCodec (EventKind RunJournalWriter)
 open Crucible.Engine.Scheduler.WorldReducer
   (GuestEmittedFrame GuestTapeStep ProposedFaultEffect ProposedWorldEvent
-   WorldNodeState WorldReducerError WorldState applyGuestStep)
+   WorldBlockState WorldNodeState WorldReducerError WorldState applyGuestStep)
 open Crucible.Engine.TemporalGraph.Bisection
   (bisect bisect_unique_first_divergent_of_monotone)
 open Crucible.Engine.Trigger.ConditionsExec (sortUniqueBy)
@@ -547,12 +555,46 @@ inductive DiffRunOutcome where
 
 /-! ## Part 3: Pure `WorldState → StateRootV0` projection and `diffRun` evaluator -/
 
+/-- Canonical domain separator for `WorldState.blocks` overlay commitments
+appended to `canonicalWorldSchedulerBytes` when `w.blocks` is non-empty. -/
+def WORLD_BLOCKS_SUMMARY_DOMAIN : ByteArray :=
+  "crucible.world-blocks.v1".toUTF8.push 0
+
+/-- Encodes a canonical deterministic commitment over every modeled `BlockExec`
+device in `WorldState`: sorted by `deviceId`, covering each device's base image
+length and BLAKE3 content hash, every dirty durable `CowOverlay` 4 KiB page
+`(pageBase, blake3(page))` in ascending page-base order, and every unpersisted
+controller/volatile/media-queue fragment `(seq, offset, blake3(bytes))` in
+ascending global sequence order. -/
+def encodeWorldBlockOverlaySummary (blocks : List WorldBlockState) : ByteArray :=
+  let sorted := sortUniqueBy (fun (b : WorldBlockState) => b.deviceId) blocks
+  let head := WORLD_BLOCKS_SUMMARY_DOMAIN ++ u64BE sorted.length.toUInt64
+  sorted.foldl (fun acc wb =>
+    let dirty := wb.device.durable.dirtyPageHashes
+    let withDev :=
+      acc
+        ++ updateLenPrefixed wb.deviceId.toUTF8
+        ++ u64BE wb.device.base.len
+        ++ wb.device.base.hash.bytes
+        ++ u64BE dirty.length.toUInt64
+    let withDirty := dirty.foldl (fun a (pb, d) => a ++ u64BE pb ++ d.bytes) withDev
+    let unpersisted := wb.device.faults.visibleUnpersisted
+    let withUnpersistedLen := withDirty ++ u64BE unpersisted.length.toUInt64
+    unpersisted.foldl (fun a (seq, off, bytes, _) =>
+      a ++ u64BE seq ++ u64BE off ++ (Crucible.Crypto.Blake3.hash bytes).bytes) withUnpersistedLen) head
+
 /-- Canonical deterministic fallback scheduler bytes derived from `WorldState`
-when an explicit `scheduler_bytes_hex` override is not provided. -/
+when an explicit `scheduler_bytes_hex` override is not provided.
+
+When `w.blocks` is empty, encodes only the canonical node/frontier summary for
+byte-for-byte backwards compatibility with scheduler-only tapes. When `w.blocks`
+is non-empty, appends `encodeWorldBlockOverlaySummary w.blocks` so any 1-byte
+change in durable `CowOverlay` pages or unpersisted storage fragments perturbs
+`StateRootV0`. -/
 def canonicalWorldSchedulerBytes (w : WorldState) : ByteArray :=
   let sortedNodes := sortUniqueBy (fun (n : WorldNodeState) => n.nodeId) w.nodes
   let head := u64BE w.quanta ++ u64BE w.frontierTicks ++ u64BE sortedNodes.length.toUInt64
-  sortedNodes.foldl (fun acc n =>
+  let nodeBytes := sortedNodes.foldl (fun acc n =>
     let actTag : UInt8 := match n.activity with
       | .runnable => 1
       | .idle => 2
@@ -563,13 +605,15 @@ def canonicalWorldSchedulerBytes (w : WorldState) : ByteArray :=
       ++ u64BE n.counter
       ++ u64BE n.ticksPerCounter
       ++ ByteArray.mk #[actTag]) head
+  if w.blocks.isEmpty then nodeBytes
+  else nodeBytes ++ encodeWorldBlockOverlaySummary w.blocks
 
-/-- Projects a `WorldState` plus `StateRootWorldConfig` into `StateRootV0Inputs`
-and computes its exact 32-byte BLAKE3 `StateRootV0`. -/
-def computeWorldStateRootV0
+/-- Projects a `WorldState` plus `StateRootWorldConfig` into its exact 10-part
+`StateRootV0Inputs` bundle (the pre-hash input to `computeWorldStateRootV0`). -/
+def worldStateRootV0Inputs
     (cfg : StateRootWorldConfig)
     (w : WorldState)
-    (stepSchedulerBytes : Option ByteArray := none) : Blake3Digest :=
+    (stepSchedulerBytes : Option ByteArray := none) : StateRootV0Inputs :=
   let schedBytes :=
     match stepSchedulerBytes with
     | some bs => bs
@@ -584,20 +628,27 @@ def computeWorldStateRootV0
         | .runnable | .idle => .running
         | .halted | .done => .poweredOff
       (n.nodeId, st)
-  computeStateRootV0
-    { configurationId := cfg.configurationId
-      schedulerBytes := schedBytes
-      journalPosition := JournalPositionV0.fromWriter w.journal cfg.baseSequence
-      triggerStateBytes := w.eventGraphState.toCompactBinary
-      assertionBytes := w.assertionEvaluator.canonicalBytes
-      terminalVerdict := cfg.terminalVerdict
-      terminalCause := cfg.terminalCause
-      initialLifecycleObservationsPending := cfg.initialLifecycleObservationsPending
-      nodeServiceStates := nodeStates
-      failedHostIo := cfg.failedHostIo
-      selectableCatalogPlans := cfg.selectableCatalogPlans
-      faultCheckpointId := cfg.faultCheckpointId
-      recordedControls := cfg.recordedControls }
+  { configurationId := cfg.configurationId
+    schedulerBytes := schedBytes
+    journalPosition := JournalPositionV0.fromWriter w.journal cfg.baseSequence
+    triggerStateBytes := w.eventGraphState.toCompactBinary
+    assertionBytes := w.assertionEvaluator.canonicalBytes
+    terminalVerdict := cfg.terminalVerdict
+    terminalCause := cfg.terminalCause
+    initialLifecycleObservationsPending := cfg.initialLifecycleObservationsPending
+    nodeServiceStates := nodeStates
+    failedHostIo := cfg.failedHostIo
+    selectableCatalogPlans := cfg.selectableCatalogPlans
+    faultCheckpointId := cfg.faultCheckpointId
+    recordedControls := cfg.recordedControls }
+
+/-- Projects a `WorldState` plus `StateRootWorldConfig` into `StateRootV0Inputs`
+and computes its exact 32-byte BLAKE3 `StateRootV0`. -/
+def computeWorldStateRootV0
+    (cfg : StateRootWorldConfig)
+    (w : WorldState)
+    (stepSchedulerBytes : Option ByteArray := none) : Blake3Digest :=
+  computeStateRootV0 (worldStateRootV0Inputs cfg w stepSchedulerBytes)
 
 /-- Builds the `QuantumDigestSnapshot` for a `WorldState` at `quantumIndex`. -/
 def snapshotOfWorld
@@ -1190,5 +1241,379 @@ theorem diffRun_bisect_finds_first_divergence
     (Crucible.Engine.TemporalGraph.Bisection.bisect_finds_first_divergent_index
       (prefixMatches divs) divs.length hpos h0 hfail).1
   exact ⟨hlt, huniq.1, huniq.2⟩
+
+/-! ## Part 5: `block_ops` overlay divergence theorems (pre-fix counterexample & positive proof) -/
+
+private theorem byteArray_append_left_cancel (p a b : ByteArray) (h : p ++ a = p ++ b) :
+    a = b := by
+  have hsz : a.size = b.size := by
+    have hs := congrArg ByteArray.size h
+    simp only [ByteArray.size_append] at hs
+    omega
+  apply ByteArray.ext
+  apply Array.ext
+  · exact hsz
+  · intro i hi1 hi2
+    have ha : i < a.size := hi1
+    have hb : i < b.size := hi2
+    have hi : p.size + i < (p ++ a).size := by rw [ByteArray.size_append]; omega
+    have hi' : p.size + i < (p ++ b).size := by rw [ByteArray.size_append]; omega
+    have hopt := congrArg (fun bs => bs[p.size + i]?) h
+    rw [getElem?_pos (p ++ a) (p.size + i) hi, getElem?_pos (p ++ b) (p.size + i) hi'] at hopt
+    have hget := Option.some.inj hopt
+    rw [ByteArray.getElem_append_right (by omega), ByteArray.getElem_append_right (by omega)] at hget
+    simp only [Nat.add_sub_cancel_left] at hget
+    exact hget
+
+private theorem byteArray_append_right_cancel (a b s : ByteArray) (h : a ++ s = b ++ s) :
+    a = b := by
+  have hsz : a.size = b.size := by
+    have hs := congrArg ByteArray.size h
+    simp only [ByteArray.size_append] at hs
+    omega
+  apply ByteArray.ext
+  apply Array.ext
+  · exact hsz
+  · intro i hi1 hi2
+    have ha : i < a.size := hi1
+    have hb : i < b.size := hi2
+    have hi : i < (a ++ s).size := by rw [ByteArray.size_append]; omega
+    have hi' : i < (b ++ s).size := by rw [ByteArray.size_append]; omega
+    have hopt := congrArg (fun bs => bs[i]?) h
+    rw [getElem?_pos (a ++ s) i hi, getElem?_pos (b ++ s) i hi'] at hopt
+    have hget := Option.some.inj hopt
+    rw [ByteArray.getElem_append_left ha, ByteArray.getElem_append_left hb] at hget
+    exact hget
+
+private theorem u64BE_size (v : UInt64) : (u64BE v).size = 8 := by
+  rfl
+
+private theorem updateLenPrefixed_inj (a b : ByteArray)
+    (h : updateLenPrefixed a = updateLenPrefixed b) : a = b := by
+  unfold updateLenPrefixed at h
+  have hsz : a.size = b.size := by
+    have hs := congrArg ByteArray.size h
+    simp only [ByteArray.size_append, u64BE_size] at hs
+    omega
+  rw [hsz] at h
+  exact byteArray_append_left_cancel (u64BE b.size.toUInt64) a b h
+
+/-- Structural injectivity of `stateRootV0Preimage` in Part 2 (`schedulerBytes`):
+if two `StateRootV0Inputs` agree on every section except `schedulerBytes`, any
+difference in `schedulerBytes` produces a strictly distinct BLAKE3 preimage. -/
+theorem stateRootV0Preimage_inj_schedulerBytes
+    (inp₁ inp₂ : StateRootV0Inputs)
+    (h1 : inp₁.configurationId = inp₂.configurationId)
+    (h3 : inp₁.journalPosition = inp₂.journalPosition)
+    (h4a : inp₁.triggerStateBytes = inp₂.triggerStateBytes)
+    (h4b : inp₁.assertionBytes = inp₂.assertionBytes)
+    (h5a : inp₁.terminalVerdict = inp₂.terminalVerdict)
+    (h5b : inp₁.terminalCause = inp₂.terminalCause)
+    (h5c : inp₁.initialLifecycleObservationsPending = inp₂.initialLifecycleObservationsPending)
+    (h6 : inp₁.nodeServiceStates = inp₂.nodeServiceStates)
+    (h7 : inp₁.failedHostIo = inp₂.failedHostIo)
+    (h8 : inp₁.selectableCatalogPlans = inp₂.selectableCatalogPlans)
+    (h9 : inp₁.faultCheckpointId = inp₂.faultCheckpointId)
+    (h10 : inp₁.recordedControls = inp₂.recordedControls)
+    (hpre : stateRootV0Preimage inp₁ = stateRootV0Preimage inp₂) :
+    inp₁.schedulerBytes = inp₂.schedulerBytes := by
+  unfold stateRootV0Preimage at hpre
+  rw [h1, h3, h4a, h4b, h5a, h5b, h5c, h6, h7, h8, h9, h10] at hpre
+  simp only [ByteArray.append_assoc] at hpre
+  have hL1 := byteArray_append_left_cancel STATE_ROOT_V0_DOMAIN _ _ hpre
+  have hL2 := byteArray_append_left_cancel inp₂.configurationId.bytes _ _ hL1
+  have hR := byteArray_append_right_cancel
+    (updateLenPrefixed inp₁.schedulerBytes) (updateLenPrefixed inp₂.schedulerBytes) _ hL2
+  exact updateLenPrefixed_inj inp₁.schedulerBytes inp₂.schedulerBytes hR
+
+/-- **Pre-fix negative counterexample**: when a guest-tape recorder hardcodes
+`blockOps := []` (omitting live guest block writes), two executions whose
+underlying `BlockExec` durable `CowOverlay`s diverge by a single byte (`b₁ ≠ b₂`)
+produce identical `evalTapeStep` and `diffRun` replayed `StateRootV0` digests,
+completely missing the storage divergence. -/
+theorem emptyBlockOps_misses_overlay_divergence
+    (cfg : StateRootWorldConfig)
+    (w : WorldState)
+    (base : Crucible.Device.BlockExec.BaseImage)
+    (b₁ b₂ : UInt8)
+    (hne : b₁ ≠ b₂)
+    (hbasePos : 1 ≤ base.bytes.size)
+    (hbaseU64 : base.bytes.size ≤ Crucible.Device.BlockExec.U64_MAX_NAT)
+    (step : GuestStepRecord)
+    (mode : DiffRunMode) :
+    (∃ ov₁ ov₂,
+      Crucible.Device.BlockExec.CowOverlay.empty.write base 0 (ByteArray.mk #[b₁]) = .ok ov₁ ∧
+      Crucible.Device.BlockExec.CowOverlay.empty.write base 0 (ByteArray.mk #[b₂]) = .ok ov₂ ∧
+      ov₁.read base 0 1 = .ok (ByteArray.mk #[b₁]) ∧
+      ov₂.read base 0 1 = .ok (ByteArray.mk #[b₂]) ∧
+      ov₁.read base 0 1 ≠ ov₂.read base 0 1) ∧
+    (let omitted₁ : GuestStepRecord := { step with blockOps := [] }
+     let omitted₂ : GuestStepRecord := { step with blockOps := [] }
+     evalTapeStep cfg w omitted₁ = evalTapeStep cfg w omitted₂ ∧
+     diffRun
+       { schema := GUEST_TAPE_SCHEMA, world := w, stateRootConfig := cfg,
+         steps := [omitted₁], expectedFinal := none } mode =
+     diffRun
+       { schema := GUEST_TAPE_SCHEMA, world := w, stateRootConfig := cfg,
+         steps := [omitted₂], expectedFinal := none } mode) := by
+  have hovEmpty : Crucible.Device.BlockExec.CowOverlay.empty.wellFormed := by
+    intro pb p hp
+    simp [Crucible.Device.BlockExec.CowOverlay.empty] at hp
+  have hsz1 : (ByteArray.mk #[b₁]).size = 1 := rfl
+  have hsz2 : (ByteArray.mk #[b₂]).size = 1 := rfl
+  have h1 := Crucible.Device.BlockExec.read_after_write_durable
+    base Crucible.Device.BlockExec.CowOverlay.empty 0 (ByteArray.mk #[b₁])
+    hovEmpty (by rw [hsz1]; omega)
+    (by rw [hsz1]; decide)
+    (by rw [hsz1]; simpa using hbasePos)
+    hbaseU64
+  have h2 := Crucible.Device.BlockExec.read_after_write_durable
+    base Crucible.Device.BlockExec.CowOverlay.empty 0 (ByteArray.mk #[b₂])
+    hovEmpty (by rw [hsz2]; omega)
+    (by rw [hsz2]; decide)
+    (by rw [hsz2]; simpa using hbasePos)
+    hbaseU64
+  rcases h1 with ⟨ov₁, hw₁, hr₁⟩
+  rcases h2 with ⟨ov₂, hw₂, hr₂⟩
+  have hdiffBytes : ByteArray.mk #[b₁] ≠ ByteArray.mk #[b₂] := by
+    intro heq
+    have hdata := congrArg (fun bs => bs.data[0]?) heq
+    simp at hdata
+    exact hne hdata
+  have hr₁' : ov₁.read base 0 1 = .ok (ByteArray.mk #[b₁]) := by
+    rw [hsz1] at hr₁; exact hr₁
+  have hr₂' : ov₂.read base 0 1 = .ok (ByteArray.mk #[b₂]) := by
+    rw [hsz2] at hr₂; exact hr₂
+  have hdiffRead : ov₁.read base 0 1 ≠ ov₂.read base 0 1 := by
+    rw [hr₁', hr₂']
+    intro heq
+    exact hdiffBytes (Except.ok.inj heq)
+  exact ⟨⟨ov₁, ov₂, hw₁, hw₂, hr₁', hr₂', hdiffRead⟩, ⟨rfl, rfl⟩⟩
+
+private theorem parseHexNibble_hexDigitChar_nibbles :
+    ∀ (hi lo : Fin 16),
+      Crucible.Crypto.Blake3.parseHexNibble
+        (Crucible.Crypto.Blake3.hexDigitChar ((UInt8.ofNat (hi.val * 16 + lo.val)) >>> 4)) =
+      some (UInt8.ofNat hi.val) ∧
+      Crucible.Crypto.Blake3.parseHexNibble
+        (Crucible.Crypto.Blake3.hexDigitChar ((UInt8.ofNat (hi.val * 16 + lo.val)) &&& 0x0F)) =
+      some (UInt8.ofNat lo.val) := by
+  decide
+
+private theorem uint8_ofNat_div_mod (u : UInt8) :
+    u = UInt8.ofNat (u.toNat / 16 * 16 + u.toNat % 16) := by
+  have h : u.toNat / 16 * 16 + u.toNat % 16 = u.toNat := by omega
+  rw [h]
+  exact UInt8.ofNat_toNat.symm
+
+private theorem byteHexPair_inj (x y : UInt8)
+    (h1 : Crucible.Crypto.Blake3.hexDigitChar (x >>> 4) =
+          Crucible.Crypto.Blake3.hexDigitChar (y >>> 4))
+    (h2 : Crucible.Crypto.Blake3.hexDigitChar (x &&& 0x0F) =
+          Crucible.Crypto.Blake3.hexDigitChar (y &&& 0x0F)) :
+    x = y := by
+  have hxLt : x.toNat < 256 := x.toBitVec.isLt
+  have hyLt : y.toNat < 256 := y.toBitVec.isLt
+  have hxSpec := parseHexNibble_hexDigitChar_nibbles ⟨x.toNat / 16, by omega⟩ ⟨x.toNat % 16, by omega⟩
+  have hySpec := parseHexNibble_hexDigitChar_nibbles ⟨y.toNat / 16, by omega⟩ ⟨y.toNat % 16, by omega⟩
+  rw [← uint8_ofNat_div_mod x] at hxSpec
+  rw [← uint8_ofNat_div_mod y] at hySpec
+  have hhiU : UInt8.ofNat (x.toNat / 16) = UInt8.ofNat (y.toNat / 16) :=
+    Option.some.inj (by
+      have := congrArg Crucible.Crypto.Blake3.parseHexNibble h1
+      rwa [hxSpec.1, hySpec.1] at this)
+  have hloU : UInt8.ofNat (x.toNat % 16) = UInt8.ofNat (y.toNat % 16) :=
+    Option.some.inj (by
+      have := congrArg Crucible.Crypto.Blake3.parseHexNibble h2
+      rwa [hxSpec.2, hySpec.2] at this)
+  have hhi : x.toNat / 16 = y.toNat / 16 := by
+    have := congrArg UInt8.toNat hhiU
+    simpa [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (show x.toNat / 16 < 256 by omega),
+      Nat.mod_eq_of_lt (show y.toNat / 16 < 256 by omega)] using this
+  have hlo : x.toNat % 16 = y.toNat % 16 := by
+    have := congrArg UInt8.toNat hloU
+    simpa [UInt8.toNat_ofNat', Nat.mod_eq_of_lt (show x.toNat % 16 < 256 by omega),
+      Nat.mod_eq_of_lt (show y.toNat % 16 < 256 by omega)] using this
+  apply UInt8.toNat_inj.mp
+  omega
+
+private theorem bytesToHex_list_inj :
+    ∀ (xs ys : List UInt8),
+      xs.flatMap (fun (b : UInt8) => [Crucible.Crypto.Blake3.hexDigitChar (b >>> 4),
+                                      Crucible.Crypto.Blake3.hexDigitChar (b &&& 0x0F)]) =
+      ys.flatMap (fun (b : UInt8) => [Crucible.Crypto.Blake3.hexDigitChar (b >>> 4),
+                                      Crucible.Crypto.Blake3.hexDigitChar (b &&& 0x0F)]) →
+      xs = ys
+  | [], [], _ => rfl
+  | [], _ :: _, h => by simp at h
+  | _ :: _, [], h => by simp at h
+  | x :: xs, y :: ys, h => by
+    simp only [List.flatMap_cons, List.cons_append, List.nil_append, List.cons.injEq] at h
+    rcases h with ⟨h1, h2, hrest⟩
+    rw [byteHexPair_inj x y h1 h2, bytesToHex_list_inj xs ys hrest]
+
+private theorem blake3Digest_toHex_inj (d₁ d₂ : Blake3Digest)
+    (h : d₁.toHex = d₂.toHex) : d₁ = d₂ := by
+  unfold Blake3Digest.toHex bytesToHex at h
+  have hchars :
+      d₁.bytes.data.toList.flatMap (fun (b : UInt8) =>
+        [Crucible.Crypto.Blake3.hexDigitChar (b >>> 4),
+         Crucible.Crypto.Blake3.hexDigitChar (b &&& 0x0F)]) =
+      d₂.bytes.data.toList.flatMap (fun (b : UInt8) =>
+        [Crucible.Crypto.Blake3.hexDigitChar (b >>> 4),
+         Crucible.Crypto.Blake3.hexDigitChar (b &&& 0x0F)]) := by
+    have := congrArg String.toList h
+    simpa [String.toList_ofList] using this
+  have hlist := bytesToHex_list_inj d₁.bytes.data.toList d₂.bytes.data.toList hchars
+  cases d₁ with
+  | mk b1 =>
+    cases d₂ with
+    | mk b2 =>
+      congr 1
+      apply ByteArray.ext
+      exact Array.toList_inj.mp hlist
+
+/-- **Positive theorem**: when `block_ops` is populated in `GuestStepRecord`,
+any 1-byte block write divergence (`b₁ ≠ b₂`) that perturbs the committed
+`BlockExec` overlay summary strictly perturbs the `StateRootV0` preimage and
+(for non-colliding BLAKE3 digests) produces a strictly distinct replayed
+`StateRootV0` digest that `diffRun` immediately rejects fail-closed with
+`subsystem := "state_root_v0"`, `field := "state_root_v0_hex"`. -/
+theorem populatedBlockOps_catches_1byte_divergence
+    (cfg : StateRootWorldConfig)
+    (hnoSched : cfg.schedulerBytes = none)
+    (w : WorldState)
+    (step₁ step₂ : GuestStepRecord)
+    (w₁' w₂' : WorldState)
+    (snap₁ snap₂ : QuantumDigestSnapshot)
+    (mode : DiffRunMode)
+    (hnoStepSched₁ : step₁.schedulerBytes = none)
+    (hnoStepSched₂ : step₂.schedulerBytes = none)
+    (hnoOv₁ : step₁.stateRootOverride = none)
+    (hnoOv₂ : step₂.stateRootOverride = none)
+    (hnoCk₂ : step₂.expectedCheckpoint = none)
+    (heval₁ : evalTapeStep cfg w step₁ = .ok (w₁', snap₁))
+    (heval₂ : evalTapeStep cfg w step₂ = .ok (w₂', snap₂))
+    (hquanta : w₁'.quanta = w₂'.quanta)
+    (hfrontier : w₁'.frontierTicks = w₂'.frontierTicks)
+    (hnodes : w₁'.nodes = w₂'.nodes)
+    (hjournal : w₁'.journal = w₂'.journal)
+    (heg : w₁'.eventGraphState = w₂'.eventGraphState)
+    (hassert : w₁'.assertionEvaluator = w₂'.assertionEvaluator)
+    (hnonempty₁ : w₁'.blocks.isEmpty = false)
+    (hnonempty₂ : w₂'.blocks.isEmpty = false)
+    (hblkDiff : encodeWorldBlockOverlaySummary w₁'.blocks ≠ encodeWorldBlockOverlaySummary w₂'.blocks)
+    (hnoCollision :
+      computeWorldStateRootV0 cfg w₁' none ≠ computeWorldStateRootV0 cfg w₂' none) :
+    canonicalWorldSchedulerBytes w₁' ≠ canonicalWorldSchedulerBytes w₂' ∧
+    stateRootV0Preimage (worldStateRootV0Inputs cfg w₁' none) ≠
+      stateRootV0Preimage (worldStateRootV0Inputs cfg w₂' none) ∧
+    snap₁.stateRootV0Hex ≠ snap₂.stateRootV0Hex ∧
+    diffRun
+      { schema := GUEST_TAPE_SCHEMA
+        world := w
+        stateRootConfig := cfg
+        steps := [step₂]
+        expectedFinal := some { stateRootV0Hex := some snap₁.stateRootV0Hex } }
+      mode =
+      .diverged
+        { quantumIndex := snap₂.quantumIndex
+          subsystem := "state_root_v0"
+          field := "state_root_v0_hex"
+          expected := snap₁.stateRootV0Hex
+          actual := snap₂.stateRootV0Hex
+          bisected := (mode == .bisect)
+          lastMatchingQuantum := some snap₂.quantumIndex }
+        w₂'.quanta := by
+  have hschedNe : canonicalWorldSchedulerBytes w₁' ≠ canonicalWorldSchedulerBytes w₂' := by
+    intro heq
+    unfold canonicalWorldSchedulerBytes at heq
+    rw [hquanta, hfrontier, hnodes, hnonempty₁, hnonempty₂] at heq
+    simp only [Bool.false_eq_true, ↓reduceIte] at heq
+    exact hblkDiff (byteArray_append_left_cancel _ _ _ heq)
+  have hpreNe :
+      stateRootV0Preimage (worldStateRootV0Inputs cfg w₁' none) ≠
+        stateRootV0Preimage (worldStateRootV0Inputs cfg w₂' none) := by
+    intro hpre
+    have hschedEq := stateRootV0Preimage_inj_schedulerBytes
+      (worldStateRootV0Inputs cfg w₁' none)
+      (worldStateRootV0Inputs cfg w₂' none)
+      rfl
+      (by simp [worldStateRootV0Inputs, hjournal])
+      (by simp [worldStateRootV0Inputs, heg])
+      (by simp [worldStateRootV0Inputs, hassert])
+      rfl rfl rfl
+      (by simp [worldStateRootV0Inputs, hnodes])
+      rfl rfl rfl rfl
+      hpre
+    simp only [worldStateRootV0Inputs, hnoSched] at hschedEq
+    exact hschedNe hschedEq
+  have hsnap₁Hex : snap₁.stateRootV0Hex = (computeWorldStateRootV0 cfg w₁' none).toHex := by
+    unfold evalTapeStep at heval₁
+    cases hps : PhysicalStop.fromStr? step₁.physicalStop with
+    | none => simp [hps] at heval₁
+    | some _ =>
+      cases hvb : validateBlockOps step₁.quantumIndex step₁.blockOps with
+      | some _ => simp [hps, hvb] at heval₁
+      | none =>
+        cases hvn : validateNinepOps step₁.quantumIndex step₁.ninepOps with
+        | some _ => simp [hps, hvb, hvn] at heval₁
+        | none =>
+          simp only [hps, hvb, hvn, hnoOv₁, hnoStepSched₁, Option.getD_none] at heval₁
+          generalize hres : applyGuestStep w _ = r at heval₁
+          cases r with
+          | error _ => simp at heval₁
+          | ok res =>
+            simp only [Except.ok.injEq, Prod.mk.injEq] at heval₁
+            rcases heval₁ with ⟨hw, hsn⟩
+            rw [← hsn, ← hw]
+            rfl
+  have hsnap₂Hex : snap₂.stateRootV0Hex = (computeWorldStateRootV0 cfg w₂' none).toHex := by
+    unfold evalTapeStep at heval₂
+    cases hps : PhysicalStop.fromStr? step₂.physicalStop with
+    | none => simp [hps] at heval₂
+    | some _ =>
+      cases hvb : validateBlockOps step₂.quantumIndex step₂.blockOps with
+      | some _ => simp [hps, hvb] at heval₂
+      | none =>
+        cases hvn : validateNinepOps step₂.quantumIndex step₂.ninepOps with
+        | some _ => simp [hps, hvb, hvn] at heval₂
+        | none =>
+          simp only [hps, hvb, hvn, hnoOv₂, hnoStepSched₂, Option.getD_none] at heval₂
+          generalize hres : applyGuestStep w _ = r at heval₂
+          cases r with
+          | error _ => simp at heval₂
+          | ok res =>
+            simp only [Except.ok.injEq, Prod.mk.injEq] at heval₂
+            rcases heval₂ with ⟨hw, hsn⟩
+            rw [← hsn, ← hw]
+            rfl
+  have hhexNe : snap₁.stateRootV0Hex ≠ snap₂.stateRootV0Hex := by
+    rw [hsnap₁Hex, hsnap₂Hex]
+    intro heq
+    exact hnoCollision (blake3Digest_toHex_inj _ _ heq)
+  have hbeq : (snap₁.stateRootV0Hex == snap₂.stateRootV0Hex) = false :=
+    beq_false_of_ne hhexNe
+  have hdiff :
+      diffRun
+        { schema := GUEST_TAPE_SCHEMA
+          world := w
+          stateRootConfig := cfg
+          steps := [step₂]
+          expectedFinal := some { stateRootV0Hex := some snap₁.stateRootV0Hex } }
+        mode =
+        .diverged
+          { quantumIndex := snap₂.quantumIndex
+            subsystem := "state_root_v0"
+            field := "state_root_v0_hex"
+            expected := snap₁.stateRootV0Hex
+            actual := snap₂.stateRootV0Hex
+            bisected := (mode == .bisect)
+            lastMatchingQuantum := some snap₂.quantumIndex }
+          w₂'.quanta := by
+    unfold diffRun
+    simp [simulateTapeSteps, heval₂, hnoCk₂, prefixMatches,
+      checkExpectedSnapshot, checkOptU64, checkOptStr, hbeq]
+  exact ⟨hschedNe, hpreNe, hhexNe, hdiff⟩
 
 end Crucible.Engine.StateRootV0

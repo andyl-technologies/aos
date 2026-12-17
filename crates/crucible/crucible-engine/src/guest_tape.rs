@@ -1122,7 +1122,7 @@ impl GuestTapeSlot {
 
 /// Encodes `bytes` as lowercase hexadecimal without external dependencies.
 #[must_use]
-pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
+pub fn encode_lower_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &byte in bytes {
@@ -1132,8 +1132,128 @@ pub(crate) fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Canonical domain separator for `WorldState.blocks` overlay commitments
+/// appended to `canonical_world_scheduler_bytes_for_tape_with_blocks`, matching
+/// `Crucible.Engine.StateRootV0.WORLD_BLOCKS_SUMMARY_DOMAIN` byte-for-byte.
+pub const WORLD_BLOCKS_SUMMARY_DOMAIN: &[u8] = b"crucible.world-blocks.v1\0";
+
+/// Canonical deterministic commitment inputs for one modeled block device,
+/// matching `Crucible.Engine.StateRootV0.encodeWorldBlockOverlaySummary`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GuestTapeBlockOverlayCommitment {
+    /// Canonical block device identifier (`device_id`).
+    pub device_id: String,
+    /// Base disk image length in bytes.
+    pub base_len: u64,
+    /// BLAKE3-256 content hash of the immutable base image.
+    pub base_hash: [u8; 32],
+    /// Dirty durable 4 KiB `CowOverlay` pages `(page_base, blake3(page))` in
+    /// ascending page-base order.
+    pub dirty_page_hashes: Vec<(u64, [u8; 32])>,
+    /// Unpersisted controller/volatile/media-queue fragments
+    /// `(sequence, offset, blake3(bytes))` in ascending sequence order.
+    pub unpersisted_fragments: Vec<(u64, u64, [u8; 32])>,
+}
+
+/// Zero-overhead observer staging buffer for per-quantum storage operations.
+///
+/// Mirrors [`GuestTapeSlot`] equality semantics: [`PartialEq`] and [`Eq`] always
+/// return `true` so comparing scheduler states with or without guest-tape
+/// recording attached remains invariant.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GuestTapeStorageBuffer {
+    inner: Option<Box<(Vec<GuestTapeBlockOp>, Vec<GuestTapeNinepOp>)>>,
+}
+
+impl PartialEq for GuestTapeStorageBuffer {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for GuestTapeStorageBuffer {}
+
+impl GuestTapeStorageBuffer {
+    /// Creates an empty staging buffer with zero heap allocation.
+    #[must_use]
+    pub(crate) const fn new() -> Self {
+        Self { inner: None }
+    }
+
+    /// Appends one observed block operation to the current quantum buffer.
+    pub(crate) fn push_block_op(&mut self, op: GuestTapeBlockOp) {
+        self.inner
+            .get_or_insert_with(|| Box::new((Vec::new(), Vec::new())))
+            .0
+            .push(op);
+    }
+
+    /// Appends one observed 9P2000.L operation to the current quantum buffer.
+    pub(crate) fn push_ninep_op(&mut self, op: GuestTapeNinepOp) {
+        self.inner
+            .get_or_insert_with(|| Box::new((Vec::new(), Vec::new())))
+            .1
+            .push(op);
+    }
+
+    /// Drains all staged storage operations for the completed quantum.
+    pub(crate) fn drain(&mut self) -> (Vec<GuestTapeBlockOp>, Vec<GuestTapeNinepOp>) {
+        match self.inner.take() {
+            Some(boxed) => *boxed,
+            None => (Vec::new(), Vec::new()),
+        }
+    }
+
+    /// Clears any staged operations without retaining capacity when recording is disabled.
+    pub(crate) fn clear(&mut self) {
+        self.inner = None;
+    }
+}
+
+/// Encodes the canonical deterministic block-overlay commitment bytes matching
+/// `Crucible.Engine.StateRootV0.encodeWorldBlockOverlaySummary` byte-for-byte.
+///
+/// Devices are sorted and deduplicated by `device_id` in lexicographic UTF-8
+/// byte order (last entry wins on duplicate key, matching Lean's `sortUniqueBy`).
+#[must_use]
+pub fn encode_world_block_overlay_summary(blocks: &[GuestTapeBlockOverlayCommitment]) -> Vec<u8> {
+    let mut sorted = BTreeMap::new();
+    for block in blocks {
+        sorted.insert(block.device_id.as_str(), block);
+    }
+
+    let mut bytes = Vec::with_capacity(WORLD_BLOCKS_SUMMARY_DOMAIN.len() + 8 + sorted.len() * 64);
+    bytes.extend_from_slice(WORLD_BLOCKS_SUMMARY_DOMAIN);
+    let dev_count = u64::try_from(sorted.len()).unwrap_or(u64::MAX);
+    bytes.extend_from_slice(&dev_count.to_be_bytes());
+    for (device_id, block) in sorted {
+        let id_bytes = device_id.as_bytes();
+        let id_len = u64::try_from(id_bytes.len()).unwrap_or(u64::MAX);
+        bytes.extend_from_slice(&id_len.to_be_bytes());
+        bytes.extend_from_slice(id_bytes);
+        bytes.extend_from_slice(&block.base_len.to_be_bytes());
+        bytes.extend_from_slice(&block.base_hash);
+        let dirty_count = u64::try_from(block.dirty_page_hashes.len()).unwrap_or(u64::MAX);
+        bytes.extend_from_slice(&dirty_count.to_be_bytes());
+        for &(page_base, digest) in &block.dirty_page_hashes {
+            bytes.extend_from_slice(&page_base.to_be_bytes());
+            bytes.extend_from_slice(&digest);
+        }
+        let unpersisted_count =
+            u64::try_from(block.unpersisted_fragments.len()).unwrap_or(u64::MAX);
+        bytes.extend_from_slice(&unpersisted_count.to_be_bytes());
+        for &(seq, offset, digest) in &block.unpersisted_fragments {
+            bytes.extend_from_slice(&seq.to_be_bytes());
+            bytes.extend_from_slice(&offset.to_be_bytes());
+            bytes.extend_from_slice(&digest);
+        }
+    }
+    bytes
+}
+
 /// Encodes the canonical deterministic fallback scheduler continuation bytes
-/// matching `Crucible.Engine.StateRootV0.canonicalWorldSchedulerBytes` byte-for-byte.
+/// matching `Crucible.Engine.StateRootV0.canonicalWorldSchedulerBytes` byte-for-byte
+/// for a scheduler-only world (no modeled block devices).
 ///
 /// Nodes are sorted and deduplicated by `node_id` in lexicographic UTF-8 order.
 /// Each node contributes `len_prefixed_be(node_id) || u64be(initial_icount)
@@ -1144,6 +1264,19 @@ pub fn canonical_world_scheduler_bytes_for_tape(
     quanta: u64,
     frontier_ticks: u64,
     nodes: &[GuestTapeNodeInit],
+) -> Vec<u8> {
+    canonical_world_scheduler_bytes_for_tape_with_blocks(quanta, frontier_ticks, nodes, &[])
+}
+
+/// Encodes the canonical deterministic fallback scheduler continuation bytes
+/// matching `Crucible.Engine.StateRootV0.canonicalWorldSchedulerBytes` byte-for-byte,
+/// appending [`encode_world_block_overlay_summary`] when `blocks` is non-empty.
+#[must_use]
+pub fn canonical_world_scheduler_bytes_for_tape_with_blocks(
+    quanta: u64,
+    frontier_ticks: u64,
+    nodes: &[GuestTapeNodeInit],
+    blocks: &[GuestTapeBlockOverlayCommitment],
 ) -> Vec<u8> {
     let mut sorted = BTreeMap::new();
     for node in nodes {
@@ -1163,6 +1296,9 @@ pub fn canonical_world_scheduler_bytes_for_tape(
         bytes.extend_from_slice(&node.initial_icount.to_be_bytes());
         bytes.extend_from_slice(&node.ticks_per_instruction.to_be_bytes());
         bytes.push(node_activity_wire_tag(node.activity.as_deref()));
+    }
+    if !blocks.is_empty() {
+        bytes.extend_from_slice(&encode_world_block_overlay_summary(blocks));
     }
     bytes
 }
@@ -2771,6 +2907,250 @@ mod tests {
         let steps = recorder.vec_sink().snapshot_steps();
         assert_eq!(steps.len(), base_out.outcomes.len());
         assert!(!steps.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn guest_tape_recorder_populates_block_ops_and_ninep_ops_when_enabled() -> TestResult {
+        use crate::{
+            AdvanceOutcome, BackendEffect, BackendError, BackendNetworkOutput, BackendPhysicalStop,
+            BackendQuantumLoop, BackendRngEvidence, BackendSnapshot, ConcurrentBackendRun,
+            ConcurrentBackendRunOutcome, ConcurrentBackendRunResult, ConcurrentSimulationBackend,
+            FingerprintSample, Icount, ObservableEvent, SimulationBackend, StepObservation,
+            VirtualTime,
+        };
+        use std::collections::BTreeMap;
+
+        struct StorageRecordingTestBackend {
+            recording_enabled: bool,
+            toggles: Vec<bool>,
+            times: BTreeMap<NodeId, VirtualTime>,
+            queued_block_ops: Vec<GuestTapeBlockOp>,
+            queued_ninep_ops: Vec<GuestTapeNinepOp>,
+        }
+
+        impl SimulationBackend for StorageRecordingTestBackend {
+            fn dispatch_contract(&self) -> crate::BackendDispatchContract {
+                crate::BackendDispatchContract::ControlV3
+            }
+
+            fn step_to(&mut self, ceiling: VirtualTime) -> Result<StepObservation, BackendError> {
+                Ok(StepObservation {
+                    requested_ceiling: ceiling,
+                    reached: ceiling,
+                    outcome: AdvanceOutcome::ReachedHorizon,
+                    physical_stop: BackendPhysicalStop::Horizon,
+                    applied_preemptions: Vec::new(),
+                })
+            }
+
+            fn drain_observable_events(&mut self) -> Result<Vec<ObservableEvent>, BackendError> {
+                Ok(Vec::new())
+            }
+
+            fn drain_rng_evidence(&mut self) -> Result<Vec<BackendRngEvidence>, BackendError> {
+                Ok(Vec::new())
+            }
+
+            fn drain_network_outputs(&mut self) -> Result<Vec<BackendNetworkOutput>, BackendError> {
+                Ok(Vec::new())
+            }
+
+            fn set_guest_tape_storage_recording(&mut self, enabled: bool) {
+                self.recording_enabled = enabled;
+                self.toggles.push(enabled);
+                if !enabled {
+                    self.queued_block_ops.clear();
+                    self.queued_ninep_ops.clear();
+                }
+            }
+
+            fn drain_guest_tape_block_ops(
+                &mut self,
+            ) -> Result<Vec<GuestTapeBlockOp>, BackendError> {
+                if !self.recording_enabled {
+                    return Ok(Vec::new());
+                }
+                Ok(std::mem::take(&mut self.queued_block_ops))
+            }
+
+            fn drain_guest_tape_ninep_ops(
+                &mut self,
+            ) -> Result<Vec<GuestTapeNinepOp>, BackendError> {
+                if !self.recording_enabled {
+                    return Ok(Vec::new());
+                }
+                Ok(std::mem::take(&mut self.queued_ninep_ops))
+            }
+
+            fn apply(
+                &mut self,
+                _effect: &BackendEffect,
+                _at: VirtualTime,
+            ) -> Result<(), BackendError> {
+                Ok(())
+            }
+
+            fn snapshot(&mut self) -> Result<BackendSnapshot, BackendError> {
+                Err(BackendError::Unsupported {
+                    capability: "snapshot",
+                })
+            }
+
+            fn restore(&mut self, _snapshot: &BackendSnapshot) -> Result<(), BackendError> {
+                Err(BackendError::Unsupported {
+                    capability: "restore",
+                })
+            }
+
+            fn now(&self) -> VirtualTime {
+                self.times.values().copied().min().unwrap_or_default()
+            }
+
+            fn node_now(&self, node: &NodeId) -> Result<VirtualTime, BackendError> {
+                Ok(self.times.get(node).copied().unwrap_or_default())
+            }
+
+            fn fingerprint(&mut self, node: NodeId) -> Result<FingerprintSample, BackendError> {
+                Ok(FingerprintSample {
+                    node,
+                    at: VirtualTime { ticks: 0 },
+                    fingerprint: crate::ExecutionFingerprint {
+                        hash: crate::ContentHash::from_bytes(b"storage-test"),
+                    },
+                })
+            }
+
+            fn shutdown(&mut self) -> Result<(), BackendError> {
+                Ok(())
+            }
+        }
+
+        impl ConcurrentSimulationBackend for StorageRecordingTestBackend {
+            fn execute_concurrent_runs(
+                &mut self,
+                runs: Vec<ConcurrentBackendRun>,
+                _max_host_workers: usize,
+            ) -> Result<Vec<ConcurrentBackendRunResult>, BackendError> {
+                let mut results = Vec::with_capacity(runs.len());
+                for run in &runs {
+                    self.times.insert(run.node().clone(), run.ceiling());
+                    let block_ops = self.drain_guest_tape_block_ops()?;
+                    let ninep_ops = self.drain_guest_tape_ninep_ops()?;
+                    results.push(ConcurrentBackendRunResult::Completed(
+                        ConcurrentBackendRunOutcome {
+                            node: run.node().clone(),
+                            step: StepObservation {
+                                requested_ceiling: run.ceiling(),
+                                reached: run.ceiling(),
+                                outcome: AdvanceOutcome::ReachedHorizon,
+                                physical_stop: BackendPhysicalStop::Horizon,
+                                applied_preemptions: Vec::new(),
+                            },
+                            rng_evidence: Vec::new(),
+                            network_outputs: Vec::new(),
+                            observations: Vec::new(),
+                            block_ops,
+                            ninep_ops,
+                        },
+                    ));
+                }
+                Ok(results)
+            }
+        }
+
+        let write_op = GuestTapeBlockOp {
+            op_kind: String::from("write"),
+            device_id: Some(String::from("disk0")),
+            offset: 0,
+            length: 4,
+            hex: Some(String::from("44415441")),
+            utf8: None,
+            fua: false,
+        };
+        let flush_op = GuestTapeBlockOp {
+            op_kind: String::from("flush"),
+            device_id: Some(String::from("disk0")),
+            offset: 0,
+            length: 0,
+            hex: None,
+            utf8: None,
+            fua: false,
+        };
+        let ninep_op = GuestTapeNinepOp {
+            op_kind: String::from("read"),
+            device_id: Some(String::from("fs0")),
+            path: String::from("hello"),
+            offset: 0,
+            hex: Some(String::from("deadbeef")),
+            utf8: None,
+        };
+
+        // 1. Concurrent backend loop path (`commit_prepared_host_run_with_stop_and_observations`).
+        let scheduler = SingleScheduler::new(two_node_scheduler_scenario())?;
+        let header = scheduler.guest_tape_header("storage-ops-concurrent");
+        let recorder = GuestTapeRecorder::new(header);
+        let backend = StorageRecordingTestBackend {
+            recording_enabled: false,
+            toggles: Vec::new(),
+            times: BTreeMap::new(),
+            queued_block_ops: vec![write_op.clone(), flush_op.clone()],
+            queued_ninep_ops: vec![ninep_op.clone()],
+        };
+        let mut backend_loop =
+            BackendQuantumLoop::new(scheduler, backend).with_guest_tape_sink(recorder.sink());
+        assert_eq!(backend_loop.backend().toggles, vec![true]);
+
+        let _ = backend_loop.drive_quantum(QuantumRequest {
+            configuration: backend_loop.loop_impl().configuration().clone(),
+            control: Vec::new(),
+        })?;
+        let steps = recorder.vec_sink().snapshot_steps();
+        let recorded_count = steps.len();
+        assert!(recorded_count >= 1);
+        assert_eq!(steps[0].block_ops, vec![write_op.clone(), flush_op.clone()]);
+        assert_eq!(steps[0].ninep_ops, vec![ninep_op.clone()]);
+
+        // Detaching the sink turns off backend recording and emits zero records.
+        backend_loop.set_guest_tape_sink(None);
+        assert_eq!(backend_loop.backend().toggles, vec![true, false]);
+        backend_loop
+            .backend_mut()
+            .queued_block_ops
+            .push(write_op.clone());
+        let _ = backend_loop.drive_quantum(QuantumRequest {
+            configuration: backend_loop.loop_impl().configuration().clone(),
+            control: Vec::new(),
+        })?;
+        assert_eq!(recorder.vec_sink().snapshot_steps().len(), recorded_count);
+
+        // 2. Direct scheduler path (`drive_authoritative_quantum`).
+        let mut direct = SingleScheduler::new(two_node_scheduler_scenario())?;
+        // Observations before attaching a sink never invoke their lazy builders.
+        let mut invoked_when_disabled = false;
+        direct.observe_guest_tape_block_op(|| {
+            invoked_when_disabled = true;
+            write_op.clone()
+        });
+        direct.observe_guest_tape_ninep_op(|| {
+            invoked_when_disabled = true;
+            ninep_op.clone()
+        });
+        assert!(!invoked_when_disabled);
+        let direct_recorder =
+            GuestTapeRecorder::new(direct.guest_tape_header("storage-ops-direct"));
+        direct = direct.with_guest_tape_sink(direct_recorder.sink());
+        direct.observe_guest_tape_block_op(|| flush_op.clone());
+        direct.observe_guest_tape_ninep_op(|| ninep_op.clone());
+        let _ = direct.drive_quantum(QuantumRequest {
+            configuration: direct.configuration().clone(),
+            control: Vec::new(),
+        })?;
+        let direct_steps = direct_recorder.vec_sink().snapshot_steps();
+        assert_eq!(direct_steps.len(), 1);
+        assert_eq!(direct_steps[0].block_ops, vec![flush_op]);
+        assert_eq!(direct_steps[0].ninep_ops, vec![ninep_op]);
+        let _ = Icount { retired: 0 };
         Ok(())
     }
 }

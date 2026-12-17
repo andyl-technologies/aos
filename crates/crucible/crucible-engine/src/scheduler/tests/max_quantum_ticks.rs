@@ -311,6 +311,8 @@ impl ConcurrentSimulationBackend for ConsoleScriptBackend {
                         rng_evidence: Vec::new(),
                         network_outputs: Vec::new(),
                         observations,
+                        block_ops: Vec::new(),
+                        ninep_ops: Vec::new(),
                     },
                 ))
             })

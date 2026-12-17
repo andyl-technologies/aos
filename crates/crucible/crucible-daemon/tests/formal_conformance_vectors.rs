@@ -2177,4 +2177,344 @@ mod state_root_v0_conformance {
 
         Ok(())
     }
+
+    #[test]
+    fn live_guest_tape_populated_block_ops_and_ninep_ops_diff_run_catches_1byte_tamper()
+    -> Result<(), Box<dyn Error>> {
+        use crucible_daemon::vm_lifecycle::seal_live_guest_tape;
+        use crucible_engine::scheduler::{
+            ExactLocalEvent, NetworkLookahead, QuantumLoop, QuantumRequest,
+            SchedulerLivenessScenario, SchedulerNodeActivity, SchedulerScenarioNode,
+            SingleScheduler,
+        };
+        use crucible_engine::{
+            AdvanceOutcome, BackendEffect, BackendError, BackendNetworkOutput, BackendPhysicalStop,
+            BackendQuantumLoop, BackendRngEvidence, BackendSnapshot, ConcurrentBackendRun,
+            ConcurrentBackendRunOutcome, ConcurrentBackendRunResult, ConcurrentSimulationBackend,
+            ExecutionFingerprint, FingerprintSample, GUEST_TAPE_SCHEMA_VERSION, GuestTapeBlockInit,
+            GuestTapeBlockOp, GuestTapeNinepOp, GuestTapeRecorder, NodeCounter, NodeId,
+            ObservableEvent, SchedulerNodeId, SchedulingNodeKind, SimInstant, SimulationBackend,
+            StepObservation, VirtualTime,
+        };
+        use std::collections::BTreeMap;
+
+        struct LiveStorageTestBackend {
+            recording_enabled: bool,
+            times: BTreeMap<NodeId, VirtualTime>,
+            step_index: usize,
+            per_step_block_ops: Vec<Vec<GuestTapeBlockOp>>,
+            per_step_ninep_ops: Vec<Vec<GuestTapeNinepOp>>,
+        }
+
+        impl SimulationBackend for LiveStorageTestBackend {
+            fn dispatch_contract(&self) -> crucible_engine::BackendDispatchContract {
+                crucible_engine::BackendDispatchContract::ControlV3
+            }
+
+            fn step_to(&mut self, ceiling: VirtualTime) -> Result<StepObservation, BackendError> {
+                Ok(StepObservation {
+                    requested_ceiling: ceiling,
+                    reached: ceiling,
+                    outcome: AdvanceOutcome::ReachedHorizon,
+                    physical_stop: BackendPhysicalStop::Horizon,
+                    applied_preemptions: Vec::new(),
+                })
+            }
+
+            fn drain_observable_events(&mut self) -> Result<Vec<ObservableEvent>, BackendError> {
+                Ok(Vec::new())
+            }
+
+            fn drain_rng_evidence(&mut self) -> Result<Vec<BackendRngEvidence>, BackendError> {
+                Ok(Vec::new())
+            }
+
+            fn drain_network_outputs(&mut self) -> Result<Vec<BackendNetworkOutput>, BackendError> {
+                Ok(Vec::new())
+            }
+
+            fn set_guest_tape_storage_recording(&mut self, enabled: bool) {
+                self.recording_enabled = enabled;
+            }
+
+            fn apply(
+                &mut self,
+                _effect: &BackendEffect,
+                _at: VirtualTime,
+            ) -> Result<(), BackendError> {
+                Ok(())
+            }
+
+            fn snapshot(&mut self) -> Result<BackendSnapshot, BackendError> {
+                Err(BackendError::Unsupported {
+                    capability: "snapshot",
+                })
+            }
+
+            fn restore(&mut self, _snapshot: &BackendSnapshot) -> Result<(), BackendError> {
+                Err(BackendError::Unsupported {
+                    capability: "restore",
+                })
+            }
+
+            fn now(&self) -> VirtualTime {
+                self.times.values().copied().min().unwrap_or_default()
+            }
+
+            fn node_now(&self, node: &NodeId) -> Result<VirtualTime, BackendError> {
+                Ok(self.times.get(node).copied().unwrap_or_default())
+            }
+
+            fn fingerprint(&mut self, node: NodeId) -> Result<FingerprintSample, BackendError> {
+                Ok(FingerprintSample {
+                    node,
+                    at: VirtualTime { ticks: 0 },
+                    fingerprint: ExecutionFingerprint {
+                        hash: crucible_engine::ContentHash::from_bytes(b"live-storage-conformance"),
+                    },
+                })
+            }
+
+            fn shutdown(&mut self) -> Result<(), BackendError> {
+                Ok(())
+            }
+        }
+
+        impl ConcurrentSimulationBackend for LiveStorageTestBackend {
+            fn execute_concurrent_runs(
+                &mut self,
+                runs: Vec<ConcurrentBackendRun>,
+                _max_host_workers: usize,
+            ) -> Result<Vec<ConcurrentBackendRunResult>, BackendError> {
+                let mut results = Vec::with_capacity(runs.len());
+                for run in &runs {
+                    self.times.insert(run.node().clone(), run.ceiling());
+                    let idx = self.step_index;
+                    self.step_index += 1;
+                    let block_ops = if self.recording_enabled {
+                        self.per_step_block_ops
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let ninep_ops = if self.recording_enabled {
+                        self.per_step_ninep_ops
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    results.push(ConcurrentBackendRunResult::Completed(
+                        ConcurrentBackendRunOutcome {
+                            node: run.node().clone(),
+                            step: StepObservation {
+                                requested_ceiling: run.ceiling(),
+                                reached: run.ceiling(),
+                                outcome: AdvanceOutcome::ReachedHorizon,
+                                physical_stop: BackendPhysicalStop::Horizon,
+                                applied_preemptions: Vec::new(),
+                            },
+                            rng_evidence: Vec::new(),
+                            network_outputs: Vec::new(),
+                            observations: Vec::new(),
+                            block_ops,
+                            ninep_ops,
+                        },
+                    ));
+                }
+                Ok(results)
+            }
+        }
+
+        let node_0 = SchedulerNodeId {
+            node: NodeId {
+                name: String::from("node-0"),
+            },
+            kind: SchedulingNodeKind::Vm,
+        };
+        let scenario = SchedulerLivenessScenario::from_canonical_material(
+            "live-storage-block-ops-diff-run",
+            16,
+            SimInstant { ticks: 200 },
+            vec![SchedulerScenarioNode {
+                id: node_0,
+                counter: NodeCounter { ticks: 0 },
+                activity: SchedulerNodeActivity::Runnable,
+                network_lookahead: NetworkLookahead::Infinite,
+                exact_local_event: ExactLocalEvent::NoArmedTimer,
+            }],
+            Vec::new(),
+        );
+        let mut scheduler = SingleScheduler::new(scenario)?;
+        scheduler.set_max_quantum_ticks(Some(100));
+        let mut header = scheduler.guest_tape_header("live-storage-block-ops-diff-run");
+        header.blocks.push(GuestTapeBlockInit {
+            device_id: String::from("disk0"),
+            length_bytes: 4096,
+            base_hex: None,
+            durability: None,
+        });
+
+        let expected_q0_block_ops = vec![
+            GuestTapeBlockOp {
+                op_kind: String::from("write"),
+                device_id: Some(String::from("disk0")),
+                offset: 0,
+                length: 4,
+                hex: Some(String::from("44415441")), // "DATA"
+                utf8: None,
+                fua: false,
+            },
+            GuestTapeBlockOp {
+                op_kind: String::from("flush"),
+                device_id: Some(String::from("disk0")),
+                offset: 0,
+                length: 0,
+                hex: None,
+                utf8: None,
+                fua: false,
+            },
+            GuestTapeBlockOp {
+                op_kind: String::from("read"),
+                device_id: Some(String::from("disk0")),
+                offset: 0,
+                length: 4,
+                hex: None,
+                utf8: None,
+                fua: false,
+            },
+        ];
+        let expected_q0_ninep_ops = vec![GuestTapeNinepOp {
+            op_kind: String::from("read"),
+            device_id: None,
+            path: String::from("hello"),
+            offset: 0,
+            hex: Some(String::from("6869")),
+            utf8: None,
+        }];
+        let expected_q1_block_ops = vec![GuestTapeBlockOp {
+            op_kind: String::from("read"),
+            device_id: Some(String::from("disk0")),
+            offset: 0,
+            length: 4,
+            hex: None,
+            utf8: None,
+            fua: false,
+        }];
+
+        let recorder = GuestTapeRecorder::new(header.clone());
+        let backend = LiveStorageTestBackend {
+            recording_enabled: false,
+            times: BTreeMap::new(),
+            step_index: 0,
+            per_step_block_ops: vec![expected_q0_block_ops.clone(), expected_q1_block_ops.clone()],
+            per_step_ninep_ops: vec![expected_q0_ninep_ops.clone(), Vec::new()],
+        };
+        let mut backend_loop =
+            BackendQuantumLoop::new(scheduler, backend).with_guest_tape_sink(recorder.sink());
+
+        for _ in 0..2 {
+            let _ = backend_loop.drive_quantum(QuantumRequest {
+                configuration: backend_loop.loop_impl().configuration().clone(),
+                control: Vec::new(),
+            })?;
+        }
+
+        let recorded_steps = recorder.vec_sink().snapshot_steps();
+        assert_eq!(recorded_steps.len(), 2);
+        assert_eq!(recorded_steps[0].block_ops, expected_q0_block_ops);
+        assert_eq!(recorded_steps[0].ninep_ops, expected_q0_ninep_ops);
+        assert_eq!(recorded_steps[1].block_ops, expected_q1_block_ops);
+        assert!(recorded_steps[1].ninep_ops.is_empty());
+
+        // Seal into a complete `crucible.guest-tape.v1` JSON with Rust-computed
+        // `StateRootV0` digests incorporating `WorldState.blocks`.
+        let tape = seal_live_guest_tape(header, &recorded_steps, recorded_steps.len())?;
+        assert_eq!(tape.schema, GUEST_TAPE_SCHEMA_VERSION);
+        let expected_final = tape
+            .expected_final
+            .as_ref()
+            .ok_or("sealed tape missing expected_final")?;
+
+        let Some(model_bin) = find_crucible_model_bin() else {
+            return Ok(());
+        };
+
+        let run_diff_run = |tape_json: &str| -> Result<(bool, Value), Box<dyn Error>> {
+            let mut child = Command::new(&model_bin)
+                .args(["diff-run", "--verify-every-quantum", "--bisect", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(tape_json.as_bytes())?;
+            }
+            let output = child.wait_with_output()?;
+            let verdict: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+                format!(
+                    "diff-run invalid JSON ({err}): stdout={} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })?;
+            Ok((output.status.success(), verdict))
+        };
+
+        // 1. Positive control: matching block writes + flush + read exits 0.
+        let (ok, verdict) = run_diff_run(&tape.to_json_string()?)?;
+        assert!(
+            ok,
+            "crucible-model diff-run rejected matching block_ops tape: {verdict}"
+        );
+        assert_eq!(verdict["ok"], json!(true));
+        assert_eq!(
+            verdict["final"]["state_root_v0_hex"],
+            json!(expected_final.state_root_v0_hex)
+        );
+
+        // 2. Negative control (1-byte tamper): flip "DATA" ("44415441") -> "DATB" ("44415442").
+        let mut tampered_1byte = tape.clone();
+        tampered_1byte.steps[0].block_ops[0].hex = Some(String::from("44415442"));
+        let (tamper_ok, tamper_verdict) = run_diff_run(&tampered_1byte.to_json_string()?)?;
+        assert!(
+            !tamper_ok,
+            "1-byte block write tamper must exit non-zero: {tamper_verdict}"
+        );
+        assert_eq!(tamper_verdict["ok"], json!(false));
+        assert_eq!(
+            tamper_verdict["divergence"]["subsystem"],
+            json!("state_root_v0")
+        );
+        assert_eq!(
+            tamper_verdict["divergence"]["field"],
+            json!("state_root_v0_hex")
+        );
+        assert_eq!(tamper_verdict["divergence"]["quantum_index"], json!(0));
+        assert_eq!(tamper_verdict["divergence"]["bisected"], json!(true));
+
+        // 3. Negative control (omitted block_ops): clearing `block_ops` against
+        //    the populated `StateRootV0` fails closed immediately.
+        let mut omitted_ops = tape;
+        omitted_ops.steps[0].block_ops.clear();
+        let (omitted_ok, omitted_verdict) = run_diff_run(&omitted_ops.to_json_string()?)?;
+        assert!(
+            !omitted_ok,
+            "omitting block_ops against populated StateRootV0 must exit non-zero: {omitted_verdict}"
+        );
+        assert_eq!(omitted_verdict["ok"], json!(false));
+        assert_eq!(
+            omitted_verdict["divergence"]["subsystem"],
+            json!("state_root_v0")
+        );
+        assert_eq!(
+            omitted_verdict["divergence"]["field"],
+            json!("state_root_v0_hex")
+        );
+
+        Ok(())
+    }
 }

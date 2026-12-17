@@ -865,6 +865,8 @@ where
                     },
                     &completed.network_outputs,
                     &completed.observations,
+                    &completed.block_ops,
+                    &completed.ninep_ops,
                 )
                 .map_err(|error| self.poison_continuation(error))?;
             staged_scheduler.update_attested_settled_gap(

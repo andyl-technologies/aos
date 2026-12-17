@@ -629,6 +629,32 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         }
     }
 
+    fn set_guest_tape_storage_recording(&mut self, enabled: bool) {
+        if let Some(block) = self.block.as_mut()
+            && let Ok(mut servicer) = block.servicer.lock()
+        {
+            servicer.set_guest_tape_recording(enabled);
+        }
+        if let Some(ninep) = self.ninep.as_mut() {
+            ninep.servicer.set_guest_tape_recording(enabled);
+        }
+    }
+
+    fn drain_guest_tape_block_ops(&mut self) -> Vec<crucible_engine::GuestTapeBlockOp> {
+        self.block
+            .as_mut()
+            .and_then(|block| block.servicer.lock().ok())
+            .map(|mut servicer| servicer.drain_guest_tape_block_ops())
+            .unwrap_or_default()
+    }
+
+    fn drain_guest_tape_ninep_ops(&mut self) -> Vec<crucible_engine::GuestTapeNinepOp> {
+        self.ninep
+            .as_mut()
+            .map(|ninep| ninep.servicer.drain_guest_tape_ninep_ops())
+            .unwrap_or_default()
+    }
+
     fn yield_to_control_plane(&mut self) -> Result<(), QemuAsyncDriverRuntimeError> {
         Ok(())
     }

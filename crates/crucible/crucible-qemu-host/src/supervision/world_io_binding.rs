@@ -74,6 +74,10 @@ impl QemuWorldIoBinding {
     pub(crate) const fn is_block(&self) -> bool {
         self.block
     }
+
+    pub(crate) fn device_id(&self) -> &str {
+        &self.device.name
+    }
 }
 
 #[cfg(test)]

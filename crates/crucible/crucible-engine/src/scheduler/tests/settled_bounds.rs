@@ -190,6 +190,8 @@ fn idle_park_commit_records_settled_gap_and_refuses_later_emission_inside_it() {
             fault_continuation: BackendNetworkFaultContinuation::default(),
         }],
         observations: Vec::new(),
+        block_ops: Vec::new(),
+        ninep_ops: Vec::new(),
     };
     let error = next
         .reject_completed_run_inside_settled_gap(index, &violating)

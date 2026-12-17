@@ -12,6 +12,40 @@ pub struct QemuLiveBlockIoServicer {
     pub(super) frames_delivered: usize,
     node_id: Option<String>,
     formal_sink: FormalSinkSlot,
+    guest_tape_recording: bool,
+    guest_tape_device_id: Option<String>,
+    observed_guest_tape_block_ops: Vec<crucible_engine::GuestTapeBlockOp>,
+}
+
+fn guest_tape_block_op_from_request(
+    device_id: Option<&str>,
+    request: &BlockRequest,
+) -> crucible_engine::GuestTapeBlockOp {
+    let op_kind = match request.op {
+        BlockOp::Read => "read",
+        BlockOp::Write => "write",
+        BlockOp::Flush => "flush",
+        BlockOp::GetLength => "identify",
+        BlockOp::Discard => "discard",
+    };
+    let (offset, length, hex) = match request.op {
+        BlockOp::Read | BlockOp::Discard => (request.offset, request.count, None),
+        BlockOp::Write => (
+            request.offset,
+            request.count,
+            (!request.data.is_empty()).then(|| crucible_engine::encode_lower_hex(&request.data)),
+        ),
+        BlockOp::Flush | BlockOp::GetLength => (0, 0, None),
+    };
+    crucible_engine::GuestTapeBlockOp {
+        op_kind: String::from(op_kind),
+        device_id: device_id.map(str::to_owned),
+        offset,
+        length,
+        hex,
+        utf8: None,
+        fua: false,
+    }
 }
 
 impl QemuLiveBlockIoServicer {
@@ -48,6 +82,54 @@ impl QemuLiveBlockIoServicer {
     /// Replaces the logical node identifier stamped on emitted formal trace events.
     pub fn set_node_id(&mut self, node_id: impl Into<String>) {
         self.node_id = Some(node_id.into());
+    }
+
+    /// Enables or disables zero-overhead guest-tape block-operation capture.
+    ///
+    /// When disabled, servicing performs zero extra peeking, decoding, hex
+    /// encoding, or allocation and any buffered observations are cleared.
+    pub fn set_guest_tape_recording(&mut self, enabled: bool) {
+        self.guest_tape_recording = enabled;
+        if !enabled {
+            self.observed_guest_tape_block_ops.clear();
+        }
+    }
+
+    /// Sets an explicit canonical block device identifier stamped on recorded
+    /// [`crucible_engine::GuestTapeBlockOp`] records.
+    pub fn set_guest_tape_device_id(&mut self, device_id: Option<String>) {
+        self.guest_tape_device_id = device_id;
+    }
+
+    /// Drains all block operations observed since the previous quantum boundary.
+    pub fn drain_guest_tape_block_ops(&mut self) -> Vec<crucible_engine::GuestTapeBlockOp> {
+        if !self.guest_tape_recording && self.observed_guest_tape_block_ops.is_empty() {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.observed_guest_tape_block_ops)
+    }
+
+    /// Records a boundary `power_loss` (volatile-cache loss) event when guest-tape
+    /// storage recording is active.
+    pub fn record_guest_tape_power_loss(&mut self) {
+        if !self.guest_tape_recording {
+            return;
+        }
+        let device_id = self
+            .guest_tape_device_id
+            .as_deref()
+            .or_else(|| self.world_binding.as_ref().map(|b| b.device_id()))
+            .map(str::to_owned);
+        self.observed_guest_tape_block_ops
+            .push(crucible_engine::GuestTapeBlockOp {
+                op_kind: String::from("power_loss"),
+                device_id,
+                offset: 0,
+                length: 0,
+                hex: None,
+                utf8: None,
+                fua: false,
+            });
     }
 
     fn trace_node_id(&self) -> String {
@@ -107,6 +189,8 @@ impl QemuLiveBlockIoServicer {
         continuation.restore_checkpoint(execution_binding, &checkpoint)?;
         continuation.node_id = self.node_id.clone();
         continuation.formal_sink = self.formal_sink.clone();
+        continuation.guest_tape_recording = self.guest_tape_recording;
+        continuation.guest_tape_device_id = self.guest_tape_device_id.clone();
         Ok(continuation)
     }
 
@@ -239,6 +323,9 @@ impl QemuLiveBlockIoServicer {
             frames_delivered: 0,
             node_id: None,
             formal_sink: FormalSinkSlot::none(),
+            guest_tape_recording: false,
+            guest_tape_device_id: None,
+            observed_guest_tape_block_ops: Vec::new(),
         })
     }
 
@@ -345,6 +432,9 @@ impl QemuLiveBlockIoServicer {
             frames_delivered: checkpoint.frames_delivered,
             node_id: None,
             formal_sink: FormalSinkSlot::none(),
+            guest_tape_recording: false,
+            guest_tape_device_id: None,
+            observed_guest_tape_block_ops: Vec::new(),
         })
     }
 
@@ -462,6 +552,7 @@ impl QemuLiveBlockIoServicer {
         *self.device.lock()? = staged_device;
         self.frames_processed = checkpoint.frames_processed;
         self.frames_delivered = checkpoint.frames_delivered;
+        self.observed_guest_tape_block_ops.clear();
         Ok(())
     }
 
@@ -718,10 +809,14 @@ impl QemuLiveBlockIoServicer {
         &mut self,
     ) -> Result<QemuLiveBlockIoIntakeStep, QemuLiveBlockIoServicerError> {
         let Self {
+            world_binding,
             region,
             device,
             vm_slot,
             frames_processed,
+            guest_tape_recording,
+            guest_tape_device_id,
+            observed_guest_tape_block_ops,
             ..
         } = self;
         let vm_slot = *vm_slot;
@@ -742,11 +837,36 @@ impl QemuLiveBlockIoServicer {
             ..
         } = first;
         let _ = second;
+
+        // Zero-overhead when guest-tape recording is disabled: skip ring peek,
+        // request decode, and hex encoding completely.
+        let pending_tape_op = if *guest_tape_recording {
+            let device_id = guest_tape_device_id
+                .as_deref()
+                .or_else(|| world_binding.as_ref().map(|binding| binding.device_id()));
+            request_header
+                .peek(request_entries)
+                .ok()
+                .flatten()
+                .and_then(|frame| {
+                    let payload = frame.payload().ok()?;
+                    let request = BlockRequest::decode(payload).ok()?;
+                    Some(guest_tape_block_op_from_request(device_id, &request))
+                })
+        } else {
+            None
+        };
+
         let mut device = device.lock()?;
 
         let inbox = device
             .process_one_shmem_request(request_header, request_entries, node_slot)
             .map_err(|source| QemuLiveBlockIoServicerError::Device { source })?;
+        if inbox.processed > 0
+            && let Some(op) = pending_tape_op
+        {
+            observed_guest_tape_block_ops.push(op);
+        }
         let write_frames_processed = inbox
             .request_kinds
             .iter()

@@ -160,6 +160,7 @@ pub struct QemuNodeSet {
     retained_observable_events: Vec<ObservableEvent>,
     last_host_parallelism: Option<QemuHostParallelismEvidence>,
     formal_sink: FormalSinkSlot,
+    guest_tape_storage_recording: bool,
 }
 
 /// One QEMU VMStop bound to a campaign marker and its exact retired count.
@@ -255,6 +256,16 @@ impl QemuNodeSet {
         }
     }
 
+    /// Enables or disables zero-overhead guest-tape storage-operation capture
+    /// on every live node in this set and on any node inserted or replaced
+    /// subsequently.
+    pub fn set_guest_tape_storage_recording(&mut self, enabled: bool) {
+        self.guest_tape_storage_recording = enabled;
+        for backend in self.nodes.values_mut() {
+            backend.set_guest_tape_storage_recording(enabled);
+        }
+    }
+
     /// Inserts a live node under its scheduler identity.
     ///
     /// Returns the prior node when `node` was already present.
@@ -262,6 +273,7 @@ impl QemuNodeSet {
         self.permanently_closed.retain(|closed| closed != &node);
         self.parked_campaign_markers.remove(&node);
         backend.set_formal_sink(&node.name, self.formal_sink.cloned_sink());
+        backend.set_guest_tape_storage_recording(self.guest_tape_storage_recording);
         self.nodes.insert(node, backend)
     }
 

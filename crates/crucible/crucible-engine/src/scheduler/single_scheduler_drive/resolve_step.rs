@@ -190,17 +190,20 @@ impl SingleScheduler {
             control_applications,
             &[],
             &[],
+            &[],
+            &[],
         )
     }
 
     /// Commits one physically completed host RUN with its authenticated physical stop
-    /// and pure observer-only network/console metadata for guest-tape recording.
+    /// and pure observer-only network, console, block, and 9P metadata for
+    /// guest-tape recording.
     ///
-    /// `observed_network_outputs` and `observed_observations` are strictly
-    /// read-only observer inputs consumed lazily inside
-    /// [`Self::record_guest_tape_step`] when a guest-tape sink is attached,
-    /// guaranteeing zero perturbation to scheduler state and zero allocation on
-    /// the hot path when recording is disabled.
+    /// `observed_network_outputs`, `observed_observations`, `observed_block_ops`,
+    /// and `observed_ninep_ops` are strictly read-only observer inputs consumed
+    /// lazily inside [`Self::record_guest_tape_step`] when a guest-tape sink is
+    /// attached, guaranteeing zero perturbation to scheduler state and zero
+    /// allocation on the hot path when recording is disabled.
     // crucible-lint: allow rust-allow -- commit entrypoint preserves separate physical stop, boundary event, and read-only observer inputs.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::scheduler) fn commit_prepared_host_run_with_stop_and_observations(
@@ -213,6 +216,8 @@ impl SingleScheduler {
         control_applications: Vec<SchedulerControlApplication>,
         observed_network_outputs: &[crate::BackendNetworkOutput],
         observed_observations: &[crate::ObservableEvent],
+        observed_block_ops: &[crate::guest_tape::GuestTapeBlockOp],
+        observed_ninep_ops: &[crate::guest_tape::GuestTapeNinepOp],
     ) -> Result<QuantumOutcome, SchedulerError> {
         // A stop strictly inside an earlier attested gap is a retirement the
         // backend attested could not happen there.
@@ -324,48 +329,53 @@ impl SingleScheduler {
                 event_count,
             }
         });
-        self.record_guest_tape_step(|| {
-            let tx_frames = observed_network_outputs
-                .iter()
-                .map(|output| self.guest_tape_tx_frame_for_output(output))
-                .collect();
-            let mut console_bytes = Vec::new();
-            for observation in observed_observations {
-                if let crate::ObservableEventPayload::ConsoleOutput { bytes, .. } =
-                    observation.payload()
-                {
-                    console_bytes.extend_from_slice(bytes);
-                }
-            }
-            let console_hex = (!console_bytes.is_empty())
-                .then(|| crate::guest_tape::encode_lower_hex(&console_bytes));
-
-            crate::guest_tape::GuestTapeStepRecord {
-                quantum_index: committed_quantum_index,
-                node_id: selected_node.node.name.clone(),
-                run_seq,
-                before_icount: before.ticks,
-                published_ceiling_icount,
-                reached_icount: after.ticks,
-                physical_stop,
-                tx_frames,
-                block_ops: Vec::new(),
-                ninep_ops: Vec::new(),
-                events: event_log
-                    .entries
+        if self.has_guest_tape_sink() {
+            let (mut block_ops, mut ninep_ops) = self.drain_staged_guest_tape_storage_ops();
+            block_ops.extend_from_slice(observed_block_ops);
+            ninep_ops.extend_from_slice(observed_ninep_ops);
+            self.record_guest_tape_step(|| {
+                let tx_frames = observed_network_outputs
                     .iter()
-                    .map(crate::guest_tape::GuestTapeEventRecord::from_scheduler_entry)
-                    .collect(),
-                fault_effects: Vec::new(),
-                console_hex,
-                console_utf8: None,
-                scheduler_bytes_hex: None,
-                state_root_override: None,
-                expected_checkpoint: Some(
-                    self.guest_tape_step_checkpoint(&event_log.segment_bytes),
-                ),
-            }
-        });
+                    .map(|output| self.guest_tape_tx_frame_for_output(output))
+                    .collect();
+                let mut console_bytes = Vec::new();
+                for observation in observed_observations {
+                    if let crate::ObservableEventPayload::ConsoleOutput { bytes, .. } =
+                        observation.payload()
+                    {
+                        console_bytes.extend_from_slice(bytes);
+                    }
+                }
+                let console_hex = (!console_bytes.is_empty())
+                    .then(|| crate::guest_tape::encode_lower_hex(&console_bytes));
+
+                crate::guest_tape::GuestTapeStepRecord {
+                    quantum_index: committed_quantum_index,
+                    node_id: selected_node.node.name.clone(),
+                    run_seq,
+                    before_icount: before.ticks,
+                    published_ceiling_icount,
+                    reached_icount: after.ticks,
+                    physical_stop,
+                    tx_frames,
+                    block_ops,
+                    ninep_ops,
+                    events: event_log
+                        .entries
+                        .iter()
+                        .map(crate::guest_tape::GuestTapeEventRecord::from_scheduler_entry)
+                        .collect(),
+                    fault_effects: Vec::new(),
+                    console_hex,
+                    console_utf8: None,
+                    scheduler_bytes_hex: None,
+                    state_root_override: None,
+                    expected_checkpoint: Some(
+                        self.guest_tape_step_checkpoint(&event_log.segment_bytes),
+                    ),
+                }
+            });
+        }
 
         Ok(QuantumOutcome {
             configuration,
@@ -565,29 +575,34 @@ impl SingleScheduler {
         } else {
             crate::guest_tape::GuestTapePhysicalStop::UnclassifiedPause
         };
-        self.record_guest_tape_step(|| crate::guest_tape::GuestTapeStepRecord {
-            quantum_index,
-            node_id: selected_node.node.name.clone(),
-            run_seq,
-            before_icount: before.ticks,
-            published_ceiling_icount,
-            reached_icount: after.ticks,
-            physical_stop,
-            tx_frames: Vec::new(),
-            block_ops: Vec::new(),
-            ninep_ops: Vec::new(),
-            events: event_log
-                .entries
-                .iter()
-                .map(crate::guest_tape::GuestTapeEventRecord::from_scheduler_entry)
-                .collect(),
-            fault_effects: Vec::new(),
-            console_hex: None,
-            console_utf8: None,
-            scheduler_bytes_hex: None,
-            state_root_override: None,
-            expected_checkpoint: Some(self.guest_tape_step_checkpoint(&event_log.segment_bytes)),
-        });
+        if self.has_guest_tape_sink() {
+            let (block_ops, ninep_ops) = self.drain_staged_guest_tape_storage_ops();
+            self.record_guest_tape_step(|| crate::guest_tape::GuestTapeStepRecord {
+                quantum_index,
+                node_id: selected_node.node.name.clone(),
+                run_seq,
+                before_icount: before.ticks,
+                published_ceiling_icount,
+                reached_icount: after.ticks,
+                physical_stop,
+                tx_frames: Vec::new(),
+                block_ops,
+                ninep_ops,
+                events: event_log
+                    .entries
+                    .iter()
+                    .map(crate::guest_tape::GuestTapeEventRecord::from_scheduler_entry)
+                    .collect(),
+                fault_effects: Vec::new(),
+                console_hex: None,
+                console_utf8: None,
+                scheduler_bytes_hex: None,
+                state_root_override: None,
+                expected_checkpoint: Some(
+                    self.guest_tape_step_checkpoint(&event_log.segment_bytes),
+                ),
+            });
+        }
 
         Ok(QuantumOutcome {
             configuration,

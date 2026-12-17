@@ -204,6 +204,8 @@ fn control_v3_refuses_horizon_results_outside_the_exact_published_ceiling() {
                     rng_evidence: Vec::new(),
                     network_outputs: Vec::new(),
                     observations: Vec::new(),
+                    block_ops: Vec::new(),
+                    ninep_ops: Vec::new(),
                 })
             })
             .collect();

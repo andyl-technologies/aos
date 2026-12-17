@@ -402,6 +402,41 @@ pub trait SimulationBackend {
         Ok(Vec::new())
     }
 
+    /// Enables or disables zero-perturbation guest-tape storage-op recording
+    /// on this backend.
+    ///
+    /// Live storage servicers gate per-op decoding, hex encoding, and staging
+    /// on this flag so non-recording runs perform zero extra work or allocation.
+    fn set_guest_tape_storage_recording(&mut self, enabled: bool) {
+        let _ = enabled;
+    }
+
+    /// Drains guest block operations observed during the last completed step.
+    ///
+    /// Returns an empty vector with zero allocation when guest-tape recording
+    /// is disabled or no block operations were executed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BackendError`] when the live block servicer cannot be
+    /// accessed cleanly at the completed boundary.
+    fn drain_guest_tape_block_ops(&mut self) -> Result<Vec<crate::GuestTapeBlockOp>, BackendError> {
+        Ok(Vec::new())
+    }
+
+    /// Drains guest 9P2000.L operations observed during the last completed step.
+    ///
+    /// Returns an empty vector with zero allocation when guest-tape recording
+    /// is disabled or no 9P operations were executed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`BackendError`] when the live 9P servicer cannot be accessed
+    /// cleanly at the completed boundary.
+    fn drain_guest_tape_ninep_ops(&mut self) -> Result<Vec<crate::GuestTapeNinepOp>, BackendError> {
+        Ok(Vec::new())
+    }
+
     /// Applies a backend-level effect at a scheduler boundary.
     ///
     /// `at` is scheduler-supplied virtual time. Implementations may mirror it

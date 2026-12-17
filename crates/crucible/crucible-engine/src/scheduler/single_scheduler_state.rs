@@ -220,6 +220,7 @@ impl SingleScheduler {
             last_topology_recompute: false,
             formal_sink: crate::formal_trace::FormalSinkSlot::none(),
             guest_tape_slot: crate::guest_tape::GuestTapeSlot::none(),
+            guest_tape_storage: crate::guest_tape::GuestTapeStorageBuffer::new(),
         };
         Ok(scheduler)
     }
@@ -251,7 +252,59 @@ impl SingleScheduler {
     /// Replaces or clears the zero-perturbation
     /// [`GuestTapeSink`](crate::guest_tape::GuestTapeSink) attached to this scheduler.
     pub fn set_guest_tape_sink(&mut self, sink: Option<Arc<dyn crate::guest_tape::GuestTapeSink>>) {
+        if sink.is_none() {
+            self.guest_tape_storage.clear();
+        }
         self.guest_tape_slot.set(sink);
+    }
+
+    /// Reports whether a guest-tape observer sink is currently attached.
+    #[inline]
+    #[must_use]
+    pub const fn has_guest_tape_sink(&self) -> bool {
+        self.guest_tape_slot.is_attached()
+    }
+
+    /// Lazily stages one observed block operation for the next recorded
+    /// [`GuestTapeStepRecord`](crate::guest_tape::GuestTapeStepRecord).
+    ///
+    /// Performs zero work and zero allocation when no guest-tape sink is attached.
+    #[inline]
+    pub fn observe_guest_tape_block_op(
+        &mut self,
+        make: impl FnOnce() -> crate::guest_tape::GuestTapeBlockOp,
+    ) {
+        if self.guest_tape_slot.is_attached() {
+            self.guest_tape_storage.push_block_op(make());
+        }
+    }
+
+    /// Lazily stages one observed 9P2000.L operation for the next recorded
+    /// [`GuestTapeStepRecord`](crate::guest_tape::GuestTapeStepRecord).
+    ///
+    /// Performs zero work and zero allocation when no guest-tape sink is attached.
+    #[inline]
+    pub fn observe_guest_tape_ninep_op(
+        &mut self,
+        make: impl FnOnce() -> crate::guest_tape::GuestTapeNinepOp,
+    ) {
+        if self.guest_tape_slot.is_attached() {
+            self.guest_tape_storage.push_ninep_op(make());
+        }
+    }
+
+    /// Drains any storage operations staged for the current quantum.
+    #[inline]
+    pub(super) fn drain_staged_guest_tape_storage_ops(
+        &mut self,
+    ) -> (
+        Vec<crate::guest_tape::GuestTapeBlockOp>,
+        Vec<crate::guest_tape::GuestTapeNinepOp>,
+    ) {
+        if !self.guest_tape_slot.is_attached() {
+            return (Vec::new(), Vec::new());
+        }
+        self.guest_tape_storage.drain()
     }
 
     /// Builds a [`GuestTapeHeader`](crate::guest_tape::GuestTapeHeader) capturing

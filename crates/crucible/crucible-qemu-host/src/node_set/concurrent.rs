@@ -141,6 +141,8 @@ fn execute_guarded_node_run(
         let rng_evidence = one.drain_rng_evidence()?;
         let network_outputs = one.drain_network_outputs()?;
         let observations = one.drain_observable_events()?;
+        let block_ops = one.drain_guest_tape_block_ops()?;
+        let ninep_ops = one.drain_guest_tape_ninep_ops()?;
         Ok(ConcurrentBackendRunResult::Completed(
             ConcurrentBackendRunOutcome {
                 node: run.node().clone(),
@@ -148,6 +150,8 @@ fn execute_guarded_node_run(
                 rng_evidence,
                 network_outputs,
                 observations,
+                block_ops,
+                ninep_ops,
             },
         ))
     }));
