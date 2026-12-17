@@ -702,7 +702,11 @@
     fields = {
       name = localKey;
       source = lib.types.deferred storagePath;
-      access = lib.types.enum ["read-only" "read-write"];
+      access = lib.types.enum ["read-only" "read-write" "inaccessible"];
+      optional = {
+        type = lib.types.bool;
+        default = false;
+      };
       ownership = {
         type = lib.types.enum ["provider" "service-identity"];
         default = "provider";

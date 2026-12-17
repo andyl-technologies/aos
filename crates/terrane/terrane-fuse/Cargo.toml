@@ -8,9 +8,11 @@ description = "Read-only Linux FUSE 7.40 server over validated Terrane structura
 
 [dependencies]
 aos-linux-fsverity.workspace = true
+aos-linux-seccomp.workspace = true
 clap.workspace = true
 libc.workspace = true
 rustix = { workspace = true, features = ["fs", "net"] }
+terrane-config.workspace = true
 terrane-core.workspace = true
 terrane-host-ipc.workspace = true
 terrane-host-model.workspace = true

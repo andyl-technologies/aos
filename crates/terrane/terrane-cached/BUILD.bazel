@@ -24,6 +24,7 @@ CACHED_DEPS = [
     "//crates/linux/aos-linux-project-quota:aos_linux_project_quota",
     "//crates/linux/aos-linux-seccomp:aos_linux_seccomp",
     "//crates/terrane/terrane-cbor:terrane_cbor",
+    "//crates/terrane/terrane-config:terrane_config",
     "//crates/terrane/terrane-core:terrane_core",
     "//crates/terrane/terrane-format:terrane_format",
     "//crates/terrane/terrane-host-ipc:terrane_host_ipc",
@@ -33,6 +34,7 @@ CACHED_DEPS = [
 ] + aos_crates_deps([
     "blake3",
     "bytes",
+    "lru",
     "rustix",
     "thiserror",
     "tokio",

@@ -111,6 +111,9 @@
             indexPath = "/var/lib/terrane/mount.idx";
             mountpoint = "/run/terrane-mount";
             mode = "pinned";
+            # `/var/lib/terrane/mount.idx` is an ad-hoc test index generated on
+            # the VM rootfs without fs-verity sealing.
+            requireVerity = false;
           };
         };
 
@@ -281,8 +284,8 @@ in
               test "$(systemctl show -p UMask --value terrane-cached.service)" = "0007"
               test "$(systemctl show -p UMask --value terrane-compact.service)" = "0007"
 
-              # Poll for Type=simple daemons to install TSYNC seccomp filters, bind IPC
-              # sockets, and open the TLS gateway listener without boot-timing races.
+              # Verify Type=notify daemons have installed TSYNC seccomp filters,
+              # bound IPC sockets, and opened the TLS gateway listener.
               wait_seccomp() {
                 pid="$1"
                 for _ in $(seq 1 60); do

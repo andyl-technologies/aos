@@ -110,6 +110,32 @@ impl FsStore {
         )
     }
 
+    /// Opens an existing local filesystem object store at `root` in strict
+    /// read-only mode without creating subdirectories, calling `fsync`, or
+    /// sweeping `tmp/`.
+    ///
+    /// Intended for read-only consumers (such as `terrane-cached` running under
+    /// systemd `ReadOnlyPaths`) that must never attempt filesystem mutations on
+    /// the store root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Io`] if `root` does not exist, is a symlink, or
+    /// is not a directory.
+    pub fn open_read_only(root: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let root = root.into();
+        let _ = open_dir_nofollow(CWD, &root)?;
+        let mut initial_dirs = BTreeSet::new();
+        initial_dirs.insert(PathBuf::new());
+
+        Ok(Self {
+            root,
+            clock: Arc::new(SystemClock::new()),
+            nonces: Arc::new(OsNonceSource::new()),
+            known_dirs: Arc::new(RwLock::new(initial_dirs)),
+        })
+    }
+
     /// Opens or initializes a local filesystem object store at `root` with
     /// explicit [`Clock`] and [`NonceSource`] implementations.
     ///
@@ -218,7 +244,19 @@ struct ShardLock {
 
 impl ShardLock {
     fn acquire(locks_dir: &Path, shard_name: &str, op: FlockOperation) -> Result<Self, StoreError> {
-        let locks_fd = open_dir_nofollow(CWD, locks_dir)?;
+        let locks_fd = match open_dir_nofollow(CWD, locks_dir) {
+            Ok(fd) => fd,
+            Err(StoreError::Io(ref err))
+                if op == FlockOperation::LockShared
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                return Ok(Self { file: None });
+            }
+            Err(err) => return Err(err),
+        };
         let fd = match op {
             FlockOperation::LockShared => match openat(
                 locks_fd.as_fd(),

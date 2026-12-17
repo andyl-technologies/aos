@@ -76,6 +76,14 @@ const GATEWAY_ALLOWED_KEYS: &[&str] = &[
     "surfaceBearerTokens",
     "publicUrl",
     "maxSurfaceUploadBytes",
+    "http1HeaderReadTimeoutSecs",
+    "http2KeepAliveIntervalSecs",
+    "http2KeepAliveTimeoutSecs",
+    "storeRequestTimeoutSecs",
+    "maxConcurrentConnections",
+    "packCacheBytes",
+    "shardCacheBytes",
+    "replayMaxSkewSecs",
 ];
 const CATALOG_ALLOWED_KEYS: &[&str] = &[
     "catalogId",
@@ -259,6 +267,16 @@ fn opt_str(obj: &Value, field: &str) -> Result<Option<String>, ConfigParseError>
     }
 }
 
+fn opt_u64(obj: &Value, field: &str, full_field: &str) -> Result<Option<u64>, ConfigParseError> {
+    match obj.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| invalid(full_field, "expected unsigned integer")),
+    }
+}
+
 fn opt_u64_default(obj: &Value, field: &str, default: u64) -> Result<u64, ConfigParseError> {
     match obj.get(field) {
         None | Some(Value::Null) => Ok(default),
@@ -336,19 +354,40 @@ fn parse_gateway_json(value: &Value) -> Result<GatewayListen, ConfigParseError> 
             .as_bool()
             .ok_or_else(|| invalid("gateway.readOnly", "expected boolean"))?,
     };
-    let max_replay_entries = match value.get("maxReplayEntries") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_u64()
-                .ok_or_else(|| invalid("gateway.maxReplayEntries", "expected unsigned integer"))?,
-        ),
-    };
-    let max_surface_upload_bytes = match value.get("maxSurfaceUploadBytes") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(v.as_u64().ok_or_else(|| {
-            invalid("gateway.maxSurfaceUploadBytes", "expected unsigned integer")
-        })?),
-    };
+    let max_replay_entries = opt_u64(value, "maxReplayEntries", "gateway.maxReplayEntries")?;
+    let max_surface_upload_bytes = opt_u64(
+        value,
+        "maxSurfaceUploadBytes",
+        "gateway.maxSurfaceUploadBytes",
+    )?;
+    let http1_header_read_timeout_secs = opt_u64(
+        value,
+        "http1HeaderReadTimeoutSecs",
+        "gateway.http1HeaderReadTimeoutSecs",
+    )?;
+    let http2_keep_alive_interval_secs = opt_u64(
+        value,
+        "http2KeepAliveIntervalSecs",
+        "gateway.http2KeepAliveIntervalSecs",
+    )?;
+    let http2_keep_alive_timeout_secs = opt_u64(
+        value,
+        "http2KeepAliveTimeoutSecs",
+        "gateway.http2KeepAliveTimeoutSecs",
+    )?;
+    let store_request_timeout_secs = opt_u64(
+        value,
+        "storeRequestTimeoutSecs",
+        "gateway.storeRequestTimeoutSecs",
+    )?;
+    let max_concurrent_connections = opt_u64(
+        value,
+        "maxConcurrentConnections",
+        "gateway.maxConcurrentConnections",
+    )?;
+    let pack_cache_bytes = opt_u64(value, "packCacheBytes", "gateway.packCacheBytes")?;
+    let shard_cache_bytes = opt_u64(value, "shardCacheBytes", "gateway.shardCacheBytes")?;
+    let replay_max_skew_secs = opt_u64(value, "replayMaxSkewSecs", "gateway.replayMaxSkewSecs")?;
     Ok(GatewayListen {
         address: req_str(value, "address")?.to_owned(),
         tls_cert: opt_str(value, "tlsCert")?,
@@ -366,6 +405,14 @@ fn parse_gateway_json(value: &Value) -> Result<GatewayListen, ConfigParseError> 
         surface_bearer_tokens: opt_str(value, "surfaceBearerTokens")?,
         public_url: opt_str(value, "publicUrl")?,
         max_surface_upload_bytes,
+        http1_header_read_timeout_secs,
+        http2_keep_alive_interval_secs,
+        http2_keep_alive_timeout_secs,
+        store_request_timeout_secs,
+        max_concurrent_connections,
+        pack_cache_bytes,
+        shard_cache_bytes,
+        replay_max_skew_secs,
     })
 }
 
@@ -637,7 +684,7 @@ pub fn parse_config_json(value: &Value) -> Result<Config, ConfigParseError> {
     }
 
     let cache = match value.get("cache") {
-        Some(Value::Null) => None,
+        None | Some(Value::Null) => None,
         Some(cache_val) => {
             if let Some(key) = first_unknown_key(CACHE_ALLOWED_KEYS, cache_val)? {
                 return Err(ConfigParseError::UnknownKey(key));
@@ -649,7 +696,6 @@ pub fn parse_config_json(value: &Value) -> Result<Config, ConfigParseError> {
                 token_file: opt_str(cache_val, "tokenFile")?,
             })
         }
-        None => return Err(invalid("cache", "missing field `cache`")),
     };
 
     let caches = match value.get("caches") {
@@ -794,6 +840,14 @@ struct RawGatewayToml {
     surface_bearer_tokens: Option<String>,
     public_url: Option<String>,
     max_surface_upload_bytes: Option<u64>,
+    http1_header_read_timeout_secs: Option<u64>,
+    http2_keep_alive_interval_secs: Option<u64>,
+    http2_keep_alive_timeout_secs: Option<u64>,
+    store_request_timeout_secs: Option<u64>,
+    max_concurrent_connections: Option<u64>,
+    pack_cache_bytes: Option<u64>,
+    shard_cache_bytes: Option<u64>,
+    replay_max_skew_secs: Option<u64>,
 }
 
 const fn default_max_pack() -> u64 {
@@ -1087,6 +1141,14 @@ pub fn parse_config_toml(input: &str) -> Result<Config, ConfigParseError> {
         surface_bearer_tokens: g.surface_bearer_tokens,
         public_url: g.public_url,
         max_surface_upload_bytes: g.max_surface_upload_bytes,
+        http1_header_read_timeout_secs: g.http1_header_read_timeout_secs,
+        http2_keep_alive_interval_secs: g.http2_keep_alive_interval_secs,
+        http2_keep_alive_timeout_secs: g.http2_keep_alive_timeout_secs,
+        store_request_timeout_secs: g.store_request_timeout_secs,
+        max_concurrent_connections: g.max_concurrent_connections,
+        pack_cache_bytes: g.pack_cache_bytes,
+        shard_cache_bytes: g.shard_cache_bytes,
+        replay_max_skew_secs: g.replay_max_skew_secs,
     });
 
     let catalog = match raw.catalog {
@@ -1236,5 +1298,88 @@ unknownKey = true
             parse_config_toml(bad_toml),
             Err(ConfigParseError::Toml(_))
         ));
+    }
+
+    #[test]
+    fn json_omits_cache_and_parses_gateway_tuning_and_ipv6_tier() {
+        let json_val = serde_json::json!({
+            "tiers": [
+                {"kind": "gateway", "location": "https://[::1]:8443/", "home": true}
+            ],
+            "issuers": ["0101010101010101010101010101010101010101010101010101010101010101"],
+            "exposures": []
+        });
+        let Ok(cfg) = parse_config_json(&json_val) else {
+            panic!("parse json without cache");
+        };
+        assert!(cfg.cache.is_none());
+        assert_eq!(problems(&cfg), Vec::new());
+
+        let tuning_toml = r#"
+issuers = ["0101010101010101010101010101010101010101010101010101010101010101"]
+
+[[tiers]]
+kind = "directory"
+location = "file:///var/lib/terrane/store"
+home = true
+
+[gateway]
+address = "127.0.0.1:8443"
+http1HeaderReadTimeoutSecs = 20
+http2KeepAliveIntervalSecs = 45
+http2KeepAliveTimeoutSecs = 10
+storeRequestTimeoutSecs = 60
+maxConcurrentConnections = 2048
+packCacheBytes = 134217728
+shardCacheBytes = 33554432
+replayMaxSkewSecs = 600
+"#;
+        let Ok(tuned) = parse_config_toml(tuning_toml) else {
+            panic!("parse tuned toml");
+        };
+        assert_eq!(problems(&tuned), Vec::new());
+        let Some(gw) = tuned.gateway.as_ref() else {
+            panic!("missing gateway");
+        };
+        assert_eq!(gw.http1_header_read_timeout_secs, Some(20));
+        assert_eq!(gw.http2_keep_alive_interval_secs, Some(45));
+        assert_eq!(gw.http2_keep_alive_timeout_secs, Some(10));
+        assert_eq!(gw.store_request_timeout_secs, Some(60));
+        assert_eq!(gw.max_concurrent_connections, Some(2048));
+        assert_eq!(gw.pack_cache_bytes, Some(134_217_728));
+        assert_eq!(gw.shard_cache_bytes, Some(33_554_432));
+        assert_eq!(gw.replay_max_skew_secs, Some(600));
+    }
+
+    #[test]
+    fn rejects_duplicate_compactor_keys_gateway_home_and_zero_tuning() {
+        let toml_text = r#"
+issuers = ["0101010101010101010101010101010101010101010101010101010101010101"]
+
+[[tiers]]
+kind = "gateway"
+location = "https://[::1]:8443/"
+home = true
+
+[gateway]
+address = "127.0.0.1:8443"
+packCacheBytes = 0
+
+[compactor]
+holder = "c1"
+snapshotKeyFile = "/etc/terrane/shared.key"
+tsKeyFile = "/etc/terrane/shared.key"
+"#;
+        let Ok(cfg) = parse_config_toml(toml_text) else {
+            panic!("parse");
+        };
+        let found = problems(&cfg);
+        assert!(found.contains(&crate::schema::Problem::DuplicateCompactorKeyFile));
+        assert!(found.contains(&crate::schema::Problem::GatewayHomeTier(
+            "https://[::1]:8443/".to_owned()
+        )));
+        assert!(found.contains(&crate::schema::Problem::ZeroGatewayTuning(
+            "packCacheBytes".to_owned()
+        )));
     }
 }

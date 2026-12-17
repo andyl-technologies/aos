@@ -31,6 +31,7 @@ sha2.workspace = true
 tempfile.workspace = true
 terrane-authz.workspace = true
 terrane-catalog.workspace = true
+terrane-cbor.workspace = true
 terrane-config.workspace = true
 terrane-core.workspace = true
 terrane-edge.workspace = true

@@ -558,6 +558,41 @@ pub fn detach_top_mount(mountpoint: &Path) -> Result<(), MountError> {
     })
 }
 
+/// Detaches the specific mount identified by `mount_fd` (for example a mount
+/// installed beneath an existing mount via `MOVE_MOUNT_BENEATH`) using
+/// `umount2("/proc/self/fd/<fd>", MNT_DETACH)`.
+///
+/// Retries `EINTR` up to three times so rollback after a failed top-mount
+/// detach cleans up the orphaned beneath-mount reliably.
+///
+/// # Errors
+///
+/// Returns [`MountError`] if `umount2` fails.
+pub fn detach_mount_fd(mount_fd: BorrowedFd<'_>) -> Result<(), MountError> {
+    let proc_path = format!("/proc/self/fd/{}", mount_fd.as_raw_fd());
+    let c_target = cstring_from_bytes(proc_path.as_bytes(), "proc mount fd")?;
+    let mut last_err = None;
+    for _ in 0..3 {
+        match syscalls::umount2(&c_target, MNT_DETACH) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                last_err = Some(err);
+                continue;
+            }
+            Err(source) => {
+                return Err(MountError::Io {
+                    op: "umount2(MNT_DETACH mount_fd)",
+                    source,
+                });
+            }
+        }
+    }
+    Err(MountError::Io {
+        op: "umount2(MNT_DETACH mount_fd)",
+        source: last_err.unwrap_or_else(|| io::Error::from(io::ErrorKind::Interrupted)),
+    })
+}
+
 /// Applies an ID-mapped user namespace (`MOUNT_ATTR_IDMAP`) to the mount
 /// referenced by `dir_fd` via `SYS_mount_setattr` (`AT_EMPTY_PATH | AT_RECURSIVE`).
 ///
@@ -1093,14 +1128,22 @@ fn replace_mount_locked(
     }
 
     if let Some(err) = detach_err {
-        // Detaching the superseded top mount failed after MOVE_MOUNT_BENEATH;
-        // do not advance the monotonic sequence counter so a retry sees the
-        // failure and can reconcile the mount stack.
+        // Detaching the superseded top mount failed after MOVE_MOUNT_BENEATH:
+        // detach the newly inserted beneath-mount on rollback and do not
+        // advance the monotonic sequence counter so a retry sees a clean stack.
+        if let Err(rollback_err) = detach_mount_fd(detached_mount) {
+            tracing::error!(
+                mountpoint = %mountpoint.display(),
+                seq,
+                error = %rollback_err,
+                "failed to detach beneath-mount during MOVE_MOUNT_BENEATH rollback"
+            );
+        }
         tracing::error!(
             mountpoint = %mountpoint.display(),
             seq,
             error = %err,
-            "detach_top_mount failed after MOVE_MOUNT_BENEATH; rolling back sequence update"
+            "detach_top_mount failed after MOVE_MOUNT_BENEATH; rolled back beneath-mount and sequence update"
         );
         return Err(err);
     }
@@ -1252,10 +1295,20 @@ fn read_path_fd_xattr(
     }
 }
 
+/// Maximum number of open directory descriptors held simultaneously during
+/// [`scan_upper_dir`].
+///
+/// Deep upper-layer directory hierarchies (even hundreds of levels deep) never
+/// exhaust `RLIMIT_NOFILE`: ancestor directory descriptors beyond this cap are
+/// closed and re-opened via `O_NOFOLLOW | O_DIRECTORY` with `(st_dev, st_ino)`
+/// verification when backtracking.
+pub const MAX_OPEN_DIR_FDS: usize = 64;
+
 /// Safely walks an overlayfs upper directory into an [`Overlay`](crate::overlay)
 /// [`Layer`], enforcing all invariants of `Terrane.Overlay`:
 ///
-/// - traverses every directory via `openat(..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`;
+/// - traverses every directory via `openat(..., O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`
+///   while holding at most [`MAX_OPEN_DIR_FDS`] directory descriptors open at once;
 /// - checks `upper_root` itself as well as every child directory, file,
 ///   symlink, and FIFO for forbidden overlayfs xattrs;
 /// - verifies `fstat(file_fd)` after opening regular files to eliminate
@@ -1279,6 +1332,18 @@ pub fn scan_upper_dir<F>(upper_root: &Path, mut store_file: F) -> Result<Layer, 
 where
     F: FnMut(BorrowedFd<'_>, u64) -> Result<ContentRef, MountError>,
 {
+    let (layer, _peak_fds) = scan_upper_dir_bounded(upper_root, MAX_OPEN_DIR_FDS, &mut store_file)?;
+    Ok(layer)
+}
+
+fn scan_upper_dir_bounded<F>(
+    upper_root: &Path,
+    max_open_dir_fds: usize,
+    store_file: &mut F,
+) -> Result<(Layer, usize), MountError>
+where
+    F: FnMut(BorrowedFd<'_>, u64) -> Result<ContentRef, MountError>,
+{
     let root_fd = openat(
         CWD,
         upper_root,
@@ -1299,15 +1364,25 @@ where
         }
     }
 
-    scan_dir_fd(root_fd, upper_root, &mut store_file)
+    scan_dir_fd(&root_fd, upper_root, max_open_dir_fds, store_file)
 }
 
-fn scan_dir_fd<F>(dir_fd: OwnedFd, dir_path: &Path, store_file: &mut F) -> Result<Layer, MountError>
+fn scan_dir_fd<F>(
+    root_fd: &OwnedFd,
+    dir_path: &Path,
+    max_open_dir_fds: usize,
+    store_file: &mut F,
+) -> Result<(Layer, usize), MountError>
 where
     F: FnMut(BorrowedFd<'_>, u64) -> Result<ContentRef, MountError>,
 {
     struct DirFrame {
-        dir_fd: OwnedFd,
+        /// `None` for the root frame (which always borrows `root_fd`) or for an
+        /// ancestor whose descriptor was evicted to stay within `MAX_OPEN_DIR_FDS`.
+        dir_fd: Option<OwnedFd>,
+        dev: u64,
+        ino: u64,
+        rel_components: Vec<Vec<u8>>,
         dir_path: PathBuf,
         pending_names: Vec<Vec<u8>>,
         cursor: usize,
@@ -1316,9 +1391,76 @@ where
         name_in_parent: Option<Vec<u8>>,
     }
 
-    let initial_names = list_dir_names(dir_fd.as_fd())?;
+    fn reopen_dir_from_ancestors(
+        root_fd: BorrowedFd<'_>,
+        stack: &[DirFrame],
+        frame: &DirFrame,
+    ) -> Result<OwnedFd, MountError> {
+        // Start from the deepest open ancestor on `stack`, falling back to `root_fd`.
+        let mut start_depth = 0usize;
+        let mut anchor: BorrowedFd<'_> = root_fd;
+        for ancestor in stack.iter().rev() {
+            if let Some(ref fd) = ancestor.dir_fd {
+                start_depth = ancestor.rel_components.len();
+                anchor = fd.as_fd();
+                break;
+            }
+        }
+
+        let mut held: Option<OwnedFd> = None;
+        for component in &frame.rel_components[start_depth..] {
+            let parent = held.as_ref().map_or(anchor, OwnedFd::as_fd);
+            let next = openat(
+                parent,
+                OsStr::from_bytes(component),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| MountError::Io {
+                op: "openat(reopen upper dir)",
+                source: io::Error::from(err),
+            })?;
+            held = Some(next);
+        }
+
+        let reopened = held.ok_or_else(|| MountError::InvalidParameter {
+            detail: format!(
+                "cannot reopen upper directory `{}` without path components",
+                frame.dir_path.display()
+            ),
+        })?;
+        let st = fstat(&reopened).map_err(|err| MountError::Io {
+            op: "fstat(reopened upper dir)",
+            source: io::Error::from(err),
+        })?;
+        if st.st_dev != frame.dev || st.st_ino != frame.ino {
+            return Err(MountError::InvalidParameter {
+                detail: format!(
+                    "upper directory `{}` was replaced during traversal",
+                    frame.dir_path.display()
+                ),
+            });
+        }
+        Ok(reopened)
+    }
+
+    // Reserve slots for `root_fd` (1) plus up to 1 transient fd during `openat`
+    // or `list_dir_names` so total simultaneously open dir fds never exceed
+    // `max_open_dir_fds` (minimum budget of 3 for root + active frame + transient).
+    let max_cached_stack_fds = max_open_dir_fds.max(3) - 2;
+    let mut open_stack_fds = 0usize;
+    let mut peak_open_dir_fds = 2usize; // root_fd + list_dir_names dup
+
+    let root_st = fstat(root_fd).map_err(|err| MountError::Io {
+        op: "fstat(upper_root)",
+        source: io::Error::from(err),
+    })?;
+    let initial_names = list_dir_names(root_fd.as_fd())?;
     let mut stack = vec![DirFrame {
-        dir_fd,
+        dir_fd: None,
+        dev: root_st.st_dev,
+        ino: root_st.st_ino,
+        rel_components: Vec::new(),
         dir_path: dir_path.to_path_buf(),
         pending_names: initial_names,
         cursor: 0,
@@ -1329,6 +1471,9 @@ where
 
     while let Some(mut frame) = stack.pop() {
         if frame.cursor >= frame.pending_names.len() {
+            if frame.dir_fd.take().is_some() {
+                open_stack_fds = open_stack_fds.saturating_sub(1);
+            }
             let finished = frame.entries;
             if let Some(name) = frame.name_in_parent {
                 if let Some(parent) = stack.last_mut() {
@@ -1341,16 +1486,37 @@ where
                     ));
                 }
             } else {
-                return Ok(finished);
+                return Ok((finished, peak_open_dir_fds));
             }
             continue;
+        }
+
+        // Ensure this frame has a live directory descriptor (root always uses
+        // `root_fd`; evicted non-root frames reopen safely from nearest ancestor).
+        if !frame.rel_components.is_empty() && frame.dir_fd.is_none() {
+            if open_stack_fds >= max_cached_stack_fds {
+                for ancestor in &mut stack {
+                    if ancestor.dir_fd.take().is_some() {
+                        open_stack_fds = open_stack_fds.saturating_sub(1);
+                        break;
+                    }
+                }
+            }
+            let reopened = reopen_dir_from_ancestors(root_fd.as_fd(), &stack, &frame)?;
+            frame.dir_fd = Some(reopened);
+            open_stack_fds += 1;
+            peak_open_dir_fds = peak_open_dir_fds.max(1 + open_stack_fds);
         }
 
         let name = frame.pending_names[frame.cursor].clone();
         frame.cursor += 1;
         let entry_path = frame.dir_path.join(OsStr::from_bytes(&name));
+        let cur_dir_fd = frame
+            .dir_fd
+            .as_ref()
+            .map_or(root_fd.as_fd(), OwnedFd::as_fd);
         let st = statat(
-            frame.dir_fd.as_fd(),
+            cur_dir_fd,
             OsStr::from_bytes(&name),
             AtFlags::SYMLINK_NOFOLLOW,
         )
@@ -1362,14 +1528,48 @@ where
         let file_type = FileType::from_raw_mode(st.st_mode);
         match file_type {
             FileType::Directory => {
+                // Evict the shallowest open ancestor descriptor before opening
+                // a new child directory if we are at the cached-FD cap.
+                if open_stack_fds >= max_cached_stack_fds {
+                    let mut evicted = false;
+                    for ancestor in &mut stack {
+                        if ancestor.dir_fd.take().is_some() {
+                            open_stack_fds = open_stack_fds.saturating_sub(1);
+                            evicted = true;
+                            break;
+                        }
+                    }
+                    if !evicted && frame.dir_fd.is_some() {
+                        // Cap is very small (e.g., 3): open child first while
+                        // `frame.dir_fd` is live, then drop `frame.dir_fd`.
+                    }
+                }
+
+                let cur_dir_fd = frame
+                    .dir_fd
+                    .as_ref()
+                    .map_or(root_fd.as_fd(), OwnedFd::as_fd);
                 let child_fd = openat(
-                    frame.dir_fd.as_fd(),
+                    cur_dir_fd,
                     OsStr::from_bytes(&name),
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
                 )
                 .map_err(|err| MountError::Io {
                     op: "openat(O_NOFOLLOW|O_DIRECTORY)",
+                    source: io::Error::from(err),
+                })?;
+
+                if open_stack_fds >= max_cached_stack_fds && frame.dir_fd.take().is_some() {
+                    open_stack_fds = open_stack_fds.saturating_sub(1);
+                }
+                open_stack_fds += 1;
+                // Account for `root_fd` + `open_stack_fds` + 1 transient `openat(".")`
+                // inside `list_dir_names`.
+                peak_open_dir_fds = peak_open_dir_fds.max(1 + open_stack_fds + 1);
+
+                let child_st = fstat(&child_fd).map_err(|err| MountError::Io {
+                    op: "fstat(child upper dir)",
                     source: io::Error::from(err),
                 })?;
 
@@ -1392,9 +1592,21 @@ where
                 }
 
                 let child_names = list_dir_names(child_fd.as_fd())?;
+                let mut child_components = frame.rel_components.clone();
+                child_components.push(name.clone());
+
+                // If `frame` has no remaining entries to visit, drop its dir fd
+                // eagerly so backtracking never holds stale descriptors.
+                if frame.cursor >= frame.pending_names.len() && frame.dir_fd.take().is_some() {
+                    open_stack_fds = open_stack_fds.saturating_sub(1);
+                }
+
                 stack.push(frame);
                 stack.push(DirFrame {
-                    dir_fd: child_fd,
+                    dir_fd: Some(child_fd),
+                    dev: child_st.st_dev,
+                    ino: child_st.st_ino,
+                    rel_components: child_components,
                     dir_path: entry_path,
                     pending_names: child_names,
                     cursor: 0,
@@ -1405,7 +1617,7 @@ where
             }
             FileType::RegularFile => {
                 let file_fd = openat(
-                    frame.dir_fd.as_fd(),
+                    cur_dir_fd,
                     OsStr::from_bytes(&name),
                     OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                     Mode::empty(),
@@ -1478,7 +1690,7 @@ where
             }
             FileType::Symlink => {
                 let path_fd = openat(
-                    frame.dir_fd.as_fd(),
+                    cur_dir_fd,
                     OsStr::from_bytes(&name),
                     OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
@@ -1544,7 +1756,7 @@ where
             }
             FileType::Fifo => {
                 let path_fd = openat(
-                    frame.dir_fd.as_fd(),
+                    cur_dir_fd,
                     OsStr::from_bytes(&name),
                     OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
@@ -1592,7 +1804,7 @@ where
         }
     }
 
-    Ok(Vec::new())
+    Ok((Vec::new(), peak_open_dir_fds))
 }
 
 fn list_dir_names(dir_fd: BorrowedFd<'_>) -> Result<Vec<Vec<u8>>, MountError> {
@@ -1882,6 +2094,54 @@ mod tests {
             }
             other => panic!("expected ELOOP/ENOTDIR from O_NOFOLLOW openat, got {other:?}"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn scan_upper_dir_bounds_open_dir_fds_on_deep_tree() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mut cur = tmp.path().to_path_buf();
+        let depth = 100usize;
+        for level in 0..depth {
+            // Put sibling files alongside subdirectories so backtracking must
+            // re-open evicted ancestor descriptors to finish remaining entries.
+            fs::write(cur.join("aaa_before.txt"), format!("b{level}"))?;
+            fs::write(cur.join("zzz_after.txt"), format!("a{level}"))?;
+            cur = cur.join(format!("d{level:03}"));
+            fs::create_dir(&cur)?;
+        }
+        fs::write(cur.join("leaf.txt"), b"leaf")?;
+
+        let mut file_count = 0usize;
+        let res = scan_upper_dir_bounded(tmp.path(), MAX_OPEN_DIR_FDS, &mut |_fd, _size| {
+            file_count += 1;
+            Ok(ContentRef::Inline(Digest::new([0x33; 32])))
+        });
+        if !tempdir_supports_user_xattr(tmp.path()) {
+            assert!(matches!(res, Err(MountError::XattrUnreadable { .. })));
+            return Ok(());
+        }
+
+        let (layer, peak_fds) = res?;
+        assert!(
+            peak_fds <= MAX_OPEN_DIR_FDS,
+            "peak open dir fds {peak_fds} exceeded cap {MAX_OPEN_DIR_FDS}"
+        );
+        assert_eq!(file_count, depth * 2 + 1);
+        assert_eq!(layer.len(), 3);
+
+        // Also exercise heavy eviction + reopen with an intentionally tight cap.
+        let mut tight_files = 0usize;
+        let (_tight_layer, tight_peak) =
+            scan_upper_dir_bounded(tmp.path(), 8, &mut |_fd, _size| {
+                tight_files += 1;
+                Ok(ContentRef::Inline(Digest::new([0x33; 32])))
+            })?;
+        assert!(
+            tight_peak <= 8,
+            "tight peak open dir fds {tight_peak} exceeded cap 8"
+        );
+        assert_eq!(tight_files, depth * 2 + 1);
         Ok(())
     }
 }
