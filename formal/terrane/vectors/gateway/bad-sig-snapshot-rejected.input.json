@@ -1,0 +1,57 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ]
+  },
+  "store": [
+    {
+      "domain": "public",
+      "catalog": {
+        "manifestSeq": 2,
+        "compactorEpoch": 1,
+        "tamperSnapshotSig": true,
+        "hotcache": [
+          {
+            "ns": "nix",
+            "key": "pkg-a",
+            "contentId": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+            "variantId": "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+            "metadata": "nar-a",
+            "attestedAt": 90
+          }
+        ]
+      }
+    }
+  ],
+  "now": 100,
+  "request": {
+    "method": "GET",
+    "url": "/v1/public/catalog/nix/pkg-a",
+    "token": {
+      "subject": "svc",
+      "expiry": 1000,
+      "holder": "client-key",
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "catalog/**",
+          "verbs": [
+            "read"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      },
+      "blocks": []
+    },
+    "proof": {
+      "timestamp": 100,
+      "nonce": "bad-snap-sig",
+      "signature": {
+        "key": "client-key"
+      }
+    }
+  }
+}

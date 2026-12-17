@@ -1530,6 +1530,213 @@ fn eval_wal(j: &Value) -> Result<Value, ConformanceError> {
             }))
         }
 
+        "cborValidBadSigQuarantine" => {
+            let domain = parse_domain_str(opt_str_or(j, "domain", "public")?)?;
+            let bad_writer = opt_str_or(j, "badWriter", "bad-writer")?
+                .as_bytes()
+                .to_vec();
+            let good_writer = opt_str_or(j, "goodWriter", "good-writer")?
+                .as_bytes()
+                .to_vec();
+            let now = req_u64(j, "now")?;
+            let issuer_pk = symbolic_pk("issuer-secret");
+            let bad_tok = mk_test_token(
+                "issuer-secret",
+                "bad-secret",
+                &bad_writer,
+                now + 5000,
+                &domain,
+                Pattern {
+                    segments: vec![
+                        Segment::Literal(b"wal".to_vec()),
+                        Segment::Literal(bad_writer.clone()),
+                    ],
+                    rest: false,
+                },
+                Vec::new(),
+            );
+            let good_tok = mk_test_token(
+                "issuer-secret",
+                "good-secret",
+                &good_writer,
+                now + 5000,
+                &domain,
+                Pattern {
+                    segments: vec![
+                        Segment::Literal(b"wal".to_vec()),
+                        Segment::Literal(good_writer.clone()),
+                    ],
+                    rest: false,
+                },
+                Vec::new(),
+            );
+            let e_bad1 = WalEntry {
+                ns: b"nix".to_vec(),
+                key: b"bad-k1".to_vec(),
+                content_id: mk_digest("bad-c1"),
+                metadata: b"m1".to_vec(),
+                attested_at: now,
+                kind: EntryKind::Live,
+            };
+            let e_bad2 = WalEntry {
+                ns: b"nix".to_vec(),
+                key: b"bad-k2".to_vec(),
+                content_id: mk_digest("bad-c2"),
+                metadata: b"m2".to_vec(),
+                attested_at: now + 1,
+                kind: EntryKind::Live,
+            };
+            let e_good1 = WalEntry {
+                ns: b"nix".to_vec(),
+                key: b"good-k1".to_vec(),
+                content_id: mk_digest("good-c1"),
+                metadata: b"gm1".to_vec(),
+                attested_at: now,
+                kind: EntryKind::Live,
+            };
+            let valid_seg1 = mk_signed_wal_segment(
+                &domain,
+                &bad_writer,
+                1,
+                GENESIS_HASH,
+                bad_tok.clone(),
+                "bad-secret",
+                vec![e_bad1],
+                &DEFAULT_CATALOG_ID,
+                Vec::new(),
+                1,
+            );
+            let mut bad_sig_seg1 = valid_seg1;
+            bad_sig_seg1.header.signature = vec![0xFF; 64];
+            let bad_sig_bytes = bad_sig_seg1.encode().expect("encode bad_sig_seg1");
+            let cbor_decoded = WalSegment::decode(&bad_sig_bytes).ok();
+            let cbor_valid = cbor_decoded.as_ref() == Some(&bad_sig_seg1);
+            let bad_sig_validated = validate_segment(
+                &SymbolicSigScheme,
+                &SymbolicAuthScheme,
+                std::slice::from_ref(&issuer_pk),
+                Budget::standard(),
+                &DEFAULT_CATALOG_ID,
+                &domain,
+                &PulledSegment {
+                    segment: bad_sig_seg1.clone(),
+                    key_seq: 1,
+                    server_created_at: now,
+                },
+            );
+            let bad_seg1_hash =
+                terrane_catalog::segment_hash(&bad_sig_seg1).expect("bad_sig_seg1 hash");
+            let bad_seg2 = mk_signed_wal_segment(
+                &domain,
+                &bad_writer,
+                2,
+                bad_seg1_hash,
+                bad_tok,
+                "bad-secret",
+                vec![e_bad2],
+                &DEFAULT_CATALOG_ID,
+                Vec::new(),
+                1,
+            );
+            let bad_listed = vec![
+                ListedWalObject {
+                    key_seq: 1,
+                    parsed: cbor_decoded.map(|segment| PulledSegment {
+                        segment,
+                        key_seq: 1,
+                        server_created_at: now,
+                    }),
+                },
+                ListedWalObject {
+                    key_seq: 2,
+                    parsed: Some(PulledSegment {
+                        segment: bad_seg2,
+                        key_seq: 2,
+                        server_created_at: now + 1,
+                    }),
+                },
+            ];
+            let bad_slots = pull_writer_slots(
+                &SymbolicSigScheme,
+                &SymbolicAuthScheme,
+                std::slice::from_ref(&issuer_pk),
+                Budget::standard(),
+                &DEFAULT_CATALOG_ID,
+                &domain,
+                &bad_writer,
+                &bad_listed,
+            );
+            let bad_scan = scan_writer_slots(&bad_writer, Watermark::default(), &bad_slots);
+
+            let good_seg1 = mk_signed_wal_segment(
+                &domain,
+                &good_writer,
+                1,
+                GENESIS_HASH,
+                good_tok,
+                "good-secret",
+                vec![e_good1],
+                &DEFAULT_CATALOG_ID,
+                Vec::new(),
+                1,
+            );
+            let good_slots = pull_writer_slots(
+                &SymbolicSigScheme,
+                &SymbolicAuthScheme,
+                std::slice::from_ref(&issuer_pk),
+                Budget::standard(),
+                &DEFAULT_CATALOG_ID,
+                &domain,
+                &good_writer,
+                &[ListedWalObject {
+                    key_seq: 1,
+                    parsed: Some(PulledSegment {
+                        segment: good_seg1,
+                        key_seq: 1,
+                        server_created_at: now,
+                    }),
+                }],
+            );
+            let good_scan = scan_writer_slots(&good_writer, Watermark::default(), &good_slots);
+
+            let render_scan = |res: &OverlayResult| match res {
+                OverlayResult::Ok { entries, tip } => json!({
+                    "status": "ok",
+                    "entryCount": entries.len(),
+                    "tipSeq": tip.seq,
+                }),
+                OverlayResult::GapDetected {
+                    writer,
+                    expected_seq,
+                } => json!({
+                    "status": "gapDetected",
+                    "writer": to_text(writer),
+                    "expectedSeq": expected_seq,
+                }),
+                OverlayResult::CorruptChain {
+                    writer,
+                    seq,
+                    reason,
+                } => json!({
+                    "status": "corruptChain",
+                    "writer": to_text(writer),
+                    "seq": seq,
+                    "reason": match reason {
+                        CorruptReason::Equivocation => "equivocation",
+                        CorruptReason::BrokenPrevHash => "brokenPrevHash",
+                        CorruptReason::CorruptSegment => "corruptSegment",
+                    },
+                }),
+            };
+
+            Ok(json!({
+                "cborValid": cbor_valid,
+                "badSigValidated": bad_sig_validated,
+                "badWriterScan": render_scan(&bad_scan),
+                "goodWriterScan": render_scan(&good_scan),
+            }))
+        }
+
         other => Err(err_msg("wal.op", format!("unknown wal op `{other}`"))),
     }
 }
@@ -1537,7 +1744,7 @@ fn eval_wal(j: &Value) -> Result<Value, ConformanceError> {
 #[test]
 fn vectors_wal() {
     let count = run_suite("wal", |pair| eval_wal(&pair.input));
-    assert_eq!(count, 13);
+    assert_eq!(count, 14);
 }
 
 // ---------------------------------------------------------------------------
@@ -4692,6 +4899,149 @@ fn eval_multimap(j: &Value) -> Result<Value, ConformanceError> {
             }))
         }
 
+        "snapshotTrustedManifestResolution" => {
+            let domain = parse_domain_str(opt_str_or(j, "domain", "public")?)?;
+            let snap_key = symbolic_pk("snap-authority");
+            let mk_m = |seq: u64, ep: u64, prev_seq: u64, prev_hash: Digest| Manifest {
+                catalog_id: DEFAULT_CATALOG_ID.to_vec(),
+                domain: domain.clone(),
+                seq,
+                prev_seq,
+                prev_manifest_hash: prev_hash,
+                tree_root: mk_digest(&format!("tree-{ep}-{seq}")),
+                pack_dir_root: mk_digest(&format!("pd-{ep}-{seq}")),
+                watermarks: Vec::new(),
+                recall_root: RecallSet::default().root(),
+                hotcache_hash: Digest::ZERO,
+                compactor_epoch: ep,
+                created_at: 100 * seq,
+            };
+            let m1 = mk_m(1, 1, 0, GENESIS_HASH);
+            let h1 = manifest_hash(&m1).expect("manifest hash m1");
+            let m2 = mk_m(2, 1, 1, h1);
+            let snap1 = mk_signed_snapshot_for_manifest(
+                &m1,
+                &RecallSet::default(),
+                "snap-authority",
+                false,
+            );
+            let snap2_bad_sig =
+                mk_signed_snapshot_for_manifest(&m2, &RecallSet::default(), "snap-authority", true);
+            let snap2_wrong_signer = mk_signed_snapshot_for_manifest(
+                &m2,
+                &RecallSet::default(),
+                "rogue-authority",
+                false,
+            );
+            let mut snap2_wrong_hash = mk_signed_snapshot_for_manifest(
+                &m2,
+                &RecallSet::default(),
+                "snap-authority",
+                false,
+            );
+            snap2_wrong_hash.manifest_hash = mk_digest("wrong-manifest-hash");
+            let pre_wrong = snap2_wrong_hash.preimage().expect("wrong hash preimage");
+            snap2_wrong_hash.signature = symbolic_sign(&snap_key, &pre_wrong);
+
+            let verify_manifest_snap = |snaps: &[(u64, Snapshot)], m: &Manifest| -> bool {
+                let Some((_, snap)) = snaps.iter().find(|(s, _)| *s == m.seq) else {
+                    return false;
+                };
+                let Ok(mh) = manifest_hash(m) else {
+                    return false;
+                };
+                check_freshness(
+                    &SymbolicSigScheme,
+                    std::slice::from_ref(&snap_key),
+                    &[],
+                    &DEFAULT_CATALOG_ID,
+                    &domain,
+                    FreshnessMode::Monotonic,
+                    0,
+                    0,
+                    snap,
+                    None,
+                ) && snap.manifest_seq == m.seq
+                    && snap.catalog_root == m.tree_root
+                    && snap.recall_root == m.recall_root
+                    && snap.manifest_hash == mh
+            };
+
+            let mk_key = |ep: u64, sq: u64| {
+                CatalogKey::Manifest {
+                    domain: domain.clone(),
+                    epoch: ep,
+                    seq: sq,
+                }
+                .render()
+                .expect("render manifest key")
+                .into_bytes()
+            };
+            let k1 = mk_key(1, 1);
+            let k2 = mk_key(1, 2);
+            let both = vec![(k1.clone(), m1.clone()), (k2, m2)];
+
+            let s_only_1 = vec![(1, snap1.clone())];
+            let unsigned_higher = resolve_latest_manifest_keyed(
+                &DEFAULT_CATALOG_ID,
+                &domain,
+                |m| verify_manifest_snap(&s_only_1, m),
+                None,
+                &both,
+            );
+            let s_bad_2 = vec![(1, snap1.clone()), (2, snap2_bad_sig)];
+            let bad_sig_higher = resolve_latest_manifest_keyed(
+                &DEFAULT_CATALOG_ID,
+                &domain,
+                |m| verify_manifest_snap(&s_bad_2, m),
+                None,
+                &both,
+            );
+            let s_rogue_2 = vec![(1, snap1.clone()), (2, snap2_wrong_signer)];
+            let rogue_signer_higher = resolve_latest_manifest_keyed(
+                &DEFAULT_CATALOG_ID,
+                &domain,
+                |m| verify_manifest_snap(&s_rogue_2, m),
+                None,
+                &both,
+            );
+            let s_wrong_hash_2 = vec![(1, snap1), (2, snap2_wrong_hash)];
+            let wrong_hash_higher = resolve_latest_manifest_keyed(
+                &DEFAULT_CATALOG_ID,
+                &domain,
+                |m| verify_manifest_snap(&s_wrong_hash_2, m),
+                None,
+                &both,
+            );
+            let only_unsigned = resolve_latest_manifest_keyed(
+                &DEFAULT_CATALOG_ID,
+                &domain,
+                |m| verify_manifest_snap(&[], m),
+                None,
+                &[(k1.clone(), m1.clone())],
+            );
+            let snap1_bad =
+                mk_signed_snapshot_for_manifest(&m1, &RecallSet::default(), "snap-authority", true);
+            let s_bad_1 = vec![(1, snap1_bad)];
+            let only_bad_sig = resolve_latest_manifest_keyed(
+                &DEFAULT_CATALOG_ID,
+                &domain,
+                |m| verify_manifest_snap(&s_bad_1, m),
+                None,
+                &[(k1, m1)],
+            );
+
+            let seq_opt = |r: Option<Manifest>| r.map(|m| json!(m.seq)).unwrap_or(Value::Null);
+            Ok(json!({
+                "unsignedHigherSeqResolved": seq_opt(unsigned_higher),
+                "badSigHigherSeqResolved": seq_opt(bad_sig_higher),
+                "rogueSignerHigherSeqResolved": seq_opt(rogue_signer_higher),
+                "wrongHashHigherSeqResolved": seq_opt(wrong_hash_higher),
+                "onlyUnsignedRejected": only_unsigned.is_none(),
+                "onlyBadSigRejected": only_bad_sig.is_none(),
+            }))
+        }
+
         "prefixScanAndAuthz" => {
             let domain = parse_domain_str(opt_str_or(j, "domain", "public")?)?;
             let now = opt_u64_or(j, "now", 1000)?;
@@ -5401,7 +5751,7 @@ fn eval_multimap(j: &Value) -> Result<Value, ConformanceError> {
 #[test]
 fn vectors_multimap() {
     let count = run_suite("multimap", |pair| eval_multimap(&pair.input));
-    assert_eq!(count, 59);
+    assert_eq!(count, 61);
 }
 
 // ===========================================================================

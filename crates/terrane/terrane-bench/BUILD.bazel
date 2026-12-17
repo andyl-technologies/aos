@@ -30,6 +30,7 @@ BENCH_DEPS = [
     "//crates/terrane/terrane-checkout:terrane_checkout",
     "//crates/terrane/terrane-cli:terrane_cli",
     "//crates/terrane/terrane-compact:terrane_compact",
+    "//crates/terrane/terrane-config:terrane_config",
     "//crates/terrane/terrane-core:terrane_core",
     "//crates/terrane/terrane-edge:terrane_edge",
     "//crates/terrane/terrane-format:terrane_format",
@@ -37,9 +38,11 @@ BENCH_DEPS = [
     "//crates/terrane/terrane-gc:terrane_gc",
     "//crates/terrane/terrane-index:terrane_index",
     "//crates/terrane/terrane-mount:terrane_mount",
+    "//crates/terrane/terrane-nar:terrane_nar",
     "//crates/terrane/terrane-pack:terrane_pack",
     "//crates/terrane/terrane-seal:terrane_seal",
     "//crates/terrane/terrane-store:terrane_store",
+    "//crates/terrane/terrane-surfaces:terrane_surfaces",
     "//crates/terrane/terrane-wire:terrane_wire",
     "//crates/terrane/terraned:terraned_lib",
 ] + aos_crates_deps([
@@ -48,12 +51,14 @@ BENCH_DEPS = [
     "bytes",
     "ed25519-dalek",
     "http-body-util",
+    "prost",
     "serde",
     "serde_json",
     "tempfile",
     "thiserror",
     "tokio",
     "tower",
+    "zstd",
 ])
 
 rust_library(
@@ -88,6 +93,19 @@ rust_test(
     name = "terrane_bench_test",
     crate = ":terrane_bench",
     proc_macro_deps = ["@aos_crates//:async-trait"],
+)
+
+rust_test(
+    name = "regression_gates",
+    srcs = [
+        "src/alloc_track.rs",
+        "tests/regression_gates.rs",
+    ],
+    crate_root = "tests/regression_gates.rs",
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = [
+        ":terrane_bench",
+    ] + BENCH_DEPS,
 )
 
 aos_rust_clippy(

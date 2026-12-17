@@ -14,6 +14,7 @@ bytes.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 http-body-util.workspace = true
+prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
@@ -24,6 +25,7 @@ terrane-cbor.workspace = true
 terrane-checkout = { path = "../terrane-checkout" }
 terrane-cli = { path = "../terrane-cli" }
 terrane-compact.workspace = true
+terrane-config.workspace = true
 terrane-core.workspace = true
 terrane-edge.workspace = true
 terrane-format.workspace = true
@@ -31,14 +33,17 @@ terrane-fuse.workspace = true
 terrane-gc.workspace = true
 terrane-index.workspace = true
 terrane-mount.workspace = true
+terrane-nar.workspace = true
 terrane-pack = { path = "../terrane-pack" }
 terrane-seal = { path = "../terrane-seal" }
 terrane-store.workspace = true
+terrane-surfaces.workspace = true
 terrane-wire.workspace = true
 terraned.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tower.workspace = true
+zstd.workspace = true
 
 [lints]
 workspace = true

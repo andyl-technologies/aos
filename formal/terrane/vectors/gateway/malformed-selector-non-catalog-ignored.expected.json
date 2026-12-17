@@ -1,0 +1,7 @@
+{"status": 200,
+ "remembered": [{"timestamp": 100, "nonce": "sel-non-cat"}],
+ "outcome": "ok",
+ "effects": [],
+ "detail": null,
+ "bytes": "4101",
+ "body": {"present": [true]}}

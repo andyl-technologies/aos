@@ -1,0 +1,69 @@
+{
+  "graph": [],
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300
+  },
+  "state": {
+    "now": 100,
+    "lease": 1
+  },
+  "steps": [
+    {
+      "op": "createProbe",
+      "key": "public/PROBE/22222222222222222222222222222222"
+    },
+    {
+      "op": "createProbe",
+      "key": "private/team-a/PROBE/33333333333333333333333333333333"
+    },
+    {
+      "op": "deleteProbe",
+      "epoch": 1,
+      "key": "public/PROBE/22222222222222222222222222222222"
+    },
+    {
+      "op": "deleteProbe",
+      "epoch": 1,
+      "key": "private/team-a/PROBE/33333333333333333333333333333333"
+    },
+    {
+      "op": "tick",
+      "elapsed": 150
+    },
+    {
+      "op": "createProbe",
+      "key": "private/team-a/PROBE/44444444444444444444444444444444"
+    },
+    {
+      "op": "tick",
+      "elapsed": 150
+    },
+    {
+      "op": "deleteProbe",
+      "epoch": 1,
+      "key": "public/PROBE/22222222222222222222222222222222"
+    },
+    {
+      "op": "deleteProbe",
+      "epoch": 1,
+      "key": "private/team-a/PROBE/33333333333333333333333333333333"
+    },
+    {
+      "op": "deleteProbe",
+      "epoch": 1,
+      "key": "private/team-a/PROBE/44444444444444444444444444444444"
+    },
+    {
+      "op": "tick",
+      "elapsed": 150
+    },
+    {
+      "op": "deleteProbe",
+      "epoch": 1,
+      "key": "private/team-a/PROBE/44444444444444444444444444444444"
+    }
+  ]
+}
