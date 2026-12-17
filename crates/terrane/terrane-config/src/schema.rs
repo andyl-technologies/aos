@@ -152,6 +152,24 @@ pub struct GatewayListen {
     /// Optional directory path for persistent multi-step upload staging
     /// (REAPI ByteStream, OCI chunked uploads, Actions blocks, Nix NARs).
     pub staging_dir: Option<String>,
+    /// Optional loopback-only Nix binary cache bind address (e.g. `127.0.0.1:8081`
+    /// or `[::1]:8081`) allowing stock local `nix copy`/`nix build` clients to
+    /// talk to the configured Nix exposure without `Terrane-Proof` headers.
+    pub loopback_nix_address: Option<String>,
+    /// Optional upstream `terraned` write-gateway URL (`http://` or `https://`)
+    /// to which a `--read-only` zonal sidecar forwards mutating surface requests.
+    pub write_gateway: Option<String>,
+    /// Optional path to a JSON file defining opt-in bearer-token auth rules for
+    /// stock TCP/TLS Nix, REAPI, OCI, and Actions clients.
+    pub surface_bearer_tokens: Option<String>,
+    /// Optional externally reachable base URL (e.g. `https://cache.example.com`)
+    /// used when emitting absolute pre-signed/token-bound surface URLs (such as
+    /// GitHub Actions Cache v2 upload/download URLs and OCI `WWW-Authenticate`
+    /// realm URLs).
+    pub public_url: Option<String>,
+    /// Optional streaming upload byte ceiling for protocol surfaces (Nix NAR,
+    /// REAPI ByteStream, OCI blobs, Actions archives) independent of `max_pack`.
+    pub max_surface_upload_bytes: Option<u64>,
 }
 
 /// Optional `[compactor]` daemon configuration for `terrane-compact`

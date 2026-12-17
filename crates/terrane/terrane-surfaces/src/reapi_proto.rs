@@ -537,6 +537,37 @@ pub struct BatchUpdateBlobsResponse {
     pub responses: Vec<BatchUpdateBlobsResponseEntry>,
 }
 
+/// `build.bazel.remote.execution.v2.GetTreeRequest`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct GetTreeRequest {
+    /// Target REAPI `instance_name`.
+    #[prost(string, tag = "1")]
+    pub instance_name: String,
+    /// Digest of the root [`Directory`] protobuf in CAS.
+    #[prost(message, optional, tag = "2")]
+    pub root_digest: Option<ProtoDigest>,
+    /// Optional maximum number of directories to return (`0` = server default / stream all).
+    #[prost(int32, tag = "3")]
+    pub page_size: i32,
+    /// Opaque pagination token returned by a previous [`GetTreeResponse`].
+    #[prost(string, tag = "4")]
+    pub page_token: String,
+    /// Digest function enum value (`0` or `1` = SHA-256, `9` = BLAKE3).
+    #[prost(int32, tag = "5")]
+    pub digest_function: i32,
+}
+
+/// `build.bazel.remote.execution.v2.GetTreeResponse`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct GetTreeResponse {
+    /// Batch of [`Directory`] messages reachable from `root_digest`.
+    #[prost(message, repeated, tag = "1")]
+    pub directories: Vec<Directory>,
+    /// Pagination token to resume listing remaining directories, if any.
+    #[prost(string, tag = "2")]
+    pub next_page_token: String,
+}
+
 /// `build.bazel.remote.execution.v2.GetActionResultRequest`.
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct GetActionResultRequest {

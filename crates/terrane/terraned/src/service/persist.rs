@@ -153,7 +153,29 @@ impl TerranedService {
                 .cloned()
                 .ok_or("missing TokenBundle for writable surface exposure")?
         };
-        let writer = writer_id_for_token(&bundle.token, surface.default_writer_name());
+        let default_writer = writer_id_for_token(&bundle.token, surface.default_writer_name());
+        let writer = if let Some(pool) = &self.inner.writer_pool {
+            let lease = pool.lease_slot();
+            let candidate = lease.writer_id().to_vec();
+            let binds_candidate = bundle
+                .token
+                .root
+                .claims
+                .iter()
+                .any(|(k, v)| k.as_slice() == WRITER_ID_CLAIM_KEY && v == &candidate);
+            let candidate_authz = AuthzRequest {
+                domain: domain.clone(),
+                ref_name: Some(wal_ref_path(&candidate)),
+                verb: Verb::Commit,
+            };
+            if binds_candidate && bundle.token.scope().permits(now, &candidate_authz) {
+                candidate
+            } else {
+                default_writer
+            }
+        } else {
+            default_writer
+        };
         let wal_authz = AuthzRequest {
             domain: domain.clone(),
             ref_name: Some(wal_ref_path(&writer)),

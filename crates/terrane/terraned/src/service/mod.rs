@@ -18,6 +18,7 @@
 mod h2_unix;
 mod hpack;
 mod http;
+mod loopback_nix;
 mod persist;
 mod reapi_unix;
 mod refresh;
@@ -60,13 +61,14 @@ use terrane_store::memory::MemoryBucket;
 use terrane_store::model::{
     CreateOutcome, GetResult, HeadResult, ListEntry, OpenMode, SwapOutcome,
 };
+use terrane_store::writer::BoundedWriterPool;
 use terrane_wire::gateway::PRESIGN_LIFETIME_SECS;
 use thiserror::Error;
 use tokio::sync::{Mutex, RwLock};
 use tokio_rustls::TlsAcceptor;
 
-use crate::surfaces::SurfaceId;
 use crate::surfaces::staging::SurfaceStaging;
+use crate::surfaces::{SurfaceBearerRule, SurfaceId, load_surface_bearer_tokens};
 
 use self::http::AccessTouchCommand;
 use self::refresh::{KnownStoreKeys, merge_store_delta, scan_store_delta};
@@ -76,6 +78,10 @@ use self::state::{
 
 pub use self::h2_unix::UnixH2Stream;
 pub use self::http::build_router;
+pub use self::loopback_nix::{
+    LoopbackNixPeer, bind_loopback_nix_listener, build_loopback_nix_router, serve_loopback_nix,
+    validate_loopback_socket_addr,
+};
 pub use self::reapi_unix::{
     DEFAULT_REAPI_UNIX_MODE, ReapiUnixPeerPolicy, SANDBOX_UID_BASE_MIN, bind_reapi_unix_listener,
     serve_reapi_unix, validate_reapi_unix_mode,
@@ -83,11 +89,17 @@ pub use self::reapi_unix::{
 pub(crate) use self::state::SurfaceKeyLookup;
 pub use self::state::TerranedState;
 
+/// Default maximum streaming upload size per protocol-surface object (16 GiB).
+pub const DEFAULT_MAX_SURFACE_UPLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
 /// Default maximum entries held in the bounded verified-WAL validation cache.
 const MAX_VERIFIED_WAL_CACHE_ENTRIES: usize = 16_384;
 
 /// Default maximum entries held in the Nix `(domain, nar_hash) -> store_path_hash` LRU.
 const MAX_NIX_NAR_HASH_CACHE_ENTRIES: usize = 16_384;
+
+/// Default maximum entries held in the Nix `nar_content_digest -> (zstd_file_hash_b32, zstd_file_size)` LRU.
+const MAX_NIX_ZSTD_META_CACHE_ENTRIES: usize = 16_384;
 
 /// HTTP/1.1 header read timeout preventing Slowloris attacks.
 pub const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -413,6 +425,29 @@ pub struct TerranedConfig {
     pub sigv4_prefix: String,
     /// Presigned URL lifetime in seconds (default `900`).
     pub presign_lifetime_secs: u64,
+    /// Optional loopback-only Nix binary-cache sidecar listen address
+    /// (`127.0.0.1:<port>` or `[::1]:<port>`).
+    pub loopback_nix_address: Option<String>,
+    /// Optional upstream `terraned` write-gateway base URL (`http://` or
+    /// `https://`) used by `--read-only` zonal sidecars to forward writes.
+    pub write_gateway: Option<String>,
+    /// Optional bearer token sent when forwarding writes from a trusted
+    /// local sidecar to [`Self::write_gateway`].
+    pub write_gateway_bearer_token: Option<String>,
+    /// Opt-in bearer-token auth rules for stock TCP/TLS protocol surface clients.
+    pub surface_bearer_tokens: Vec<SurfaceBearerRule>,
+    /// Optional externally reachable base URL (e.g. `https://cache.example.com`)
+    /// used when emitting absolute Actions SAS URLs and OCI `WWW-Authenticate` realms.
+    pub public_url: Option<String>,
+    /// Whether TLS is active on the main listener (guides default `https://` scheme).
+    pub tls_enabled: bool,
+    /// Optional streaming upload ceiling in bytes for protocol surfaces
+    /// (defaults to [`DEFAULT_MAX_SURFACE_UPLOAD_BYTES`] when `max_pack` is at
+    /// or above the standard 128 MiB threshold).
+    pub max_surface_upload_bytes: Option<u64>,
+    /// Optional [`BoundedWriterPool`] slot count for direct multi-writer WAL
+    /// publishing under `OpenMode::CreateOnly`.
+    pub writer_pool_size: Option<usize>,
 }
 
 impl std::fmt::Debug for TerranedConfig {
@@ -451,6 +486,23 @@ impl std::fmt::Debug for TerranedConfig {
             .field("sigv4", &self.sigv4)
             .field("sigv4_prefix", &self.sigv4_prefix)
             .field("presign_lifetime_secs", &self.presign_lifetime_secs)
+            .field("loopback_nix_address", &self.loopback_nix_address)
+            .field("write_gateway", &self.write_gateway)
+            .field(
+                "write_gateway_bearer_token",
+                &self
+                    .write_gateway_bearer_token
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field(
+                "surface_bearer_tokens_count",
+                &self.surface_bearer_tokens.len(),
+            )
+            .field("public_url", &self.public_url)
+            .field("tls_enabled", &self.tls_enabled)
+            .field("max_surface_upload_bytes", &self.max_surface_upload_bytes)
+            .field("writer_pool_size", &self.writer_pool_size)
             .finish()
     }
 }
@@ -487,6 +539,14 @@ impl TerranedConfig {
             sigv4: None,
             sigv4_prefix: String::new(),
             presign_lifetime_secs: PRESIGN_LIFETIME_SECS,
+            loopback_nix_address: None,
+            write_gateway: None,
+            write_gateway_bearer_token: None,
+            surface_bearer_tokens: Vec::new(),
+            public_url: None,
+            tls_enabled: false,
+            max_surface_upload_bytes: None,
+            writer_pool_size: None,
         }
     }
 
@@ -529,6 +589,15 @@ impl TerranedConfig {
             .filter(|&n| n > 0)
             .unwrap_or(DEFAULT_SHARDED_REPLAY_ENTRIES);
         let staging_dir = gw.and_then(|g| g.staging_dir.as_ref()).map(PathBuf::from);
+        let loopback_nix_address = gw.and_then(|g| g.loopback_nix_address.clone());
+        let write_gateway = gw.and_then(|g| g.write_gateway.clone());
+        let public_url = gw.and_then(|g| g.public_url.clone());
+        let tls_enabled = gw.is_some_and(|g| g.tls_cert.is_some() && g.tls_key.is_some());
+        let max_surface_upload_bytes = gw.and_then(|g| g.max_surface_upload_bytes);
+        let surface_bearer_tokens = gw
+            .and_then(|g| g.surface_bearer_tokens.as_deref())
+            .and_then(|p| load_surface_bearer_tokens(Path::new(p)).ok())
+            .unwrap_or_default();
 
         let (snapshot_keys, ts_keys, min_freshness, policies) = match &cfg.catalog {
             Some(cat) => (
@@ -576,6 +645,14 @@ impl TerranedConfig {
             sigv4: None,
             sigv4_prefix: String::new(),
             presign_lifetime_secs: PRESIGN_LIFETIME_SECS,
+            loopback_nix_address,
+            write_gateway,
+            write_gateway_bearer_token: None,
+            surface_bearer_tokens,
+            public_url,
+            tls_enabled,
+            max_surface_upload_bytes,
+            writer_pool_size: None,
         }
     }
 }
@@ -850,6 +927,7 @@ impl TerranedMetrics {
 }
 
 type NixNarHashCache = LruCache<(Domain, Vec<u8>), Vec<u8>>;
+type NixZstdMetaCache = LruCache<Digest, (Vec<u8>, u64)>;
 type PersistLockMap = BTreeMap<(Domain, Vec<u8>), Arc<Mutex<()>>>;
 
 pub(super) struct TerranedInner {
@@ -876,6 +954,17 @@ pub(super) struct TerranedInner {
         std::sync::Mutex<LruCache<VerifiedWalKey, VerifiedWalSlot>>,
     /// Bounded Nix `(domain, nar_hash) -> store_path_hash` lookup acceleration cache.
     pub(super) nix_nar_hash_cache: std::sync::Mutex<NixNarHashCache>,
+    /// Bounded Nix `nar_content_ref_digest -> (zstd_file_hash_b32, zstd_file_size)` cache.
+    pub(super) nix_zstd_meta_cache: std::sync::Mutex<NixZstdMetaCache>,
+    /// Optional bounded WAL writer slot pool minimizing CAS contention when
+    /// writing directly with `OpenMode::CreateOnly`.
+    pub(super) writer_pool: Option<BoundedWriterPool>,
+    /// Optional HTTP client forwarding surface writes to `[gateway].writeGateway`
+    /// (HTTP/1.1 + ALPN HTTP/2).
+    pub(super) write_gateway_client: Option<reqwest::Client>,
+    /// Optional plaintext HTTP/2 prior-knowledge client forwarding gRPC REAPI
+    /// writes to an `http://` `[gateway].writeGateway`.
+    pub(super) write_gateway_h2_client: Option<reqwest::Client>,
     /// Multi-step surface upload staging (optional disk persistence via `staging_dir`).
     pub(super) staging: Mutex<SurfaceStaging>,
     /// Lazily spawned background `ns = "access"` LRU touch batching channel.
@@ -900,6 +989,20 @@ pub struct TerranedService {
 
 fn non_zero_or_one(n: usize) -> NonZeroUsize {
     NonZeroUsize::new(n).unwrap_or(NonZeroUsize::MIN)
+}
+
+fn build_write_gateway_clients(
+    write_gateway: Option<&str>,
+) -> (Option<reqwest::Client>, Option<reqwest::Client>) {
+    let Some(_base) = write_gateway.filter(|u| !u.trim().is_empty()) else {
+        return (None, None);
+    };
+    let http_client = reqwest::Client::builder().no_proxy().build().ok();
+    (http_client.clone(), http_client)
+}
+
+fn build_writer_pool(pool_size: Option<usize>) -> Option<BoundedWriterPool> {
+    pool_size.and_then(|n| BoundedWriterPool::with_default_prefix(n).ok())
 }
 
 impl TerranedService {
@@ -949,6 +1052,9 @@ impl TerranedService {
         let pack_cache_bytes = config.pack_cache_bytes;
         let max_replay_entries = config.max_replay_entries;
         let staging = SurfaceStaging::new(config.staging_dir.clone());
+        let writer_pool = build_writer_pool(config.writer_pool_size);
+        let (write_gateway_client, write_gateway_h2_client) =
+            build_write_gateway_clients(config.write_gateway.as_deref());
         Ok(Self {
             inner: Arc::new(TerranedInner {
                 config,
@@ -966,6 +1072,12 @@ impl TerranedService {
                 nix_nar_hash_cache: std::sync::Mutex::new(LruCache::new(non_zero_or_one(
                     MAX_NIX_NAR_HASH_CACHE_ENTRIES,
                 ))),
+                nix_zstd_meta_cache: std::sync::Mutex::new(LruCache::new(non_zero_or_one(
+                    MAX_NIX_ZSTD_META_CACHE_ENTRIES,
+                ))),
+                writer_pool,
+                write_gateway_client,
+                write_gateway_h2_client,
                 staging: Mutex::new(staging),
                 touch_tx: std::sync::Mutex::new(None),
                 persist_locks: std::sync::Mutex::new(BTreeMap::new()),
@@ -1063,6 +1175,9 @@ impl TerranedService {
         metrics.sync_public_gauges(&state);
         metrics.set_pack_cache_bytes(pack_cache.total_bytes());
         let staging = SurfaceStaging::new(config.staging_dir.clone());
+        let writer_pool = build_writer_pool(config.writer_pool_size);
+        let (write_gateway_client, write_gateway_h2_client) =
+            build_write_gateway_clients(config.write_gateway.as_deref());
 
         Ok(Self {
             inner: Arc::new(TerranedInner {
@@ -1079,6 +1194,12 @@ impl TerranedService {
                 nix_nar_hash_cache: std::sync::Mutex::new(LruCache::new(non_zero_or_one(
                     MAX_NIX_NAR_HASH_CACHE_ENTRIES,
                 ))),
+                nix_zstd_meta_cache: std::sync::Mutex::new(LruCache::new(non_zero_or_one(
+                    MAX_NIX_ZSTD_META_CACHE_ENTRIES,
+                ))),
+                writer_pool,
+                write_gateway_client,
+                write_gateway_h2_client,
                 staging: Mutex::new(staging),
                 touch_tx: std::sync::Mutex::new(None),
                 persist_locks: std::sync::Mutex::new(BTreeMap::new()),
@@ -1093,6 +1214,26 @@ impl TerranedService {
     #[must_use]
     pub fn max_pack(&self) -> usize {
         self.inner.config.max_pack
+    }
+
+    /// Returns the effective streaming upload ceiling in bytes for protocol
+    /// surfaces (Nix NARs, REAPI ByteStream, OCI layers, Actions archives).
+    ///
+    /// Defaults to [`DEFAULT_MAX_SURFACE_UPLOAD_BYTES`] (16 GiB) when
+    /// `max_pack` is at or above the standard 128 MiB threshold, while still
+    /// honoring explicitly configured tight caps (`max_pack < 128 MiB` or
+    /// explicit `max_surface_upload_bytes`).
+    #[must_use]
+    pub fn effective_surface_upload_limit(&self) -> u64 {
+        if let Some(explicit) = self.inner.config.max_surface_upload_bytes {
+            return explicit;
+        }
+        const STANDARD_MAX_PACK: usize = 128 * 1024 * 1024;
+        if self.inner.config.max_pack < STANDARD_MAX_PACK {
+            self.inner.config.max_pack as u64
+        } else {
+            DEFAULT_MAX_SURFACE_UPLOAD_BYTES
+        }
     }
 
     /// Returns whether the service is running in read-only mode.

@@ -1452,6 +1452,170 @@ impl<B: ObjectStore + 'static> DemandPackReader<B> {
             }
         }
     }
+
+    /// Streams verified bytes for the inclusive byte range `[start, end_inclusive]`
+    /// of `content_ref`, fetching only chunks overlapping that range and returning
+    /// `(total_len, ByteStream)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the range is invalid (`start > end_inclusive` or
+    /// `end_inclusive >= total_len`) or if any referenced chunk or manifest is
+    /// missing or malformed.
+    pub async fn read_content_range_stream(
+        self: &Arc<Self>,
+        domain: &Domain,
+        content_ref: ContentRef,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<(u64, ByteStream), StoreError> {
+        let state = Arc::new(self.catalog.resolve_domain(domain).await?);
+        self.read_content_range_stream_in_state(state, content_ref, start, end_inclusive)
+            .await
+    }
+
+    /// Streams verified bytes for `[start, end_inclusive]` reusing an
+    /// already-resolved [`ResolvedDomainCatalog`], returning `(total_len, ByteStream)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the range is out of bounds or if any
+    /// overlapping chunk or manifest fails verification.
+    pub async fn read_content_range_stream_in_state(
+        self: &Arc<Self>,
+        state: Arc<ResolvedDomainCatalog>,
+        content_ref: ContentRef,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<(u64, ByteStream), StoreError> {
+        if start > end_inclusive {
+            return Err(StoreError::InvalidResponse {
+                message: format!("invalid byte range {start}..={end_inclusive}"),
+            });
+        }
+        match content_ref {
+            ContentRef::Inline(id) => {
+                let Some(bytes) = self.get_object_in_state(&state, Kind::Chunk, id).await? else {
+                    return Err(StoreError::InvalidResponse {
+                        message: format!("inline chunk {} not found", hex_encode(id.as_bytes())),
+                    });
+                };
+                if bytes.len() > ChunkerProfile::production_ref().min() {
+                    return Err(StoreError::InvalidResponse {
+                        message: "inline chunk exceeds production chunker min".to_owned(),
+                    });
+                }
+                let total_len = bytes.len() as u64;
+                if end_inclusive >= total_len {
+                    return Err(StoreError::InvalidResponse {
+                        message: format!(
+                            "byte range {start}..={end_inclusive} exceeds content length {total_len}"
+                        ),
+                    });
+                }
+                let s_idx = usize::try_from(start).map_err(|_| StoreError::InvalidResponse {
+                    message: "range start overflow".to_owned(),
+                })?;
+                let e_excl = usize::try_from(end_inclusive.saturating_add(1)).map_err(|_| {
+                    StoreError::InvalidResponse {
+                        message: "range end overflow".to_owned(),
+                    }
+                })?;
+                let slice = bytes.slice(s_idx..e_excl);
+                Ok((total_len, Box::pin(stream::once(async move { Ok(slice) }))))
+            }
+            ContentRef::Chunked(manifest_id) => {
+                let Some(manifest_bytes) = self
+                    .get_object_in_state(&state, Kind::Manifest, manifest_id)
+                    .await?
+                else {
+                    return Err(StoreError::InvalidResponse {
+                        message: format!(
+                            "manifest {} not found",
+                            hex_encode(manifest_id.as_bytes())
+                        ),
+                    });
+                };
+                let manifest = CborManifestCodec.decode(&manifest_bytes).map_err(|err| {
+                    StoreError::InvalidResponse {
+                        message: format!("invalid content manifest: {err}"),
+                    }
+                })?;
+                if !manifest.shaped(ChunkerProfile::production_ref()) {
+                    return Err(StoreError::InvalidResponse {
+                        message: "content manifest failed shape validation".to_owned(),
+                    });
+                }
+                let total_len = manifest.size;
+                if end_inclusive >= total_len {
+                    return Err(StoreError::InvalidResponse {
+                        message: format!(
+                            "byte range {start}..={end_inclusive} exceeds content length {total_len}"
+                        ),
+                    });
+                }
+                let req_end_excl = end_inclusive.saturating_add(1);
+                let mut scheduled: Vec<(Digest, u64, usize, usize)> = Vec::new();
+                let mut cursor: u64 = 0;
+                for (chunk_id, chunk_len) in manifest.chunks {
+                    let chunk_end = cursor.saturating_add(chunk_len);
+                    if chunk_end > start && cursor < req_end_excl {
+                        let rel_start = start.saturating_sub(cursor);
+                        let rel_end = req_end_excl.min(chunk_end).saturating_sub(cursor);
+                        let s_idx = usize::try_from(rel_start).map_err(|_| {
+                            StoreError::InvalidResponse {
+                                message: "chunk slice start overflow".to_owned(),
+                            }
+                        })?;
+                        let e_idx =
+                            usize::try_from(rel_end).map_err(|_| StoreError::InvalidResponse {
+                                message: "chunk slice end overflow".to_owned(),
+                            })?;
+                        scheduled.push((chunk_id, chunk_len, s_idx, e_idx));
+                    }
+                    cursor = chunk_end;
+                    if cursor >= req_end_excl {
+                        break;
+                    }
+                }
+
+                let reader = Arc::clone(self);
+                let byte_stream = stream::unfold(
+                    (reader, state, scheduled.into_iter()),
+                    |(reader, state, mut iter)| async move {
+                        let (chunk_id, expected_len, s_idx, e_idx) = iter.next()?;
+                        let item = match reader
+                            .get_object_in_state(&state, Kind::Chunk, chunk_id)
+                            .await
+                        {
+                            Ok(Some(bytes)) => {
+                                if bytes.len() as u64 != expected_len {
+                                    Err(StoreError::InvalidResponse {
+                                        message: format!(
+                                            "chunk {} length {} != manifest length {expected_len}",
+                                            hex_encode(chunk_id.as_bytes()),
+                                            bytes.len()
+                                        ),
+                                    })
+                                } else {
+                                    Ok(bytes.slice(s_idx..e_idx))
+                                }
+                            }
+                            Ok(None) => Err(StoreError::InvalidResponse {
+                                message: format!(
+                                    "missing chunk {}",
+                                    hex_encode(chunk_id.as_bytes())
+                                ),
+                            }),
+                            Err(err) => Err(err),
+                        };
+                        Some((item, (reader, state, iter)))
+                    },
+                );
+                Ok((total_len, Box::pin(byte_stream)))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1844,6 +2008,104 @@ mod tests {
                 .await
                 .is_err(),
             "Snapshot signed by untrusted key must fail closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn demand_pack_reader_read_content_range_stream_slices_multi_chunk_payloads() {
+        use crate::clock::CounterNonceSource;
+        use crate::writer::StreamingPackWriter;
+        use futures_util::StreamExt as _;
+
+        let store = Arc::new(MemoryBucket::new());
+        let nonces = Arc::new(CounterNonceSource::new([0x5A; 8], 1));
+        let domain = Domain::Public;
+        let writer_id = b"range-writer".to_vec();
+
+        // Build a deterministic 320 KiB payload spanning multiple CDC chunks.
+        let payload: Vec<u8> = (0..(320 * 1024))
+            .map(|i| ((i * 31 + (i >> 7) * 17) & 0xff) as u8)
+            .collect();
+
+        let mut pw = StreamingPackWriter::new(
+            Arc::clone(&store),
+            nonces,
+            domain.clone(),
+            writer_id.clone(),
+        )
+        .with_seal_at(1024 * 1024);
+        let (cref, total_len) = pw
+            .write_content_stream(std::io::Cursor::new(&payload))
+            .await
+            .unwrap_or_else(|e| panic!("write content: {e}"));
+        assert_eq!(total_len, payload.len() as u64);
+        let uploaded = pw
+            .finish_with_indexes()
+            .await
+            .unwrap_or_else(|e| panic!("finish: {e}"));
+        assert!(!uploaded.is_empty());
+
+        let wal_delta_packs = uploaded
+            .iter()
+            .map(|(up, _)| (writer_id.clone(), up.pack_id, up.nonce))
+            .collect();
+        let state = Arc::new(ResolvedDomainCatalog {
+            catalog_id: Vec::new(),
+            domain,
+            manifest: None,
+            snapshot: None,
+            timestamp: None,
+            hotcache: None,
+            wal_records: Vec::new(),
+            wal_delta_packs,
+            recalls: RecallSet::new(Vec::new()),
+            store_now: 0,
+        });
+
+        let client = Arc::new(CatalogClient::new(
+            Arc::clone(&store),
+            CatalogClientConfig::default(),
+        ));
+        let reader = Arc::new(DemandPackReader::new(
+            Arc::clone(&client),
+            DEFAULT_OBJECT_CACHE_BYTES,
+        ));
+
+        for (start, end) in [
+            (0u64, 0u64),
+            (17u64, 8191u64),
+            (65_500u64, 196_700u64),
+            (total_len - 129, total_len - 1),
+            (0u64, total_len - 1),
+        ] {
+            let (reported_total, mut stream) = reader
+                .read_content_range_stream_in_state(Arc::clone(&state), cref, start, end)
+                .await
+                .unwrap_or_else(|e| panic!("range stream: {e}"));
+            assert_eq!(reported_total, total_len);
+            let mut got = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                got.extend_from_slice(&chunk.unwrap_or_else(|e| panic!("chunk: {e}")));
+            }
+            assert_eq!(
+                got.as_slice(),
+                &payload[start as usize..=(end as usize)],
+                "range {start}..={end} mismatch"
+            );
+        }
+
+        // Inverted or out-of-bounds ranges must fail cleanly.
+        assert!(
+            reader
+                .read_content_range_stream_in_state(Arc::clone(&state), cref, 100, 50)
+                .await
+                .is_err()
+        );
+        assert!(
+            reader
+                .read_content_range_stream_in_state(Arc::clone(&state), cref, 0, total_len)
+                .await
+                .is_err()
         );
     }
 }

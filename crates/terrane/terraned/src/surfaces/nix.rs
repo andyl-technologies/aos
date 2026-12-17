@@ -1,39 +1,301 @@
 //! Zero-hydration Nix binary-cache HTTP surface adapter for `terraned`.
 //!
 //! Reads execute strictly under shared `state.read().await` locks with
-//! on-demand catalog lookups and streaming `Body::from_stream` NAR downloads.
-//! Writes offload NAR decompression/validation to Tokio's blocking pool,
-//! stream new payloads directly through `StreamingPackWriter`, and publish
-//! exact `ns = "nix"` WAL deltas without cloning or hydrating full surface state.
+//! on-demand catalog lookups and streaming `Body::from_stream` NAR downloads
+//! (supporting both Zstandard-compressed `/nar/<hash>.nar.zst` advertised on
+//! `.narinfo` and uncompressed `/nar/<hash>.nar`, plus `/realisations/*.doi`
+//! and `/log/*.drv`).
+//!
+//! Writes stream incoming `.nar` / `.nar.zst` / `.nar.xz` payloads directly
+//! from disk-backed temp files through `decompress_nar_stream` ->
+//! `validate_nar_stream` -> `StreamingPackWriter` with bounded RAM (lifting
+//! both the 128 MiB upload buffer cap and the 512 MiB decompressed NAR cap)
+//! and publish exact `ns = "nix"` WAL deltas without hydrating full surface
+//! state.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read as _, Write as _};
+use std::path::Path;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
+use futures_util::StreamExt as _;
+use sha2::{Digest as _, Sha256};
 use terrane_authz::Verb;
 use terrane_catalog::{EntryKind, GENESIS_HASH, RecallTarget, WalEntry};
-use terrane_core::base::Digest;
+use terrane_core::base::{ContentRef, Digest};
 use terrane_core::ident::sha256_hash;
 use terrane_format::domain::Domain;
 use terrane_nar::base32;
 use terrane_nar::nar;
 use terrane_nar::narinfo::{self, KEY_SIG, Narinfo};
-use terrane_nar::store_path::StorePath;
+use terrane_nar::store_path::{HASH_LENGTH, StorePath};
+use terrane_store::error::StoreError;
 use terrane_surfaces::nix::{
-    self, Config as NixConfig, Decompressor as _, NIX_NAMESPACE, NixBindingPayload,
-    NixBindingWalMeta, NixError, ProductionDecompressor, StagedInfo,
+    self, Config as NixConfig, NAR_CONTENT_DOMAIN, NIX_LOG_DOMAIN, NIX_NAMESPACE,
+    NIX_REALISATION_DOMAIN, NixAuxMeta, NixBindingPayload, NixBindingWalMeta, NixError, StagedInfo,
+    decompress_nar_stream, log_key, nix_aux_content_id, realisation_key, valid_log_name,
+    valid_realisation_id,
 };
 
 use crate::service::{SurfaceKeyLookup, TerranedService};
 
 use super::auth::{
-    SurfaceAuthContext, auth_error_http_for_policy, check_auth, status_response, streaming_response,
+    SurfaceAuthContext, auth_error_http_for_policy, check_auth, set_header, status_response,
+    streaming_response,
 };
-use super::staging::StagedNixNar;
+use super::staging::{StagedNixNar, StagedPayload};
 use super::{
-    SurfaceExposurePolicy, SurfaceId, SurfaceWriter, persistence_failure_response,
-    record_auth_error_metric,
+    StreamedUploadFile, SurfaceExposurePolicy, SurfaceId, SurfaceWriter,
+    persistence_failure_response, record_auth_error_metric,
 };
+
+/// Deterministic single-threaded Zstandard compression level used when serving
+/// `.narinfo` (`Compression: zstd`) and streaming `/nar/<nar-hash>.nar.zst`.
+const NIX_ZSTD_LEVEL: i32 = 3;
+
+/// Validated metadata for a NAR archive ready to commit without buffering the
+/// whole archive in RAM.
+struct ValidatedNar {
+    nar_hash: Vec<u8>,
+    nar_size: u64,
+    content_id: Digest,
+}
+
+/// Reader wrapper that hashes every byte passed through `validate_nar_stream`
+/// into a domain-separated BLAKE3 `nar_content_id` in the same single pass.
+struct DomainBlake3Reader<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+}
+
+impl<R: io::Read> DomainBlake3Reader<R> {
+    fn new(inner: R, domain_tag: &[u8]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(domain_tag);
+        hasher.update(&[0u8]);
+        Self { inner, hasher }
+    }
+
+    fn finalize_digest(self) -> Digest {
+        Digest::new(*self.hasher.finalize().as_bytes())
+    }
+}
+
+impl<R: io::Read> io::Read for DomainBlake3Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+struct Sha256CountingWriter {
+    sha256: Sha256,
+    written: u64,
+}
+
+impl Sha256CountingWriter {
+    fn new() -> Self {
+        Self {
+            sha256: Sha256::new(),
+            written: 0,
+        }
+    }
+
+    fn finish(self) -> (Vec<u8>, u64) {
+        let digest: [u8; 32] = self.sha256.finalize().into();
+        (base32::encode(&digest), self.written)
+    }
+}
+
+impl io::Write for Sha256CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.sha256.update(buf);
+        self.written = self.written.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ChannelChunkWriter {
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, StoreError>>,
+}
+
+impl io::Write for ChannelChunkWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.tx
+            .blocking_send(Ok(Bytes::copy_from_slice(buf)))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+const fn content_ref_digest(cref: &ContentRef) -> Digest {
+    match cref {
+        ContentRef::Inline(d) | ContentRef::Chunked(d) => *d,
+    }
+}
+
+/// Computes or retrieves from bounded LRU cache the deterministic Zstandard
+/// `(file_hash_b32, file_size)` for the NAR stored at `nar_ref` using
+/// `O(1 chunk)` streaming memory.
+async fn compute_or_cache_zstd_meta(
+    service: &TerranedService,
+    domain: &Domain,
+    nar_ref: &ContentRef,
+) -> Option<(Vec<u8>, u64)> {
+    let cache_key = content_ref_digest(nar_ref);
+    if let Ok(mut cache) = service.inner.nix_zstd_meta_cache.lock()
+        && let Some(hit) = cache.get(&cache_key)
+    {
+        return Some(hit.clone());
+    }
+
+    let (_, mut stream) = service
+        .read_content_stream_on_demand(domain, nar_ref)
+        .await
+        .ok()??;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let encode_handle = tokio::task::spawn_blocking(move || -> Option<(Vec<u8>, u64)> {
+        let mut encoder =
+            zstd::stream::write::Encoder::new(Sha256CountingWriter::new(), NIX_ZSTD_LEVEL).ok()?;
+        while let Some(chunk) = rx.blocking_recv() {
+            encoder.write_all(&chunk).ok()?;
+        }
+        let writer = encoder.finish().ok()?;
+        Some(writer.finish())
+    });
+
+    while let Some(item) = stream.next().await {
+        let Ok(chunk) = item else {
+            drop(tx);
+            let _ = encode_handle.await;
+            return None;
+        };
+        if tx.send(chunk).await.is_err() {
+            break;
+        }
+    }
+    drop(tx);
+
+    let meta = encode_handle.await.ok()??;
+    if let Ok(mut cache) = service.inner.nix_zstd_meta_cache.lock() {
+        cache.put(cache_key, meta.clone());
+    }
+    Some(meta)
+}
+
+/// Streams a stored uncompressed NAR as deterministic Zstandard frames via
+/// `zstd::stream::write::Encoder` with bounded `O(1 chunk)` RAM.
+async fn stream_nar_as_zstd(
+    service: &TerranedService,
+    domain: &Domain,
+    nar_ref: &ContentRef,
+) -> Option<Body> {
+    let (_, mut raw_stream) = service
+        .read_content_stream_on_demand(domain, nar_ref)
+        .await
+        .ok()??;
+    let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Bytes, StoreError>>(4);
+
+    // Pump raw NAR chunks from the on-demand chunk stream into the encoder task.
+    let err_tx = out_tx.clone();
+    tokio::spawn(async move {
+        while let Some(item) = raw_stream.next().await {
+            match item {
+                Ok(chunk) => {
+                    if in_tx.send(chunk).await.is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _ = err_tx.send(Err(err)).await;
+                    return;
+                }
+            }
+        }
+    });
+
+    // Compress chunks on Tokio's blocking pool without buffering the full NAR.
+    tokio::task::spawn_blocking(move || {
+        let writer = ChannelChunkWriter { tx: out_tx.clone() };
+        let Ok(mut encoder) = zstd::stream::write::Encoder::new(writer, NIX_ZSTD_LEVEL) else {
+            let _ = out_tx.blocking_send(Err(StoreError::InvalidResponse {
+                message: "failed to initialize zstd encoder".to_owned(),
+            }));
+            return;
+        };
+        while let Some(chunk) = in_rx.blocking_recv() {
+            if encoder.write_all(&chunk).is_err() {
+                return;
+            }
+        }
+        if let Err(err) = encoder.finish() {
+            let _ = out_tx.blocking_send(Err(StoreError::Io(err)));
+        }
+    });
+
+    let stream = futures_util::stream::unfold(out_rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    Some(Body::from_stream(stream))
+}
+
+/// Validates a staged NAR payload via single-pass streaming `validate_nar_stream`
+/// (with `O(depth)` memory, never reading whole multi-GiB files into RAM).
+async fn validate_staged_nar_streaming(payload: &StagedPayload) -> Result<ValidatedNar, NixError> {
+    match payload {
+        StagedPayload::Memory(bytes) => {
+            let owned = bytes.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut reader =
+                    DomainBlake3Reader::new(io::Cursor::new(&owned), NAR_CONTENT_DOMAIN);
+                let summary =
+                    nar::validate_nar_stream(&mut reader).map_err(|_| NixError::NotCanonical)?;
+                let content_id = reader.finalize_digest();
+                Ok(ValidatedNar {
+                    nar_hash: base32::encode(&summary.sha256),
+                    nar_size: summary.size,
+                    content_id,
+                })
+            })
+            .await
+            .map_err(|_| NixError::NotCanonical)?
+        }
+        StagedPayload::File { path, .. } => {
+            let path = path.clone();
+            tokio::task::spawn_blocking(move || validate_nar_file_sync(&path))
+                .await
+                .map_err(|_| NixError::NotCanonical)?
+        }
+    }
+}
+
+fn validate_nar_file_sync(path: &Path) -> Result<ValidatedNar, NixError> {
+    let file = std::fs::File::open(path).map_err(|_| NixError::NotCanonical)?;
+    let mut reader = DomainBlake3Reader::new(io::BufReader::new(file), NAR_CONTENT_DOMAIN);
+    let summary = nar::validate_nar_stream(&mut reader).map_err(|_| NixError::NotCanonical)?;
+    let content_id = reader.finalize_digest();
+    Ok(ValidatedNar {
+        nar_hash: base32::encode(&summary.sha256),
+        nar_size: summary.size,
+        content_id,
+    })
+}
 
 /// Decoded live Nix binding retrieved on demand from the unified catalog.
 struct LiveNixBinding {
@@ -104,12 +366,15 @@ async fn find_live_nar_binding(
         return Some(binding);
     }
 
-    // 2. Fallback: scan live `ns = "nix"` records under `state.read().await`
-    //    and inspect payloads on demand (still zero NAR byte downloads!).
+    // 2. Fallback: scan live `ns = "nix"` store-path records under `state.read().await`
+    //    (skipping disjoint `r/` realisations and `l/` build logs).
     let winners = service
         .scan_surface_records(domain, policy, NIX_NAMESPACE, b"", now)
         .await;
     for (rec, cosigners) in winners {
+        if rec.rkey.key.len() != HASH_LENGTH {
+            continue;
+        }
         let Some(meta) = NixBindingWalMeta::decode(&rec.val.metadata) else {
             continue;
         };
@@ -157,7 +422,7 @@ async fn is_referenced_live(
         .scan_surface_records(domain, policy, NIX_NAMESPACE, b"", now)
         .await;
     for (rec, _) in winners {
-        if rec.rkey.key.as_slice() == hash {
+        if rec.rkey.key.len() != HASH_LENGTH || rec.rkey.key.as_slice() == hash {
             continue;
         }
         let Some(meta) = NixBindingWalMeta::decode(&rec.val.metadata) else {
@@ -181,9 +446,20 @@ async fn is_referenced_live(
     false
 }
 
-/// Validates and prepares one Nix `(narinfo, nar)` commit, writing only the
-/// new NAR + `NixBindingPayload` chunks via `StreamingPackWriter` and returning
-/// the exact `WalEntry` + `ContentRef` to publish.
+enum NarSource<'a> {
+    /// Already-staged payload on disk or in memory (streamed without full RAM copy).
+    Staged(&'a StagedPayload, &'a ValidatedNar),
+    /// Existing live NAR already stored in `TRNPACK` (reuses `nar_content_ref` with zero re-upload).
+    ExistingLive {
+        nar_ref: ContentRef,
+        nar_hash: &'a [u8],
+        nar_size: u64,
+        content_id: Digest,
+    },
+}
+
+/// Validates and prepares one Nix `(narinfo, nar)` commit, streaming the NAR
+/// payload through `StreamingPackWriter` without loading large NARs into RAM.
 #[allow(clippy::too_many_arguments)]
 async fn prepare_nix_commit(
     service: &TerranedService,
@@ -191,14 +467,36 @@ async fn prepare_nix_commit(
     policy: &SurfaceExposurePolicy,
     cfg: &NixConfig,
     text: &[u8],
-    nar_bytes: &[u8],
+    nar_source: NarSource<'_>,
     writer_token_id: Digest,
     cosigner_token_ids: &[Digest],
     pending_live: &BTreeMap<Vec<u8>, Digest>,
     pack_writer: &mut terrane_store::writer::StreamingPackWriter<crate::service::DynStore>,
     now: u64,
 ) -> Result<Option<(WalEntry, Vec<u8>, Digest, Vec<u8>)>, NixError> {
-    let (_, facts, _) = nix::admit(cfg, text, nar_bytes)?;
+    let (info, facts) = narinfo::read(&cfg.store_dir, text).map_err(NixError::Narinfo)?;
+    if !narinfo::values(KEY_SIG, &info.lines)
+        .into_iter()
+        .all(|sig| narinfo::valid_signature(&sig))
+    {
+        return Err(NixError::BadSignature);
+    }
+
+    let (actual_hash, actual_size, cid) = match &nar_source {
+        NarSource::Staged(_, v) => (v.nar_hash.as_slice(), v.nar_size, v.content_id),
+        NarSource::ExistingLive {
+            nar_hash,
+            nar_size,
+            content_id,
+            ..
+        } => (*nar_hash, *nar_size, *content_id),
+    };
+    if actual_hash != facts.nar_hash.as_slice() {
+        return Err(NixError::HashMismatch);
+    }
+    if actual_size != facts.nar_size {
+        return Err(NixError::SizeMismatch);
+    }
 
     if pending_live.contains_key(&facts.path.hash) {
         return Ok(None);
@@ -221,8 +519,8 @@ async fn prepare_nix_commit(
         if *rf == facts.path {
             continue;
         }
-        if let Some(&cid) = pending_live.get(&rf.hash) {
-            dep_cids.insert(rf.hash.clone(), cid);
+        if let Some(&dep_cid) = pending_live.get(&rf.hash) {
+            dep_cids.insert(rf.hash.clone(), dep_cid);
         } else if let Some((rec, _)) = service
             .lookup_surface_record(domain, policy, NIX_NAMESPACE, &rf.hash, now)
             .await
@@ -238,7 +536,6 @@ async fn prepare_nix_commit(
         return Err(NixError::MissingReference(base));
     }
 
-    let cid = nix::nar_content_id(nar_bytes);
     let mut pinned_refs: Vec<(StorePath, Digest)> = Vec::with_capacity(facts.references.len());
     for rf in &facts.references {
         if *rf == facts.path {
@@ -248,15 +545,26 @@ async fn prepare_nix_commit(
         }
     }
 
-    // Check active recalls BEFORE writing packs.
     let active_recalls = {
         let state = service.inner.state.read().await;
         state.active_recalls_for(domain, &service.inner.config)
     };
-    let (nar_ref, _) = pack_writer
-        .write_content_stream(std::io::Cursor::new(nar_bytes))
-        .await
-        .map_err(|_| NixError::NotCanonical)?;
+
+    let nar_ref = match nar_source {
+        NarSource::Staged(payload, _) => {
+            let reader = payload
+                .open_async_reader()
+                .await
+                .map_err(|_| NixError::NotCanonical)?;
+            let (cref, _) = pack_writer
+                .write_content_stream(reader)
+                .await
+                .map_err(|_| NixError::NotCanonical)?;
+            cref
+        }
+        NarSource::ExistingLive { nar_ref, .. } => nar_ref,
+    };
+
     let payload = NixBindingPayload {
         store_path: facts.path.clone(),
         narinfo: text.to_vec(),
@@ -265,16 +573,20 @@ async fn prepare_nix_commit(
     };
     let payload_bytes = payload.encode().map_err(|_| NixError::NotCanonical)?;
     let (payload_ref, _) = pack_writer
-        .write_content_stream(std::io::Cursor::new(&payload_bytes))
+        .write_content_stream(io::Cursor::new(&payload_bytes))
         .await
         .map_err(|_| NixError::NotCanonical)?;
     let meta_digest = nix::nix_binding_metadata_digest(&facts.path, text, &pinned_refs);
-    let wal_meta = NixBindingWalMeta {
-        payload_content_ref: payload_ref,
-        nar_content_ref: nar_ref,
-        metadata_digest: meta_digest,
-    }
-    .encode()
+    let ref_hashes: Vec<Vec<u8>> = pinned_refs.iter().map(|(rp, _)| rp.hash.clone()).collect();
+    let wal_meta = nix::encode_nix_wal_meta_with_details(
+        &NixBindingWalMeta {
+            payload_content_ref: payload_ref,
+            nar_content_ref: nar_ref,
+            metadata_digest: meta_digest,
+        },
+        facts.nar_size,
+        &ref_hashes,
+    )
     .map_err(|_| NixError::NotCanonical)?;
     let wal_entry = WalEntry {
         ns: NIX_NAMESPACE.to_vec(),
@@ -322,6 +634,311 @@ fn new_signatures_for_binding(cfg: &NixConfig, held: &Narinfo, uploaded: &Narinf
     }
 }
 
+/// Handles `GET` / `HEAD` / `PUT /realisations/<drv-output-id>.doi`.
+async fn handle_nix_realisation(
+    service: &TerranedService,
+    policy: &SurfaceExposurePolicy,
+    method: &Method,
+    raw_path: &str,
+    body: &[u8],
+    now: u64,
+) -> Response<Body> {
+    let content_type = "application/json";
+    let Some(id_str) = raw_path
+        .strip_prefix("/realisations/")
+        .and_then(|rest| rest.strip_suffix(".doi"))
+    else {
+        return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
+    };
+    if !valid_realisation_id(id_str.as_bytes()) {
+        let st = if matches!(*method, Method::GET | Method::HEAD) {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return status_response(st, content_type, Vec::new());
+    }
+    let key = realisation_key(id_str.as_bytes());
+
+    match *method {
+        Method::GET | Method::HEAD => {
+            let Some((rec, _)) = service
+                .lookup_surface_record(&policy.domain, policy, NIX_NAMESPACE, &key, now)
+                .await
+            else {
+                return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
+            };
+            let Some(meta) = NixAuxMeta::decode(&rec.val.metadata) else {
+                return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
+            };
+            if *method == Method::HEAD {
+                let mut resp = status_response(StatusCode::OK, content_type, Vec::new());
+                set_header(&mut resp, header::CONTENT_LENGTH, &meta.size.to_string());
+                return resp;
+            }
+            let Ok(Some((total_len, stream))) = service
+                .read_content_stream_on_demand(&policy.domain, &meta.content_ref)
+                .await
+            else {
+                return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
+            };
+            streaming_response(
+                StatusCode::OK,
+                content_type,
+                total_len,
+                Body::from_stream(stream),
+            )
+        }
+        Method::PUT => {
+            // Verify `.doi` realisation body is valid JSON object.
+            if !serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|val| val.is_object()) {
+                return status_response(StatusCode::BAD_REQUEST, content_type, Vec::new());
+            }
+            let Ok((bundle, writer)) = service
+                .resolve_surface_writer(SurfaceId::Nix, &policy.domain, now)
+                .await
+            else {
+                return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+            };
+            let mut pack_writer = service.open_surface_pack_writer(&policy.domain, writer.clone());
+            let Ok((cref, total_size)) = pack_writer
+                .write_content_stream(io::Cursor::new(body))
+                .await
+            else {
+                return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+            };
+            let Ok(meta_bytes) = (NixAuxMeta {
+                size: total_size,
+                content_ref: cref,
+                content_encoding: None,
+            })
+            .encode() else {
+                return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+            };
+            let attested_at = match service
+                .lookup_surface_record_with_tombstone(
+                    &policy.domain,
+                    policy,
+                    NIX_NAMESPACE,
+                    &key,
+                    now,
+                )
+                .await
+            {
+                SurfaceKeyLookup::Live(rec, _) => now.max(rec.val.attested_at.saturating_add(1)),
+                SurfaceKeyLookup::Tombstone { attested_at } => {
+                    now.max(attested_at.saturating_add(1))
+                }
+                SurfaceKeyLookup::Absent => now,
+            };
+            let entry = WalEntry {
+                ns: NIX_NAMESPACE.to_vec(),
+                key,
+                content_id: nix_aux_content_id(NIX_REALISATION_DOMAIN, body),
+                metadata: meta_bytes,
+                attested_at,
+                kind: EntryKind::Live,
+            };
+            let Ok(uploaded_packs) = pack_writer.finish_with_indexes().await else {
+                return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+            };
+            if service
+                .publish_surface_delta(
+                    &policy.domain,
+                    &bundle,
+                    &writer,
+                    vec![entry],
+                    uploaded_packs,
+                    now,
+                )
+                .await
+                .is_err()
+            {
+                return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+            }
+            status_response(StatusCode::OK, content_type, Vec::new())
+        }
+        _ => status_response(StatusCode::METHOD_NOT_ALLOWED, content_type, Vec::new()),
+    }
+}
+
+/// Handles `GET` / `HEAD` / `PUT /log/<drv-name>.drv`.
+#[allow(clippy::too_many_arguments)]
+async fn handle_nix_log(
+    service: &TerranedService,
+    policy: &SurfaceExposurePolicy,
+    method: &Method,
+    raw_path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    streamed_body: Option<StreamedUploadFile>,
+    now: u64,
+) -> Response<Body> {
+    let content_type = "text/plain; charset=utf-8";
+    let Some(drv_name) = raw_path.strip_prefix("/log/") else {
+        return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
+    };
+    if !valid_log_name(drv_name.as_bytes()) {
+        let st = if matches!(*method, Method::GET | Method::HEAD) {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        return status_response(st, content_type, Vec::new());
+    }
+    let key = log_key(drv_name.as_bytes());
+
+    match *method {
+        Method::GET | Method::HEAD => {
+            let Some((rec, _)) = service
+                .lookup_surface_record(&policy.domain, policy, NIX_NAMESPACE, &key, now)
+                .await
+            else {
+                return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
+            };
+            let Some(meta) = NixAuxMeta::decode(&rec.val.metadata) else {
+                return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
+            };
+            if *method == Method::HEAD {
+                let mut resp = status_response(StatusCode::OK, content_type, Vec::new());
+                set_header(&mut resp, header::CONTENT_LENGTH, &meta.size.to_string());
+                if let Some(enc) = meta.content_encoding.as_deref()
+                    && let Ok(enc_str) = std::str::from_utf8(enc)
+                {
+                    set_header(&mut resp, header::CONTENT_ENCODING, enc_str);
+                }
+                return resp;
+            }
+            let Ok(Some((total_len, stream))) = service
+                .read_content_stream_on_demand(&policy.domain, &meta.content_ref)
+                .await
+            else {
+                return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
+            };
+            let mut resp = streaming_response(
+                StatusCode::OK,
+                content_type,
+                total_len,
+                Body::from_stream(stream),
+            );
+            if let Some(enc) = meta.content_encoding.as_deref()
+                && let Ok(enc_str) = std::str::from_utf8(enc)
+            {
+                set_header(&mut resp, header::CONTENT_ENCODING, enc_str);
+            }
+            resp
+        }
+        Method::PUT => {
+            let content_encoding = headers
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 32)
+                .map(|s| s.as_bytes().to_vec());
+
+            let Ok((bundle, writer)) = service
+                .resolve_surface_writer(SurfaceId::Nix, &policy.domain, now)
+                .await
+            else {
+                return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+            };
+            let mut pack_writer = service.open_surface_pack_writer(&policy.domain, writer.clone());
+
+            let (cref, total_size, content_id) = if let Some(sf) = streamed_body {
+                let path = sf.file.path().to_path_buf();
+                let cid_res = tokio::task::spawn_blocking(move || -> io::Result<Digest> {
+                    let mut file = std::fs::File::open(&path)?;
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(NIX_LOG_DOMAIN);
+                    hasher.update(&[0u8]);
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        let n = file.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                    Ok(Digest::new(*hasher.finalize().as_bytes()))
+                })
+                .await;
+                let Ok(Ok(cid)) = cid_res else {
+                    return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+                };
+                let Ok(async_file) = tokio::fs::File::open(sf.file.path()).await else {
+                    return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+                };
+                let Ok((cref, total_size)) = pack_writer.write_content_stream(async_file).await
+                else {
+                    return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+                };
+                (cref, total_size, cid)
+            } else {
+                let cid = nix_aux_content_id(NIX_LOG_DOMAIN, body);
+                let Ok((cref, total_size)) = pack_writer
+                    .write_content_stream(io::Cursor::new(body))
+                    .await
+                else {
+                    return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+                };
+                (cref, total_size, cid)
+            };
+
+            let Ok(meta_bytes) = (NixAuxMeta {
+                size: total_size,
+                content_ref: cref,
+                content_encoding,
+            })
+            .encode() else {
+                return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+            };
+            let attested_at = match service
+                .lookup_surface_record_with_tombstone(
+                    &policy.domain,
+                    policy,
+                    NIX_NAMESPACE,
+                    &key,
+                    now,
+                )
+                .await
+            {
+                SurfaceKeyLookup::Live(rec, _) => now.max(rec.val.attested_at.saturating_add(1)),
+                SurfaceKeyLookup::Tombstone { attested_at } => {
+                    now.max(attested_at.saturating_add(1))
+                }
+                SurfaceKeyLookup::Absent => now,
+            };
+            let entry = WalEntry {
+                ns: NIX_NAMESPACE.to_vec(),
+                key,
+                content_id,
+                metadata: meta_bytes,
+                attested_at,
+                kind: EntryKind::Live,
+            };
+            let Ok(uploaded_packs) = pack_writer.finish_with_indexes().await else {
+                return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+            };
+            if service
+                .publish_surface_delta(
+                    &policy.domain,
+                    &bundle,
+                    &writer,
+                    vec![entry],
+                    uploaded_packs,
+                    now,
+                )
+                .await
+                .is_err()
+            {
+                return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+            }
+            status_response(StatusCode::OK, content_type, Vec::new())
+        }
+        _ => status_response(StatusCode::METHOD_NOT_ALLOWED, content_type, Vec::new()),
+    }
+}
+
 /// Handles one HTTP request routed to the Nix binary-cache surface.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_nix(
@@ -332,6 +949,7 @@ pub(super) async fn handle_nix(
     raw_path: &str,
     headers: &HeaderMap,
     body: &[u8],
+    streamed_body: Option<StreamedUploadFile>,
     precomputed_body_hash: Option<[u8; 32]>,
     now: u64,
     nonce: [u8; 16],
@@ -343,15 +961,15 @@ pub(super) async fn handle_nix(
         _ => Verb::Read,
     };
 
-    let (active_recalls, nix_config, max_pack, nix_age) = {
+    let (active_recalls, nix_config, nix_age) = {
         let state = service.inner.state.read().await;
         (
             state.active_recalls_for(&policy.domain, &service.inner.config),
             state.surfaces.nix_config.clone(),
-            state.surfaces.max_pack,
             state.surfaces.effective_staging_age(SurfaceId::Nix),
         )
     };
+    let upload_limit = service.effective_surface_upload_limit();
 
     let auth = SurfaceAuthContext {
         issuers: &service.inner.config.issuers,
@@ -362,6 +980,7 @@ pub(super) async fn handle_nix(
         precomputed_body_hash,
         preverified_writer,
         preverified_domain,
+        bearer_tokens: &service.inner.config.surface_bearer_tokens,
     };
     let mut writer_out = None;
     if let Err(err) = check_auth(
@@ -377,6 +996,25 @@ pub(super) async fn handle_nix(
     ) {
         record_auth_error_metric(service, err);
         return auth_error_http_for_policy(err, policy);
+    }
+
+    // Content-addressed Nix realisations (`/realisations/<drv-output-id>.doi`)
+    // and build logs (`/log/<drv-name>.drv`).
+    if raw_path.starts_with("/realisations/") {
+        return handle_nix_realisation(service, policy, method, raw_path, body, now).await;
+    }
+    if raw_path.starts_with("/log/") {
+        return handle_nix_log(
+            service,
+            policy,
+            method,
+            raw_path,
+            headers,
+            body,
+            streamed_body,
+            now,
+        )
+        .await;
     }
 
     let nix_method = match *method {
@@ -435,7 +1073,18 @@ pub(super) async fn handle_nix(
             let Some(parsed) = narinfo::parse(&binding.payload.narinfo) else {
                 return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
             };
-            let served = narinfo::serve(&parsed);
+            let served = match compute_or_cache_zstd_meta(
+                service,
+                &policy.domain,
+                &binding.payload.nar_content_ref,
+            )
+            .await
+            {
+                Some((file_hash_b32, file_size)) => {
+                    narinfo::serve_zstd(&parsed, &file_hash_b32, file_size)
+                }
+                None => narinfo::serve(&parsed),
+            };
             if nix_method == nix::Method::Head {
                 let mut resp = status_response(StatusCode::OK, content_type, Vec::new());
                 if let Ok(val) = HeaderValue::from_str(&served.len().to_string()) {
@@ -452,7 +1101,10 @@ pub(super) async fn handle_nix(
                 compression,
             },
         ) => {
-            if *compression != nix::Compression::None {
+            if !matches!(
+                *compression,
+                nix::Compression::None | nix::Compression::Zstd
+            ) {
                 return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
             }
             let Some(binding) = find_live_nar_binding(
@@ -467,6 +1119,31 @@ pub(super) async fn handle_nix(
             else {
                 return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
             };
+
+            if *compression == nix::Compression::Zstd {
+                let Some((_file_hash_b32, zst_len)) = compute_or_cache_zstd_meta(
+                    service,
+                    &policy.domain,
+                    &binding.payload.nar_content_ref,
+                )
+                .await
+                else {
+                    return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
+                };
+                if nix_method == nix::Method::Head {
+                    let mut resp = status_response(StatusCode::OK, content_type, Vec::new());
+                    set_header(&mut resp, header::CONTENT_LENGTH, &zst_len.to_string());
+                    return resp;
+                }
+                let Some(zstd_body) =
+                    stream_nar_as_zstd(service, &policy.domain, &binding.payload.nar_content_ref)
+                        .await
+                else {
+                    return status_response(StatusCode::NOT_FOUND, content_type, Vec::new());
+                };
+                return streaming_response(StatusCode::OK, content_type, zst_len, zstd_body);
+            }
+
             if nix_method == nix::Method::Head {
                 let Ok(Some(len)) = service
                     .content_len_on_demand(&policy.domain, &binding.payload.nar_content_ref)
@@ -565,32 +1242,95 @@ pub(super) async fn handle_nix(
                 compression,
             },
         ) => {
-            // Offload hashing, decompression (zstd/xz), and NAR canonicality
-            // check onto Tokio's blocking thread pool.
-            let body_owned = body.to_vec();
+            // Stream-verify wire SHA-256, decompress directly to a disk-backed
+            // temp file via `decompress_nar_stream` (no 128 MiB / 512 MiB cap),
+            // and validate canonical NAR framing via single-pass `validate_nar_stream`!
+            let staging_dir = service.inner.config.staging_dir.clone();
             let file_hash_owned = file_hash.clone();
-            let verified_nar = tokio::task::spawn_blocking(move || {
-                if base32::encode(&sha256_hash(&body_owned)) != file_hash_owned {
-                    return Err(NixError::HashMismatch);
-                }
-                let decompressor = ProductionDecompressor::with_max_bytes(max_pack);
-                let Some(nar) = decompressor.decompress(compression, &body_owned) else {
-                    return Err(NixError::BadCompression);
-                };
-                if nar::parse(&nar).is_none() {
-                    return Err(NixError::NotCanonical);
-                }
-                let nar_hash = base32::encode(&sha256_hash(&nar));
-                Ok((nar_hash, nar))
-            })
+            let body_fallback = if streamed_body.is_none() {
+                Some(body.to_vec())
+            } else {
+                None
+            };
+            let verified_res = tokio::task::spawn_blocking(
+                move || -> Result<(ValidatedNar, tempfile::NamedTempFile), NixError> {
+                    let wire_file = match streamed_body {
+                        Some(sf) => {
+                            if base32::encode(&sf.sha256) != file_hash_owned {
+                                return Err(NixError::HashMismatch);
+                            }
+                            sf.file
+                        }
+                        None => {
+                            let bytes = body_fallback.unwrap_or_default();
+                            if base32::encode(&sha256_hash(&bytes)) != file_hash_owned {
+                                return Err(NixError::HashMismatch);
+                            }
+                            let mut tmp = match &staging_dir {
+                                Some(dir) => {
+                                    let incoming = dir.join("incoming");
+                                    let _ = std::fs::create_dir_all(&incoming);
+                                    tempfile::NamedTempFile::new_in(&incoming)
+                                        .map_err(|_| NixError::BadCompression)?
+                                }
+                                None => tempfile::NamedTempFile::new()
+                                    .map_err(|_| NixError::BadCompression)?,
+                            };
+                            tmp.as_file_mut()
+                                .write_all(&bytes)
+                                .map_err(|_| NixError::BadCompression)?;
+                            tmp.as_file_mut()
+                                .flush()
+                                .map_err(|_| NixError::BadCompression)?;
+                            tmp
+                        }
+                    };
+
+                    let nar_file = if compression == nix::Compression::None {
+                        wire_file
+                    } else {
+                        let mut decomp_tmp = match &staging_dir {
+                            Some(dir) => {
+                                let incoming = dir.join("incoming");
+                                let _ = std::fs::create_dir_all(&incoming);
+                                tempfile::NamedTempFile::new_in(&incoming)
+                                    .map_err(|_| NixError::BadCompression)?
+                            }
+                            None => tempfile::NamedTempFile::new()
+                                .map_err(|_| NixError::BadCompression)?,
+                        };
+                        let src = std::fs::File::open(wire_file.path())
+                            .map_err(|_| NixError::BadCompression)?;
+                        let mut buf_out = io::BufWriter::new(decomp_tmp.as_file_mut());
+                        decompress_nar_stream(
+                            compression,
+                            io::BufReader::new(src),
+                            &mut buf_out,
+                            upload_limit,
+                        )
+                        .map_err(|_| NixError::BadCompression)?;
+                        buf_out.flush().map_err(|_| NixError::BadCompression)?;
+                        drop(buf_out);
+                        decomp_tmp
+                    };
+
+                    let validated = validate_nar_file_sync(nar_file.path())?;
+                    Ok((validated, nar_file))
+                },
+            )
             .await;
 
-            let (nar_hash, nar) = match verified_nar {
+            let (validated, nar_temp_file) = match verified_res {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
                     return status_response(nix_error_status(&err), content_type, Vec::new());
                 }
                 Err(_) => return persistence_failure_response(SurfaceId::Nix, &policy.domain),
+            };
+            let nar_hash = validated.nar_hash.clone();
+            let temp_staged_payload = StagedPayload::File {
+                path: nar_temp_file.path().to_path_buf(),
+                len: usize::try_from(validated.nar_size).unwrap_or(usize::MAX),
             };
 
             // Prune expired staging and check waiting narinfos for this `nar_hash`.
@@ -636,9 +1376,14 @@ pub(super) async fn handle_nix(
                     .iter()
                     .find(|item| item.nar_hash == nar_hash)
                     .map_or(now, |item| item.staged_at);
-                let Ok(payload) = staging.payload_from_bytes("nix/nars", &nar_hash, nar) else {
+                let mut payload = staging.new_payload("nix/nars", &nar_hash);
+                let fallback = staging.spill_path("nix/nars", &nar_hash);
+                if payload
+                    .overwrite_from_file(nar_temp_file.path(), fallback)
+                    .is_err()
+                {
                     return persistence_failure_response(SurfaceId::Nix, &policy.domain);
-                };
+                }
                 staging.nix_nars.retain(|item| item.nar_hash != nar_hash);
                 let staged = StagedNixNar {
                     nar_hash,
@@ -676,7 +1421,7 @@ pub(super) async fn handle_nix(
                         policy,
                         &nix_config,
                         &item.0,
-                        &nar,
+                        NarSource::Staged(&temp_staged_payload, &validated),
                         item.2,
                         &item.3,
                         &pending_live,
@@ -758,8 +1503,6 @@ pub(super) async fn handle_nix(
                 }
             }
 
-            // Update staging (keep remaining waiting infos + stage NAR if still uncommitted)
-            // and run one more settle pass for any other staged infos unblocked by this commit.
             {
                 let mut staging = service.inner.staging.lock().await;
                 staging
@@ -773,7 +1516,12 @@ pub(super) async fn handle_nix(
                         .iter()
                         .find(|item| item.nar_hash == nar_hash)
                         .map_or(now, |item| item.staged_at);
-                    if let Ok(payload) = staging.payload_from_bytes("nix/nars", &nar_hash, nar) {
+                    let mut payload = staging.new_payload("nix/nars", &nar_hash);
+                    let fallback = staging.spill_path("nix/nars", &nar_hash);
+                    if payload
+                        .overwrite_from_file(nar_temp_file.path(), fallback)
+                        .is_ok()
+                    {
                         staging.nix_nars.retain(|item| item.nar_hash != nar_hash);
                         let staged = StagedNixNar {
                             nar_hash: nar_hash.clone(),
@@ -857,7 +1605,7 @@ pub(super) async fn handle_nix(
                             return persistence_failure_response(SurfaceId::Nix, &policy.domain);
                         };
                         let Ok((payload_ref, _)) = pack_writer
-                            .write_content_stream(std::io::Cursor::new(&payload_bytes))
+                            .write_content_stream(io::Cursor::new(&payload_bytes))
                             .await
                         else {
                             return persistence_failure_response(SurfaceId::Nix, &policy.domain);
@@ -867,12 +1615,21 @@ pub(super) async fn handle_nix(
                             &new_text,
                             &held.payload.refs,
                         );
-                        let Ok(wal_meta) = (NixBindingWalMeta {
-                            payload_content_ref: payload_ref,
-                            nar_content_ref: held.payload.nar_content_ref,
-                            metadata_digest: meta_digest,
-                        })
-                        .encode() else {
+                        let ref_hashes: Vec<Vec<u8>> = held
+                            .payload
+                            .refs
+                            .iter()
+                            .map(|(rp, _)| rp.hash.clone())
+                            .collect();
+                        let Ok(wal_meta) = nix::encode_nix_wal_meta_with_details(
+                            &NixBindingWalMeta {
+                                payload_content_ref: payload_ref,
+                                nar_content_ref: held.payload.nar_content_ref,
+                                metadata_digest: meta_digest,
+                            },
+                            held.nar_size,
+                            &ref_hashes,
+                        ) else {
                             return persistence_failure_response(SurfaceId::Nix, &policy.domain);
                         };
                         let wal_entry = WalEntry {
@@ -919,38 +1676,38 @@ pub(super) async fn handle_nix(
             }
 
             // Look for matching staged NAR or already-live NAR with same `NarHash`.
-            let staged_nar_bytes = {
+            let staged_nar_payload = {
                 let mut staging = service.inner.staging.lock().await;
                 staging.prune_expired(now, |_| nix_age);
                 staging
                     .nix_nars
                     .iter()
                     .find(|item| item.nar_hash == facts.nar_hash)
-                    .and_then(|item| item.payload.read_all().ok())
-            };
-            let existing_nar = if let Some(bytes) = staged_nar_bytes {
-                Some(bytes)
-            } else if let Some(live_nar) = find_live_nar_binding(
-                service,
-                &policy.domain,
-                policy,
-                &nix_config.store_dir,
-                &facts.nar_hash,
-                now,
-            )
-            .await
-            {
-                service
-                    .read_content_bytes_on_demand(&policy.domain, &live_nar.payload.nar_content_ref)
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
+                    .map(|item| item.payload.clone())
             };
 
-            match existing_nar {
-                Some(nar_bytes) => {
+            let resolved_source = if let Some(payload) = staged_nar_payload {
+                match validate_staged_nar_streaming(&payload).await {
+                    Ok(validated) => Some((Some((payload, validated)), None)),
+                    Err(err) => {
+                        return status_response(nix_error_status(&err), content_type, Vec::new());
+                    }
+                }
+            } else {
+                find_live_nar_binding(
+                    service,
+                    &policy.domain,
+                    policy,
+                    &nix_config.store_dir,
+                    &facts.nar_hash,
+                    now,
+                )
+                .await
+                .map(|live_nar| (None, Some(live_nar)))
+            };
+
+            match resolved_source {
+                Some((staged_opt, live_opt)) => {
                     let Ok((bundle, writer)) = service
                         .resolve_surface_writer(SurfaceId::Nix, &policy.domain, now)
                         .await
@@ -960,13 +1717,25 @@ pub(super) async fn handle_nix(
                     let mut pack_writer =
                         service.open_surface_pack_writer(&policy.domain, writer.clone());
                     let pending_live = BTreeMap::new();
+                    let nar_source = match (&staged_opt, &live_opt) {
+                        (Some((p, v)), _) => NarSource::Staged(p, v),
+                        (_, Some(live)) => NarSource::ExistingLive {
+                            nar_ref: live.payload.nar_content_ref,
+                            nar_hash: &live.nar_hash,
+                            nar_size: live.nar_size,
+                            content_id: live.content_id,
+                        },
+                        (None, None) => {
+                            return persistence_failure_response(SurfaceId::Nix, &policy.domain);
+                        }
+                    };
                     match prepare_nix_commit(
                         service,
                         &policy.domain,
                         policy,
                         &nix_config,
                         body,
-                        &nar_bytes,
+                        nar_source,
                         writer_token_id,
                         &[],
                         &pending_live,
@@ -1062,7 +1831,7 @@ async fn settle_remaining_staged(
     };
 
     loop {
-        let candidates: Vec<(StagedInfo, Vec<u8>, Vec<u8>)> = {
+        let candidates: Vec<(StagedInfo, Vec<u8>, StagedPayload)> = {
             let staging = service.inner.staging.lock().await;
             if staging.nix_infos.is_empty() {
                 return;
@@ -1074,9 +1843,8 @@ async fn settle_remaining_staged(
                         .nix_nars
                         .iter()
                         .find(|n| n.nar_hash == facts.nar_hash)
-                    && let Ok(bytes) = staged_nar.payload.read_all()
                 {
-                    list.push((info.clone(), facts.nar_hash, bytes));
+                    list.push((info.clone(), facts.nar_hash, staged_nar.payload.clone()));
                 }
             }
             list
@@ -1091,14 +1859,18 @@ async fn settle_remaining_staged(
         let mut committed_infos: Vec<Vec<u8>> = Vec::new();
         let mut committed_nar_hashes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
-        for (info, _nhash, nar_bytes) in candidates {
+        for (info, _nhash, payload) in candidates {
+            let Ok(validated) = validate_staged_nar_streaming(&payload).await else {
+                committed_infos.push(info.0);
+                continue;
+            };
             match prepare_nix_commit(
                 service,
                 domain,
                 policy,
                 nix_config,
                 &info.0,
-                &nar_bytes,
+                NarSource::Staged(&payload, &validated),
                 info.2,
                 &info.3,
                 &pending_live,

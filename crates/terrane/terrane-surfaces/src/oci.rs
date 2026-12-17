@@ -228,6 +228,19 @@ pub fn oci_referrer_content_id(payload: &[u8]) -> Digest {
     domain_digest(OCI_REFERRER_DOMAIN, payload)
 }
 
+/// Domain separation tag for repository-scoped OCI blob link `contentId` digests.
+pub const OCI_REPO_BLOB_DOMAIN: &[u8] = b"terrane-oci-repo-blob-v1";
+
+/// Domain-separated BLAKE3 digest for a repository-scoped OCI blob membership link.
+#[must_use]
+pub fn oci_repo_blob_content_id(repo: &[u8], hash: &[u8]) -> Digest {
+    let mut preimage = Vec::with_capacity(repo.len() + 1 + hash.len());
+    preimage.extend_from_slice(repo);
+    preimage.push(b':');
+    preimage.extend_from_slice(hash);
+    domain_digest(OCI_REPO_BLOB_DOMAIN, &preimage)
+}
+
 /// Key for OCI blobs (`b/<64-hex>`).
 #[must_use]
 pub fn blob_key(hash: &[u8]) -> Vec<u8> {
@@ -235,6 +248,37 @@ pub fn blob_key(hash: &[u8]) -> Vec<u8> {
     out.extend_from_slice(b"b/");
     out.extend_from_slice(hash);
     out
+}
+
+/// Key prefix for repository-scoped OCI blob membership links (`l/<repo>:`).
+#[must_use]
+pub fn repo_blob_prefix(repo: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + repo.len() + 1);
+    out.extend_from_slice(b"l/");
+    out.extend_from_slice(repo);
+    out.push(b':');
+    out
+}
+
+/// Key for one repository-scoped OCI blob membership link (`l/<repo>:<64-hex>`).
+#[must_use]
+pub fn repo_blob_key(repo: &[u8], hash: &[u8]) -> Vec<u8> {
+    let mut out = repo_blob_prefix(repo);
+    out.extend_from_slice(hash);
+    out
+}
+
+/// Decodes a repository-scoped OCI blob link key `l/<repo>:<64-hex>` into
+/// `(repo, hash_hex)`.
+#[must_use]
+pub fn decode_repo_blob_key(key: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let rest = key.strip_prefix(b"l/")?;
+    let (repo, hash) = split_first_colon(rest)?;
+    if valid_repo(repo) && valid_hash(hash) {
+        Some((repo.to_vec(), hash.to_vec()))
+    } else {
+        None
+    }
 }
 
 /// Key for OCI manifests and image indexes (`m/<repo>:<digest>`).
@@ -610,10 +654,32 @@ pub fn encode_referrer_meta(rm: &ReferrerMeta) -> Vec<u8> {
     out
 }
 
-/// Decodes [`ReferrerMeta`], failing closed on short or non-decimal prefixes
-/// (`Terrane.Cache.Oci.decodeReferrerMeta`).
+/// Encodes [`ReferrerMeta`] along with an optional OCI v1.1 `artifactType`
+/// (`<size:020> ++ mediaType` when absent, or `<size:020> ++ mediaType ++ "\0" ++ artifactType`
+/// when present).
 #[must_use]
-pub fn decode_referrer_meta(bytes: &[u8]) -> Option<ReferrerMeta> {
+pub fn encode_referrer_meta_with_artifact_type(
+    rm: &ReferrerMeta,
+    artifact_type: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut out = encode_referrer_meta(rm);
+    if let Some(at) = artifact_type
+        && !at.is_empty()
+        && !at.contains(&0u8)
+    {
+        out.push(0u8);
+        out.extend_from_slice(at);
+    }
+    out
+}
+
+/// Decodes [`ReferrerMeta`] and any optional OCI v1.1 `artifactType` from
+/// `r/<repo>:<subject>:<referrer>` metadata, failing closed on short or
+/// non-decimal prefixes.
+#[must_use]
+pub fn decode_referrer_meta_with_artifact_type(
+    bytes: &[u8],
+) -> Option<(ReferrerMeta, Option<Vec<u8>>)> {
     if bytes.len() < 20 {
         return None;
     }
@@ -622,10 +688,28 @@ pub fn decode_referrer_meta(bytes: &[u8]) -> Option<ReferrerMeta> {
         return None;
     }
     let size = size_str.parse::<u64>().ok()?;
-    Some(ReferrerMeta {
-        size,
-        media_type: bytes[20..].to_vec(),
-    })
+    let tail = &bytes[20..];
+    let (media_type, artifact_type) = match tail.iter().position(|&b| b == 0u8) {
+        Some(sep) => {
+            let mt = tail[..sep].to_vec();
+            let at = &tail[sep + 1..];
+            let opt = if at.is_empty() {
+                None
+            } else {
+                Some(at.to_vec())
+            };
+            (mt, opt)
+        }
+        None => (tail.to_vec(), None),
+    };
+    Some((ReferrerMeta { size, media_type }, artifact_type))
+}
+
+/// Decodes [`ReferrerMeta`], failing closed on short or non-decimal prefixes
+/// (`Terrane.Cache.Oci.decodeReferrerMeta`).
+#[must_use]
+pub fn decode_referrer_meta(bytes: &[u8]) -> Option<ReferrerMeta> {
+    decode_referrer_meta_with_artifact_type(bytes).map(|(rm, _)| rm)
 }
 
 /// How an OCI request addresses a manifest (`Terrane.Cache.Oci.Reference`).
@@ -2095,11 +2179,17 @@ pub struct ManifestMetadata {
     pub subject: Option<Vec<u8>>,
     /// Declared `mediaType` field from the JSON body, if present.
     pub media_type: Option<Vec<u8>>,
+    /// Effective OCI v1.1 `artifactType` (top-level `artifactType` or fallback
+    /// `config.mediaType` per OCI Image Spec v1.1), if present.
+    pub artifact_type: Option<Vec<u8>>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawDescriptor {
     digest: String,
+    #[serde(default)]
+    media_type: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2107,6 +2197,8 @@ struct RawDescriptor {
 struct RawOciManifest {
     #[serde(default)]
     media_type: Option<String>,
+    #[serde(default)]
+    artifact_type: Option<String>,
     #[serde(default)]
     config: Option<RawDescriptor>,
     #[serde(default)]
@@ -2128,7 +2220,9 @@ pub fn parse_manifest_metadata(bytes: &[u8]) -> Result<ManifestMetadata, OciErro
         serde_json::from_slice(bytes).map_err(|_| OciError::DigestInvalid)?;
 
     let mut refs = Vec::new();
+    let mut config_media_type: Option<String> = None;
     if let Some(cfg) = parsed.config {
+        config_media_type = cfg.media_type;
         let raw = cfg.digest.into_bytes();
         if parse_digest(&raw).is_none() {
             return Err(OciError::DigestInvalid);
@@ -2163,11 +2257,18 @@ pub fn parse_manifest_metadata(bytes: &[u8]) -> Result<ManifestMetadata, OciErro
         None => None,
     };
 
+    let artifact_type = parsed
+        .artifact_type
+        .filter(|s| !s.is_empty())
+        .or_else(|| config_media_type.filter(|s| !s.is_empty()))
+        .map(String::into_bytes);
+
     Ok(ManifestMetadata {
         refs,
         manifest_refs,
         subject,
         media_type: parsed.media_type.map(String::into_bytes),
+        artifact_type,
     })
 }
 
