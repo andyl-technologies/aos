@@ -149,7 +149,7 @@ pub use exploration::{
     PlannerCandidateBudget, PlannerCandidateGuidance, PlannerDisposition,
     PlannerProposalDisposition, PlannerStep, PlannerStepProposal, PlanningAccounting,
     PlanningScanCursor, PlanningScanPage, PlanningScanPosition, PlanningUsage,
-    ProgressiveWideningDecision, Proposal, PuctEdgeStatistics, PuctScore,
+    ProgressiveWideningDecision, Proposal, PuctEdgeStatistics, PuctScore, RARITY_WEIGHT_SCALE,
     StatisticalFiniteCandidateSource, StatisticalProposalEvidence, StopCondition,
 };
 pub use finding::{
@@ -250,6 +250,7 @@ pub use policy::{
     CampaignPolicyRules, CampaignSeed, CandidateGeneratorAlgorithm, CandidateGeneratorSpec,
     ChoicePolicy, ExactRational, ExplorerPolicy, FairnessPolicy,
     GROUP_PROGRESSIVE_GENERATOR_IMPLEMENTATION_VERSION, GROUP_PROGRESSIVE_GENERATOR_MAX_PROPOSALS,
+    GUIDANCE_SIGNAL_ASSERTION_PROXIMITY, GUIDANCE_SIGNAL_COVERAGE, GUIDANCE_SIGNAL_COVERAGE_RARITY,
     GuidanceWeight, InterventionLearningPolicy, LOG_INTEGER_GENERATOR_IMPLEMENTATION_VERSION,
     LOG_INTEGER_GENERATOR_MAX_CANDIDATES, MAX_SMC_TOTAL_PARTICLE_TRANSITIONS,
     ORDERED_MIXTURE_GENERATOR_IMPLEMENTATION_VERSION, ORDERED_MIXTURE_GENERATOR_MAX_CANDIDATES,
@@ -263,7 +264,7 @@ pub use policy::{
     SequentialMonteCarloDesign, SmcOpportunitySelector, SmcResamplingAlgorithm,
     SmcResamplingPolicy, SmcStagePlan, StatisticalDistribution, StatisticalDrawPlan,
     StatisticalSamplingDesign, WEIGHTED_CATEGORICAL_GENERATOR_IMPLEMENTATION_VERSION,
-    WEIGHTED_CATEGORICAL_GENERATOR_MAX_ALTERNATIVES, WeightedGenerator,
+    WEIGHTED_CATEGORICAL_GENERATOR_MAX_ALTERNATIVES, WeightedGenerator, is_known_guidance_signal,
 };
 #[cfg(feature = "test-support")]
 pub use repository::CampaignValidationCheckpointMetrics;

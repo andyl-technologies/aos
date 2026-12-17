@@ -215,6 +215,11 @@ fn is_weakened_campaign_vector(input: &Value) -> bool {
             .get("exclude_worker_count_from_planning_view")
             .and_then(Value::as_bool)
             == Some(false)
+        || input
+            .get("count_sensitive_novelty")
+            .and_then(Value::as_bool)
+            == Some(false)
+        || input.get("apply_rarity_weight").and_then(Value::as_bool) == Some(false)
 }
 
 fn build_repository_fixture(
@@ -596,17 +601,45 @@ fn replay_widening(name: &str, input: &Value, expected: &Value) -> TestResult {
 }
 
 fn replay_puct(name: &str, input: &Value, expected: &Value) -> TestResult {
-    let policy = PuctPolicy::new(
-        input["exploration_constant_micros"]
-            .as_u64()
-            .ok_or("exploration_constant_micros")?,
-        input["novelty_bonus_micros"]
-            .as_u64()
-            .ok_or("novelty_bonus_micros")?,
-        input["fairness_bonus_micros"]
-            .as_u64()
-            .ok_or("fairness_bonus_micros")?,
+    let exploration_weight_micros = input
+        .get("exploration_weight_micros")
+        .or_else(|| input.get("exploration_constant_micros"))
+        .and_then(Value::as_u64)
+        .ok_or("exploration_weight_micros")?;
+    let novelty_bonus_micros = input["novelty_bonus_micros"]
+        .as_u64()
+        .ok_or("novelty_bonus_micros")?;
+    let fairness_bonus_micros = input["fairness_bonus_micros"]
+        .as_u64()
+        .ok_or("fairness_bonus_micros")?;
+    let novelty_cap_micros = input
+        .get("novelty_cap_micros")
+        .and_then(Value::as_u64)
+        .unwrap_or(novelty_bonus_micros);
+    let rarity_weight_micros = input
+        .get("rarity_weight_micros")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let rarity_cap_micros = input
+        .get("rarity_cap_micros")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let policy = PuctPolicy::with_novelty_and_rarity(
+        exploration_weight_micros,
+        novelty_bonus_micros,
+        fairness_bonus_micros,
+        novelty_cap_micros,
+        rarity_weight_micros,
+        rarity_cap_micros,
     );
+    let novelty_events = match input.get("novelty_events").and_then(Value::as_u64) {
+        Some(events) => events,
+        None => u64::from(input["novel"].as_bool().ok_or("novelty_events")?),
+    };
+    let rarity_mass = input
+        .get("rarity_mass")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let stats_res = PuctEdgeStatistics::new(
         input["parent_visits"].as_u64().ok_or("parent_visits")?,
         input["edge_visits"].as_u64().ok_or("edge_visits")?,
@@ -614,7 +647,8 @@ fn replay_puct(name: &str, input: &Value, expected: &Value) -> TestResult {
             .as_i64()
             .ok_or("reward_sum_micros")?,
         input["prior_micros"].as_u64().ok_or("prior_micros")?,
-        input["novel"].as_bool().ok_or("novel")?,
+        novelty_events,
+        rarity_mass,
         input["fairness_reserved"]
             .as_bool()
             .ok_or("fairness_reserved")?,
@@ -651,6 +685,13 @@ fn replay_puct(name: &str, input: &Value, expected: &Value) -> TestResult {
             .as_u64()
             .ok_or("novelty_bonus_micros")?,
         "vector {name} novelty_bonus_micros"
+    );
+    assert_eq!(
+        score.rarity_bonus_micros(),
+        exp["rarity_bonus_micros"]
+            .as_u64()
+            .ok_or("rarity_bonus_micros")?,
+        "vector {name} rarity_bonus_micros"
     );
     assert_eq!(
         score.fairness_bonus_micros(),
@@ -733,8 +774,8 @@ fn campaign_vectors_match_rust_facts_budget_widening_puct_and_smc() -> TestResul
         replayed += 1;
     }
 
-    assert_eq!(replayed, 5);
-    assert_eq!(skipped_counterexamples, 2);
+    assert_eq!(replayed, 8);
+    assert_eq!(skipped_counterexamples, 4);
     assert_eq!(replayed + skipped_counterexamples, vectors.len());
     Ok(())
 }

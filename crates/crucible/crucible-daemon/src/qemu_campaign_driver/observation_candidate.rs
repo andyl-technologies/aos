@@ -14,6 +14,7 @@ pub(super) fn project_boundary(
         record_assertion_seal_input(&pending);
     }
     let report = check_pending_assertions(&pending)?;
+    retain_assertion_proximities(&mut pending, &report)?;
     if project_stop {
         crate::crucible_execution::record_execution_phase_diagnostic(
             "seal-assertions-return",
@@ -259,10 +260,85 @@ pub(super) fn campaign_measurements(
     publication.map_err(QemuFreshModeledDriverError::Measurements)
 }
 
+fn retain_assertion_proximities(
+    pending: &mut QemuFreshPendingObservation,
+    report: &crucible_engine::HostAssertionReport,
+) -> Result<(), QemuFreshModeledDriverError> {
+    if report.proximities().is_empty() {
+        return Ok(());
+    }
+    let terminal_at = pending
+        .event_log
+        .last()
+        .map_or(pending.terminal_at, |entry| {
+            pending.terminal_at.max(entry.at())
+        });
+    let mut entries = Vec::with_capacity(report.proximities().len());
+    let mut next_sequence = pending
+        .event_log
+        .last()
+        .map_or(Some(0), |entry| entry.sequence().checked_add(1))
+        .ok_or(QemuFreshModeledDriverError::LimitExceeded {
+            limit: "fresh-campaign-event-log-sequence",
+        })?;
+    for proximity in report.proximities() {
+        let already_retained = pending.event_log.iter().any(|entry| {
+            matches!(
+                entry.payload(),
+                SchedulerEventLogPayload::Observable(
+                    ObservableEventPayload::AssertionProximity {
+                        assertion,
+                        quantifier,
+                        distance,
+                        ..
+                    }
+                ) if *assertion == proximity.assertion
+                    && *quantifier == proximity.quantifier
+                    && *distance == proximity.distance
+            )
+        });
+        if already_retained {
+            continue;
+        }
+        let at = if proximity.at <= terminal_at {
+            proximity.at
+        } else {
+            terminal_at
+        };
+        entries.push(SchedulerEventLogEntry::assertion_proximity(
+            next_sequence,
+            at,
+            proximity,
+        ));
+        next_sequence =
+            next_sequence
+                .checked_add(1)
+                .ok_or(QemuFreshModeledDriverError::LimitExceeded {
+                    limit: "fresh-campaign-event-log-sequence",
+                })?;
+    }
+    if !entries.is_empty() {
+        append_event_entries(
+            &mut pending.event_log,
+            &mut pending.event_log_bytes,
+            entries,
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn property_verdicts(
     report: &crucible_engine::HostAssertionReport,
     supplemental: Option<&(GuardedCampaignFindingOracleEvaluation, ContentId)>,
 ) -> Result<PropertyVerdictSet, QemuFreshModeledDriverError> {
+    let mut proximities_by_assertion = BTreeMap::<&str, u64>::new();
+    for proximity in report.proximities() {
+        let distance = u64::try_from(proximity.distance).unwrap_or(u64::MAX);
+        proximities_by_assertion
+            .entry(proximity.assertion.name.as_str())
+            .and_modify(|current| *current = (*current).min(distance))
+            .or_insert(distance);
+    }
     let mut properties = BTreeMap::new();
     for outcome in report.outcomes() {
         let verdict = match outcome.kind {
@@ -277,7 +353,13 @@ pub(super) fn property_verdicts(
             | HostAssertionOutcomeKind::NeverTriggered
             | HostAssertionOutcomeKind::NeverReachedWarn => PropertyVerdict::Inconclusive,
         };
-        let evidence = PropertyEvidence::new(verdict, BTreeSet::new())?;
+        let evidence = PropertyEvidence::new_with_proximity(
+            verdict,
+            BTreeSet::new(),
+            proximities_by_assertion
+                .get(outcome.assertion.name.as_str())
+                .copied(),
+        )?;
         if properties
             .insert(outcome.assertion.name.clone(), evidence)
             .is_some()
@@ -388,4 +470,103 @@ fn build_observation_candidate_inner(
         format_args!("completed=true"),
     );
     Ok(AttemptExecutionProduct::prepared_semantic(result))
+}
+
+#[cfg(test)]
+// crucible-lint: allow panic-shortcut -- unit tests use expect for exact failure localization.
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crucible_engine::{
+        AssertionDef, AssertionId, Icount, MemPlace, MemoryCmp, MemoryWidth, NodeId, NodeTemplate,
+        ObservableEvent, OfflineAssertionChecker, Predicate, Properties, Property, ReadyPoint,
+        ResolvedMemPlace, SchedulerLivenessScenario, SimInstant, SingleScheduler, VirtualTime,
+        VmArchitecture, WhiteBoxPolicy, World, WorldNode,
+    };
+
+    #[test]
+    fn property_verdicts_attach_host_assertion_proximity_distances() {
+        let guest = NodeId {
+            name: String::from("guest"),
+        };
+        let world = World::from_nodes(vec![WorldNode {
+            id: guest.clone(),
+            arch: VmArchitecture::X86_64,
+            memory_mib: NodeTemplate::DEFAULT_MEMORY_MIB,
+            cmdline: String::new(),
+            ready_point: ReadyPoint::FixedIcount {
+                icount: Icount { retired: 1 },
+            },
+            white_box: WhiteBoxPolicy::Disabled,
+            smp_vcpus: NodeTemplate::DEFAULT_SMP_VCPUS,
+            kernel: None,
+            root_image: None,
+            initrd: None,
+        }])
+        .expect("world");
+        let properties = Properties::from_assertions_for_world(
+            &world,
+            vec![AssertionDef {
+                id: AssertionId::from_name("counter-reaches-ten"),
+                message: String::from("counter reaches ten"),
+                property: Property::Sometimes {
+                    predicate: Predicate::memory_predicate(
+                        guest.clone(),
+                        MemPlace::register("rax", MemoryWidth::U64),
+                        MemoryCmp::Ge,
+                        10,
+                    ),
+                },
+            }],
+        )
+        .expect("properties");
+
+        let mut scheduler =
+            SingleScheduler::new(SchedulerLivenessScenario::from_canonical_material(
+                "daemon-proximity-verdicts",
+                1,
+                SimInstant { ticks: 1 },
+                Vec::new(),
+                Vec::new(),
+            ))
+            .expect("scheduler");
+        let appended = scheduler
+            .append_observable_events([ObservableEvent::memory_sample(
+                VirtualTime { ticks: 5 },
+                Icount { retired: 5 },
+                guest,
+                ResolvedMemPlace::register("rax", 8),
+                7,
+            )])
+            .expect("append memory sample");
+        let report = OfflineAssertionChecker::new()
+            .check_run(&properties, &appended.entries)
+            .expect("offline check");
+        assert_eq!(report.proximities().len(), 1);
+        assert_eq!(report.proximities()[0].distance, 3);
+
+        // Verify SchedulerEventLogEntry::assertion_proximity projects cleanly via
+        // event_log_assertion_proximity_projection.
+        let proximity_entry = SchedulerEventLogEntry::assertion_proximity(
+            1,
+            report.proximities()[0].at,
+            &report.proximities()[0],
+        );
+        let projection = crucible_engine::event_log_assertion_proximity_projection(
+            std::slice::from_ref(&proximity_entry),
+        );
+        assert_eq!(projection.entries().len(), 1);
+        assert_eq!(projection.entries()[0].distance, 3);
+
+        let verdicts = property_verdicts(&report, None).expect("property verdicts");
+        assert_eq!(
+            verdicts.properties()["counter-reaches-ten"].proximity_distance(),
+            Some(3)
+        );
+        assert_eq!(
+            PropertyVerdictSet::from_canonical_bytes(&verdicts.canonical_bytes())
+                .expect("round trip verdicts"),
+            verdicts
+        );
+    }
 }

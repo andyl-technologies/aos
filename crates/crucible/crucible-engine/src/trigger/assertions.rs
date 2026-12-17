@@ -360,6 +360,24 @@ impl HostAssertionReport {
         &self.proximities
     }
 
+    /// Converts every steering proximity entry into its canonical observational
+    /// [`ObservableEvent`] payload for event-log retention.
+    #[must_use]
+    pub fn proximity_observable_events(&self) -> Vec<ObservableEvent> {
+        self.proximities
+            .iter()
+            .map(|proximity| {
+                ObservableEvent::assertion_proximity(
+                    proximity.at,
+                    proximity.assertion.clone(),
+                    proximity.quantifier,
+                    proximity.distance,
+                    None,
+                )
+            })
+            .collect()
+    }
+
     /// Returns the assertion-layer pass/fail verdict.
     #[must_use]
     pub fn verdict(&self) -> &AssertionRunVerdict {

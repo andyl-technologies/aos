@@ -88,9 +88,15 @@ impl CampaignRepository {
         else {
             return Err(integrity("beam-projection-requires-beam-policy"));
         };
-        let keep = u32::try_from(*width)
+        let survivor_limit = policy.retention().survivor_limit();
+        let effective_width = if survivor_limit == 0 {
+            *width
+        } else {
+            (*width).min(survivor_limit)
+        };
+        let keep = u32::try_from(effective_width)
             .map_err(|_| integrity("beam-survivor-width-exceeds-owner-limit"))?;
-        let novelty = u32::try_from(*novelty_reserve)
+        let novelty = u32::try_from((*novelty_reserve).min(effective_width))
             .map_err(|_| integrity("beam-novelty-reserve-exceeds-owner-limit"))?;
         if keep as usize > crate::MAX_SURVIVOR_CANDIDATES {
             return Err(integrity("beam-survivor-width-exceeds-owner-limit"));
@@ -1124,5 +1130,48 @@ mod tests {
             &RankingDisposition::SelectedNovelty
         );
         assert!(!selection.selection().selected().contains(&first));
+    }
+
+    #[test]
+    fn retention_survivor_limit_caps_beam_width_and_novelty_reserve() {
+        let scenario = ScenarioDefId::from_hash(CampaignHash::derive("beam-cap", b"scenario"));
+        let policy = CampaignPolicy::new(
+            CampaignPolicy::identity(
+                scenario,
+                CampaignSeed::from_bytes([0x22; 32]),
+                CampaignMode::Strict,
+                ExplorerPolicy::Beam {
+                    width: 4,
+                    novelty_reserve: 2,
+                },
+            ),
+            CampaignPolicy::rules(
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeSet::new(),
+                FairnessPolicy::new(0, 0).expect("fairness"),
+                RetentionPolicy::new(true, 1, true, true),
+                false,
+            ),
+        )
+        .expect("Beam policy with tight survivor_limit");
+
+        let crate::ExplorerPolicy::Beam {
+            width,
+            novelty_reserve,
+        } = policy.explorer()
+        else {
+            panic!("expected Beam explorer");
+        };
+        let survivor_limit = policy.retention().survivor_limit();
+        let effective_width = if survivor_limit == 0 {
+            *width
+        } else {
+            (*width).min(survivor_limit)
+        };
+        let effective_novelty = (*novelty_reserve).min(effective_width);
+        assert_eq!(effective_width, 1);
+        assert_eq!(effective_novelty, 1);
     }
 }

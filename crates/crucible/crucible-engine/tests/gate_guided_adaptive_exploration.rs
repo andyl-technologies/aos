@@ -23,16 +23,15 @@ use crucible_engine::{
     AppRandomBranchConfig, AppRandomBranchError, AppRandomSampleBudget, AppRandomSelectable,
     AppRandomSelectableError, AssertionProximityGuidanceSignal, Checkpoint, CheckpointKind,
     Configuration, ContentHash, CoverageGuidanceSignal, Decision, EngineError,
-    FrontierReductionPolicy, GuidanceScore, GuidanceSearchConfig, GuidanceSearchState,
-    GuidanceSignal, GuidanceSignalComposition, GuidanceSignalInput, GuidanceSignalKind,
-    GuidanceSignalWeight, Icount, IrqVector, MAX_APP_RANDOM_SAMPLES_PER_DRAW,
-    MaterializationPolicy, MaterializationTrigger, NodeId, NodeTemplate,
-    NoveltyRarityGuidanceSignal, PartialOrderReductionPolicy, Plan, PreemptionBranchConfig,
-    PreemptionKind, Properties, ReadyPoint, RngDecision, RngStreamId, ScenarioDef, ScenarioDefForm,
-    SearchBudget, SearchStrategy, Seed, SelectionDecision, TemporalGraph, VcpuId, WhiteBoxPolicy,
-    World, WorldNode, app_random_branch_decisions, bake, instantiate,
-    lint_guidance_determinism_source, preemption_branch_choices, reduce, try_step,
-    validate_preemption_branch_schedule,
+    FrontierReductionPolicy, GuidanceSearchConfig, GuidanceSearchState, GuidanceSignal,
+    GuidanceSignalComposition, GuidanceSignalInput, GuidanceSignalKind, GuidanceSignalWeight,
+    Icount, IrqVector, MAX_APP_RANDOM_SAMPLES_PER_DRAW, MaterializationPolicy,
+    MaterializationTrigger, NodeId, NodeTemplate, NoveltyRarityGuidanceSignal,
+    PartialOrderReductionPolicy, Plan, PreemptionBranchConfig, PreemptionKind, Properties,
+    ReadyPoint, RngDecision, RngStreamId, ScenarioDef, ScenarioDefForm, SearchBudget,
+    SearchStrategy, Seed, SelectionDecision, TemporalGraph, VcpuId, WhiteBoxPolicy, World,
+    WorldNode, app_random_branch_decisions, bake, instantiate, lint_guidance_determinism_source,
+    preemption_branch_choices, reduce, try_step, validate_preemption_branch_schedule,
 };
 
 #[test]
@@ -40,6 +39,8 @@ fn gate_guidance_signals_are_fixed_point_readers_only() {
     let coverage = ContentHash::from_canonical_material("crucible.test.guidance.coverage", "new");
     let input = GuidanceSignalInput {
         coverage_fingerprint: coverage,
+        coverage_cardinality: 5,
+        novel_coverage_delta: 2,
         rarity_count: 3,
         assertion_proximity_distance: Some(4),
     };
@@ -73,7 +74,30 @@ fn gate_guidance_signals_are_fixed_point_readers_only() {
         proximity_signal.kind(),
         GuidanceSignalKind::AssertionProximity
     );
-    assert!(coverage_signal.score(input).micros > GuidanceScore::default().micros);
+    assert_eq!(coverage_signal.score(input).micros, 2_500_000);
+    // Higher novel coverage delta and cardinality must always outscore lower
+    // coverage regardless of coverage fingerprint hash byte ordering.
+    let low_coverage = GuidanceSignalInput {
+        coverage_fingerprint: ContentHash { bytes: [0x00; 32] },
+        coverage_cardinality: 1,
+        novel_coverage_delta: 0,
+        rarity_count: 0,
+        assertion_proximity_distance: None,
+    };
+    let high_coverage = GuidanceSignalInput {
+        coverage_fingerprint: ContentHash { bytes: [0xff; 32] },
+        coverage_cardinality: 10,
+        novel_coverage_delta: 3,
+        rarity_count: 0,
+        assertion_proximity_distance: None,
+    };
+    assert!(
+        coverage_signal.score(high_coverage).micros > coverage_signal.score(low_coverage).micros
+    );
+    assert_eq!(
+        coverage_signal.score(GuidanceSignalInput::default()).micros,
+        0
+    );
     assert_eq!(novelty_signal.score(input).micros, 250_000);
     assert_eq!(proximity_signal.score(input).micros, 200_000);
     assert_eq!(

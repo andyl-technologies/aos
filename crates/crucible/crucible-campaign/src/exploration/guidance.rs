@@ -132,6 +132,8 @@ pub(crate) struct BranchPuctProjectedEvidence {
     pub(crate) finding_weights: BTreeMap<FindingKind, u64>,
     pub(crate) finding_events: BTreeMap<BranchEdgeId, BTreeMap<FindingKind, u64>>,
     pub(crate) objective_reward_micros: BTreeMap<BranchEdgeId, i64>,
+    pub(crate) proximity_weight_micros: u64,
+    pub(crate) proximity_scores_micros: BTreeMap<BranchEdgeId, u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -145,7 +147,8 @@ pub(crate) struct BranchProspectivePriorBasis {
 /// This projection assigns canonical normalized priors across completed edges,
 /// reserves fairness for the least-visited edge (breaking ties by
 /// [`BranchEdgeId`]), retains owner-derived coverage novelty and rarity, and
-/// adds policy-weighted owner-verified finding occurrences to reward.
+/// adds policy-weighted owner-verified finding occurrences, objective rewards,
+/// and assertion-proximity steering rewards to reward.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BranchPuctProjection {
     branch_point: BranchPointId,
@@ -158,6 +161,8 @@ pub struct BranchPuctProjection {
     edge_finding_events: BTreeMap<BranchEdgeId, BTreeMap<FindingKind, u64>>,
     edge_finding_reward_micros: BTreeMap<BranchEdgeId, i64>,
     edge_objective_reward_micros: BTreeMap<BranchEdgeId, i64>,
+    edge_proximity_scores_micros: BTreeMap<BranchEdgeId, u64>,
+    edge_proximity_reward_micros: BTreeMap<BranchEdgeId, i64>,
     edge_statistics: BTreeMap<BranchEdgeId, PuctEdgeStatistics>,
     edge_scores: BTreeMap<BranchEdgeId, PuctScore>,
 }
@@ -191,6 +196,8 @@ impl BranchPuctProjection {
                 finding_weights: BTreeMap::new(),
                 finding_events: BTreeMap::new(),
                 objective_reward_micros: BTreeMap::new(),
+                proximity_weight_micros: 0,
+                proximity_scores_micros: BTreeMap::new(),
             },
         )
     }
@@ -198,8 +205,8 @@ impl BranchPuctProjection {
     /// Builds a policy-bound projection with exact positive novelty evidence.
     ///
     /// The novelty map contains only completed edges with one or more
-    /// owner-derived events. Counts remain available for explanation while the
-    /// fixed-point scorer consumes the corresponding Boolean predicate.
+    /// owner-derived events. Exact counts flow directly into the fixed-point
+    /// concave novelty scorer.
     #[cfg(test)]
     pub(crate) fn new_with_novelty(
         policy: CampaignPolicyId,
@@ -219,11 +226,13 @@ impl BranchPuctProjection {
                 finding_weights: BTreeMap::new(),
                 finding_events: BTreeMap::new(),
                 objective_reward_micros: BTreeMap::new(),
+                proximity_weight_micros: 0,
+                proximity_scores_micros: BTreeMap::new(),
             },
         )
     }
 
-    /// Builds a projection with exact coverage and weighted-finding evidence.
+    /// Builds a projection with exact coverage, proximity, and weighted-finding evidence.
     pub(crate) fn new_with_evidence(
         policy: CampaignPolicyId,
         puct: PuctPolicy,
@@ -237,6 +246,8 @@ impl BranchPuctProjection {
             finding_weights,
             finding_events: edge_finding_events,
             objective_reward_micros: edge_objective_reward_micros,
+            proximity_weight_micros,
+            proximity_scores_micros: edge_proximity_scores_micros,
         } = evidence;
         if edge_prior_weights
             .keys()
@@ -285,12 +296,26 @@ impl BranchPuctProjection {
                 reason: "branch objective rewards disagree with completed edges",
             });
         }
+        if edge_proximity_scores_micros.iter().any(|(edge, score)| {
+            *score == 0 || proximity_weight_micros == 0 || !visits.edge_visits.contains_key(edge)
+        }) {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "branch assertion-proximity scores disagree with completed edges or policy",
+            });
+        }
         let edge_rewards = edge_finding_events
             .iter()
             .map(|(edge, events)| {
                 finding_reward_sum(events, &finding_weights).map(|reward| (*edge, reward))
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?;
+        let edge_proximity_reward_micros = edge_proximity_scores_micros
+            .iter()
+            .filter_map(|(edge, score)| {
+                let reward = proximity_reward_micros(*score, proximity_weight_micros);
+                (reward != 0).then_some((*edge, reward))
+            })
+            .collect::<BTreeMap<_, _>>();
         let branch_point = visits.branch_point;
         let parent_visits = visits.parent_visits;
         let normalized_priors = normalize_prior_weights(&edge_prior_weights)?;
@@ -310,21 +335,29 @@ impl BranchPuctProjection {
                     .ok_or(CampaignCodecError::InvalidValue {
                         reason: "normalized prior omits completed edge",
                     })?;
+            let reward_sum_micros = edge_rewards
+                .get(&edge)
+                .copied()
+                .unwrap_or(0)
+                .saturating_add(
+                    edge_objective_reward_micros
+                        .get(&edge)
+                        .copied()
+                        .unwrap_or(0),
+                )
+                .saturating_add(
+                    edge_proximity_reward_micros
+                        .get(&edge)
+                        .copied()
+                        .unwrap_or(0),
+                );
             let statistics = PuctEdgeStatistics::new(
                 parent_visits,
                 edge_visits,
-                edge_rewards
-                    .get(&edge)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(
-                        edge_objective_reward_micros
-                            .get(&edge)
-                            .copied()
-                            .unwrap_or(0),
-                    ),
+                reward_sum_micros,
                 prior_micros,
-                edge_novelty_events.contains_key(&edge),
+                edge_novelty_events.get(&edge).copied().unwrap_or(0),
+                edge_rarity_weights.get(&edge).copied().unwrap_or(0),
                 fairness_edge == Some(edge),
             )?;
             let score = PuctScore::derive(puct, statistics)?;
@@ -352,6 +385,8 @@ impl BranchPuctProjection {
             edge_finding_events,
             edge_finding_reward_micros: edge_rewards,
             edge_objective_reward_micros,
+            edge_proximity_scores_micros,
+            edge_proximity_reward_micros,
             edge_statistics,
             edge_scores,
         })
@@ -417,6 +452,12 @@ impl BranchPuctProjection {
         &self.edge_objective_reward_micros
     }
 
+    /// Returns exact policy-weighted assertion-proximity reward sums by completed edge.
+    #[must_use]
+    pub const fn edge_proximity_reward_micros(&self) -> &BTreeMap<BranchEdgeId, i64> {
+        &self.edge_proximity_reward_micros
+    }
+
     /// Returns exact score inputs in semantic edge order.
     #[must_use]
     pub const fn edge_statistics(&self) -> &BTreeMap<BranchEdgeId, PuctEdgeStatistics> {
@@ -467,6 +508,11 @@ impl BranchPuctProjection {
                     .unwrap_or_default(),
                 objective_reward_micros: self
                     .edge_objective_reward_micros
+                    .get(&edge)
+                    .copied()
+                    .unwrap_or(0),
+                proximity_score_micros: self
+                    .edge_proximity_scores_micros
                     .get(&edge)
                     .copied()
                     .unwrap_or(0),
@@ -583,18 +629,24 @@ impl BranchPuctProjection {
                     .get(&edge)
                     .copied()
                     .unwrap_or(0),
+                proximity_score_micros: self
+                    .edge_proximity_scores_micros
+                    .get(&edge)
+                    .copied()
+                    .unwrap_or(0),
             });
         }
         let prior_micros = basis.prior_micros
             + u64::from(basis.remainder_cutoff.is_some_and(|cutoff| edge < cutoff));
         let statistics =
-            PuctEdgeStatistics::new(self.parent_visits, 0, 0, prior_micros, false, true)?;
+            PuctEdgeStatistics::new(self.parent_visits, 0, 0, prior_micros, 0, 0, true)?;
         PuctScore::derive(self.puct, statistics)?;
         Ok(BranchPuctCandidateEvidence {
             statistics,
             novelty_events: 0,
             finding_events: BTreeMap::new(),
             objective_reward_micros: 0,
+            proximity_score_micros: 0,
         })
     }
 }
@@ -678,6 +730,13 @@ pub(crate) struct BranchPuctCandidateEvidence {
     pub(crate) novelty_events: u64,
     pub(crate) finding_events: BTreeMap<FindingKind, u64>,
     pub(crate) objective_reward_micros: i64,
+    pub(crate) proximity_score_micros: u64,
+}
+
+pub(crate) fn proximity_reward_micros(score_micros: u64, weight_micros: u64) -> i64 {
+    let weighted = u128::from(score_micros).saturating_mul(u128::from(weight_micros))
+        / u128::from(GUIDANCE_MICROS_PER_UNIT);
+    weighted.min(u128::from(i64::MAX.unsigned_abs())) as i64
 }
 
 fn finding_reward_sum(
@@ -778,6 +837,9 @@ impl ProgressiveWideningDecision {
     }
 }
 
+/// Inverse-frequency coverage rarity denominator scale (`65_536`).
+pub const RARITY_WEIGHT_SCALE: u64 = MAX_BRANCH_NOVELTY_OBSERVATIONS;
+
 /// Owner-authenticated statistics required to score one PUCT edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PuctEdgeStatistics {
@@ -785,7 +847,8 @@ pub struct PuctEdgeStatistics {
     edge_visits: u64,
     reward_sum_micros: i64,
     prior_micros: u64,
-    novel: bool,
+    novelty_events: u64,
+    rarity_mass: u64,
     fairness_reserved: bool,
 }
 
@@ -793,20 +856,24 @@ impl PuctEdgeStatistics {
     /// Builds one internally consistent PUCT statistics input.
     ///
     /// The prior uses millionths, so `1_000_000` represents probability one.
-    /// Novelty and fairness are exact owner-derived predicates; their policy
-    /// bonuses are each applied at most once.
+    /// `novelty_events` is the count of globally unique coverage identities
+    /// credited to the edge, and `rarity_mass` is the accumulated inverse-
+    /// frequency rarity mass scaled by [`RARITY_WEIGHT_SCALE`]. Fairness is an
+    /// exact owner-derived predicate whose policy bonus is applied at most
+    /// once.
     ///
     /// # Errors
     ///
     /// Returns [`CampaignCodecError::InvalidValue`] when edge visits exceed
     /// parent visits, the prior exceeds one, or a zero-visit edge carries a
-    /// nonzero reward sum.
+    /// nonzero reward sum, novelty event count, or rarity mass.
     pub fn new(
         parent_visits: u64,
         edge_visits: u64,
         reward_sum_micros: i64,
         prior_micros: u64,
-        novel: bool,
+        novelty_events: u64,
+        rarity_mass: u64,
         fairness_reserved: bool,
     ) -> Result<Self, CampaignCodecError> {
         if edge_visits > parent_visits {
@@ -819,9 +886,9 @@ impl PuctEdgeStatistics {
                 reason: "PUCT prior exceeds one",
             });
         }
-        if edge_visits == 0 && reward_sum_micros != 0 {
+        if edge_visits == 0 && (reward_sum_micros != 0 || novelty_events != 0 || rarity_mass != 0) {
             return Err(CampaignCodecError::InvalidValue {
-                reason: "unvisited PUCT edge has reward",
+                reason: "unvisited PUCT edge has reward, novelty, or rarity",
             });
         }
         Ok(Self {
@@ -829,7 +896,8 @@ impl PuctEdgeStatistics {
             edge_visits,
             reward_sum_micros,
             prior_micros,
-            novel,
+            novelty_events,
+            rarity_mass,
             fairness_reserved,
         })
     }
@@ -858,10 +926,22 @@ impl PuctEdgeStatistics {
         self.prior_micros
     }
 
-    /// Returns whether the edge has owner-authenticated novelty.
+    /// Returns the count of globally unique coverage events credited to the edge.
+    #[must_use]
+    pub const fn novelty_events(self) -> u64 {
+        self.novelty_events
+    }
+
+    /// Returns whether the edge has at least one owner-authenticated novelty event.
     #[must_use]
     pub const fn is_novel(self) -> bool {
-        self.novel
+        self.novelty_events != 0
+    }
+
+    /// Returns the accumulated inverse-frequency rarity mass scaled by [`RARITY_WEIGHT_SCALE`].
+    #[must_use]
+    pub const fn rarity_mass(self) -> u64 {
+        self.rarity_mass
     }
 
     /// Returns whether the edge owns the current fairness reservation.
@@ -877,7 +957,8 @@ impl crate::codec::Canonical for PuctEdgeStatistics {
         self.edge_visits.encode(encoder);
         self.reward_sum_micros.encode(encoder);
         self.prior_micros.encode(encoder);
-        self.novel.encode(encoder);
+        self.novelty_events.encode(encoder);
+        self.rarity_mass.encode(encoder);
         self.fairness_reserved.encode(encoder);
     }
 
@@ -887,18 +968,20 @@ impl crate::codec::Canonical for PuctEdgeStatistics {
             u64::decode(decoder)?,
             i64::decode(decoder)?,
             u64::decode(decoder)?,
-            bool::decode(decoder)?,
+            u64::decode(decoder)?,
+            u64::decode(decoder)?,
             bool::decode(decoder)?,
         )
     }
 }
 
-/// Exact decomposed fixed-point PUCT score.
+/// Exact decomposed fixed-point PUCT score matching `Crucible.Campaign.PuctScore`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PuctScore {
     mean_reward_micros: i64,
     exploration_bonus_micros: u64,
     novelty_bonus_micros: u64,
+    rarity_bonus_micros: u64,
     fairness_bonus_micros: u64,
     total_micros: i64,
 }
@@ -911,6 +994,7 @@ impl PuctScore {
             mean_reward_micros: 0,
             exploration_bonus_micros: 0,
             novelty_bonus_micros: 0,
+            rarity_bonus_micros: 0,
             fairness_bonus_micros: 0,
             total_micros: 0,
         }
@@ -919,8 +1003,12 @@ impl PuctScore {
     /// Derives the deterministic score for one authenticated edge.
     ///
     /// Divisions of nonnegative terms round down, and the signed reward mean
-    /// truncates toward zero. Positive terms and the final sum saturate at
-    /// `i64::MAX`; the final sum saturates at `i64::MIN` on the negative side.
+    /// truncates toward zero. Novelty uses concave integer square-root scaling
+    /// capped at `policy.novelty_cap_micros()`, and inverse-frequency rarity
+    /// uses mean rarity mass scaled by [`RARITY_WEIGHT_SCALE`] and capped at
+    /// `policy.rarity_cap_micros()`. Positive terms and the final sum saturate
+    /// at `i64::MAX`; the final sum saturates at `i64::MIN` on the negative
+    /// side.
     ///
     /// # Errors
     ///
@@ -933,7 +1021,10 @@ impl PuctScore {
     ) -> Result<Self, CampaignCodecError> {
         if statistics.edge_visits > statistics.parent_visits
             || statistics.prior_micros > GUIDANCE_MICROS_PER_UNIT
-            || (statistics.edge_visits == 0 && statistics.reward_sum_micros != 0)
+            || (statistics.edge_visits == 0
+                && (statistics.reward_sum_micros != 0
+                    || statistics.novelty_events != 0
+                    || statistics.rarity_mass != 0))
         {
             return Err(CampaignCodecError::InvalidValue {
                 reason: "PUCT statistics are inconsistent",
@@ -942,11 +1033,8 @@ impl PuctScore {
 
         let mean_reward_micros = mean_reward(statistics);
         let exploration_bonus_micros = exploration_bonus(policy, statistics);
-        let novelty_bonus_micros = if statistics.novel {
-            cap_positive(policy.novelty_bonus_micros())
-        } else {
-            0
-        };
+        let novelty_bonus_micros = novelty_bonus(policy, statistics);
+        let rarity_bonus_micros = rarity_bonus(policy, statistics);
         let fairness_bonus_micros = if statistics.fairness_reserved {
             cap_positive(policy.fairness_bonus_micros())
         } else {
@@ -955,6 +1043,7 @@ impl PuctScore {
         let total = i128::from(mean_reward_micros)
             + i128::from(exploration_bonus_micros)
             + i128::from(novelty_bonus_micros)
+            + i128::from(rarity_bonus_micros)
             + i128::from(fairness_bonus_micros);
         let total_micros = total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
 
@@ -962,6 +1051,7 @@ impl PuctScore {
             mean_reward_micros,
             exploration_bonus_micros,
             novelty_bonus_micros,
+            rarity_bonus_micros,
             fairness_bonus_micros,
             total_micros,
         })
@@ -979,10 +1069,16 @@ impl PuctScore {
         self.exploration_bonus_micros
     }
 
-    /// Returns the applied novelty term in millionths.
+    /// Returns the applied concave novelty term in millionths.
     #[must_use]
     pub const fn novelty_bonus_micros(self) -> u64 {
         self.novelty_bonus_micros
+    }
+
+    /// Returns the applied inverse-frequency rarity term in millionths.
+    #[must_use]
+    pub const fn rarity_bonus_micros(self) -> u64 {
+        self.rarity_bonus_micros
     }
 
     /// Returns the applied fairness term in millionths.
@@ -1017,6 +1113,25 @@ fn exploration_bonus(policy: PuctPolicy, statistics: PuctEdgeStatistics) -> u64 
     let denominator = u128::from(statistics.edge_visits) + 1;
     let bonus = numerator / denominator;
     bonus.min(i64::MAX as u128) as u64
+}
+
+fn novelty_bonus(policy: PuctPolicy, statistics: PuctEdgeStatistics) -> u64 {
+    let scale = u128::from(GUIDANCE_MICROS_PER_UNIT);
+    let scaled_events = u128::from(statistics.novelty_events) * scale * scale;
+    let sqrt_nov = integer_square_root(scaled_events);
+    let raw = (u128::from(policy.novelty_bonus_micros()) * sqrt_nov) / scale;
+    raw.min(u128::from(cap_positive(policy.novelty_cap_micros()))) as u64
+}
+
+fn rarity_bonus(policy: PuctPolicy, statistics: PuctEdgeStatistics) -> u64 {
+    if statistics.edge_visits == 0 {
+        return 0;
+    }
+    let scale = u128::from(GUIDANCE_MICROS_PER_UNIT);
+    let denom = u128::from(statistics.edge_visits) * u128::from(RARITY_WEIGHT_SCALE);
+    let mean_rarity_micros = (u128::from(statistics.rarity_mass) * scale) / denom;
+    let raw = u128::from(policy.rarity_weight_micros()).saturating_mul(mean_rarity_micros) / scale;
+    raw.min(u128::from(cap_positive(policy.rarity_cap_micros()))) as u64
 }
 
 const fn cap_positive(value: u64) -> u64 {

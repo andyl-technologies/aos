@@ -47,11 +47,13 @@ impl Canonical for PropertyVerdict {
     }
 }
 
-/// One property verdict and its retained causal evidence.
+/// One property verdict, its retained causal evidence, and optional steering
+/// distance-to-satisfaction projected from host assertion proximity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PropertyEvidence {
     verdict: PropertyVerdict,
     evidence: BTreeSet<ContentId>,
+    proximity_distance: Option<u64>,
 }
 
 impl PropertyEvidence {
@@ -64,12 +66,37 @@ impl PropertyEvidence {
         verdict: PropertyVerdict,
         evidence: BTreeSet<ContentId>,
     ) -> Result<Self, CampaignCodecError> {
+        Self::new_with_proximity(verdict, evidence, None)
+    }
+
+    /// Builds one bounded property-evidence record with an optional steering
+    /// assertion-proximity distance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the evidence set exceeds its bound.
+    pub fn new_with_proximity(
+        verdict: PropertyVerdict,
+        evidence: BTreeSet<ContentId>,
+        proximity_distance: Option<u64>,
+    ) -> Result<Self, CampaignCodecError> {
         if evidence.len() > MAX_EVIDENCE_OBJECTS {
             return Err(CampaignCodecError::LimitExceeded {
                 limit: "property-evidence-count",
             });
         }
-        Ok(Self { verdict, evidence })
+        Ok(Self {
+            verdict,
+            evidence,
+            proximity_distance,
+        })
+    }
+
+    /// Attaches a steering-only assertion-proximity distance to this record.
+    #[must_use]
+    pub const fn with_proximity_distance(mut self, distance: u64) -> Self {
+        self.proximity_distance = Some(distance);
+        self
     }
 
     /// Returns the modeled verdict.
@@ -83,18 +110,26 @@ impl PropertyEvidence {
     pub const fn evidence(&self) -> &BTreeSet<ContentId> {
         &self.evidence
     }
+
+    /// Returns the steering-only assertion-proximity distance, if recorded.
+    #[must_use]
+    pub const fn proximity_distance(&self) -> Option<u64> {
+        self.proximity_distance
+    }
 }
 
 impl Canonical for PropertyEvidence {
     fn encode(&self, encoder: &mut Encoder) {
         self.verdict.encode(encoder);
         self.evidence.encode(encoder);
+        self.proximity_distance.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CampaignCodecError> {
-        Self::new(
+        Self::new_with_proximity(
             PropertyVerdict::decode(decoder)?,
             decoder.set_bounded(MAX_EVIDENCE_OBJECTS, "property-evidence-count")?,
+            Option::<u64>::decode(decoder)?,
         )
     }
 }

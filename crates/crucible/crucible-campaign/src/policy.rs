@@ -284,15 +284,24 @@ impl Canonical for ExactRational {
 }
 
 /// Deterministic fixed-point PUCT parameters.
+///
+/// [`PuctPolicy::new`] sets `novelty_cap_micros = novelty_bonus_micros` and
+/// `rarity_weight_micros = rarity_cap_micros = 0`, matching exact legacy
+/// single-event novelty behavior. Use [`PuctPolicy::with_novelty_and_rarity`]
+/// to configure concave multi-event novelty caps and inverse-frequency rarity
+/// bonuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PuctPolicy {
     exploration_weight_micros: u64,
     novelty_bonus_micros: u64,
     fairness_bonus_micros: u64,
+    novelty_cap_micros: u64,
+    rarity_weight_micros: u64,
+    rarity_cap_micros: u64,
 }
 
 impl PuctPolicy {
-    /// Builds fixed-point PUCT weights.
+    /// Builds fixed-point PUCT weights with legacy single-event defaults.
     #[must_use]
     pub const fn new(
         exploration_weight_micros: u64,
@@ -303,6 +312,30 @@ impl PuctPolicy {
             exploration_weight_micros,
             novelty_bonus_micros,
             fairness_bonus_micros,
+            novelty_cap_micros: novelty_bonus_micros,
+            rarity_weight_micros: 0,
+            rarity_cap_micros: 0,
+        }
+    }
+
+    /// Builds fixed-point PUCT weights with explicit novelty cap and rarity
+    /// parameters matching `Crucible.Campaign.PuctPolicy`.
+    #[must_use]
+    pub const fn with_novelty_and_rarity(
+        exploration_weight_micros: u64,
+        novelty_bonus_micros: u64,
+        fairness_bonus_micros: u64,
+        novelty_cap_micros: u64,
+        rarity_weight_micros: u64,
+        rarity_cap_micros: u64,
+    ) -> Self {
+        Self {
+            exploration_weight_micros,
+            novelty_bonus_micros,
+            fairness_bonus_micros,
+            novelty_cap_micros,
+            rarity_weight_micros,
+            rarity_cap_micros,
         }
     }
 
@@ -323,6 +356,24 @@ impl PuctPolicy {
     pub const fn fairness_bonus_micros(self) -> u64 {
         self.fairness_bonus_micros
     }
+
+    /// Returns the upper cap on the concave novelty bonus in millionths.
+    #[must_use]
+    pub const fn novelty_cap_micros(self) -> u64 {
+        self.novelty_cap_micros
+    }
+
+    /// Returns the inverse-frequency rarity bonus weight in millionths.
+    #[must_use]
+    pub const fn rarity_weight_micros(self) -> u64 {
+        self.rarity_weight_micros
+    }
+
+    /// Returns the upper cap on the inverse-frequency rarity bonus in millionths.
+    #[must_use]
+    pub const fn rarity_cap_micros(self) -> u64 {
+        self.rarity_cap_micros
+    }
 }
 
 impl Canonical for PuctPolicy {
@@ -330,6 +381,9 @@ impl Canonical for PuctPolicy {
         encoder.u64(self.exploration_weight_micros);
         encoder.u64(self.novelty_bonus_micros);
         encoder.u64(self.fairness_bonus_micros);
+        encoder.u64(self.novelty_cap_micros);
+        encoder.u64(self.rarity_weight_micros);
+        encoder.u64(self.rarity_cap_micros);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, CampaignCodecError> {
@@ -337,6 +391,9 @@ impl Canonical for PuctPolicy {
             exploration_weight_micros: decoder.u64()?,
             novelty_bonus_micros: decoder.u64()?,
             fairness_bonus_micros: decoder.u64()?,
+            novelty_cap_micros: decoder.u64()?,
+            rarity_weight_micros: decoder.u64()?,
+            rarity_cap_micros: decoder.u64()?,
         })
     }
 }
@@ -1119,5 +1176,7 @@ use campaign::greatest_common_divisor;
 pub(crate) use campaign::validate_identifier;
 pub use campaign::{
     CampaignAttemptTimeoutPolicy, CampaignPolicy, CampaignPolicyIdentity, CampaignPolicyRules,
-    FairnessPolicy, GuidanceWeight, InterventionLearningPolicy, RetentionPolicy,
+    FairnessPolicy, GUIDANCE_SIGNAL_ASSERTION_PROXIMITY, GUIDANCE_SIGNAL_COVERAGE,
+    GUIDANCE_SIGNAL_COVERAGE_RARITY, GuidanceWeight, InterventionLearningPolicy, RetentionPolicy,
+    is_known_guidance_signal,
 };

@@ -340,8 +340,8 @@ mod tests {
                     .to_string(),
             ],
             [
-                String::from("5d2dec5ae4b4e1b3eea71cd931180521ede8f9023fe1fbba3611020f06aa300f"),
-                String::from("76004a5215fa89bc3264e03d7fc769a671556725e19e4c289f65c6adbc80e6b9"),
+                String::from("fad1f8eebd15795b7128e890440ed232b8d37d8f67cc94920b433a85b52806d9"),
+                String::from("34663a48a1ca1b31807ee5d8ad02a1e2911cdf661efa6460d1b5ff8ff6ee8756"),
             ]
         );
     }

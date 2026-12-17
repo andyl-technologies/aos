@@ -29,6 +29,7 @@ pub struct PlannerCandidateGuidance {
     statistics: PuctEdgeStatistics,
     novelty_events: u64,
     objective_reward_micros: i64,
+    proximity_score_micros: u64,
     finding_events: BTreeMap<FindingKind, u64>,
 }
 
@@ -39,7 +40,7 @@ impl PlannerCandidateGuidance {
     ///
     /// Returns [`CampaignCodecError`] when the ordinal is zero, the edge does
     /// not derive from the point/domain/value tuple, evidence counts disagree
-    /// with the PUCT predicates, objective reward is inconsistent,
+    /// with the PUCT statistics, objective reward is inconsistent,
     /// finding counts are empty or oversized, or the canonical record exceeds
     /// 64 KiB.
     // crucible-lint: allow rust-allow -- this narrowly scoped exception preserves the surrounding typed boundary.
@@ -58,6 +59,50 @@ impl PlannerCandidateGuidance {
         objective_reward_micros: i64,
         finding_events: BTreeMap<FindingKind, u64>,
     ) -> Result<Self, CampaignCodecError> {
+        Self::new_with_proximity(
+            input_view,
+            policy,
+            position,
+            domain,
+            domain_semantics,
+            value,
+            ordinal,
+            edge,
+            statistics,
+            novelty_events,
+            objective_reward_micros,
+            0,
+            finding_events,
+        )
+    }
+
+    /// Builds one structurally complete candidate-guidance record including
+    /// unweighted assertion-proximity score evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] when the ordinal is zero, the edge does
+    /// not derive from the point/domain/value tuple, evidence counts disagree
+    /// with the PUCT statistics, objective or proximity evidence is
+    /// inconsistent, finding counts are empty or oversized, or the canonical
+    /// record exceeds 64 KiB.
+    // crucible-lint: allow rust-allow -- this narrowly scoped exception preserves the surrounding typed boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_proximity(
+        input_view: CampaignViewId,
+        policy: CampaignPolicyId,
+        position: PlanningScanPosition,
+        domain: ChoiceDomainId,
+        domain_semantics: ChoiceDomainSemanticId,
+        value: ChoiceValue,
+        ordinal: u64,
+        edge: BranchEdgeId,
+        statistics: PuctEdgeStatistics,
+        novelty_events: u64,
+        objective_reward_micros: i64,
+        proximity_score_micros: u64,
+        finding_events: BTreeMap<FindingKind, u64>,
+    ) -> Result<Self, CampaignCodecError> {
         if ordinal == 0
             || edge
                 != crate::Selection::campaign_edge_id(
@@ -65,11 +110,13 @@ impl PlannerCandidateGuidance {
                     domain_semantics,
                     &value,
                 )
-            || statistics.is_novel() != (novelty_events != 0)
+            || statistics.novelty_events() != novelty_events
             || finding_events.len() > MAX_PLANNER_CANDIDATE_FINDING_KINDS
             || finding_events.values().any(|count| *count == 0)
             || statistics.edge_visits() == 0
-                && (objective_reward_micros != 0 || !finding_events.is_empty())
+                && (objective_reward_micros != 0
+                    || proximity_score_micros != 0
+                    || !finding_events.is_empty())
         {
             return Err(CampaignCodecError::InvalidValue {
                 reason: "planner candidate guidance has inconsistent edge or evidence",
@@ -87,6 +134,7 @@ impl PlannerCandidateGuidance {
             statistics,
             novelty_events,
             objective_reward_micros,
+            proximity_score_micros,
             finding_events,
         };
         codec::ensure_encoded_size(
@@ -163,6 +211,12 @@ impl PlannerCandidateGuidance {
         self.objective_reward_micros
     }
 
+    /// Returns the unweighted assertion-proximity score sum in millionths.
+    #[must_use]
+    pub const fn proximity_score_micros(&self) -> u64 {
+        self.proximity_score_micros
+    }
+
     pub(crate) const fn schema_version(&self) -> u32 {
         PLANNER_CANDIDATE_GUIDANCE_SCHEMA_VERSION
     }
@@ -234,9 +288,24 @@ impl PlannerCandidateGuidance {
                 }
                 Ok(total.saturating_add(u128::from(weight).saturating_mul(u128::from(*count))))
             })?;
+        let proximity_reward = if self.proximity_score_micros == 0 {
+            0
+        } else {
+            let weight = policy
+                .guidance()
+                .get(crate::GUIDANCE_SIGNAL_ASSERTION_PROXIMITY)
+                .map_or(0, |weight| weight.weight_micros());
+            if weight == 0 {
+                return Err(CampaignCodecError::InvalidValue {
+                    reason: "planner candidate guidance uses unweighted assertion proximity",
+                });
+            }
+            super::guidance::proximity_reward_micros(self.proximity_score_micros, weight)
+        };
         let reward = self
             .objective_reward_micros
-            .saturating_add(reward.min(u128::from(i64::MAX.unsigned_abs())) as i64);
+            .saturating_add(reward.min(u128::from(i64::MAX.unsigned_abs())) as i64)
+            .saturating_add(proximity_reward);
         if reward != self.statistics.reward_sum_micros() {
             return Err(CampaignCodecError::InvalidValue {
                 reason: "planner candidate guidance reward disagrees with objective or finding evidence",
@@ -307,6 +376,7 @@ impl Canonical for PlannerCandidateGuidance {
         self.statistics.encode(encoder);
         self.novelty_events.encode(encoder);
         self.objective_reward_micros.encode(encoder);
+        self.proximity_score_micros.encode(encoder);
         self.finding_events.encode(encoder);
     }
 
@@ -328,13 +398,14 @@ impl Canonical for PlannerCandidateGuidance {
         let statistics = PuctEdgeStatistics::decode(decoder)?;
         let novelty_events = u64::decode(decoder)?;
         let objective_reward_micros = i64::decode(decoder)?;
+        let proximity_score_micros = u64::decode(decoder)?;
         let finding_events = decoder.map_bounded_by(
             MAX_PLANNER_CANDIDATE_FINDING_KINDS,
             "planner-candidate-guidance-finding-count",
             FindingKind::decode,
             u64::decode,
         )?;
-        Self::new(
+        Self::new_with_proximity(
             input_view,
             policy,
             position,
@@ -346,6 +417,7 @@ impl Canonical for PlannerCandidateGuidance {
             statistics,
             novelty_events,
             objective_reward_micros,
+            proximity_score_micros,
             finding_events,
         )
     }

@@ -22,6 +22,7 @@ pub(super) struct BranchCreditedObservation {
     pub(super) observation: ObservationId,
     pub(super) edge: crate::BranchEdgeId,
     pub(super) coverage: crate::CoverageProjectionId,
+    pub(super) properties: crate::PropertyVerdictSetId,
 }
 
 pub(super) struct BranchEdgeVisitEvidence {
