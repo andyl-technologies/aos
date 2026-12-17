@@ -35,6 +35,8 @@ pub const GUIDANCE_SIGNAL_FINDING_PROPERTY_VIOLATION: &str = "finding.property-v
 pub const GUIDANCE_SIGNAL_FINDING_DIVERGENCE: &str = "finding.divergence";
 /// Guidance signal for one owner-verified timeout occurrence.
 pub const GUIDANCE_SIGNAL_FINDING_TIMEOUT: &str = "finding.timeout";
+/// Guidance signal for one owner-verified guest crash, kernel panic, or hang/livelock occurrence.
+pub const GUIDANCE_SIGNAL_FINDING_GUEST_CRASH: &str = "finding.guest-crash";
 /// Maximum optional exact checkpoints retained by one finding.
 pub const MAX_FINDING_EXACT_PINS: usize = 256;
 /// Maximum deterministic candidates retained by one minimization trace.
@@ -209,6 +211,8 @@ pub enum FindingKind {
     Divergence,
     /// A deterministic execution budget was exhausted.
     Timeout,
+    /// A deterministic guest crash, kernel panic, or virtual-time hang/livelock occurred.
+    GuestCrash,
 }
 
 impl FindingKind {
@@ -219,6 +223,7 @@ impl FindingKind {
             Self::PropertyViolation => GUIDANCE_SIGNAL_FINDING_PROPERTY_VIOLATION,
             Self::Divergence => GUIDANCE_SIGNAL_FINDING_DIVERGENCE,
             Self::Timeout => GUIDANCE_SIGNAL_FINDING_TIMEOUT,
+            Self::GuestCrash => GUIDANCE_SIGNAL_FINDING_GUEST_CRASH,
         }
     }
 }
@@ -229,6 +234,7 @@ impl Canonical for FindingKind {
             Self::PropertyViolation => 0,
             Self::Divergence => 1,
             Self::Timeout => 2,
+            Self::GuestCrash => 3,
         });
     }
 
@@ -237,6 +243,7 @@ impl Canonical for FindingKind {
             0 => Ok(Self::PropertyViolation),
             1 => Ok(Self::Divergence),
             2 => Ok(Self::Timeout),
+            3 => Ok(Self::GuestCrash),
             tag => Err(CampaignCodecError::UnknownTag {
                 kind: "finding-kind",
                 tag,

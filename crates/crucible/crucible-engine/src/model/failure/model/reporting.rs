@@ -82,6 +82,8 @@ pub enum FailureClusterReportFailure {
     Divergence(FailureClusterReportDivergence),
     /// Deterministic execution-budget exhaustion.
     Timeout(FailureTimeoutRecord),
+    /// Deterministic guest crash, kernel panic, or virtual-time hang/livelock.
+    GuestCrash(FailureGuestCrashRecord),
 }
 
 impl FailureClusterReportFailure {
@@ -101,6 +103,12 @@ impl FailureClusterReportFailure {
     #[must_use]
     pub fn timeout(record: FailureTimeoutRecord) -> Self {
         Self::Timeout(record)
+    }
+
+    /// Builds report detail for a deterministic guest crash, kernel panic, or hang.
+    #[must_use]
+    pub fn guest_crash(record: FailureGuestCrashRecord) -> Self {
+        Self::GuestCrash(record)
     }
 }
 

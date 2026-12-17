@@ -952,6 +952,7 @@ pub(in crate::model) fn failure_kind_label(kind: FailureKind) -> &'static str {
         FailureKind::PropertyViolation => "property-violation",
         FailureKind::Divergence => "divergence",
         FailureKind::Timeout => "timeout",
+        FailureKind::GuestCrash => "guest-crash",
     }
 }
 

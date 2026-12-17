@@ -138,6 +138,7 @@ fn campaign_binding(
             FindingKind::PropertyViolation => String::from("property.violation"),
             FindingKind::Divergence => String::from("qemu.replay-divergence"),
             FindingKind::Timeout => String::from("execution-budget"),
+            FindingKind::GuestCrash => String::from("kernel-panic"),
         },
         None,
         BTreeSet::new(),

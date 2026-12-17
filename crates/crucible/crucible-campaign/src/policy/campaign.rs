@@ -19,6 +19,7 @@ pub fn is_known_guidance_signal(signal: &str) -> bool {
         crate::GUIDANCE_SIGNAL_FINDING_PROPERTY_VIOLATION
             | crate::GUIDANCE_SIGNAL_FINDING_DIVERGENCE
             | crate::GUIDANCE_SIGNAL_FINDING_TIMEOUT
+            | crate::GUIDANCE_SIGNAL_FINDING_GUEST_CRASH
             | GUIDANCE_SIGNAL_COVERAGE
             | GUIDANCE_SIGNAL_COVERAGE_RARITY
             | GUIDANCE_SIGNAL_ASSERTION_PROXIMITY

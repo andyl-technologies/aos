@@ -653,7 +653,8 @@ fn finding_candidate_replay_retains_authenticated_execution_quanta_timeout() {
     let mut timeouts = failures.iter().filter_map(|failure| match failure {
         crucible_engine::FailureClusterReportFailure::Timeout(timeout) => Some(timeout),
         crucible_engine::FailureClusterReportFailure::Property(_)
-        | crucible_engine::FailureClusterReportFailure::Divergence(_) => None,
+        | crucible_engine::FailureClusterReportFailure::Divergence(_)
+        | crucible_engine::FailureClusterReportFailure::GuestCrash(_) => None,
     });
     let timeout = timeouts
         .next()

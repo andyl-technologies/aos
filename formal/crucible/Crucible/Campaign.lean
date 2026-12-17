@@ -61,6 +61,22 @@ Formal model of the campaign coordinator and exact integer exploration math in
 * `workerCountInPlanningView_breaks_fleet_equivalence`: weakened-rules
   counterexample showing that leaking worker count into `planning_view`
   breaks fleet equivalence across 1-worker vs 4-worker fleets.
+* `findingKind_tag_roundtrip`, `findingKind_guestCrash_tag_roundtrip`,
+  `findingKind_guestCrash_guidance_admitted`: `FindingKind.guestCrash` carries
+  wire tag `3`, round-trips cleanly, and is admitted by `CampaignPolicy`
+  guidance weights under `"finding.guest-crash"`.
+* `dropGuestCrash_leaves_panic_unclassified_and_unrewarded`: pre-fix negative
+  counterexample showing that dropping `GuestCrash` findings leaves genuine
+  guest panics and hangs unclassified and unrewarded in PUCT, whereas
+  production classification produces `FindingKind.guestCrash` and strictly
+  increases PUCT reward.
+* `detectHang_wall_clock_independent`, `detectHang_deterministic`,
+  `detectHang_idleDeadlock_triggers`, `detectHang_livelockSpin_triggers`,
+  `detectHang_classifies_as_guestCrash`: deterministic virtual-time idle
+  deadlock and tight-spin livelock classification is purely a function of
+  `(virtualTimePs, idleStartVirtualPs, allNodesIdle, zeroNoveltyQuanta,
+  distinctTbs)`, strictly independent of host wall clock, and feeds directly
+  into `FindingKind.guestCrash`.
 -/
 
 namespace Crucible.Campaign
@@ -1004,5 +1020,341 @@ theorem workerCountInPlanningView_breaks_fleet_equivalence :
         planningViewWith workerCountInPlanningView { s with workerCount := 4 } := by
   refine ⟨State.init .strict 1 10 10, ?_⟩
   decide
+
+/-! ## Part 8: First-class `FindingKind.guestCrash` and deterministic hang/livelock classification -/
+
+/-- Closed failure class (`FindingKind` in `finding.rs`). -/
+inductive FindingKind where
+  | propertyViolation
+  | divergence
+  | timeout
+  | guestCrash
+  deriving DecidableEq, Repr, BEq
+
+namespace FindingKind
+
+/-- Complete ordered list of all 4 `FindingKind` variants. -/
+def all : List FindingKind :=
+  [.propertyViolation, .divergence, .timeout, .guestCrash]
+
+/-- There are exactly 4 `FindingKind` variants. -/
+theorem all_length : all.length = 4 := rfl
+
+/-- All 4 `FindingKind` variants are distinct. -/
+theorem all_nodup : all.Nodup := by decide
+
+/-- Exact `u8` tag (`0 = PropertyViolation`, `1 = Divergence`, `2 = Timeout`, `3 = GuestCrash`). -/
+def tag : FindingKind → UInt8
+  | .propertyViolation => 0
+  | .divergence => 1
+  | .timeout => 2
+  | .guestCrash => 3
+
+/-- Exact `u8` decoder matching `Canonical for FindingKind`. -/
+def ofTag? : UInt8 → Option FindingKind
+  | 0 => some .propertyViolation
+  | 1 => some .divergence
+  | 2 => some .timeout
+  | 3 => some .guestCrash
+  | _ => none
+
+/-- Parses canonical `snake_case`, `kebab-case`, or `PascalCase` finding kind. -/
+def fromStr? : String → Option FindingKind
+  | "property_violation" | "property-violation" | "PropertyViolation" => some .propertyViolation
+  | "divergence" | "Divergence" => some .divergence
+  | "timeout" | "Timeout" => some .timeout
+  | "guest_crash" | "guest-crash" | "GuestCrash" => some .guestCrash
+  | _ => none
+
+/-- Canonical `snake_case` wire name. -/
+def name : FindingKind → String
+  | .propertyViolation => "property_violation"
+  | .divergence => "divergence"
+  | .timeout => "timeout"
+  | .guestCrash => "guest_crash"
+
+/-- Stable `CampaignPolicy` guidance signal for each finding kind. -/
+def guidanceSignal : FindingKind → String
+  | .propertyViolation => "finding.property-violation"
+  | .divergence => "finding.divergence"
+  | .timeout => "finding.timeout"
+  | .guestCrash => "finding.guest-crash"
+
+end FindingKind
+
+/-- Recognized `CampaignPolicy` guidance signals (`is_known_guidance_signal` in `policy/campaign.rs`). -/
+def isKnownGuidanceSignal (signal : String) : Bool :=
+  signal == "finding.property-violation" ||
+  signal == "finding.divergence" ||
+  signal == "finding.timeout" ||
+  signal == "finding.guest-crash" ||
+  signal == "coverage" ||
+  signal == "coverage-rarity" ||
+  signal == "assertion-proximity"
+
+/-- Every `FindingKind` round-trips cleanly through its canonical `u8` wire tag. -/
+theorem findingKind_tag_roundtrip (k : FindingKind) :
+    FindingKind.ofTag? k.tag = some k := by
+  cases k <;> rfl
+
+/-- `FindingKind.guestCrash` has canonical wire tag `3` and decodes back to `.guestCrash`. -/
+theorem findingKind_guestCrash_tag_roundtrip :
+    FindingKind.guestCrash.tag = 3 ∧ FindingKind.ofTag? 3 = some .guestCrash :=
+  ⟨rfl, rfl⟩
+
+/-- `FindingKind.guestCrash` emits `"finding.guest-crash"`, which is admitted by
+`CampaignPolicy` guidance signal validation. -/
+theorem findingKind_guestCrash_guidance_admitted :
+    FindingKind.guestCrash.guidanceSignal = "finding.guest-crash" ∧
+      isKnownGuidanceSignal FindingKind.guestCrash.guidanceSignal = true :=
+  ⟨rfl, rfl⟩
+
+/-- Abstract stop outcome entering automatic finding classification. -/
+inductive StopOutcomeKind where
+  | terminalSuccess
+  | propertyViolation (property : String)
+  | timeout
+  | guestCrash (crashClass : String)
+  deriving DecidableEq, Repr, BEq
+
+/-- Policy knob comparing production `GuestCrash` classification against the
+pre-fix behavior that dropped `StopOutcome::GuestCrash` as `none`. -/
+structure ClassificationRules where
+  /-- Classify `StopOutcomeKind.guestCrash` as `FindingKind.guestCrash`. -/
+  classifyGuestCrash : Bool := true
+  deriving DecidableEq, Repr
+
+/-- Pre-fix rule set that dropped `StopOutcome::GuestCrash` (`Ok(None)`). -/
+def dropGuestCrash : ClassificationRules := { classifyGuestCrash := false }
+
+/-- Classifies a stop outcome into an authenticated `FindingKind`. -/
+def classifyStopOutcomeWith (rules : ClassificationRules) : StopOutcomeKind → Option FindingKind
+  | .terminalSuccess => none
+  | .propertyViolation _ => some .propertyViolation
+  | .timeout => some .timeout
+  | .guestCrash _ => if rules.classifyGuestCrash then some .guestCrash else none
+
+/-- Production stop-outcome classification. -/
+def classifyStopOutcome (stop : StopOutcomeKind) : Option FindingKind :=
+  classifyStopOutcomeWith {} stop
+
+/-- Guidance reward contributed to PUCT by one classified stop outcome. -/
+def findingRewardWith (rules : ClassificationRules) (weightLookup : String → Nat)
+    (stop : StopOutcomeKind) : Nat :=
+  match classifyStopOutcomeWith rules stop with
+  | none => 0
+  | some kind => weightLookup kind.guidanceSignal
+
+/-- Production classification promotes every `StopOutcomeKind.guestCrash` to
+`FindingKind.guestCrash` and credits its `"finding.guest-crash"` policy weight. -/
+theorem production_classifies_and_rewards_guestCrash (crashClass : String)
+    (weightLookup : String → Nat) :
+    classifyStopOutcome (.guestCrash crashClass) = some .guestCrash ∧
+      findingRewardWith {} weightLookup (.guestCrash crashClass) =
+        weightLookup "finding.guest-crash" :=
+  ⟨rfl, rfl⟩
+
+/-- Pre-fix negative counterexample: dropping `GuestCrash` findings (`dropGuestCrash`)
+leaves a genuine guest kernel panic unclassified (`none`) and unrewarded in PUCT
+(tying with `terminalSuccess`), whereas production classification promotes it to
+`FindingKind.guestCrash` and strictly increases the PUCT total score. -/
+theorem dropGuestCrash_leaves_panic_unclassified_and_unrewarded :
+    ∃ (policy : PuctPolicy) (weightLookup : String → Nat) (base : PuctEdgeStatistics),
+      classifyStopOutcomeWith dropGuestCrash (.guestCrash "kernel-panic") = none ∧
+      findingRewardWith dropGuestCrash weightLookup (.guestCrash "kernel-panic") = 0 ∧
+      PuctScore.derive policy
+        { base with
+          rewardSumMicros := Int.ofNat (findingRewardWith dropGuestCrash weightLookup (.guestCrash "kernel-panic")) } =
+        PuctScore.derive policy
+          { base with
+            rewardSumMicros := Int.ofNat (findingRewardWith dropGuestCrash weightLookup .terminalSuccess) } ∧
+      classifyStopOutcome (.guestCrash "kernel-panic") = some .guestCrash ∧
+      ∃ scClean scCrash,
+        PuctScore.derive policy
+          { base with
+            rewardSumMicros := Int.ofNat (findingRewardWith {} weightLookup .terminalSuccess) } = some scClean ∧
+        PuctScore.derive policy
+          { base with
+            rewardSumMicros := Int.ofNat (findingRewardWith {} weightLookup (.guestCrash "kernel-panic")) } = some scCrash ∧
+        scClean.totalMicros < scCrash.totalMicros := by
+  let policy : PuctPolicy :=
+    { explorationWeightMicros := 1000000
+      noveltyBonusMicros := 0
+      fairnessBonusMicros := 0
+      noveltyCapMicros := 0
+      rarityWeightMicros := 0
+      rarityCapMicros := 0 }
+  let weightLookup : String → Nat := fun s =>
+    if s == "finding.guest-crash" then 5000000 else 0
+  let base : PuctEdgeStatistics :=
+    { parentVisits := 4
+      edgeVisits := 1
+      rewardSumMicros := 0
+      priorMicros := 500000
+      noveltyEvents := 0
+      rarityMass := 0
+      fairnessReserved := false }
+  have hsqrt4 : Nat.sqrt (4 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT) = 2000000 :=
+    sqrt_eq_of_bounds (by decide) (by decide)
+  have hsqrt0 : Nat.sqrt (0 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT) = 0 :=
+    sqrt_eq_of_bounds (by decide) (by decide)
+  have hClean :
+      PuctScore.derive policy
+        { base with
+          rewardSumMicros := Int.ofNat (findingRewardWith {} weightLookup .terminalSuccess) } =
+        some
+          { meanRewardMicros := 0
+            explorationBonusMicros := 500000
+            noveltyBonusMicros := 0
+            rarityBonusMicros := 0
+            fairnessBonusMicros := 0
+            totalMicros := 500000 } := by
+    dsimp only [PuctScore.derive, PuctScore.deriveWith, findingRewardWith,
+      classifyStopOutcomeWith, policy, weightLookup, base, isqrt]
+    rw [hsqrt4, hsqrt0]
+    decide
+  have hCrash :
+      PuctScore.derive policy
+        { base with
+          rewardSumMicros := Int.ofNat (findingRewardWith {} weightLookup (.guestCrash "kernel-panic")) } =
+        some
+          { meanRewardMicros := 5000000
+            explorationBonusMicros := 500000
+            noveltyBonusMicros := 0
+            rarityBonusMicros := 0
+            fairnessBonusMicros := 0
+            totalMicros := 5500000 } := by
+    dsimp only [PuctScore.derive, PuctScore.deriveWith, findingRewardWith,
+      classifyStopOutcomeWith, FindingKind.guidanceSignal, policy, weightLookup, base, isqrt]
+    rw [hsqrt4, hsqrt0]
+    decide
+  refine ⟨policy, weightLookup, base, rfl, rfl, rfl, rfl, _, _, hClean, hCrash, by decide⟩
+
+/-- Deterministic virtual-time hang and livelock detector configuration.
+Thresholds are strictly in modeled virtual time and quantum/TB coordinates;
+host wall-clock time is never admitted. -/
+structure HangDetectorConfig where
+  /-- Virtual-time idle duration threshold in picoseconds (`None` disables). -/
+  idleDeadlockVirtualPs : Option Nat := none
+  /-- Consecutive zero-novelty quanta required for tight-spin livelock (`None` disables). -/
+  livelockZeroNoveltyQuanta : Option Nat := none
+  /-- Maximum distinct executed TB PCs per quantum during tight-spin livelock (`None` disables). -/
+  livelockMaxDistinctTbs : Option Nat := none
+  deriving DecidableEq, Repr
+
+/-- Scheduler-boundary observation fed to `detectHang`.
+`hostWallClockNs` models operational host time and is provably ignored. -/
+structure HangDetectorObservation where
+  /-- Current deterministic virtual time in picoseconds. -/
+  virtualTimePs : Nat
+  /-- Virtual timestamp when all nodes continuously entered `STATUS_IDLE` with no scheduled wake. -/
+  idleStartVirtualPs : Option Nat
+  /-- True when every node is currently idle with no forward progress. -/
+  allNodesIdle : Bool
+  /-- Consecutive completed quanta with zero newly discovered coverage blocks. -/
+  zeroNoveltyQuanta : Nat
+  /-- Count of distinct executed TB PCs observed in the quantum. -/
+  distinctTbs : Nat
+  /-- Operational host wall-clock timestamp in nanoseconds (ignored by `detectHang`). -/
+  hostWallClockNs : Nat := 0
+  deriving DecidableEq, Repr
+
+/-- Deterministic hang or livelock class detected in virtual time. -/
+inductive HangKind where
+  | idleDeadlock
+  | livelockSpin
+  deriving DecidableEq, Repr, BEq
+
+namespace HangKind
+
+/-- Canonical failure class string emitted in `StopOutcome::GuestCrash`. -/
+def failureClass : HangKind → String
+  | .idleDeadlock => "hang-idle-deadlock"
+  | .livelockSpin => "hang-livelock-spin"
+
+end HangKind
+
+/-- Pure deterministic virtual-time hang and livelock classifier.
+Checks sustained all-vCPU idle deadlock (`idleDeltaPs ≥ thresholdPs`) first,
+then tight-spin livelock (`zeroNoveltyQuanta ≥ Q ∧ distinctTbs ≤ M`). -/
+def detectHang (cfg : HangDetectorConfig) (obs : HangDetectorObservation) : Option HangKind :=
+  let idleTriggered :=
+    match cfg.idleDeadlockVirtualPs, obs.idleStartVirtualPs with
+    | some thresholdPs, some startPs =>
+      obs.allNodesIdle && (0 < thresholdPs) && (startPs ≤ obs.virtualTimePs) &&
+        (obs.virtualTimePs - startPs ≥ thresholdPs)
+    | _, _ => false
+  if idleTriggered then
+    some .idleDeadlock
+  else
+    let livelockTriggered :=
+      match cfg.livelockZeroNoveltyQuanta, cfg.livelockMaxDistinctTbs with
+      | some minQ, some maxM =>
+        (0 < minQ) && (obs.zeroNoveltyQuanta ≥ minQ) && (obs.distinctTbs ≤ maxM)
+      | _, _ => false
+    if livelockTriggered then
+      some .livelockSpin
+    else
+      none
+
+/-- Maps a detected deterministic hang to its `StopOutcomeKind.guestCrash`. -/
+def hangStopOutcome (h : HangKind) : StopOutcomeKind :=
+  .guestCrash h.failureClass
+
+/-- Virtual-time hang detection is strictly independent of host wall-clock time. -/
+theorem detectHang_wall_clock_independent (cfg : HangDetectorConfig)
+    (obs : HangDetectorObservation) (wall1 wall2 : Nat) :
+    detectHang cfg { obs with hostWallClockNs := wall1 } =
+      detectHang cfg { obs with hostWallClockNs := wall2 } :=
+  rfl
+
+/-- Virtual-time hang detection is purely a deterministic function of
+`(virtualTimePs, idleStartVirtualPs, allNodesIdle, zeroNoveltyQuanta, distinctTbs)`. -/
+theorem detectHang_deterministic (cfg : HangDetectorConfig)
+    (o1 o2 : HangDetectorObservation)
+    (hvt : o1.virtualTimePs = o2.virtualTimePs)
+    (his : o1.idleStartVirtualPs = o2.idleStartVirtualPs)
+    (hai : o1.allNodesIdle = o2.allNodesIdle)
+    (hzn : o1.zeroNoveltyQuanta = o2.zeroNoveltyQuanta)
+    (hdt : o1.distinctTbs = o2.distinctTbs) :
+    detectHang cfg o1 = detectHang cfg o2 := by
+  unfold detectHang
+  rw [hvt, his, hai, hzn, hdt]
+
+/-- Sustained all-vCPU idle for `virtualTimePs - startPs ≥ thresholdPs` triggers
+`HangKind.idleDeadlock`. -/
+theorem detectHang_idleDeadlock_triggers (cfg : HangDetectorConfig)
+    (obs : HangDetectorObservation) (thresholdPs startPs : Nat)
+    (hth : cfg.idleDeadlockVirtualPs = some thresholdPs)
+    (hpos : 0 < thresholdPs)
+    (hs : obs.idleStartVirtualPs = some startPs)
+    (hidle : obs.allNodesIdle = true)
+    (hle : startPs ≤ obs.virtualTimePs)
+    (hdelta : obs.virtualTimePs - startPs ≥ thresholdPs) :
+    detectHang cfg obs = some .idleDeadlock := by
+  unfold detectHang
+  rw [hth, hs, hidle]
+  simp [hpos, hle, hdelta]
+
+/-- When idle deadlock has not triggered, reaching `zeroNoveltyQuanta ≥ minQ`
+with `distinctTbs ≤ maxM` triggers `HangKind.livelockSpin`. -/
+theorem detectHang_livelockSpin_triggers (cfg : HangDetectorConfig)
+    (obs : HangDetectorObservation) (minQ maxM : Nat)
+    (hnoIdle : obs.allNodesIdle = false)
+    (hq : cfg.livelockZeroNoveltyQuanta = some minQ)
+    (hpos : 0 < minQ)
+    (hm : cfg.livelockMaxDistinctTbs = some maxM)
+    (hzn : obs.zeroNoveltyQuanta ≥ minQ)
+    (hdt : obs.distinctTbs ≤ maxM) :
+    detectHang cfg obs = some .livelockSpin := by
+  unfold detectHang
+  rw [hnoIdle, hq, hm]
+  cases cfg.idleDeadlockVirtualPs <;> cases obs.idleStartVirtualPs <;>
+    simp [hpos, hzn, hdt]
+
+/-- Every detected deterministic hang classifies directly to `FindingKind.guestCrash`. -/
+theorem detectHang_classifies_as_guestCrash (h : HangKind) :
+    classifyStopOutcome (hangStopOutcome h) = some .guestCrash :=
+  rfl
 
 end Crucible.Campaign

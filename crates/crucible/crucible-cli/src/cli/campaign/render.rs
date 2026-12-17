@@ -420,5 +420,6 @@ pub(super) const fn finding_kind_label(kind: FindingKind) -> &'static str {
         FindingKind::PropertyViolation => "property-violation",
         FindingKind::Divergence => "divergence",
         FindingKind::Timeout => "timeout",
+        FindingKind::GuestCrash => "guest-crash",
     }
 }

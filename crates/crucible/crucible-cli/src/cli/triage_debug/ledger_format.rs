@@ -76,6 +76,21 @@ pub(super) fn parse_reproduction_finding_evidence(
             );
             triage_timeout_evidence(finding, timeout, coverage_fingerprint, frames)
         }
+        "guest-crash" => {
+            let crash = crucible_engine::FailureGuestCrashRecord::new(
+                parse_hex_string_field(fields, "crash_class_hex")?,
+                parse_u64_field(fields, "observed_quanta")?,
+                crucible_engine::VirtualTime {
+                    ticks: parse_u64_field(fields, "at_virtual_time")?,
+                },
+                parse_optional_u64_field(fields, "at_icount")?
+                    .map(|retired| crucible_engine::Icount { retired }),
+                parse_optional_hex_string_field(fields, "node_hex")?
+                    .map(|name| crucible_engine::NodeId { name }),
+                finding.artifact.id(),
+            );
+            triage_guest_crash_evidence(finding, crash, coverage_fingerprint, frames)
+        }
         _ => {
             return Err(artifact_error(
                 "unsupported reproduction findings evidence kind",
@@ -130,6 +145,13 @@ pub(super) fn validate_reproduction_finding_field_set(
         "timeout" => &[
             "budget_kind",
             "configured_limit",
+            "observed_quanta",
+            "at_virtual_time",
+            "at_icount",
+            "node_hex",
+        ],
+        "guest-crash" => &[
+            "crash_class_hex",
             "observed_quanta",
             "at_virtual_time",
             "at_icount",
@@ -264,6 +286,29 @@ pub(crate) fn reproduction_findings_ledger_bytes(
                 lines.push(format!(
                     "{prefix}.node_hex={}",
                     optional_hex_string_label(timeout.node.as_ref().map(|node| node.name.as_str()))
+                ));
+            }
+            crucible_model::FailureClusterReportFailure::GuestCrash(crash) => {
+                lines.push(format!("{prefix}.evidence=guest-crash"));
+                lines.push(format!(
+                    "{prefix}.crash_class_hex={}",
+                    ledger_hex(crash.crash_class.as_bytes())
+                ));
+                lines.push(format!(
+                    "{prefix}.observed_quanta={}",
+                    crash.observed_quanta
+                ));
+                lines.push(format!(
+                    "{prefix}.at_virtual_time={}",
+                    crash.at_virtual_time.ticks
+                ));
+                lines.push(format!(
+                    "{prefix}.at_icount={}",
+                    optional_u64_label(crash.at_icount.map(|value| value.retired))
+                ));
+                lines.push(format!(
+                    "{prefix}.node_hex={}",
+                    optional_hex_string_label(crash.node.as_ref().map(|node| node.name.as_str()))
                 ));
             }
             crucible_model::FailureClusterReportFailure::Divergence(_) => {

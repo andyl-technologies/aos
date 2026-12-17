@@ -30,11 +30,11 @@ use crucible_campaign::{
     ExplorerPolicy, FairnessPolicy, FindingKind, FindingMinimizationAttempt,
     FindingMinimizationEvidence, FindingReplaySignature, FindingSignature,
     FindingSignatureMinimizationEvidence, FindingTarget, FormalOracleLineageMismatch,
-    FormalOracleLineagePin, IntegerValue, ModelSampleEvidence, ObjectEnvelope, ObservationId,
-    ProgressiveWideningDecision, ProgressiveWideningPolicy, PuctEdgeStatistics, PuctPolicy,
-    PuctScore, ReproductionArtifactId, RetentionPolicy, ScenarioArtifactId, ScenarioDefId,
-    SelectableDeclaration, Selection, SelectionOrigin, StatisticalRational, StopCondition,
-    TraceChannel,
+    FormalOracleLineagePin, GUIDANCE_SIGNAL_FINDING_GUEST_CRASH, GuidanceWeight, IntegerValue,
+    ModelSampleEvidence, ObjectEnvelope, ObservationId, ProgressiveWideningDecision,
+    ProgressiveWideningPolicy, PuctEdgeStatistics, PuctPolicy, PuctScore, ReproductionArtifactId,
+    RetentionPolicy, ScenarioArtifactId, ScenarioDefId, SelectableDeclaration, Selection,
+    SelectionOrigin, StatisticalRational, StopCondition, TraceChannel, is_known_guidance_signal,
 };
 use crucible_store::content_store::{
     ContentId, DirectoryBlobBackend, DirectoryRefBackend, MemoryBlobBackend, MemoryRefBackend,
@@ -220,6 +220,7 @@ fn is_weakened_campaign_vector(input: &Value) -> bool {
             .and_then(Value::as_bool)
             == Some(false)
         || input.get("apply_rarity_weight").and_then(Value::as_bool) == Some(false)
+        || input.get("classify_guest_crash").and_then(Value::as_bool) == Some(false)
 }
 
 fn build_repository_fixture(
@@ -744,6 +745,154 @@ fn replay_smc(name: &str, input: &Value, expected: &Value) -> TestResult {
     Ok(())
 }
 
+fn replay_crash_hang(name: &str, input: &Value, expected: &Value) -> TestResult {
+    let submode = input
+        .get("submode")
+        .and_then(Value::as_str)
+        .unwrap_or("classify");
+    match submode {
+        "classify" => {
+            let stop_kind = input["stop_kind"].as_str().ok_or("stop_kind")?;
+            let classified = match stop_kind {
+                "terminal_success" => None,
+                "property_violation" => Some(FindingKind::PropertyViolation),
+                "timeout" => Some(FindingKind::Timeout),
+                "guest_crash" => Some(FindingKind::GuestCrash),
+                other => return Err(format!("unknown stop_kind `{other}`").into()),
+            };
+            let expected_kind = expected["finding_kind"].as_str();
+            let actual_kind_name = classified.map(|kind| match kind {
+                FindingKind::PropertyViolation => "property_violation",
+                FindingKind::Divergence => "divergence",
+                FindingKind::Timeout => "timeout",
+                FindingKind::GuestCrash => "guest_crash",
+            });
+            assert_eq!(
+                actual_kind_name, expected_kind,
+                "vector {name} finding_kind"
+            );
+
+            if let Some(kind) = classified {
+                let signal = kind.guidance_signal();
+                assert_eq!(
+                    Some(signal),
+                    expected["guidance_signal"].as_str(),
+                    "vector {name} guidance_signal"
+                );
+                assert_eq!(
+                    is_known_guidance_signal(signal),
+                    expected["guidance_admitted"]
+                        .as_bool()
+                        .ok_or("guidance_admitted")?,
+                    "vector {name} guidance_admitted"
+                );
+
+                // Verify `FindingKind::GuestCrash` wire tag (3) via `FindingReplaySignature`
+                // and `CampaignPolicy` guidance admission.
+                if kind == FindingKind::GuestCrash {
+                    assert_eq!(signal, GUIDANCE_SIGNAL_FINDING_GUEST_CRASH);
+                    assert_eq!(expected["wire_tag"].as_u64(), Some(3));
+                    let crash_class = input
+                        .get("crash_class")
+                        .and_then(Value::as_str)
+                        .unwrap_or("kernel-panic");
+                    let fingerprint = CampaignHash::from_bytes([0x5a; 32]);
+                    let sig = FindingSignature::new(
+                        FindingKind::GuestCrash,
+                        fingerprint,
+                        None,
+                        crash_class.to_owned(),
+                        None,
+                        BTreeSet::new(),
+                    )?;
+                    let replay = FindingReplaySignature::from_observed(&sig);
+                    let mut expected_bytes = Vec::new();
+                    expected_bytes.extend_from_slice(&1_u32.to_be_bytes());
+                    expected_bytes.push(3_u8);
+                    expected_bytes.extend_from_slice(&fingerprint.as_bytes());
+                    expected_bytes.push(0_u8); // property = None
+                    push_len_prefixed_str(&mut expected_bytes, crash_class);
+                    expected_bytes.push(0_u8); // target_kind = None
+                    assert_eq!(
+                        replay.cluster_key(),
+                        CampaignHash::derive(
+                            "crucible.campaign.finding-replay-signature.v1",
+                            &expected_bytes
+                        ),
+                        "vector {name} wire tag 3 replay cluster_key"
+                    );
+
+                    let weight_micros = input
+                        .get("guest_crash_weight_micros")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(5_000_000);
+                    let weight = GuidanceWeight::new(signal, weight_micros)?;
+                    assert_eq!(
+                        weight.weight_micros(),
+                        expected["reward_micros"].as_u64().ok_or("reward_micros")?,
+                        "vector {name} reward_micros"
+                    );
+                }
+            }
+            Ok(())
+        }
+        "hang" => {
+            let idle_threshold = input
+                .get("idle_deadlock_virtual_ps")
+                .and_then(Value::as_u64);
+            let livelock_quanta = input
+                .get("livelock_zero_novelty_quanta")
+                .and_then(Value::as_u64);
+            let livelock_max_tbs = input
+                .get("livelock_max_distinct_tbs")
+                .and_then(Value::as_u64);
+            let virtual_time_ps = input["virtual_time_ps"].as_u64().ok_or("virtual_time_ps")?;
+            let idle_start_ps = input.get("idle_start_virtual_ps").and_then(Value::as_u64);
+            let all_nodes_idle = input["all_nodes_idle"].as_bool().ok_or("all_nodes_idle")?;
+            let zero_novelty_quanta = input["zero_novelty_quanta"]
+                .as_u64()
+                .ok_or("zero_novelty_quanta")?;
+            let distinct_tbs = input["distinct_tbs"].as_u64().ok_or("distinct_tbs")?;
+
+            let detected = match (idle_threshold, idle_start_ps) {
+                (Some(threshold), Some(start))
+                    if all_nodes_idle
+                        && threshold > 0
+                        && virtual_time_ps.saturating_sub(start) >= threshold =>
+                {
+                    Some("hang-idle-deadlock")
+                }
+                _ => match (livelock_quanta, livelock_max_tbs) {
+                    (Some(q), Some(m))
+                        if q > 0 && zero_novelty_quanta >= q && distinct_tbs <= m =>
+                    {
+                        Some("hang-livelock-spin")
+                    }
+                    _ => None,
+                },
+            };
+            assert_eq!(
+                detected,
+                expected["hang_kind"].as_str(),
+                "vector {name} hang_kind"
+            );
+            let expected_finding = expected["finding_kind"].as_str();
+            let actual_finding = detected.map(|_| "guest_crash");
+            assert_eq!(
+                actual_finding, expected_finding,
+                "vector {name} finding_kind"
+            );
+            assert_eq!(
+                expected["wall_clock_independent"].as_bool(),
+                Some(true),
+                "vector {name} wall_clock_independent"
+            );
+            Ok(())
+        }
+        other => Err(format!("unknown crash_hang submode `{other}`").into()),
+    }
+}
+
 #[test]
 fn campaign_vectors_match_rust_facts_budget_widening_puct_and_smc() -> TestResult {
     let vectors = load_vectors("campaign.json")?;
@@ -769,13 +918,14 @@ fn campaign_vectors_match_rust_facts_budget_widening_puct_and_smc() -> TestResul
             "widening" => replay_widening(name, input, expected)?,
             "puct" => replay_puct(name, input, expected)?,
             "smc" => replay_smc(name, input, expected)?,
+            "crash_hang" => replay_crash_hang(name, input, expected)?,
             other => return Err(format!("unknown campaign vector mode `{other}`").into()),
         }
         replayed += 1;
     }
 
-    assert_eq!(replayed, 8);
-    assert_eq!(skipped_counterexamples, 4);
+    assert_eq!(replayed, 12);
+    assert_eq!(skipped_counterexamples, 5);
     assert_eq!(replayed + skipped_counterexamples, vectors.len());
     Ok(())
 }
@@ -1049,9 +1199,12 @@ fn parse_selection_origin(spec: &Value) -> Result<SelectionOrigin, Box<dyn Error
 fn parse_finding_signature(spec: &Value) -> Result<FindingSignature, Box<dyn Error>> {
     let kind_str = spec["kind"].as_str().ok_or("missing signature.kind")?;
     let kind = match kind_str {
-        "property_violation" | "PropertyViolation" => FindingKind::PropertyViolation,
+        "property_violation" | "property-violation" | "PropertyViolation" => {
+            FindingKind::PropertyViolation
+        }
         "divergence" | "Divergence" => FindingKind::Divergence,
         "timeout" | "Timeout" => FindingKind::Timeout,
+        "guest_crash" | "guest-crash" | "GuestCrash" => FindingKind::GuestCrash,
         other => return Err(format!("unknown FindingKind `{other}`").into()),
     };
     let fingerprint = CampaignHash::parse(

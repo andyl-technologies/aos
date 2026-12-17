@@ -70,6 +70,7 @@ impl CampaignRepository {
             crate::FindingKind::PropertyViolation,
             crate::FindingKind::Divergence,
             crate::FindingKind::Timeout,
+            crate::FindingKind::GuestCrash,
         ]
         .into_iter()
         .filter_map(|kind| {
@@ -137,6 +138,7 @@ impl CampaignRepository {
             crate::FindingKind::PropertyViolation,
             crate::FindingKind::Divergence,
             crate::FindingKind::Timeout,
+            crate::FindingKind::GuestCrash,
         ]
         .into_iter()
         .filter_map(|kind| {

@@ -235,6 +235,7 @@ fn validate_finding_triage_replays(
             FailureKind::PropertyViolation => FindingKind::PropertyViolation,
             FailureKind::Divergence => FindingKind::Divergence,
             FailureKind::Timeout => FindingKind::Timeout,
+            FailureKind::GuestCrash => FindingKind::GuestCrash,
         };
         let native_property = native_signature
             .property

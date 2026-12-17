@@ -523,3 +523,313 @@ fn terminal_only_never_reached_failure_is_not_an_observation_match() {
         &StopOutcome::AssertionFailure(assertion.name)
     );
 }
+
+fn console_entry_for_test(
+    sequence: u64,
+    ticks: u64,
+    node_name: &str,
+    bytes: &[u8],
+) -> SchedulerEventLogEntry {
+    let node = NodeId {
+        name: String::from(node_name),
+    };
+    let time = crucible_engine::EventLogTime {
+        virtual_time: VirtualTime { ticks },
+        stamp: crucible_engine::EventLogTickStamp {
+            node: Some(node.clone()),
+            tick: crucible_engine::SimInstant { ticks },
+            retired: None,
+        },
+    };
+    crucible_engine::test_support::scheduler_event_log_entry_with_material_for_test(
+        sequence,
+        time,
+        crucible_engine::EventSource::Node { node: node.clone() },
+        crucible_engine::EventLevel::Info,
+        crucible_engine::SchedulerEventLogClass::Observational,
+        crucible_engine::EventPayload::new("console_output", BTreeMap::new()),
+        SchedulerEventLogPayload::Observable(ObservableEventPayload::ConsoleOutput {
+            node,
+            bytes: bytes.to_vec(),
+        }),
+    )
+}
+
+fn coverage_block_entry_for_test(
+    sequence: u64,
+    ticks: u64,
+    node_name: &str,
+    guest_pc: u64,
+) -> SchedulerEventLogEntry {
+    let node = NodeId {
+        name: String::from(node_name),
+    };
+    let time = crucible_engine::EventLogTime {
+        virtual_time: VirtualTime { ticks },
+        stamp: crucible_engine::EventLogTickStamp {
+            node: Some(node.clone()),
+            tick: crucible_engine::SimInstant { ticks },
+            retired: Some(crucible_engine::Icount {
+                retired: sequence + 1,
+            }),
+        },
+    };
+    crucible_engine::test_support::scheduler_event_log_entry_with_material_for_test(
+        sequence,
+        time,
+        crucible_engine::EventSource::Node { node: node.clone() },
+        crucible_engine::EventLevel::Info,
+        crucible_engine::SchedulerEventLogClass::Observational,
+        crucible_engine::EventPayload::new("coverage", BTreeMap::new()),
+        SchedulerEventLogPayload::Observable(ObservableEventPayload::CoverageBlock {
+            execution_icount: crucible_engine::Icount {
+                retired: sequence + 1,
+            },
+            node,
+            guest_pc,
+            block_len: 16,
+        }),
+    )
+}
+
+#[test]
+fn console_crash_detector_stops_attempt_and_produces_authenticated_guest_crash_finding() {
+    let input = input_with_assertions(StopCondition::ExecutionQuanta(5), []);
+    let configuration = starting_configuration(&input);
+    let mut log = EventLog::new();
+    let q1 = log
+        .append_entries(vec![console_entry_for_test(
+            0,
+            100,
+            "node-a",
+            b"[  0.42] Kernel panic - ",
+        )])
+        .expect("q1 console chunk");
+    let q2 = log
+        .append_entries(vec![console_entry_for_test(
+            1,
+            200,
+            "node-a",
+            b"not syncing: Attempted to kill init!\n",
+        )])
+        .expect("q2 console chunk");
+    let mut owner = FakeLifecycle {
+        outcomes: VecDeque::from([
+            Ok(outcome(
+                configuration.clone(),
+                q1.entries.clone(),
+                q1.offset,
+                100,
+            )),
+            Ok(outcome(
+                configuration.clone(),
+                q2.entries.clone(),
+                q2.offset,
+                200,
+            )),
+        ]),
+        terminal: None,
+        initial_quanta: 0,
+        drives: 0,
+    };
+    let mut lifecycle = QemuFreshAttemptLifecycle::new(&mut owner);
+    let mut driver = QemuFreshModeledDriver::new();
+
+    let pending = expect_observation(
+        driver
+            .drive(
+                &mut lifecycle,
+                &input,
+                &context(),
+                QemuFreshStartMaterialization::genesis(),
+            )
+            .expect("split console kernel panic must stop attempt"),
+    );
+    assert!(matches!(
+        &pending.stop,
+        ModeledStop::GuestCrash(class) if class == crucible_engine::CRASH_CLASS_KERNEL_PANIC
+    ));
+    assert_eq!(owner.drives, 2);
+
+    let candidate =
+        prepared_semantic_observation(driver.seal(pending, Vec::new()).expect("seal guest crash"));
+    assert_eq!(
+        candidate.observation().stop(),
+        &StopOutcome::GuestCrash(String::from(crucible_engine::CRASH_CLASS_KERNEL_PANIC))
+    );
+
+    let signature =
+        crate::automatic_finding_runner::automatic_finding_signature(&input, &candidate)
+            .expect("automatic finding signature")
+            .expect("GuestCrash must produce an authenticated FindingSignature");
+    assert_eq!(signature.kind(), crucible_campaign::FindingKind::GuestCrash);
+    assert_eq!(
+        signature.failure_class(),
+        crucible_engine::CRASH_CLASS_KERNEL_PANIC
+    );
+    assert!(signature.property().is_none());
+
+    // Suppressing kernel-panic allows mock console tests to proceed to their normal stop.
+    let mut suppressed_owner = FakeLifecycle {
+        outcomes: VecDeque::from([
+            Ok(outcome(configuration.clone(), q1.entries, q1.offset, 100)),
+            Ok(outcome(configuration, q2.entries, q2.offset, 200)),
+        ]),
+        terminal: Some(QuantumTerminalVerdict::Passed),
+        initial_quanta: 0,
+        drives: 0,
+    };
+    let mut suppressed_lifecycle = QemuFreshAttemptLifecycle::new(&mut suppressed_owner);
+    let suppressed_ctx = context().with_console_crash_detector(
+        crucible_engine::KernelConsoleCrashDetectorConfig::default()
+            .suppress_class(crucible_engine::CRASH_CLASS_KERNEL_PANIC),
+    );
+    let suppressed_pending = expect_observation(
+        driver
+            .drive(
+                &mut suppressed_lifecycle,
+                &input,
+                &suppressed_ctx,
+                QemuFreshStartMaterialization::genesis(),
+            )
+            .expect("suppressed crash class must not fire"),
+    );
+    assert!(matches!(
+        suppressed_pending.stop,
+        ModeledStop::TerminalPassed
+    ));
+}
+
+#[test]
+fn virtual_time_hang_detector_idle_deadlock_and_livelock_stop_with_guest_crash() {
+    let input = input_with_assertions(StopCondition::ExecutionQuanta(10), []);
+    let configuration = starting_configuration(&input);
+
+    // 1. All-vCPU idle deadlock over Δ_virtual_ps >= 1000.
+    let mut idle_q1 = outcome(
+        configuration.clone(),
+        Vec::new(),
+        EventLogOffset::default(),
+        500,
+    );
+    idle_q1.scheduler_quiescence = Some(SchedulerQuiescence::default());
+    let mut idle_q2 = outcome(
+        configuration.clone(),
+        Vec::new(),
+        EventLogOffset::default(),
+        1_500,
+    );
+    idle_q2.scheduler_quiescence = Some(SchedulerQuiescence::default());
+    let mut idle_owner = FakeLifecycle {
+        outcomes: VecDeque::from([Ok(idle_q1), Ok(idle_q2)]),
+        terminal: None,
+        initial_quanta: 0,
+        drives: 0,
+    };
+    let mut idle_lifecycle = QemuFreshAttemptLifecycle::new(&mut idle_owner);
+    let idle_ctx = context().with_hang_detector(
+        crucible_engine::VirtualTimeHangDetectorConfig::default()
+            .with_idle_deadlock_virtual_ps(1_000),
+    );
+    let mut driver = QemuFreshModeledDriver::new();
+    let idle_pending = expect_observation(
+        driver
+            .drive(
+                &mut idle_lifecycle,
+                &input,
+                &idle_ctx,
+                QemuFreshStartMaterialization::genesis(),
+            )
+            .expect("idle deadlock stop"),
+    );
+    assert!(matches!(
+        &idle_pending.stop,
+        ModeledStop::GuestCrash(class) if class == crucible_engine::HANG_CLASS_IDLE_DEADLOCK
+    ));
+    let idle_candidate = prepared_semantic_observation(
+        driver
+            .seal(idle_pending, Vec::new())
+            .expect("seal idle deadlock"),
+    );
+    let idle_sig =
+        crate::automatic_finding_runner::automatic_finding_signature(&input, &idle_candidate)
+            .expect("idle deadlock finding signature")
+            .expect("idle deadlock must produce FindingKind::GuestCrash");
+    assert_eq!(idle_sig.kind(), crucible_campaign::FindingKind::GuestCrash);
+    assert_eq!(
+        idle_sig.failure_class(),
+        crucible_engine::HANG_CLASS_IDLE_DEADLOCK
+    );
+
+    // 2. Tight-spin livelock: Q=2 consecutive zero-novelty quanta with <= M=1 distinct TB PCs.
+    let mut log = EventLog::new();
+    let spin_q1 = log
+        .append_entries(vec![coverage_block_entry_for_test(
+            0, 100, "node-a", 0x4000,
+        )])
+        .expect("q1 discovery");
+    let spin_q2 = log
+        .append_entries(vec![coverage_block_entry_for_test(
+            1, 200, "node-a", 0x4000,
+        )])
+        .expect("q2 spin 1");
+    let spin_q3 = log
+        .append_entries(vec![coverage_block_entry_for_test(
+            2, 300, "node-a", 0x4000,
+        )])
+        .expect("q3 spin 2");
+    let runnable = SchedulerQuiescence {
+        blockers: vec![crucible_engine::SchedulerQuiescenceBlocker::RunnableNode {
+            node: crucible_engine::SchedulerNodeId {
+                node: NodeId {
+                    name: String::from("node-a"),
+                },
+                kind: crucible_engine::SchedulingNodeKind::Vm,
+            },
+        }],
+    };
+    let mut o1 = outcome(configuration.clone(), spin_q1.entries, spin_q1.offset, 100);
+    o1.scheduler_quiescence = Some(runnable.clone());
+    let mut o2 = outcome(configuration.clone(), spin_q2.entries, spin_q2.offset, 200);
+    o2.scheduler_quiescence = Some(runnable.clone());
+    let mut o3 = outcome(configuration, spin_q3.entries, spin_q3.offset, 300);
+    o3.scheduler_quiescence = Some(runnable);
+    let mut spin_owner = FakeLifecycle {
+        outcomes: VecDeque::from([Ok(o1), Ok(o2), Ok(o3)]),
+        terminal: None,
+        initial_quanta: 0,
+        drives: 0,
+    };
+    let mut spin_lifecycle = QemuFreshAttemptLifecycle::new(&mut spin_owner);
+    let spin_ctx = context().with_hang_detector(
+        crucible_engine::VirtualTimeHangDetectorConfig::default().with_livelock_spin(2, 1),
+    );
+    let spin_pending = expect_observation(
+        driver
+            .drive(
+                &mut spin_lifecycle,
+                &input,
+                &spin_ctx,
+                QemuFreshStartMaterialization::genesis(),
+            )
+            .expect("tight-spin livelock stop"),
+    );
+    assert!(matches!(
+        &spin_pending.stop,
+        ModeledStop::GuestCrash(class) if class == crucible_engine::HANG_CLASS_LIVELOCK_SPIN
+    ));
+    let spin_candidate = prepared_semantic_observation(
+        driver
+            .seal(spin_pending, Vec::new())
+            .expect("seal livelock"),
+    );
+    let spin_sig =
+        crate::automatic_finding_runner::automatic_finding_signature(&input, &spin_candidate)
+            .expect("livelock finding signature")
+            .expect("livelock must produce FindingKind::GuestCrash");
+    assert_eq!(spin_sig.kind(), crucible_campaign::FindingKind::GuestCrash);
+    assert_eq!(
+        spin_sig.failure_class(),
+        crucible_engine::HANG_CLASS_LIVELOCK_SPIN
+    );
+}

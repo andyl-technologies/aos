@@ -438,7 +438,8 @@ impl QemuFindingCandidateBoundaryEvidence {
             .find_map(|failure| match failure {
                 FailureClusterReportFailure::Timeout(record) => Some(record),
                 FailureClusterReportFailure::Property(_)
-                | FailureClusterReportFailure::Divergence(_) => None,
+                | FailureClusterReportFailure::Divergence(_)
+                | FailureClusterReportFailure::GuestCrash(_) => None,
             })
     }
 
@@ -816,6 +817,7 @@ pub(super) enum ModeledStop {
         evidence: CrucibleObservationBoundaryEvidence,
     },
     ModeledTimeout(String),
+    GuestCrash(String),
     ReplayBoundary,
     TerminalPassed,
     TerminalFailed(Vec<String>),

@@ -25,12 +25,14 @@ use crucible_engine::model::MeasurementTerminalState;
 use crucible_engine::{
     AssertionPhase, Configuration, ContentHash, Decision, EngineError, EventLogCoverageObservation,
     EventLogOffset, FailureClusterReportDivergence, FailureClusterReportFailure,
-    FailurePropertyViolationRecord, FailureTimeoutBudgetKind, FailureTimeoutRecord,
-    FingerprintSample, HostAssertionOutcomeKind, NetworkFaultPhase, NodeId, ObservableEventPayload,
-    OfflineAssertionCheckError, OfflineAssertionChecker, QuantumOutcome, QuantumRequest,
-    QuantumTerminalVerdict, SchedulerError, SchedulerEventLogEntry, SchedulerEventLogPayload,
+    FailureGuestCrashRecord, FailurePropertyViolationRecord, FailureTimeoutBudgetKind,
+    FailureTimeoutRecord, FingerprintSample, HostAssertionOutcomeKind, KernelConsoleCrashDetector,
+    NetworkFaultPhase, NodeId, ObservableEventPayload, OfflineAssertionCheckError,
+    OfflineAssertionChecker, QuantumOutcome, QuantumRequest, QuantumTerminalVerdict,
+    SchedulerError, SchedulerEventLogEntry, SchedulerEventLogPayload,
     SchedulerOperationalFailureClass, SchedulerQuiescence, SelectionDecision, VirtualTime,
-    compare_event_log_determinism, coverage_fingerprint_from_event_log, try_step,
+    VirtualTimeHangDetector, compare_event_log_determinism, coverage_fingerprint_from_event_log,
+    try_step,
 };
 use crucible_qemu_host::{QemuNodeSelectablePendingRequest, QemuParkedCampaignMarker};
 use crucible_qemu_protocol::SelectionReply;

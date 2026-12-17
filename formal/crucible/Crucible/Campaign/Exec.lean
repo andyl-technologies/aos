@@ -1,3 +1,4 @@
+import Crucible.Campaign
 import Crucible.Codec.ContentEnvelope
 import Crucible.Codec.Jcs
 import Crucible.Core.Digest
@@ -55,6 +56,8 @@ lineage, and `Fat == Thin` differential tape equivalence verification:
 -/
 
 namespace Crucible.Campaign.Exec
+
+open Crucible.Campaign (FindingKind)
 
 open Crucible.Codec.ContentEnvelope
   (ContentChild ContentEnvelope ContentId EnvelopeError cmpBytes)
@@ -677,30 +680,6 @@ end Selection
 
 /-! ## `FindingSignature`, `FindingReplaySignature`, and `FindingCandidate` -/
 
-/-- Closed failure class (`FindingKind` in `finding.rs`). -/
-inductive FindingKind where
-  | propertyViolation
-  | divergence
-  | timeout
-  deriving DecidableEq, Repr, BEq
-
-namespace FindingKind
-
-/-- Exact `u8` tag (`0 = PropertyViolation`, `1 = Divergence`, `2 = Timeout`). -/
-def tag : FindingKind → UInt8
-  | .propertyViolation => 0
-  | .divergence => 1
-  | .timeout => 2
-
-/-- Parses canonical `snake_case` finding kind. -/
-def fromStr? : String → Option FindingKind
-  | "property_violation" | "PropertyViolation" => some .propertyViolation
-  | "divergence" | "Divergence" => some .divergence
-  | "timeout" | "Timeout" => some .timeout
-  | _ => none
-
-end FindingKind
-
 /-- Optional modeled target (`FindingTarget` in `finding.rs`). -/
 inductive FindingTarget where
   | configuration (id : ContentId)
@@ -1067,6 +1046,13 @@ theorem replaySignature_clusterKey_size (sig : FindingReplaySignature) :
 theorem replaySignature_deterministic (s1 s2 : FindingReplaySignature) (h : s1 = s2) :
     s1.clusterKey = s2.clusterKey := by
   subst h; rfl
+
+/-- `FindingSignature` for `FindingKind.guestCrash` encodes leading wire tag `3`. -/
+theorem findingSignature_guestCrash_tag_three (sig : FindingSignature)
+    (hk : sig.kind = .guestCrash) :
+    sig.kind.tag = 3 ∧ FindingKind.ofTag? sig.kind.tag = some .guestCrash := by
+  rw [hk]
+  exact ⟨rfl, rfl⟩
 
 /-- Hot-fork continuation verification fails closed whenever
 `child.parentStateRootV0 ≠ some parent.checkpointStateRootV0`. -/

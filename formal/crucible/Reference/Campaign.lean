@@ -10,8 +10,9 @@ Provides:
 * Vector command `"campaign"` covering `Crucible.Campaign` via `"mode"`:
   `"machine"` (19 `CampaignFact` idempotent CAS, `CampaignMode::Strict`
   `planning_view()` fleet equivalence, atomic `CampaignBudgetLedger`),
-  `"widening"` (`ProgressiveWideningDecision`), `"puct"` (`PuctScore`), and
-  `"smc"` (`StatisticalRational`).
+  `"widening"` (`ProgressiveWideningDecision`), `"puct"` (`PuctScore`),
+  `"smc"` (`StatisticalRational`), and `"crash_hang"` (`FindingKind.guestCrash`
+  classification, policy guidance admission, and virtual-time hang/livelock detection).
 * Live stateful `OracleModel` (`"campaign"`, required channel `campaign`)
   accepting abstract `"op"` commands and live `FormalTraceEvent` records:
   - `"kind": "campaign_fact_committed"` `{ campaign_id, fact_kind, sequence, budget_spent, budget_limit }`
@@ -240,6 +241,69 @@ def run (input : Json) : Except String Json := do
            ("product", rJson prod)]
       else .error "b_den must be > 0"
     else .error "a_den must be > 0"
+  | "crash_hang" =>
+    let submode := fieldOr String input "submode" "classify"
+    match submode with
+    | "classify" =>
+      let stopKindStr ← field String input "stop_kind"
+      let stop : Crucible.Campaign.StopOutcomeKind ← match stopKindStr with
+        | "terminal_success" => .ok .terminalSuccess
+        | "property_violation" => .ok (.propertyViolation (fieldOr String input "property" "prop"))
+        | "timeout" => .ok .timeout
+        | "guest_crash" => .ok (.guestCrash (fieldOr String input "crash_class" "kernel-panic"))
+        | other => .error s!"unknown stop_kind '{other}'"
+      let rules : Crucible.Campaign.ClassificationRules :=
+        { classifyGuestCrash := fieldOr Bool input "classify_guest_crash" true }
+      let guestCrashWeight := fieldOr Nat input "guest_crash_weight_micros" 5000000
+      let weightLookup : String → Nat := fun sig =>
+        if sig == "finding.guest-crash" then guestCrashWeight
+        else if sig == "finding.property-violation" then 5000000
+        else if sig == "finding.divergence" then 5000000
+        else if sig == "finding.timeout" then 1000000
+        else 0
+      let classified := Crucible.Campaign.classifyStopOutcomeWith rules stop
+      let reward := Crucible.Campaign.findingRewardWith rules weightLookup stop
+      let roundtripOk := match classified with
+        | none => true
+        | some k => Crucible.Campaign.FindingKind.ofTag? k.tag == some k
+      let guidanceAdmitted := match classified with
+        | none => false
+        | some k => Crucible.Campaign.isKnownGuidanceSignal k.guidanceSignal
+      return Json.mkObj
+        [("mode", Json.str "crash_hang"),
+         ("submode", Json.str "classify"),
+         ("finding_kind_count", Json.num Crucible.Campaign.FindingKind.all.length),
+         ("finding_kind", optJson (fun k => Json.str k.name) classified),
+         ("wire_tag", optJson (fun k => Json.num k.tag.toNat) classified),
+         ("roundtrip_ok", Json.bool roundtripOk),
+         ("guidance_signal", optJson (fun k => Json.str k.guidanceSignal) classified),
+         ("guidance_admitted", Json.bool guidanceAdmitted),
+         ("reward_micros", Json.num reward)]
+    | "hang" =>
+      let cfg : Crucible.Campaign.HangDetectorConfig :=
+        { idleDeadlockVirtualPs := fieldOpt Nat input "idle_deadlock_virtual_ps"
+          livelockZeroNoveltyQuanta := fieldOpt Nat input "livelock_zero_novelty_quanta"
+          livelockMaxDistinctTbs := fieldOpt Nat input "livelock_max_distinct_tbs" }
+      let obsBase : Crucible.Campaign.HangDetectorObservation :=
+        { virtualTimePs := nat input "virtual_time_ps"
+          idleStartVirtualPs := fieldOpt Nat input "idle_start_virtual_ps"
+          allNodesIdle := flag input "all_nodes_idle"
+          zeroNoveltyQuanta := nat input "zero_novelty_quanta"
+          distinctTbs := nat input "distinct_tbs"
+          hostWallClockNs := fieldOr Nat input "host_wall_clock_ns_a" 0 }
+      let obsB : Crucible.Campaign.HangDetectorObservation :=
+        { obsBase with hostWallClockNs := fieldOr Nat input "host_wall_clock_ns_b" 999999999 }
+      let resA := Crucible.Campaign.detectHang cfg obsBase
+      let resB := Crucible.Campaign.detectHang cfg obsB
+      let findingKind := resA.bind fun h =>
+        Crucible.Campaign.classifyStopOutcome (Crucible.Campaign.hangStopOutcome h)
+      return Json.mkObj
+        [("mode", Json.str "crash_hang"),
+         ("submode", Json.str "hang"),
+         ("hang_kind", optJson (fun h => Json.str h.failureClass) resA),
+         ("finding_kind", optJson (fun k => Json.str k.name) findingKind),
+         ("wall_clock_independent", Json.bool (resA == resB))]
+    | other => .error s!"unknown crash_hang submode '{other}'"
   | other => .error s!"unknown campaign vector mode '{other}'"
 
 /-- Vector commands exported by `Reference.Campaign`. -/

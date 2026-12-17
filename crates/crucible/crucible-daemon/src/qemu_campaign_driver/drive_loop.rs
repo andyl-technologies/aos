@@ -84,6 +84,13 @@ fn drive_modeled_attempt_inner(
     );
     let mut parallel_boot =
         EnvoyParallelBoot::arm(input, replay_target.is_none(), &event_log, lifecycle);
+    let mut console_crash_detector =
+        KernelConsoleCrashDetector::new(context.console_crash_detector());
+    let mut hang_detector = VirtualTimeHangDetector::new(context.hang_detector());
+    if replay_target.is_none() {
+        let _ = console_crash_detector.observe_quantum_entries(&event_log);
+        hang_detector.seed_from_entries(&event_log);
+    }
     let mut terminal_at = frontier;
     let mut discoveries = RetainedChoiceDiscoveries::from_replayed(replayed_discoveries)
         .map_err(AttemptWorkerFailure::Terminal)?;
@@ -397,6 +404,25 @@ fn drive_modeled_attempt_inner(
         );
 
         check_cancellation(context)?;
+        let mut guest_crash_stop = if replay_target.is_none() {
+            console_crash_detector
+                .observe_quantum_entries(&outcome.event_log_entries)
+                .map(|detection| ModeledStop::GuestCrash(detection.crash_class))
+                .or_else(|| {
+                    hang_detector
+                        .observe_quantum(
+                            outcome.frontier,
+                            completed_quanta,
+                            outcome.scheduler_quiescence.as_ref(),
+                            &outcome.event_log_entries,
+                        )
+                        .map(|detection| {
+                            ModeledStop::GuestCrash(String::from(detection.crash_class))
+                        })
+                })
+        } else {
+            None
+        };
         if let Some(choice) = lifecycle.live_network_preselection() {
             let fallback_reached = matches!(
                 input.attempt().stop().primary(),
@@ -404,6 +430,7 @@ fn drive_modeled_attempt_inner(
                     if completed_quanta >= *execution_quanta
             );
             let higher_priority_stop = lifecycle.terminal_verdict_for_stop().is_some()
+                || guest_crash_stop.is_some()
                 || policy_timeout_at(input.attempt().stop(), outcome.frontier, completed_quanta)
                     .is_some()
                 || fallback_reached;
@@ -440,6 +467,11 @@ fn drive_modeled_attempt_inner(
                     ));
                 }
                 completed_quanta = next_completed_quanta;
+                if replay_target.is_none() && guest_crash_stop.is_none() {
+                    guest_crash_stop = console_crash_detector
+                        .observe_quantum_entries(&outcome.event_log_entries)
+                        .map(|detection| ModeledStop::GuestCrash(detection.crash_class));
+                }
             } else {
                 if outcome.configuration != choice.parent
                     || !outcome.discovered_choices.contains(&choice.discovery)
@@ -511,11 +543,11 @@ fn drive_modeled_attempt_inner(
                 },
             );
         }
-        let policy_stop = terminal_stop
-            .is_none()
+        let policy_stop = (terminal_stop.is_none() && guest_crash_stop.is_none())
             .then(|| policy_timeout_at(input.attempt().stop(), outcome.frontier, completed_quanta))
             .flatten();
         let observation_stop = if terminal_stop.is_none()
+            && guest_crash_stop.is_none()
             && policy_stop.is_none()
             && matches!(
                 input.attempt().stop().primary(),
@@ -535,7 +567,11 @@ fn drive_modeled_attempt_inner(
         } else {
             None
         };
-        if terminal_stop.is_none() && policy_stop.is_none() && observation_stop.is_none() {
+        if terminal_stop.is_none()
+            && guest_crash_stop.is_none()
+            && policy_stop.is_none()
+            && observation_stop.is_none()
+        {
             if let Some(selectable) = pending_default_network_fault {
                 let entries = resolve_default_network_fault_choice(
                     lifecycle,
@@ -557,6 +593,8 @@ fn drive_modeled_attempt_inner(
         }
         let mut stop = if let Some(stop) = terminal_stop {
             Some(stop)
+        } else if guest_crash_stop.is_some() {
+            guest_crash_stop
         } else if policy_stop.is_some() {
             policy_stop
         } else if observation_stop.is_some() {
