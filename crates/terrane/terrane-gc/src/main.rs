@@ -3,127 +3,31 @@
 //!
 //! Supports local POSIX filesystem stores (`--fs-root`), S3-compatible object
 //! stores (`--s3-bucket`), and Google Cloud Storage buckets (`--gs-bucket` via
-//! [`S3Config::for_gcs`]), running the startup conditional-write probe before
-//! executing single-cycle (`--once`) or periodic collection loops with
-//! structured stderr logging, per-process lease holder uniqueness, graceful
+//! native keyless [`GcsJsonStore`] or HMAC [`S3Config::for_gcs`]), running the
+//! startup conditional-write probe before executing single-cycle (`--once`) or
+//! periodic collection loops with structured tracing, per-process lease holder
+//! uniqueness, systemd `sd_notify` readiness signaling, graceful
 //! `SIGTERM`/`SIGINT` shutdown, and backoff retry on transient errors.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
-use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
+use terrane_config::daemon_rt::{init_tracing, sd_notify, shutdown_signal};
 use terrane_config::parse_config_toml;
 use terrane_core::ident::{hex_decode, hex_encode};
 use terrane_gc::{ActiveLease, CatalogTiming, Collector, GcConfig, GcError};
 use terrane_store::{
-    Clock, FsStore, NonceSource, OpenMode, OsNonceSource, S3Config, S3Store, SystemClock,
-    TypedStore, parse_gs_url,
+    FsStore, GcsJsonConfig, GcsJsonStore, NonceSource, ObjectStore, OpenMode, OsNonceSource,
+    S3Config, S3Credentials, S3Store, SystemClock, TypedStore, parse_gs_url,
 };
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Metadata, Subscriber};
-
-/// Minimal zero-dependency structured stderr [`tracing::Subscriber`].
-struct StderrSubscriber {
-    next_span_id: AtomicU64,
-    clock: SystemClock,
-}
-
-impl StderrSubscriber {
-    fn install() {
-        let subscriber = Self {
-            next_span_id: AtomicU64::new(1),
-            clock: SystemClock::new(),
-        };
-        let _ = tracing::subscriber::set_global_default(subscriber);
-    }
-}
-
-struct FieldBuffer {
-    message: Option<String>,
-    fields: String,
-}
-
-impl FieldBuffer {
-    fn new() -> Self {
-        Self {
-            message: None,
-            fields: String::new(),
-        }
-    }
-}
-
-impl Visit for FieldBuffer {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
-        } else {
-            let _ = write!(self.fields, " {}={value:?}", field.name());
-        }
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = Some(value.to_owned());
-        } else {
-            let _ = write!(self.fields, " {}={value:?}", field.name());
-        }
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        let _ = write!(self.fields, " {}={value}", field.name());
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        let _ = write!(self.fields, " {}={value}", field.name());
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        let _ = write!(self.fields, " {}={value}", field.name());
-    }
-}
-
-impl Subscriber for StderrSubscriber {
-    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _span: &Attributes<'_>) -> Id {
-        let id = self.next_span_id.fetch_add(1, Ordering::Relaxed).max(1);
-        Id::from_u64(id)
-    }
-
-    fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-    fn event(&self, event: &Event<'_>) {
-        let meta = event.metadata();
-        let mut buf = FieldBuffer::new();
-        event.record(&mut buf);
-        let ts = self.clock.realtime_secs();
-        let msg = buf.message.as_deref().unwrap_or("");
-        eprintln!(
-            "ts={ts} level={} target={} msg={msg:?}{}",
-            meta.level(),
-            meta.target(),
-            buf.fields
-        );
-    }
-
-    fn enter(&self, _span: &Id) {}
-
-    fn exit(&self, _span: &Id) {}
-}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -167,7 +71,7 @@ struct Cli {
     #[arg(long, default_value = "")]
     gs_prefix: String,
 
-    /// Optional custom GCS XML API endpoint URL (falls back to `GCS_ENDPOINT_URL`, then `https://storage.googleapis.com`).
+    /// Optional custom GCS API endpoint URL (falls back to `GCS_JSON_ENDPOINT` / `GCS_ENDPOINT_URL`).
     #[arg(long)]
     gs_endpoint: Option<String>,
 
@@ -216,33 +120,6 @@ fn is_transient_daemon_error(err: &GcError) -> bool {
     )
 }
 
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let ctrl_c = tokio::signal::ctrl_c();
-        tokio::pin!(ctrl_c);
-
-        match sigterm.as_mut() {
-            Some(term) => {
-                tokio::select! {
-                    _ = &mut ctrl_c => {}
-                    _ = term.recv() => {}
-                }
-            }
-            None => {
-                let _ = ctrl_c.await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
 fn log_report(report: &terrane_gc::GcReport) {
     tracing::info!(
         lease_epoch = report.lease_epoch,
@@ -268,7 +145,7 @@ fn log_report(report: &terrane_gc::GcReport) {
     );
 }
 
-async fn run_loop<B: terrane_store::ObjectStore>(
+async fn run_loop<B: ObjectStore>(
     collector: Collector<B>,
     once: bool,
     interval_secs: u64,
@@ -279,7 +156,8 @@ async fn run_loop<B: terrane_store::ObjectStore>(
         return Ok(());
     }
 
-    let shutdown = wait_for_shutdown_signal();
+    let _ = sd_notify("READY=1");
+    let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
     let mut held_lease: Option<ActiveLease> = None;
@@ -291,6 +169,7 @@ async fn run_loop<B: terrane_store::ObjectStore>(
             biased;
             () = &mut shutdown => {
                 tracing::info!("received shutdown signal; exiting Terrane GC daemon");
+                let _ = sd_notify("STOPPING=1");
                 return Ok(());
             }
             res = collector.run_cycle_with_lease(&mut held_lease) => res,
@@ -321,6 +200,7 @@ async fn run_loop<B: terrane_store::ObjectStore>(
             biased;
             () = &mut shutdown => {
                 tracing::info!("received shutdown signal during sleep; exiting Terrane GC daemon");
+                let _ = sd_notify("STOPPING=1");
                 return Ok(());
             }
             () = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
@@ -336,6 +216,16 @@ fn non_empty_trimmed(val: Option<String>) -> Option<String> {
         } else {
             Some(trimmed.to_owned())
         }
+    })
+}
+
+fn gcs_hmac_credentials_from_env() -> Option<S3Credentials> {
+    let access_key_id = non_empty_trimmed(std::env::var("GCS_ACCESS_KEY_ID").ok())?;
+    let secret_access_key = non_empty_trimmed(std::env::var("GCS_SECRET_ACCESS_KEY").ok())?;
+    Some(S3Credentials {
+        access_key_id,
+        secret_access_key,
+        session_token: non_empty_trimmed(std::env::var("GCS_SESSION_TOKEN").ok()),
     })
 }
 
@@ -533,6 +423,32 @@ fn resolve_gc_args(cli: &Cli) -> Result<ResolvedGcArgs, String> {
     })
 }
 
+async fn open_gcs_backend(
+    bucket: String,
+    prefix: String,
+    cli_endpoint: Option<String>,
+) -> Result<Arc<dyn ObjectStore>, String> {
+    if let Some(hmac_creds) = gcs_hmac_credentials_from_env() {
+        let endpoint_url = non_empty_trimmed(cli_endpoint)
+            .or_else(|| non_empty_trimmed(std::env::var("GCS_ENDPOINT_URL").ok()))
+            .or_else(|| non_empty_trimmed(std::env::var("AWS_ENDPOINT_URL").ok()));
+        let mut gcs_cfg =
+            S3Config::for_gcs(bucket, prefix, endpoint_url, None).map_err(|err| err.to_string())?;
+        gcs_cfg.credentials = Some(hmac_creds);
+        Ok(Arc::new(S3Store::from_config(gcs_cfg).await))
+    } else {
+        let mut gcs_cfg = GcsJsonConfig::new(bucket, prefix);
+        if let Some(ep) = non_empty_trimmed(cli_endpoint)
+            .or_else(|| non_empty_trimmed(std::env::var("GCS_JSON_ENDPOINT").ok()))
+            .or_else(|| non_empty_trimmed(std::env::var("GCS_ENDPOINT_URL").ok()))
+        {
+            gcs_cfg = gcs_cfg.with_endpoint(ep);
+        }
+        let store = GcsJsonStore::with_default_auth(gcs_cfg).map_err(|err| err.to_string())?;
+        Ok(Arc::new(store))
+    }
+}
+
 async fn execute(cli: Cli) -> Result<(), String> {
     let resolved = resolve_gc_args(&cli)?;
     let clock = Arc::new(SystemClock::new());
@@ -591,13 +507,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
             .map_err(|err| err.to_string())
     } else if let Some(gs_bucket) = resolved.gs_bucket {
         let (bucket, prefix) = resolve_gs_target(&gs_bucket, &resolved.gs_prefix)?;
-        let endpoint_url = cli
-            .gs_endpoint
-            .or_else(|| std::env::var("GCS_ENDPOINT_URL").ok())
-            .filter(|val| !val.trim().is_empty());
-        let gcs_cfg =
-            S3Config::for_gcs(bucket, prefix, endpoint_url, None).map_err(|err| err.to_string())?;
-        let backend = S3Store::from_config(gcs_cfg).await;
+        let backend = open_gcs_backend(bucket, prefix, cli.gs_endpoint).await?;
         let store = TypedStore::open(backend, nonces.as_ref())
             .await
             .map_err(|err| err.to_string())?;
@@ -618,7 +528,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    StderrSubscriber::install();
+    init_tracing(tracing::Level::INFO);
     let cli = Cli::parse();
     match execute(cli).await {
         Ok(()) => ExitCode::SUCCESS,

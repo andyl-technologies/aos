@@ -27,6 +27,7 @@ COMPACT_DEPS = [
     "//crates/terrane/terrane-format:terrane_format",
     "//crates/terrane/terrane-pack:terrane_pack",
     "//crates/terrane/terrane-store:terrane_store",
+    "//crates/terrane/terrane-surfaces:terrane_surfaces",
 ] + aos_crates_deps([
     "blake3",
     "bytes",
@@ -65,7 +66,9 @@ rust_test(
     name = "terrane_compact_test",
     crate = ":terrane_compact",
     proc_macro_deps = ["@aos_crates//:async-trait"],
-    deps = aos_crates_deps([
+    deps = [
+        "//crates/terrane/terrane-gc:terrane_gc",
+    ] + aos_crates_deps([
         "tempfile",
     ]),
 )
