@@ -32,7 +32,7 @@ pub use r2::{R2SurfaceProvider, R2SurfaceWriteProvider};
 #[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
 pub(crate) use r2::{
     hybrid_delivery_head, hybrid_delivery_read, hybrid_publication_companion_pack,
-    resume_r2_multipart,
+    hybrid_r2_read_exact_snapshot, resume_r2_multipart,
 };
 pub(crate) use r2::{
     hybrid_r2_abort_multipart, hybrid_r2_complete, hybrid_r2_create_multipart, hybrid_r2_delete,
