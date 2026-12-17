@@ -2243,6 +2243,7 @@ struct VectorGatewayConfig {
     room: usize,
     objects: BTreeMap<Digest, Vec<Digest>>,
     pack_nonce: [u8; NONCE_BYTES],
+    closure_of_content_id: bool,
     codec: IdentityCodec,
 }
 
@@ -2294,6 +2295,10 @@ impl GatewayReader for VectorGatewayConfig {
 
     fn global_recalls(&self) -> RecallSet {
         self.global_recalls.clone()
+    }
+
+    fn closure_of(&self, record: &Record) -> Option<Digest> {
+        self.closure_of_content_id.then_some(record.val.content_id)
     }
 }
 
@@ -2424,6 +2429,11 @@ fn parse_gateway_config(j: &Value) -> Result<VectorGatewayConfig, ConformanceErr
         }
     }
 
+    let closure_of_content_id = cfg
+        .and_then(|c| c.get("closureOfContentId"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     Ok(VectorGatewayConfig {
         catalog_id,
         issuers,
@@ -2438,6 +2448,7 @@ fn parse_gateway_config(j: &Value) -> Result<VectorGatewayConfig, ConformanceErr
         room,
         objects,
         pack_nonce,
+        closure_of_content_id,
         codec: IdentityCodec,
     })
 }
@@ -2729,7 +2740,15 @@ fn parse_gateway_shelves(rows: &[Value]) -> Result<GatewayStore, ConformanceErro
                         let snap_pre = snap
                             .preimage()
                             .map_err(|e| err_msg("catalog.snapPreimage", e.to_string()))?;
-                        snap.signature = wire_symbolic_sign(&snap_key, &snap_pre);
+                        let tamper_snap = cj
+                            .get("tamperSnapshotSig")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        snap.signature = if tamper_snap {
+                            vec![0xEE; 64]
+                        } else {
+                            wire_symbolic_sign(&snap_key, &snap_pre)
+                        };
 
                         let ts = match cj.get("timestampAt").and_then(Value::as_u64) {
                             None => None,
@@ -3433,7 +3452,7 @@ fn vectors_gateway() {
         out.insert("remembered".to_owned(), Value::Array(remembered));
         Ok(Value::Object(out))
     });
-    assert_eq!(count, 43);
+    assert_eq!(count, 49);
 }
 
 #[test]
@@ -3461,7 +3480,7 @@ fn vectors_edge() {
         let response = edge::handle(&config, home, &store, now, &request);
         Ok(Value::Object(render_gateway_response_fields(&response)?))
     });
-    assert_eq!(count, 12);
+    assert_eq!(count, 14);
 }
 
 // ---------------------------------------------------------------------------

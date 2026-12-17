@@ -1,0 +1,7 @@
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "terrane_module_nix",
+    srcs = ["module.nix"],
+    visibility = ["//visibility:public"],
+)

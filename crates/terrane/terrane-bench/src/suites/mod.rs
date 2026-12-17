@@ -2,6 +2,8 @@
 
 pub mod macro_suites;
 pub mod micro;
+pub mod scale;
+pub mod surfaces;
 
 use std::future::Future;
 
@@ -172,6 +174,8 @@ pub async fn run_all_suites(
     let mut measurements = Vec::new();
     micro::run_micro_suites(quick, filter, tracker, &mut measurements)?;
     macro_suites::run_macro_suites(quick, filter, tracker, &mut measurements).await?;
+    surfaces::run_surface_suites(quick, filter, tracker, &mut measurements).await?;
+    scale::run_scale_suites(quick, filter, tracker, &mut measurements).await?;
 
     Ok(BenchReceipt {
         schema_version: RECEIPT_SCHEMA_VERSION,

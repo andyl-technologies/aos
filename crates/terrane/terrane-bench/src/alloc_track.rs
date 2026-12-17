@@ -31,6 +31,13 @@ impl TrackingAllocator {
         }
     }
 
+    /// Returns the current live heap byte counter tracked by this allocator.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn live_bytes(&self) -> u64 {
+        self.live_bytes.load(Ordering::Relaxed)
+    }
+
     fn record_alloc(&self, size: usize) {
         let sz = size as u64;
         self.alloc_count.fetch_add(1, Ordering::Relaxed);

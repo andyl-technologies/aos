@@ -406,7 +406,12 @@ in {
       "crates/linux/aos-linux-seccomp"
       "crates/terrane"
     ];
-    extraFiles = ["formal/terrane/BUILD.bazel"];
+    extraFiles = [
+      "formal/terrane/BUILD.bazel"
+      "formal/terrane/Terrane/Programs.lean"
+      "pkgs/tools/_terrane/BUILD.bazel"
+      "pkgs/tools/_terrane/module.nix"
+    ];
     analysisTargets = [
       "//crates/terrane:package"
       "//crates/terrane/terrane-conformance:completeness_gate"
