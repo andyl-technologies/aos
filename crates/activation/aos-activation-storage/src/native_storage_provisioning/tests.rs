@@ -133,9 +133,11 @@ fn md_members_remain_raw_and_array_topology_is_rendered_before_commit() {
         assert!(!definition.contains("Format="));
     }
     let arrays = fs::read_to_string(directory.path().join("storage-arrays")).unwrap();
-    assert!(arrays.contains(
-        "var\traid1\t2\t/dev/disk/by-partlabel/var,/dev/disk/by-partlabel/var-mirror"
-    ));
+    assert!(
+        arrays.contains(
+            "var\traid1\t2\t/dev/disk/by-partlabel/var,/dev/disk/by-partlabel/var-mirror"
+        )
+    );
     let volumes = fs::read_to_string(directory.path().join("storage-volumes")).unwrap();
     assert!(volumes.contains("var\tarray\t/dev/md/var\tvar\tnone\text4"));
 }
@@ -189,8 +191,7 @@ fn rejects_repart_specific_types_and_formats() {
         .get_mut("var")
         .expect("var")
         .format = Some("btrfs".into());
-    let error =
-        validate_desired(&unsupported_format).expect_err("unsupported format must fail");
+    let error = validate_desired(&unsupported_format).expect_err("unsupported format must fail");
     assert!(error.to_string().contains("unsupported by systemd-repart"));
 }
 
@@ -229,9 +230,7 @@ fn marker_identity_refuses_foreign_disk_uuid_and_partition_type() {
         )
         .is_err()
     );
-    assert!(
-        validate_marker_identity(&format!("vda {expected}"), "/dev/vda", expected).is_err()
-    );
+    assert!(validate_marker_identity(&format!("vda {expected}"), "/dev/vda", expected).is_err());
 }
 
 #[test]
@@ -380,4 +379,129 @@ fn test_context() -> Context {
         mkfs_ext4: "/nix/store/mkfs-ext4".into(),
         mkfs_xfs: "/nix/store/mkfs-xfs".into(),
     }
+}
+
+fn process_output(exit_code: i32, stdout: &[u8], stderr: &[u8]) -> std::process::Output {
+    use std::os::unix::process::ExitStatusExt as _;
+    std::process::Output {
+        status: std::process::ExitStatus::from_raw(exit_code << 8),
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+    }
+}
+
+#[test]
+fn relocate_backup_gpt_runs_sfdisk_only_for_gpt_disks() {
+    let context = test_context();
+    let mut probes = Vec::new();
+    let mut calls = Vec::new();
+
+    relocate_backup_gpt_with(
+        &context,
+        "/dev/vda",
+        Deadline::from_timeout_ms(10_000).expect("deadline"),
+        |executable, arguments, budget| {
+            assert!(budget > 0 && budget <= 5_000);
+            probes.push((
+                executable.to_path_buf(),
+                arguments
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>(),
+            ));
+            Ok(process_output(0, b"gpt\n", b""))
+        },
+        |executable, arguments, budget, _| {
+            assert!(budget > 0 && budget <= 5_000);
+            calls.push((
+                executable.to_path_buf(),
+                arguments
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>(),
+            ));
+            Ok(())
+        },
+    )
+    .expect("gpt relocation");
+
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].0, context.blkid);
+    assert_eq!(
+        probes[0].1,
+        ["-p", "-s", "PTTYPE", "-o", "value", "--", "/dev/vda"]
+    );
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, context.sfdisk);
+    assert_eq!(
+        calls[0].1,
+        [
+            "--no-reread",
+            "--no-tell-kernel",
+            "--relocate",
+            "gpt-bak-std",
+            "--",
+            "/dev/vda",
+        ]
+    );
+
+    for (code, stdout) in [(2, b"".as_slice()), (0, b"dos\n".as_slice())] {
+        let mut relocated = false;
+        relocate_backup_gpt_with(
+            &context,
+            "/dev/vdb",
+            Deadline::from_timeout_ms(10_000).expect("deadline"),
+            |_, _, _| Ok(process_output(code, stdout, b"")),
+            |_, _, _, _| {
+                relocated = true;
+                Ok(())
+            },
+        )
+        .expect("non-gpt disk skips relocation");
+        assert!(!relocated);
+    }
+}
+
+#[test]
+fn relocate_backup_gpt_propagates_probe_and_sfdisk_failures() {
+    let context = test_context();
+
+    let mut sfdisk_called = false;
+    let probe_err = relocate_backup_gpt_with(
+        &context,
+        "/dev/vda",
+        Deadline::from_timeout_ms(10_000).expect("deadline"),
+        |_, _, _| bail!("blkid timed out"),
+        |_, _, _, _| {
+            sfdisk_called = true;
+            Ok(())
+        },
+    )
+    .expect_err("blkid transport failure must propagate");
+    assert!(!sfdisk_called);
+    assert!(probe_err.to_string().contains("blkid timed out"));
+
+    let inspect_err = relocate_backup_gpt_with(
+        &context,
+        "/dev/vda",
+        Deadline::from_timeout_ms(10_000).expect("deadline"),
+        |_, _, _| Ok(process_output(1, b"", b"permission denied")),
+        |_, _, _, _| {
+            sfdisk_called = true;
+            Ok(())
+        },
+    )
+    .expect_err("unexpected blkid exit code must fail closed");
+    assert!(!sfdisk_called);
+    assert!(inspect_err.to_string().contains("permission denied"));
+
+    let sfdisk_err = relocate_backup_gpt_with(
+        &context,
+        "/dev/vda",
+        Deadline::from_timeout_ms(10_000).expect("deadline"),
+        |_, _, _| Ok(process_output(0, b"gpt\n", b"")),
+        |_, _, _, _| bail!("sfdisk write failed"),
+    )
+    .expect_err("sfdisk failure must propagate");
+    assert!(sfdisk_err.to_string().contains("sfdisk write failed"));
 }

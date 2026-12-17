@@ -215,10 +215,12 @@ in {
     ));
 
     # Provider-neutral kernel command line intent.
+    # List tty0 before ttyS0 so kernel logs go to both VGA and serial while the
+    # last console= entry (ttyS0) becomes /dev/console for userspace services.
     aos.boot.kernelParams =
       [
-        "console=ttyS0,115200"
         "console=tty0"
+        "console=ttyS0,115200"
         "root=${config.aos.filesystems.rootDevice}"
         "ro"
       ]

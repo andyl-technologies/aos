@@ -1,6 +1,7 @@
-//! Bounded `systemd-repart`, `lsblk`, and `udevadm` execution helpers.
+//! Bounded `systemd-repart`, `blkid`, `lsblk`, `sfdisk`, and `udevadm` execution helpers.
 
 use std::path::Path;
+use std::process::Output;
 
 use anyhow::{Context as _, Result, ensure};
 use aos_activation::provider::Deadline;
@@ -12,6 +13,61 @@ use crate::resolve_root_disk;
 
 use super::plan::RenderedTarget;
 use super::{Context, run_success};
+
+/// Relocates a grown GPT disk's backup header to the end of the device before
+/// `systemd-repart` computes free space.
+pub(super) fn relocate_backup_gpt(
+    context: &Context,
+    device: &str,
+    deadline: Deadline,
+) -> Result<()> {
+    relocate_backup_gpt_with(context, device, deadline, run_native, run_success)
+}
+
+pub(super) fn relocate_backup_gpt_with(
+    context: &Context,
+    device: &str,
+    deadline: Deadline,
+    mut probe: impl FnMut(&Path, &[&str], u64) -> Result<Output>,
+    mut execute: impl FnMut(&Path, &[&str], u64, &str) -> Result<()>,
+) -> Result<()> {
+    let output = probe(
+        &context.blkid,
+        &["-p", "-s", "PTTYPE", "-o", "value", "--", device],
+        deadline.remaining_ms()?.min(5_000),
+    )?;
+    if output.status.code() == Some(2) {
+        return Ok(());
+    }
+    ensure!(
+        output.status.success(),
+        "storage partition-table inspection failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let table_type =
+        String::from_utf8(output.stdout).context("decoding storage partition-table type")?;
+    if !table_type.trim().eq_ignore_ascii_case("gpt") {
+        return Ok(());
+    }
+
+    // Raw images instantiated onto larger cloud volumes keep the original PMBR
+    // size and backup GPT header location. Relocating the backup header updates
+    // last_usable_lba without asking the kernel to reread partitions while
+    // root-a is mounted.
+    execute(
+        &context.sfdisk,
+        &[
+            "--no-reread",
+            "--no-tell-kernel",
+            "--relocate",
+            "gpt-bak-std",
+            "--",
+            device,
+        ],
+        deadline.remaining_ms()?.min(5_000),
+        "relocating backup GPT header",
+    )
+}
 
 /// Checks a timed-out write without ever dispatching that write again.
 pub(super) fn apply_repart(
@@ -67,7 +123,11 @@ pub(super) fn run_repart(
     }
     arguments.push("--");
     arguments.push(&target.device);
-    let output = run_native(&context.systemd_repart, &arguments, deadline.remaining_ms()?)?;
+    let output = run_native(
+        &context.systemd_repart,
+        &arguments,
+        deadline.remaining_ms()?,
+    )?;
     ensure!(
         output.status.success(),
         "systemd-repart failed: {}",
@@ -130,4 +190,3 @@ pub(super) fn settle(udevadm: &Path, remaining_millis: u64) -> Result<()> {
         "settling device events",
     )
 }
-
