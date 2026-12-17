@@ -1,19 +1,24 @@
-//! Unified `crucible.formal-oracle.v1` sidecar client, hook trait, and session
-//! trace buffer.
+//! Unified `crucible.formal-oracle.v2` (and `v1`) sidecar client, hook trait,
+//! and session trace buffer.
 //!
 //! This module manages external Lean 4 formal oracle processes (`crucible-model
 //! serve <model>` or standalone workload oracles such as `spatial-pacing-oracle
 //! serve`) over `stdin`/`stdout`. Both newline-delimited JSON (`ndjson`) and
 //! binary length-prefixed framing (`binary_v1`: 4-byte big-endian length prefix
 //! followed by UTF-8 JSON bytes) are supported, including in-band upgrade
-//! during the `hello` handshake.
+//! during the `hello` handshake and automatic graceful fallback to
+//! `crucible.formal-oracle.v1` when speaking to an older `v1` oracle binary.
 //!
-//! # Wire Protocol (`crucible.formal-oracle.v1`)
+//! # Wire Protocol (`crucible.formal-oracle.v2`)
 //!
 //! ```json
-//! {"op":"hello","protocol":"crucible.formal-oracle.v1","encoding":"binary_v1"}
+//! {"op":"hello","protocol":"crucible.formal-oracle.v2","encoding":"binary_v1"}
 //! {"op":"reset","config":{}}
 //! {"op":"step_batch","events":[{"kind":"net_frame_observed","virtual_time_ticks":1000,"src_node":"sat-tx","dst_node":"ground-rx","link_id":"sat-ground-segment","priority":0,"seq":1,"bytes":256,"action":"tx","payload_prefix_hex":""}],"continue_on_error":false}
+//! {"op":"checkpoint","checkpoint_id":"anchor-0"}
+//! {"op":"score_choices","choices":[{"decision_kind":"fault_injection","binding_or_node":"sat-ground-segment","candidate_value":"drop_50pct"}]}
+//! {"op":"restore","checkpoint_id":"anchor-0"}
+//! {"op":"drop_checkpoint","checkpoint_id":"anchor-0"}
 //! {"op":"query"}
 //! ```
 //!
@@ -36,9 +41,10 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crucible_engine::{
-    AdversarialSeed, ContentHash, FORMAL_ORACLE_SCHEMA_VERSION, FailureSignature, FormalEventSink,
-    FormalTraceCapabilityError, FormalTraceEvent, LeanWorkloadViolation, OracleEncoding,
-    OracleGuidance, OracleHelloCapabilities, TraceChannelMask, TraceConfig,
+    AdversarialSeed, ChoiceCandidate, ContentHash, FORMAL_ORACLE_PROTOCOL_V1,
+    FORMAL_ORACLE_PROTOCOL_V2, FailureSignature, FormalEventSink, FormalTraceCapabilityError,
+    FormalTraceEvent, LeanWorkloadViolation, OracleEncoding, OracleGuidance,
+    OracleHelloCapabilities, OracleProtocolVersion, SuggestedChoice, TraceChannelMask, TraceConfig,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -317,6 +323,28 @@ pub enum FormalOracleError {
     CapabilityMismatch(#[from] FormalTraceCapabilityError),
 }
 
+/// Receipt returned by a `crucible.formal-oracle.v2` `checkpoint` RPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OracleCheckpointReceipt {
+    /// Stable identifier under which the immutable snapshot is retained.
+    pub checkpoint_id: String,
+    /// Domain-separated 64-character hex BLAKE3 digest of the captured model state.
+    pub state_digest: String,
+    /// Accepted oracle step count at the captured checkpoint boundary.
+    pub step_count: u64,
+}
+
+/// Receipt returned by a `crucible.formal-oracle.v2` `restore` RPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OracleRestoreReceipt {
+    /// Identifier of the restored checkpoint snapshot.
+    pub checkpoint_id: String,
+    /// Accepted oracle step count restored from the checkpoint.
+    pub step_count: u64,
+    /// Restored oracle state snapshot rendered as JSON.
+    pub state: Value,
+}
+
 /// Spawn and handshake options for [`FormalOracleClient`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormalOracleSpawnConfig {
@@ -328,6 +356,9 @@ pub struct FormalOracleSpawnConfig {
     pub initial_encoding: OracleEncoding,
     /// Wire framing requested during `hello` and used for all post-handshake RPCs.
     pub requested_encoding: OracleEncoding,
+    /// Preferred wire protocol version (`V2` by default, with automatic
+    /// fallback to `V1` when connecting to an older `v1`-only oracle binary).
+    pub preferred_protocol: OracleProtocolVersion,
     /// Enforcement mode reported through [`FormalOracleHook::mode`].
     pub mode: FormalOracleMode,
     /// Per-request I/O timeout.
@@ -349,6 +380,7 @@ impl FormalOracleSpawnConfig {
             args: args.into_iter().map(Into::into).collect(),
             initial_encoding: OracleEncoding::Ndjson,
             requested_encoding: OracleEncoding::Ndjson,
+            preferred_protocol: OracleProtocolVersion::V2,
             mode: FormalOracleMode::Observe,
             io_timeout: DEFAULT_ORACLE_IO_TIMEOUT,
             trace_config: None,
@@ -366,6 +398,13 @@ impl FormalOracleSpawnConfig {
     #[must_use]
     pub const fn with_requested_encoding(mut self, encoding: OracleEncoding) -> Self {
         self.requested_encoding = encoding;
+        self
+    }
+
+    /// Sets the preferred wire protocol version requested during `hello`.
+    #[must_use]
+    pub const fn with_preferred_protocol(mut self, protocol: OracleProtocolVersion) -> Self {
+        self.preferred_protocol = protocol;
         self
     }
 
@@ -398,7 +437,8 @@ struct ReadFrameRequest {
     reply: SyncSender<Result<Option<Vec<u8>>, io::Error>>,
 }
 
-/// Live client speaking `crucible.formal-oracle.v1` to an external oracle process.
+/// Live client speaking `crucible.formal-oracle.v2` (with automatic `v1`
+/// fallback) to an external oracle process.
 pub struct FormalOracleClient {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -407,6 +447,10 @@ pub struct FormalOracleClient {
     stderr_buf: Arc<Mutex<Vec<u8>>>,
     stderr_thread: Option<JoinHandle<()>>,
     encoding: OracleEncoding,
+    protocol_version: OracleProtocolVersion,
+    supports_checkpoints: bool,
+    supports_score_choices: bool,
+    advertised_ops: Vec<String>,
     mode: FormalOracleMode,
     io_timeout: Duration,
     model_name: String,
@@ -420,6 +464,9 @@ impl fmt::Debug for FormalOracleClient {
             .field("oracle_id", &self.capabilities.oracle_id)
             .field("oracle_digest", &self.capabilities.oracle_digest)
             .field("model_name", &self.model_name)
+            .field("protocol_version", &self.protocol_version)
+            .field("supports_checkpoints", &self.supports_checkpoints)
+            .field("supports_score_choices", &self.supports_score_choices)
             .field("encoding", &self.encoding)
             .field("mode", &self.mode)
             .field("last_step_index", &self.last_step_index)
@@ -506,6 +553,10 @@ impl FormalOracleClient {
             stderr_buf,
             stderr_thread,
             encoding: config.initial_encoding,
+            protocol_version: config.preferred_protocol,
+            supports_checkpoints: false,
+            supports_score_choices: false,
+            advertised_ops: Vec::new(),
             mode: config.mode,
             io_timeout: config.io_timeout,
             model_name: String::new(),
@@ -513,7 +564,7 @@ impl FormalOracleClient {
             last_step_index: 0,
         };
 
-        client.perform_hello(config.requested_encoding)?;
+        client.perform_hello(config.preferred_protocol, config.requested_encoding)?;
 
         if let Some(trace_config) = config.trace_config {
             client.validate_trace_config(&trace_config)?;
@@ -557,6 +608,31 @@ impl FormalOracleClient {
     #[must_use]
     pub const fn encoding(&self) -> OracleEncoding {
         self.encoding
+    }
+
+    /// Returns the negotiated wire protocol version (`V2` or downgraded `V1`).
+    #[must_use]
+    pub const fn protocol_version(&self) -> OracleProtocolVersion {
+        self.protocol_version
+    }
+
+    /// Reports whether the connected oracle supports `v2` persistent
+    /// `checkpoint` / `restore` / `drop_checkpoint` RPCs.
+    #[must_use]
+    pub const fn supports_checkpoints(&self) -> bool {
+        self.supports_checkpoints
+    }
+
+    /// Reports whether the connected oracle supports `v2` pure `score_choices`.
+    #[must_use]
+    pub const fn supports_score_choices(&self) -> bool {
+        self.supports_score_choices
+    }
+
+    /// Returns the list of RPC operation names advertised by the oracle in `hello`.
+    #[must_use]
+    pub fn advertised_ops(&self) -> &[String] {
+        &self.advertised_ops
     }
 
     /// Returns the configured enforcement mode.
@@ -813,6 +889,171 @@ impl FormalOracleClient {
         })
     }
 
+    /// Captures an immutable O(1) persistent checkpoint of the oracle's active
+    /// model state under `checkpoint_id` (`crucible.formal-oracle.v2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormalOracleError::ProtocolMismatch`] if the connected oracle
+    /// does not support `v2` checkpoints, if `checkpoint_id` is empty/duplicate,
+    /// or if the oracle's checkpoint capacity is exceeded; returns transport,
+    /// timeout, or JSON errors on infrastructure failure.
+    pub fn checkpoint(
+        &mut self,
+        checkpoint_id: &str,
+    ) -> Result<OracleCheckpointReceipt, FormalOracleError> {
+        if self.protocol_version != OracleProtocolVersion::V2 || !self.supports_checkpoints {
+            return Err(FormalOracleError::ProtocolMismatch {
+                detail: format!(
+                    "oracle `{}` (protocol `{}`) does not support `checkpoint`",
+                    self.capabilities.oracle_id, self.protocol_version
+                ),
+            });
+        }
+        let req = json!({
+            "op": "checkpoint",
+            "checkpoint_id": checkpoint_id,
+        });
+        let resp = self.round_trip("checkpoint", &req)?;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(protocol_error_from_response("checkpoint", &resp));
+        }
+        let returned_id = resp
+            .get("checkpoint_id")
+            .and_then(Value::as_str)
+            .unwrap_or(checkpoint_id)
+            .to_owned();
+        let state_digest = resp
+            .get("state_digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FormalOracleError::ProtocolMismatch {
+                detail: String::from("oracle `checkpoint` response missing `state_digest`"),
+            })?
+            .to_owned();
+        let step_count = resp
+            .get("step_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(self.last_step_index);
+        Ok(OracleCheckpointReceipt {
+            checkpoint_id: returned_id,
+            state_digest,
+            step_count,
+        })
+    }
+
+    /// Restores the oracle's active model state in O(1) from a previously
+    /// captured `checkpoint_id` (`crucible.formal-oracle.v2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormalOracleError::ProtocolMismatch`] if the oracle does not
+    /// support checkpoints or `checkpoint_id` is unknown, or transport/timeout/
+    /// JSON errors on infrastructure failure.
+    pub fn restore(
+        &mut self,
+        checkpoint_id: &str,
+    ) -> Result<OracleRestoreReceipt, FormalOracleError> {
+        if self.protocol_version != OracleProtocolVersion::V2 || !self.supports_checkpoints {
+            return Err(FormalOracleError::ProtocolMismatch {
+                detail: format!(
+                    "oracle `{}` (protocol `{}`) does not support `restore`",
+                    self.capabilities.oracle_id, self.protocol_version
+                ),
+            });
+        }
+        let req = json!({
+            "op": "restore",
+            "checkpoint_id": checkpoint_id,
+        });
+        let resp = self.round_trip("restore", &req)?;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(protocol_error_from_response("restore", &resp));
+        }
+        let returned_id = resp
+            .get("checkpoint_id")
+            .and_then(Value::as_str)
+            .unwrap_or(checkpoint_id)
+            .to_owned();
+        let step_count = resp
+            .get("step_count")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| FormalOracleError::ProtocolMismatch {
+                detail: String::from("oracle `restore` response missing `step_count`"),
+            })?;
+        let state = resp.get("state").cloned().unwrap_or(Value::Null);
+        self.last_step_index = step_count;
+        Ok(OracleRestoreReceipt {
+            checkpoint_id: returned_id,
+            step_count,
+            state,
+        })
+    }
+
+    /// Releases a previously captured checkpoint snapshot (`crucible.formal-oracle.v2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormalOracleError::ProtocolMismatch`] if checkpoints are
+    /// unsupported or `checkpoint_id` is unknown, or transport/timeout/JSON
+    /// errors on infrastructure failure.
+    pub fn drop_checkpoint(&mut self, checkpoint_id: &str) -> Result<(), FormalOracleError> {
+        if self.protocol_version != OracleProtocolVersion::V2 || !self.supports_checkpoints {
+            return Err(FormalOracleError::ProtocolMismatch {
+                detail: format!(
+                    "oracle `{}` (protocol `{}`) does not support `drop_checkpoint`",
+                    self.capabilities.oracle_id, self.protocol_version
+                ),
+            });
+        }
+        let req = json!({
+            "op": "drop_checkpoint",
+            "checkpoint_id": checkpoint_id,
+        });
+        let resp = self.round_trip("drop_checkpoint", &req)?;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(protocol_error_from_response("drop_checkpoint", &resp));
+        }
+        Ok(())
+    }
+
+    /// Scores candidate controllable decisions against the oracle's current
+    /// model state without mutating model state (`crucible.formal-oracle.v2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormalOracleError::ProtocolMismatch`] if the oracle does not
+    /// support `score_choices` or returns a malformed `scores` array, or
+    /// transport/timeout/JSON errors on infrastructure failure.
+    pub fn score_choices(
+        &mut self,
+        choices: &[ChoiceCandidate],
+    ) -> Result<Vec<SuggestedChoice>, FormalOracleError> {
+        if self.protocol_version != OracleProtocolVersion::V2 || !self.supports_score_choices {
+            return Err(FormalOracleError::ProtocolMismatch {
+                detail: format!(
+                    "oracle `{}` (protocol `{}`) does not support `score_choices`",
+                    self.capabilities.oracle_id, self.protocol_version
+                ),
+            });
+        }
+        let req = json!({
+            "op": "score_choices",
+            "choices": choices,
+        });
+        let resp = self.round_trip("score_choices", &req)?;
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(protocol_error_from_response("score_choices", &resp));
+        }
+        let Some(raw_scores) = resp.get("scores").cloned() else {
+            return Err(FormalOracleError::ProtocolMismatch {
+                detail: String::from("oracle `score_choices` response missing `scores` array"),
+            });
+        };
+        serde_json::from_value(raw_scores).map_err(|error| FormalOracleError::ProtocolMismatch {
+            detail: format!("invalid `score_choices` response payload: {error}"),
+        })
+    }
+
     /// Closes the oracle's stdin and waits cleanly for process termination.
     ///
     /// # Errors
@@ -831,32 +1072,48 @@ impl FormalOracleClient {
 
     fn perform_hello(
         &mut self,
+        preferred_protocol: OracleProtocolVersion,
         requested_encoding: OracleEncoding,
     ) -> Result<(), FormalOracleError> {
         let req = json!({
             "op": "hello",
-            "protocol": FORMAL_ORACLE_SCHEMA_VERSION,
+            "protocol": preferred_protocol.as_str(),
             "encoding": requested_encoding.as_str(),
         });
-        let resp = self.round_trip("hello", &req)?;
+        let mut resp = self.round_trip("hello", &req)?;
+
+        // Graceful automatic fallback: if we requested v2 and an older v1-only
+        // oracle rejected the protocol string while remaining alive, retry once
+        // with `crucible.formal-oracle.v1`.
+        if resp.get("ok").and_then(Value::as_bool) != Some(true)
+            && preferred_protocol == OracleProtocolVersion::V2
+            && is_protocol_version_rejection(&resp)
+        {
+            let v1_req = json!({
+                "op": "hello",
+                "protocol": FORMAL_ORACLE_PROTOCOL_V1,
+                "encoding": requested_encoding.as_str(),
+            });
+            resp = self.round_trip("hello", &v1_req)?;
+        }
 
         if resp.get("ok").and_then(Value::as_bool) != Some(true) {
             return Err(protocol_error_from_response("hello", &resp));
         }
 
-        let protocol = resp
+        let protocol_raw = resp
             .get("protocol")
             .and_then(Value::as_str)
             .ok_or_else(|| FormalOracleError::ProtocolMismatch {
                 detail: String::from("oracle `hello` response missing `protocol` string"),
             })?;
-        if protocol != FORMAL_ORACLE_SCHEMA_VERSION {
-            return Err(FormalOracleError::ProtocolMismatch {
+        let negotiated_protocol = OracleProtocolVersion::parse_wire(protocol_raw).ok_or_else(
+            || FormalOracleError::ProtocolMismatch {
                 detail: format!(
-                    "unsupported oracle protocol `{protocol}`, expected `{FORMAL_ORACLE_SCHEMA_VERSION}`"
+                    "unsupported oracle protocol `{protocol_raw}`, expected `{FORMAL_ORACLE_PROTOCOL_V2}` or `{FORMAL_ORACLE_PROTOCOL_V1}`"
                 ),
-            });
-        }
+            },
+        )?;
 
         let caps: OracleHelloCapabilities =
             serde_json::from_value(resp.clone()).map_err(|error| {
@@ -888,8 +1145,42 @@ impl FormalOracleClient {
             .filter(|name| !name.is_empty())
             .map_or_else(|| caps.oracle_id.clone(), str::to_owned);
 
+        let advertised_ops: Vec<String> = resp
+            .get("ops")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (supports_checkpoints, supports_score_choices) = match negotiated_protocol {
+            OracleProtocolVersion::V1 => (false, false),
+            OracleProtocolVersion::V2 => {
+                let ckpt = resp
+                    .get("supports_checkpoints")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| {
+                        advertised_ops.iter().any(|op| op == "checkpoint")
+                            && advertised_ops.iter().any(|op| op == "restore")
+                    });
+                let score = resp
+                    .get("supports_score_choices")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| advertised_ops.iter().any(|op| op == "score_choices"));
+                (ckpt, score)
+            }
+        };
+
         self.capabilities = caps;
         self.model_name = model_name;
+        self.protocol_version = negotiated_protocol;
+        self.supports_checkpoints = supports_checkpoints;
+        self.supports_score_choices = supports_score_choices;
+        self.advertised_ops = advertised_ops;
         // Per `Reference.Protocol.serve`, the `hello` reply is sent in the
         // pre-switch framing and subsequent frames use `requested_encoding`.
         self.encoding = requested_encoding;
@@ -1261,6 +1552,14 @@ fn has_violation_fields(value: &Value) -> bool {
     value.get("reason").is_some()
         || value.get("invariant").is_some()
         || value.get("failed_guard").is_some()
+}
+
+fn is_protocol_version_rejection(resp: &Value) -> bool {
+    let Some(err) = resp.get("error").and_then(Value::as_str) else {
+        return false;
+    };
+    let lower = err.to_ascii_lowercase();
+    lower.contains("protocol")
 }
 
 fn protocol_error_from_response(operation: &'static str, resp: &Value) -> FormalOracleError {

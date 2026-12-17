@@ -35,7 +35,7 @@ const MAX_LINEAGE_REQUIRED_CHANNELS: usize = 64;
 
 /// Independent observation channel in the formal trace bus.
 ///
-/// Each channel maps to a stable bit index (`0..=13`) in [`TraceChannelMask`]
+/// Each channel maps to a stable bit index (`0..=16`) in [`TraceChannelMask`]
 /// so hot paths can test enablement with a single bitmask check before
 /// constructing any formal trace event.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -70,6 +70,12 @@ pub enum TraceChannel {
     GuestMarkers = 12,
     /// Temporal search-graph frontier and expansion transitions (bit 13).
     SearchGraph = 13,
+    /// Structured guest syscall observation events (bit 14).
+    GuestSyscalls = 14,
+    /// Guest and kernel memory-safety detector alerts (bit 15).
+    MemorySafety = 15,
+    /// Host-side passive L4/L7 network stream-tap observations (bit 16).
+    NetStream = 16,
 }
 
 impl TraceChannel {
@@ -101,9 +107,15 @@ impl TraceChannel {
     pub const GUEST_MARKERS: Self = Self::GuestMarkers;
     /// Search graph channel (bit 13).
     pub const SEARCH_GRAPH: Self = Self::SearchGraph;
+    /// Guest syscalls channel (bit 14).
+    pub const GUEST_SYSCALLS: Self = Self::GuestSyscalls;
+    /// Memory safety detector channel (bit 15).
+    pub const MEMORY_SAFETY: Self = Self::MemorySafety;
+    /// Host-side passive L4/L7 network stream-tap channel (bit 16).
+    pub const NET_STREAM: Self = Self::NetStream;
 
     /// Total number of defined trace channels.
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 17;
 
     /// Every defined [`TraceChannel`] in ascending bit-index order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -121,6 +133,9 @@ impl TraceChannel {
         Self::Triggers,
         Self::GuestMarkers,
         Self::SearchGraph,
+        Self::GuestSyscalls,
+        Self::MemorySafety,
+        Self::NetStream,
     ];
 
     /// Parses a channel name in canonical `snake_case` or `kebab-case`.
@@ -141,11 +156,14 @@ impl TraceChannel {
             "triggers" => Some(Self::Triggers),
             "guest_markers" | "guest-markers" => Some(Self::GuestMarkers),
             "search_graph" | "search-graph" => Some(Self::SearchGraph),
+            "guest_syscalls" | "guest-syscalls" => Some(Self::GuestSyscalls),
+            "memory_safety" | "memory-safety" => Some(Self::MemorySafety),
+            "net_stream" | "net-stream" => Some(Self::NetStream),
             _ => None,
         }
     }
 
-    /// Decodes a channel from its stable bit index (`0..=13`).
+    /// Decodes a channel from its stable bit index (`0..=16`).
     #[must_use]
     pub const fn from_bit_index(index: u8) -> Option<Self> {
         match index {
@@ -163,6 +181,9 @@ impl TraceChannel {
             11 => Some(Self::Triggers),
             12 => Some(Self::GuestMarkers),
             13 => Some(Self::SearchGraph),
+            14 => Some(Self::GuestSyscalls),
+            15 => Some(Self::MemorySafety),
+            16 => Some(Self::NetStream),
             _ => None,
         }
     }
@@ -185,10 +206,13 @@ impl TraceChannel {
             Self::Triggers => "triggers",
             Self::GuestMarkers => "guest_markers",
             Self::SearchGraph => "search_graph",
+            Self::GuestSyscalls => "guest_syscalls",
+            Self::MemorySafety => "memory_safety",
+            Self::NetStream => "net_stream",
         }
     }
 
-    /// Returns the stable bit index (`0..=13`) for this channel.
+    /// Returns the stable bit index (`0..=16`) for this channel.
     #[must_use]
     pub const fn bit_index(self) -> u8 {
         self as u8
@@ -265,7 +289,7 @@ impl TraceChannelMask {
     /// Empty mask with all channels disabled.
     pub const EMPTY: Self = Self(0);
 
-    /// Mask with every defined [`TraceChannel`] enabled (bits `0..=13`).
+    /// Mask with every defined [`TraceChannel`] enabled (bits `0..=16`).
     pub const ALL: Self = Self((1_u64 << TraceChannel::COUNT) - 1);
 
     /// Constructs a mask from raw bits, clearing any bits beyond defined channels.
@@ -547,8 +571,42 @@ pub struct ForkInterest {
     pub recommended_anchor: bool,
 }
 
+/// One candidate controllable decision submitted to `score_choices` over
+/// `crucible.formal-oracle.v2`.
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct ChoiceCandidate {
+    /// Decision family (for example `"fault_injection"` or `"packet_duplicate"`).
+    pub decision_kind: String,
+    /// Target fault binding, link, or node identifier.
+    #[serde(default)]
+    pub binding_or_node: String,
+    /// Serialized candidate value or action label.
+    pub candidate_value: String,
+}
+
+/// One action-conditioned suggested choice with a deterministic fixed-point
+/// prior in millionths (`0..=1_000_000`), emitted either inside
+/// [`OracleGuidance::suggested_choices`] or by `score_choices` over
+/// `crucible.formal-oracle.v2`.
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct SuggestedChoice {
+    /// Decision family matching [`ChoiceCandidate::decision_kind`].
+    pub decision_kind: String,
+    /// Target fault binding, link, or node identifier.
+    #[serde(default)]
+    pub binding_or_node: String,
+    /// Serialized candidate value or action label.
+    pub candidate_value: String,
+    /// Deterministic fixed-point prior score in millionths (`1_000_000` == 1.0).
+    #[serde(default)]
+    pub prior_micros: u64,
+    /// Short machine-readable rationale explaining the assigned prior.
+    #[serde(default)]
+    pub reason: String,
+}
+
 /// Per-step search guidance emitted by a Lean formal oracle over
-/// `crucible.formal-oracle.v1`.
+/// `crucible.formal-oracle.v2` (and backward-compatible `v1`).
 #[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct OracleGuidance {
     /// Canonical abstract-state equivalence key used for semantic coverage and
@@ -568,6 +626,9 @@ pub struct OracleGuidance {
     /// Sequence indices of causally relevant predecessor events for minimization.
     #[serde(default)]
     pub causally_relevant_seqs: Vec<u64>,
+    /// Optional action-conditioned suggested choices (`v2`; omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggested_choices: Vec<SuggestedChoice>,
 }
 
 /// Deterministic adversarial seed prefix exported by a formal oracle via

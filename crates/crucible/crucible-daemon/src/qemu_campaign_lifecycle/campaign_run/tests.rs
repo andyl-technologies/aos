@@ -2944,6 +2944,7 @@ impl GuardedCampaignFormalOracleEvaluator for ScriptedFormalOracleEvaluator {
                     recommended_anchor: false,
                 },
                 causally_relevant_seqs: vec![0],
+                suggested_choices: Vec::new(),
             },
             // Branch 1 is close to an invariant cliff (`margin = 2`, high fork priority).
             (1, Some(1)) => crucible_campaign::OracleGuidance {
@@ -2956,6 +2957,7 @@ impl GuardedCampaignFormalOracleEvaluator for ScriptedFormalOracleEvaluator {
                     recommended_anchor: true,
                 },
                 causally_relevant_seqs: vec![0, 1],
+                suggested_choices: Vec::new(),
             },
             // Branches 0 and 2 both collapse to the same idle abstract state key!
             (1, Some(0 | 2)) => crucible_campaign::OracleGuidance {
@@ -2968,6 +2970,7 @@ impl GuardedCampaignFormalOracleEvaluator for ScriptedFormalOracleEvaluator {
                     recommended_anchor: false,
                 },
                 causally_relevant_seqs: vec![0, 1],
+                suggested_choices: Vec::new(),
             },
             _ => crucible_campaign::OracleGuidance {
                 abstract_state_key: format!("stage=d{depth}|branch={branch:?}"),
@@ -2979,6 +2982,7 @@ impl GuardedCampaignFormalOracleEvaluator for ScriptedFormalOracleEvaluator {
                     recommended_anchor: false,
                 },
                 causally_relevant_seqs: vec![0, 1, 2],
+                suggested_choices: Vec::new(),
             },
         };
 
