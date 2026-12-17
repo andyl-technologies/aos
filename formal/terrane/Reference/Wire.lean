@@ -590,7 +590,9 @@ def parseShelf (domain : Domains.Domain) (j : Json) : Except String Shelf := do
             createdAt := 0
           }
           let baseSnap := Snapshot.ofManifest m snapRecalls snapKey []
-          let snap := { baseSnap with signature := sign snapKey (Snapshot.preimage baseSnap) }
+          let tamperSnap := fieldOr Bool cj "tamperSnapshotSig" false
+          let snap := { baseSnap with signature :=
+            if tamperSnap then List.replicate 64 0xEE else sign snapKey (Snapshot.preimage baseSnap) }
           let ts? := (optional Nat cj "timestampAt").map fun t =>
             let baseTs : Timestamp := {
               catalogId := catId
@@ -657,7 +659,9 @@ def parseConfig (j : Json) : Except String Config := do
     budget := Wal.Budget.standard
     policies := policies
     localLabels := fun _ => []
-    closureOf := fun _ => none
+    closureOf :=
+      if fieldOr Bool config "closureOfContentId" false then fun r => some r.val.contentId
+      else fun _ => none
     defaultSelector := defaultSelector
     globalRecalls := ⟨Provenance.canonicalizeRecalls globalRecallEntries⟩
     minFreshness := optional Nat config "minFreshness"

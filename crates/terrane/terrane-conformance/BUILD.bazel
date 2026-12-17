@@ -90,6 +90,47 @@ rust_test(
     ]
 ]
 
+DAEMON_CONFORMANCE_DEPS = [
+    ":terrane_conformance",
+    "//crates/terrane/terrane-cached:terrane_cached",
+    "//crates/terrane/terrane-compact:terrane_compact",
+    "//crates/terrane/terrane-edge:terrane_edge",
+    "//crates/terrane/terrane-seal:terrane_seal",
+    "//crates/terrane/terraned:terraned_lib",
+] + CONFORMANCE_DEPS + aos_crates_deps([
+    "axum",
+    "ed25519-dalek",
+    "http-body-util",
+    "tempfile",
+    "tokio",
+    "tower",
+])
+
+aos_rust_integration_test(
+    name = "daemon_conformance",
+    srcs = ["tests/daemon_conformance.rs"],
+    data = ["//formal/terrane:all_vectors"],
+    env = {"TERRANE_VECTORS_DIR": "formal/terrane/vectors"},
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = DAEMON_CONFORMANCE_DEPS,
+)
+
+aos_rust_integration_test(
+    name = "capability_audit",
+    srcs = ["tests/capability_audit.rs"],
+    data = [
+        "//crates/terrane/terrane-cli:manifests",
+        "//formal/terrane:all_vectors",
+        "//formal/terrane:programs_lean",
+        "//pkgs/tools/_terrane:terrane_module_nix",
+    ],
+    env = {
+        "TERRANE_REPO_ROOT": ".",
+        "TERRANE_VECTORS_DIR": "formal/terrane/vectors",
+    },
+    deps = [":terrane_conformance"] + CONFORMANCE_DEPS,
+)
+
 aos_rust_clippy(
     name = "terrane_conformance_clippy",
     deps = [":terrane_conformance"],

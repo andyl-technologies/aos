@@ -1,0 +1,8 @@
+{"goodWriterScan": {"tipSeq": 1, "status": "ok", "entryCount": 1},
+ "cborValid": true,
+ "badWriterScan":
+ {"writer": "bad-writer",
+  "status": "corruptChain",
+  "seq": 1,
+  "reason": "corruptSegment"},
+ "badSigValidated": false}

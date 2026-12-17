@@ -8,8 +8,8 @@
 //! 2. Every directory under `formal/terrane/vectors/` is accounted for
 //!    (`65` model suites + `programs` = `66` directories).
 //! 3. Every `*.input.json` under `formal/terrane/vectors/*/` has an exact
-//!    matching `*.expected.json` (and vice versa), confirming all `861` model
-//!    vectors plus `programs/table` (`862` total) are present and covered.
+//!    matching `*.expected.json` (and vice versa), confirming all `875` model
+//!    vectors plus `programs/table` (`876` total) are present and covered.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -196,11 +196,11 @@ fn completeness_gate_covers_100_percent_of_model_commands_and_vectors() {
     }
 
     assert_eq!(
-        model_vector_count, 861,
-        "expected 861/861 model vectors across 65 suites"
+        model_vector_count, 875,
+        "expected 875/875 model vectors across 65 suites"
     );
     assert_eq!(
-        total_vector_count, 862,
-        "expected 862/862 total vectors (861 model + programs/table)"
+        total_vector_count, 876,
+        "expected 876/876 total vectors (875 model + programs/table)"
     );
 }

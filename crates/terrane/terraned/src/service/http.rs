@@ -22,7 +22,7 @@ use terrane_authz::{
     encode_token, parse_authorization_header_within_limits, parse_selector_header_bytes,
     verify_ed25519_strict, well_formed, within_limits,
 };
-use terrane_catalog::{ACCESS_NAMESPACE, AccessTouch, Selector, WalSegment};
+use terrane_catalog::{ACCESS_NAMESPACE, AccessTouch, WalSegment};
 use terrane_cbor::{CborValue, encode as encode_cbor};
 use terrane_core::base::Digest;
 use terrane_format::domain::Domain;
@@ -210,9 +210,11 @@ fn parse_selector_header(headers: &HeaderMap) -> Result<Vec<u8>, ()> {
     if values.next().is_some() {
         return Err(());
     }
-    let bytes = parse_selector_header_bytes(first.as_bytes()).map_err(|_| ())?;
-    Selector::decode(&bytes).map_err(|_| ())?;
-    Ok(bytes)
+    // Decode only the base64url transport framing here so proof verification
+    // receives the exact selector bytes signed by the caller; canonical CBOR
+    // decoding happens after authentication inside `terrane_wire::gateway`,
+    // matching `Terrane.Wire.Gateway` and `terrane-edge`.
+    parse_selector_header_bytes(first.as_bytes()).map_err(|_| ())
 }
 
 fn parse_wire_method(method: &HttpMethod) -> Option<Method> {

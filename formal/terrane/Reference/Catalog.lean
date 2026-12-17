@@ -553,6 +553,78 @@ private def runWal (j : Json) : Except String Json := do
       ("watermarkCorruptSlotScan", renderRes wmCorruptScan),
       ("oversizedSegmentRejected", Json.bool oversizedRejected)
     ]
+  | "cborValidBadSigQuarantine" =>
+    let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
+    let badWriter := utf8 (← optFieldAs? (α := String) j "badWriter" "bad-writer")
+    let goodWriter := utf8 (← optFieldAs? (α := String) j "goodWriter" "good-writer")
+    let now ← j.getObjValAs? Nat "now"
+    let issuerPk := symbolicSigScheme.publicKey (utf8 "issuer-secret")
+    let badTok := mkTestToken "issuer-secret" "bad-secret" badWriter (now + 5000) domain
+      ⟨[.literal (ascii "wal"), .literal badWriter], false⟩
+    let goodTok := mkTestToken "issuer-secret" "good-secret" goodWriter (now + 5000) domain
+      ⟨[.literal (ascii "wal"), .literal goodWriter], false⟩
+    let eBad1 : Wal.WalEntry := {
+      ns := ascii "nix", key := utf8 "bad-k1", contentId := mkDigest "bad-c1",
+      metadata := utf8 "m1", attestedAt := now
+    }
+    let eBad2 : Wal.WalEntry := {
+      ns := ascii "nix", key := utf8 "bad-k2", contentId := mkDigest "bad-c2",
+      metadata := utf8 "m2", attestedAt := now + 1
+    }
+    let eGood1 : Wal.WalEntry := {
+      ns := ascii "nix", key := utf8 "good-k1", contentId := mkDigest "good-c1",
+      metadata := utf8 "gm1", attestedAt := now
+    }
+    let validSeg1 := mkSignedWalSegment domain badWriter 1 Wal.genesisHash badTok "bad-secret" [eBad1]
+    let badSigSeg1 : Wal.Segment :=
+      ⟨{ validSeg1.header with signature := List.replicate 64 0xFF }, validSeg1.entries⟩
+    let badSigBytes := Wal.encodeSegment badSigSeg1
+    let cborDecoded := Wal.decodeSegment badSigBytes
+    let cborValid := cborDecoded == some badSigSeg1
+    let badSigValidated := Wal.validateSegment symbolicSigScheme symbolicAuthScheme [issuerPk]
+      Wal.Budget.standard defaultCatalogId domain ⟨badSigSeg1, 1, now⟩
+    let badSeg2 := mkSignedWalSegment domain badWriter 2 (Wal.segmentHash badSigSeg1)
+      badTok "bad-secret" [eBad2]
+    let badListed : List Wal.ListedWalObject := [
+      ⟨1, cborDecoded.map fun s => ⟨s, 1, now⟩⟩,
+      ⟨2, some ⟨badSeg2, 2, now + 1⟩⟩
+    ]
+    let badSlots := Wal.pullWriterSlots symbolicSigScheme symbolicAuthScheme [issuerPk]
+      Wal.Budget.standard defaultCatalogId domain badWriter badListed
+    let badScan := Wal.scanWriterSlots badWriter Wal.Watermark.empty badSlots
+    let goodSeg1 := mkSignedWalSegment domain goodWriter 1 Wal.genesisHash goodTok "good-secret" [eGood1]
+    let goodSlots := Wal.pullWriterSlots symbolicSigScheme symbolicAuthScheme [issuerPk]
+      Wal.Budget.standard defaultCatalogId domain goodWriter [⟨1, some ⟨goodSeg1, 1, now⟩⟩]
+    let goodScan := Wal.scanWriterSlots goodWriter Wal.Watermark.empty goodSlots
+    let renderRes : Wal.OverlayResult → Json
+      | .ok entries tip =>
+        Json.mkObj [
+          ("status", Json.str "ok"),
+          ("entryCount", toJson entries.length),
+          ("tipSeq", toJson tip.seq)
+        ]
+      | .gapDetected w exp =>
+        Json.mkObj [
+          ("status", Json.str "gapDetected"),
+          ("writer", Json.str (toText w)),
+          ("expectedSeq", toJson exp)
+        ]
+      | .corruptChain w seq reason =>
+        Json.mkObj [
+          ("status", Json.str "corruptChain"),
+          ("writer", Json.str (toText w)),
+          ("seq", toJson seq),
+          ("reason", Json.str (match reason with
+            | .equivocation => "equivocation"
+            | .brokenPrevHash => "brokenPrevHash"
+            | .corruptSegment => "corruptSegment"))
+        ]
+    return Json.mkObj [
+      ("cborValid", Json.bool cborValid),
+      ("badSigValidated", Json.bool badSigValidated),
+      ("badWriterScan", renderRes badScan),
+      ("goodWriterScan", renderRes goodScan)
+    ]
   | other => throw s!"unknown wal op {other}"
 
 /-! ## Decidable Multi-Domain Unified `Collect.Catalog` Trace Evaluator
@@ -1553,6 +1625,62 @@ private def runMultimap (j : Json) : Except String Json := do
       ("mismatchedKeySeqRejected", Json.bool badKeySeqRes.isNone),
       ("validKeyedResolutionSeq", seqOpt goodKeyRes),
       ("snapshotFloorBlocksCrossEpochRollback", Json.bool floorBlocksRollback)
+    ]
+  | "snapshotTrustedManifestResolution" =>
+    let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")
+    let snapKey := symbolicSigScheme.publicKey (utf8 "snap-authority")
+    let mkM (seq ep : Nat) (prevSeq : Nat) (prevHash : Digest) : Multimap.Manifest := {
+      catalogId := defaultCatalogId, domain := domain, seq := seq,
+      prevSeq := prevSeq, prevManifestHash := prevHash,
+      treeRoot := mkDigest s!"tree-{ep}-{seq}",
+      packDirRoot := mkDigest s!"pd-{ep}-{seq}",
+      watermarks := [],
+      recallRoot := (Provenance.RecallSet.mk []).root,
+      compactorEpoch := ep, createdAt := 100 * seq
+    }
+    let m1 := mkM 1 1 0 Wal.genesisHash
+    let m2 := mkM 2 1 1 (Multimap.manifestHash m1)
+    let snap1 := mkSignedSnapshotForManifest m1 ⟨[]⟩ "snap-authority"
+    let snap2BadSig := mkSignedSnapshotForManifest m2 ⟨[]⟩ "snap-authority" (tamperSig := true)
+    let snap2WrongSigner := mkSignedSnapshotForManifest m2 ⟨[]⟩ "rogue-authority"
+    let snap2WrongHashBase := mkSignedSnapshotForManifest m2 ⟨[]⟩ "snap-authority"
+    let snap2WrongHash :=
+      let tampered := { snap2WrongHashBase with manifestHash := mkDigest "wrong-manifest-hash" }
+      { tampered with signature := symbolicSign snapKey tampered.preimage }
+    let verifyManifestSnap (snaps : List (Nat × Provenance.Snapshot)) (m : Multimap.Manifest) : Bool :=
+      match snaps.find? (fun p => p.1 == m.seq) with
+      | none => false
+      | some (_, snap) =>
+        Provenance.checkFreshness symbolicSigScheme [snapKey] [] defaultCatalogId domain
+          .monotonic 0 0 snap none &&
+        snap.manifestSeq == m.seq &&
+        snap.catalogRoot == m.treeRoot &&
+        snap.recallRoot == m.recallRoot &&
+        snap.manifestHash == Multimap.manifestHash m
+    let k1 := Multimap.manifestKey domain 1 1
+    let k2 := Multimap.manifestKey domain 1 2
+    let unsignedHigher := Multimap.resolveLatestManifestKeyed defaultCatalogId domain
+      (verifyManifestSnap [(1, snap1)]) none [(k1, m1), (k2, m2)]
+    let badSigHigher := Multimap.resolveLatestManifestKeyed defaultCatalogId domain
+      (verifyManifestSnap [(1, snap1), (2, snap2BadSig)]) none [(k1, m1), (k2, m2)]
+    let rogueSignerHigher := Multimap.resolveLatestManifestKeyed defaultCatalogId domain
+      (verifyManifestSnap [(1, snap1), (2, snap2WrongSigner)]) none [(k1, m1), (k2, m2)]
+    let wrongHashHigher := Multimap.resolveLatestManifestKeyed defaultCatalogId domain
+      (verifyManifestSnap [(1, snap1), (2, snap2WrongHash)]) none [(k1, m1), (k2, m2)]
+    let onlyUnsigned := Multimap.resolveLatestManifestKeyed defaultCatalogId domain
+      (verifyManifestSnap []) none [(k1, m1)]
+    let onlyBadSig := Multimap.resolveLatestManifestKeyed defaultCatalogId domain
+      (verifyManifestSnap [(1, mkSignedSnapshotForManifest m1 ⟨[]⟩ "snap-authority" (tamperSig := true))])
+      none [(k1, m1)]
+    let seqOpt (r : Option Multimap.Manifest) : Json :=
+      match r with | some m => toJson m.seq | none => Json.null
+    return Json.mkObj [
+      ("unsignedHigherSeqResolved", seqOpt unsignedHigher),
+      ("badSigHigherSeqResolved", seqOpt badSigHigher),
+      ("rogueSignerHigherSeqResolved", seqOpt rogueSignerHigher),
+      ("wrongHashHigherSeqResolved", seqOpt wrongHashHigher),
+      ("onlyUnsignedRejected", Json.bool onlyUnsigned.isNone),
+      ("onlyBadSigRejected", Json.bool onlyBadSig.isNone)
     ]
   | "prefixScanAndAuthz" =>
     let domain ← parseDomainStr (← optFieldAs? (α := String) j "domain" "public")

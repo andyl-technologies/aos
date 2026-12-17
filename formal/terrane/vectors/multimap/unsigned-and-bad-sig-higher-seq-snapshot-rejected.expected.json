@@ -1,0 +1,6 @@
+{"wrongHashHigherSeqResolved": 1,
+ "unsignedHigherSeqResolved": 1,
+ "rogueSignerHigherSeqResolved": 1,
+ "onlyUnsignedRejected": true,
+ "onlyBadSigRejected": true,
+ "badSigHigherSeqResolved": 1}

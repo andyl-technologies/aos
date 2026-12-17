@@ -1225,7 +1225,7 @@ fn vectors_collect() {
             "readable": readable,
         }))
     });
-    assert_eq!(count, 14);
+    assert_eq!(count, 17);
 }
 
 #[test]
@@ -1239,5 +1239,5 @@ fn pr6_suite_list_matches_discovered_directories() {
         };
         total += pairs.len();
     }
-    assert_eq!(total, 36);
+    assert_eq!(total, 39);
 }
