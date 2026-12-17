@@ -115,6 +115,40 @@ impl ObjectStore for DynObjectStore {
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<ListEntry>, StoreError> {
         self.0.list_prefix(prefix).await
     }
+
+    async fn get_stream(
+        &self,
+        key: &str,
+    ) -> Result<Option<(HeadResult, terrane_store::ByteStream)>, StoreError> {
+        self.0.get_stream(key).await
+    }
+
+    async fn get_range_stream(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<terrane_store::ByteStream>, StoreError> {
+        self.0.get_range_stream(key, offset, len).await
+    }
+
+    async fn create_stream(
+        &self,
+        key: &str,
+        content_len: u64,
+        body: terrane_store::ByteStream,
+    ) -> Result<CreateOutcome, StoreError> {
+        self.0.create_stream(key, content_len, body).await
+    }
+
+    async fn list_prefix_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        max_keys: usize,
+    ) -> Result<terrane_store::ListPage, StoreError> {
+        self.0.list_prefix_page(prefix, cursor, max_keys).await
+    }
 }
 
 pub(super) struct AuthCreds {
@@ -133,7 +167,7 @@ impl AuthCreds {
                 .id()
                 .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
             return Ok(Self {
-                token: Some(bundle.token),
+                token: Some(bundle.token.clone()),
                 token_id,
                 signing_seed: bundle.holder_privkey,
             });

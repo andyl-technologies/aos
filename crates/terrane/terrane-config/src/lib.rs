@@ -19,15 +19,30 @@
 //!   and [`problems`].
 //! - [`parse`]: strict unknown-key-rejecting [`parse_config_json`] and
 //!   [`parse_config_toml`], plus [`ConfigParseError`].
+//! - [`secret`]: redacted, zeroize-on-drop [`SecretBytes`] / [`SecretSeed`]
+//!   wrappers, strict `0600` + `O_NOFOLLOW` [`load_secret_file`], and atomic
+//!   `0600` [`write_secret_file_atomic`].
+//! - [`daemon_rt`]: filtered `tracing` initialization ([`init_tracing`]),
+//!   native systemd [`sd_notify`], [`shutdown_signal`], and lightweight admin
+//!   HTTP server ([`spawn_admin_server`]).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod daemon_rt;
 pub mod parse;
 pub mod schema;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod secret;
 pub mod values;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use daemon_rt::{
+    AdminServerHandle, TargetLogFilter, init_tracing, sd_notify, sd_notify_socket, shutdown_signal,
+    spawn_admin_server,
+};
 pub use parse::{ConfigParseError, parse_config_json, parse_config_toml, unknown_config_key};
 pub use schema::{
     CacheConfig, CatalogConfig, CompactorConfig, Config, DEFAULT_COMPACTOR_BLOOM_BITS,
@@ -40,6 +55,11 @@ pub use schema::{
     freshness_allowed_by_catalog, gateway_problems, gc_problems, ipc_dir_problems, issuer_problems,
     legacy_cache_problems, problems, retention_problems, selector_allowed_by_catalog,
     tier_problems, timing_problems,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use secret::{
+    MAX_SECRET_FILE_BYTES, SECRET_FILE_MODE, SECRET_SEED_LEN, SecretBytes, SecretError, SecretSeed,
+    load_secret_file, write_secret_file_atomic,
 };
 pub use terrane_catalog::CatalogTiming;
 pub use values::{

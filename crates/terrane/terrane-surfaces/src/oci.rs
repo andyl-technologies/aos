@@ -487,13 +487,42 @@ pub fn encode_manifest_meta(meta: &ManifestMeta) -> Option<Vec<u8>> {
     .ok()
 }
 
-/// Decodes [`ManifestMeta`] from canonical 5-element CBOR
-/// (`Terrane.Cache.Oci.manifestMetaLayout`).
+/// Encodes [`ManifestMeta`] along with its exact manifest JSON byte length in
+/// a backwards-compatible 6-element canonical CBOR array.
 #[must_use]
-pub fn decode_manifest_meta(bytes: &[u8]) -> Option<ManifestMeta> {
+pub fn encode_manifest_meta_with_size(meta: &ManifestMeta, size: u64) -> Option<Vec<u8>> {
+    let subj = match &meta.subject {
+        None => CborValue::Array(Vec::new()),
+        Some(s) => CborValue::Array(vec![CborValue::Bytes(s.clone())]),
+    };
+    cbor_encode(&CborValue::Array(vec![
+        CborValue::Bytes(meta.media_type.clone()),
+        CborValue::Array(
+            meta.blob_refs
+                .iter()
+                .map(|b| CborValue::Bytes(b.clone()))
+                .collect(),
+        ),
+        CborValue::Array(
+            meta.manifest_refs
+                .iter()
+                .map(|m| CborValue::Bytes(m.clone()))
+                .collect(),
+        ),
+        subj,
+        content_to_cbor(&meta.content_ref),
+        CborValue::Uint(size),
+    ]))
+    .ok()
+}
+
+/// Decodes [`ManifestMeta`] along with its optional manifest JSON byte length
+/// from either the 5-element legacy layout or the 6-element sized layout.
+#[must_use]
+pub fn decode_manifest_meta_with_size(bytes: &[u8]) -> Option<(ManifestMeta, Option<u64>)> {
     let val = cbor_decode(bytes).ok()?;
     let items = val.as_array()?;
-    if items.len() != 5 {
+    if !matches!(items.len(), 5..=6) {
         return None;
     }
     let media_type = items[0].as_bytes()?.to_vec();
@@ -518,18 +547,33 @@ pub fn decode_manifest_meta(bytes: &[u8]) -> Option<ManifestMeta> {
         _ => return None,
     };
     let content_ref = content_from_cbor(&items[4]).ok()?;
+    let size = if items.len() == 6 {
+        Some(items[5].as_uint()?)
+    } else {
+        None
+    };
     if !blob_refs.iter().all(|h| valid_hash(h))
         || !manifest_refs.iter().all(|d| parse_digest(d).is_some())
     {
         return None;
     }
-    Some(ManifestMeta {
-        media_type,
-        blob_refs,
-        manifest_refs,
-        subject,
-        content_ref,
-    })
+    Some((
+        ManifestMeta {
+            media_type,
+            blob_refs,
+            manifest_refs,
+            subject,
+            content_ref,
+        },
+        size,
+    ))
+}
+
+/// Decodes [`ManifestMeta`] from canonical 5- or 6-element CBOR
+/// (`Terrane.Cache.Oci.manifestMetaLayout`).
+#[must_use]
+pub fn decode_manifest_meta(bytes: &[u8]) -> Option<ManifestMeta> {
+    decode_manifest_meta_with_size(bytes).map(|(meta, _)| meta)
 }
 
 /// Encodes a live tag target (`sha256:<64-hex>`) (`Terrane.Cache.Oci.encodeTagMeta`).

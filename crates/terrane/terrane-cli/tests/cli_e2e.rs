@@ -41,6 +41,16 @@ fn write_file(path: &Path, content: &[u8]) -> Result<(), String> {
     fs::write(path, content).map_err(|e| e.to_string())
 }
 
+fn write_key_file(path: &Path, content: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error::Error>> {
     let tmp = TempDir::new()?;
@@ -54,7 +64,7 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
     // 2. token issue (with auto-generated holder) + token issue with 32-byte PUBLIC KEY holder!
     let issuer_seed = [0x11u8; 32];
     let issuer_path = tmp.path().join("issuer.key");
-    fs::write(&issuer_path, issuer_seed)?;
+    write_key_file(&issuer_path, &issuer_seed)?;
 
     let holder_seed = [0x22u8; 32];
     let holder_sk = SigningKey::from_bytes(&holder_seed);
@@ -435,7 +445,7 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
 
     // 15. endorse heads/main + recall content/payload/token + promote private -> public
     let endorser_key_path = tmp.path().join("endorser.key");
-    fs::write(&endorser_key_path, [0x77u8; 32])?;
+    write_key_file(&endorser_key_path, &[0x77u8; 32])?;
     let endorse_json = run_cli_json(&[
         "endorse",
         "heads/main",
@@ -543,8 +553,8 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
     );
     let snap_key_path = tmp.path().join("snapshot.key");
     let ts_key_path = tmp.path().join("timestamp.key");
-    fs::write(&snap_key_path, [0x71u8; 32])?;
-    fs::write(&ts_key_path, [0x72u8; 32])?;
+    write_key_file(&snap_key_path, &[0x71u8; 32])?;
+    write_key_file(&ts_key_path, &[0x72u8; 32])?;
     let issuer_pub_hex = hex_encode(
         SigningKey::from_bytes(&issuer_seed)
             .verifying_key()
@@ -628,7 +638,7 @@ async fn push_pull_retain_and_jobs_against_real_fs_stores() -> Result<(), Box<dy
     let _ = run_cli_json(&["init", "--store", &remote_url, "--json"]).await?;
 
     let issuer_path = tmp.path().join("issuer.key");
-    fs::write(&issuer_path, [0x33u8; 32])?;
+    write_key_file(&issuer_path, &[0x33u8; 32])?;
     let token_path = tmp.path().join("tok.cbor");
     let _ = run_cli_json(&[
         "token",
@@ -721,8 +731,8 @@ async fn push_pull_retain_and_jobs_against_real_fs_stores() -> Result<(), Box<dy
     // Compact dry-run with retention age on local store using explicit keys.
     let snap_key_path = tmp.path().join("snapshot.key");
     let ts_key_path = tmp.path().join("timestamp.key");
-    fs::write(&snap_key_path, [0x81u8; 32])?;
-    fs::write(&ts_key_path, [0x82u8; 32])?;
+    write_key_file(&snap_key_path, &[0x81u8; 32])?;
+    write_key_file(&ts_key_path, &[0x82u8; 32])?;
     let issuer_pub_hex = hex_encode(
         SigningKey::from_bytes(&[0x33u8; 32])
             .verifying_key()
@@ -805,7 +815,7 @@ async fn writable_overlay_commit_merges_upper_and_refuses_special_nodes()
     let _ = run_cli_json(&["init", "--store", &store_url, "--json"]).await?;
 
     let issuer_path = tmp.path().join("issuer.key");
-    fs::write(&issuer_path, [0x44u8; 32])?;
+    write_key_file(&issuer_path, &[0x44u8; 32])?;
     let token_path = tmp.path().join("tok.cbor");
     let _ = run_cli_json(&[
         "token",
@@ -1352,7 +1362,7 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
     let (gw_url, gw_state) = spawn_mock_gateway().await?;
 
     let issuer_path = tmp.path().join("issuer.key");
-    fs::write(&issuer_path, [0x55u8; 32])?;
+    write_key_file(&issuer_path, &[0x55u8; 32])?;
     let token_path = tmp.path().join("gw.tok");
     let _ = run_cli_json(&[
         "token",

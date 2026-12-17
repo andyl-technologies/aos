@@ -234,6 +234,14 @@ where
         backend.get(key).await
     }
 
+    async fn get_stream(
+        &self,
+        key: &str,
+    ) -> Result<Option<(HeadResult, crate::backend::ByteStream)>, StoreError> {
+        let (_, backend) = self.resolve_for(key, StoreOp::Get)?;
+        backend.get_stream(key).await
+    }
+
     async fn get_range(
         &self,
         key: &str,
@@ -244,9 +252,29 @@ where
         backend.get_range(key, offset, len).await
     }
 
+    async fn get_range_stream(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<crate::backend::ByteStream>, StoreError> {
+        let (_, backend) = self.resolve_for(key, StoreOp::Get)?;
+        backend.get_range_stream(key, offset, len).await
+    }
+
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
         let (_, backend) = self.resolve_for(key, StoreOp::Get)?;
         backend.head(key).await
+    }
+
+    async fn create_stream(
+        &self,
+        key: &str,
+        content_len: u64,
+        body: crate::backend::ByteStream,
+    ) -> Result<CreateOutcome, StoreError> {
+        let (_, backend) = self.resolve_for(key, StoreOp::Create)?;
+        backend.create_stream(key, content_len, body).await
     }
 
     async fn create(&self, key: &str, value: Bytes) -> Result<CreateOutcome, StoreError> {

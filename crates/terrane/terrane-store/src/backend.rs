@@ -1,29 +1,55 @@
 //! Asynchronous [`ObjectStore`] trait and key-class/mode-enforcing [`TypedStore`].
 
+use std::pin::Pin;
+
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use futures_util::{Stream, StreamExt as _, stream};
 use terrane_format::keys::StoreKey;
 
 use crate::clock::NonceSource;
 use crate::error::StoreError;
 use crate::model::{
-    CreateOutcome, GetResult, HeadResult, ListEntry, OpenMode, StoreOp, SwapOutcome,
+    CreateOutcome, GetResult, HeadResult, ListEntry, ListPage, OpenMode, StoreOp, SwapOutcome,
     key_class_permits,
 };
 use crate::probe::{probe_create_only, probe_create_swap, probe_store};
 
+/// Boxed asynchronous byte stream yielded by streaming [`ObjectStore`] reads
+/// and accepted by [`ObjectStore::create_stream`].
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, StoreError>> + Send>>;
+
 /// Low-level object store interface providing read-after-write single-key
-/// primitives and eventually-consistent prefix listing (`Terrane.Store`).
+/// primitives, streaming object I/O, and paginated prefix listing (`Terrane.Store`).
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
     /// Reads the value and metadata stored under `key`, or `None` if absent.
     async fn get(&self, key: &str) -> Result<Option<GetResult>, StoreError>;
 
+    /// Opens a streaming read of `key`, returning object metadata alongside a
+    /// [`ByteStream`] without buffering the full object in memory when
+    /// supported by the backend.
+    async fn get_stream(&self, key: &str) -> Result<Option<(HeadResult, ByteStream)>, StoreError> {
+        let Some(res) = self.get(key).await? else {
+            return Ok(None);
+        };
+        let head = HeadResult {
+            size: res.value.len() as u64,
+            etag: res.etag,
+            created: res.created,
+            modified: res.modified,
+            store_now: res.store_now,
+        };
+        let body: ByteStream = Box::pin(stream::once(async move { Ok(res.value) }));
+        Ok(Some((head, body)))
+    }
+
     /// Reads up to `len` bytes starting at byte `offset` of `key`, or `None`
     /// if `key` is absent or `offset` lies at or past EOF.
     ///
     /// Backends that support positional reads (`FsStore`, `MemoryBucket`,
-    /// `S3Store`) override this method to transfer only `[offset, offset + len)`.
+    /// `S3Store`, `GcsJsonStore`) override this method to transfer only
+    /// `[offset, offset + len)`.
     async fn get_range(
         &self,
         key: &str,
@@ -46,11 +72,69 @@ pub trait ObjectStore: Send + Sync {
         Ok(Some(res.value.slice(start..end)))
     }
 
+    /// Opens a streaming ranged read of up to `len` bytes starting at byte
+    /// `offset` of `key`, or `None` if `key` is absent or `offset` lies at or
+    /// past EOF.
+    async fn get_range_stream(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<ByteStream>, StoreError> {
+        let Some(bytes) = self.get_range(key, offset, len).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Box::pin(stream::once(async move { Ok(bytes) }))))
+    }
+
     /// Reads metadata for `key` without transferring its body, or `None` if absent.
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError>;
 
     /// Atomically creates `key` with `value` only if `key` does not already exist.
     async fn create(&self, key: &str, value: Bytes) -> Result<CreateOutcome, StoreError>;
+
+    /// Atomically creates `key` by streaming `content_len` bytes from `body`
+    /// only if `key` does not already exist.
+    ///
+    /// Backends that support native streaming uploads (`FsStore`, `S3Store`
+    /// multipart upload, `GcsJsonStore` resumable upload) override this method
+    /// to avoid buffering large objects in RAM.
+    async fn create_stream(
+        &self,
+        key: &str,
+        content_len: u64,
+        mut body: ByteStream,
+    ) -> Result<CreateOutcome, StoreError> {
+        let cap = usize::try_from(content_len).map_err(|_| StoreError::InvalidResponse {
+            message: "create_stream content_len exceeds platform usize".to_owned(),
+        })?;
+        let mut buf = BytesMut::with_capacity(cap.min(4 * 1024 * 1024));
+        let mut received = 0u64;
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk?;
+            received = received.checked_add(chunk.len() as u64).ok_or_else(|| {
+                StoreError::InvalidResponse {
+                    message: "create_stream byte count overflow".to_owned(),
+                }
+            })?;
+            if received > content_len {
+                return Err(StoreError::InvalidResponse {
+                    message: format!(
+                        "create_stream body exceeded declared content_len ({content_len})"
+                    ),
+                });
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        if received != content_len {
+            return Err(StoreError::InvalidResponse {
+                message: format!(
+                    "create_stream body length {received} did not match declared content_len {content_len}"
+                ),
+            });
+        }
+        self.create(key, buf.freeze()).await
+    }
 
     /// Atomically replaces `key` with `value` only if `key` currently carries `expected_etag`.
     async fn swap(
@@ -65,6 +149,43 @@ pub trait ObjectStore: Send + Sync {
 
     /// Lists keys beginning with `prefix`, sorted lexicographically by key.
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<ListEntry>, StoreError>;
+
+    /// Lists at most `max_keys` keys beginning with `prefix`, optionally
+    /// resuming after `cursor`.
+    ///
+    /// Backends that support native server-side pagination (`S3Store`,
+    /// `GcsJsonStore`, `FsStore`) override this method to avoid allocating an
+    /// unbounded `Vec<ListEntry>`.
+    async fn list_prefix_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        max_keys: usize,
+    ) -> Result<ListPage, StoreError> {
+        let limit = max_keys.max(1);
+        let mut all = self.list_prefix(prefix).await?;
+        all.sort();
+        let filtered: Vec<ListEntry> = match cursor {
+            Some(after) => all
+                .into_iter()
+                .filter(|entry| entry.key.as_str() > after)
+                .collect(),
+            None => all,
+        };
+        if filtered.len() > limit {
+            let entries: Vec<ListEntry> = filtered.into_iter().take(limit).collect();
+            let next_cursor = entries.last().map(|e| e.key.clone());
+            Ok(ListPage {
+                entries,
+                next_cursor,
+            })
+        } else {
+            Ok(ListPage {
+                entries: filtered,
+                next_cursor: None,
+            })
+        }
+    }
 }
 
 /// Wrapper around an [`ObjectStore`] that enforces both:
@@ -254,5 +375,68 @@ impl<B: ObjectStore> TypedStore<B> {
     /// Returns any backend listing error.
     pub async fn list_prefix(&self, prefix: &str) -> Result<Vec<ListEntry>, StoreError> {
         self.backend.list_prefix(prefix).await
+    }
+
+    /// Opens a streaming read of `key`, enforcing key-class rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ProbeKeyForbidden`], [`StoreError::Format`], or any backend error.
+    pub async fn get_stream(
+        &self,
+        key: &StoreKey,
+    ) -> Result<Option<(HeadResult, ByteStream)>, StoreError> {
+        let rendered = self.authorize(key, StoreOp::Get)?;
+        self.backend.get_stream(&rendered).await
+    }
+
+    /// Opens a streaming ranged read of `key`, enforcing key-class rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ProbeKeyForbidden`], [`StoreError::Format`], or any backend error.
+    pub async fn get_range_stream(
+        &self,
+        key: &StoreKey,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<ByteStream>, StoreError> {
+        let rendered = self.authorize(key, StoreOp::Get)?;
+        self.backend.get_range_stream(&rendered, offset, len).await
+    }
+
+    /// Atomically creates `key` by streaming `content_len` bytes from `body`,
+    /// enforcing both key-class and open-mode rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::ReadOnly`], [`StoreError::KeyClassViolation`],
+    /// [`StoreError::ProbeKeyForbidden`], or any backend error.
+    pub async fn create_stream(
+        &self,
+        key: &StoreKey,
+        content_len: u64,
+        body: ByteStream,
+    ) -> Result<CreateOutcome, StoreError> {
+        let rendered = self.authorize(key, StoreOp::Create)?;
+        self.backend
+            .create_stream(&rendered, content_len, body)
+            .await
+    }
+
+    /// Lists at most `max_keys` keys matching `prefix` starting after `cursor`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any backend listing error.
+    pub async fn list_prefix_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        max_keys: usize,
+    ) -> Result<ListPage, StoreError> {
+        self.backend
+            .list_prefix_page(prefix, cursor, max_keys)
+            .await
     }
 }

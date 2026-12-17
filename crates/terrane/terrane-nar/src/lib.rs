@@ -26,6 +26,9 @@ pub mod nar;
 pub mod narinfo;
 pub mod store_path;
 
-pub use nar::{Lit, deserialize, encode, parse, serialize};
+pub use nar::{
+    Lit, NarDigestSummary, NarStreamError, deserialize, encode, parse, serialize,
+    serialize_nar_stream, validate_nar_stream,
+};
 pub use narinfo::{Facts, Line, Narinfo, Problem};
 pub use store_path::{DEFAULT_STORE_DIR, StorePath};

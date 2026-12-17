@@ -551,26 +551,80 @@ impl NixBindingWalMeta {
     }
 
     /// Decodes a [`NixBindingWalMeta`] from canonical CBOR bytes, enforcing
-    /// `metadata_digest.len() == 32`.
+    /// `metadata_digest.len() == 32`. Accepts both the base 3-element layout
+    /// and extended 4/5-element layouts carrying `(nar_size, ref_hashes)`.
     #[must_use]
     pub fn decode(bytes: &[u8]) -> Option<Self> {
-        let value = cbor_decode(bytes).ok()?;
-        let items = value.as_array()?;
-        if items.len() != 3 {
-            return None;
-        }
-        let payload_content_ref = content_from_cbor(&items[0]).ok()?;
-        let nar_content_ref = content_from_cbor(&items[1]).ok()?;
-        let metadata_digest = items[2].as_bytes()?.to_vec();
-        if metadata_digest.len() != 32 {
-            return None;
-        }
-        Some(Self {
+        decode_nix_wal_meta_details(bytes).map(|(meta, _, _)| meta)
+    }
+}
+
+/// Encodes [`NixBindingWalMeta`] along with logical uncompressed `nar_size`
+/// bytes and referenced store-path 32-character hashes (`ref_hashes`) in a
+/// backwards-compatible 5-element canonical CBOR array.
+///
+/// # Errors
+///
+/// Returns [`terrane_cbor::CborError`] if CBOR encoding fails.
+pub fn encode_nix_wal_meta_with_details(
+    meta: &NixBindingWalMeta,
+    nar_size: u64,
+    ref_hashes: &[Vec<u8>],
+) -> Result<Vec<u8>, terrane_cbor::CborError> {
+    cbor_encode(&CborValue::Array(vec![
+        content_to_cbor(&meta.payload_content_ref),
+        content_to_cbor(&meta.nar_content_ref),
+        CborValue::Bytes(meta.metadata_digest.clone()),
+        CborValue::Uint(nar_size),
+        CborValue::Array(
+            ref_hashes
+                .iter()
+                .map(|h| CborValue::Bytes(h.clone()))
+                .collect(),
+        ),
+    ]))
+}
+
+/// Decodes [`NixBindingWalMeta`] along with optional `nar_size` and referenced
+/// store-path hashes (`ref_hashes`) from 3-, 4-, or 5-element canonical CBOR.
+#[must_use]
+pub fn decode_nix_wal_meta_details(
+    bytes: &[u8],
+) -> Option<(NixBindingWalMeta, Option<u64>, Vec<Vec<u8>>)> {
+    let value = cbor_decode(bytes).ok()?;
+    let items = value.as_array()?;
+    if !matches!(items.len(), 3..=5) {
+        return None;
+    }
+    let payload_content_ref = content_from_cbor(&items[0]).ok()?;
+    let nar_content_ref = content_from_cbor(&items[1]).ok()?;
+    let metadata_digest = items[2].as_bytes()?.to_vec();
+    if metadata_digest.len() != 32 {
+        return None;
+    }
+    let nar_size = if items.len() >= 4 {
+        Some(items[3].as_uint()?)
+    } else {
+        None
+    };
+    let ref_hashes = if items.len() == 5 {
+        items[4]
+            .as_array()?
+            .iter()
+            .map(|v| v.as_bytes().map(Vec::from))
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    Some((
+        NixBindingWalMeta {
             payload_content_ref,
             nar_content_ref,
             metadata_digest,
-        })
-    }
+        },
+        nar_size,
+        ref_hashes,
+    ))
 }
 
 /// Extracts the 32-byte `nix_binding_metadata_digest` from `Variant.metadata`:

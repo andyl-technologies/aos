@@ -51,7 +51,7 @@ use terrane_wire::{
     decode_wal_pack_put_response, encode_has_request, encode_presign_request,
     encode_recall_request, encode_selector,
 };
-use url::{Host, Url};
+use url::Url;
 
 use crate::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
 use crate::error::StoreError;
@@ -482,18 +482,6 @@ impl HttpGatewayClient {
         }
     }
 
-    fn is_loopback_host(url: &Url) -> bool {
-        match url.host() {
-            Some(Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(Host::Ipv6(ip)) => ip.is_loopback(),
-            Some(Host::Domain(domain)) => {
-                domain.eq_ignore_ascii_case("localhost")
-                    || domain.eq_ignore_ascii_case("localhost.")
-            }
-            None => false,
-        }
-    }
-
     fn same_origin(a: &Url, b: &Url) -> bool {
         a.scheme() == b.scheme()
             && a.host() == b.host()
@@ -569,6 +557,12 @@ impl HttpGatewayClient {
                     .to_owned(),
             });
         }
+        if home_url.query().is_some() || home_url.fragment().is_some() {
+            return Err(StoreError::Http {
+                status: Some(StatusCode::MISDIRECTED_REQUEST.as_u16()),
+                message: "refused 421 NotServed home URL containing query or fragment".to_owned(),
+            });
+        }
         if home_url.host_str().is_none() {
             return Err(StoreError::InvalidResponse {
                 message: "421 NotServed home URL missing host".to_owned(),
@@ -580,11 +574,8 @@ impl HttpGatewayClient {
             .iter()
             .any(|allowed| Self::matches_allowed_home(home_url, allowed));
         let same_origin = Self::same_origin(&self.base_url, home_url);
-        let same_loopback_host = self.base_url.scheme() == home_url.scheme()
-            && self.base_url.host() == home_url.host()
-            && Self::is_loopback_host(&self.base_url);
 
-        if !(explicit_allow || same_origin || same_loopback_host) {
+        if !(explicit_allow || same_origin) {
             return Err(StoreError::Http {
                 status: Some(StatusCode::MISDIRECTED_REQUEST.as_u16()),
                 message: format!(
@@ -953,17 +944,18 @@ impl HttpGatewayClient {
 
     /// Downloads a full pack or byte range via `GET /v1/<domain>/packs/<id>`.
     ///
-    /// - A zero-length range (`length == 0`) returns empty bytes immediately
-    ///   without issuing an invalid `Range: bytes=0-0` HTTP request.
+    /// - A zero-length range (`length == 0`) is rejected with
+    ///   [`StoreError::InvalidResponse`] rather than fabricating an empty
+    ///   existence response without contacting the gateway.
     /// - Ranged requests strictly require `206 Partial Content` and an exact
     ///   byte length matching `range.length`; full requests strictly require
     ///   `200 OK` and are capped at 256 MiB.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] on range overflow, oversized response, status
-    /// mismatch (`206` vs `200`), body length mismatch, or non-404
-    /// HTTP/transport failure.
+    /// Returns [`StoreError`] on zero-length or overflowing range, oversized
+    /// response, status mismatch (`206` vs `200`), body length mismatch, or
+    /// non-404 HTTP/transport failure.
     pub async fn get_pack(
         &self,
         domain: &Domain,
@@ -973,7 +965,9 @@ impl HttpGatewayClient {
         let mut headers = Vec::new();
         let max_success_bytes = if let Some(r) = range {
             if r.length == 0 {
-                return Ok(Some((Bytes::new(), self.clock.realtime_secs())));
+                return Err(StoreError::InvalidResponse {
+                    message: "requested pack byte range length must be non-zero".to_owned(),
+                });
             }
             if r.length > MAX_PACK_RESPONSE_BYTES as u64 {
                 return Err(StoreError::InvalidResponse {
@@ -1731,6 +1725,7 @@ mod tests {
             .await;
 
         let (gw421, _, _) = make_test_client(edge_url, 2);
+        let gw421 = gw421.with_allowed_homes(vec![home_url.clone()]);
         let Ok((bits, store_now)) = gw421.has(&Domain::Public, &[pack_id]).await else {
             panic!("has across 421");
         };
@@ -1862,7 +1857,7 @@ mod tests {
         .await;
 
         let (gw_rng, _, _) = make_test_client(rng_url, 0);
-        let Ok(Some((empty, _))) = gw_rng
+        let zero_range = gw_rng
             .get_pack(
                 &Domain::Public,
                 pack_id,
@@ -1871,11 +1866,11 @@ mod tests {
                     length: 0,
                 }),
             )
-            .await
-        else {
-            panic!("zero-length range");
-        };
-        assert!(empty.is_empty());
+            .await;
+        assert!(matches!(
+            zero_range,
+            Err(StoreError::InvalidResponse { .. })
+        ));
 
         let Ok(Some((slice, _))) = gw_rng
             .get_pack(
@@ -2025,6 +2020,37 @@ mod tests {
         assert!(
             gw_allowed
                 .validate_misdirected_home(&https_edge, &http_downgrade)
+                .is_err()
+        );
+
+        // Cross-port loopback redirection without explicit allowlist is refused,
+        // and query/fragment on home URLs are always refused.
+        let Ok(loopback_a) = Url::parse("http://127.0.0.1:8080") else {
+            panic!("loopback a");
+        };
+        let Ok(loopback_b) = Url::parse("http://127.0.0.1:9090") else {
+            panic!("loopback b");
+        };
+        let Ok(query_home) = Url::parse("https://edge.example.com/v2?x=1") else {
+            panic!("query home");
+        };
+        let Ok(frag_home) = Url::parse("https://edge.example.com/v2#frag") else {
+            panic!("frag home");
+        };
+        let (gw_loop, _, _) = make_test_client(loopback_a.clone(), 0);
+        assert!(
+            gw_loop
+                .validate_misdirected_home(&loopback_a, &loopback_b)
+                .is_err()
+        );
+        assert!(
+            gw_allowed
+                .validate_misdirected_home(&https_edge, &query_home)
+                .is_err()
+        );
+        assert!(
+            gw_allowed
+                .validate_misdirected_home(&https_edge, &frag_home)
                 .is_err()
         );
     }

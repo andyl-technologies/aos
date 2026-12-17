@@ -13,6 +13,10 @@ use rustix::fs::{
     symlinkat, unlinkat,
 };
 use terrane_core::base::ContentRef;
+use terrane_core::chunker::ChunkerProfile;
+use terrane_core::content::{
+    CborManifestCodec, ContentError, ContentObject, ProductionHash, store_stream,
+};
 use terrane_core::tree::Node;
 use thiserror::Error;
 
@@ -483,13 +487,53 @@ fn list_dir_names(
     Ok(names)
 }
 
+fn stream_regular_file<W>(
+    fd: OwnedFd,
+    path: &FsPath,
+    profile: &ChunkerProfile,
+    on_object: &mut W,
+) -> Result<Found, CheckoutError>
+where
+    W: FnMut(ContentObject) -> Result<(), CheckoutError>,
+{
+    let fd_stat = fstat(&fd).map_err(|err| errno_to_io(path.to_path_buf(), err))?;
+    if FileType::from_raw_mode(fd_stat.st_mode) != FileType::RegularFile {
+        return Ok(Found::Other);
+    }
+
+    let mode = fd_stat.st_mode & 0o7777;
+    let file = File::from(fd);
+    let mut callback_err: Option<CheckoutError> = None;
+
+    let res = store_stream(profile, &ProductionHash, &CborManifestCodec, file, |obj| {
+        if let Err(err) = on_object(obj) {
+            let msg = err.to_string();
+            callback_err = Some(err);
+            return Err(ContentError::Io(msg));
+        }
+        Ok(())
+    });
+
+    if let Some(err) = callback_err {
+        return Err(err);
+    }
+
+    let (content, size) = res.map_err(|err| CheckoutError::Content(err.to_string()))?;
+    Ok(Found::File {
+        mode,
+        size,
+        content,
+    })
+}
+
 /// Scans `root_path` using `lstat` (`AtFlags::SYMLINK_NOFOLLOW`) and
 /// descriptor-relative `openat`/`readlinkat`, returning a [`Found`] tree suitable
 /// for [`crate::model::ingest_root`].
 ///
 /// Traverses directories iteratively using an explicit heap stack, closes every
 /// `Dir` iterator before descending, bounds simultaneously open directory FDs,
-/// and enforces [`MAX_SCAN_FILE_BYTES`] per regular file.
+/// and enforces [`MAX_SCAN_FILE_BYTES`] per regular file. For arbitrarily large
+/// files without a 256 MiB heap buffer, use [`scan_directory_streaming`].
 ///
 /// # Errors
 ///
@@ -499,6 +543,50 @@ fn list_dir_names(
 pub fn scan_directory<W>(root_path: &FsPath, mut store_content: W) -> Result<Found, CheckoutError>
 where
     W: FnMut(&[u8]) -> Result<ContentRef, CheckoutError>,
+{
+    scan_root_with(root_path, &mut |fd, path| match read_regular_file_bounded(
+        fd,
+        path,
+        MAX_SCAN_FILE_BYTES,
+    )? {
+        Some((mode, bytes)) => {
+            let content = store_content(&bytes)?;
+            Ok(Found::File {
+                mode,
+                size: bytes.len() as u64,
+                content,
+            })
+        }
+        None => Ok(Found::Other),
+    })
+}
+
+/// Streaming variant of [`scan_directory`] that feeds every regular file
+/// directly through [`terrane_core::chunker::StreamingChunker`] (via
+/// [`store_stream`]) into `on_object` without buffering entire files in heap
+/// memory or enforcing [`MAX_SCAN_FILE_BYTES`].
+///
+/// # Errors
+///
+/// Returns [`CheckoutError::Io`] or [`CheckoutError::Content`] if reading
+/// metadata, streaming file bytes, reading symlink targets, or invoking
+/// `on_object` fails.
+pub fn scan_directory_streaming<W>(
+    root_path: &FsPath,
+    profile: &ChunkerProfile,
+    mut on_object: W,
+) -> Result<Found, CheckoutError>
+where
+    W: FnMut(ContentObject) -> Result<(), CheckoutError>,
+{
+    scan_root_with(root_path, &mut |fd, path| {
+        stream_regular_file(fd, path, profile, &mut on_object)
+    })
+}
+
+fn scan_root_with<F>(root_path: &FsPath, ingest_file: &mut F) -> Result<Found, CheckoutError>
+where
+    F: FnMut(OwnedFd, &FsPath) -> Result<Found, CheckoutError>,
 {
     let stat = statat(CWD, root_path, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|err| errno_to_io(root_path.to_path_buf(), err))?;
@@ -512,7 +600,7 @@ where
                 Mode::empty(),
             )
             .map_err(|err| errno_to_io(root_path.to_path_buf(), err))?;
-            scan_dir_fd(dir_fd, root_path, &mut store_content)
+            scan_dir_fd(dir_fd, root_path, ingest_file)
         }
         FileType::RegularFile => {
             let fd = openat(
@@ -522,17 +610,7 @@ where
                 Mode::empty(),
             )
             .map_err(|err| errno_to_io(root_path.to_path_buf(), err))?;
-            match read_regular_file_bounded(fd, root_path, MAX_SCAN_FILE_BYTES)? {
-                Some((mode, bytes)) => {
-                    let content = store_content(&bytes)?;
-                    Ok(Found::File {
-                        mode,
-                        size: bytes.len() as u64,
-                        content,
-                    })
-                }
-                None => Ok(Found::Other),
-            }
+            ingest_file(fd, root_path)
         }
         FileType::Symlink => {
             let target = readlinkat(CWD, root_path, Vec::new())
@@ -545,13 +623,13 @@ where
     }
 }
 
-fn scan_dir_fd<W>(
+fn scan_dir_fd<F>(
     root_dir_fd: OwnedFd,
     root_display: &FsPath,
-    store_content: &mut W,
+    ingest_file: &mut F,
 ) -> Result<Found, CheckoutError>
 where
-    W: FnMut(&[u8]) -> Result<ContentRef, CheckoutError>,
+    F: FnMut(OwnedFd, &FsPath) -> Result<Found, CheckoutError>,
 {
     struct ScanFrame {
         dir_fd: Option<OwnedFd>,
@@ -677,18 +755,7 @@ where
                     Mode::empty(),
                 )
                 .map_err(|err| errno_to_io(child_display.clone(), err))?;
-                let child =
-                    match read_regular_file_bounded(fd, &child_display, MAX_SCAN_FILE_BYTES)? {
-                        Some((mode, bytes)) => {
-                            let content = store_content(&bytes)?;
-                            Found::File {
-                                mode,
-                                size: bytes.len() as u64,
-                                content,
-                            }
-                        }
-                        None => Found::Other,
-                    };
+                let child = ingest_file(fd, &child_display)?;
                 frame.entries.push((name, child));
                 stack.push(frame);
             }
@@ -930,5 +997,74 @@ mod tests {
         };
         let err = read_regular_file_bounded(fd, &path, 32);
         assert!(matches!(err, Err(CheckoutError::Content(_))));
+    }
+
+    #[test]
+    fn scan_directory_streaming_chunks_files_without_full_file_buffering() {
+        use terrane_core::chunker::production_gear_table;
+        use terrane_core::content::read as content_read;
+
+        let Ok(tmp) = TempDir::new() else {
+            panic!("tempdir");
+        };
+        let small = b"inline-small".to_vec();
+        let big: Vec<u8> = (0..4096usize)
+            .map(|i| ((i * 17 + 3) & 0xff) as u8)
+            .collect();
+        assert!(std::fs::write(tmp.path().join("small.txt"), &small).is_ok());
+        assert!(std::fs::write(tmp.path().join("big.bin"), &big).is_ok());
+
+        let Ok(profile) = ChunkerProfile::new(
+            64,
+            128,
+            256,
+            0x0000_0000_0003_0000,
+            0x0000_0000_0001_0000,
+            production_gear_table(),
+        ) else {
+            panic!("profile");
+        };
+
+        let mut objects: BTreeMap<Digest, Vec<u8>> = BTreeMap::new();
+        let Ok(found) = scan_directory_streaming(tmp.path(), &profile, |obj| {
+            objects.insert(obj.id, obj.body);
+            Ok(())
+        }) else {
+            panic!("scan_directory_streaming");
+        };
+        let Ok(tree) = ingest_root(&found) else {
+            panic!("ingest_root");
+        };
+
+        let Some(Node::File {
+            size: small_size,
+            content: small_ref,
+            ..
+        }) = tree.lookup(&[b"small.txt"])
+        else {
+            panic!("missing small.txt");
+        };
+        assert_eq!(*small_size, small.len() as u64);
+        assert!(matches!(small_ref, ContentRef::Inline(_)));
+
+        let Some(Node::File {
+            size: big_size,
+            content: big_ref,
+            ..
+        }) = tree.lookup(&[b"big.bin"])
+        else {
+            panic!("missing big.bin");
+        };
+        assert_eq!(*big_size, big.len() as u64);
+        assert!(matches!(big_ref, ContentRef::Chunked(_)));
+
+        let read_back = content_read(
+            &profile,
+            &ProductionHash,
+            &CborManifestCodec,
+            |id| objects.get(id).cloned(),
+            big_ref,
+        );
+        assert_eq!(read_back, Ok(big));
     }
 }
