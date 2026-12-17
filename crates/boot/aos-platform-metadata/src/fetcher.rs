@@ -162,12 +162,7 @@ impl UserData {
                         "unsupported bundle pointer"
                     );
                     validate_bundle_url(&pointer.url)?;
-                    anyhow::ensure!(
-                        format!("sha256:{}", pointer.sha256)
-                            .parse::<aos_core::Sha256Digest>()
-                            .is_ok(),
-                        "bundle pointer requires lowercase SHA-256"
-                    );
+                    validate_lowercase_sha256(&pointer.sha256)?;
                     let body = http
                         .get_pinned(
                             &pointer.url,
@@ -231,7 +226,24 @@ fn validate_bundle_url(value: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_lowercase_sha256(value: &str) -> Result<()> {
+    anyhow::ensure!(
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "pointer sha256 must be 64 lowercase hexadecimal characters"
+    );
+    Ok(())
+}
+
 async fn resolve_pointer(pointer: PointerDoc, http: &dyn MetadataHttp) -> Result<ResolvedUserData> {
+    validate_bundle_url(&pointer.host_nix_url)?;
+    validate_lowercase_sha256(&pointer.sha256)?;
+    if let Some(sig_url) = pointer.sig_url.as_deref() {
+        validate_bundle_url(sig_url)?;
+    }
+
     let payload = http
         .get_pinned(
             &pointer.host_nix_url,
@@ -245,6 +257,11 @@ async fn resolve_pointer(pointer: PointerDoc, http: &dyn MetadataHttp) -> Result
         })?
         .into_ok_body()
         .ok_or_else(|| anyhow!("host.nix pointer returned no body"))?;
+    anyhow::ensure!(
+        aos_core::digest::sha256_hex(&payload) == pointer.sha256,
+        "host.nix content digest does not match pointer"
+    );
+
     let sig = match pointer.sig_url {
         Some(url) => Some(
             http.get(&url, &[], super::http::MAX_SIGNATURE_BYTES)

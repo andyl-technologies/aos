@@ -58,6 +58,58 @@ let
       ];
     })
     .config;
+  hardened =
+    (lib.evalModules {
+      inherit lib;
+      specialArgs = {inherit package;};
+      modules = [
+        ../../lib/effects/module.nix
+        ../../pkgs/system/_service-management/module.nix
+        ../../pkgs/boot/_aos-boot-storage/options.nix
+        ../../pkgs/boot/_aos-boot-storage/measurement-options.nix
+        ../../pkgs/system/_aos-systemd-var-policy/module.nix
+        {
+          options.aos.boot.stage = lib.mkOption {type = lib.types.enum ["host" "initrd"];};
+          options.aos.security.level = lib.mkOption {
+            type = lib.types.nullOr lib.types.str;
+            default = null;
+          };
+          config = {
+            aos.boot.stage = "initrd";
+            aos.security.level = "hardened";
+            aos.boot.secureBoot.measuredBoot = {
+              enable = true;
+              _effectivePcrPublicKey = "${package}/pcr.pem";
+            };
+          };
+        }
+      ];
+    })
+    .config;
+  canonical =
+    (lib.evalModules {
+      inherit lib;
+      specialArgs = {inherit package;};
+      modules = [
+        ../../lib/effects/module.nix
+        ../../pkgs/system/_service-management/module.nix
+        ../../pkgs/boot/_aos-boot-storage/options.nix
+        ../../pkgs/boot/_aos-boot-storage/measurement-options.nix
+        ../../pkgs/system/_aos-systemd-var-policy/module.nix
+        ../../modules/base/_measured-var-no-setup-mode.nix
+        {
+          options.aos.boot.stage = lib.mkOption {type = lib.types.enum ["host" "initrd"];};
+          config = {
+            aos.boot.stage = "initrd";
+            aos.boot.secureBoot.measuredBoot = {
+              enable = true;
+              _effectivePcrPublicKey = "${package}/pcr.pem";
+            };
+          };
+        }
+      ];
+    })
+    .config;
   initrd = (evaluate "initrd" true).config;
   normal = (evaluate "initrd" false).config;
   host = (evaluate "host" true).config;
@@ -72,7 +124,14 @@ in {
       "11+14"
       "7+12+13"
       "/run/native-recovery.key"
+      "1"
     ];
+  hardenedDisablesSetupMode =
+    !hardened.aos.security.measuredVar.allowSetupMode
+    && (builtins.elemAt (builtins.head hardened.aos.services."measured-var.aos-var-crypt".lifecycle.start).executable.arguments 4) == "0";
+  canonicalInitrdPolicyDisablesSetupMode =
+    !canonical.aos.security.measuredVar.allowSetupMode
+    && (builtins.elemAt (builtins.head canonical.aos.services."measured-var.aos-var-crypt".lifecycle.start).executable.arguments 4) == "0";
   portableVerityPolicyOrdersUnlock = builtins.elem "aos-verity-root-verify.service" derived.aos.services."measured-var.aos-var-crypt".dependencies.requires;
   initrdOwnsCrypt = service.enable && service.activationOwner == "image" && !service.autoStart;
   hostDoesNotUnlock = !host.aos.services."measured-var.aos-var-crypt".enable;

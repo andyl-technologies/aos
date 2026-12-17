@@ -128,6 +128,19 @@ pub struct EvaluatedDeployment {
     pub observer: Value,
 }
 
+/// Pass-1 host package selection and priority-ordered extra cache mirrors.
+///
+/// Projected together from authenticated `host.nix` before registry package
+/// acquisition so Stage 2 can pull declared packages through local mirrors
+/// without mutating `/etc/apm`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostPackageSelection {
+    /// Deduplicated, validated package names from `aos.apm.desiredPackages`.
+    pub packages: Vec<String>,
+    /// Priority-ordered, deduplicated HTTP/HTTPS cache URLs from `aos.apm.extraCaches`.
+    pub extra_caches: Vec<String>,
+}
+
 /// Shares checked private source trees across projections of one immutable input.
 ///
 /// Each query keeps its own deadline and definition policy. The session borrows
@@ -399,6 +412,22 @@ impl Evaluation {
         self.session(staging).selected_packages(cancellation)
     }
 
+    /// Projects Pass-1 package roots and priority-ordered extra cache mirrors.
+    ///
+    /// Demands `aos.apm.desiredPackages` and `aos.apm.extraCaches` from the
+    /// same Pass-1 evaluation without checking unavailable package definitions.
+    ///
+    /// # Errors
+    /// Returns an error for malformed package names or cache URLs, conflicting
+    /// or mistyped definitions, source failure, cancellation, or timeout.
+    pub fn host_package_selection(
+        &self,
+        staging: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<HostPackageSelection> {
+        self.session(staging).host_package_selection(cancellation)
+    }
+
     fn checked_selection(&self, value: Value) -> Result<Vec<String>> {
         let names: Vec<String> = serde_json::from_value(value)?;
         ensure!(names.len() <= 16_384, "package selection exceeds its bound");
@@ -410,6 +439,25 @@ impl Evaluation {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect())
+    }
+
+    fn checked_host_selection(&self, value: Value) -> Result<HostPackageSelection> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawSelection {
+            #[serde(rename = "desiredPackages")]
+            desired_packages: Value,
+            #[serde(rename = "extraCaches")]
+            extra_caches: Vec<String>,
+        }
+
+        let raw: RawSelection = serde_json::from_value(value)?;
+        let packages = self.checked_selection(raw.desired_packages)?;
+        let extra_caches = checked_extra_caches(raw.extra_caches)?;
+        Ok(HostPackageSelection {
+            packages,
+            extra_caches,
+        })
     }
 
     /// Projects the closed provisioning namespace before host packages exist.
@@ -517,6 +565,24 @@ impl EvaluationSession<'_> {
         self.evaluation.checked_selection(value)
     }
 
+    /// Reads declared Pass-1 package roots and extra binary-cache mirrors.
+    ///
+    /// # Errors
+    /// Returns an error for invalid module inputs, malformed package names or
+    /// cache URLs, failed evaluation, exhausted bounds, timeout, or cancellation.
+    pub fn host_package_selection(
+        &mut self,
+        cancellation: &CancellationToken,
+    ) -> Result<HostPackageSelection> {
+        let value = self.run_output_checked(
+            60_000,
+            cancellation,
+            "{ desiredPackages = evaluated.config.aos.apm.desiredPackages or []; extraCaches = evaluated.config.aos.apm.extraCaches or []; }",
+            false,
+        )?;
+        self.evaluation.checked_host_selection(value)
+    }
+
     /// Checks the complete graph and observer using the same prepared sources.
     ///
     /// # Errors
@@ -595,6 +661,98 @@ impl EvaluationSession<'_> {
         );
         GRAPH_LIMITS.decode(&output.stdout, "evaluated package document")
     }
+}
+
+fn checked_extra_caches(caches: Vec<String>) -> Result<Vec<String>> {
+    ensure!(caches.len() <= 64, "extra cache list exceeds its bound");
+    let mut seen = BTreeSet::new();
+    let mut ordered = Vec::with_capacity(caches.len());
+
+    for raw in caches {
+        validate_extra_cache_url(&raw)?;
+        let canonical = raw.trim_end_matches('/').to_owned();
+        if seen.insert(canonical) {
+            ordered.push(raw);
+        }
+    }
+
+    Ok(ordered)
+}
+
+fn validate_extra_cache_url(value: &str) -> Result<()> {
+    ensure!(
+        !value.is_empty() && value.len() <= 2048,
+        "extra cache URL must be non-empty and within 2048 bytes"
+    );
+    ensure!(
+        !value.chars().any(|ch| ch.is_control()
+            || ch.is_whitespace()
+            || matches!(ch, '"' | '\'' | '\\' | '#')),
+        "extra cache URL contains forbidden characters: {value:?}"
+    );
+
+    let rest = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+        .with_context(|| format!("extra cache URL must use http:// or https://: {value:?}"))?;
+    let authority = match rest.find(['/', '?']) {
+        Some(index) => &rest[..index],
+        None => rest,
+    };
+    ensure!(
+        !authority.is_empty() && !authority.contains('@'),
+        "extra cache URL must have a host without embedded credentials: {value:?}"
+    );
+
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, tail)) = bracketed.split_once(']') else {
+            anyhow::bail!("extra cache URL has malformed IPv6 host: {value:?}");
+        };
+        ensure!(
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() || byte == b':'),
+            "extra cache URL has invalid IPv6 host: {value:?}"
+        );
+        if !tail.is_empty() {
+            let port = tail
+                .strip_prefix(':')
+                .with_context(|| format!("extra cache URL has invalid port syntax: {value:?}"))?;
+            validate_port(port, value)?;
+        }
+    } else {
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
+        ensure!(
+            !host.is_empty()
+                && !host.starts_with(['.', '-'])
+                && !host.ends_with(['.', '-'])
+                && !host.contains("..")
+                && host
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')),
+            "extra cache URL has invalid host: {value:?}"
+        );
+        if let Some(port) = port {
+            validate_port(port, value)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_port(port: &str, value: &str) -> Result<()> {
+    let parsed: u16 = port
+        .parse()
+        .with_context(|| format!("extra cache URL has invalid port: {value:?}"))?;
+    ensure!(
+        parsed > 0,
+        "extra cache URL port must be non-zero: {value:?}"
+    );
+    Ok(())
 }
 
 /// Selects the same explicit store for source hashing and pure evaluation.

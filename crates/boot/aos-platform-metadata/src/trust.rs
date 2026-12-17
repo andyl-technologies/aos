@@ -143,11 +143,25 @@ pub fn authenticate_config_payload(
     authenticate_candidates(payload, detached_sig, candidates, namespace)
 }
 
+/// An explicit binding between an operator identifier and a trust-anchor key file.
+///
+/// Immutable Nix store key files carry a content hash in their filename
+/// (`<nix-hash>-aos-metadata-trust-<sha256>.pub`) rather than `<operator_id>.pub`.
+/// Pairing the file path with its declared `operator_id` preserves strict
+/// operator-prefix matching without depending on the store basename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedConfigKeyFile {
+    /// Expected operator identifier on every non-revoked key line in `path`.
+    pub operator_id: String,
+    /// Path to the immutable or staged `.pub` key file.
+    pub path: PathBuf,
+}
+
 /// Authenticates configuration bytes against exact immutable anchor files.
 ///
-/// This form is used when a checked provider input already names each anchor;
-/// it avoids copying those files into a synthetic directory before verifying
-/// the payload.
+/// This form derives each operator identifier from the `<op>.pub` filename.
+/// Callers staging keys under hashed Nix store filenames must use
+/// [`authenticate_config_payload_key_files`] with explicit operator bindings.
 ///
 /// # Errors
 ///
@@ -159,6 +173,26 @@ pub fn authenticate_config_payload_files(
     namespace: &str,
 ) -> Result<HostNixTrust, HostNixTrustError> {
     let candidates = collect_trusted_config_key_files(trusted_files);
+    authenticate_candidates(payload, detached_sig, candidates, namespace)
+}
+
+/// Authenticates configuration bytes against anchor files with explicit
+/// operator identifiers.
+///
+/// Each [`TrustedConfigKeyFile`] binds a key file path to the exact operator
+/// identifier that key lines inside the file must carry, allowing content-
+/// addressed store paths whose basenames include store hashes.
+///
+/// # Errors
+///
+/// Returns the same fail-closed errors as [`authenticate_config_payload`].
+pub fn authenticate_config_payload_key_files(
+    payload: &[u8],
+    detached_sig: Option<&str>,
+    trusted_files: &[TrustedConfigKeyFile],
+    namespace: &str,
+) -> Result<HostNixTrust, HostNixTrustError> {
+    let candidates = collect_trusted_config_key_bindings(trusted_files);
     authenticate_candidates(payload, detached_sig, candidates, namespace)
 }
 
@@ -274,19 +308,35 @@ fn collect_trusted_config_keys(trusted_dirs: &[PathBuf]) -> Vec<TrustedEd25519Ke
 }
 
 fn collect_trusted_config_key_files(trusted_files: &[PathBuf]) -> Vec<TrustedEd25519Key> {
+    let bindings = trusted_files
+        .iter()
+        .filter_map(|path| {
+            let operator_id = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".pub"))
+                .filter(|name| !name.is_empty())?;
+            Some(TrustedConfigKeyFile {
+                operator_id: operator_id.to_owned(),
+                path: path.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    collect_trusted_config_key_bindings(&bindings)
+}
+
+fn collect_trusted_config_key_bindings(
+    trusted_files: &[TrustedConfigKeyFile],
+) -> Vec<TrustedEd25519Key> {
     let mut revoked = Vec::new();
     let mut candidates = Vec::new();
-    for path in trusted_files {
-        let Some(operator_id) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".pub"))
-            .filter(|name| !name.is_empty())
-        else {
+
+    for binding in trusted_files {
+        if binding.operator_id.is_empty() {
             continue;
-        };
+        }
         let Ok(contents) = aos_fs::read_regular_to_string(
-            path,
+            &binding.path,
             aos_fs::RegularReadOptions::follow(MAX_TRUST_TEXT_BYTES),
         ) else {
             continue;
@@ -305,7 +355,7 @@ fn collect_trusted_config_key_files(trusted_files: &[PathBuf]) -> Vec<TrustedEd2
             let Ok(parsed) = TrustedEd25519Key::parse(line) else {
                 continue;
             };
-            if parsed.name() == operator_id {
+            if parsed.name() == binding.operator_id {
                 candidates.push(parsed);
             }
         }
@@ -457,5 +507,58 @@ mod tests {
         std::fs::write(source.join("data/settings.json"), b"{}\n").unwrap();
         std::fs::write(&host, b"import ./source/host.nix\n").unwrap();
         assert!(authenticate_host_nix_file(&host, &[keys]).is_err());
+    }
+
+    #[test]
+    fn hashed_nix_store_key_filenames_authenticate_with_explicit_operator_id() {
+        let temporary = TempDir::new().expect("temporary store directory");
+        let ops_key = SigningKey::from_bytes(&[31; 32]);
+        let key_line = aos_sshsig::trusted_key_line("ops", &ops_key.verifying_key());
+        let hashed_store_file = temporary.path().join(
+            "0123456789abcdef0123456789abcdef-aos-metadata-trust-9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.pub",
+        );
+        std::fs::write(&hashed_store_file, format!("{key_line}\n")).expect("write hashed anchor");
+
+        let payload = b"{ aos.host.hostname = \"signed-node\"; }";
+        let detached = signature(&ops_key, CONFIG_SIGNATURE_NAMESPACE, payload);
+
+        // Filename-derived matching skips lines whose operator prefix differs
+        // from the Nix store basename.
+        assert_eq!(
+            authenticate_config_payload_files(
+                payload,
+                Some(&detached),
+                std::slice::from_ref(&hashed_store_file),
+                CONFIG_SIGNATURE_NAMESPACE,
+            ),
+            Err(HostNixTrustError::NoTrustedKeys)
+        );
+
+        // Explicit operator binding authenticates the exact payload against the
+        // hashed store file and still rejects mismatched operator bindings.
+        let trusted = authenticate_config_payload_key_files(
+            payload,
+            Some(&detached),
+            &[TrustedConfigKeyFile {
+                operator_id: "ops".into(),
+                path: hashed_store_file.clone(),
+            }],
+            CONFIG_SIGNATURE_NAMESPACE,
+        )
+        .expect("explicit operator binding authenticates hashed store key file");
+        assert_eq!(trusted.operator_id, "ops");
+
+        assert_eq!(
+            authenticate_config_payload_key_files(
+                payload,
+                Some(&detached),
+                &[TrustedConfigKeyFile {
+                    operator_id: "other".into(),
+                    path: hashed_store_file,
+                }],
+                CONFIG_SIGNATURE_NAMESPACE,
+            ),
+            Err(HostNixTrustError::NoTrustedKeys)
+        );
     }
 }

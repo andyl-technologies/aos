@@ -14,4 +14,18 @@
       config-module fixpoint; package derivations never appear in host policy.
     '';
   };
+
+  options.aos.apm.extraCaches = lib.mkOption {
+    type = lib.types.listOf (
+      lib.types.strMatching "https?://([A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?|[[][0-9A-Fa-f:]+])(:[0-9]+)?(/[A-Za-z0-9._~:/?=&%+-]*)?"
+    );
+    default = [];
+    extensible = true;
+    description = ''
+      Priority-ordered HTTP/HTTPS binary-cache mirror URLs declared by host.nix
+      and projected in Pass 1 alongside `aos.apm.desiredPackages`. Stage-2
+      package acquisition prepends these caches ahead of default registry CDN
+      mirrors without mutating `/etc/apm`.
+    '';
+  };
 }

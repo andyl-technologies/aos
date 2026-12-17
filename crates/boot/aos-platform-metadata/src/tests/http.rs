@@ -115,3 +115,72 @@ fn production_http_bounds_put_success_and_error_bodies() {
         }
     });
 }
+
+#[test]
+fn metadata_transfer_config_refuses_http_redirects() {
+    block_on(async {
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_hit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let target_hit_flag = std::sync::Arc::clone(&target_hit);
+        let target_server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = target_listener.accept().await {
+                target_hit_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_server = tokio::spawn(async move {
+            let (mut stream, _) = redirect_listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/downgraded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+        });
+
+        let mut config = crate::metadata_transfer_config();
+        assert!(!config.follow_http_redirects);
+        config.retry.max_attempts = 1;
+        let http = EngineHttp::new(TransferEngine::new(config));
+
+        let result = http
+            .get(&format!("http://{redirect_addr}/host.nix"), &[], 1024)
+            .await;
+
+        tokio::time::timeout(Duration::from_secs(2), redirect_server)
+            .await
+            .expect("redirect server accepted the request")
+            .unwrap();
+        target_server.abort();
+        assert!(
+            !target_hit.load(std::sync::atomic::Ordering::SeqCst),
+            "redirect target must never be contacted"
+        );
+        // TransferEngine with redirects disabled either surfaces a status error
+        // (for 3xx) or returns the non-2xx 302 response (which `into_ok_body()`
+        // rejects).
+        match result {
+            Ok(response) => {
+                assert_eq!(response.status, 302);
+                assert!(response.into_ok_body().is_none());
+            }
+            Err(error) => {
+                let status = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<HttpStatusError>())
+                    .expect("redirect rejection should surface HttpStatusError");
+                assert_eq!(status.status, 302);
+            }
+        }
+    });
+}

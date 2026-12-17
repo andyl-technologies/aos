@@ -10,7 +10,9 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::AcquiredMetadata;
 use crate::native_handler::{read_invocation, write_response};
-use crate::trust::{CONFIG_SIGNATURE_NAMESPACE, authenticate_config_payload_files};
+use crate::trust::{
+    CONFIG_SIGNATURE_NAMESPACE, TrustedConfigKeyFile, authenticate_config_payload_key_files,
+};
 use anyhow::{Context as _, Result, ensure};
 use aos_storage_layout::{
     AuthorizedProvisioningInput, BaseLibraryIdentity, CanonicalProvisioningSource,
@@ -39,6 +41,7 @@ struct AuthorizationConfiguration {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 enum TrustedKeyFile {
     ImmutableFile {
+        operator_id: String,
         path: String,
         content_sha256: String,
     },
@@ -103,15 +106,30 @@ fn authorize_validated_input(
     acquired: &AcquiredMetadata,
     base_library: &BaseLibraryIdentity,
 ) -> Result<AuthorizedProvisioningInput> {
+    authorize_validated_input_in(
+        configuration,
+        acquired,
+        base_library,
+        Path::new("/nix/store"),
+    )
+}
+
+fn authorize_validated_input_in(
+    configuration: &AuthorizationConfiguration,
+    acquired: &AcquiredMetadata,
+    base_library: &BaseLibraryIdentity,
+    store_root: &Path,
+) -> Result<AuthorizedProvisioningInput> {
     let facts = observed_instance_facts(serde_json::to_value(&acquired.facts)?)?;
     let input = match &acquired.host_module {
         Some(module) => {
             let signer = match configuration.trust_mode {
                 ProvisioningTrustMode::Platform => None,
                 ProvisioningTrustMode::Signed => {
-                    let trusted_keys = trusted_key_files(&configuration.trusted_config_keys)?;
+                    let trusted_keys =
+                        trusted_key_files_in(&configuration.trusted_config_keys, store_root)?;
                     Some(
-                        authenticate_config_payload_files(
+                        authenticate_config_payload_key_files(
                             module.as_bytes(),
                             acquired.host_module_signature.as_deref(),
                             &trusted_keys,
@@ -192,20 +210,33 @@ fn validate_authorization_configuration(configuration: &AuthorizationConfigurati
     Ok(())
 }
 
-fn trusted_key_files(files: &[TrustedKeyFile]) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    let mut names = std::collections::BTreeSet::new();
+fn trusted_key_files(files: &[TrustedKeyFile]) -> Result<Vec<TrustedConfigKeyFile>> {
+    trusted_key_files_in(files, Path::new("/nix/store"))
+}
+
+fn trusted_key_files_in(
+    files: &[TrustedKeyFile],
+    store_root: &Path,
+) -> Result<Vec<TrustedConfigKeyFile>> {
+    let mut bindings = Vec::new();
+    let mut operators = std::collections::BTreeSet::new();
+    let mut file_names = std::collections::BTreeSet::new();
+
     for file in files {
-        let path = match file {
+        let (operator_id, path) = match file {
             TrustedKeyFile::ImmutableFile {
+                operator_id,
                 path,
                 content_sha256,
             } => {
                 ensure!(
-                    path.starts_with("/nix/store/"),
-                    "trusted configuration key is not immutable"
+                    !operator_id.is_empty()
+                        && operator_id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
+                    "trusted configuration key has an invalid operator identifier"
                 );
-                let selected = immutable_path(path)?;
+                let selected = immutable_path_in(path, store_root)?;
                 let bytes =
                     aos_fs::read_regular(&selected, aos_fs::RegularReadOptions::follow(64 * 1024))
                         .map_err(|error| match error {
@@ -221,33 +252,39 @@ fn trusted_key_files(files: &[TrustedKeyFile]) -> Result<Vec<PathBuf>> {
                     digest(&bytes) == *content_sha256,
                     "trusted configuration key differs from its content digest"
                 );
-                selected
+                (operator_id.clone(), selected)
             }
         };
-        if paths.iter().any(|existing| existing == &path) {
-            continue;
-        }
+
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
             .context("trusted configuration key has no UTF-8 file name")?;
         ensure!(
             name.ends_with(".pub") && name.len() > 4,
-            "trusted configuration key must use an operator .pub file name"
+            "trusted configuration key must use a .pub file name"
         );
         ensure!(
-            names.insert(name.to_string()),
+            operators.insert(operator_id.clone()),
+            "trusted configuration key operator identifiers collide"
+        );
+        ensure!(
+            file_names.insert(name.to_string()),
             "trusted configuration key names collide"
         );
-        paths.push(path);
+        bindings.push(TrustedConfigKeyFile { operator_id, path });
     }
-    Ok(paths)
+    Ok(bindings)
 }
 
 fn immutable_path(value: &str) -> Result<PathBuf> {
+    immutable_path_in(value, Path::new("/nix/store"))
+}
+
+fn immutable_path_in(value: &str, store_root: &Path) -> Result<PathBuf> {
     let path = Path::new(value);
     let relative = path
-        .strip_prefix("/nix/store")
+        .strip_prefix(store_root)
         .context("metadata trust input is outside immutable store")?;
     ensure!(
         relative.components().count() > 0
@@ -256,9 +293,10 @@ fn immutable_path(value: &str) -> Result<PathBuf> {
                 .all(|component| matches!(component, Component::Normal(_))),
         "metadata trust input is not normalized"
     );
+    let canonical_root = fs::canonicalize(store_root)?;
     let selected = fs::canonicalize(path)?;
     ensure!(
-        selected.starts_with("/nix/store"),
+        selected.starts_with(&canonical_root),
         "metadata trust input escapes immutable store"
     );
     Ok(selected)
@@ -392,6 +430,81 @@ mod tests {
         assert_eq!(
             authorized.facts.value["hostname"],
             serde_json::Value::String("provisioning-test".into())
+        );
+    }
+
+    #[test]
+    fn signed_authorization_accepts_hashed_nix_store_key_filenames() {
+        let store = tempfile::tempdir().expect("temporary store root");
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[42; 32]);
+        let key_line = aos_sshsig::trusted_key_line("ops", &signing_key.verifying_key());
+        let key_bytes = format!("{key_line}\n");
+        let key_path = store.path().join(
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-metadata-trust-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.pub",
+        );
+        std::fs::write(&key_path, &key_bytes).expect("write hashed store key file");
+
+        let configuration = AuthorizationConfiguration {
+            schema: "aos.metadata.provisioning-authorization-configuration/v1".into(),
+            trust_mode: ProvisioningTrustMode::Signed,
+            trusted_config_keys: vec![TrustedKeyFile::ImmutableFile {
+                operator_id: "ops".into(),
+                path: key_path.to_str().expect("UTF-8 key path").to_owned(),
+                content_sha256: digest(key_bytes.as_bytes()),
+            }],
+        };
+        let library = BaseLibraryIdentity {
+            store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-base-lib".into(),
+            nar_hash: format!("sha256:{}", "00".repeat(32)),
+        };
+
+        for payload in [
+            "{ aos.host.hostname = \"signed-host\"; }",
+            r#"{"schema":"aos.config-bundle/v1","entrypoint":"host.nix","files":{"host.nix":"e30K"}}"#,
+        ] {
+            let sig = aos_sshsig::sign_armored_namespace(
+                payload.as_bytes(),
+                &signing_key,
+                CONFIG_SIGNATURE_NAMESPACE,
+            );
+            let acquired = AcquiredMetadata {
+                schema: "aos.metadata.acquired-provisioning-input/v1".into(),
+                platform_id: "qemu".into(),
+                host_module: Some(payload.into()),
+                host_module_signature: Some(sig),
+                facts: crate::Facts::default(),
+            };
+
+            let authorized =
+                authorize_validated_input_in(&configuration, &acquired, &library, store.path())
+                    .expect("signed authorization with hashed store key path");
+            assert_eq!(authorized.source, CanonicalProvisioningSource::Operator);
+            assert!(authorized.authorization.signer.is_some());
+        }
+
+        let mismatched = AuthorizationConfiguration {
+            schema: "aos.metadata.provisioning-authorization-configuration/v1".into(),
+            trust_mode: ProvisioningTrustMode::Signed,
+            trusted_config_keys: vec![TrustedKeyFile::ImmutableFile {
+                operator_id: "other".into(),
+                path: key_path.to_str().expect("UTF-8 key path").to_owned(),
+                content_sha256: digest(key_bytes.as_bytes()),
+            }],
+        };
+        let payload = "{ aos.host.hostname = \"signed-host\"; }";
+        let acquired = AcquiredMetadata {
+            schema: "aos.metadata.acquired-provisioning-input/v1".into(),
+            platform_id: "qemu".into(),
+            host_module: Some(payload.into()),
+            host_module_signature: Some(aos_sshsig::sign_armored_namespace(
+                payload.as_bytes(),
+                &signing_key,
+                CONFIG_SIGNATURE_NAMESPACE,
+            )),
+            facts: crate::Facts::default(),
+        };
+        assert!(
+            authorize_validated_input_in(&mismatched, &acquired, &library, store.path()).is_err()
         );
     }
 
