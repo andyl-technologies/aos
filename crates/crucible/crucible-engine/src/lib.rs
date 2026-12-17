@@ -334,14 +334,15 @@ pub use trigger::{
     HostAssertionHarnessLintViolation, HostAssertionLifecycle, HostAssertionOracle,
     HostAssertionOutcome, HostAssertionOutcomeKind, HostAssertionPredicate, HostAssertionProximity,
     HostAssertionReport, HostAssertionViolation, LintedHostAssertionOracle, LogLevel,
-    LoweredPlanEventGraph, ObservableEvent, ObservableEventPayload, ObservedOrderingFact,
-    ObservedState, OfflineAssertionCheckError, OfflineAssertionChecker, PropertyLifecycleState,
-    ReadyPointResolution, ReadyPointResolutionError, ReadyPointResolutionKind,
-    RecordedAssertionLog, ResolvedCodePoint, ResolvedMemPlace, SearchScheduleNamedPredicateKey,
-    SearchScheduleNamedPredicateTruths, TcgExecBasicBlock, basic_block_coverage_map_index,
-    check_assertion_violation_reproduction, check_assertion_violation_reproduction_with_oracles,
-    lint_host_assertion_harness_source, observable_event_from_whitebox_marker_payload,
-    resolve_ready_point,
+    LoweredPlanEventGraph, NodeModuleLoadBases, ObservableEvent, ObservableEventPayload,
+    ObservedOrderingFact, ObservedState, OfflineAssertionCheckError, OfflineAssertionChecker,
+    PropertyLifecycleState, ReadyPointResolution, ReadyPointResolutionError,
+    ReadyPointResolutionKind, RecordedAssertionLog, ResolvedCodePoint, ResolvedMemPlace,
+    ResolvedScenarioSymbols, SearchScheduleNamedPredicateKey, SearchScheduleNamedPredicateTruths,
+    TcgExecBasicBlock, basic_block_coverage_map_index, check_assertion_violation_reproduction,
+    check_assertion_violation_reproduction_with_oracles, lint_host_assertion_harness_source,
+    observable_event_from_whitebox_marker_payload, resolve_condition_symbols, resolve_ready_point,
+    resolve_scenario_symbols,
 };
 
 #[cfg(any(debug_assertions, feature = "test-support"))]

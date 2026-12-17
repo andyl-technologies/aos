@@ -376,6 +376,8 @@ where
                         &predicate,
                         false,
                         white_box_policies,
+                        code_points,
+                        mem_places,
                     )),
                     formal_sink,
                 )
@@ -506,6 +508,8 @@ where
                 property,
                 false,
                 context.white_box_policies,
+                context.code_points,
+                context.mem_places,
             )),
             formal_sink,
         );
@@ -603,6 +607,8 @@ where
                 property,
                 false,
                 context.white_box_policies,
+                context.code_points,
+                context.mem_places,
             )),
             formal_sink,
         );
@@ -706,6 +712,8 @@ where
             &property,
             false,
             white_box_policies,
+            code_points,
+            mem_places,
         )),
         formal_sink,
     )
@@ -766,6 +774,8 @@ where
                 predicate,
                 true,
                 context.white_box_policies,
+                context.code_points,
+                context.mem_places,
             )),
             formal_sink,
         ),
@@ -820,6 +830,8 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                     &predicate,
                     false,
                     context.white_box_policies,
+                    context.code_points,
+                    context.mem_places,
                 )),
                 formal_sink,
             );
@@ -833,6 +845,8 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                 &trigger,
                 &property,
                 context.white_box_policies,
+                context.code_points,
+                context.mem_places,
                 formal_sink,
             );
         }
@@ -854,6 +868,8 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                         &predicate,
                         false,
                         context.white_box_policies,
+                        context.code_points,
+                        context.mem_places,
                     )),
                     formal_sink,
                 );
@@ -882,6 +898,8 @@ pub(in crate::trigger) fn finalize_host_assertion_state<O>(
                             &predicate,
                             false,
                             context.white_box_policies,
+                            context.code_points,
+                            context.mem_places,
                         )),
                         formal_sink,
                     );
@@ -903,6 +921,8 @@ pub(in crate::trigger) fn finalize_non_terminal_host_assertion_state(
     state: &mut HostAssertionState,
     prefix: &ConditionEventLogPrefix,
     white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+    code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
+    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
     formal_sink: &crate::formal_trace::FormalSinkSlot,
 ) {
     if state.terminal.is_some() {
@@ -967,6 +987,8 @@ pub(in crate::trigger) fn finalize_non_terminal_host_assertion_state(
                         &property,
                         false,
                         white_box_policies,
+                        code_points,
+                        mem_places,
                     )),
                     formal_sink,
                 );
@@ -981,12 +1003,16 @@ pub(in crate::trigger) fn finalize_non_terminal_host_assertion_state(
     }
 }
 
+// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
+#[allow(clippy::too_many_arguments)]
 pub(in crate::trigger) fn finalize_eventually_assertion(
     state: &mut HostAssertionState,
     prefix: &ConditionEventLogPrefix,
     trigger: &Condition,
     property: &Condition,
     white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+    code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
+    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
     formal_sink: &crate::formal_trace::FormalSinkSlot,
 ) {
     let at = prefix.point().at();
@@ -1016,6 +1042,8 @@ pub(in crate::trigger) fn finalize_eventually_assertion(
                 property,
                 false,
                 white_box_policies,
+                code_points,
+                mem_places,
             )),
             formal_sink,
         );
@@ -1040,6 +1068,8 @@ pub(in crate::trigger) fn finalize_eventually_assertion(
                 property,
                 false,
                 white_box_policies,
+                code_points,
+                mem_places,
             )),
             formal_sink,
         );
@@ -1060,6 +1090,8 @@ pub(in crate::trigger) fn finalize_eventually_assertion(
                 trigger,
                 true,
                 white_box_policies,
+                code_points,
+                mem_places,
             )),
             formal_sink,
         );

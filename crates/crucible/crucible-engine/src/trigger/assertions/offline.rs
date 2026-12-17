@@ -143,6 +143,25 @@ impl OfflineAssertionChecker {
         self
     }
 
+    /// Populates both resolved code points and memory places from a host
+    /// [`ResolvedScenarioSymbols`] table produced by [`resolve_scenario_symbols`].
+    #[must_use]
+    pub fn with_resolved_scenario_symbols(mut self, resolved: &ResolvedScenarioSymbols) -> Self {
+        self.code_points.extend(
+            resolved
+                .code_points
+                .iter()
+                .map(|(key, value)| (key.clone(), *value)),
+        );
+        self.mem_places.extend(
+            resolved
+                .mem_places
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        self
+    }
+
     /// Adds terminal scheduler-quiescence evidence for after-quiescence checks.
     #[must_use]
     pub fn with_terminal_scheduler_quiescence(mut self, quiescence: SchedulerQuiescence) -> Self {

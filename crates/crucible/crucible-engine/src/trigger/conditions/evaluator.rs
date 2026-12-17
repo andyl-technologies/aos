@@ -107,6 +107,65 @@ pub trait ConditionEvaluator: condition_evaluator_sealed::Sealed {
             MemPlace::VirtualAddress { .. } | MemPlace::Symbol { .. } => None,
         }
     }
+
+    /// Verifies that every `CodePoint::Symbol` and `MemPlace::Symbol` referenced inside
+    /// `condition` resolves through this evaluator, failing closed otherwise.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::UnresolvedSymbol`] for the first unresolved symbol reference.
+    fn ensure_condition_symbols_resolved(&self, condition: &Condition) -> Result<(), EngineError> {
+        match condition {
+            Condition::CoveragePoint { node, point } => {
+                if let CodePoint::Symbol { name } = point
+                    && self.resolve_code_point(node, point).is_none()
+                {
+                    return Err(EngineError::UnresolvedSymbol {
+                        node: node.clone(),
+                        spec: name.clone(),
+                        reason: String::from(
+                            "code point symbol is missing from ConditionEvaluator symbol table",
+                        ),
+                    });
+                }
+                Ok(())
+            }
+            Condition::MemoryPredicate { node, place, .. } => {
+                if let MemPlace::Symbol { name, .. } = place
+                    && self.resolve_mem_place(node, place).is_none()
+                {
+                    return Err(EngineError::UnresolvedSymbol {
+                        node: node.clone(),
+                        spec: name.clone(),
+                        reason: String::from(
+                            "memory place symbol is missing from ConditionEvaluator symbol table",
+                        ),
+                    });
+                }
+                Ok(())
+            }
+            Condition::AllOf { predicates } | Condition::AnyOf { predicates } => {
+                for predicate in predicates {
+                    self.ensure_condition_symbols_resolved(predicate)?;
+                }
+                Ok(())
+            }
+            Condition::Once { predicate } | Condition::Not { predicate } => {
+                self.ensure_condition_symbols_resolved(predicate)
+            }
+            Condition::At { .. }
+            | Condition::After { .. }
+            | Condition::Timer { .. }
+            | Condition::NetworkMatch { .. }
+            | Condition::ConsoleMatch { .. }
+            | Condition::IoPattern { .. }
+            | Condition::NodeState { .. }
+            | Condition::AssertionState { .. }
+            | Condition::Quiescent
+            | Condition::Named { .. }
+            | Condition::GuestMarker { .. } => Ok(()),
+        }
+    }
 }
 
 pub(in crate::trigger) mod condition_evaluator_sealed {

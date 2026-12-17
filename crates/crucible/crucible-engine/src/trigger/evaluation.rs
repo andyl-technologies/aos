@@ -1156,6 +1156,25 @@ impl<O> ConditionEvaluation<O> {
         self
     }
 
+    /// Populates both resolved code points and memory places from a host
+    /// [`ResolvedScenarioSymbols`] table produced by [`resolve_scenario_symbols`].
+    #[must_use]
+    pub fn with_resolved_scenario_symbols(mut self, resolved: &ResolvedScenarioSymbols) -> Self {
+        self.code_points.extend(
+            resolved
+                .code_points
+                .iter()
+                .map(|(key, value)| (key.clone(), *value)),
+        );
+        self.mem_places.extend(
+            resolved
+                .mem_places
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        self
+    }
+
     /// Evaluates a condition through the shared evaluator function.
     pub(crate) fn evaluate_condition(&mut self, condition: &Condition) -> bool
     where
@@ -1259,6 +1278,14 @@ impl<O> ConditionEvaluationPass<O> {
         mem_places: impl IntoIterator<Item = ((NodeId, MemPlace), ResolvedMemPlace)>,
     ) -> Self {
         self.evaluation = self.evaluation.with_resolved_mem_places(mem_places);
+        self
+    }
+
+    /// Populates both resolved code points and memory places from a host
+    /// [`ResolvedScenarioSymbols`] table produced by [`resolve_scenario_symbols`].
+    #[must_use]
+    pub fn with_resolved_scenario_symbols(mut self, resolved: &ResolvedScenarioSymbols) -> Self {
+        self.evaluation = self.evaluation.with_resolved_scenario_symbols(resolved);
         self
     }
 

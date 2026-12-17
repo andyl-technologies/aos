@@ -1,4 +1,4 @@
-use crucible_engine::DebugCliSurfaceContract;
+use crucible_engine::{DebugCliSurfaceContract, DebugSymbolResolutionPolicy};
 
 #[test]
 fn debug_cli_surface_contract_covers_policy() {
@@ -41,4 +41,35 @@ fn debug_cli_surface_contract_rejects_symbol_server() {
             .proves_no_crucible_symbol_server()
     );
     assert!(!with_symbol_server.satisfies_debug_surface_contract());
+}
+
+#[test]
+fn debug_cli_surface_contract_admits_host_read_only_debuginfo_opt_in() {
+    let policy = DebugSymbolResolutionPolicy::host_read_only_debuginfo();
+    assert!(!policy.crucible_symbol_server);
+    assert!(policy.crucible_dwarf_resolution);
+    assert!(policy.operator_supplied_debug_info);
+    assert!(policy.guest_execution_inert);
+    assert!(policy.proves_host_read_only_debuginfo());
+    assert!(!policy.proves_no_crucible_symbol_server());
+
+    let contract = DebugCliSurfaceContract::canonical().with_host_read_only_debuginfo();
+    assert!(contract.satisfies_debug_surface_contract());
+
+    // Rejects symbol server even under host_read_only_debuginfo opt-in.
+    let mut with_server = contract.clone();
+    with_server.symbol_resolution.crucible_symbol_server = true;
+    assert!(!with_server.satisfies_debug_surface_contract());
+
+    // Rejects guest-perturbing debuginfo resolution.
+    let mut perturbing = contract.clone();
+    perturbing.symbol_resolution.guest_execution_inert = false;
+    assert!(!perturbing.satisfies_debug_surface_contract());
+
+    // Rejects non-operator-supplied debuginfo.
+    let mut external_fetch = contract;
+    external_fetch
+        .symbol_resolution
+        .operator_supplied_debug_info = false;
+    assert!(!external_fetch.satisfies_debug_surface_contract());
 }

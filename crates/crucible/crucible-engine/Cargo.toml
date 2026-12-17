@@ -21,6 +21,7 @@ crucible-determinism = { path = "../crucible-determinism" }
 crucible-campaign = { workspace = true }
 crucible-node-format = { workspace = true }
 crucible-store = { workspace = true }
+crucible-symbolize = { workspace = true }
 crucible-device = { path = "../crucible-device" }
 crucible-qemu-shmem = { path = "../crucible-qemu-shmem", optional = true }
 crucible-qemu-protocol = { path = "../crucible-qemu-protocol" }
