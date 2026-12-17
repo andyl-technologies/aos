@@ -35,7 +35,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
@@ -45,22 +45,34 @@ use std::time::UNIX_EPOCH;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::{StreamExt as _, TryStreamExt as _};
 use rustix::fs::{
     AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, RawDir, flock, fsync, linkat, mkdirat,
     openat, renameat, statat, unlinkat,
 };
 use rustix::io::Errno;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio_util::io::ReaderStream;
 
-use crate::backend::ObjectStore;
+use crate::backend::{ByteStream, ObjectStore};
 use crate::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
 use crate::error::StoreError;
 use crate::model::{CreateOutcome, GetResult, HeadResult, ListEntry, SwapOutcome};
 
-/// Fixed streaming buffer size (64 KiB) used by [`FsStore::head`] and [`FsStore::swap`].
+/// Fixed streaming buffer size (64 KiB) used by [`FsStore`] streaming reads and writes.
 const STREAM_BUF_SIZE: usize = 64 * 1024;
 
-/// Fixed byte length of a metadata sidecar (`gen: u64`, `created: u64`, `modified: u64`).
-const META_LEN: usize = 24;
+/// Legacy 24-byte metadata sidecar (`gen: u64`, `created: u64`, `modified: u64`).
+const META_LEN_V1: usize = 24;
+
+/// Current 56-byte metadata sidecar (`gen: u64`, `created: u64`, `modified: u64`,
+/// `blake3_hash: [u8; 32]`), enabling O(1) `head` without reading or hashing the
+/// object body.
+const META_LEN_V2: usize = 56;
+
+/// Upper bound on cached directory paths in `known_dirs` so memory cannot grow
+/// without bound across stores with millions of unique key prefixes.
+const MAX_KNOWN_DIRS: usize = 16_384;
 
 /// Buffer size for `getdents64` directory scans via [`RawDir`].
 const DIR_READ_BUF_LEN: usize = 8 * 1024;
@@ -346,29 +358,44 @@ struct ObjectMeta {
     generation: u64,
     created: u64,
     modified: u64,
+    content_hash: Option<[u8; 32]>,
 }
 
 impl ObjectMeta {
-    fn encode(self) -> [u8; META_LEN] {
-        let mut buf = [0u8; META_LEN];
+    fn encode_v2(self, content_hash: [u8; 32]) -> [u8; META_LEN_V2] {
+        let mut buf = [0u8; META_LEN_V2];
         buf[0..8].copy_from_slice(&self.generation.to_le_bytes());
         buf[8..16].copy_from_slice(&self.created.to_le_bytes());
         buf[16..24].copy_from_slice(&self.modified.to_le_bytes());
+        buf[24..56].copy_from_slice(&content_hash);
         buf
     }
 
     fn decode(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != META_LEN {
+        if bytes.len() != META_LEN_V1 && bytes.len() != META_LEN_V2 {
             return None;
         }
         let generation = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
         let created = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
         let modified = u64::from_le_bytes(bytes[16..24].try_into().ok()?);
+        let content_hash = if bytes.len() == META_LEN_V2 {
+            let mut h = [0u8; 32];
+            h.copy_from_slice(&bytes[24..56]);
+            Some(h)
+        } else {
+            None
+        };
         Some(Self {
             generation,
             created,
             modified,
+            content_hash,
         })
+    }
+
+    fn etag_from_sidecar(&self) -> Option<String> {
+        self.content_hash
+            .map(|h| format_etag(&blake3::Hash::from(h), self.generation))
     }
 }
 
@@ -461,7 +488,7 @@ fn read_sidecar_meta(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(StoreError::Io(err)),
     };
-    let mut buf = [0u8; META_LEN + 1];
+    let mut buf = [0u8; META_LEN_V2 + 1];
     let mut len = 0usize;
     while len < buf.len() {
         match file.read(&mut buf[len..]) {
@@ -491,6 +518,7 @@ fn resolve_meta(
         generation: 0,
         created,
         modified,
+        content_hash: None,
     })
 }
 
@@ -597,7 +625,14 @@ fn ensure_parent_dir_cached(
             fsync(dir_fd).map_err(|errno| StoreError::from_errno("fsync(dir)", errno))?;
         }
         if let Ok(mut guard) = known_dirs.write() {
+            if guard.len() >= MAX_KNOWN_DIRS {
+                guard.clear();
+                guard.insert(PathBuf::new());
+            }
             for (rel, _) in &ancestors[first_uncached..] {
+                if guard.len() >= MAX_KNOWN_DIRS {
+                    break;
+                }
                 guard.insert(rel.clone());
             }
         }
@@ -700,10 +735,41 @@ fn write_sidecar_meta(
     parent_fd: BorrowedFd<'_>,
     meta_name: &str,
     meta: ObjectMeta,
+    content_hash: [u8; 32],
 ) -> Result<(), StoreError> {
-    let encoded = meta.encode();
+    let encoded = meta.encode_v2(content_hash);
     let mut staged = write_and_sync_temp(tmp_dir, nonces, &encoded)?;
     staged.rename_into(parent_fd, meta_name)
+}
+
+fn create_staging_temp_file(
+    tmp_dir: &Path,
+    nonces: &dyn NonceSource,
+) -> Result<(StagedTempFile, File), StoreError> {
+    let tmp_dir_fd = open_dir_nofollow(CWD, tmp_dir)?;
+    flock_retry_intr(tmp_dir_fd.as_fd(), FlockOperation::LockShared)
+        .map_err(|errno| StoreError::from_errno("flock(tmp_dir)", errno))?;
+    let guard = DirFlockGuard { fd: tmp_dir_fd };
+
+    let nonce = nonces.next_nonce()?;
+    let name = format!("{}.tmp", hex::encode(nonce));
+    let fd = openat(
+        guard.fd.as_fd(),
+        name.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o666),
+    )
+    .map_err(|errno| StoreError::Io(std::io::Error::from(errno)))?;
+    let file = File::from(fd);
+
+    Ok((
+        StagedTempFile {
+            guard,
+            name,
+            committed: false,
+        },
+        file,
+    ))
 }
 
 /// Returns whether a logical directory prefix (e.g. `"public/refs"`) could
@@ -719,6 +785,7 @@ fn dir_could_match_prefix(dir_prefix: &str, prefix: &str) -> bool {
 
 fn collect_entries(
     dir_fd: BorrowedFd<'_>,
+    locks_dir: &Path,
     logical_parts: &mut Vec<String>,
     prefix: &str,
     out: &mut Vec<ListEntry>,
@@ -778,7 +845,13 @@ fn collect_entries(
                         Mode::empty(),
                     ) {
                         Ok(child_fd) => {
-                            collect_entries(child_fd.as_fd(), logical_parts, prefix, out)?;
+                            collect_entries(
+                                child_fd.as_fd(),
+                                locks_dir,
+                                logical_parts,
+                                prefix,
+                                out,
+                            )?;
                         }
                         Err(Errno::NOENT) => {}
                         Err(errno) => return Err(StoreError::Io(std::io::Error::from(errno))),
@@ -794,6 +867,8 @@ fn collect_entries(
             logical_parts.pop();
 
             if full_key.starts_with(prefix) {
+                let shard_name = FsStore::lock_shard_name(&full_key);
+                let _lock = ShardLock::acquire(locks_dir, &shard_name, FlockOperation::LockShared)?;
                 let st = match statat(dir_fd, name_str, AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(st) => st,
                     Err(Errno::NOENT) => continue,
@@ -906,6 +981,107 @@ impl ObjectStore for FsStore {
         })?
     }
 
+    async fn get_stream(&self, key: &str) -> Result<Option<(HeadResult, ByteStream)>, StoreError> {
+        let objects_dir = self.objects_dir();
+        let encoded = encode_key(key)?;
+        let locks_dir = self.locks_dir();
+        let shard_name = Self::lock_shard_name(key);
+        let clock = Arc::clone(&self.clock);
+
+        let opened = tokio::task::spawn_blocking(move || {
+            let _lock = ShardLock::acquire(&locks_dir, &shard_name, FlockOperation::LockShared)?;
+            let Some(parent_fd) = open_parent_dir_nofollow(&objects_dir, &encoded.dir_segments)?
+            else {
+                return Ok(None);
+            };
+            let mut file = match open_file_nofollow_readonly(parent_fd.as_fd(), &encoded.data_name)
+            {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(StoreError::Io(err)),
+            };
+            let fs_meta = file.metadata()?;
+            let obj_meta = resolve_meta(parent_fd.as_fd(), &encoded.meta_name, &fs_meta)?;
+            let etag = match obj_meta.etag_from_sidecar() {
+                Some(tag) => tag,
+                None => {
+                    let hash = stream_hash_file(&mut file)?;
+                    file.seek(SeekFrom::Start(0))?;
+                    format_etag(&hash, obj_meta.generation)
+                }
+            };
+            let store_now = clock.realtime_secs();
+            let head = HeadResult {
+                size: fs_meta.len(),
+                etag,
+                created: obj_meta.created,
+                modified: obj_meta.modified,
+                store_now,
+            };
+            Ok(Some((head, file)))
+        })
+        .await
+        .map_err(|err| StoreError::InvalidResponse {
+            message: format!("blocking get_stream task failed: {err}"),
+        })??;
+
+        let Some((head, file)) = opened else {
+            return Ok(None);
+        };
+        let async_file = tokio::fs::File::from_std(file);
+        let stream =
+            ReaderStream::with_capacity(async_file, STREAM_BUF_SIZE).map_err(StoreError::Io);
+        Ok(Some((head, Box::pin(stream))))
+    }
+
+    async fn get_range_stream(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<ByteStream>, StoreError> {
+        let objects_dir = self.objects_dir();
+        let encoded = encode_key(key)?;
+        let locks_dir = self.locks_dir();
+        let shard_name = Self::lock_shard_name(key);
+
+        let opened = tokio::task::spawn_blocking(move || {
+            let _lock = ShardLock::acquire(&locks_dir, &shard_name, FlockOperation::LockShared)?;
+            let Some(parent_fd) = open_parent_dir_nofollow(&objects_dir, &encoded.dir_segments)?
+            else {
+                return Ok(None);
+            };
+            let mut file = match open_file_nofollow_readonly(parent_fd.as_fd(), &encoded.data_name)
+            {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(StoreError::Io(err)),
+            };
+            if len == 0 {
+                return Ok(Some((file, 0u64)));
+            }
+            let file_len = file.metadata()?.len();
+            if offset >= file_len {
+                return Ok(None);
+            }
+            file.seek(SeekFrom::Start(offset))?;
+            let available = file_len.saturating_sub(offset).min(len);
+            Ok(Some((file, available)))
+        })
+        .await
+        .map_err(|err| StoreError::InvalidResponse {
+            message: format!("blocking get_range_stream task failed: {err}"),
+        })??;
+
+        let Some((file, take_len)) = opened else {
+            return Ok(None);
+        };
+        let async_file = tokio::fs::File::from_std(file).take(take_len);
+        let stream =
+            ReaderStream::with_capacity(async_file, STREAM_BUF_SIZE).map_err(StoreError::Io);
+        Ok(Some(Box::pin(stream)))
+    }
+
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
         let objects_dir = self.objects_dir();
         let encoded = encode_key(key)?;
@@ -926,9 +1102,17 @@ impl ObjectStore for FsStore {
                 Err(err) => return Err(StoreError::Io(err)),
             };
             let fs_meta = file.metadata()?;
-            let hash = stream_hash_file(&mut file)?;
             let obj_meta = resolve_meta(parent_fd.as_fd(), &encoded.meta_name, &fs_meta)?;
-            let etag = format_etag(&hash, obj_meta.generation);
+            // Fast path: read the BLAKE3 hash directly from the V2 sidecar
+            // without touching the object body; fall back to streaming hash
+            // only for legacy V1 or missing sidecars.
+            let etag = match obj_meta.etag_from_sidecar() {
+                Some(tag) => tag,
+                None => {
+                    let hash = stream_hash_file(&mut file)?;
+                    format_etag(&hash, obj_meta.generation)
+                }
+            };
             let store_now = clock.realtime_secs();
             Ok(Some(HeadResult {
                 size: fs_meta.len(),
@@ -959,6 +1143,7 @@ impl ObjectStore for FsStore {
             let parent_fd =
                 ensure_parent_dir_cached(&objects_dir, &encoded.dir_segments, &known_dirs)?;
 
+            let hash = blake3::hash(&value);
             let mut staged = write_and_sync_temp(&tmp_dir, nonces.as_ref(), &value)?;
             let link_result = staged.link_into(parent_fd.as_fd(), &encoded.data_name);
             drop(staged);
@@ -970,6 +1155,7 @@ impl ObjectStore for FsStore {
                         generation: 1,
                         created: store_now,
                         modified: store_now,
+                        content_hash: Some(*hash.as_bytes()),
                     };
                     write_sidecar_meta(
                         &tmp_dir,
@@ -977,10 +1163,11 @@ impl ObjectStore for FsStore {
                         parent_fd.as_fd(),
                         &encoded.meta_name,
                         obj_meta,
+                        *hash.as_bytes(),
                     )?;
                     fsync(&parent_fd)
                         .map_err(|errno| StoreError::from_errno("fsync(dir)", errno))?;
-                    let etag = compute_etag(&value, obj_meta.generation);
+                    let etag = format_etag(&hash, obj_meta.generation);
                     Ok(CreateOutcome::Created { etag, store_now })
                 }
                 Err(Errno::EXIST) => Ok(CreateOutcome::Taken),
@@ -990,6 +1177,103 @@ impl ObjectStore for FsStore {
         .await
         .map_err(|err| StoreError::InvalidResponse {
             message: format!("blocking create task failed: {err}"),
+        })?
+    }
+
+    async fn create_stream(
+        &self,
+        key: &str,
+        content_len: u64,
+        mut body: ByteStream,
+    ) -> Result<CreateOutcome, StoreError> {
+        let objects_dir = self.objects_dir();
+        let encoded = encode_key(key)?;
+        let tmp_dir = self.tmp_dir();
+        let locks_dir = self.locks_dir();
+        let shard_name = Self::lock_shard_name(key);
+        let clock = Arc::clone(&self.clock);
+        let nonces = Arc::clone(&self.nonces);
+        let known_dirs = Arc::clone(&self.known_dirs);
+
+        // Stage and hash the incoming stream directly into `tmp/*.tmp` without
+        // buffering the entire payload in heap RAM.
+        let tmp_dir_for_stage = tmp_dir.clone();
+        let nonces_for_stage = Arc::clone(&nonces);
+        let (mut staged, std_file) = tokio::task::spawn_blocking(move || {
+            create_staging_temp_file(&tmp_dir_for_stage, nonces_for_stage.as_ref())
+        })
+        .await
+        .map_err(|err| StoreError::InvalidResponse {
+            message: format!("blocking create_stream staging task failed: {err}"),
+        })??;
+
+        let mut async_file = tokio::fs::File::from_std(std_file);
+        let mut hasher = blake3::Hasher::new();
+        let mut written = 0u64;
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk?;
+            written = written.checked_add(chunk.len() as u64).ok_or_else(|| {
+                StoreError::InvalidResponse {
+                    message: "create_stream byte count overflow".to_owned(),
+                }
+            })?;
+            if written > content_len {
+                return Err(StoreError::InvalidResponse {
+                    message: format!(
+                        "create_stream body exceeded declared content_len ({content_len})"
+                    ),
+                });
+            }
+            hasher.update(&chunk);
+            async_file.write_all(&chunk).await?;
+        }
+        if written != content_len {
+            return Err(StoreError::InvalidResponse {
+                message: format!(
+                    "create_stream body length {written} did not match declared content_len {content_len}"
+                ),
+            });
+        }
+        async_file.sync_all().await?;
+        drop(async_file);
+        let hash = hasher.finalize();
+
+        tokio::task::spawn_blocking(move || {
+            let _lock = ShardLock::acquire(&locks_dir, &shard_name, FlockOperation::LockExclusive)?;
+            let parent_fd =
+                ensure_parent_dir_cached(&objects_dir, &encoded.dir_segments, &known_dirs)?;
+            let link_result = staged.link_into(parent_fd.as_fd(), &encoded.data_name);
+            drop(staged);
+
+            match link_result {
+                Ok(()) => {
+                    let store_now = clock.realtime_secs();
+                    let obj_meta = ObjectMeta {
+                        generation: 1,
+                        created: store_now,
+                        modified: store_now,
+                        content_hash: Some(*hash.as_bytes()),
+                    };
+                    write_sidecar_meta(
+                        &tmp_dir,
+                        nonces.as_ref(),
+                        parent_fd.as_fd(),
+                        &encoded.meta_name,
+                        obj_meta,
+                        *hash.as_bytes(),
+                    )?;
+                    fsync(&parent_fd)
+                        .map_err(|errno| StoreError::from_errno("fsync(dir)", errno))?;
+                    let etag = format_etag(&hash, obj_meta.generation);
+                    Ok(CreateOutcome::Created { etag, store_now })
+                }
+                Err(Errno::EXIST) => Ok(CreateOutcome::Taken),
+                Err(errno) => Err(StoreError::from_errno("linkat", errno)),
+            }
+        })
+        .await
+        .map_err(|err| StoreError::InvalidResponse {
+            message: format!("blocking create_stream commit task failed: {err}"),
         })?
     }
 
@@ -1024,15 +1308,21 @@ impl ObjectStore for FsStore {
                     Err(err) => return Err(StoreError::Io(err)),
                 };
             let fs_meta = current_file.metadata()?;
-            let current_hash = stream_hash_file(&mut current_file)?;
+            let current_meta = resolve_meta(parent_fd.as_fd(), &encoded.meta_name, &fs_meta)?;
+            let current_etag = match current_meta.etag_from_sidecar() {
+                Some(tag) => tag,
+                None => {
+                    let current_hash = stream_hash_file(&mut current_file)?;
+                    format_etag(&current_hash, current_meta.generation)
+                }
+            };
             drop(current_file);
 
-            let current_meta = resolve_meta(parent_fd.as_fd(), &encoded.meta_name, &fs_meta)?;
-            let current_etag = format_etag(&current_hash, current_meta.generation);
             if current_etag != expected_etag {
                 return Ok(SwapOutcome::Mismatch);
             }
 
+            let new_hash = blake3::hash(&value);
             let mut staged = write_and_sync_temp(&tmp_dir, nonces.as_ref(), &value)?;
             staged.rename_into(parent_fd.as_fd(), &encoded.data_name)?;
             drop(staged);
@@ -1043,6 +1333,7 @@ impl ObjectStore for FsStore {
                 generation: next_generation,
                 created: current_meta.created,
                 modified: store_now,
+                content_hash: Some(*new_hash.as_bytes()),
             };
             write_sidecar_meta(
                 &tmp_dir,
@@ -1050,10 +1341,11 @@ impl ObjectStore for FsStore {
                 parent_fd.as_fd(),
                 &encoded.meta_name,
                 next_meta,
+                *new_hash.as_bytes(),
             )?;
             fsync(&parent_fd).map_err(|errno| StoreError::from_errno("fsync(dir)", errno))?;
 
-            let etag = compute_etag(&value, next_generation);
+            let etag = format_etag(&new_hash, next_generation);
             Ok(SwapOutcome::Swapped { etag, store_now })
         })
         .await
@@ -1076,9 +1368,11 @@ impl ObjectStore for FsStore {
                 return Ok(clock.realtime_secs());
             };
             let mut removed_any = false;
+            // Unlink the metadata sidecar BEFORE the data file so a concurrent
+            // reader never observes a stale sidecar paired with a recreated object.
             match unlinkat(
                 parent_fd.as_fd(),
-                encoded.data_name.as_str(),
+                encoded.meta_name.as_str(),
                 AtFlags::empty(),
             ) {
                 Ok(()) => {
@@ -1089,7 +1383,7 @@ impl ObjectStore for FsStore {
             }
             match unlinkat(
                 parent_fd.as_fd(),
-                encoded.meta_name.as_str(),
+                encoded.data_name.as_str(),
                 AtFlags::empty(),
             ) {
                 Ok(()) => {
@@ -1111,6 +1405,7 @@ impl ObjectStore for FsStore {
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<ListEntry>, StoreError> {
         let objects_dir = self.objects_dir();
+        let locks_dir = self.locks_dir();
         let prefix = prefix.to_owned();
 
         tokio::task::spawn_blocking(move || {
@@ -1126,7 +1421,13 @@ impl ObjectStore for FsStore {
             };
             let mut out = Vec::new();
             let mut logical_parts = Vec::new();
-            collect_entries(objects_fd.as_fd(), &mut logical_parts, &prefix, &mut out)?;
+            collect_entries(
+                objects_fd.as_fd(),
+                &locks_dir,
+                &mut logical_parts,
+                &prefix,
+                &mut out,
+            )?;
             out.sort();
             Ok(out)
         })
@@ -1574,5 +1875,94 @@ mod tests {
             !active_path.exists(),
             "dropped uncommitted StagedTempFile cleans up"
         );
+    }
+
+    #[tokio::test]
+    async fn fs_store_v2_sidecar_etag_streaming_io_and_legacy_v1_fallback() {
+        let Ok(dir) = tempfile::tempdir() else {
+            panic!("tempdir");
+        };
+        let Ok(store) = FsStore::open(dir.path()) else {
+            panic!("open fs store");
+        };
+
+        // 1. Streaming create + streaming get + streaming range read + V2 sidecar ETag.
+        let payload = vec![0x7Du8; 200_000];
+        let chunks: Vec<Result<Bytes, StoreError>> = payload
+            .chunks(16_384)
+            .map(|c| Ok(Bytes::copy_from_slice(c)))
+            .collect();
+        let body: ByteStream = Box::pin(futures_util::stream::iter(chunks));
+        let Ok(CreateOutcome::Created { etag, .. }) = store
+            .create_stream("public/packs/00/stream-obj", payload.len() as u64, body)
+            .await
+        else {
+            panic!("create_stream");
+        };
+
+        // Duplicate create_stream returns Taken.
+        let dup_body: ByteStream = Box::pin(futures_util::stream::once(async {
+            Ok(Bytes::from_static(b"dup"))
+        }));
+        assert!(matches!(
+            store
+                .create_stream("public/packs/00/stream-obj", 3, dup_body)
+                .await,
+            Ok(CreateOutcome::Taken)
+        ));
+
+        // Verify the sidecar on disk is 56 bytes (V2) and `head` returns the exact ETag.
+        let meta_path = dir
+            .path()
+            .join("objects/d_public/d_packs/d_00/m_stream-obj.obj");
+        let Ok(meta_bytes) = fs::read(&meta_path) else {
+            panic!("read sidecar");
+        };
+        assert_eq!(meta_bytes.len(), META_LEN_V2);
+
+        let Ok(Some(head)) = store.head("public/packs/00/stream-obj").await else {
+            panic!("head");
+        };
+        assert_eq!(head.etag, etag);
+        assert_eq!(head.size, payload.len() as u64);
+
+        // `get_stream` yields full payload.
+        let Ok(Some((stream_head, mut stream))) =
+            store.get_stream("public/packs/00/stream-obj").await
+        else {
+            panic!("get_stream");
+        };
+        assert_eq!(stream_head.etag, etag);
+        let mut collected = Vec::new();
+        while let Some(part) = stream.next().await {
+            let Ok(chunk) = part else {
+                panic!("stream chunk");
+            };
+            collected.extend_from_slice(&chunk);
+        }
+        assert_eq!(collected, payload);
+
+        // `get_range_stream` yields exact slice.
+        let Ok(Some(mut rstream)) = store
+            .get_range_stream("public/packs/00/stream-obj", 100, 1024)
+            .await
+        else {
+            panic!("get_range_stream");
+        };
+        let mut ranged = Vec::new();
+        while let Some(part) = rstream.next().await {
+            let Ok(chunk) = part else {
+                panic!("range chunk");
+            };
+            ranged.extend_from_slice(&chunk);
+        }
+        assert_eq!(ranged, payload[100..1124]);
+
+        // Truncating sidecar back to V1 (24 bytes) still computes the identical ETag via fallback!
+        assert!(fs::write(&meta_path, &meta_bytes[..META_LEN_V1]).is_ok());
+        let Ok(Some(legacy_head)) = store.head("public/packs/00/stream-obj").await else {
+            panic!("legacy head");
+        };
+        assert_eq!(legacy_head.etag, etag);
     }
 }

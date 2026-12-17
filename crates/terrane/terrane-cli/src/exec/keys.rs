@@ -5,54 +5,76 @@
 //! `ed25519:<64-hex>` vs `ed25519-seed:<64-hex>`, `seed:<64-hex>`,
 //! `priv:<64-hex>`) and filename extensions (`.pub`, `.pk`) second.
 
-use std::fs;
+use std::fmt;
+use std::fs::File;
+use std::io::Read as _;
+use std::path::Path;
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+use terrane_config::secret::{SecretError, SecretSeed};
 use terrane_core::ident::hex_decode;
+use zeroize::Zeroize;
 
 use super::CliError;
 use crate::parser::Failure;
 
-/// Reads an Ed25519 signing seed from `path`, accepting 32 raw bytes or
-/// lowercase hex (optionally prefixed with `ed25519-seed:`, `seed:`, or
-/// `priv:`).
+/// Reads an Ed25519 signing seed from `path`, enforcing `O_NOFOLLOW | O_CLOEXEC`,
+/// regular file type, and mode `0600` (`(mode & 0o077) == 0`), accepting 32 raw
+/// bytes or lowercase hex (optionally prefixed with `ed25519-seed:`, `seed:`,
+/// or `priv:`).
 pub(super) fn read_key_seed(path: &str) -> Result<[u8; 32], CliError> {
-    let raw = fs::read(path).map_err(|err| {
-        CliError::new(Failure::NotFound, format!("cannot read key {path}: {err}"))
-    })?;
-    if raw.len() == 32 {
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&raw);
-        return Ok(seed);
-    }
-    if let Ok(text) = std::str::from_utf8(&raw) {
-        let trimmed = text.trim();
-        let hex_part = trimmed
-            .strip_prefix("ed25519-seed:")
-            .or_else(|| trimmed.strip_prefix("seed:"))
-            .or_else(|| trimmed.strip_prefix("priv:"))
-            .unwrap_or(trimmed);
-        if let Ok(decoded) = hex_decode(hex_part)
-            && decoded.len() == 32
-        {
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(&decoded);
-            return Ok(seed);
-        }
-    }
-    Err(CliError::new(
-        Failure::Corrupt,
-        format!(
-            "key file {path} must contain 32 raw bytes or 64 lowercase hex characters \
-             (optionally prefixed with `ed25519-seed:`, `seed:`, or `priv:`)"
+    let seed = SecretSeed::load_ed25519_file(Path::new(path)).map_err(|err| match err {
+        SecretError::InvalidSeedFormat => CliError::new(
+            Failure::Corrupt,
+            format!(
+                "key file {path} must contain 32 raw bytes or 64 lowercase hex characters \
+                 (optionally prefixed with `ed25519-seed:`, `seed:`, or `priv:`)"
+            ),
         ),
-    ))
+        SecretError::InsecurePermissions { mode } => CliError::new(
+            Failure::Usage,
+            format!(
+                "refusing key file {path} with insecure permissions {mode:04o} (expected 0600)"
+            ),
+        ),
+        SecretError::NotRegularFile => CliError::new(
+            Failure::Usage,
+            format!("refusing non-regular key file {path}"),
+        ),
+        SecretError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => CliError::new(
+            Failure::NotFound,
+            format!("cannot read key {path}: {io_err}"),
+        ),
+        other => CliError::new(Failure::Usage, format!("cannot read key {path}: {other}")),
+    })?;
+    Ok(*seed.as_bytes())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) enum HolderKeyInput {
     PrivateSeed([u8; 32]),
     PublicKey([u8; 32]),
+}
+
+impl fmt::Debug for HolderKeyInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PrivateSeed(_) => f.write_str("HolderKeyInput::PrivateSeed([REDACTED])"),
+            Self::PublicKey(pk) => f
+                .debug_tuple("HolderKeyInput::PublicKey")
+                .field(pk)
+                .finish(),
+        }
+    }
+}
+
+impl Drop for HolderKeyInput {
+    fn drop(&mut self) {
+        if let Self::PrivateSeed(seed) = self {
+            seed.zeroize();
+        }
+    }
 }
 
 impl HolderKeyInput {
@@ -116,16 +138,60 @@ fn validate_ed25519_pubkey(bytes: [u8; 32], path: &str) -> Result<HolderKeyInput
 /// Prefer the explicit `ed25519-pub:<64-hex>` and `ed25519-seed:<64-hex>`
 /// text prefixes whenever callers can control the file format so public keys
 /// and seeds are never misclassified by filename extension.
+fn require_private_key_mode(mode: u32, path: &str) -> Result<(), CliError> {
+    if (mode & 0o077) != 0 {
+        return Err(CliError::new(
+            Failure::Usage,
+            format!(
+                "refusing private holder key {path} with insecure permissions {mode:04o} (expected 0600)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn read_holder_key(path: &str) -> Result<HolderKeyInput, CliError> {
-    let raw = fs::read(path).map_err(|err| {
+    let fd = openat(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| {
+        let io_err = std::io::Error::from_raw_os_error(err.raw_os_error());
+        let failure = if io_err.kind() == std::io::ErrorKind::NotFound {
+            Failure::NotFound
+        } else {
+            Failure::Usage
+        };
+        CliError::new(failure, format!("cannot read holder key {path}: {io_err}"))
+    })?;
+    let st = fstat(&fd).map_err(|err| {
         CliError::new(
-            Failure::NotFound,
+            Failure::Usage,
+            format!(
+                "cannot stat holder key {path}: {}",
+                std::io::Error::from_raw_os_error(err.raw_os_error())
+            ),
+        )
+    })?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(CliError::new(
+            Failure::Usage,
+            format!("refusing non-regular holder key file {path}"),
+        ));
+    }
+    let mode = st.st_mode & 0o777;
+    let mut raw = Vec::new();
+    File::from(fd).read_to_end(&mut raw).map_err(|err| {
+        CliError::new(
+            Failure::Usage,
             format!("cannot read holder key {path}: {err}"),
         )
     })?;
     let looks_like_pub_ext = path.ends_with(".pub") || path.ends_with(".pk");
 
-    if let Ok(text) = std::str::from_utf8(&raw) {
+    let parsed = if let Ok(text) = std::str::from_utf8(&raw) {
         let trimmed = text.trim();
         if let Some(hex_pk) = trimmed
             .strip_prefix("ed25519-pub:")
@@ -133,49 +199,65 @@ pub(super) fn read_holder_key(path: &str) -> Result<HolderKeyInput, CliError> {
             .or_else(|| trimmed.strip_prefix("ed25519:"))
         {
             let bytes = decode_32_byte_hex(hex_pk, "public key", path)?;
-            return validate_ed25519_pubkey(bytes, path);
-        }
-        if let Some(hex_seed) = trimmed
+            Some(validate_ed25519_pubkey(bytes, path)?)
+        } else if let Some(hex_seed) = trimmed
             .strip_prefix("ed25519-seed:")
             .or_else(|| trimmed.strip_prefix("seed:"))
             .or_else(|| trimmed.strip_prefix("priv:"))
         {
+            require_private_key_mode(mode, path)?;
             let bytes = decode_32_byte_hex(hex_seed, "private seed", path)?;
-            return Ok(HolderKeyInput::PrivateSeed(bytes));
-        }
-        if let Ok(decoded) = hex_decode(trimmed) {
+            Some(HolderKeyInput::PrivateSeed(bytes))
+        } else if let Ok(decoded) = hex_decode(trimmed) {
             if decoded.len() == 64 {
+                require_private_key_mode(mode, path)?;
                 let mut seed = [0u8; 32];
                 seed.copy_from_slice(&decoded[..32]);
-                return Ok(HolderKeyInput::PrivateSeed(seed));
-            }
-            if decoded.len() == 32 {
+                Some(HolderKeyInput::PrivateSeed(seed))
+            } else if decoded.len() == 32 {
                 let mut bytes = [0u8; 32];
                 bytes.copy_from_slice(&decoded);
-                return if looks_like_pub_ext {
-                    validate_ed25519_pubkey(bytes, path)
+                if looks_like_pub_ext {
+                    Some(validate_ed25519_pubkey(bytes, path)?)
                 } else {
-                    Ok(HolderKeyInput::PrivateSeed(bytes))
-                };
+                    require_private_key_mode(mode, path)?;
+                    Some(HolderKeyInput::PrivateSeed(bytes))
+                }
+            } else {
+                None
             }
+        } else {
+            None
         }
+    } else {
+        None
+    };
+
+    if let Some(result) = parsed {
+        raw.zeroize();
+        return Ok(result);
     }
 
     if raw.len() == 64 {
+        require_private_key_mode(mode, path)?;
         let mut seed = [0u8; 32];
         seed.copy_from_slice(&raw[..32]);
+        raw.zeroize();
         return Ok(HolderKeyInput::PrivateSeed(seed));
     }
     if raw.len() == 32 {
         let mut bytes = [0u8; 32];
         bytes.copy_from_slice(&raw);
+        raw.zeroize();
         return if looks_like_pub_ext {
             validate_ed25519_pubkey(bytes, path)
         } else {
+            require_private_key_mode(mode, path)?;
             Ok(HolderKeyInput::PrivateSeed(bytes))
         };
     }
 
+    raw.zeroize();
     Err(CliError::new(
         Failure::Corrupt,
         format!(
@@ -190,7 +272,11 @@ pub(super) fn read_holder_key(path: &str) -> Result<HolderKeyInput, CliError> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
     use tempfile::TempDir;
+    use terrane_config::secret::write_secret_file_atomic;
     use terrane_core::ident::hex_encode;
 
     use super::*;
@@ -214,9 +300,12 @@ mod tests {
             Ok(HolderKeyInput::PublicKey(pk_bytes))
         );
 
-        // Explicit `ed25519-seed:` wins even on a `.pub` filename.
+        // Explicit `ed25519-seed:` wins even on a `.pub` filename (mode 0600 required).
         let p_es = tmp.path().join("explicit-seed.pub");
-        assert!(fs::write(&p_es, format!("ed25519-seed:{seed_hex}\n")).is_ok());
+        assert!(
+            write_secret_file_atomic(&p_es, format!("ed25519-seed:{seed_hex}\n").as_bytes())
+                .is_ok()
+        );
         assert_eq!(
             read_holder_key(&p_es.display().to_string()),
             Ok(HolderKeyInput::PrivateSeed(seed))
@@ -230,13 +319,35 @@ mod tests {
             Ok(HolderKeyInput::PublicKey(pk_bytes))
         );
 
-        // Unprefixed `.key` raw 32 bytes -> PrivateSeed.
+        // Unprefixed `.key` raw 32 bytes -> PrivateSeed (mode 0600 required).
         let p_raw_seed = tmp.path().join("raw.key");
-        assert!(fs::write(&p_raw_seed, seed).is_ok());
+        assert!(write_secret_file_atomic(&p_raw_seed, &seed).is_ok());
         assert_eq!(
             read_holder_key(&p_raw_seed.display().to_string()),
             Ok(HolderKeyInput::PrivateSeed(seed))
         );
+
+        // Insecure 0644 private seed file must be refused!
+        assert!(fs::set_permissions(&p_raw_seed, fs::Permissions::from_mode(0o644)).is_ok());
+        assert!(matches!(
+            read_holder_key(&p_raw_seed.display().to_string()),
+            Err(CliError {
+                failure: Failure::Usage,
+                ..
+            })
+        ));
+        assert!(matches!(
+            read_key_seed(&p_raw_seed.display().to_string()),
+            Err(CliError {
+                failure: Failure::Usage,
+                ..
+            })
+        ));
+
+        // HolderKeyInput::PrivateSeed Debug output is redacted.
+        let dbg = format!("{:?}", HolderKeyInput::PrivateSeed(seed));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("66"));
 
         // Malformed input yields Corrupt with clear guidance mentioning explicit prefixes.
         let p_bad = tmp.path().join("bad.txt");

@@ -5,46 +5,20 @@
 //! bundle (opened with `O_NOFOLLOW | O_CLOEXEC` on Linux and rejecting any
 //! group/other permission bits on Unix) or a raw/hex 32-byte Ed25519 seed file.
 
-use std::fs::{self, OpenOptions};
-use std::io::Read as _;
-#[cfg(unix)]
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::fmt;
+use std::path::Path;
 
 use terrane_authz::{Token, decode_token_within_limits};
 use terrane_cbor::decode as cbor_decode;
+use terrane_config::secret::{SecretError, SecretSeed, load_secret_file};
 use terrane_core::base::Digest;
-use terrane_core::ident::hex_decode;
 use terrane_store::clock::{NonceSource, OsNonceSource};
+use zeroize::Zeroize;
 
 use crate::runner::RunnerError;
 
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )
-))]
-const LINUX_O_NOFOLLOW: i32 = 0o0_100_000;
-
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    ))
-))]
-const LINUX_O_NOFOLLOW: i32 = 0o0_400_000;
-
-#[cfg(target_os = "linux")]
-const LINUX_O_CLOEXEC: i32 = 0o2_000_000;
-
 /// Signing credentials used to sign shard progress and fold commits.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct JobCredentials {
     /// Capability token (required for `https://` gateways; optional for direct stores).
     pub token: Option<Token>,
@@ -54,61 +28,51 @@ pub struct JobCredentials {
     pub signing_seed: [u8; 32],
 }
 
-fn read_secure_token_bundle(path: &str) -> Result<Vec<u8>, RunnerError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(target_os = "linux")]
-    {
-        opts.custom_flags(LINUX_O_NOFOLLOW | LINUX_O_CLOEXEC);
+impl fmt::Debug for JobCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobCredentials")
+            .field("has_token", &self.token.is_some())
+            .field("token_id", &self.token_id)
+            .field("signing_seed", &"[REDACTED]")
+            .finish()
     }
+}
 
-    let mut file = opts
-        .open(path)
-        .map_err(|err| RunnerError::NotFound(format!("read token {path}: {err}")))?;
-    let meta = file
-        .metadata()
-        .map_err(|err| RunnerError::Unavailable(format!("stat token {path}: {err}")))?;
-    if !meta.is_file() {
-        return Err(RunnerError::Usage(format!(
-            "refusing non-regular token bundle file {path}"
-        )));
+impl Drop for JobCredentials {
+    fn drop(&mut self) {
+        self.signing_seed.zeroize();
     }
+}
 
-    #[cfg(unix)]
-    {
-        let mode = meta.mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            return Err(RunnerError::Usage(format!(
-                "refusing token bundle {path} with insecure permissions {mode:04o} (expected 0600)"
-            )));
+fn map_secret_error(label: &str, path: &str, err: SecretError) -> RunnerError {
+    match err {
+        SecretError::InsecurePermissions { mode } => RunnerError::Usage(format!(
+            "refusing {label} {path} with insecure permissions {mode:04o} (expected 0600)"
+        )),
+        SecretError::NotRegularFile => {
+            RunnerError::Usage(format!("refusing non-regular {label} file {path}"))
         }
+        SecretError::InvalidSeedFormat => RunnerError::Corrupt(format!(
+            "key file {path} must contain 32 raw bytes or 64 lowercase hex characters"
+        )),
+        SecretError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
+            RunnerError::NotFound(format!("read {label} {path}: {io_err}"))
+        }
+        SecretError::Io(io_err) => RunnerError::NotFound(format!("read {label} {path}: {io_err}")),
+        other => RunnerError::Unavailable(format!("read {label} {path}: {other}")),
     }
+}
 
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)
-        .map_err(|err| RunnerError::Unavailable(format!("read token {path}: {err}")))?;
-    Ok(raw)
+fn read_secure_token_bundle(
+    path: &str,
+) -> Result<terrane_config::secret::SecretBytes, RunnerError> {
+    load_secret_file(Path::new(path)).map_err(|err| map_secret_error("token bundle", path, err))
 }
 
 fn read_seed_file(path: &str) -> Result<[u8; 32], RunnerError> {
-    let raw =
-        fs::read(path).map_err(|err| RunnerError::NotFound(format!("read key {path}: {err}")))?;
-    if raw.len() == 32 {
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&raw);
-        return Ok(seed);
-    }
-    if let Ok(text) = std::str::from_utf8(&raw)
-        && let Ok(decoded) = hex_decode(text.trim())
-        && decoded.len() == 32
-    {
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(&decoded);
-        return Ok(seed);
-    }
-    Err(RunnerError::Corrupt(format!(
-        "key file {path} must contain 32 raw bytes or 64 lowercase hex characters"
-    )))
+    let seed = SecretSeed::load_ed25519_file(Path::new(path))
+        .map_err(|err| map_secret_error("key", path, err))?;
+    Ok(*seed.as_bytes())
 }
 
 impl JobCredentials {
@@ -124,7 +88,7 @@ impl JobCredentials {
     pub fn load(token_path: Option<&str>, key_path: Option<&str>) -> Result<Self, RunnerError> {
         if let Some(path) = token_path {
             let raw = read_secure_token_bundle(path)?;
-            let val = cbor_decode(&raw).map_err(|err| {
+            let val = cbor_decode(raw.as_slice()).map_err(|err| {
                 RunnerError::Corrupt(format!("decode token bundle {path}: {err}"))
             })?;
             let arr = val.as_array().ok_or_else(|| {

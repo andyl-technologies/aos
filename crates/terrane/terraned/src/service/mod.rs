@@ -118,6 +118,40 @@ impl ObjectStore for DynStore {
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<ListEntry>, StoreError> {
         self.0.list_prefix(prefix).await
     }
+
+    async fn get_stream(
+        &self,
+        key: &str,
+    ) -> Result<Option<(HeadResult, terrane_store::ByteStream)>, StoreError> {
+        self.0.get_stream(key).await
+    }
+
+    async fn get_range_stream(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<terrane_store::ByteStream>, StoreError> {
+        self.0.get_range_stream(key, offset, len).await
+    }
+
+    async fn create_stream(
+        &self,
+        key: &str,
+        content_len: u64,
+        body: terrane_store::ByteStream,
+    ) -> Result<CreateOutcome, StoreError> {
+        self.0.create_stream(key, content_len, body).await
+    }
+
+    async fn list_prefix_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        max_keys: usize,
+    ) -> Result<terrane_store::ListPage, StoreError> {
+        self.0.list_prefix_page(prefix, cursor, max_keys).await
+    }
 }
 
 /// Errors returned while opening or configuring a [`TerranedService`].
@@ -200,7 +234,7 @@ pub fn default_gateway_selector() -> Selector {
 }
 
 /// Runtime configuration of a [`TerranedService`] instance.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TerranedConfig {
     /// Raw canonical CBOR `STORE` descriptor served on `GET /v1/store`.
     pub store_info: Vec<u8>,
@@ -247,6 +281,40 @@ pub struct TerranedConfig {
     pub sigv4_prefix: String,
     /// Presigned URL lifetime in seconds (default `900`).
     pub presign_lifetime_secs: u64,
+}
+
+impl std::fmt::Debug for TerranedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TerranedConfig")
+            .field("store_info_len", &self.store_info.len())
+            .field("issuers_count", &self.issuers.len())
+            .field("snapshot_keys_count", &self.snapshot_keys.len())
+            .field("ts_keys_count", &self.ts_keys.len())
+            .field("policies_count", &self.policies.len())
+            .field("default_selector", &self.default_selector)
+            .field("min_freshness", &self.min_freshness)
+            .field("max_scan_limit", &self.max_scan_limit)
+            .field("access_touch_token_file", &self.access_touch_token_file)
+            .field(
+                "access_touch_bundle",
+                &self.access_touch_bundle.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("writable", &self.writable)
+            .field("max_pack", &self.max_pack)
+            .field("room", &self.room)
+            .field("timing", &self.timing)
+            .field("staging_age", &self.staging_age)
+            .field("exposures", &self.exposures)
+            .field("exposure_bundles_count", &self.exposure_bundles.len())
+            .field(
+                "reapi_domain_bundles_count",
+                &self.reapi_domain_bundles.len(),
+            )
+            .field("sigv4", &self.sigv4)
+            .field("sigv4_prefix", &self.sigv4_prefix)
+            .field("presign_lifetime_secs", &self.presign_lifetime_secs)
+            .finish()
+    }
 }
 
 impl TerranedConfig {

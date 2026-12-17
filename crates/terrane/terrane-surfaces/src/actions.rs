@@ -277,16 +277,40 @@ pub fn encode_actions_meta(content_ref: &ContentRef) -> Option<Vec<u8>> {
     cbor_encode(&CborValue::Array(vec![content_to_cbor(content_ref)])).ok()
 }
 
-/// Decodes `ns = "actions"` archive `metadata` (`[contentValue(ref)]`)
-/// (`Terrane.Cache.Actions.actionsMetaLayout`).
+/// Encodes `ns = "actions"` archive `metadata` carrying its archive byte length
+/// (`[contentValue(ref), uint(size)]`).
 #[must_use]
-pub fn decode_actions_meta(bytes: &[u8]) -> Option<ContentRef> {
+pub fn encode_actions_meta_with_size(content_ref: &ContentRef, size: u64) -> Option<Vec<u8>> {
+    cbor_encode(&CborValue::Array(vec![
+        content_to_cbor(content_ref),
+        CborValue::Uint(size),
+    ]))
+    .ok()
+}
+
+/// Decodes `ns = "actions"` archive `metadata` along with its optional archive
+/// byte length (accepting both 1-element legacy and 2-element sized layouts).
+#[must_use]
+pub fn decode_actions_meta_with_size(bytes: &[u8]) -> Option<(ContentRef, Option<u64>)> {
     let val = cbor_decode(bytes).ok()?;
     let items = val.as_array()?;
-    if items.len() != 1 {
+    if !matches!(items.len(), 1..=2) {
         return None;
     }
-    content_from_cbor(&items[0]).ok()
+    let cref = content_from_cbor(&items[0]).ok()?;
+    let size = if items.len() == 2 {
+        Some(items[1].as_uint()?)
+    } else {
+        None
+    };
+    Some((cref, size))
+}
+
+/// Decodes `ns = "actions"` archive `metadata` (`[contentValue(ref)]` or
+/// `[contentValue(ref), uint(size)]`) (`Terrane.Cache.Actions.actionsMetaLayout`).
+#[must_use]
+pub fn decode_actions_meta(bytes: &[u8]) -> Option<ContentRef> {
+    decode_actions_meta_with_size(bytes).map(|(cref, _)| cref)
 }
 
 /// Returns whether candidate `a` beats candidate `b`: strictly newer stamp, or

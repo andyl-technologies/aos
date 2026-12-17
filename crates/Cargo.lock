@@ -8328,6 +8328,7 @@ dependencies = [
  "terrane-core",
  "terrane-format",
  "thiserror 2.0.18",
+ "zeroize",
 ]
 
 [[package]]
@@ -8463,6 +8464,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -8486,19 +8488,26 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
 name = "terrane-config"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "terrane-catalog",
  "terrane-core",
  "terrane-format",
  "thiserror 2.0.18",
+ "tokio",
  "toml 0.8.23",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -8567,6 +8576,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "worker",
+ "zeroize",
 ]
 
 [[package]]
@@ -8670,6 +8680,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -8690,6 +8701,8 @@ dependencies = [
 name = "terrane-nar"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "sha2 0.10.9",
  "terrane-core",
  "thiserror 2.0.18",
 ]
@@ -8741,11 +8754,14 @@ dependencies = [
  "aws-credential-types",
  "aws-sdk-s3",
  "aws-types",
+ "base64 0.22.1",
  "blake3",
  "bytes",
  "ed25519-dalek",
+ "futures-util",
  "hex",
  "http",
+ "lru",
  "reqwest",
  "rustix",
  "serde",
@@ -8759,8 +8775,11 @@ dependencies = [
  "terrane-wire",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-stream",
+ "tokio-util",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]

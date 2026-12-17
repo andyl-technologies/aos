@@ -21,6 +21,7 @@ terrane-store = { path = "../terrane-store" }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 aos-linux-seccomp.workspace = true

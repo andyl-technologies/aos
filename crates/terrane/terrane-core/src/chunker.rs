@@ -12,6 +12,7 @@
 //! 3. An empty input yields one empty chunk `[&[]]`; a cut landing exactly on
 //!    EOF never emits a trailing empty chunk.
 
+use std::io::{self, Read};
 use std::sync::OnceLock;
 
 use thiserror::Error;
@@ -379,6 +380,209 @@ fn scan_phase(
     None
 }
 
+/// Default read buffer size (64 KiB) used by [`StreamingChunker::chunk_reader`].
+const STREAM_READ_BUF_SIZE: usize = 64 * 1024;
+
+/// Incremental FastCDC chunker that emits bit-for-bit identical chunk boundaries
+/// to [`ChunkerProfile::chunk`] using at most `profile.max()` bytes of buffered
+/// state.
+///
+/// Feed arbitrarily sized byte slices via [`Self::push`] / [`Self::try_push`]
+/// (or stream any [`std::io::Read`] via [`Self::chunk_reader`]) and call
+/// [`Self::finish`] / [`Self::try_finish`] at EOF.
+#[derive(Debug, Clone)]
+pub struct StreamingChunker<'a> {
+    profile: &'a ChunkerProfile,
+    buf: Vec<u8>,
+    fp: u64,
+    emitted_any: bool,
+}
+
+impl<'a> StreamingChunker<'a> {
+    /// Creates a new streaming chunker configured with `profile`.
+    #[must_use]
+    pub fn new(profile: &'a ChunkerProfile) -> Self {
+        Self {
+            profile,
+            buf: Vec::new(),
+            fp: 0,
+            emitted_any: false,
+        }
+    }
+
+    /// Returns the underlying [`ChunkerProfile`].
+    #[must_use]
+    pub const fn profile(&self) -> &'a ChunkerProfile {
+        self.profile
+    }
+
+    /// Returns the number of bytes currently buffered in the in-progress chunk.
+    #[must_use]
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Feeds `data` into the chunker, invoking `on_chunk` for every completed
+    /// chunk boundary encountered.
+    pub fn push<F>(&mut self, data: &[u8], mut on_chunk: F)
+    where
+        F: FnMut(Vec<u8>),
+    {
+        let _ = self.try_push(data, |chunk| -> Result<(), std::convert::Infallible> {
+            on_chunk(chunk);
+            Ok(())
+        });
+    }
+
+    /// Fallible variant of [`Self::push`], stopping immediately and returning
+    /// the callback error if `on_chunk` fails.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `on_chunk`.
+    pub fn try_push<E, F>(&mut self, mut remaining: &[u8], mut on_chunk: F) -> Result<(), E>
+    where
+        F: FnMut(Vec<u8>) -> Result<(), E>,
+    {
+        let min = self.profile.min;
+        let max = self.profile.max;
+        let small_end = self.profile.target.min(max - 1);
+        let gear = &self.profile.gear;
+        let mask_small = self.profile.mask_small;
+        let mask_large = self.profile.mask_large;
+
+        while !remaining.is_empty() {
+            let cur_len = self.buf.len();
+
+            if cur_len < min {
+                let take = (min - cur_len).min(remaining.len());
+                self.buf.extend_from_slice(&remaining[..take]);
+                remaining = &remaining[take..];
+                continue;
+            }
+
+            if cur_len < small_end {
+                let room = small_end - cur_len;
+                let slice = &remaining[..remaining.len().min(room)];
+                if let Some(cut_len) = scan_phase(slice, cur_len, gear, mask_small, &mut self.fp) {
+                    let take = cut_len - cur_len;
+                    self.buf.extend_from_slice(&slice[..take]);
+                    remaining = &remaining[take..];
+                    let completed = std::mem::take(&mut self.buf);
+                    self.fp = 0;
+                    self.emitted_any = true;
+                    on_chunk(completed)?;
+                } else {
+                    self.buf.extend_from_slice(slice);
+                    remaining = &remaining[slice.len()..];
+                }
+                continue;
+            }
+
+            if cur_len < max - 1 {
+                let room = (max - 1) - cur_len;
+                let slice = &remaining[..remaining.len().min(room)];
+                if let Some(cut_len) = scan_phase(slice, cur_len, gear, mask_large, &mut self.fp) {
+                    let take = cut_len - cur_len;
+                    self.buf.extend_from_slice(&slice[..take]);
+                    remaining = &remaining[take..];
+                    let completed = std::mem::take(&mut self.buf);
+                    self.fp = 0;
+                    self.emitted_any = true;
+                    on_chunk(completed)?;
+                } else {
+                    self.buf.extend_from_slice(slice);
+                    remaining = &remaining[slice.len()..];
+                }
+                continue;
+            }
+
+            // `cur_len == max - 1`: appending one byte triggers the hard `max` cut.
+            self.buf.push(remaining[0]);
+            remaining = &remaining[1..];
+            let completed = std::mem::take(&mut self.buf);
+            self.fp = 0;
+            self.emitted_any = true;
+            on_chunk(completed)?;
+        }
+
+        Ok(())
+    }
+
+    /// Flushes any trailing buffered bytes at EOF, invoking `on_chunk` with the
+    /// final chunk (or a single empty chunk if zero bytes were ever pushed).
+    ///
+    /// A cut that landed cleanly on the final byte does not emit a trailing
+    /// empty chunk.
+    pub fn finish<F>(&mut self, mut on_chunk: F)
+    where
+        F: FnMut(Vec<u8>),
+    {
+        let _ = self.try_finish(|chunk| -> Result<(), std::convert::Infallible> {
+            on_chunk(chunk);
+            Ok(())
+        });
+    }
+
+    /// Fallible variant of [`Self::finish`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `on_chunk`.
+    pub fn try_finish<E, F>(&mut self, mut on_chunk: F) -> Result<(), E>
+    where
+        F: FnMut(Vec<u8>) -> Result<(), E>,
+    {
+        if !self.buf.is_empty() || !self.emitted_any {
+            let final_chunk = std::mem::take(&mut self.buf);
+            self.fp = 0;
+            self.emitted_any = true;
+            on_chunk(final_chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Streams all bytes from `reader` through `profile`, emitting each chunk
+    /// to `on_chunk` and returning the total number of bytes read.
+    ///
+    /// # Errors
+    ///
+    /// Returns any [`io::Error`] produced by `reader` or `on_chunk`.
+    pub fn chunk_reader<R, F>(
+        profile: &'a ChunkerProfile,
+        mut reader: R,
+        mut on_chunk: F,
+    ) -> io::Result<u64>
+    where
+        R: Read,
+        F: FnMut(Vec<u8>) -> io::Result<()>,
+    {
+        let mut chunker = Self::new(profile);
+        let mut scratch = vec![0u8; STREAM_READ_BUF_SIZE];
+        let mut total = 0u64;
+
+        loop {
+            match reader.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let read_u64 = u64::try_from(n).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "read length overflow")
+                    })?;
+                    total = total.checked_add(read_u64).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "stream byte length overflow")
+                    })?;
+                    chunker.try_push(&scratch[..n], &mut on_chunk)?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+
+        chunker.try_finish(&mut on_chunk)?;
+        Ok(total)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,5 +605,74 @@ mod tests {
         assert!(profile.valid_chunking(&[b""]));
         assert!(!profile.valid_chunking(&[]));
         assert!(!profile.ends_at_cut(b""));
+    }
+
+    #[test]
+    fn streaming_chunker_matches_slice_chunker_bit_for_bit() {
+        let gear = production_gear_table();
+        let Ok(small_profile) = ChunkerProfile::new(16, 48, 128, 0x000f, 0x0003, gear) else {
+            panic!("valid small profile");
+        };
+        let Ok(equal_target_max) = ChunkerProfile::new(8, 32, 32, 0x0007, 0x0001, gear) else {
+            panic!("valid target==max profile");
+        };
+
+        // Deterministic pseudo-random payload via BLAKE3 XOF.
+        let payload = blake3_xof(b"streaming-chunker-parity-test", 8192);
+
+        for profile in [&small_profile, &equal_target_max] {
+            for len in [
+                0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 48, 127, 128, 129, 500, 4096, 8192,
+            ] {
+                let input = &payload[..len];
+                let expected: Vec<Vec<u8>> =
+                    profile.chunk(input).into_iter().map(Vec::from).collect();
+
+                // Verify across multiple arbitrary streaming feed granularities (1, 3, 7, 19, 64, 513).
+                for step in [1usize, 3, 7, 19, 64, 513] {
+                    let mut chunker = StreamingChunker::new(profile);
+                    let mut actual = Vec::new();
+                    for piece in input.chunks(step) {
+                        chunker.push(piece, |c| actual.push(c));
+                    }
+                    chunker.finish(|c| actual.push(c));
+                    assert_eq!(
+                        actual,
+                        expected,
+                        "mismatch for len={len}, step={step}, min={}, target={}, max={}",
+                        profile.min(),
+                        profile.target(),
+                        profile.max()
+                    );
+                }
+
+                // Verify `chunk_reader` too.
+                let mut from_reader = Vec::new();
+                let Ok(total) =
+                    StreamingChunker::chunk_reader(profile, std::io::Cursor::new(input), |c| {
+                        from_reader.push(c);
+                        Ok(())
+                    })
+                else {
+                    panic!("chunk_reader");
+                };
+                assert_eq!(total, len as u64);
+                assert_eq!(from_reader, expected);
+            }
+        }
+
+        // Also test production profile over a multi-chunk 5 MiB stream.
+        let prod = ChunkerProfile::production_ref();
+        let big = blake3_xof(b"streaming-prod-parity", 5 * 1024 * 1024 + 137);
+        let expected_lens = prod.chunk_lengths(&big);
+        let mut got_lens = Vec::new();
+        let Ok(total) = StreamingChunker::chunk_reader(prod, std::io::Cursor::new(&big), |c| {
+            got_lens.push(c.len());
+            Ok(())
+        }) else {
+            panic!("prod chunk_reader");
+        };
+        assert_eq!(total, big.len() as u64);
+        assert_eq!(got_lens, expected_lens);
     }
 }

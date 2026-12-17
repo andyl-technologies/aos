@@ -21,6 +21,9 @@
 //! - [`actions`]: GitHub Actions Cache v2 over `ns = "actions"` with `%00`/`%25`/`%2F`
 //!   escaping, native `prefix_scan` restore lookup, cryptographic `origin.branch`
 //!   isolation, and priority-LRU compaction retention (`Terrane.Cache.Actions`).
+//! - [`descriptor`]: unified [`SurfaceCatalogDescriptor`] trait, `O(N log N)`
+//!   [`ProtectionIndex`], and [`SurfaceRegistry`] across all 8 catalog
+//!   namespaces.
 //! - [`reapi_proto`]: Wire-compatible REAPI v2 and ByteStream `prost` definitions.
 
 #![forbid(unsafe_code)]
@@ -28,82 +31,37 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 pub mod actions;
+pub mod descriptor;
 pub mod nix;
 pub mod oci;
 pub mod reapi;
 pub mod reapi_proto;
 
-use terrane_catalog::{EntryKind, Variant};
-use terrane_core::base::{ContentRef, Digest};
+pub use descriptor::{
+    AccessDescriptor, ActionsDescriptor, JOBS_NAMESPACE, JobsDescriptor, NixDescriptor,
+    OciDescriptor, ProtectionIndex, REFS_NAMESPACE, ReapiAcDescriptor, ReapiCasDescriptor,
+    RefsDescriptor, SurfaceCatalogDescriptor, SurfaceRegistry,
+};
 
-const fn content_ref_digest(cref: &ContentRef) -> Digest {
-    match cref {
-        ContentRef::Inline(d) | ContentRef::Chunked(d) => *d,
-    }
-}
+use terrane_catalog::Variant;
+use terrane_core::base::Digest;
 
 /// Extracts the concrete `TRNPACK` root object [`Digest`]s pinned by one
 /// catalog [`Variant`] across every unified surface namespace
 /// (`Terrane.Collect.Catalog.catalogVariantObjects`).
+///
+/// Delegates to [`SurfaceRegistry::closure_roots`]:
 ///
 /// - Tombstones and `ns = "access"` touch records pin no `TRNPACK` objects.
 /// - `ns = "refs"` and `ns = "jobs"` pin `[v.content_id]`.
 /// - `ns = "nix"` pins `[payload_content_ref, nar_content_ref]` decoded from
 ///   [`nix::NixBindingWalMeta`].
 /// - `ns = "reapi-cas"`, `ns = "reapi-ac"`, and `ns = "actions"` pin their
-///   decoded [`ContentRef`] object ID.
-/// - `ns = "oci"` pins the [`ContentRef`] object ID from `b/` (`BlobMeta`) and
-///   `m/` (`ManifestMeta`) entries; `t/` tags and `r/` referrers pin nothing.
+///   decoded [`terrane_core::base::ContentRef`] object ID.
+/// - `ns = "oci"` pins the [`terrane_core::base::ContentRef`] object ID from
+///   `b/` (`BlobMeta`) and `m/` (`ManifestMeta`) entries; `t/` tags and `r/`
+///   referrers pin nothing.
 #[must_use]
 pub fn catalog_variant_objects(v: &Variant) -> Vec<Digest> {
-    if v.kind != EntryKind::Live {
-        return Vec::new();
-    }
-    if v.ns.as_slice() == b"access" {
-        return Vec::new();
-    }
-    if v.ns.as_slice() == b"refs" || v.ns.as_slice() == b"jobs" {
-        return vec![v.content_id];
-    }
-    if v.ns.as_slice() == nix::NIX_NAMESPACE {
-        return match nix::NixBindingWalMeta::decode(&v.metadata) {
-            Some(wm) => vec![
-                content_ref_digest(&wm.payload_content_ref),
-                content_ref_digest(&wm.nar_content_ref),
-            ],
-            None => Vec::new(),
-        };
-    }
-    if v.ns.as_slice() == reapi::REAPI_CAS_NAMESPACE {
-        return match reapi::decode_reapi_blob_meta(&v.metadata) {
-            Some(cref) => vec![content_ref_digest(&cref)],
-            None => Vec::new(),
-        };
-    }
-    if v.ns.as_slice() == reapi::REAPI_AC_NAMESPACE {
-        return match reapi::decode_reapi_action_meta(&v.metadata) {
-            Some(cref) => vec![content_ref_digest(&cref)],
-            None => Vec::new(),
-        };
-    }
-    if v.ns.as_slice() == oci::OCI_NAMESPACE {
-        return match oci::OciKey::decode(&v.key) {
-            Some(oci::OciKey::Blob(_)) => match oci::decode_blob_meta(&v.metadata) {
-                Some(bm) => vec![content_ref_digest(&bm.content_ref)],
-                None => Vec::new(),
-            },
-            Some(oci::OciKey::Manifest { .. }) => match oci::decode_manifest_meta(&v.metadata) {
-                Some(mm) => vec![content_ref_digest(&mm.content_ref)],
-                None => Vec::new(),
-            },
-            _ => Vec::new(),
-        };
-    }
-    if v.ns.as_slice() == actions::ACTIONS_NAMESPACE {
-        return match actions::decode_actions_meta(&v.metadata) {
-            Some(cref) => vec![content_ref_digest(&cref)],
-            None => Vec::new(),
-        };
-    }
-    Vec::new()
+    SurfaceRegistry::standard().closure_roots(v)
 }

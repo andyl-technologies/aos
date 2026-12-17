@@ -30,6 +30,7 @@ EDGE_DEPS = [
     "hmac",
     "sha2",
     "thiserror",
+    "zeroize",
 ])
 
 WASM_EDGE_DEPS = EDGE_DEPS + aos_crates_deps([

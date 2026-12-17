@@ -626,12 +626,28 @@ pub fn root_from_cbor_strict(value: &CborValue) -> Result<RootBlock, AuthzError>
 
 /// A token bundle pairing a canonical [`Token`] with its 32-byte Ed25519 holder
 /// private seed (`Terrane.Format.Token.TokenBundle`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenBundle {
     /// Capability token carried in the bundle.
     pub token: Token,
     /// 32-byte Ed25519 holder private seed matching `token.holder()`.
     pub secret_key: Vec<u8>,
+}
+
+impl std::fmt::Debug for TokenBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenBundle")
+            .field("token", &self.token)
+            .field("secret_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for TokenBundle {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.secret_key.zeroize();
+    }
 }
 
 impl TokenBundle {
