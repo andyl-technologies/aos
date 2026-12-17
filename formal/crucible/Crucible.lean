@@ -64,6 +64,7 @@ import Crucible.Engine.Trigger.OfflineBisim
 import Crucible.Engine.Trigger.Quantifiers
 import Crucible.NodeContract
 import Crucible.Programs
+import Crucible.Protocol.BlockFifoWake
 import Crucible.Protocol.BlockRendezvous
 import Crucible.Protocol.Cnp
 import Crucible.Protocol.Control
@@ -139,6 +140,13 @@ privilege and license boundaries.
 * `Crucible.Protocol.Shmem` — `NodeSlot` shared-memory rendezvous, ceiling
   non-overrun, idle preservation, lost-wakeup impossibility, and the
   `clearWakeBeforeCheck` counterexample.
+* `Crucible.Protocol.BlockFifoWake` — multi-chunk `crucible-shmem` coroutine
+  batching, `CoQueue` parking, `wake_generation` / `wake_bh` initial yield,
+  strict FIFO head-order `poll_block`, and fixpoint `crucible_shmem_wake`,
+  proving split-vs-unsplit invariance on `[A(3), B(2)]` and `[A(2), B(1)]`,
+  general FIFO head-order preservation, fixpoint progress/quiescence, no lost
+  wake via `wake_bh`, and pre-fix counterexamples for out-of-order demux and
+  skipped initial yields.
 * `Crucible.Protocol.BlockRendezvous` — coupled mid-quantum block-I/O
   rendezvous across `NodeSlot`, `SLOT_BLK_IO` rings, `crucible-block-host-work`
   worker, coordinator phases, and plugin coroutine/halt-edge state, proving
