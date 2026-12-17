@@ -989,10 +989,17 @@ pub trait GatewayReader {
         Vec::new()
     }
 
-    /// Extracts an optional closure digest for endorsement target binding and
-    /// WAL append closure checks.
+    /// Extracts an optional canonical closure digest for endorsement target
+    /// binding (`DigestTarget.closure_digest`).
     fn closure_of(&self, _record: &Record) -> Option<Digest> {
         None
+    }
+
+    /// Extracts the primary `TRNPACK` root object digest referenced by `record`
+    /// for `POST /v1/<domain>/wal/<writer>` domain-isolation (`Domains.Sound`)
+    /// publish checks. Defaults to [`Self::closure_of`].
+    fn publish_root_of(&self, record: &Record) -> Option<Digest> {
+        self.closure_of(record)
     }
 
     /// Returns the default provenance selector used when a request omits `Terrane-Selector`.

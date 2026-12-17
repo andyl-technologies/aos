@@ -169,13 +169,14 @@
             buf.extend(chunk)
         return bytes(buf)
 
-    def grpc_unix_call(sock_path, path, proto_bytes):
+    def grpc_unix_call(sock_path, path, proto_bytes, extra_headers=None):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(60.0)
         sock.connect(sock_path)
         try:
             sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
-            sock.sendall(h2_frame(0x04, 0x00, 0, b""))
+            sock.sendall(h2_frame(0x04, 0x00, 0, struct.pack(">HI", 0x04, 16 * 1024 * 1024)))
+            sock.sendall(h2_frame(0x08, 0x00, 0, struct.pack(">I", 16 * 1024 * 1024)))
 
             pb = path.encode("utf-8")
             hdr_block = (
@@ -185,14 +186,26 @@
                 + hpack_lit("content-type", "application/grpc")
                 + hpack_lit("te", "trailers")
             )
+            for k, v in (extra_headers or []):
+                hdr_block += hpack_lit(k.lower(), v)
             sock.sendall(h2_frame(0x01, 0x04, 1, hdr_block))
-            grpc_body = b"\x00" + struct.pack(">I", len(proto_bytes)) + proto_bytes
-            sock.sendall(h2_frame(0x00, 0x01, 1, grpc_body))
+
+            proto_list = proto_bytes if isinstance(proto_bytes, (list, tuple)) else [proto_bytes]
+            body = bytearray()
+            for msg in proto_list:
+                body.extend(b"\x00" + struct.pack(">I", len(msg)) + msg)
 
             dyn = []
-            headers = {}
+            initial_headers = None
+            trailing_headers = None
+            seen_data = False
             data = bytearray()
-            while True:
+            conn_win = 65535
+            stream_win = 65535
+            server_done = False
+
+            def process_one_frame():
+                nonlocal conn_win, stream_win, initial_headers, trailing_headers, seen_data, server_done
                 fh = recv_exact(sock, 9)
                 ln = (fh[0] << 16) | (fh[1] << 8) | fh[2]
                 ftype = fh[3]
@@ -201,9 +214,20 @@
                 payload = recv_exact(sock, ln) if ln else b""
 
                 if ftype == 0x04 and not (flags & 0x01):
+                    for off in range(0, len(payload), 6):
+                        if off + 6 <= len(payload):
+                            s_id, s_val = struct.unpack(">HI", payload[off:off + 6])
+                            if s_id == 0x04:
+                                stream_win = s_val
                     sock.sendall(h2_frame(0x04, 0x01, 0, b""))
                 elif ftype == 0x06 and not (flags & 0x01):
                     sock.sendall(h2_frame(0x06, 0x01, 0, payload))
+                elif ftype == 0x08:
+                    inc = struct.unpack(">I", payload[:4])[0] & 0x7fffffff
+                    if sid == 0:
+                        conn_win += inc
+                    elif sid == 1:
+                        stream_win += inc
                 elif ftype == 0x01 and sid == 1:
                     block = payload
                     pad = 0
@@ -214,23 +238,53 @@
                     if flags & 0x20:
                         off += 5
                     block = block[off:len(block) - pad if pad else len(block)]
-                    for k, v in hpack_decode_block(block, dyn):
-                        headers[k.lower()] = v
+                    decoded = {k.lower(): v for k, v in hpack_decode_block(block, dyn)}
+                    if initial_headers is None:
+                        initial_headers = decoded
+                    else:
+                        trailing_headers = decoded
                     if flags & 0x01:
-                        break
+                        server_done = True
                 elif ftype == 0x00 and sid == 1:
                     chunk = payload
                     if flags & 0x08:
                         pad = chunk[0]
                         chunk = chunk[1:len(chunk) - pad]
-                    data.extend(chunk)
+                    if chunk:
+                        seen_data = True
+                        data.extend(chunk)
                     if len(payload) > 0:
                         sock.sendall(h2_frame(0x08, 0x00, 0, struct.pack(">I", len(payload))))
                         sock.sendall(h2_frame(0x08, 0x00, 1, struct.pack(">I", len(payload))))
                     if flags & 0x01:
-                        break
+                        server_done = True
                 elif ftype == 0x03 and sid == 1:
                     raise RuntimeError(f"RST_STREAM on stream 1: {payload.hex()}")
+                elif ftype == 0x07:
+                    raise RuntimeError(f"GOAWAY: {payload.hex()}")
+
+            # Drain initial server SETTINGS before streaming request body.
+            process_one_frame()
+            send_off = 0
+            while send_off < len(body) or len(body) == 0:
+                if len(body) == 0:
+                    sock.sendall(h2_frame(0x00, 0x01, 1, b""))
+                    break
+                avail = min(conn_win, stream_win, 16384, len(body) - send_off)
+                if avail <= 0:
+                    process_one_frame()
+                    if server_done:
+                        break
+                    continue
+                chunk = bytes(body[send_off:send_off + avail])
+                send_off += avail
+                conn_win -= avail
+                stream_win -= avail
+                end_flag = 0x01 if send_off >= len(body) else 0x00
+                sock.sendall(h2_frame(0x00, end_flag, 1, chunk))
+
+            while not server_done:
+                process_one_frame()
 
             frames = []
             off = 0
@@ -238,9 +292,77 @@
                 flen = struct.unpack(">I", data[off + 1:off + 5])[0]
                 frames.append(bytes(data[off + 5:off + 5 + flen]))
                 off += 5 + flen
-            status = int(headers.get("grpc-status", "0"))
-            msg = headers.get("grpc-message", "")
+
+            assert initial_headers is not None, "missing initial HTTP/2 HEADERS frame"
+            if seen_data:
+                assert "grpc-status" not in initial_headers, (
+                    f"grpc-status illegally appeared in initial HEADERS on response with DATA: {initial_headers}"
+                )
+                assert trailing_headers is not None and "grpc-status" in trailing_headers, (
+                    f"grpc-status missing from HTTP/2 trailing HEADERS after DATA: init={initial_headers} trail={trailing_headers}"
+                )
+                status = int(trailing_headers["grpc-status"])
+                msg = trailing_headers.get("grpc-message", "")
+            else:
+                merged = dict(initial_headers)
+                if trailing_headers:
+                    merged.update(trailing_headers)
+                status = int(merged.get("grpc-status", "0"))
+                msg = merged.get("grpc-message", "")
             return status, msg, frames
+        finally:
+            sock.close()
+
+    def assert_hpack_oversized_dyn_table_rejected(sock_path):
+        """Send an HPACK dynamic table size update of 4097 (> 4096) and assert clean HTTP/2 rejection."""
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(15.0)
+        sock.connect(sock_path)
+        try:
+            sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+            sock.sendall(h2_frame(0x04, 0x00, 0, b""))
+            pb = b"/build.bazel.remote.execution.v2.Capabilities/GetCapabilities"
+            # RFC 7541 section 6.3: dynamic table size update 4097 (> default 4096) = 0x3f 0xe2 0x1f.
+            bad_hdr_block = (
+                b"\x3f\xe2\x1f"
+                + b"\x83\x86"
+                + b"\x01\x09localhost"
+                + b"\x04" + hpack_encode_int(len(pb), 7, 0) + pb
+                + hpack_lit("content-type", "application/grpc")
+                + hpack_lit("te", "trailers")
+            )
+            sock.sendall(h2_frame(0x01, 0x05, 1, bad_hdr_block))
+
+            rejected = False
+            while True:
+                try:
+                    fh = recv_exact(sock, 9)
+                except (EOFError, ConnectionResetError, BrokenPipeError):
+                    rejected = True
+                    break
+                ln = (fh[0] << 16) | (fh[1] << 8) | fh[2]
+                ftype = fh[3]
+                flags = fh[4]
+                sid = struct.unpack(">I", fh[5:9])[0] & 0x7fffffff
+                payload = recv_exact(sock, ln) if ln else b""
+                if ftype == 0x04 and not (flags & 0x01):
+                    try:
+                        sock.sendall(h2_frame(0x04, 0x01, 0, b""))
+                    except (BrokenPipeError, ConnectionResetError):
+                        rejected = True
+                        break
+                elif ftype == 0x07:
+                    # GOAWAY frame: error code 0x09 = COMPRESSION_ERROR (RFC 7540).
+                    err_code = struct.unpack(">I", payload[4:8])[0] if len(payload) >= 8 else 0
+                    assert err_code in (0x01, 0x09), f"unexpected GOAWAY error code: {err_code:#x}"
+                    rejected = True
+                    break
+                elif ftype == 0x03 and sid == 1:
+                    rejected = True
+                    break
+                elif ftype == 0x01 and sid == 1:
+                    raise AssertionError("server accepted HPACK dynamic table size update > 4096!")
+            assert rejected, "expected HPACK dynamic table size update > 4096 to be rejected"
         finally:
             sock.close()
 
@@ -444,12 +566,45 @@
     st, msg, frames = grpc_unix_call(SOCK, "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities", b"")
     assert st == 0 and len(frames) == 1, f"GetCapabilities failed: {st} {msg}"
 
-    # (b) CAS byte-exact canonical protobuf round-trip (broker -> terraned) and
-    #     default-deny direct guest ActionCache/UpdateActionResult (H7).
+    # (b) CAS byte-exact canonical protobuf round-trip (broker -> terraned),
+    #     > 4 MiB streaming ByteStream/Write + chunked ByteStream/Read (<= 2 MiB frames),
+    #     and default-deny direct guest ActionCache/UpdateActionResult (H7).
     sample = b"reapi-cas-roundtrip-blob-42"
     _, sample_h, sample_sz = put_cas(sample)
     code, got = get_cas(sample_h, sample_sz)
     assert code == 0 and got == sample, f"CAS roundtrip mismatch: {code} {got!r}"
+
+    big_blob = os.urandom(5 * 1024 * 1024 + 99)
+    big_sha = hashlib.sha256(big_blob).hexdigest()
+    big_sz = len(big_blob)
+    bs_write_res = f"public/uploads/guest-bs-uuid-1/blobs/{big_sha}/{big_sz}"
+    bs_write_frames = []
+    chunk_sz = 1024 * 1024
+    for off in range(0, big_sz, chunk_sz):
+        part = big_blob[off:off + chunk_sz]
+        finish = (off + len(part)) >= big_sz
+        req = pb_field_str(1, bs_write_res)
+        if off > 0:
+            req += pb_field_varint(2, off)
+        if finish:
+            req += pb_field_varint(3, 1)
+        req += pb_field_bytes(10, part)
+        bs_write_frames.append(req)
+    st, msg, w_frames = grpc_unix_call(SOCK, "/google.bytestream.ByteStream/Write", bs_write_frames)
+    assert st == 0 and len(w_frames) == 1, f"guest ByteStream/Write failed: {st} {msg}"
+    w_fields = dict((k, v) for k, _, v in pb_parse(w_frames[0]))
+    assert w_fields.get(1) == big_sz, f"committed_size mismatch: {w_fields}"
+
+    bs_read_req = pb_field_str(1, f"public/blobs/{big_sha}/{big_sz}")
+    st, msg, r_frames = grpc_unix_call(SOCK, "/google.bytestream.ByteStream/Read", bs_read_req)
+    assert st == 0 and len(r_frames) >= 3, f"expected >= 3 ReadResponse frames for 5 MiB blob, got st={st} len={len(r_frames)} msg={msg}"
+    assembled = bytearray()
+    for rf in r_frames:
+        rf_fields = dict((k, v) for k, _, v in pb_parse(rf))
+        chunk = rf_fields.get(10, b"")
+        assert len(chunk) <= 2 * 1024 * 1024, f"ReadResponse chunk exceeded 2 MiB: {len(chunk)}"
+        assembled.extend(chunk)
+    assert len(assembled) == big_sz and hashlib.sha256(assembled).hexdigest() == big_sha, "guest ByteStream/Read SHA-256 mismatch"
 
     ac_dig = pb_field_str(1, hashlib.sha256(b"action-cache-test-key").hexdigest()) + pb_field_varint(2, 21)
     # Canonical proto3 omits default exit_code=0; tag 5 is stdout_raw.
@@ -570,6 +725,7 @@
 
     sys.path.insert(0, "/tmp")
     from reapi_helper import (
+        assert_hpack_oversized_dyn_table_rejected,
         grpc_unix_call, pb_digest, pb_field_bytes, pb_field_str, pb_field_varint, pb_parse
     )
 
@@ -580,11 +736,17 @@
     PROBE_OUT = CFG["probe_out"]
     ASSET_PAYLOAD = CFG["asset_payload"].encode("utf-8")
     ASSET_SHA256 = CFG["asset_sha256"]
+    ACME_AUTH = [("authorization", "Bearer acme-reapi-bearer-secret")]
 
-    def read_blob(sock, instance, h, sz):
+    def read_blob(sock, instance, h, sz, extra_headers=None):
         dig = pb_field_str(1, h) + pb_field_varint(2, sz)
         req = pb_field_str(1, instance) + pb_field_bytes(2, dig) + pb_field_varint(4, 1)
-        st, msg, frames = grpc_unix_call(sock, "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs", req)
+        st, msg, frames = grpc_unix_call(
+            sock,
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+            req,
+            extra_headers=extra_headers,
+        )
         assert st == 0, f"BatchReadBlobs failed on {sock} ({instance}): {st} {msg}"
         for k, _, v in pb_parse(frames[0]):
             if k == 1:
@@ -595,10 +757,15 @@
                 return code, ef.get(2, b"")
         return 5, b""
 
-    def read_action_result(sock, instance, h, sz):
+    def read_action_result(sock, instance, h, sz, extra_headers=None):
         dig = pb_field_str(1, h) + pb_field_varint(2, sz)
         req = pb_field_str(1, instance) + pb_field_bytes(2, dig) + pb_field_varint(3, 1) + pb_field_varint(6, 1)
-        st, msg, frames = grpc_unix_call(sock, "/build.bazel.remote.execution.v2.ActionCache/GetActionResult", req)
+        st, msg, frames = grpc_unix_call(
+            sock,
+            "/build.bazel.remote.execution.v2.ActionCache/GetActionResult",
+            req,
+            extra_headers=extra_headers,
+        )
         return st, msg, frames[0] if frames else b""
 
     # (a) Verify hardened directory, socket modes, and non-overlapping `terrane-reapi` GID 426.
@@ -611,36 +778,137 @@
     assert reapi_sock_mode == 0o660, f"expected {TERRANED_SOCK} mode 0660, got {oct(reapi_sock_mode)}"
     assert grp.getgrnam("terrane-reapi").gr_gid == 426, "expected terrane-reapi GID 426"
 
-    # (b) Verify `aos-net-proxy`'s `TerraneFetchBlobStore` populated L2 `terraned` CAS under "public".
+    # (a2) HPACK dynamic table size update > 4096 MUST be rejected cleanly on Unix HTTP/2 REAPI socket!
+    assert_hpack_oversized_dyn_table_rejected(TERRANED_SOCK)
+
+    # (b) Verify `aos-net-proxy`'s `TerraneFetchBlobStore` populated L2 `terraned` CAS under "public",
+    #     and test > 4 MiB streaming ByteStream/Write + chunked ByteStream/Read directly on terraned!
     code, got = read_blob(TERRANED_SOCK, "public", ASSET_SHA256, len(ASSET_PAYLOAD))
     assert code == 0 and got == ASSET_PAYLOAD, f"TerraneFetchBlobStore did not populate terraned L2 CAS: {code}"
 
-    # (c) Put a private CAS blob and private ActionCache entry strictly into "private/acme" on terraned.
+    host_big = os.urandom(5 * 1024 * 1024 + 77)
+    host_big_sha = hashlib.sha256(host_big).hexdigest()
+    host_big_sz = len(host_big)
+    bs_res = f"public/uploads/host-bs-uuid-1/blobs/{host_big_sha}/{host_big_sz}"
+    bs_frames = []
+    for off in range(0, host_big_sz, 1024 * 1024):
+        part = host_big[off:off + 1024 * 1024]
+        finish = (off + len(part)) >= host_big_sz
+        req = pb_field_str(1, bs_res)
+        if off > 0:
+            req += pb_field_varint(2, off)
+        if finish:
+            req += pb_field_varint(3, 1)
+        req += pb_field_bytes(10, part)
+        bs_frames.append(req)
+    st, msg, wf = grpc_unix_call(TERRANED_SOCK, "/google.bytestream.ByteStream/Write", bs_frames)
+    assert st == 0 and len(wf) == 1, f"terraned ByteStream/Write failed: {st} {msg}"
+    assert dict((k, v) for k, _, v in pb_parse(wf[0])).get(1) == host_big_sz
+
+    st, msg, rf_list = grpc_unix_call(
+        TERRANED_SOCK,
+        "/google.bytestream.ByteStream/Read",
+        pb_field_str(1, f"public/blobs/{host_big_sha}/{host_big_sz}"),
+    )
+    assert st == 0 and len(rf_list) >= 3, f"terraned ByteStream/Read expected >= 3 frames, got st={st} len={len(rf_list)} msg={msg}"
+    host_assembled = bytearray()
+    for rf in rf_list:
+        chunk = dict((k, v) for k, _, v in pb_parse(rf)).get(10, b"")
+        assert len(chunk) <= 2 * 1024 * 1024, f"ReadResponse chunk exceeded 2 MiB: {len(chunk)}"
+        host_assembled.extend(chunk)
+    assert len(host_assembled) == host_big_sz and hashlib.sha256(host_assembled).hexdigest() == host_big_sha
+
+    # (c) Verify kernel SO_PEERCRED peer refusal AND cross-tenant refusal on unauthorized `private/*` domains!
+    #     1) Connect as sandbox-range UID 1048576 (>= SANDBOX_UID_BASE_MIN) with GID 426 (`terrane-reapi`):
+    #        POSIX mode 0660 permits connect(2), proving `terraned`'s SO_PEERCRED check itself immediately
+    #        drops unauthorized peers!
+    peercred_probe = (
+        "import socket; "
+        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); "
+        "s.settimeout(5.0); "
+        f"s.connect({TERRANED_SOCK!r}); "
+        "closed = False\n"
+        "try:\n"
+        "  s.sendall(b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n')\n"
+        "  data = s.recv(64)\n"
+        "  closed = (len(data) == 0)\n"
+        "except (BrokenPipeError, ConnectionResetError):\n"
+        "  closed = True\n"
+        "assert closed, 'expected SO_PEERCRED immediate close for sandbox UID 1048576'"
+    )
+    import subprocess as _sp
+    probe_res = _sp.run(
+        ["${pkgs.python3}/bin/python3", "-c", peercred_probe],
+        user=1048576,
+        group=426,
+        capture_output=True,
+        text=True,
+    )
+    assert probe_res.returncode == 0, f"SO_PEERCRED refusal probe failed: {probe_res.stdout} {probe_res.stderr}"
+
+    #     2) Even for an allowed local peer (UID 0), unauthenticated requests targeting `private/acme`
+    #        or `private/unauth` MUST fail closed with existence-hiding GRPC_NOT_FOUND (5)!
     secret = b"acme-top-secret-private-cas-blob"
     s_dig, s_h, s_sz = pb_digest(secret)
     entry = pb_field_bytes(1, s_dig) + pb_field_bytes(2, secret)
-    put_req = pb_field_str(1, "private/acme") + pb_field_bytes(2, entry) + pb_field_varint(5, 1)
-    st, msg, _ = grpc_unix_call(TERRANED_SOCK, "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs", put_req)
-    assert st == 0, f"private BatchUpdateBlobs failed: {st} {msg}"
+    for priv_dom in ("private/acme", "private/unauth"):
+        unauth_put = pb_field_str(1, priv_dom) + pb_field_bytes(2, entry) + pb_field_varint(5, 1)
+        st_unauth, msg_unauth, _ = grpc_unix_call(
+            TERRANED_SOCK,
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+            unauth_put,
+        )
+        assert st_unauth == 5, f"expected private domain refusal (NOT_FOUND=5) on {priv_dom}, got {st_unauth} {msg_unauth}"
+        unauth_read = pb_field_str(1, priv_dom) + pb_field_bytes(2, s_dig) + pb_field_varint(4, 1)
+        st_unauth_r, msg_unauth_r, _ = grpc_unix_call(
+            TERRANED_SOCK,
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+            unauth_read,
+        )
+        assert st_unauth_r == 5, f"expected private domain read refusal (NOT_FOUND=5) on {priv_dom}, got {st_unauth_r} {msg_unauth_r}"
 
-    # Private domain can read it directly on terraned, while "public" MUST NOT see it.
-    code, got = read_blob(TERRANED_SOCK, "private/acme", s_h, s_sz)
+    # Authenticated private/acme write succeeds and stays strictly isolated from public.
+    put_req = pb_field_str(1, "private/acme") + pb_field_bytes(2, entry) + pb_field_varint(5, 1)
+    st, msg, _ = grpc_unix_call(
+        TERRANED_SOCK,
+        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+        put_req,
+        extra_headers=ACME_AUTH,
+    )
+    assert st == 0, f"authenticated private/acme BatchUpdateBlobs failed: {st} {msg}"
+
+    # Private domain can read it with auth, while "public" MUST NOT see it, and
+    # unauthenticated SO_PEERCRED targeting "private/acme" is STILL refused!
+    code, got = read_blob(TERRANED_SOCK, "private/acme", s_h, s_sz, extra_headers=ACME_AUTH)
     assert code == 0 and got == secret, f"private/acme read failed: {code}"
 
     code_pub_direct, _ = read_blob(TERRANED_SOCK, "public", s_h, s_sz)
     assert code_pub_direct == 5, f"private blob leaked to public on terraned: code={code_pub_direct}"
 
+    # Store an ActionResult carrying output_symlinks (tag 12) + execution_metadata (tag 9) + stdout_raw (tag 5).
     ac_key = b"acme-private-action-restart-key"
     ac_h = hashlib.sha256(ac_key).hexdigest()
     ac_sz = len(ac_key)
     ac_dig = pb_field_str(1, ac_h) + pb_field_varint(2, ac_sz)
-    ac_raw = pb_field_bytes(5, b"acme-private-action-stdout")
+    out_sym = pb_field_str(1, "bin/acme-tool") + pb_field_str(2, "../libexec/acme-tool")
+    exec_meta = pb_field_str(1, "reapi-acme-worker-1")
+    ac_raw = pb_field_bytes(5, b"acme-private-action-stdout") + pb_field_bytes(9, exec_meta) + pb_field_bytes(12, out_sym)
     ac_put_req = pb_field_str(1, "private/acme") + pb_field_bytes(2, ac_dig) + pb_field_bytes(3, ac_raw) + pb_field_varint(5, 1)
-    st, msg, _ = grpc_unix_call(TERRANED_SOCK, "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult", ac_put_req)
+    st, msg, _ = grpc_unix_call(
+        TERRANED_SOCK,
+        "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult",
+        ac_put_req,
+        extra_headers=ACME_AUTH,
+    )
     assert st == 0, f"private UpdateActionResult failed: {st} {msg}"
 
-    st, msg, got_ar = read_action_result(TERRANED_SOCK, "private/acme", ac_h, ac_sz)
+    st, msg, got_ar = read_action_result(TERRANED_SOCK, "private/acme", ac_h, ac_sz, extra_headers=ACME_AUTH)
     assert st == 0 and got_ar == ac_raw, f"private/acme GetActionResult failed: {st} {msg} {got_ar!r}"
+    ar_parsed = pb_parse(got_ar)
+    syms = [dict((sk, sv) for sk, _, sv in pb_parse(v)) for k, _, v in ar_parsed if k == 12]
+    metas = [dict((mk, mv) for mk, _, mv in pb_parse(v)) for k, _, v in ar_parsed if k == 9]
+    assert len(syms) == 1 and syms[0][1] == b"bin/acme-tool" and syms[0][2] == b"../libexec/acme-tool", syms
+    assert len(metas) == 1 and metas[0][1] == b"reapi-acme-worker-1", metas
 
     st_pub_ac, _, _ = read_action_result(TERRANED_SOCK, "public", ac_h, ac_sz)
     assert st_pub_ac == 5, f"private ActionResult leaked to public on terraned: st={st_pub_ac}"
@@ -690,12 +958,20 @@
     ASSET_PAYLOAD = CFG["asset_payload"].encode("utf-8")
     ASSET_SHA256 = CFG["asset_sha256"]
     EXPECTED_SECRET = b"acme-top-secret-private-cas-blob"
-    EXPECTED_AC_RAW = pb_field_bytes(5, b"acme-private-action-stdout")
+    OUT_SYM = pb_field_str(1, "bin/acme-tool") + pb_field_str(2, "../libexec/acme-tool")
+    EXEC_META = pb_field_str(1, "reapi-acme-worker-1")
+    EXPECTED_AC_RAW = pb_field_bytes(5, b"acme-private-action-stdout") + pb_field_bytes(9, EXEC_META) + pb_field_bytes(12, OUT_SYM)
+    ACME_AUTH = [("authorization", "Bearer acme-reapi-bearer-secret")]
 
-    def read_blob(instance, h, sz):
+    def read_blob(instance, h, sz, extra_headers=None):
         dig = pb_field_str(1, h) + pb_field_varint(2, sz)
         req = pb_field_str(1, instance) + pb_field_bytes(2, dig) + pb_field_varint(4, 1)
-        st, msg, frames = grpc_unix_call(TERRANED_SOCK, "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs", req)
+        st, msg, frames = grpc_unix_call(
+            TERRANED_SOCK,
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+            req,
+            extra_headers=extra_headers,
+        )
         assert st == 0, f"post-restart BatchReadBlobs failed ({instance}): {st} {msg}"
         for k, _, v in pb_parse(frames[0]):
             if k == 1:
@@ -706,27 +982,36 @@
                 return code, ef.get(2, b"")
         return 5, b""
 
-    def read_action_result(instance, h, sz):
+    def read_action_result(instance, h, sz, extra_headers=None):
         dig = pb_field_str(1, h) + pb_field_varint(2, sz)
         req = pb_field_str(1, instance) + pb_field_bytes(2, dig) + pb_field_varint(3, 1) + pb_field_varint(6, 1)
-        st, msg, frames = grpc_unix_call(TERRANED_SOCK, "/build.bazel.remote.execution.v2.ActionCache/GetActionResult", req)
+        st, msg, frames = grpc_unix_call(
+            TERRANED_SOCK,
+            "/build.bazel.remote.execution.v2.ActionCache/GetActionResult",
+            req,
+            extra_headers=extra_headers,
+        )
         return st, msg, frames[0] if frames else b""
 
     # Private CAS blob survives `systemctl restart terraned.service` and stays isolated from "public".
-    code, got = read_blob("private/acme", PROBE["hash"], PROBE["size"])
+    code, got = read_blob("private/acme", PROBE["hash"], PROBE["size"], extra_headers=ACME_AUTH)
     assert code == 0 and got == EXPECTED_SECRET, (
         f"private/acme CAS blob did not survive terraned restart: code={code} got={got!r}"
     )
     code_pub, _ = read_blob("public", PROBE["hash"], PROBE["size"])
     assert code_pub == 5, f"private/acme CAS blob leaked to public after restart: code={code_pub}"
 
-    # Private ActionCache entry survives `systemctl restart terraned.service` and stays isolated from "public".
-    st, msg, got_ar = read_action_result("private/acme", PROBE["ac_hash"], PROBE["ac_size"])
+    # Private ActionCache entry (with output_symlinks + execution_metadata) survives restart & stays isolated.
+    st, msg, got_ar = read_action_result("private/acme", PROBE["ac_hash"], PROBE["ac_size"], extra_headers=ACME_AUTH)
     assert st == 0 and got_ar == EXPECTED_AC_RAW, (
         f"private/acme ActionResult did not survive terraned restart: st={st} msg={msg!r} got={got_ar!r}"
     )
     st_pub, _, _ = read_action_result("public", PROBE["ac_hash"], PROBE["ac_size"])
     assert st_pub == 5, f"private/acme ActionResult leaked to public after restart: st={st_pub}"
+
+    # Unauthenticated request targeting private/acme STILL fails closed (NOT_FOUND=5) after restart!
+    st_unauth, _, _ = read_action_result("private/acme", PROBE["ac_hash"], PROBE["ac_size"])
+    assert st_unauth == 5, f"expected post-restart private/acme refusal (NOT_FOUND=5), got {st_unauth}"
 
     # Public CAS blob also survives `systemctl restart terraned.service`.
     code_asset, got_asset = read_blob("public", ASSET_SHA256, len(ASSET_PAYLOAD))
@@ -779,6 +1064,7 @@
             reapiUnixMode = "0660";
             reapiUnixGroup = "terrane-reapi";
             reapiUnixAllowedUids = [0 962];
+            surfaceBearerTokens = "/etc/terrane/reapi-bearers.json";
             reapiDomainTokens = {
               "private/acme" = "/etc/terrane/reapi-acme.token";
             };
@@ -956,6 +1242,9 @@ in
             --json >/dev/null
           chown terraned:terraned /etc/terrane/reapi.token /etc/terrane/reapi-acme.token
           chmod 0600 /etc/terrane/reapi.token /etc/terrane/reapi-acme.token
+          python3 -c 'import json; open("/etc/terrane/reapi-bearers.json", "w").write(json.dumps([{"token": "acme-reapi-bearer-secret", "subject": "acme-reapi-client", "domain": "private/acme", "surfaces": ["reapi"], "read": True, "commit": True}]))'
+          chown terraned:terraned /etc/terrane/reapi-bearers.json
+          chmod 0600 /etc/terrane/reapi-bearers.json
 
           if [ ! -f /var/lib/terrane/store/objects/f_STORE.obj ]; then
             terrane init --store file:///var/lib/terrane/store --json
