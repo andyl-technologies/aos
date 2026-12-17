@@ -169,6 +169,13 @@ pub(crate) async fn proxy_origin(
     if let Some(phase) = upload_phase {
         headers.set(HYBRID_UPLOAD_PHASE_HEADER, phase)?;
     }
+    let explicit_zero_length = crate::hybrid_front::needs_explicit_zero_content_length(
+        request.method().as_ref(),
+        body.len(),
+    );
+    if explicit_zero_length {
+        headers.set("content-length", "0")?;
+    }
 
     let target = format!(
         "{}{}",
@@ -180,15 +187,16 @@ pub(crate) async fn proxy_origin(
     init.with_method(request.method())
         .with_headers(headers)
         .with_redirect(RequestRedirect::Manual);
-    if !body.is_empty() {
+    if !body.is_empty() || explicit_zero_length {
         let js_body: JsValue = js_sys::Uint8Array::from(body.as_slice()).into();
         init.with_body(Some(js_body));
     }
     let upstream = Request::new_with_init(&target, &init)?;
     let origin_started_ms = js_sys::Date::now();
     let timeout = super::origin_fetch_timeout(env);
-    let controller = worker::web_sys::AbortController::new()
-        .map_err(|_| worker::Error::RustError("hybrid origin AbortController unavailable".into()))?;
+    let controller = worker::web_sys::AbortController::new().map_err(|_| {
+        worker::Error::RustError("hybrid origin AbortController unavailable".into())
+    })?;
     let signal = worker::AbortSignal::from(controller.signal());
     let fetch_req = Fetch::Request(upstream);
     let response = {
@@ -426,9 +434,7 @@ async fn deliver_storage(
                 .with_status(status)
                 .with_headers(headers)
         }
-        _ => Response::empty()?
-            .with_status(status)
-            .with_headers(headers),
+        _ => Response::empty()?.with_status(status).with_headers(headers),
     };
     let Some(key) = cache_key else {
         return Ok(response);

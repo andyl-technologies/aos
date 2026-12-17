@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
@@ -260,6 +261,21 @@ fn is_retryable_single_object_error(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Dedicated retry budget for idempotent single-object publication uploads.
+///
+/// Six attempts with a 500 ms initial delay and an 8 s backoff cap absorb
+/// transient `503` backpressure during large publication bursts without
+/// aborting a multi-thousand-object upload prematurely.
+fn single_object_retry_config() -> RetryConfig {
+    RetryConfig {
+        max_attempts: 6,
+        initial_delay: Duration::from_millis(500),
+        max_delay: Duration::from_secs(8),
+        backoff_factor: 2.0,
+        jitter: true,
+    }
+}
+
 /// Retries transient transport and HTTP failures without changing a declared object's bytes.
 async fn upload_publication_single_object(
     access: &PublicationAccess,
@@ -272,7 +288,7 @@ async fn upload_publication_single_object(
         root,
         declared,
         object,
-        &RetryConfig::default(),
+        &single_object_retry_config(),
     )
     .await
 }
@@ -315,8 +331,6 @@ async fn upload_publication_single_object_with_retry(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use aos_http::test_server::{TestHttpServer, TestResponse};
 
     use super::*;
@@ -510,5 +524,52 @@ mod tests {
 
         let requests = captured.await.unwrap();
         assert_eq!(requests.len(), 3);
+    }
+
+    #[test]
+    fn single_object_retry_config_provides_six_attempts_for_transient_backpressure() {
+        let retry = single_object_retry_config();
+        assert_eq!(retry.max_attempts, 6);
+        assert_eq!(retry.initial_delay, Duration::from_millis(500));
+        assert_eq!(retry.max_delay, Duration::from_secs(8));
+        assert_eq!(retry.backoff_factor, 2.0);
+        assert!(retry.jitter);
+    }
+
+    #[tokio::test]
+    async fn single_object_upload_recovers_after_five_transient_503_responses() {
+        let (_dir, pinned, declared) = fixture_publication();
+        let (server, captured) = TestHttpServer::serve_sequence([
+            TestResponse::status(503, "Service Unavailable", b"busy 1".to_vec()),
+            TestResponse::status(503, "Service Unavailable", b"busy 2".to_vec()),
+            TestResponse::status(503, "Service Unavailable", b"busy 3".to_vec()),
+            TestResponse::status(503, "Service Unavailable", b"busy 4".to_vec()),
+            TestResponse::status(503, "Service Unavailable", b"busy 5".to_vec()),
+            TestResponse::status(201, "Created", Vec::new()),
+        ])
+        .await
+        .unwrap();
+        let upload_url = format!(
+            "{}/aos.hub.v1.PublishService/UploadObject/pub-1/obj-1",
+            server.base_url()
+        );
+        let access = PublicationAccess {
+            hub: Some(server.base_url()),
+            token: Some("fixture-token".into()),
+        };
+        let object = object_for_url(&declared, upload_url);
+
+        upload_publication_single_object_with_retry(
+            &access,
+            &pinned.root,
+            &declared,
+            &object,
+            &fast_retry(single_object_retry_config().max_attempts),
+        )
+        .await
+        .expect("sixth attempt should succeed after five transient 503 responses");
+
+        let requests = captured.await.unwrap();
+        assert_eq!(requests.len(), 6);
     }
 }
