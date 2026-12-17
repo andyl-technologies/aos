@@ -37,6 +37,7 @@ import Crucible.Engine.FaultSignal.Catalog
 import Crucible.Engine.FaultSignal.Evaluator
 import Crucible.Engine.FaultSignal.FutureOverrides
 import Crucible.Engine.FaultSignal.HazardSingleDraw
+import Crucible.Engine.FaultSignal.MidQuantumCutpoints
 import Crucible.Engine.FaultSignal.MirroredSink
 import Crucible.Engine.FaultSignal.NetworkAdapter
 import Crucible.Engine.FaultSignal.ReplayMode
@@ -243,6 +244,14 @@ privilege and license boundaries.
   resource bounds, plus pre-fix counterexamples
   (`hotFork_retroactiveOverride_breaks_coldGenesis_equiv`,
   `hotFork_consumedCollision_breaks_coldGenesis_equiv`).
+* `Crucible.Engine.FaultSignal.MidQuantumCutpoints` — mid-quantum opportunity
+  window collection `[quantum_start_frontier, at]` vs exact-boundary drop
+  (`exactMatch_drops_midQuantum_opportunity`,
+  `collectQuantumWindow_captures_midQuantum`,
+  `collectQuantumWindow_no_double_count_adjacent_quanta`) and pre-op storage/
+  network pause cutpoint determinism (`pause_triggers_only_when_unoverridden`,
+  `preOpPause_hotFork_siblings_equiv_coldReplay`,
+  `postCommit_pause_breaks_sibling_equiv`).
 * `Crucible.Engine.FaultSignal.Values` — complete closed `SignalValue` (12 types),
   `SignalUnit` (22 units), `SignalRounding` (5 modes), `SignalOverflow`, exact
   reduced `ExactRatio` (`gcd`), checked/saturating arithmetic, and exact
