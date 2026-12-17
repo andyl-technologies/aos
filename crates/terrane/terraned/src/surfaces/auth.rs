@@ -4,15 +4,15 @@
 //! All four protocol surfaces share [`check_auth`], which enforces possession
 //! signatures and active caller token revocation before revealing writability
 //! or ref-scope denial, binds authorization requests to each surface's backing
-//! view path, and records nonces in the shared [`ReplayCache`].
+//! view path, and atomically records nonces in the shared [`ShardedReplayCache`].
 
 use std::collections::BTreeMap;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};
 use terrane_authz::{
-    AuthzRequest, Ed25519TokenScheme, Envelope, Preimage, Proof, ReplayCache, TokenSignatureScheme,
-    Verb, authorize, parse_authorization_header_within_limits,
+    AuthzRequest, Ed25519TokenScheme, Envelope, Preimage, Proof, ShardedReplayCache,
+    TokenSignatureScheme, Verb, authorize, parse_authorization_header_within_limits,
 };
 use terrane_catalog::RecallSet;
 use terrane_core::base::Digest;
@@ -25,8 +25,8 @@ use super::{SurfaceExposurePolicy, SurfaceId, SurfaceWriter, surface_storage_ref
 pub struct SurfaceAuthContext<'a> {
     /// Configured Ed25519 issuer public keys.
     pub issuers: &'a [Vec<u8>],
-    /// Monotonic proof replay cache shared with the gateway.
-    pub replay: &'a mut ReplayCache,
+    /// Sharded monotonic proof replay cache shared with the gateway.
+    pub replay: &'a ShardedReplayCache,
     /// Active effective recall set (global + domain + snapshot) used to enforce
     /// immediate caller token revocation.
     pub active_recalls: &'a RecallSet,
@@ -34,12 +34,15 @@ pub struct SurfaceAuthContext<'a> {
     pub now: u64,
     /// Fresh 16-byte nonce for unpredictable upload session identifiers.
     pub nonce: [u8; 16],
-    /// Already-verified writer metadata reused on internal WAL retry attempts
-    /// or host-UID Unix-socket REAPI requests.
+    /// Optional precomputed SHA-256 hash of the HTTP request body (used when
+    /// large upload bodies were streamed directly to disk).
+    pub precomputed_body_hash: Option<[u8; 32]>,
+    /// Already-verified writer metadata reused on host-UID Unix-socket REAPI
+    /// requests.
     pub preverified_writer: Option<SurfaceWriter>,
     /// Disclosure [`Domain`] to which [`Self::preverified_writer`] is strictly
     /// scoped (`None` allows any domain only when explicitly intended; Unix
-    /// REAPI peers and WAL retries always bind this to a concrete domain).
+    /// REAPI peers always bind this to a concrete domain).
     pub preverified_domain: Option<Domain>,
 }
 
@@ -47,7 +50,32 @@ pub struct SurfaceAuthContext<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AuthCheckError {
     Unauthenticated,
+    ReplayRejected,
     Forbidden,
+}
+
+fn build_envelope(
+    method: &Method,
+    raw_target: &str,
+    body: &[u8],
+    proof: &Proof,
+    precomputed_body_hash: Option<[u8; 32]>,
+) -> Envelope {
+    match precomputed_body_hash {
+        Some(hash) => Envelope::from_body_hash(
+            method.as_str().as_bytes(),
+            raw_target.as_bytes(),
+            hash.to_vec(),
+            proof,
+            &[],
+        ),
+        None => Envelope::of(
+            method.as_str().as_bytes(),
+            raw_target.as_bytes(),
+            body,
+            proof,
+        ),
+    }
 }
 
 /// Verifies authentication and authorization for one surface request, always
@@ -62,7 +90,7 @@ pub(super) fn check_auth(
     raw_target: &str,
     headers: &HeaderMap,
     body: &[u8],
-    auth: &mut SurfaceAuthContext<'_>,
+    auth: &SurfaceAuthContext<'_>,
     writer_out: &mut Option<SurfaceWriter>,
 ) -> Result<(), AuthCheckError> {
     if let Some(verified) = &auth.preverified_writer
@@ -103,15 +131,10 @@ pub(super) fn check_auth(
         Proof::parse_header(proof_hdr.as_bytes()).map_err(|_| AuthCheckError::Unauthenticated)?;
 
     if !auth.replay.accepts(auth.now, proof.timestamp, &proof.nonce) {
-        return Err(AuthCheckError::Unauthenticated);
+        return Err(AuthCheckError::ReplayRejected);
     }
 
-    let envelope = Envelope::of(
-        method.as_str().as_bytes(),
-        raw_target.as_bytes(),
-        body,
-        &proof,
-    );
+    let envelope = build_envelope(method, raw_target, body, &proof, auth.precomputed_body_hash);
     let scheme = Ed25519TokenScheme::new(&envelope);
 
     if auth.now >= token.root.expiry || !token.verified(&scheme, auth.issuers) {
@@ -167,9 +190,12 @@ pub(super) fn check_auth(
         return Err(AuthCheckError::Unauthenticated);
     }
 
-    let _ = auth
+    if !auth
         .replay
-        .record(auth.now, proof.timestamp, proof.nonce.clone());
+        .accept_and_record(auth.now, proof.timestamp, proof.nonce.clone())
+    {
+        return Err(AuthCheckError::ReplayRejected);
+    }
     let author = std::str::from_utf8(&token.root.subject)
         .ok()
         .filter(|s| !s.is_empty())
@@ -185,9 +211,8 @@ pub(super) fn check_auth(
 /// Cryptographically pre-verifies a surface request's token, active revocation,
 /// possession proof, and authorization scope WITHOUT mutating the replay cache.
 ///
-/// Used before triggering any backing-store pack-cache warmups for private
-/// REAPI domains so unauthenticated or unauthorized callers cannot observe
-/// timing/S3 side effects.
+/// Used before lazily loading a previously unseen `private/<name>` domain from
+/// the backing object store so unauthenticated callers never trigger store I/O.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn preverify_surface_auth(
     surface: SurfaceId,
@@ -197,8 +222,9 @@ pub(crate) fn preverify_surface_auth(
     raw_target: &str,
     headers: &HeaderMap,
     body: &[u8],
+    precomputed_body_hash: Option<[u8; 32]>,
     issuers: &[Vec<u8>],
-    replay: &ReplayCache,
+    replay: &ShardedReplayCache,
     active_recalls: &RecallSet,
     now: u64,
 ) -> bool {
@@ -220,12 +246,7 @@ pub(crate) fn preverify_surface_auth(
     if !replay.accepts(now, proof.timestamp, &proof.nonce) {
         return false;
     }
-    let envelope = Envelope::of(
-        method.as_str().as_bytes(),
-        raw_target.as_bytes(),
-        body,
-        &proof,
-    );
+    let envelope = build_envelope(method, raw_target, body, &proof, precomputed_body_hash);
     let scheme = Ed25519TokenScheme::new(&envelope);
     if now >= token.root.expiry || !token.verified(&scheme, issuers) {
         return false;
@@ -280,10 +301,30 @@ pub(super) fn status_response(
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+/// Builds an HTTP streaming response with `status`, `Content-Type`,
+/// `Content-Length`, and a [`Body`] stream.
+pub(super) fn streaming_response(
+    status: StatusCode,
+    content_type: &str,
+    content_length: u64,
+    body: Body,
+) -> Response<Body> {
+    let mut builder = Response::builder().status(status);
+    if let Ok(val) = HeaderValue::from_str(content_type) {
+        builder = builder.header(header::CONTENT_TYPE, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&content_length.to_string()) {
+        builder = builder.header(header::CONTENT_LENGTH, val);
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
 /// Translates an [`AuthCheckError`] into a plain-text HTTP `401`/`403` response.
 pub(super) fn auth_error_http(err: AuthCheckError) -> Response<Body> {
     match err {
-        AuthCheckError::Unauthenticated => status_response(
+        AuthCheckError::Unauthenticated | AuthCheckError::ReplayRejected => status_response(
             StatusCode::UNAUTHORIZED,
             "text/plain",
             b"unauthorized".to_vec(),

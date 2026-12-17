@@ -92,6 +92,7 @@ pub struct StreamingPackWriter<B> {
     meta_bodies: Vec<PackBody>,
     meta_bytes: usize,
     uploaded: Vec<UploadedDeltaPack>,
+    uploaded_indexes: Vec<terrane_pack::PackIndex>,
 }
 
 impl<B> std::fmt::Debug for StreamingPackWriter<B> {
@@ -127,6 +128,7 @@ impl<B: ObjectStore> StreamingPackWriter<B> {
             meta_bodies: Vec::new(),
             meta_bytes: 0,
             uploaded: Vec::new(),
+            uploaded_indexes: Vec::new(),
         }
     }
 
@@ -372,6 +374,7 @@ impl<B: ObjectStore> StreamingPackWriter<B> {
             index_key,
             pack_bytes: pack_len,
         });
+        self.uploaded_indexes.push(idx);
         Ok(())
     }
 
@@ -386,6 +389,25 @@ impl<B: ObjectStore> StreamingPackWriter<B> {
         self.flush_lane(PackFlag::Data).await?;
         self.flush_lane(PackFlag::Metadata).await?;
         Ok(self.uploaded)
+    }
+
+    /// Like [`Self::finish`], returning each uploaded delta pack paired with
+    /// its in-memory [`terrane_pack::PackIndex`] so callers such as `terraned`
+    /// can update live in-memory indexes without re-reading `.idx` from storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if sealing or uploading any remaining pack fails.
+    pub async fn finish_with_indexes(
+        mut self,
+    ) -> Result<Vec<(UploadedDeltaPack, terrane_pack::PackIndex)>, StoreError> {
+        self.flush_lane(PackFlag::Data).await?;
+        self.flush_lane(PackFlag::Metadata).await?;
+        Ok(self
+            .uploaded
+            .into_iter()
+            .zip(self.uploaded_indexes)
+            .collect())
     }
 }
 

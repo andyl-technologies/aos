@@ -91,11 +91,15 @@ pub fn presign_get_url(
             reason: "access_key_id and secret_access_key must be non-empty",
         });
     }
-    validate_bucket(&config.bucket, config.path_style)?;
     validate_region(&config.region)?;
-    let (scheme, base_host) = split_endpoint(&config.endpoint)?;
+    let (scheme, raw_base_host) = split_endpoint(&config.endpoint)?;
+    let base_host = strip_default_port(scheme, raw_base_host);
+    // IP literals cannot be used as virtual-hosted subdomains (`<bucket>.127.0.0.1`
+    // or `<bucket>.[::1]`), so automatically fall back to path-style addressing.
+    let effective_path_style = config.path_style || is_ip_literal_host(base_host);
+    validate_bucket(&config.bucket, effective_path_style)?;
     let trimmed_key = validate_object_key(object_key)?;
-    let (host, canonical_uri) = if config.path_style {
+    let (host, canonical_uri) = if effective_path_style {
         let uri = format!(
             "/{}/{}",
             aws_uri_encode(&config.bucket, true),
@@ -120,7 +124,7 @@ pub fn presign_get_url(
         ("X-Amz-Date", amz_date.clone()),
         ("X-Amz-Expires", expires_secs.to_string()),
     ];
-    if let Some(token) = &config.session_token {
+    if let Some(token) = config.session_token.as_deref().filter(|t| !t.is_empty()) {
         query_params.push(("X-Amz-Security-Token", aws_uri_encode(token, true)));
     }
     query_params.push(("X-Amz-SignedHeaders", "host".to_owned()));
@@ -333,6 +337,31 @@ fn split_endpoint(endpoint: &str) -> Result<(&str, &str), EdgeError> {
     }
 
     Ok((scheme, rest))
+}
+
+/// Strips RFC 9110 default TCP ports (`:443` for `https`, `:80` for `http`)
+/// from an endpoint `host[:port]` authority so the signed canonical `host`
+/// header matches what HTTP clients transmit.
+fn strip_default_port<'a>(scheme: &str, authority: &'a str) -> &'a str {
+    let default_suffix = match scheme {
+        "https" => ":443",
+        "http" => ":80",
+        _ => return authority,
+    };
+    authority.strip_suffix(default_suffix).unwrap_or(authority)
+}
+
+/// Returns whether `authority` (`host` or `host:port`) uses a raw IPv4 or
+/// bracketed IPv6 literal rather than a DNS hostname.
+fn is_ip_literal_host(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        return true;
+    }
+    let host_only = match authority.split_once(':') {
+        Some((h, _)) => h,
+        None => authority,
+    };
+    host_only.parse::<std::net::Ipv4Addr>().is_ok()
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<[u8; 32], EdgeError> {
@@ -643,5 +672,87 @@ mod tests {
         assert!(!dbg.contains("secret456"));
         assert!(!dbg.contains("super-secret-sts-token"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn strips_default_ports_falls_back_on_ip_literals_and_ignores_empty_session_token() {
+        let base_https = SigV4Config {
+            endpoint: "https://s3.amazonaws.com".to_owned(),
+            bucket: "examplebucket".to_owned(),
+            region: "us-east-1".to_owned(),
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".to_owned(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
+            session_token: None,
+            path_style: false,
+        };
+        let mut https_443 = base_https.clone();
+        https_443.endpoint = "https://s3.amazonaws.com:443".to_owned();
+        https_443.session_token = Some(String::new());
+
+        let Ok(url_base) = presign_get_url(&base_https, "test.txt", 1_369_353_600, 86_400) else {
+            panic!("base presign");
+        };
+        let Ok(url_443) = presign_get_url(&https_443, "test.txt", 1_369_353_600, 86_400) else {
+            panic!("443 presign");
+        };
+        assert_eq!(
+            url_443, url_base,
+            ":443 default HTTPS port and empty session_token must match canonical URL"
+        );
+        assert!(!url_443.contains("X-Amz-Security-Token"));
+
+        let base_http = SigV4Config {
+            endpoint: "http://storage.internal".to_owned(),
+            bucket: "bkt".to_owned(),
+            region: "us-east-1".to_owned(),
+            access_key_id: "AKIA".to_owned(),
+            secret_access_key: "SECRET".to_owned(),
+            session_token: None,
+            path_style: true,
+        };
+        let mut http_80 = base_http.clone();
+        http_80.endpoint = "http://storage.internal:80".to_owned();
+        let Ok(u1) = presign_get_url(&base_http, "k/v", 1_700_000_000, 60) else {
+            panic!("http base");
+        };
+        let Ok(u2) = presign_get_url(&http_80, "k/v", 1_700_000_000, 60) else {
+            panic!("http 80");
+        };
+        assert_eq!(u1, u2, ":80 default HTTP port must be stripped");
+
+        // Virtual-hosted mode against IPv4 and IPv6 literals auto-falls back to path-style.
+        let ipv4_cfg = SigV4Config {
+            endpoint: "http://127.0.0.1:9000".to_owned(),
+            bucket: "mybucket".to_owned(),
+            region: "us-east-1".to_owned(),
+            access_key_id: "AKIA".to_owned(),
+            secret_access_key: "SECRET".to_owned(),
+            session_token: Some(String::new()),
+            path_style: false,
+        };
+        let Ok(ipv4_url) = presign_get_url(&ipv4_cfg, "public/packs/a", 1_700_000_000, 60) else {
+            panic!("ipv4 presign");
+        };
+        assert!(
+            ipv4_url.starts_with("http://127.0.0.1:9000/mybucket/public/packs/a?"),
+            "IPv4 literal must fall back to path-style, got {ipv4_url}"
+        );
+
+        let ipv6_cfg = SigV4Config {
+            endpoint: "https://[::1]:443".to_owned(),
+            bucket: "mybucket".to_owned(),
+            region: "us-east-1".to_owned(),
+            access_key_id: "AKIA".to_owned(),
+            secret_access_key: "SECRET".to_owned(),
+            session_token: None,
+            path_style: false,
+        };
+        let Ok(ipv6_url) = presign_get_url(&ipv6_cfg, "public/packs/a", 1_700_000_000, 60) else {
+            panic!("ipv6 presign");
+        };
+        assert!(
+            ipv6_url.starts_with("https://[::1]/mybucket/public/packs/a?"),
+            "IPv6 literal with :443 must strip :443 and fall back to path-style, got {ipv6_url}"
+        );
     }
 }

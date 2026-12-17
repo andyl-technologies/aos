@@ -6,16 +6,17 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
+use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use terrane_authz::TokenBundle;
+use terrane_config::daemon_rt::{init_tracing, sd_notify, shutdown_signal, spawn_admin_server};
 use terrane_config::{StoreUrl, parse_config_toml, parse_store_url, problems};
 use terrane_edge::sigv4::SigV4Config;
 use terrane_format::domain::Domain;
@@ -23,16 +24,16 @@ use terrane_format::records::StoreRecord;
 use terrane_store::backend::{ObjectStore, TypedStore};
 use terrane_store::clock::{NonceSource, OsNonceSource, SystemClock};
 use terrane_store::fs::FsStore;
+use terrane_store::gcs::{GcsJsonConfig, GcsJsonStore};
 use terrane_store::memory::MemoryBucket;
 use terrane_store::s3::{S3Config, S3Credentials, S3Store};
 use terraned::{
-    DEFAULT_REAPI_UNIX_MODE, DynStore, ReapiUnixPeerPolicy, TerranedConfig, TerranedService,
-    bind_reapi_unix_listener, build_router, load_tls_acceptor, serve_reapi_unix,
-    validate_reapi_unix_mode,
+    DEFAULT_REAPI_UNIX_MODE, DynStore, ReapiUnixPeerPolicy, ReloadableTlsAcceptor, TerranedConfig,
+    TerranedService, bind_reapi_unix_listener, build_router, configure_http_builder,
+    serve_reapi_unix, validate_reapi_unix_mode,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
-use tokio_rustls::TlsAcceptor;
 
 /// Default background store refresh interval in seconds (`TERRANE_REFRESH_INTERVAL_SECS`).
 const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 15;
@@ -67,18 +68,14 @@ fn aws_credentials_from_env() -> Option<S3Credentials> {
     })
 }
 
-fn gcs_credentials_from_env() -> Option<S3Credentials> {
-    if let (Some(access_key_id), Some(secret_access_key)) = (
-        read_env_nonempty("GCS_ACCESS_KEY_ID"),
-        read_env_nonempty("GCS_SECRET_ACCESS_KEY"),
-    ) {
-        return Some(S3Credentials {
-            access_key_id,
-            secret_access_key,
-            session_token: read_env_nonempty("GCS_SESSION_TOKEN"),
-        });
-    }
-    aws_credentials_from_env()
+fn gcs_hmac_credentials_from_env() -> Option<S3Credentials> {
+    let access_key_id = read_env_nonempty("GCS_ACCESS_KEY_ID")?;
+    let secret_access_key = read_env_nonempty("GCS_SECRET_ACCESS_KEY")?;
+    Some(S3Credentials {
+        access_key_id,
+        secret_access_key,
+        session_token: read_env_nonempty("GCS_SESSION_TOKEN"),
+    })
 }
 
 fn refresh_interval_secs() -> u64 {
@@ -94,6 +91,8 @@ fn refresh_interval_secs() -> u64 {
 #[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     config_path: String,
+    read_only: bool,
+    admin_address: Option<String>,
     reapi_unix_socket: Option<String>,
     reapi_unix_mode: u32,
     reapi_unix_allowed_uids: Vec<u32>,
@@ -161,11 +160,13 @@ fn load_reapi_domain_bundles(
 fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: terraned --config <PATH> [--reapi-unix-socket <PATH>] [--reapi-unix-mode <OCTAL>] [--reapi-unix-allowed-uid <UID>]... [--reapi-unix-allowed-gid <GID>]... [--reapi-domain-token <DOMAIN>=<PATH>]..."
+            "Usage: terraned --config <PATH> [--read-only] [--admin-address <ADDR>] [--reapi-unix-socket <PATH>] [--reapi-unix-mode <OCTAL>] [--reapi-unix-allowed-uid <UID>]... [--reapi-unix-allowed-gid <GID>]... [--reapi-domain-token <DOMAIN>=<PATH>]..."
         );
         return Ok(None);
     }
     let mut config_path: Option<String> = None;
+    let mut read_only = false;
+    let mut admin_address: Option<String> = None;
     let mut reapi_unix_socket: Option<String> = None;
     let mut reapi_unix_mode: u32 = DEFAULT_REAPI_UNIX_MODE;
     let mut reapi_unix_allowed_uids: Vec<u32> = Vec::new();
@@ -181,6 +182,18 @@ fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
                 return Err("missing value for --config".to_owned());
             };
             config_path = Some(val.clone());
+            idx += 2;
+        } else if args[idx] == "--read-only" {
+            read_only = true;
+            idx += 1;
+        } else if let Some(val) = args[idx].strip_prefix("--admin-address=") {
+            admin_address = Some(val.to_owned());
+            idx += 1;
+        } else if args[idx] == "--admin-address" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("missing value for --admin-address".to_owned());
+            };
+            admin_address = Some(val.clone());
             idx += 2;
         } else if let Some(val) = args[idx].strip_prefix("--reapi-unix-socket=") {
             reapi_unix_socket = Some(val.to_owned());
@@ -251,6 +264,8 @@ fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     };
     Ok(Some(CliArgs {
         config_path: path,
+        read_only,
+        admin_address,
         reapi_unix_socket,
         reapi_unix_mode,
         reapi_unix_allowed_uids,
@@ -259,15 +274,29 @@ fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     }))
 }
 
+async fn open_typed_store(
+    backend: Arc<dyn ObjectStore>,
+    location: &str,
+    read_only: bool,
+    nonces: &dyn NonceSource,
+) -> Result<TypedStore<DynStore>, String> {
+    if read_only {
+        Ok(TypedStore::open_read_only(DynStore(backend)))
+    } else {
+        TypedStore::open_create_only(DynStore(backend), "", nonces)
+            .await
+            .map_err(|err| format!("probe store {location}: {err}"))
+    }
+}
+
 async fn open_home_store(
     location: &str,
+    read_only: bool,
     nonces: &dyn NonceSource,
 ) -> Result<OpenedHomeStore, String> {
     if location == "memory://" {
         let backend: Arc<dyn ObjectStore> = Arc::new(MemoryBucket::new());
-        let store = TypedStore::open_create_only(DynStore(backend), "", nonces)
-            .await
-            .map_err(|err| format!("open memory store: {err}"))?;
+        let store = open_typed_store(backend, location, read_only, nonces).await?;
         return Ok(OpenedHomeStore {
             store,
             sigv4: None,
@@ -282,9 +311,7 @@ async fn open_home_store(
             let fs_store = FsStore::open(path)
                 .map_err(|err| format!("open filesystem store {location}: {err}"))?;
             let backend: Arc<dyn ObjectStore> = Arc::new(fs_store);
-            let store = TypedStore::open_create_only(DynStore(backend), "", nonces)
-                .await
-                .map_err(|err| format!("probe filesystem store {location}: {err}"))?;
+            let store = open_typed_store(backend, location, read_only, nonces).await?;
             Ok(OpenedHomeStore {
                 store,
                 sigv4: None,
@@ -316,9 +343,7 @@ async fn open_home_store(
             s3_cfg.credentials = credentials;
             let s3_store = S3Store::from_config(s3_cfg).await;
             let backend: Arc<dyn ObjectStore> = Arc::new(s3_store);
-            let store = TypedStore::open_create_only(DynStore(backend), "", nonces)
-                .await
-                .map_err(|err| format!("probe S3 store {location}: {err}"))?;
+            let store = open_typed_store(backend, location, read_only, nonces).await?;
             Ok(OpenedHomeStore {
                 store,
                 sigv4,
@@ -326,44 +351,62 @@ async fn open_home_store(
             })
         }
         StoreUrl::Gs { bucket, prefix } => {
-            let custom_endpoint = read_env_nonempty("GCS_ENDPOINT_URL")
-                .or_else(|| read_env_nonempty("AWS_ENDPOINT_URL"));
-            let mut s3_cfg =
-                S3Config::for_gcs(bucket.clone(), prefix.clone(), custom_endpoint, None)
-                    .map_err(|err| format!("configure GCS S3-interop store {location}: {err}"))?;
-            if let Some(region) = read_env_nonempty("GCS_REGION")
-                .or_else(|| read_env_nonempty("AWS_REGION"))
-                .or_else(|| read_env_nonempty("AWS_DEFAULT_REGION"))
-            {
-                s3_cfg.region = region;
+            // Prefer native keyless `GcsJsonStore` (ADC / GCE Metadata / WIF)
+            // unless `GCS_ACCESS_KEY_ID` explicitly requests S3-interop HMAC mode.
+            if let Some(hmac_creds) = gcs_hmac_credentials_from_env() {
+                let custom_endpoint = read_env_nonempty("GCS_ENDPOINT_URL")
+                    .or_else(|| read_env_nonempty("AWS_ENDPOINT_URL"));
+                let mut s3_cfg =
+                    S3Config::for_gcs(bucket.clone(), prefix.clone(), custom_endpoint, None)
+                        .map_err(|err| {
+                            format!("configure GCS S3-interop store {location}: {err}")
+                        })?;
+                if let Some(region) = read_env_nonempty("GCS_REGION")
+                    .or_else(|| read_env_nonempty("AWS_REGION"))
+                    .or_else(|| read_env_nonempty("AWS_DEFAULT_REGION"))
+                {
+                    s3_cfg.region = region;
+                }
+                s3_cfg.credentials = Some(hmac_creds);
+                let sigv4_endpoint = s3_cfg
+                    .endpoint_url
+                    .clone()
+                    .unwrap_or_else(|| terrane_store::s3::GCS_XML_ENDPOINT.to_owned());
+                let sigv4 = s3_cfg.credentials.as_ref().map(|creds| SigV4Config {
+                    endpoint: sigv4_endpoint,
+                    bucket,
+                    region: s3_cfg.region.clone(),
+                    access_key_id: creds.access_key_id.clone(),
+                    secret_access_key: creds.secret_access_key.clone(),
+                    session_token: creds.session_token.clone(),
+                    path_style: true,
+                });
+                let sigv4_prefix = prefix;
+                let s3_store = S3Store::from_config(s3_cfg).await;
+                let backend: Arc<dyn ObjectStore> = Arc::new(s3_store);
+                let store = open_typed_store(backend, location, read_only, nonces).await?;
+                Ok(OpenedHomeStore {
+                    store,
+                    sigv4,
+                    sigv4_prefix,
+                })
+            } else {
+                let mut gcs_cfg = GcsJsonConfig::new(bucket, prefix);
+                if let Some(ep) = read_env_nonempty("GCS_JSON_ENDPOINT")
+                    .or_else(|| read_env_nonempty("GCS_ENDPOINT_URL"))
+                {
+                    gcs_cfg = gcs_cfg.with_endpoint(ep);
+                }
+                let gcs_store = GcsJsonStore::with_default_auth(gcs_cfg)
+                    .map_err(|err| format!("configure GCS JSON API store {location}: {err}"))?;
+                let backend: Arc<dyn ObjectStore> = Arc::new(gcs_store);
+                let store = open_typed_store(backend, location, read_only, nonces).await?;
+                Ok(OpenedHomeStore {
+                    store,
+                    sigv4: None,
+                    sigv4_prefix: String::new(),
+                })
             }
-            if let Some(creds) = gcs_credentials_from_env() {
-                s3_cfg.credentials = Some(creds);
-            }
-            let sigv4_endpoint = s3_cfg
-                .endpoint_url
-                .clone()
-                .unwrap_or_else(|| terrane_store::s3::GCS_XML_ENDPOINT.to_owned());
-            let sigv4 = s3_cfg.credentials.as_ref().map(|creds| SigV4Config {
-                endpoint: sigv4_endpoint,
-                bucket,
-                region: s3_cfg.region.clone(),
-                access_key_id: creds.access_key_id.clone(),
-                secret_access_key: creds.secret_access_key.clone(),
-                session_token: creds.session_token.clone(),
-                path_style: true,
-            });
-            let sigv4_prefix = prefix;
-            let s3_store = S3Store::from_config(s3_cfg).await;
-            let backend: Arc<dyn ObjectStore> = Arc::new(s3_store);
-            let store = TypedStore::open_create_only(DynStore(backend), "", nonces)
-                .await
-                .map_err(|err| format!("probe GCS S3-interop store {location}: {err}"))?;
-            Ok(OpenedHomeStore {
-                store,
-                sigv4,
-                sigv4_prefix,
-            })
         }
         StoreUrl::Gateway(_) => Err(format!(
             "terraned home tier cannot be another gateway URL ({location})"
@@ -371,43 +414,47 @@ async fn open_home_store(
     }
 }
 
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let ctrl_c = tokio::signal::ctrl_c();
-        tokio::pin!(ctrl_c);
-
-        match sigterm.as_mut() {
-            Some(term) => {
-                tokio::select! {
-                    _ = &mut ctrl_c => {}
-                    _ = term.recv() => {}
-                }
-            }
-            None => {
-                let _ = ctrl_c.await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
 async fn serve_auto(
     listener: TcpListener,
     app: Router,
-    tls: Option<TlsAcceptor>,
+    service: TerranedService,
+    tls: Option<ReloadableTlsAcceptor>,
 ) -> Result<(), String> {
-    let shutdown = wait_for_shutdown_signal();
+    let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let (conn_shutdown_tx, conn_shutdown_rx) = watch::channel(false);
+
+    // Spawn SIGHUP live TLS certificate reloader when TLS is enabled.
+    #[cfg(unix)]
+    let sighup_handle = tls.clone().map(|reloadable| {
+        let mut rx = conn_shutdown_rx.clone();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let Ok(mut sighup) = signal(SignalKind::hangup()) else {
+                return;
+            };
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => break,
+                    maybe = sighup.recv() => {
+                        if maybe.is_none() {
+                            break;
+                        }
+                        match reloadable.reload() {
+                            Ok(()) => tracing::info!("reloaded TLS certificate on SIGHUP"),
+                            Err(err) => tracing::warn!(
+                                error = %err,
+                                "failed to reload TLS certificate on SIGHUP; retaining previous cert"
+                            ),
+                        }
+                    }
+                }
+            }
+        })
+    });
 
     loop {
         let permit = tokio::select! {
@@ -432,13 +479,15 @@ async fn serve_auto(
         };
 
         let app_clone = app.clone();
-        let tls_clone = tls.clone();
+        let tls_acceptor = tls.as_ref().map(ReloadableTlsAcceptor::current);
+        let conn_guard = service.track_connection();
         let mut rx = conn_shutdown_rx.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let _conn_guard = conn_guard;
             let svc = TowerToHyperService::new(app_clone);
-            let builder = AutoHttpBuilder::new(TokioExecutor::new());
-            if let Some(acceptor) = tls_clone {
+            let builder = configure_http_builder();
+            if let Some(acceptor) = tls_acceptor {
                 let Ok(Ok(tls_stream)) =
                     tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
                 else {
@@ -469,7 +518,9 @@ async fn serve_auto(
         });
     }
 
-    // Signal active connections to shut down gracefully and drain for up to 5 seconds.
+    // Mark not-ready, notify systemd, and drain active connections.
+    service.set_ready(false);
+    let _ = sd_notify("STOPPING=1");
     let _ = conn_shutdown_tx.send(true);
     let total_permits = u32::try_from(MAX_CONCURRENT_CONNECTIONS).unwrap_or(u32::MAX);
     let _ = tokio::time::timeout(
@@ -477,11 +528,19 @@ async fn serve_auto(
         semaphore.acquire_many(total_permits),
     )
     .await;
+
+    #[cfg(unix)]
+    if let Some(handle) = sighup_handle {
+        let _ = handle.await;
+    }
+
     Ok(())
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    init_tracing(tracing::Level::INFO);
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cli = match parse_cli_args(&args) {
         Ok(Some(cli)) => cli,
@@ -534,16 +593,22 @@ async fn main() -> ExitCode {
         .gateway
         .as_ref()
         .map_or_else(|| "127.0.0.1:8443".to_owned(), |g| g.address.clone());
+    let effective_read_only = cli.read_only || cfg.gateway.as_ref().is_some_and(|g| g.read_only);
+    let effective_admin_address = cli
+        .admin_address
+        .or_else(|| cfg.gateway.as_ref().and_then(|g| g.admin_address.clone()));
 
     let tls = match cfg.gateway.as_ref() {
         Some(gw) => match (&gw.tls_cert, &gw.tls_key) {
-            (Some(cert), Some(key)) => match load_tls_acceptor(Path::new(cert), Path::new(key)) {
-                Ok(acceptor) => Some(acceptor),
-                Err(err) => {
-                    eprintln!("terraned: {err}");
-                    return ExitCode::from(2);
+            (Some(cert), Some(key)) => {
+                match ReloadableTlsAcceptor::load(PathBuf::from(cert), PathBuf::from(key)) {
+                    Ok(acceptor) => Some(acceptor),
+                    Err(err) => {
+                        eprintln!("terraned: {err}");
+                        return ExitCode::from(2);
+                    }
                 }
-            },
+            }
             _ => None,
         },
         None => None,
@@ -563,7 +628,7 @@ async fn main() -> ExitCode {
         store,
         sigv4,
         sigv4_prefix,
-    } = match open_home_store(home_location, nonces.as_ref()).await {
+    } = match open_home_store(home_location, effective_read_only, nonces.as_ref()).await {
         Ok(opened) => opened,
         Err(err) => {
             eprintln!("terraned: {err}");
@@ -595,6 +660,14 @@ async fn main() -> ExitCode {
     };
 
     let mut gw_config = TerranedConfig::from_daemon_config(&cfg, store_info);
+    if effective_read_only {
+        gw_config.read_only = true;
+        gw_config.writable = false;
+    }
+    if let Some(ref addr) = effective_admin_address {
+        gw_config.admin_address = Some(addr.clone());
+        gw_config.serve_admin_on_main = false;
+    }
     gw_config.sigv4 = sigv4;
     gw_config.sigv4_prefix = sigv4_prefix;
     gw_config.reapi_domain_bundles = reapi_domain_bundles;
@@ -602,9 +675,34 @@ async fn main() -> ExitCode {
     let service = match TerranedService::open(gw_config, store, clock, nonces).await {
         Ok(svc) => svc,
         Err(err) => {
-            eprintln!("terraned: failed to hydrate store: {err}");
+            eprintln!("terraned: failed to initialize gateway store metadata: {err}");
             return ExitCode::from(6);
         }
+    };
+
+    // Optional dedicated admin HTTP listener (`/healthz`, `/readyz`, `/metrics`).
+    let admin_handle = if let Some(ref admin_addr_str) = effective_admin_address {
+        let parsed_addr: SocketAddr = match admin_addr_str.parse() {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("terraned: invalid --admin-address `{admin_addr_str}`: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        let metrics_svc = service.clone();
+        match spawn_admin_server(parsed_addr, service.readiness_flag(), move || {
+            metrics_svc.render_prometheus_metrics()
+        })
+        .await
+        {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("terraned: failed to bind admin server {admin_addr_str}: {err}");
+                return ExitCode::from(6);
+            }
+        }
+    } else {
+        None
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -615,7 +713,6 @@ async fn main() -> ExitCode {
         Some(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Skip the immediate first tick because `TerranedService::open` just hydrated.
             ticker.tick().await;
             loop {
                 tokio::select! {
@@ -633,7 +730,7 @@ async fn main() -> ExitCode {
         None
     };
 
-    let app = build_router(service);
+    let app = build_router(service.clone());
 
     let unix_handle = if let Some(ref sock_path) = cli.reapi_unix_socket {
         let unix_listener =
@@ -643,6 +740,9 @@ async fn main() -> ExitCode {
                     let _ = shutdown_tx.send(true);
                     if let Some(handle) = refresh_handle {
                         let _ = handle.await;
+                    }
+                    if let Some(admin) = admin_handle {
+                        admin.shutdown().await;
                     }
                     eprintln!("terraned: {err}");
                     return ExitCode::from(6);
@@ -671,18 +771,34 @@ async fn main() -> ExitCode {
             if let Some(handle) = refresh_handle {
                 let _ = handle.await;
             }
+            if let Some(admin) = admin_handle {
+                admin.shutdown().await;
+            }
             eprintln!("terraned: failed to bind {address}: {err}");
             return ExitCode::from(6);
         }
     };
 
-    let serve_result = serve_auto(listener, app, tls).await;
+    let _ = sd_notify("READY=1");
+    tracing::info!(
+        listen = %address,
+        read_only = effective_read_only,
+        admin_address = ?effective_admin_address,
+        "terraned listening"
+    );
+
+    let serve_result = serve_auto(listener, app, service.clone(), tls).await;
     let _ = shutdown_tx.send(true);
     if let Some(handle) = unix_handle {
         let _ = handle.await;
     }
     if let Some(handle) = refresh_handle {
         let _ = handle.await;
+    }
+    // Flush buffered `ns = "access"` LRU touches cleanly before exiting.
+    service.flush_access_touches().await;
+    if let Some(admin) = admin_handle {
+        admin.shutdown().await;
     }
 
     if let Err(err) = serve_result {
@@ -707,8 +823,34 @@ mod tests {
             .unwrap_or_else(|e| panic!("parse_cli_args: {e}"))
             .unwrap_or_else(|| panic!("expected CliArgs"));
         assert_eq!(parsed.reapi_unix_mode, 0o660);
+        assert!(!parsed.read_only);
+        assert!(parsed.admin_address.is_none());
         assert!(parsed.reapi_unix_allowed_uids.is_empty());
         assert!(parsed.reapi_unix_allowed_gids.is_empty());
+    }
+
+    #[test]
+    fn cli_args_parses_read_only_and_admin_address() {
+        let parsed = parse_cli_args(&to_args(&[
+            "--config",
+            "/etc/terrane/config.toml",
+            "--read-only",
+            "--admin-address",
+            "127.0.0.1:9090",
+        ]))
+        .unwrap_or_else(|e| panic!("parse_cli_args: {e}"))
+        .unwrap_or_else(|| panic!("expected CliArgs"));
+        assert!(parsed.read_only);
+        assert_eq!(parsed.admin_address.as_deref(), Some("127.0.0.1:9090"));
+
+        let parsed2 = parse_cli_args(&to_args(&[
+            "--config=/etc/terrane/config.toml",
+            "--admin-address=127.0.0.1:9091",
+        ]))
+        .unwrap_or_else(|e| panic!("parse_cli_args: {e}"))
+        .unwrap_or_else(|| panic!("expected CliArgs"));
+        assert!(!parsed2.read_only);
+        assert_eq!(parsed2.admin_address.as_deref(), Some("127.0.0.1:9091"));
     }
 
     #[test]
@@ -820,7 +962,6 @@ mod tests {
             Some("/etc/terrane/team-b=extra.cbor")
         );
 
-        // Reject missing value, missing `=`, empty path, invalid domains, and duplicate domain.
         for bad_args in [
             vec!["--config", "/etc/c.toml", "--reapi-domain-token"],
             vec![
@@ -922,7 +1063,6 @@ mod tests {
             load_reapi_domain_bundles(&specs).unwrap_or_else(|e| panic!("load valid bundle: {e}"));
         assert_eq!(loaded.get(&team_a), Some(&bundle));
 
-        // Unreadable / missing path fails closed.
         let mut missing_specs = BTreeMap::new();
         missing_specs.insert(
             team_a.clone(),
@@ -933,7 +1073,6 @@ mod tests {
         );
         assert!(load_reapi_domain_bundles(&missing_specs).is_err());
 
-        // Corrupt CBOR fails closed.
         let corrupt_path = dir.path().join("corrupt.cbor");
         fs::write(&corrupt_path, b"not-a-valid-token-bundle")
             .unwrap_or_else(|e| panic!("write corrupt bundle: {e}"));

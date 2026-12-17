@@ -249,6 +249,16 @@ impl<B: ObjectStore> TypedStore<B> {
         Ok(Self { backend, mode })
     }
 
+    /// Opens `backend` strictly in [`OpenMode::ReadOnly`] without issuing any
+    /// write probe (`probe_create_only`) or requiring write credentials.
+    #[must_use]
+    pub const fn open_read_only(backend: B) -> Self {
+        Self {
+            backend,
+            mode: OpenMode::ReadOnly,
+        }
+    }
+
     /// Constructs a [`TypedStore`] directly from an already-probed backend and mode.
     #[must_use]
     pub const fn from_parts(backend: B, mode: OpenMode) -> Self {
