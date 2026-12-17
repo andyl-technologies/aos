@@ -13,9 +13,12 @@ use crucible_campaign::{
     BranchRequestCause, CampaignCodecError, CampaignCommandId, CampaignHash, CampaignLineage,
     CampaignMode, CampaignPlannerDriver, CampaignPolicy, CampaignRepository,
     CampaignRepositoryError, CampaignSeed, CampaignSnapshotId, CandidateGeneratorAlgorithm,
-    CandidateGeneratorSpec, CandidateSource, ExplorerPolicy, FairnessPolicy, Observation,
-    ObservationId, PlannerClient, PlannerRequest, PlannerResponse, PlannerService, PlanningBudget,
-    PropertyVerdict, PuctPolicy, RetentionPolicy, StopCondition, SubmitCampaignBranchResponse,
+    CandidateGeneratorSpec, CandidateSource, ExplorerPolicy, FairnessPolicy,
+    GUIDANCE_SIGNAL_ASSERTION_PROXIMITY, GUIDANCE_SIGNAL_FINDING_DIVERGENCE,
+    GUIDANCE_SIGNAL_FINDING_PROPERTY_VIOLATION, GUIDANCE_SIGNAL_FINDING_TIMEOUT, GuidanceWeight,
+    Observation, ObservationId, PlannerClient, PlannerRequest, PlannerResponse, PlannerService,
+    PlanningBudget, PropertyVerdict, PuctPolicy, RetentionPolicy, StopCondition,
+    SubmitCampaignBranchResponse,
 };
 use crucible_engine::Seed;
 
@@ -311,7 +314,9 @@ where
             maximum_cardinality: u64::MAX,
         },
         Some(GuardedCampaignExplorationStrategy::CoverageGuided) => ExplorerPolicy::TreeSearch {
-            puct: PuctPolicy::new(1_000_000, 1_000_000, 0),
+            puct: PuctPolicy::with_novelty_and_rarity(
+                1_000_000, 500_000, 250_000, 3_000_000, 500_000, 2_000_000,
+            ),
             widening: None,
         },
         None => ExplorerPolicy::Beam {
@@ -319,6 +324,17 @@ where
             novelty_reserve: 0,
         },
     };
+    let mut guidance = BTreeMap::new();
+    for (signal, weight_micros) in [
+        (GUIDANCE_SIGNAL_FINDING_PROPERTY_VIOLATION, 5_000_000),
+        (GUIDANCE_SIGNAL_FINDING_DIVERGENCE, 4_000_000),
+        (GUIDANCE_SIGNAL_FINDING_TIMEOUT, 2_000_000),
+        (GUIDANCE_SIGNAL_ASSERTION_PROXIMITY, 1_000_000),
+    ] {
+        let weight = GuidanceWeight::new(signal, weight_micros)
+            .map_err(GuardedDefaultCampaignRunError::Codec)?;
+        guidance.insert(signal.to_owned(), weight);
+    }
     CampaignPolicy::new(
         CampaignPolicy::identity(
             lineage.scenario(),
@@ -329,7 +345,7 @@ where
         CampaignPolicy::rules(
             BTreeMap::new(),
             BTreeMap::new(),
-            BTreeMap::new(),
+            guidance,
             stop_conditions,
             FairnessPolicy::new(0, 0).map_err(GuardedDefaultCampaignRunError::Codec)?,
             RetentionPolicy::new(true, 1, true, true),
@@ -703,6 +719,92 @@ mod tests {
         assert!(
             !observation_has_finding::<std::io::Error>(&repository, &success_obs)
                 .expect("evaluate terminal success observation")
+        );
+    }
+
+    #[test]
+    fn local_campaign_policy_populates_nonzero_puct_novelty_rarity_and_finding_weights() {
+        let scenario = crucible_campaign::ScenarioDefId::from_hash(CampaignHash::derive(
+            "crucible.test.local-policy",
+            b"scenario",
+        ));
+        let scenario_content =
+            crucible_campaign::ScenarioArtifact::new(scenario, 1, b"scenario-bytes".to_vec())
+                .expect("scenario artifact")
+                .id()
+                .expect("scenario artifact id");
+        let genesis = crucible_campaign::ConfigurationId::from_hash(CampaignHash::derive(
+            "crucible.test.local-policy",
+            b"genesis",
+        ));
+        let genesis_content = crucible_campaign::ConfigurationArtifact::new(
+            scenario,
+            scenario_content,
+            genesis,
+            1,
+            b"genesis-bytes".to_vec(),
+        )
+        .expect("configuration artifact")
+        .id()
+        .expect("genesis artifact id");
+        let lineage = CampaignLineage::new(
+            scenario,
+            scenario_content,
+            genesis,
+            genesis_content,
+            "crucible-test",
+            "qemu-test",
+            BTreeMap::from([(String::from("control"), 1)]),
+            1,
+            1,
+        )
+        .expect("lineage");
+        let exploration = GuardedCampaignExploration::new(
+            8,
+            None,
+            false,
+            GuardedCampaignExplorationStrategy::CoverageGuided,
+        )
+        .expect("exploration config");
+        let policy = local_campaign_policy::<std::io::Error>(
+            &lineage,
+            Seed::from_u64(7),
+            &StopCondition::Terminal,
+            Some(exploration),
+            None,
+        )
+        .expect("local campaign policy");
+
+        policy.validate().expect("policy must validate");
+        let ExplorerPolicy::TreeSearch { puct, .. } = policy.explorer() else {
+            panic!("CoverageGuided must select TreeSearch");
+        };
+        assert!(puct.novelty_cap_micros() > puct.novelty_bonus_micros());
+        assert!(puct.rarity_weight_micros() > 0);
+        assert!(puct.rarity_cap_micros() > 0);
+        assert!(
+            policy
+                .guidance()
+                .get(GUIDANCE_SIGNAL_FINDING_PROPERTY_VIOLATION)
+                .is_some_and(|w| w.weight_micros() > 0)
+        );
+        assert!(
+            policy
+                .guidance()
+                .get(GUIDANCE_SIGNAL_FINDING_DIVERGENCE)
+                .is_some_and(|w| w.weight_micros() > 0)
+        );
+        assert!(
+            policy
+                .guidance()
+                .get(GUIDANCE_SIGNAL_FINDING_TIMEOUT)
+                .is_some_and(|w| w.weight_micros() > 0)
+        );
+        assert!(
+            policy
+                .guidance()
+                .get(GUIDANCE_SIGNAL_ASSERTION_PROXIMITY)
+                .is_some_and(|w| w.weight_micros() > 0)
         );
     }
 }

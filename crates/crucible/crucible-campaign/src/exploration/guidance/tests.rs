@@ -154,6 +154,8 @@ fn candidate_evidence_reuses_completed_edges_and_scores_one_prospective_edge() {
                 BTreeMap::from([(FindingKind::Divergence, 1)]),
             )]),
             objective_reward_micros: BTreeMap::new(),
+            proximity_weight_micros: 0,
+            proximity_scores_micros: BTreeMap::new(),
         },
     )
     .expect("completed projection");
@@ -226,6 +228,8 @@ fn explicit_prior_weights_normalize_exactly_with_edge_order_remainders() {
             finding_weights: BTreeMap::new(),
             finding_events: BTreeMap::new(),
             objective_reward_micros: BTreeMap::new(),
+            proximity_weight_micros: 0,
+            proximity_scores_micros: BTreeMap::new(),
         },
     )
     .expect("weighted projection");
@@ -365,6 +369,8 @@ fn branch_puct_projection_applies_only_exact_positive_novelty_events() {
                 BTreeMap::from([(FindingKind::Divergence, 2)]),
             )]),
             objective_reward_micros: BTreeMap::new(),
+            proximity_weight_micros: 0,
+            proximity_scores_micros: BTreeMap::new(),
         },
     )
     .expect("weighted finding projection");
@@ -391,6 +397,8 @@ fn branch_puct_projection_applies_only_exact_positive_novelty_events() {
                     BTreeMap::from([(FindingKind::Divergence, 1)]),
                 )]),
                 objective_reward_micros: BTreeMap::new(),
+                proximity_weight_micros: 0,
+                proximity_scores_micros: BTreeMap::new(),
             },
         ),
         Err(CampaignCodecError::InvalidValue {
@@ -400,8 +408,82 @@ fn branch_puct_projection_applies_only_exact_positive_novelty_events() {
 }
 
 #[test]
+fn branch_puct_projection_wires_novelty_counts_rarity_mass_and_assertion_proximity() {
+    let branch_point = BranchPointId::from_hash(crate::CampaignHash::derive(
+        "test.branch-puct-full-wiring",
+        b"branch-point",
+    ));
+    let edge_common = BranchEdgeId::from_hash(crate::CampaignHash::derive(
+        "test.branch-puct-full-wiring",
+        b"common",
+    ));
+    let edge_rich = BranchEdgeId::from_hash(crate::CampaignHash::derive(
+        "test.branch-puct-full-wiring",
+        b"rich",
+    ));
+    let policy =
+        CampaignPolicyId::from_content_id(crucible_store::content_store::ContentId::for_bytes(
+            crucible_store::content_store::ObjectKind::Policy,
+            5,
+            b"test.branch-puct-full-wiring.policy",
+        ))
+        .expect("policy id");
+    let puct =
+        PuctPolicy::with_novelty_and_rarity(1_000_000, 250_000, 0, 4_000_000, 500_000, 2_000_000);
+    let visits = BranchEdgeVisitStatistics::new(
+        branch_point,
+        2,
+        BTreeMap::from([(edge_common, 1), (edge_rich, 1)]),
+    )
+    .expect("visit partition");
+    let projection = BranchPuctProjection::new_with_evidence(
+        policy,
+        puct,
+        visits,
+        BranchPuctProjectedEvidence {
+            prior_weights: BTreeMap::from([(edge_common, 1), (edge_rich, 1)]),
+            novelty_events: BTreeMap::from([(edge_common, 1), (edge_rich, 500)]),
+            rarity_weights: BTreeMap::from([
+                (edge_common, RARITY_WEIGHT_SCALE),
+                (edge_rich, RARITY_WEIGHT_SCALE * 10),
+            ]),
+            finding_weights: BTreeMap::new(),
+            finding_events: BTreeMap::new(),
+            objective_reward_micros: BTreeMap::new(),
+            proximity_weight_micros: 1_000_000,
+            proximity_scores_micros: BTreeMap::from([(edge_common, 100_000), (edge_rich, 500_000)]),
+        },
+    )
+    .expect("projection with novelty counts, rarity mass, and proximity");
+
+    let common_stats = projection.edge_statistics()[&edge_common];
+    let rich_stats = projection.edge_statistics()[&edge_rich];
+    assert_eq!(common_stats.novelty_events(), 1);
+    assert_eq!(rich_stats.novelty_events(), 500);
+    assert_eq!(common_stats.rarity_mass(), RARITY_WEIGHT_SCALE);
+    assert_eq!(rich_stats.rarity_mass(), RARITY_WEIGHT_SCALE * 10);
+    assert_eq!(
+        projection.edge_proximity_reward_micros()[&edge_common],
+        100_000
+    );
+    assert_eq!(
+        projection.edge_proximity_reward_micros()[&edge_rich],
+        500_000
+    );
+    assert_eq!(common_stats.reward_sum_micros(), 100_000);
+    assert_eq!(rich_stats.reward_sum_micros(), 500_000);
+
+    let common_score = projection.edge_scores()[&edge_common];
+    let rich_score = projection.edge_scores()[&edge_rich];
+    assert!(rich_score.novelty_bonus_micros() > common_score.novelty_bonus_micros());
+    assert!(rich_score.rarity_bonus_micros() > common_score.rarity_bonus_micros());
+    assert!(rich_score.mean_reward_micros() > common_score.mean_reward_micros());
+    assert!(rich_score.total_micros() > common_score.total_micros());
+}
+
+#[test]
 fn fixed_point_puct_score_uses_exact_staged_rounding() {
-    let statistics = PuctEdgeStatistics::new(4, 1, -3_000_000, 500_000, true, true)
+    let statistics = PuctEdgeStatistics::new(4, 1, -3_000_000, 500_000, 1, 0, true)
         .expect("valid PUCT statistics");
     let score = PuctScore::derive(PuctPolicy::new(1_000_000, 200_000, 100_000), statistics)
         .expect("exact PUCT score");
@@ -409,14 +491,35 @@ fn fixed_point_puct_score_uses_exact_staged_rounding() {
     assert_eq!(score.mean_reward_micros(), -3_000_000);
     assert_eq!(score.exploration_bonus_micros(), 500_000);
     assert_eq!(score.novelty_bonus_micros(), 200_000);
+    assert_eq!(score.rarity_bonus_micros(), 0);
     assert_eq!(score.fairness_bonus_micros(), 100_000);
     assert_eq!(score.total_micros(), -2_200_000);
 }
 
 #[test]
+fn fixed_point_puct_discriminates_novelty_counts_and_rarity_mass() {
+    let policy =
+        PuctPolicy::with_novelty_and_rarity(1_000_000, 250_000, 0, 4_000_000, 500_000, 2_000_000);
+    let one_novel =
+        PuctEdgeStatistics::new(4, 1, 0, 500_000, 1, RARITY_WEIGHT_SCALE, false).expect("one");
+    let five_hundred_novel =
+        PuctEdgeStatistics::new(4, 1, 0, 500_000, 500, RARITY_WEIGHT_SCALE * 10, false)
+            .expect("five hundred");
+
+    let score_one = PuctScore::derive(policy, one_novel).expect("score one");
+    let score_many = PuctScore::derive(policy, five_hundred_novel).expect("score many");
+
+    assert_eq!(score_one.novelty_bonus_micros(), 250_000);
+    assert_eq!(score_one.rarity_bonus_micros(), 500_000);
+    assert_eq!(score_many.novelty_bonus_micros(), 4_000_000);
+    assert_eq!(score_many.rarity_bonus_micros(), 2_000_000);
+    assert!(score_many.total_micros() > score_one.total_micros());
+}
+
+#[test]
 fn fixed_point_puct_square_root_rounds_down() {
     let statistics =
-        PuctEdgeStatistics::new(2, 0, 0, 1_000_000, false, false).expect("valid PUCT statistics");
+        PuctEdgeStatistics::new(2, 0, 0, 1_000_000, 0, 0, false).expect("valid PUCT statistics");
     let score =
         PuctScore::derive(PuctPolicy::new(1_000_000, 0, 0), statistics).expect("exact PUCT score");
 
@@ -427,7 +530,7 @@ fn fixed_point_puct_square_root_rounds_down() {
 #[test]
 fn fixed_point_puct_signed_mean_truncates_toward_zero() {
     let statistics =
-        PuctEdgeStatistics::new(2, 2, -3_000_001, 0, false, false).expect("valid PUCT statistics");
+        PuctEdgeStatistics::new(2, 2, -3_000_001, 0, 0, 0, false).expect("valid PUCT statistics");
     let score = PuctScore::derive(PuctPolicy::new(0, 0, 0), statistics).expect("exact PUCT score");
 
     assert_eq!(score.mean_reward_micros(), -1_500_000);
@@ -436,14 +539,32 @@ fn fixed_point_puct_signed_mean_truncates_toward_zero() {
 
 #[test]
 fn fixed_point_puct_saturates_positive_terms_and_total() {
-    let statistics =
-        PuctEdgeStatistics::new(u64::MAX, 1, i64::MAX, GUIDANCE_MICROS_PER_UNIT, true, true)
-            .expect("valid PUCT statistics");
-    let score = PuctScore::derive(PuctPolicy::new(u64::MAX, u64::MAX, u64::MAX), statistics)
-        .expect("saturated PUCT score");
+    let statistics = PuctEdgeStatistics::new(
+        u64::MAX,
+        1,
+        i64::MAX,
+        GUIDANCE_MICROS_PER_UNIT,
+        1,
+        u64::MAX,
+        true,
+    )
+    .expect("valid PUCT statistics");
+    let score = PuctScore::derive(
+        PuctPolicy::with_novelty_and_rarity(
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+            u64::MAX,
+        ),
+        statistics,
+    )
+    .expect("saturated PUCT score");
 
     assert_eq!(score.exploration_bonus_micros(), i64::MAX as u64);
     assert_eq!(score.novelty_bonus_micros(), i64::MAX as u64);
+    assert_eq!(score.rarity_bonus_micros(), i64::MAX as u64);
     assert_eq!(score.fairness_bonus_micros(), i64::MAX as u64);
     assert_eq!(score.total_micros(), i64::MAX);
 }
@@ -451,19 +572,31 @@ fn fixed_point_puct_saturates_positive_terms_and_total() {
 #[test]
 fn fixed_point_puct_rejects_inconsistent_statistics() {
     assert_eq!(
-        PuctEdgeStatistics::new(0, 1, 0, 0, false, false),
+        PuctEdgeStatistics::new(0, 1, 0, 0, 0, 0, false),
         Err(CampaignCodecError::InvalidValue {
             reason: "PUCT edge visits exceed parent visits",
         })
     );
     assert_eq!(
-        PuctEdgeStatistics::new(0, 0, 1, 0, false, false),
+        PuctEdgeStatistics::new(0, 0, 1, 0, 0, 0, false),
         Err(CampaignCodecError::InvalidValue {
-            reason: "unvisited PUCT edge has reward",
+            reason: "unvisited PUCT edge has reward, novelty, or rarity",
         })
     );
     assert_eq!(
-        PuctEdgeStatistics::new(0, 0, 0, GUIDANCE_MICROS_PER_UNIT + 1, false, false,),
+        PuctEdgeStatistics::new(2, 0, 0, 0, 1, 0, false),
+        Err(CampaignCodecError::InvalidValue {
+            reason: "unvisited PUCT edge has reward, novelty, or rarity",
+        })
+    );
+    assert_eq!(
+        PuctEdgeStatistics::new(2, 0, 0, 0, 0, RARITY_WEIGHT_SCALE, false),
+        Err(CampaignCodecError::InvalidValue {
+            reason: "unvisited PUCT edge has reward, novelty, or rarity",
+        })
+    );
+    assert_eq!(
+        PuctEdgeStatistics::new(0, 0, 0, GUIDANCE_MICROS_PER_UNIT + 1, 0, 0, false),
         Err(CampaignCodecError::InvalidValue {
             reason: "PUCT prior exceeds one",
         })

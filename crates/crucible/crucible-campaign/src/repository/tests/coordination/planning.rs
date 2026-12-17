@@ -1725,11 +1725,12 @@ fn canonical_puct_planner_ranks_every_ready_offer_and_replays_owner_guidance() {
                 statistics.edge_visits(),
                 statistics.reward_sum_micros(),
                 statistics.prior_micros().saturating_sub(1),
-                statistics.is_novel(),
+                statistics.novelty_events(),
+                statistics.rarity_mass(),
                 statistics.is_fairness_reserved(),
             )
             .expect("forged statistics");
-            let forged = crate::PlannerCandidateGuidance::new(
+            let forged = crate::PlannerCandidateGuidance::new_with_proximity(
                 guidance.input_view(),
                 guidance.policy(),
                 guidance.position(),
@@ -1741,6 +1742,7 @@ fn canonical_puct_planner_ranks_every_ready_offer_and_replays_owner_guidance() {
                 forged_statistics,
                 guidance.novelty_events(),
                 guidance.objective_reward_micros(),
+                guidance.proximity_score_micros(),
                 guidance.finding_events().clone(),
             )
             .expect("forged guidance");

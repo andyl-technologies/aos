@@ -665,4 +665,63 @@ impl CampaignRepository {
         }
         Ok(branch_events)
     }
+
+    pub(super) fn project_branch_proximity_scores<'a>(
+        &self,
+        branches: impl IntoIterator<Item = (crate::BranchPointId, &'a BranchEdgeVisitEvidence)>,
+    ) -> Result<
+        BTreeMap<crate::BranchPointId, BTreeMap<crate::BranchEdgeId, u64>>,
+        CampaignRepositoryError,
+    > {
+        let mut work_bytes = 0_usize;
+        let mut charged = BTreeSet::new();
+        let mut cached_scores = BTreeMap::<crate::PropertyVerdictSetId, u64>::new();
+        let mut branch_scores =
+            BTreeMap::<crate::BranchPointId, BTreeMap<crate::BranchEdgeId, u64>>::new();
+
+        for (branch_point, evidence) in branches {
+            for credited in &evidence.observations {
+                let observation_score = if let Some(score) = cached_scores.get(&credited.properties)
+                {
+                    *score
+                } else {
+                    let envelope = self.require_record_kind(
+                        credited.properties.content_id(),
+                        crate::CampaignRecordKind::PropertyVerdictSet,
+                    )?;
+                    work_bytes = charge_branch_objective_record(
+                        work_bytes,
+                        credited.properties.content_id(),
+                        envelope.body().len(),
+                        &mut charged,
+                    )?;
+                    let verdicts =
+                        crate::PropertyVerdictSet::from_canonical_bytes(envelope.body())?;
+                    if verdicts.id()? != credited.properties {
+                        return Err(integrity("property-verdict-set-envelope-shape"));
+                    }
+                    let min_distance = verdicts
+                        .properties()
+                        .values()
+                        .filter_map(crate::PropertyEvidence::proximity_distance)
+                        .min();
+                    let score = min_distance.map_or(0, |distance| {
+                        crate::GUIDANCE_MICROS_PER_UNIT / distance.saturating_add(1)
+                    });
+                    cached_scores.insert(credited.properties, score);
+                    score
+                };
+                if observation_score == 0 {
+                    continue;
+                }
+                let total = branch_scores
+                    .entry(branch_point)
+                    .or_default()
+                    .entry(credited.edge)
+                    .or_default();
+                *total = total.saturating_add(observation_score);
+            }
+        }
+        Ok(branch_scores)
+    }
 }

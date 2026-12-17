@@ -178,6 +178,81 @@ fn content_identities_admit_only_current_registry_versions() {
 }
 
 #[test]
+fn campaign_policy_validates_known_guidance_signals_and_rejects_unknown() {
+    let scenario = ScenarioDefId::from_hash(hash("guidance-validation-scenario"));
+    let explorer = ExplorerPolicy::TreeSearch {
+        puct: PuctPolicy::with_novelty_and_rarity(
+            1_000_000, 500_000, 250_000, 3_000_000, 500_000, 2_000_000,
+        ),
+        widening: None,
+    };
+
+    let known_guidance = [
+        GUIDANCE_SIGNAL_FINDING_PROPERTY_VIOLATION,
+        GUIDANCE_SIGNAL_FINDING_DIVERGENCE,
+        GUIDANCE_SIGNAL_FINDING_TIMEOUT,
+        GUIDANCE_SIGNAL_COVERAGE,
+        GUIDANCE_SIGNAL_COVERAGE_RARITY,
+        GUIDANCE_SIGNAL_ASSERTION_PROXIMITY,
+    ]
+    .into_iter()
+    .map(|signal| {
+        (
+            signal.to_owned(),
+            GuidanceWeight::new(signal, 500_000).expect("known guidance weight"),
+        )
+    })
+    .collect::<BTreeMap<_, _>>();
+
+    let valid = CampaignPolicy::new(
+        CampaignPolicy::identity(
+            scenario,
+            CampaignSeed::from_bytes([0x11; 32]),
+            CampaignMode::Strict,
+            explorer.clone(),
+        ),
+        CampaignPolicy::rules(
+            BTreeMap::new(),
+            BTreeMap::new(),
+            known_guidance,
+            BTreeSet::new(),
+            FairnessPolicy::new(0, 0).expect("fairness"),
+            RetentionPolicy::new(true, 4, true, true),
+            true,
+        ),
+    )
+    .expect("all known guidance signals must be accepted");
+    valid.validate().expect("explicit validate must succeed");
+
+    let unknown = CampaignPolicy::new(
+        CampaignPolicy::identity(
+            scenario,
+            CampaignSeed::from_bytes([0x11; 32]),
+            CampaignMode::Strict,
+            explorer,
+        ),
+        CampaignPolicy::rules(
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::from([(
+                String::from("unrecognized-signal"),
+                GuidanceWeight::new("unrecognized-signal", 100_000).expect("weight"),
+            )]),
+            BTreeSet::new(),
+            FairnessPolicy::new(0, 0).expect("fairness"),
+            RetentionPolicy::new(true, 4, true, true),
+            true,
+        ),
+    );
+    assert_eq!(
+        unknown,
+        Err(CampaignCodecError::InvalidValue {
+            reason: "unrecognized guidance signal",
+        })
+    );
+}
+
+#[test]
 fn campaign_policy_identity_is_order_independent_and_strictly_decoded() {
     let generator = stored_id!(CandidateGeneratorSpecId, ObjectKind::Policy, "generator");
     let choice = ChoicePolicy::new("product.recovery", generator, true).expect("choice policy");
@@ -430,7 +505,7 @@ fn planner_candidate_guidance_retains_objective_reward() {
     let domain_semantics = ChoiceDomainSemanticId::from_hash(hash("guidance-domain-semantics"));
     let value = ChoiceValue::Boolean(true);
     let edge = Selection::campaign_edge_id(branch_point, domain_semantics, &value);
-    let statistics = PuctEdgeStatistics::new(1, 1, -500_000, 1_000_000, false, true)
+    let statistics = PuctEdgeStatistics::new(1, 1, -500_000, 1_000_000, 0, 0, true)
         .expect("objective statistics");
     let current = PlannerCandidateGuidance::new(
         input_view,

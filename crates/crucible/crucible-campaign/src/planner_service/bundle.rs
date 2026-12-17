@@ -475,13 +475,21 @@ impl CampaignPlanningBundle {
                 reason: "Beam planner capability requires a Beam explorer policy",
             });
         };
-        let keep = u32::try_from(*width).map_err(|_| CampaignCodecError::LimitExceeded {
-            limit: "beam-survivor-width",
-        })?;
-        let novelty =
-            u32::try_from(*novelty_reserve).map_err(|_| CampaignCodecError::LimitExceeded {
-                limit: "beam-survivor-novelty-reserve",
+        let survivor_limit = request.policy().retention().survivor_limit();
+        let effective_width = if survivor_limit == 0 {
+            *width
+        } else {
+            (*width).min(survivor_limit)
+        };
+        let keep =
+            u32::try_from(effective_width).map_err(|_| CampaignCodecError::LimitExceeded {
+                limit: "beam-survivor-width",
             })?;
+        let novelty = u32::try_from((*novelty_reserve).min(effective_width)).map_err(|_| {
+            CampaignCodecError::LimitExceeded {
+                limit: "beam-survivor-novelty-reserve",
+            }
+        })?;
         if keep as usize > crate::MAX_SURVIVOR_CANDIDATES {
             return Err(CampaignCodecError::LimitExceeded {
                 limit: "beam-survivor-width",

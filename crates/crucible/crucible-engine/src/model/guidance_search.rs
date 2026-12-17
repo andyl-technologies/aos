@@ -26,6 +26,10 @@ impl Default for GuidanceSearchConfig {
 pub struct GuidanceObservation {
     /// Coverage projection fingerprint for the configuration.
     pub coverage_fingerprint: ContentHash,
+    /// Distinct coverage identity count observed for the configuration.
+    pub coverage_cardinality: u64,
+    /// Newly discovered coverage identity count relative to prior observations.
+    pub novel_coverage_delta: u64,
     /// Minimum assertion distance derived from the unified event log.
     pub assertion_proximity_distance: Option<u64>,
 }
@@ -59,6 +63,7 @@ impl GuidanceRarityTable {
 pub struct GuidanceSearchState {
     observations: BTreeMap<ContentHash, GuidanceObservation>,
     admitted_configurations: BTreeSet<ContentHash>,
+    seen_coverage_identities: BTreeSet<ContentHash>,
     rarity: GuidanceRarityTable,
 }
 
@@ -72,6 +77,17 @@ impl GuidanceSearchState {
         configuration: &Configuration,
         entries: &[crate::scheduler::SchedulerEventLogEntry],
     ) {
+        let coverage = crate::scheduler::event_log_coverage_projection(entries);
+        let coverage_cardinality = u64::try_from(coverage.len()).unwrap_or(u64::MAX);
+        let mut novel_coverage_delta = 0_u64;
+        for entry in coverage.entries() {
+            if self
+                .seen_coverage_identities
+                .insert(entry.observation.content_hash())
+            {
+                novel_coverage_delta = novel_coverage_delta.saturating_add(1);
+            }
+        }
         let proximity = crate::scheduler::event_log_assertion_proximity_projection(entries);
         let assertion_proximity_distance = proximity
             .entries()
@@ -82,9 +98,9 @@ impl GuidanceSearchState {
         self.observations.insert(
             configuration.id(),
             GuidanceObservation {
-                coverage_fingerprint: crate::scheduler::coverage_fingerprint_from_event_log(
-                    entries,
-                ),
+                coverage_fingerprint: coverage.content_hash(),
+                coverage_cardinality,
+                novel_coverage_delta,
                 assertion_proximity_distance,
             },
         );
@@ -131,6 +147,8 @@ impl GuidanceSearchState {
         let observation = self.observation_for(graph, configuration);
         GuidanceSignalInput {
             coverage_fingerprint: observation.coverage_fingerprint,
+            coverage_cardinality: observation.coverage_cardinality,
+            novel_coverage_delta: observation.novel_coverage_delta,
             rarity_count: self
                 .rarity
                 .count(observation.coverage_fingerprint)
@@ -149,6 +167,8 @@ impl GuidanceSearchState {
             .copied()
             .unwrap_or_else(|| GuidanceObservation {
                 coverage_fingerprint: search_candidate_coverage_fingerprint(graph, configuration),
+                coverage_cardinality: 0,
+                novel_coverage_delta: 0,
                 assertion_proximity_distance: None,
             })
     }

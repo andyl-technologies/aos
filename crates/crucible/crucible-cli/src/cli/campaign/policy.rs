@@ -89,6 +89,12 @@ enum AuthoredExplorerPolicy {
         exploration_weight_micros: u64,
         novelty_bonus_micros: u64,
         fairness_bonus_micros: u64,
+        #[serde(default)]
+        novelty_cap_micros: Option<u64>,
+        #[serde(default)]
+        rarity_weight_micros: u64,
+        #[serde(default)]
+        rarity_cap_micros: u64,
         widening: Option<AuthoredProgressiveWidening>,
     },
     Beam {
@@ -465,12 +471,18 @@ impl AuthoredExplorerPolicy {
                 exploration_weight_micros,
                 novelty_bonus_micros,
                 fairness_bonus_micros,
+                novelty_cap_micros,
+                rarity_weight_micros,
+                rarity_cap_micros,
                 widening,
             } => Ok(ExplorerPolicy::TreeSearch {
-                puct: PuctPolicy::new(
+                puct: PuctPolicy::with_novelty_and_rarity(
                     exploration_weight_micros,
                     novelty_bonus_micros,
                     fairness_bonus_micros,
+                    novelty_cap_micros.unwrap_or(novelty_bonus_micros),
+                    rarity_weight_micros,
+                    rarity_cap_micros,
                 ),
                 widening: widening
                     .map(AuthoredProgressiveWidening::into_policy)

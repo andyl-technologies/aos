@@ -18,6 +18,10 @@ pub enum GuidanceSignalKind {
 pub struct GuidanceSignalInput {
     /// Coverage projection fingerprint for the candidate checkpoint.
     pub coverage_fingerprint: ContentHash,
+    /// Total distinct coverage identities retained in the candidate projection.
+    pub coverage_cardinality: u64,
+    /// Count of coverage identities newly discovered by this candidate.
+    pub novel_coverage_delta: u64,
     /// Number of times the candidate's novelty key has already appeared.
     pub rarity_count: u64,
     /// Best remaining assertion-proximity distance, if known.
@@ -50,12 +54,26 @@ impl GuidanceSignal for CoverageGuidanceSignal {
     }
 
     fn score(&self, input: GuidanceSignalInput) -> GuidanceScore {
-        if input.coverage_fingerprint == ContentHash::default() {
+        if input.coverage_fingerprint == ContentHash::default()
+            && input.coverage_cardinality == 0
+            && input.novel_coverage_delta == 0
+        {
             return GuidanceScore { micros: 0 };
         }
 
+        let delta_term = input
+            .novel_coverage_delta
+            .saturating_mul(GUIDANCE_SCORE_ONE_MICRO);
+        let cardinality_term = input
+            .coverage_cardinality
+            .saturating_mul(GUIDANCE_SCORE_ONE_MICRO / 10);
+        let combined = delta_term.saturating_add(cardinality_term);
         GuidanceScore {
-            micros: u64::MAX - content_hash_low_u64(input.coverage_fingerprint),
+            micros: if combined > 0 {
+                combined
+            } else {
+                GUIDANCE_SCORE_ONE_MICRO
+            },
         }
     }
 }

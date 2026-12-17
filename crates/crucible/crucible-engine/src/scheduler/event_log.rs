@@ -626,6 +626,26 @@ impl SchedulerEventLogEntry {
         )
     }
 
+    /// Builds the observational steering entry for one host-computed assertion
+    /// proximity distance.
+    #[must_use]
+    pub fn assertion_proximity(
+        sequence: u64,
+        at: VirtualTime,
+        proximity: &crate::HostAssertionProximity,
+    ) -> Self {
+        scheduler_event_log_entry(
+            sequence,
+            at,
+            SchedulerEventLogPayload::Observable(ObservableEventPayload::AssertionProximity {
+                assertion: proximity.assertion.clone(),
+                quantifier: proximity.quantifier,
+                distance: proximity.distance,
+                node: None,
+            }),
+        )
+    }
+
     /// Builds an observational diagnostic entry as if appended by scheduler EMIT.
     #[must_use]
     pub fn diagnostic(sequence: u64, at: VirtualTime, diagnostic: EventDiagnosticPayload) -> Self {

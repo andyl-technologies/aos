@@ -2,6 +2,29 @@
 
 use super::*;
 
+/// Guidance signal name for canonical coverage-novelty weighting.
+pub const GUIDANCE_SIGNAL_COVERAGE: &str = "coverage";
+
+/// Guidance signal name for inverse-frequency coverage rarity weighting.
+pub const GUIDANCE_SIGNAL_COVERAGE_RARITY: &str = "coverage-rarity";
+
+/// Guidance signal name for host-computed assertion-proximity steering.
+pub const GUIDANCE_SIGNAL_ASSERTION_PROXIMITY: &str = "assertion-proximity";
+
+/// Returns whether `signal` names a recognized campaign guidance signal.
+#[must_use]
+pub fn is_known_guidance_signal(signal: &str) -> bool {
+    matches!(
+        signal,
+        crate::GUIDANCE_SIGNAL_FINDING_PROPERTY_VIOLATION
+            | crate::GUIDANCE_SIGNAL_FINDING_DIVERGENCE
+            | crate::GUIDANCE_SIGNAL_FINDING_TIMEOUT
+            | GUIDANCE_SIGNAL_COVERAGE
+            | GUIDANCE_SIGNAL_COVERAGE_RARITY
+            | GUIDANCE_SIGNAL_ASSERTION_PROXIMITY
+    )
+}
+
 /// Exact fixed-point weight for one canonical guidance signal.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct GuidanceWeight {
@@ -530,6 +553,11 @@ impl CampaignPolicy {
                     reason: "guidance map key disagrees with signal",
                 });
             }
+            if !is_known_guidance_signal(signal) {
+                return Err(CampaignCodecError::InvalidValue {
+                    reason: "unrecognized guidance signal",
+                });
+            }
         }
         for stop in &stop_conditions {
             validate_identifier(stop, "stop-condition identifier is invalid")?;
@@ -551,12 +579,38 @@ impl CampaignPolicy {
             statistical_sampling,
             sequential_monte_carlo,
         };
+        policy.validate()?;
         codec::ensure_encoded_size(
             &policy,
             MAX_CAMPAIGN_POLICY_BYTES,
             "campaign-policy-encoded-bytes",
         )?;
         Ok(policy)
+    }
+
+    /// Validates this policy's semantic invariants, failing closed on
+    /// unrecognized [`GuidanceWeight`] signal names or inconsistent explorer
+    /// rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError::InvalidValue`] when the explorer policy is
+    /// invalid or any guidance entry names an unrecognized signal.
+    pub fn validate(&self) -> Result<(), CampaignCodecError> {
+        self.explorer.validate()?;
+        for (signal, weight) in &self.guidance {
+            if signal != weight.signal() {
+                return Err(CampaignCodecError::InvalidValue {
+                    reason: "guidance map key disagrees with signal",
+                });
+            }
+            if !is_known_guidance_signal(signal) {
+                return Err(CampaignCodecError::InvalidValue {
+                    reason: "unrecognized guidance signal",
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Returns a current policy with an explicit intervention-learning rule.

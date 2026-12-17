@@ -60,7 +60,7 @@ fn planner_request_is_strict_bounded_and_has_a_golden_vector() {
     );
     assert_eq!(
         encode_hex(blake3::hash(&bytes).as_bytes()),
-        "5d2a17f1d07b74f440d7568936504419c1f900ea7023ad50e89482a2fa8eeb72"
+        "fb9979d00628efc049cfd352c1e42b603e576cc3a94b45b3aa87d0cef4e40c31"
     );
     let retained = ObjectEnvelope::for_record(
         crate::CampaignRecordKind::RetainedPlannerRequest,

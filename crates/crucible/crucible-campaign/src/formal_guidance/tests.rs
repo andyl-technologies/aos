@@ -95,7 +95,8 @@ fn base_puct_score(parent_visits: u64, edge_visits: u64, reward_sum_micros: i64)
         edge_visits,
         reward_sum_micros,
         500_000,
-        false,
+        0,
+        0,
         false,
     )
     .expect("puct stats");
@@ -872,6 +873,26 @@ fn test_puct_request_with_two_candidates() -> (
     BranchEdgeId,
     PlanningScanPosition,
 ) {
+    let stats_a = PuctEdgeStatistics::new(10, 2, 800_000, 500_000, 0, 0, false).expect("stats a");
+    let stats_b = PuctEdgeStatistics::new(10, 2, 100_000, 500_000, 0, 0, false).expect("stats b");
+    test_puct_request_with_two_candidates_custom(
+        FairnessPolicy::new(1, 1).expect("fairness"),
+        stats_a,
+        stats_b,
+    )
+}
+
+fn test_puct_request_with_two_candidates_custom(
+    fairness: FairnessPolicy,
+    stats_a: PuctEdgeStatistics,
+    stats_b: PuctEdgeStatistics,
+) -> (
+    PlannerRequest,
+    BranchEdgeId,
+    PlanningScanPosition,
+    BranchEdgeId,
+    PlanningScanPosition,
+) {
     let basis = CanonicalPuctPlanner::basis().expect("puct planner basis");
     let (engine, artifact, state) = basis.into_parts();
     let engine_id = engine.id().expect("engine id");
@@ -913,7 +934,7 @@ fn test_puct_request_with_two_candidates() -> (
             BTreeMap::new(),
             BTreeMap::new(),
             BTreeSet::new(),
-            FairnessPolicy::new(1, 1).expect("fairness"),
+            fairness,
             RetentionPolicy::new(false, 1, false, false),
             false,
         ),
@@ -1049,10 +1070,6 @@ fn test_puct_request_with_two_candidates() -> (
     let edge_a = Selection::campaign_edge_id(branch_point_a, domain_semantics, &value_a);
     let edge_b = Selection::campaign_edge_id(branch_point_b, domain_semantics, &value_b);
 
-    // Give candidate A a strictly higher base PUCT reward than candidate B.
-    let stats_a = PuctEdgeStatistics::new(10, 2, 800_000, 500_000, false, false).expect("stats a");
-    let stats_b = PuctEdgeStatistics::new(10, 2, 100_000, 500_000, false, false).expect("stats b");
-
     let guidance_a = PlannerCandidateGuidance::new(
         view_id,
         policy_id,
@@ -1063,8 +1080,8 @@ fn test_puct_request_with_two_candidates() -> (
         1,
         edge_a,
         stats_a,
-        0,
-        800_000,
+        stats_a.novelty_events(),
+        stats_a.reward_sum_micros(),
         BTreeMap::new(),
     )
     .expect("guidance a");
@@ -1078,8 +1095,8 @@ fn test_puct_request_with_two_candidates() -> (
         1,
         edge_b,
         stats_b,
-        0,
-        100_000,
+        stats_b.novelty_events(),
+        stats_b.reward_sum_micros(),
         BTreeMap::new(),
     )
     .expect("guidance b");
@@ -1535,5 +1552,64 @@ fn formal_guided_search_planner_basis_and_dedup_decisions_are_distinct_and_deter
     assert_eq!(
         hard_search.record_observation_guidance(&idle).1,
         SemanticDedupDecision::Prune
+    );
+}
+
+#[test]
+fn canonical_puct_planner_honors_fairness_breadth_first_and_novelty_reserve() {
+    // Candidate A: heavily visited (5 visits), huge reward (10_000_000), non-novel.
+    // Candidate B: lightly visited (1 visit), lower reward (100_000), 1 novel event.
+    let stats_a = PuctEdgeStatistics::new(10, 5, 10_000_000, 500_000, 0, 0, false).expect("a");
+    let stats_b = PuctEdgeStatistics::new(10, 1, 100_000, 500_000, 1, 0, false).expect("b");
+
+    // 1. Baseline FairnessPolicy(0, 0): higher PUCT score (A) wins.
+    let (req_base, _, pos_a, _, pos_b) = test_puct_request_with_two_candidates_custom(
+        FairnessPolicy::new(0, 0).expect("fairness"),
+        stats_a,
+        stats_b,
+    );
+    let baseline = CanonicalPuctPlanner.plan(&req_base).expect("plan");
+    let PlannerProposalDisposition::Issue { selected, .. } = baseline.proposal().disposition()
+    else {
+        panic!("expected Issue");
+    };
+    assert_eq!(*selected, pos_a);
+
+    // 2. Breadth-first fairness (100%): least-visited candidate (B) wins.
+    let (req_bf, _, _, _, _) = test_puct_request_with_two_candidates_custom(
+        FairnessPolicy::new(100, 0).expect("fairness"),
+        stats_a,
+        stats_b,
+    );
+    let bf = CanonicalPuctPlanner.plan(&req_bf).expect("plan");
+    let PlannerProposalDisposition::Issue { selected, .. } = bf.proposal().disposition() else {
+        panic!("expected Issue");
+    };
+    assert_eq!(*selected, pos_b);
+    assert_eq!(
+        bf.proposal()
+            .explanation()
+            .terms_micros()
+            .get("fairness-breadth-first-active"),
+        Some(&1)
+    );
+
+    // 3. Novelty reserve (0% breadth-first, novelty_reserve = 3): under-visited novel edge (B) wins.
+    let (req_nr, _, _, _, _) = test_puct_request_with_two_candidates_custom(
+        FairnessPolicy::new(0, 3).expect("fairness"),
+        stats_a,
+        stats_b,
+    );
+    let nr = CanonicalPuctPlanner.plan(&req_nr).expect("plan");
+    let PlannerProposalDisposition::Issue { selected, .. } = nr.proposal().disposition() else {
+        panic!("expected Issue");
+    };
+    assert_eq!(*selected, pos_b);
+    assert_eq!(
+        nr.proposal()
+            .explanation()
+            .terms_micros()
+            .get("fairness-novelty-reserve-active"),
+        Some(&1)
     );
 }

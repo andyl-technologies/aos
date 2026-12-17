@@ -86,6 +86,17 @@ impl CampaignRepository {
             &policy,
             std::iter::once((branch_point, &evidence)),
         )?;
+        let proximity_weight_micros = policy
+            .guidance()
+            .get(crate::GUIDANCE_SIGNAL_ASSERTION_PROXIMITY)
+            .map_or(0, |weight| weight.weight_micros());
+        let proximity_scores_micros = if proximity_weight_micros == 0 {
+            BTreeMap::new()
+        } else {
+            self.project_branch_proximity_scores(std::iter::once((branch_point, &evidence)))?
+                .remove(&branch_point)
+                .unwrap_or_default()
+        };
         crate::BranchPuctProjection::new_with_evidence(
             loaded.snapshot.active_policy(),
             *puct,
@@ -99,6 +110,8 @@ impl CampaignRepository {
                 objective_reward_micros: objective_rewards
                     .remove(&branch_point)
                     .unwrap_or_default(),
+                proximity_weight_micros,
+                proximity_scores_micros,
             },
         )
         .map_err(Into::into)
@@ -142,6 +155,19 @@ impl CampaignRepository {
                 .iter()
                 .map(|(branch_point, evidence)| (*branch_point, evidence)),
         )?;
+        let proximity_weight_micros = policy
+            .guidance()
+            .get(crate::GUIDANCE_SIGNAL_ASSERTION_PROXIMITY)
+            .map_or(0, |weight| weight.weight_micros());
+        let mut proximity_scores = if proximity_weight_micros == 0 {
+            BTreeMap::new()
+        } else {
+            self.project_branch_proximity_scores(
+                evidence
+                    .iter()
+                    .map(|(branch_point, evidence)| (*branch_point, evidence)),
+            )?
+        };
         evidence
             .into_iter()
             .map(|(branch_point, evidence)| {
@@ -157,6 +183,10 @@ impl CampaignRepository {
                         finding_weights: finding_weights.clone(),
                         finding_events: finding_events.remove(&branch_point).unwrap_or_default(),
                         objective_reward_micros: objective_rewards
+                            .remove(&branch_point)
+                            .unwrap_or_default(),
+                        proximity_weight_micros,
+                        proximity_scores_micros: proximity_scores
                             .remove(&branch_point)
                             .unwrap_or_default(),
                     },
@@ -220,7 +250,7 @@ impl CampaignRepository {
             };
             projection.candidate_evidence_with_prior_basis(edge, basis)?
         };
-        crate::PlannerCandidateGuidance::new(
+        crate::PlannerCandidateGuidance::new_with_proximity(
             loaded.snapshot.planning_view().id()?,
             loaded.snapshot.active_policy(),
             crate::PlanningScanPosition::new(offer.branch_point(), offer.request()),
@@ -232,6 +262,7 @@ impl CampaignRepository {
             evidence.statistics,
             evidence.novelty_events,
             evidence.objective_reward_micros,
+            evidence.proximity_score_micros,
             evidence.finding_events,
         )
         .map_err(Into::into)
@@ -390,6 +421,7 @@ impl CampaignRepository {
                     observation: credit.observation(),
                     edge,
                     coverage: observation.coverage(),
+                    properties: observation.properties(),
                 });
                 eligible_visits = eligible_visits
                     .checked_add(1)

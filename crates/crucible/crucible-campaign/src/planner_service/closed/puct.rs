@@ -371,6 +371,10 @@ fn puct_explanation(
             terms.insert(name.to_owned(), guidance_i64(value)?);
         }
         terms.insert(
+            "selected-rarity-mass".to_owned(),
+            guidance_i64(statistics.rarity_mass())?,
+        );
+        terms.insert(
             "selected-reward-sum-micros".to_owned(),
             statistics.reward_sum_micros(),
         );
@@ -387,12 +391,45 @@ fn puct_explanation(
             guidance_i64(score.novelty_bonus_micros())?,
         );
         terms.insert(
+            "selected-rarity-micros".to_owned(),
+            guidance_i64(score.rarity_bonus_micros())?,
+        );
+        terms.insert(
             "selected-fairness-micros".to_owned(),
             guidance_i64(score.fairness_bonus_micros())?,
         );
         terms.insert("selected-total-micros".to_owned(), score.total_micros());
+        if breadth_first_fairness_active(policy.fairness(), view) {
+            terms.insert("fairness-breadth-first-active".to_owned(), 1);
+        }
+        if candidate_in_novelty_reserve(policy.fairness(), &selected.guidance) {
+            terms.insert("fairness-novelty-reserve-active".to_owned(), 1);
+        }
     }
     GuidanceEvidence::new(terms)
+}
+
+fn breadth_first_fairness_active(fairness: crate::FairnessPolicy, view: CampaignViewId) -> bool {
+    let percent = fairness.breadth_first_percent();
+    if percent == 0 {
+        return false;
+    }
+    if percent >= 100 {
+        return true;
+    }
+    let bytes = view.content_id().digest();
+    let slot = u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ]) % 100;
+    slot < u64::from(percent)
+}
+
+const fn candidate_in_novelty_reserve(
+    fairness: crate::FairnessPolicy,
+    guidance: &crate::PlannerCandidateGuidance,
+) -> bool {
+    let reserve = fairness.novelty_reserve();
+    reserve > 0 && guidance.novelty_events() > 0 && guidance.statistics().edge_visits() < reserve
 }
 
 fn guidance_i64(value: u64) -> Result<i64, CampaignCodecError> {
@@ -470,14 +507,30 @@ impl PuctCarriedCandidate {
     ) -> Result<Ordering, CampaignCodecError> {
         let score = self.guidance.score_for_policy(policy, view)?;
         let other_score = other.guidance.score_for_policy(policy, view)?;
-        Ok(compare_puct_selection_basis(
-            score,
-            self.guidance.edge(),
-            self.guidance.position(),
-            other_score,
-            other.guidance.edge(),
-            other.guidance.position(),
-        ))
+        let fairness = policy.fairness();
+        let breadth_first_order = if breadth_first_fairness_active(fairness, view) {
+            other
+                .guidance
+                .statistics()
+                .edge_visits()
+                .cmp(&self.guidance.statistics().edge_visits())
+        } else {
+            Ordering::Equal
+        };
+        let novelty_reserve_order = candidate_in_novelty_reserve(fairness, &self.guidance)
+            .cmp(&candidate_in_novelty_reserve(fairness, &other.guidance));
+        Ok(breadth_first_order
+            .then_with(|| novelty_reserve_order)
+            .then_with(|| {
+                compare_puct_selection_basis(
+                    score,
+                    self.guidance.edge(),
+                    self.guidance.position(),
+                    other_score,
+                    other.guidance.edge(),
+                    other.guidance.position(),
+                )
+            }))
     }
 
     fn to_proposal(
@@ -911,6 +964,43 @@ impl PurePlannerEngine for FormalGuidedPuctPlanner {
                 PuctCarriedCandidate { guidance },
             );
             guided_candidates.push(guided);
+        }
+
+        let fairness = request.policy().fairness();
+        if breadth_first_fairness_active(fairness, view)
+            && let Some(min_visits) = guided_candidates
+                .iter()
+                .filter_map(|candidate| {
+                    candidates_by_label
+                        .get(&candidate.branch_label)
+                        .map(|carried| carried.guidance.statistics().edge_visits())
+                })
+                .min()
+        {
+            guided_candidates.retain(|candidate| {
+                candidates_by_label
+                    .get(&candidate.branch_label)
+                    .is_some_and(|carried| {
+                        carried.guidance.statistics().edge_visits() == min_visits
+                    })
+            });
+        }
+        if fairness.novelty_reserve() > 0
+            && guided_candidates.iter().any(|candidate| {
+                candidates_by_label
+                    .get(&candidate.branch_label)
+                    .is_some_and(|carried| {
+                        candidate_in_novelty_reserve(fairness, &carried.guidance)
+                    })
+            })
+        {
+            guided_candidates.retain(|candidate| {
+                candidates_by_label
+                    .get(&candidate.branch_label)
+                    .is_some_and(|carried| {
+                        candidate_in_novelty_reserve(fairness, &carried.guidance)
+                    })
+            });
         }
 
         let report = self.ranker.rank(
