@@ -232,7 +232,7 @@ impl ReapiGrpcState {
 /// `listener` until `shutdown_rx` becomes `true`.
 ///
 /// Enforces `SO_PEERCRED` UID range filtering when `state.allowed_uid_range` is
-/// configured and bounds concurrent connections to [`MAX_CONCURRENT_CONNECTIONS`].
+/// configured and bounds concurrent connections to `MAX_CONCURRENT_CONNECTIONS`.
 ///
 /// # Errors
 /// Returns an I/O error if accepting from `listener` fails fatally.

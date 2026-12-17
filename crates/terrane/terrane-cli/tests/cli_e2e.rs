@@ -1234,7 +1234,9 @@ async fn spawn_mock_gateway() -> Result<(String, Arc<MockGatewayState>), Box<dyn
                             let _ = stream.write_all(resp.as_bytes()).await;
                         }
                         "GET" => {
-                            st.get_pack_count.fetch_add(1, Ordering::Relaxed);
+                            if !pack_id.ends_with(".idx") {
+                                st.get_pack_count.fetch_add(1, Ordering::Relaxed);
+                            }
                             let found = st
                                 .packs
                                 .lock()
@@ -1506,6 +1508,1006 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
     assert_eq!(
         gw_state.get_pack_count.load(Ordering::Relaxed),
         fetches_after_cold
+    );
+
+    Ok(())
+}
+
+fn find_terrane_bin() -> Result<String, Box<dyn std::error::Error>> {
+    std::env::var("TERRANE_BIN")
+        .or_else(|_| {
+            option_env!("CARGO_BIN_EXE_terrane-cli")
+                .map(str::to_owned)
+                .ok_or(std::env::VarError::NotPresent)
+        })
+        .or_else(|_| {
+            option_env!("CARGO_BIN_EXE_terrane")
+                .map(str::to_owned)
+                .ok_or(std::env::VarError::NotPresent)
+        })
+        .map_err(|_| "TERRANE_BIN or CARGO_BIN_EXE_terrane-cli must be set".into())
+}
+
+#[test]
+fn cli_help_and_version_exit_zero() -> Result<(), Box<dyn std::error::Error>> {
+    let bin = find_terrane_bin()?;
+
+    for flag in ["--version", "-V"] {
+        let out = std::process::Command::new(&bin).arg(flag).output()?;
+        assert!(out.status.success(), "{flag} failed: {:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.starts_with("terrane "),
+            "unexpected version: {stdout}"
+        );
+    }
+
+    for flag in ["--help", "-h"] {
+        let out = std::process::Command::new(&bin).arg(flag).output()?;
+        assert!(out.status.success(), "{flag} failed: {:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage:"));
+        assert!(stdout.contains("commit <DIR>"));
+        assert!(stdout.contains("--store <URL>"));
+    }
+
+    let sub = std::process::Command::new(&bin)
+        .args(["gc", "--help"])
+        .output()?;
+    assert!(sub.status.success());
+    let sub_out = String::from_utf8_lossy(&sub.stdout);
+    assert!(sub_out.contains("terrane gc"));
+    assert!(sub_out.contains("--config <PATH>"));
+    assert!(sub_out.contains("--grace <NUMBER>"));
+
+    Ok(())
+}
+
+struct FullGatewayState {
+    store_bytes: Vec<u8>,
+    packs: Mutex<BTreeMap<String, Vec<u8>>>,
+    pack_digests: Mutex<Vec<Digest>>,
+    objects: Mutex<std::collections::BTreeSet<Digest>>,
+    wal_heads: Mutex<BTreeMap<String, (u64, Digest)>>,
+    catalog_refs: Mutex<BTreeMap<String, Vec<CatalogVariantRow>>>,
+    list_packs_count: AtomicUsize,
+    get_index_count: AtomicUsize,
+    ranged_get_count: AtomicUsize,
+    full_get_count: AtomicUsize,
+    has_count: AtomicUsize,
+    pending_polls_remaining: AtomicUsize,
+    put_pack_count: AtomicUsize,
+}
+
+async fn spawn_full_gateway(
+    initial_pending_polls: usize,
+) -> Result<(String, Arc<FullGatewayState>), Box<dyn std::error::Error>> {
+    use terrane_cbor::{CborValue, encode as cbor_encode};
+    use terrane_core::ident::hex_decode;
+    use terrane_pack::{encode_index, index_of};
+    use terrane_wire::body::{decode_has_request, encode_has_response};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let store_bytes = StoreRecord::new([0x88; 16]).encode()?;
+    let state = Arc::new(FullGatewayState {
+        store_bytes,
+        packs: Mutex::new(BTreeMap::new()),
+        pack_digests: Mutex::new(Vec::new()),
+        objects: Mutex::new(std::collections::BTreeSet::new()),
+        wal_heads: Mutex::new(BTreeMap::new()),
+        catalog_refs: Mutex::new(BTreeMap::new()),
+        list_packs_count: AtomicUsize::new(0),
+        get_index_count: AtomicUsize::new(0),
+        ranged_get_count: AtomicUsize::new(0),
+        full_get_count: AtomicUsize::new(0),
+        has_count: AtomicUsize::new(0),
+        pending_polls_remaining: AtomicUsize::new(initial_pending_polls),
+        put_pack_count: AtomicUsize::new(0),
+    });
+    let server_state = Arc::clone(&state);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&server_state);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end;
+                loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = pos + 4;
+                        break;
+                    }
+                }
+
+                let header_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let mut lines = header_text.lines();
+                let Some(req_line) = lines.next() else {
+                    return;
+                };
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let target = parts.next().unwrap_or("").to_owned();
+
+                let mut content_len = 0usize;
+                let mut range_hdr: Option<String> = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                        } else if k.eq_ignore_ascii_case("range") {
+                            range_hdr = Some(v.trim().to_owned());
+                        }
+                    }
+                }
+
+                while raw.len() < header_end + content_len {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let body = raw[header_end..raw.len().min(header_end + content_len)].to_vec();
+
+                let date_hdr = "Date: Thu, 01 Jan 2026 00:00:00 GMT";
+                if target == "/v1/store" && method == "GET" {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        st.store_bytes.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&st.store_bytes).await;
+                } else if target == "/v1/public/has" && method == "POST" {
+                    st.has_count.fetch_add(1, Ordering::Relaxed);
+                    let requested = decode_has_request(&body).unwrap_or_default();
+                    let still_pending = st
+                        .pending_polls_remaining
+                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                            if cur > 0 { Some(cur - 1) } else { None }
+                        })
+                        .is_ok();
+                    let bits: Vec<bool> = if still_pending {
+                        vec![false; requested.len()]
+                    } else {
+                        let objs = st.objects.lock().ok();
+                        requested
+                            .iter()
+                            .map(|raw_id| {
+                                Digest::try_from(raw_id.as_slice()).ok().is_some_and(|d| {
+                                    objs.as_ref().is_some_and(|set| set.contains(&d))
+                                })
+                            })
+                            .collect()
+                    };
+                    let resp_body = encode_has_response(&bits).unwrap_or_default();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&resp_body).await;
+                } else if target == "/v1/public/packs" && method == "GET" {
+                    st.list_packs_count.fetch_add(1, Ordering::Relaxed);
+                    let items: Vec<CborValue> = st
+                        .pack_digests
+                        .lock()
+                        .ok()
+                        .map(|list| {
+                            list.iter()
+                                .map(|d| CborValue::Bytes(d.as_bytes().to_vec()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let payload = cbor_encode(&CborValue::Array(items)).unwrap_or_default();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&payload).await;
+                } else if let Some(pack_id) = target.strip_prefix("/v1/public/packs/") {
+                    match method.as_str() {
+                        "PUT" => {
+                            let idx = st.put_pack_count.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(parsed_idx) = index_of(&body)
+                                && let Ok(mut objs) = st.objects.lock()
+                            {
+                                for row in &parsed_idx.rows {
+                                    objs.insert(row.id);
+                                }
+                            }
+                            if let Ok(mut map) = st.packs.lock() {
+                                map.insert(pack_id.to_owned(), body);
+                            }
+                            let hex_part = pack_id.strip_prefix("blake3:").unwrap_or(pack_id);
+                            if let Ok(raw_hex) = hex_decode(hex_part)
+                                && let Ok(digest) = Digest::try_from(raw_hex.as_slice())
+                                && let Ok(mut list) = st.pack_digests.lock()
+                                && !list.contains(&digest)
+                            {
+                                list.push(digest);
+                            }
+                            // Return 202 Accepted (Pending) on the first pack upload.
+                            let status = if idx == 0 && initial_pending_polls > 0 {
+                                "202 Accepted"
+                            } else {
+                                "201 Created"
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status}\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        "GET" => {
+                            if let Some(stem) = pack_id.strip_suffix(".idx") {
+                                st.get_index_count.fetch_add(1, Ordering::Relaxed);
+                                let found =
+                                    st.packs.lock().ok().and_then(|map| map.get(stem).cloned());
+                                if let Some(pack_bytes) = found
+                                    && let Ok(idx) = index_of(&pack_bytes)
+                                    && let Ok(idx_bytes) = encode_index(&idx)
+                                {
+                                    let head = format!(
+                                        "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        idx_bytes.len()
+                                    );
+                                    let _ = stream.write_all(head.as_bytes()).await;
+                                    let _ = stream.write_all(&idx_bytes).await;
+                                } else {
+                                    let resp = format!(
+                                        "HTTP/1.1 404 Not Found\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                }
+                            } else {
+                                let found = st
+                                    .packs
+                                    .lock()
+                                    .ok()
+                                    .and_then(|map| map.get(pack_id).cloned());
+                                if let Some(bytes) = found {
+                                    if let Some(rh) = range_hdr.as_deref()
+                                        && let Some(spec) = rh.strip_prefix("bytes=")
+                                        && let Some((s, e)) = spec.split_once('-')
+                                        && let (Ok(start), Ok(end)) =
+                                            (s.parse::<usize>(), e.parse::<usize>())
+                                        && end < bytes.len()
+                                        && start <= end
+                                    {
+                                        st.ranged_get_count.fetch_add(1, Ordering::Relaxed);
+                                        let slice = &bytes[start..=end];
+                                        let head = format!(
+                                            "HTTP/1.1 206 Partial Content\r\n{date_hdr}\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                            bytes.len(),
+                                            slice.len()
+                                        );
+                                        let _ = stream.write_all(head.as_bytes()).await;
+                                        let _ = stream.write_all(slice).await;
+                                    } else {
+                                        st.full_get_count.fetch_add(1, Ordering::Relaxed);
+                                        let head = format!(
+                                            "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                            bytes.len()
+                                        );
+                                        let _ = stream.write_all(head.as_bytes()).await;
+                                        let _ = stream.write_all(&bytes).await;
+                                    }
+                                } else {
+                                    let resp = format!(
+                                        "HTTP/1.1 404 Not Found\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes()).await;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if let Some(writer) = target.strip_prefix("/v1/public/wal/") {
+                    match method.as_str() {
+                        "GET" => {
+                            let (next_seq, prev_hash) = st
+                                .wal_heads
+                                .lock()
+                                .ok()
+                                .and_then(|map| map.get(writer).copied())
+                                .unwrap_or((1, GENESIS_HASH));
+                            let payload = encode_wal_head(next_seq, prev_hash).unwrap_or_default();
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.write_all(&payload).await;
+                        }
+                        "POST" => {
+                            if let Ok(seg) = WalSegment::decode(&body)
+                                && let Ok(sh) = segment_hash(&seg)
+                            {
+                                if let Ok(mut wh) = st.wal_heads.lock() {
+                                    wh.insert(writer.to_owned(), (seg.header.seq + 1, sh));
+                                }
+                                if let Ok(mut cat) = st.catalog_refs.lock() {
+                                    for e in &seg.entries {
+                                        let key_str = String::from_utf8_lossy(&e.key).into_owned();
+                                        cat.entry(key_str).or_default().push(CatalogVariantRow {
+                                            variant_id: sh,
+                                            content_id: e.content_id,
+                                            kind: e.kind,
+                                            attested_at: e.attested_at,
+                                            metadata: e.metadata.clone(),
+                                            labels: Vec::new(),
+                                        });
+                                    }
+                                }
+                            }
+                            let resp = format!(
+                                "HTTP/1.1 201 Created\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        }
+                        _ => {}
+                    }
+                } else if let Some(rest) = target.strip_prefix("/v1/public/catalog/refs/") {
+                    let key_encoded = rest.split('?').next().unwrap_or(rest);
+                    let key_decoded = key_encoded.replace("%2F", "/").replace("%2f", "/");
+                    let found = st
+                        .catalog_refs
+                        .lock()
+                        .ok()
+                        .and_then(|map| map.get(&key_decoded).cloned());
+                    if let Some(rows) = found {
+                        let bytes = encode_catalog_variants(&rows).unwrap_or_default();
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&bytes).await;
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 404 Not Found\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    Ok((format!("http://{addr}"), state))
+}
+
+#[tokio::test]
+async fn gateway_dynamic_discovery_ranged_reads_has_dedup_and_pending_poll()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    // First pack upload returns 202 Pending and becomes resolvable after 1 poll.
+    let (gw_url, gw_state) = spawn_full_gateway(1).await?;
+
+    let issuer_path = tmp.path().join("issuer.key");
+    write_key_file(&issuer_path, &[0x66u8; 32])?;
+    let token_path = tmp.path().join("gw.tok");
+    let _ = run_cli_json(&[
+        "token",
+        "issue",
+        "--subject",
+        "gw-ranged",
+        "--grant",
+        "heads/*=read,commit",
+        "--expires",
+        "4000000000",
+        "--key",
+        &issuer_path.display().to_string(),
+        "--output",
+        &token_path.display().to_string(),
+        "--json",
+    ])
+    .await?;
+    let tok_arg = token_path.display().to_string();
+
+    let writer_cache = GatewayPackCache::new(tmp.path().join("writer-cache"), Vec::new());
+
+    // Commit v1 with compressible payload (exercises Zstd + 202 Pending -> /has poll).
+    let dir_v1 = tmp.path().join("v1");
+    let repeated = b"terrane-compressible-line-0123456789\n".repeat(40);
+    write_file(&dir_v1.join("big.txt"), &repeated)?;
+    write_file(&dir_v1.join("shared.txt"), b"unchanged-content\n")?;
+    let inv_c1 = build_gateway_invocation(
+        &["commit"],
+        &[&dir_v1.display().to_string()],
+        &[
+            ("store", Some(&gw_url)),
+            ("ref", Some("heads/main")),
+            ("token", Some(&tok_arg)),
+            ("message", Some("v1")),
+            ("json", None),
+        ],
+    )?;
+    let _ = execute_with_pack_cache(&inv_c1, &writer_cache)
+        .await
+        .map_err(|e| e.message)?;
+
+    // Commit v2 reusing the exact same files -> `Has` dedup skips all data chunks!
+    let puts_after_v1 = gw_state.put_pack_count.load(Ordering::Relaxed);
+    let inv_c2 = build_gateway_invocation(
+        &["commit"],
+        &[&dir_v1.display().to_string()],
+        &[
+            ("store", Some(&gw_url)),
+            ("ref", Some("heads/main")),
+            ("token", Some(&tok_arg)),
+            ("message", Some("v2 same tree")),
+            ("json", None),
+        ],
+    )?;
+    let _ = execute_with_pack_cache(&inv_c2, &writer_cache)
+        .await
+        .map_err(|e| e.message)?;
+    // Only 1 metadata pack (new commit object) was uploaded — zero redundant data packs!
+    assert_eq!(
+        gw_state.put_pack_count.load(Ordering::Relaxed) - puts_after_v1,
+        1
+    );
+    assert!(gw_state.has_count.load(Ordering::Relaxed) >= 3);
+
+    // Brand-new cold client with ZERO `TERRANE_GATEWAY_PACK_IDS` discovers
+    // packs dynamically via `GET /v1/public/packs`, reads `.idx` + ranged 206
+    // frames, and NEVER performs a full-pack GET!
+    let cold_cache = GatewayPackCache::new(tmp.path().join("fresh-cold-cache"), Vec::new());
+    let out_dir = tmp.path().join("cold-checkout");
+    let inv_checkout = build_gateway_invocation(
+        &["checkout"],
+        &["heads/main", &out_dir.display().to_string()],
+        &[
+            ("store", Some(&gw_url)),
+            ("token", Some(&tok_arg)),
+            ("json", None),
+        ],
+    )?;
+    let _ = execute_with_pack_cache(&inv_checkout, &cold_cache)
+        .await
+        .map_err(|e| e.message)?;
+    assert_eq!(fs::read(out_dir.join("big.txt"))?, repeated);
+    assert_eq!(
+        fs::read(out_dir.join("shared.txt"))?,
+        b"unchanged-content\n"
+    );
+    assert!(gw_state.list_packs_count.load(Ordering::Relaxed) >= 1);
+    assert!(gw_state.get_index_count.load(Ordering::Relaxed) >= 1);
+    assert!(gw_state.ranged_get_count.load(Ordering::Relaxed) >= 1);
+    assert_eq!(
+        gw_state.full_get_count.load(Ordering::Relaxed),
+        0,
+        "ranged gateway client must not fall back to full-pack GET when .idx + 206 Range work"
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn sync_and_promote_enforce_tag_immutability_fast_forward_recalls_and_closure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let src_dir = tmp.path().join("src-store");
+    let dst_dir = tmp.path().join("dst-store");
+    let src_url = format!("file://{}", src_dir.display());
+    let dst_url = format!("file://{}", dst_dir.display());
+
+    let _ = run_cli_json(&["init", "--store", &src_url, "--json"]).await?;
+    let _ = run_cli_json(&["init", "--store", &dst_url, "--json"]).await?;
+
+    let issuer_path = tmp.path().join("issuer.key");
+    write_key_file(&issuer_path, &[0x91u8; 32])?;
+    let tok_a_path = tmp.path().join("tok-a.cbor");
+    let tok_a_json = run_cli_json(&[
+        "token",
+        "issue",
+        "--subject",
+        "writer-a",
+        "--grant",
+        "heads/*=read,commit,fork,admin",
+        "--grant",
+        "tags/*=read,commit,tag",
+        "--expires",
+        "4000000000",
+        "--key",
+        &issuer_path.display().to_string(),
+        "--output",
+        &tok_a_path.display().to_string(),
+        "--json",
+    ])
+    .await?;
+    let tok_a_id = tok_a_json["id"]
+        .as_str()
+        .ok_or("missing tok_a id")?
+        .to_owned();
+    let tok_a = tok_a_path.display().to_string();
+
+    // Commit v1 on heads/main and an unrelated secret commit on heads/secret in src.
+    let w1 = tmp.path().join("w1");
+    write_file(&w1.join("pub.txt"), b"public-v1\n")?;
+    let c1 = run_cli_json(&[
+        "commit",
+        &w1.display().to_string(),
+        "--store",
+        &src_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_a,
+        "--json",
+    ])
+    .await?;
+    let c1_id = c1["commit"].as_str().ok_or("missing c1")?.to_owned();
+
+    let w_secret = tmp.path().join("w-secret");
+    write_file(&w_secret.join("secret.txt"), b"top-secret-unrelated-blob\n")?;
+    let c_secret = run_cli_json(&[
+        "commit",
+        &w_secret.display().to_string(),
+        "--store",
+        &src_url,
+        "--ref",
+        "heads/secret",
+        "--token",
+        &tok_a,
+        "--json",
+    ])
+    .await?;
+    let c_secret_id = c_secret["commit"]
+        .as_str()
+        .ok_or("missing secret")?
+        .to_owned();
+
+    // Push ONLY heads/main -> dst. Verify closure scoping: c_secret must NOT exist on dst!
+    let _ = run_cli_json(&[
+        "push",
+        &dst_url,
+        "heads/main",
+        "--store",
+        &src_url,
+        "--token",
+        &tok_a,
+        "--json",
+    ])
+    .await?;
+    let secret_on_dst = run_cli_json(&[
+        "checkout",
+        &c_secret_id,
+        &tmp.path().join("no-secret").display().to_string(),
+        "--store",
+        &dst_url,
+        "--json",
+    ])
+    .await;
+    assert!(
+        secret_on_dst.is_err(),
+        "closure-scoped push of heads/main must not leak unrelated heads/secret commit"
+    );
+
+    // 1. Tag immutability on push: tag v1 -> c1 on dst, tag v1 -> c_secret on src, push tags/v1 -> Conflict!
+    let _ = run_cli_json(&[
+        "tag", "v1", &c1_id, "--store", &dst_url, "--token", &tok_a, "--json",
+    ])
+    .await?;
+    let _ = run_cli_json(&[
+        "tag",
+        "v1",
+        &c_secret_id,
+        "--store",
+        &src_url,
+        "--token",
+        &tok_a,
+        "--json",
+    ])
+    .await?;
+    let tag_push_inv = parse(&[
+        "push".to_owned(),
+        dst_url.clone(),
+        "tags/v1".to_owned(),
+        "--store".to_owned(),
+        src_url.clone(),
+        "--token".to_owned(),
+        tok_a.clone(),
+    ])
+    .map_err(|e| format!("{e:?}"))?;
+    let tag_err = execute(&tag_push_inv)
+        .await
+        .err()
+        .ok_or("expected Conflict pushing conflicting tag")?;
+    assert_eq!(tag_err.failure, Failure::Conflict);
+
+    // 2. Non-fast-forward branch push -> Conflict!
+    let w_div = tmp.path().join("w-div");
+    write_file(&w_div.join("div.txt"), b"diverged-on-dst\n")?;
+    let _ = run_cli_json(&[
+        "commit",
+        &w_div.display().to_string(),
+        "--store",
+        &dst_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_a,
+        "--json",
+    ])
+    .await?;
+    let w_src2 = tmp.path().join("w-src2");
+    write_file(&w_src2.join("src2.txt"), b"diverged-on-src\n")?;
+    let _ = run_cli_json(&[
+        "commit",
+        &w_src2.display().to_string(),
+        "--store",
+        &src_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_a,
+        "--json",
+    ])
+    .await?;
+    let ff_push_inv = parse(&[
+        "push".to_owned(),
+        dst_url.clone(),
+        "heads/main".to_owned(),
+        "--store".to_owned(),
+        src_url.clone(),
+        "--token".to_owned(),
+        tok_a.clone(),
+    ])
+    .map_err(|e| format!("{e:?}"))?;
+    let ff_err = execute(&ff_push_inv)
+        .await
+        .err()
+        .ok_or("expected Conflict on non-fast-forward push")?;
+    assert_eq!(ff_err.failure, Failure::Conflict);
+
+    // 3. Promote parent ancestry check: promote unrelated private commit onto
+    //    existing public heads/main -> Conflict!
+    let _ = run_cli_json(&[
+        "commit",
+        &w_secret.display().to_string(),
+        "--store",
+        &src_url,
+        "--domain",
+        "team-z",
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_a,
+        "--json",
+    ])
+    .await?;
+    let promote_div_inv = parse(&[
+        "promote".to_owned(),
+        "heads/main".to_owned(),
+        "--domain".to_owned(),
+        "team-z".to_owned(),
+        "--into".to_owned(),
+        "public".to_owned(),
+        "--target".to_owned(),
+        "heads/main".to_owned(),
+        "--store".to_owned(),
+        src_url.clone(),
+        "--token".to_owned(),
+        tok_a.clone(),
+    ])
+    .map_err(|e| format!("{e:?}"))?;
+    let promote_div_err = execute(&promote_div_inv)
+        .await
+        .err()
+        .ok_or("expected Conflict on non-fast-forward promote")?;
+    assert_eq!(promote_div_err.failure, Failure::Conflict);
+
+    // 4. TokenId recall enforcement on BOTH push and promote -> Refused!
+    // Create a second non-recalled writer token `tok_b` that builds a child
+    // commit on top of `heads/secret` (authored by `tok_a`), then recall
+    // `tok_a`: the ref binding itself is by `tok_b`, so closure-level TokenId
+    // recall checking MUST reject both `push heads/secret` and `promote <cid>`!
+    let tok_b_path = tmp.path().join("tok-b.cbor");
+    let _ = run_cli_json(&[
+        "token",
+        "issue",
+        "--subject",
+        "writer-b",
+        "--grant",
+        "heads/*=read,commit,fork,admin",
+        "--expires",
+        "4000000000",
+        "--key",
+        &issuer_path.display().to_string(),
+        "--output",
+        &tok_b_path.display().to_string(),
+        "--json",
+    ])
+    .await?;
+    let tok_b = tok_b_path.display().to_string();
+
+    let w_secret_child = tmp.path().join("w-secret-child");
+    write_file(&w_secret_child.join("secret.txt"), b"child-of-tok-a\n")?;
+    let c_secret_child = run_cli_json(&[
+        "commit",
+        &w_secret_child.display().to_string(),
+        "--store",
+        &src_url,
+        "--ref",
+        "heads/secret",
+        "--token",
+        &tok_b,
+        "--json",
+    ])
+    .await?;
+    let c_secret_child_id = c_secret_child["commit"]
+        .as_str()
+        .ok_or("missing child commit")?
+        .to_owned();
+
+    let _ = run_cli_json(&[
+        "recall",
+        "token",
+        &tok_a_id,
+        "--root-token",
+        &tok_a,
+        "--global",
+        "--store",
+        &src_url,
+        "--json",
+    ])
+    .await?;
+    let push_recalled_inv = parse(&[
+        "push".to_owned(),
+        dst_url.clone(),
+        "heads/secret".to_owned(),
+        "--store".to_owned(),
+        src_url.clone(),
+        "--token".to_owned(),
+        tok_b.clone(),
+    ])
+    .map_err(|e| format!("{e:?}"))?;
+    let push_recalled_err = execute(&push_recalled_inv)
+        .await
+        .err()
+        .ok_or("expected Refused pushing commit closure containing recalled token")?;
+    assert_eq!(push_recalled_err.failure, Failure::Refused);
+
+    let promote_recalled_inv = parse(&[
+        "promote".to_owned(),
+        c_secret_child_id,
+        "--domain".to_owned(),
+        "public".to_owned(),
+        "--into".to_owned(),
+        "team-z".to_owned(),
+        "--target".to_owned(),
+        "heads/fresh-target".to_owned(),
+        "--store".to_owned(),
+        src_url.clone(),
+        "--token".to_owned(),
+        tok_b,
+    ])
+    .map_err(|e| format!("{e:?}"))?;
+    let promote_recalled_err = execute(&promote_recalled_inv)
+        .await
+        .err()
+        .ok_or("expected Refused promoting commit closure containing recalled token")?;
+    assert_eq!(promote_recalled_err.failure, Failure::Refused);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn gc_accepts_config_file_and_timing_overrides() -> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let store_dir = tmp.path().join("store");
+    let store_url = format!("file://{}", store_dir.display());
+    let _ = run_cli_json(&["init", "--store", &store_url, "--json"]).await?;
+
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+issuers = ["79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"]
+
+[[tiers]]
+kind = "directory"
+location = "{store_url}"
+home = true
+
+[timing]
+writerTtl = 120
+readerTtl = 120
+listLag = 60
+grace = 600
+variantTtl = 86400
+
+[gc]
+holder = "cli-gc-test"
+leaseTerm = 180
+leaseMargin = 20
+sweepSeconds = 60
+"#
+        ),
+    )?;
+
+    // Run `gc` deriving --store, issuer keys, and timing from --config + CLI override.
+    let gc_ok = run_cli_json(&[
+        "gc",
+        "--config",
+        &cfg_path.display().to_string(),
+        "--grace",
+        "900",
+        "--dry-run",
+        "--json",
+    ])
+    .await?;
+    assert_eq!(gc_ok["dryRun"], Value::Bool(true));
+
+    // Invalid timing override (grace <= writer_ttl + 2 * list_lag) fails closed with Usage!
+    let bad_inv = parse(&[
+        "gc".to_owned(),
+        "--store".to_owned(),
+        store_url,
+        "--writer-ttl".to_owned(),
+        "5000".to_owned(),
+        "--grace".to_owned(),
+        "100".to_owned(),
+        "--dry-run".to_owned(),
+    ])
+    .map_err(|e| format!("{e:?}"))?;
+    let bad_err = execute(&bad_inv)
+        .await
+        .err()
+        .ok_or("expected Usage error for invalid gc timing")?;
+    assert_eq!(bad_err.failure, Failure::Usage);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_mode_enforces_snapshot_signature_verification()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = TempDir::new()?;
+    let store_dir = tmp.path().join("store");
+    let store_url = format!("file://{}", store_dir.display());
+    let _ = run_cli_json(&["init", "--store", &store_url, "--json"]).await?;
+
+    let issuer_seed = [0xA1u8; 32];
+    let issuer_path = tmp.path().join("issuer.key");
+    write_key_file(&issuer_path, &issuer_seed)?;
+    let token_path = tmp.path().join("tok.cbor");
+    let _ = run_cli_json(&[
+        "token",
+        "issue",
+        "--subject",
+        "alice",
+        "--grant",
+        "heads/*=read,commit",
+        "--grant",
+        "wal/alice=commit",
+        "--claim",
+        "writer_id=alice",
+        "--expires",
+        "4000000000",
+        "--key",
+        &issuer_path.display().to_string(),
+        "--output",
+        &token_path.display().to_string(),
+        "--json",
+    ])
+    .await?;
+    let tok_arg = token_path.display().to_string();
+
+    let work = tmp.path().join("work");
+    write_file(&work.join("f.txt"), b"verified-content\n")?;
+    let c1 = run_cli_json(&[
+        "commit",
+        &work.display().to_string(),
+        "--store",
+        &store_url,
+        "--ref",
+        "heads/main",
+        "--token",
+        &tok_arg,
+        "--json",
+    ])
+    .await?;
+    let c1_id = c1["commit"].as_str().ok_or("missing commit")?.to_owned();
+
+    let snap_seed = [0xB1u8; 32];
+    let ts_seed = [0xB2u8; 32];
+    let snap_path = tmp.path().join("snap.key");
+    let ts_path = tmp.path().join("ts.key");
+    write_key_file(&snap_path, &snap_seed)?;
+    write_key_file(&ts_path, &ts_seed)?;
+
+    let issuer_pub = hex_encode(
+        SigningKey::from_bytes(&issuer_seed)
+            .verifying_key()
+            .as_bytes(),
+    );
+    let snap_pub = hex_encode(
+        SigningKey::from_bytes(&snap_seed)
+            .verifying_key()
+            .as_bytes(),
+    );
+    let ts_pub = hex_encode(SigningKey::from_bytes(&ts_seed).verifying_key().as_bytes());
+    let wrong_snap_pub = hex_encode(
+        SigningKey::from_bytes(&[0xEEu8; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+
+    let bin = find_terrane_bin()?;
+    let compact_out = std::process::Command::new(&bin)
+        .args(["compact", "--store", &store_url, "--json"])
+        .env("TERRANE_SNAPSHOT_KEY_FILE", &snap_path)
+        .env("TERRANE_TS_KEY_FILE", &ts_path)
+        .env("TERRANE_ISSUER_KEYS", &issuer_pub)
+        .output()?;
+    assert!(
+        compact_out.status.success(),
+        "compact failed: {}",
+        String::from_utf8_lossy(&compact_out.stderr)
+    );
+
+    // Status with matching Snapshot/Timestamp/Issuer keys succeeds and resolves c1.
+    let ok_status = std::process::Command::new(&bin)
+        .args([
+            "status",
+            "--store",
+            &store_url,
+            "--ref",
+            "heads/main",
+            "--json",
+        ])
+        .env("TERRANE_SNAPSHOT_KEYS", &snap_pub)
+        .env("TERRANE_TS_KEYS", &ts_pub)
+        .env("TERRANE_ISSUER_KEYS", &issuer_pub)
+        .output()?;
+    assert!(
+        ok_status.status.success(),
+        "verified status failed: {}",
+        String::from_utf8_lossy(&ok_status.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&ok_status.stdout)?;
+    assert_eq!(parsed["target"], Value::String(c1_id));
+
+    // Status with an untrusted Snapshot key MUST fail closed (cannot accept unverified manifest).
+    let bad_status = std::process::Command::new(&bin)
+        .args([
+            "status",
+            "--store",
+            &store_url,
+            "--ref",
+            "heads/main",
+            "--json",
+        ])
+        .env("TERRANE_SNAPSHOT_KEYS", &wrong_snap_pub)
+        .env("TERRANE_TS_KEYS", &ts_pub)
+        .env("TERRANE_ISSUER_KEYS", &issuer_pub)
+        .output()?;
+    assert!(
+        !bad_status.status.success(),
+        "direct mode must fail closed when Snapshot signature fails verification against TERRANE_SNAPSHOT_KEYS"
     );
 
     Ok(())

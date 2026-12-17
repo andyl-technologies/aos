@@ -22,6 +22,7 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use aos_linux_seccomp::terrane_compact_profile;
 use clap::Parser;
+use serde_json::json;
 use terrane_catalog::NsRetention;
 use terrane_compact::{
     ActiveCompactLease, CompactError, Compactor, CompactorConfig, CompactorKeys,
@@ -151,6 +152,14 @@ struct Cli {
     /// Plan compaction without writing objects to the store.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
+
+    /// Apply an idle-TTL retention window (in seconds) across cache namespaces.
+    #[arg(long)]
+    age: Option<u64>,
+
+    /// Emit machine-readable JSON output for `--once` runs.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 fn install_seccomp_profile() -> Result<(), String> {
@@ -229,16 +238,65 @@ fn log_report(domain: &str, report: &terrane_compact::CompactReport) {
     );
 }
 
+fn render_report_json(
+    domain: &str,
+    dry_run: bool,
+    report: &terrane_compact::CompactReport,
+) -> serde_json::Value {
+    json!({
+        "dryRun": dry_run,
+        "domain": domain,
+        "leaseEpoch": report.lease_epoch,
+        "manifestSeq": report.manifest_seq,
+        "compacted": report.compacted,
+        "timestampRefreshed": report.timestamp_refreshed,
+        "walSegmentsFolded": report.wal_segments_folded,
+        "quarantinedWriters": report.quarantined_writers,
+        "recordsRetained": report.records_retained,
+        "variantsEvicted": report.variants_evicted,
+        "shardsUploaded": report.shards_uploaded,
+        "packDirShardsUploaded": report.pack_dir_shards_uploaded,
+        "activeRecalls": report.active_recalls,
+    })
+}
+
 async fn run_loop<B: ObjectStore>(
     compactors: Vec<Compactor<B>>,
     once: bool,
+    dry_run: bool,
+    json_output: bool,
     poll_seconds: u64,
 ) -> Result<(), CompactError> {
     if once {
+        let mut results = Vec::with_capacity(compactors.len());
         for compactor in &compactors {
             let dom_str = compactor.domain().render()?;
             let report = compactor.run_once().await?;
             log_report(&dom_str, &report);
+            results.push((dom_str, report));
+        }
+        if json_output {
+            if results.len() == 1 {
+                let (dom_str, report) = &results[0];
+                println!("{}", render_report_json(dom_str, dry_run, report));
+            } else {
+                let arr: Vec<serde_json::Value> = results
+                    .iter()
+                    .map(|(dom_str, report)| render_report_json(dom_str, dry_run, report))
+                    .collect();
+                println!("{}", serde_json::Value::Array(arr));
+            }
+        } else {
+            for (dom_str, report) in &results {
+                println!(
+                    "compact{} complete ({dom_str}): manifest_seq={} wal_folded={} records={} evicted={}",
+                    if dry_run { " (dry-run)" } else { "" },
+                    report.manifest_seq,
+                    report.wal_segments_folded,
+                    report.records_retained,
+                    report.variants_evicted
+                );
+            }
         }
         return Ok(());
     }
@@ -589,6 +647,22 @@ fn resolve_args(cli: &Cli) -> Result<ResolvedCompactorArgs, String> {
         }
     }
 
+    if let Some(age) = cli.age {
+        for domain in &domains {
+            let dom_map = retention_by_domain.entry(domain.clone()).or_default();
+            for ns in [
+                b"nix".as_slice(),
+                b"reapi-ac".as_slice(),
+                b"reapi-cas".as_slice(),
+                b"oci".as_slice(),
+                b"actions".as_slice(),
+            ] {
+                let entry = dom_map.entry(ns.to_vec()).or_default();
+                entry.idle_ttl = Some(entry.idle_ttl.map_or(age, |cur| cur.min(age)));
+            }
+        }
+    }
+
     Ok(ResolvedCompactorArgs {
         store_url,
         domains,
@@ -731,15 +805,23 @@ async fn execute(cli: Cli) -> Result<(), String> {
     }
 
     install_seccomp_profile()?;
-    run_loop(compactors, cli.once, resolved.poll_seconds)
-        .await
-        .map_err(|err| err.to_string())
+    run_loop(
+        compactors,
+        cli.once,
+        cli.dry_run,
+        cli.json,
+        resolved.poll_seconds,
+    )
+    .await
+    .map_err(|err| err.to_string())
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    init_tracing(tracing::Level::INFO);
     let cli = Cli::parse();
+    if !cli.once {
+        init_tracing(tracing::Level::INFO);
+    }
     match execute(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {

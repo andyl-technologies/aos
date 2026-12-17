@@ -25,5 +25,7 @@ pub use model::{
     read_through, read_wal, resolve_catalog, verified, write,
 };
 pub use stack::{
-    BlobTier, FsBlobTier, HomeStore, MemoryBlobTier, PackHomeStore, TieredReader, TieredWriter,
+    BlobTier, DEFAULT_FS_TIER_MAX_BLOB_BYTES, DEFAULT_FS_TIER_MAX_BYTES,
+    DEFAULT_MEMORY_TIER_MAX_BYTES, FsBlobTier, HomeStore, MemoryBlobTier, PackHomeStore,
+    TieredReader, TieredWriter,
 };
