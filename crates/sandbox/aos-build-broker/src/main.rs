@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use aos_build_broker::bench::run_benchmarks_async;
 use aos_build_broker::nix_wire::{
-    BuildExecutor, NixWorkerState, RejectingBuildExecutor, serve_nix_worker_socket,
+    BuildExecutor, DEFAULT_MAX_CONCURRENT_FETCHES, NixWorkerState, RejectingBuildExecutor,
+    serve_nix_worker_socket,
 };
 use aos_build_broker::reapi_exec::ClosureManifest;
 use aos_build_broker::sandbox_exec::{
@@ -210,6 +211,9 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
 
     let scope = load_scope_from_config(&cfg)?;
     let max_builds = usize::try_from(scope.max_active_builds.max(1)).unwrap_or(1);
+    let shared_build_semaphore = Arc::new(tokio::sync::Semaphore::new(max_builds));
+    let shared_fetch_semaphore =
+        Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONCURRENT_FETCHES));
     let shared_scope = Arc::new(tokio::sync::RwLock::new(scope));
 
     let publisher = Arc::new(HostBrokerStorePublisher::new(
@@ -293,6 +297,8 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
             cfg.base_image.clone(),
             executor,
         )
+        .with_build_semaphore(Arc::clone(&shared_build_semaphore))
+        .with_fetch_semaphore(Arc::clone(&shared_fetch_semaphore))
         .with_parent_network(
             aos_sandbox_core::net_proxy::offline_network(),
             cfg.network_policy_path.clone(),
@@ -332,18 +338,21 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
             Some(t) => Arc::new(aos_build_broker::reapi_grpc::SandboxDaemonActionRunner::new(t)),
             None => Arc::new(RejectingActionRunner),
         };
-        let mut reapi_state = aos_build_broker::reapi_grpc::ReapiGrpcState::new(
-            Arc::clone(&shared_scope),
-            cfg.base_image.clone(),
-            runner,
-            upstream,
-        )
-        .with_parent_network(
-            aos_sandbox_core::net_proxy::offline_network(),
-            cfg.network_policy_path.clone(),
-        )
-        .with_allowed_uid_range(cfg.allowed_uid_range)
-        .with_allow_guest_action_cache_write(cfg.allow_guest_action_cache_write);
+        let mut reapi_state =
+            aos_build_broker::reapi_grpc::ReapiGrpcState::with_shared_build_semaphore(
+                Arc::clone(&shared_scope),
+                cfg.base_image.clone(),
+                runner,
+                upstream,
+                Arc::clone(&shared_build_semaphore),
+            )
+            .with_fetch_semaphore(Arc::clone(&shared_fetch_semaphore))
+            .with_parent_network(
+                aos_sandbox_core::net_proxy::offline_network(),
+                cfg.network_policy_path.clone(),
+            )
+            .with_allowed_uid_range(cfg.allowed_uid_range)
+            .with_allow_guest_action_cache_write(cfg.allow_guest_action_cache_write);
         if let Some(fp) = &fetch_proxy {
             reapi_state = reapi_state.with_fetch_proxy(Arc::clone(fp));
         }

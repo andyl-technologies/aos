@@ -4,7 +4,7 @@
 //! the spec; every argument before the PID 1 store path starts with `--`.
 
 use crate::alloc::host_uid;
-use crate::confine::{DENIED_SYSCALLS, DROPPED_CAPS, FAMILIES};
+use crate::confine::{denied_syscalls_for, dropped_caps_for, families_for};
 use crate::layout::{Runtime, SLICE, netns, sandbox_slice_for_chain};
 use crate::spec::{InitMode, Spec};
 
@@ -106,9 +106,18 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
         format!("--private-users={uid_first}:65536"),
         "--private-users-ownership=off".to_string(),
         "--no-new-privileges=yes".to_string(),
-        format!("--drop-capability={}", DROPPED_CAPS.join(",")),
-        format!("--system-call-filter=~{}", DENIED_SYSCALLS.join(" ")),
-        format!("--restrict-address-families={}", FAMILIES.join(" ")),
+        format!(
+            "--drop-capability={}",
+            dropped_caps_for(spec.init_mode).join(",")
+        ),
+        format!(
+            "--system-call-filter=~{}",
+            denied_syscalls_for(spec.init_mode).join(" ")
+        ),
+        format!(
+            "--restrict-address-families={}",
+            families_for(spec.init_mode).join(" ")
+        ),
         "--quiet".to_string(),
         "--notify-ready=yes".to_string(),
         "--kill-signal=SIGRTMIN+3".to_string(),
@@ -284,5 +293,55 @@ mod tests {
             )),
             "aos-sandbox-p10-p12.slice"
         );
+    }
+
+    #[test]
+    fn ephemeral_unit_argv_applies_tightened_caps_seccomp_and_address_families() {
+        let mut spec = sample_spec(NestingSpec::default());
+        spec.init_mode = InitMode::Ephemeral;
+        let args = argv(&sample_host(7), &spec);
+
+        let cap_arg = args
+            .iter()
+            .find(|a| a.starts_with("--drop-capability="))
+            .expect("drop-capability flag");
+        for cap in [
+            "CAP_SYS_ADMIN",
+            "CAP_SYS_PTRACE",
+            "CAP_SYS_RESOURCE",
+            "CAP_SETFCAP",
+            "CAP_SYS_CHROOT",
+        ] {
+            assert!(cap_arg.contains(cap), "missing {cap} in {cap_arg}");
+        }
+
+        let sc_arg = args
+            .iter()
+            .find(|a| a.starts_with("--system-call-filter=~"))
+            .expect("system-call-filter flag");
+        for sc in [
+            "unshare",
+            "setns",
+            "bpf",
+            "perf_event_open",
+            "ptrace",
+            "mount",
+            "fsopen",
+            "fsmount",
+            "move_mount",
+            "open_tree",
+        ] {
+            assert!(sc_arg.contains(sc), "missing {sc} in {sc_arg}");
+        }
+
+        let fam_arg = args
+            .iter()
+            .find(|a| a.starts_with("--restrict-address-families="))
+            .expect("restrict-address-families flag");
+        assert_eq!(
+            fam_arg,
+            "--restrict-address-families=AF_UNIX AF_INET AF_INET6"
+        );
+        assert_eq!(args.last().map(String::as_str), Some("--ephemeral"));
     }
 }

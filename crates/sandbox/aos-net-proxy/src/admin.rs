@@ -39,6 +39,8 @@ struct RegisteredEntry {
     revoke_tx: watch::Sender<u64>,
 }
 
+type OnRemoveHook = Box<dyn Fn(u64) + Send + Sync>;
+
 /// Thread-safe registry mapping `sandbox_id` -> live [`SandboxProxyPolicy`]
 /// plus a revocation notifier for active `CONNECT` tunnels and plain HTTP
 /// requests.
@@ -46,6 +48,7 @@ struct RegisteredEntry {
 pub struct PolicyRegistry {
     entries: RwLock<BTreeMap<u64, RegisteredEntry>>,
     http: Option<Arc<dyn HttpClient>>,
+    on_remove_hooks: std::sync::Mutex<Vec<OnRemoveHook>>,
 }
 
 impl std::fmt::Debug for PolicyRegistry {
@@ -71,6 +74,16 @@ impl PolicyRegistry {
         Self {
             entries: RwLock::new(BTreeMap::new()),
             http: Some(http),
+            on_remove_hooks: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Registers a synchronous callback invoked with `sandbox_id` whenever
+    /// [`Self::remove`] deletes a sandbox entry (used by proxies to evict
+    /// per-sandbox semaphore maps without unbounded growth).
+    pub fn on_remove(&self, hook: impl Fn(u64) + Send + Sync + 'static) {
+        if let Ok(mut hooks) = self.on_remove_hooks.lock() {
+            hooks.push(Box::new(hook));
         }
     }
 
@@ -127,6 +140,11 @@ impl PolicyRegistry {
             }
         };
         self.evict_private_domains(&domains_to_evict).await;
+        if let Ok(hooks) = self.on_remove_hooks.lock() {
+            for hook in hooks.iter() {
+                hook(sandbox_id);
+            }
+        }
         removed
     }
 

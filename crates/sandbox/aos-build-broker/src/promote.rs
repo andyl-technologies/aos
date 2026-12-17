@@ -20,7 +20,7 @@
 //!    `private/<name>` into `"public"` or a disjoint `"private/<other>"`
 //!    fails closed with [`PromoteError::DomainDowngradeForbidden`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -61,6 +61,10 @@ pub const MAX_OUTPUT_SCAN_DEPTH: usize = 128;
 
 /// Maximum symlink target length accepted during scanning (`4096` bytes).
 const MAX_SYMLINK_TARGET_BYTES: usize = 4096;
+
+/// Maximum chained symlink hops resolved during tree-aware validation
+/// (matches Linux `MAXSYMLINKS` = 40, rejecting cycles and excessive chains).
+pub const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Default maximum total file payload scanned per promoted output (`256 MiB`).
 pub const DEFAULT_MAX_PROMOTE_BYTES: u64 = 256 * 1024 * 1024;
@@ -343,94 +347,283 @@ fn open_dir_anchor(path: &Path) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn validate_symlink_target(
+enum AbsoluteSymlinkKind {
+    /// Absolute symlink targeting `/nix/store/<self>/...`; carries relative segments inside `self`.
+    SelfTree(Vec<Vec<u8>>),
+    /// Absolute symlink targeting an external allowed `/nix/store/<dep>/...`; carries relative segments inside `<dep>`.
+    ExternalAllowed(Vec<Vec<u8>>),
+}
+
+fn classify_absolute_symlink(
     rel_path: &str,
     target: &[u8],
-    current_dir_depth: usize,
     allowed_refs: &BTreeSet<String>,
     self_store_path: &str,
+) -> Result<AbsoluteSymlinkKind, PromoteError> {
+    let target_str = std::str::from_utf8(target).map_err(|_| PromoteError::SymlinkEscape {
+        path: rel_path.to_string(),
+        reason: "non-UTF-8 absolute symlink target".to_string(),
+    })?;
+    let rest =
+        target_str
+            .strip_prefix("/nix/store/")
+            .ok_or_else(|| PromoteError::SymlinkEscape {
+                path: rel_path.to_string(),
+                reason: format!("absolute symlink `{target_str}` escapes /nix/store"),
+            })?;
+    let mut components = rest.split('/');
+    let base = components.next().unwrap_or("");
+    let store_root = format!("/nix/store/{base}");
+    if StorePath::parse(base.as_bytes()).is_none()
+        || (store_root != self_store_path && !allowed_refs.contains(&store_root))
+    {
+        return Err(PromoteError::SymlinkEscape {
+            path: rel_path.to_string(),
+            reason: format!("absolute symlink `{target_str}` targets out-of-scope store path"),
+        });
+    }
+    let subpath: Vec<Vec<u8>> = components
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| seg.as_bytes().to_vec())
+        .collect();
+    if store_root == self_store_path {
+        Ok(AbsoluteSymlinkKind::SelfTree(subpath))
+    } else {
+        Ok(AbsoluteSymlinkKind::ExternalAllowed(subpath))
+    }
+}
+
+fn check_external_subpath_confined(
+    rel_path: &str,
+    subpath: &[Vec<u8>],
+    trailing: &VecDeque<Vec<u8>>,
 ) -> Result<(), PromoteError> {
+    let mut sub_depth: isize = 0;
+    for seg in subpath.iter().chain(trailing.iter()) {
+        if seg.is_empty() || seg == b"." {
+            continue;
+        }
+        if seg == b".." {
+            sub_depth -= 1;
+            if sub_depth < 0 {
+                return Err(PromoteError::SymlinkEscape {
+                    path: rel_path.to_string(),
+                    reason: "symlink chain traverses above allowed store path root".to_string(),
+                });
+            }
+        } else {
+            sub_depth += 1;
+        }
+    }
+    Ok(())
+}
+
+fn lookup_in_lit<'a>(root: &'a Lit, dir_path: &[Vec<u8>], name: &[u8]) -> Option<&'a Lit> {
+    let mut current = root;
+    for comp in dir_path {
+        let Lit::Dir(entries) = current else {
+            return None;
+        };
+        let idx = entries
+            .binary_search_by(|(entry_name, _)| entry_name.as_slice().cmp(comp.as_slice()))
+            .ok()?;
+        current = &entries[idx].1;
+    }
+    let Lit::Dir(entries) = current else {
+        return None;
+    };
+    let idx = entries
+        .binary_search_by(|(entry_name, _)| entry_name.as_slice().cmp(name))
+        .ok()?;
+    Some(&entries[idx].1)
+}
+
+fn validate_symlink_syntax(rel_path: &str, target: &[u8]) -> Result<(), PromoteError> {
     if target.is_empty() || target.contains(&0) {
         return Err(PromoteError::SymlinkEscape {
             path: rel_path.to_string(),
             reason: "empty or NUL-containing symlink target".to_string(),
         });
     }
+    Ok(())
+}
 
-    if target[0] == b'/' {
-        let target_str = std::str::from_utf8(target).map_err(|_| PromoteError::SymlinkEscape {
-            path: rel_path.to_string(),
-            reason: "non-UTF-8 absolute symlink target".to_string(),
-        })?;
-        let rest =
-            target_str
-                .strip_prefix("/nix/store/")
-                .ok_or_else(|| PromoteError::SymlinkEscape {
-                    path: rel_path.to_string(),
-                    reason: format!("absolute symlink `{target_str}` escapes /nix/store"),
-                })?;
-        let mut components = rest.split('/');
-        let base = components.next().unwrap_or("");
-        let store_root = format!("/nix/store/{base}");
-        if StorePath::parse(base.as_bytes()).is_none()
-            || (store_root != self_store_path && !allowed_refs.contains(&store_root))
-        {
-            return Err(PromoteError::SymlinkEscape {
-                path: rel_path.to_string(),
-                reason: format!("absolute symlink `{target_str}` targets out-of-scope store path"),
-            });
-        }
-        // Ensure subpath inside the allowed store path does not traverse up via `..`.
-        let mut sub_depth: isize = 0;
-        for seg in components {
-            match seg {
-                "" | "." => {}
-                ".." => {
-                    sub_depth -= 1;
-                    if sub_depth < 0 {
-                        return Err(PromoteError::SymlinkEscape {
-                            path: rel_path.to_string(),
-                            reason: format!(
-                                "absolute symlink `{target_str}` traverses above store path root"
-                            ),
-                        });
-                    }
-                }
-                _ => sub_depth += 1,
+fn resolve_symlink_in_tree(
+    root: &Lit,
+    start_dir: &[Vec<u8>],
+    initial_target: &[u8],
+    rel_path: &str,
+    allowed_refs: &BTreeSet<String>,
+    self_store_path: &str,
+) -> Result<(), PromoteError> {
+    validate_symlink_syntax(rel_path, initial_target)?;
+
+    let mut cur_dir: Vec<Vec<u8>> = start_dir.to_vec();
+    let mut pending: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut hops: usize = 0;
+
+    if initial_target[0] == b'/' {
+        match classify_absolute_symlink(rel_path, initial_target, allowed_refs, self_store_path)? {
+            AbsoluteSymlinkKind::SelfTree(subpath) => {
+                cur_dir.clear();
+                pending.extend(subpath);
+            }
+            AbsoluteSymlinkKind::ExternalAllowed(subpath) => {
+                return check_external_subpath_confined(rel_path, &subpath, &pending);
             }
         }
-        return Ok(());
+    } else {
+        for seg in initial_target.split(|&b| b == b'/') {
+            if !seg.is_empty() {
+                pending.push_back(seg.to_vec());
+            }
+        }
     }
 
-    // Relative symlink must remain within `<worker>/output`.
-    let mut depth = isize::try_from(current_dir_depth).unwrap_or(isize::MAX);
-    for seg in target.split(|&b| b == b'/') {
+    while let Some(seg) = pending.pop_front() {
         if seg.is_empty() || seg == b"." {
             continue;
         }
         if seg == b".." {
-            depth -= 1;
-            if depth < 0 {
+            if cur_dir.pop().is_none() {
                 return Err(PromoteError::SymlinkEscape {
                     path: rel_path.to_string(),
-                    reason: "relative symlink escapes output root via `..`".to_string(),
+                    reason: "relative symlink chain escapes output root via `..`".to_string(),
                 });
             }
+            continue;
+        }
+
+        if let Some(Lit::Symlink(next_target)) = lookup_in_lit(root, &cur_dir, &seg) {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(PromoteError::SymlinkEscape {
+                    path: rel_path.to_string(),
+                    reason: format!(
+                        "symlink chain exceeded {MAX_SYMLINK_HOPS}-hop limit (cycle or excessive indirection)"
+                    ),
+                });
+            }
+            validate_symlink_syntax(rel_path, next_target)?;
+            if next_target[0] == b'/' {
+                match classify_absolute_symlink(
+                    rel_path,
+                    next_target,
+                    allowed_refs,
+                    self_store_path,
+                )? {
+                    AbsoluteSymlinkKind::SelfTree(subpath) => {
+                        cur_dir.clear();
+                        for part in subpath.into_iter().rev() {
+                            pending.push_front(part);
+                        }
+                    }
+                    AbsoluteSymlinkKind::ExternalAllowed(subpath) => {
+                        return check_external_subpath_confined(rel_path, &subpath, &pending);
+                    }
+                }
+            } else {
+                let parts: Vec<Vec<u8>> = next_target
+                    .split(|&b| b == b'/')
+                    .filter(|p| !p.is_empty())
+                    .map(<[u8]>::to_vec)
+                    .collect();
+                for part in parts.into_iter().rev() {
+                    pending.push_front(part);
+                }
+            }
         } else {
-            depth += 1;
+            cur_dir.push(seg);
         }
     }
+
     Ok(())
 }
 
-struct ScanState<'a> {
-    allowed_refs: &'a BTreeSet<String>,
-    self_store_path: &'a str,
+/// Validates every symlink in `root` with full tree-aware POSIX resolution
+/// (up to [`MAX_SYMLINK_HOPS`] = 40 hops), rejecting cycles, chained relative
+/// symlink escapes, and out-of-scope absolute store-path targets.
+fn validate_tree_symlinks(
+    root: &Lit,
+    allowed_refs: &BTreeSet<String>,
+    self_store_path: &str,
+) -> Result<(), PromoteError> {
+    fn walk(
+        root: &Lit,
+        node: &Lit,
+        dir_path: &mut Vec<Vec<u8>>,
+        rel_prefix: &str,
+        allowed_refs: &BTreeSet<String>,
+        self_store_path: &str,
+    ) -> Result<(), PromoteError> {
+        match node {
+            Lit::Dir(entries) => {
+                for (name, child) in entries {
+                    let child_rel = if rel_prefix.is_empty() {
+                        String::from_utf8_lossy(name).into_owned()
+                    } else {
+                        format!("{rel_prefix}/{}", String::from_utf8_lossy(name))
+                    };
+                    match child {
+                        Lit::Symlink(target) => {
+                            resolve_symlink_in_tree(
+                                root,
+                                dir_path,
+                                target,
+                                &child_rel,
+                                allowed_refs,
+                                self_store_path,
+                            )?;
+                        }
+                        Lit::Dir(_) => {
+                            dir_path.push(name.clone());
+                            walk(
+                                root,
+                                child,
+                                dir_path,
+                                &child_rel,
+                                allowed_refs,
+                                self_store_path,
+                            )?;
+                            dir_path.pop();
+                        }
+                        Lit::File { .. } => {}
+                    }
+                }
+                Ok(())
+            }
+            Lit::Symlink(target) => resolve_symlink_in_tree(
+                root,
+                dir_path,
+                target,
+                rel_prefix,
+                allowed_refs,
+                self_store_path,
+            ),
+            Lit::File { .. } => Ok(()),
+        }
+    }
+
+    let mut dir_path = Vec::new();
+    walk(root, root, &mut dir_path, "", allowed_refs, self_store_path)
+}
+
+struct ScanState {
     remaining_bytes: u64,
     remaining_entries: usize,
 }
 
-impl ScanState<'_> {
+impl ScanState {
+    fn charge_bytes(&mut self, bytes: u64, rel_path: &str) -> Result<(), PromoteError> {
+        if bytes > self.remaining_bytes {
+            return Err(PromoteError::LimitExceeded {
+                reason: format!("entry `{rel_path}` exceeds remaining output byte budget"),
+            });
+        }
+        self.remaining_bytes -= bytes;
+        Ok(())
+    }
+
     fn charge_entry(
         &mut self,
         name_len: usize,
@@ -448,13 +641,7 @@ impl ScanState<'_> {
         let cost = ENTRY_METADATA_OVERHEAD_BYTES
             .saturating_add(name_u64)
             .saturating_add(extra_bytes);
-        if cost > self.remaining_bytes {
-            return Err(PromoteError::LimitExceeded {
-                reason: format!("entry `{rel_path}` exceeds remaining output byte budget"),
-            });
-        }
-        self.remaining_bytes -= cost;
-        Ok(())
+        self.charge_bytes(cost, rel_path)
     }
 
     fn read_regular_file(
@@ -572,6 +759,14 @@ impl ScanState<'_> {
                     reason: "invalid directory entry name".to_string(),
                 });
             }
+            // Charge entry count and filename/metadata overhead BEFORE buffering
+            // filenames so million-entry directories cannot OOM the host.
+            let child_rel = if rel_prefix.is_empty() {
+                String::from_utf8_lossy(name_bytes).into_owned()
+            } else {
+                format!("{rel_prefix}/{}", String::from_utf8_lossy(name_bytes))
+            };
+            self.charge_entry(name_bytes.len(), 0, &child_rel)?;
             names.push(name_bytes.to_vec());
         }
 
@@ -605,7 +800,6 @@ impl ScanState<'_> {
                     let ftype = st.st_mode & libc::S_IFMT;
                     match ftype {
                         libc::S_IFREG => {
-                            self.charge_entry(name.len(), 0, &child_rel)?;
                             let lit = self.read_regular_file(
                                 dir_borrowed,
                                 &c_name,
@@ -616,7 +810,6 @@ impl ScanState<'_> {
                             children.push((name, lit));
                         }
                         libc::S_IFDIR => {
-                            self.charge_entry(name.len(), 0, &child_rel)?;
                             let child_dir = openat2_strict(
                                 dir_borrowed,
                                 &c_name,
@@ -643,18 +836,11 @@ impl ScanState<'_> {
                                         source,
                                     }
                                 })?;
-                            self.charge_entry(
-                                name.len(),
+                            self.charge_bytes(
                                 u64::try_from(target.len()).unwrap_or(u64::MAX),
                                 &child_rel,
                             )?;
-                            validate_symlink_target(
-                                &child_rel,
-                                &target,
-                                depth,
-                                self.allowed_refs,
-                                self.self_store_path,
-                            )?;
+                            validate_symlink_syntax(&child_rel, &target)?;
                             children.push((name, Lit::Symlink(target)));
                         }
                         other => {
@@ -686,18 +872,8 @@ impl ScanState<'_> {
                             source,
                         }
                     })?;
-                    self.charge_entry(
-                        name.len(),
-                        u64::try_from(target.len()).unwrap_or(u64::MAX),
-                        &child_rel,
-                    )?;
-                    validate_symlink_target(
-                        &child_rel,
-                        &target,
-                        depth,
-                        self.allowed_refs,
-                        self.self_store_path,
-                    )?;
+                    self.charge_bytes(u64::try_from(target.len()).unwrap_or(u64::MAX), &child_rel)?;
+                    validate_symlink_syntax(&child_rel, &target)?;
                     children.push((name, Lit::Symlink(target)));
                 }
                 Err(source) => {
@@ -788,12 +964,12 @@ fn scan_output_tree_under_anchor_with_limits(
 
     if rel_components.is_empty() {
         let mut state = ScanState {
-            allowed_refs,
-            self_store_path,
             remaining_bytes: max_bytes,
             remaining_entries: max_entries,
         };
-        return state.scan_dir(current_fd, "", 0);
+        let tree = state.scan_dir(current_fd, "", 0)?;
+        validate_tree_symlinks(&tree, allowed_refs, self_store_path)?;
+        return Ok(tree);
     }
 
     let (&last_comp, intermediate) =
@@ -867,16 +1043,14 @@ fn scan_output_tree_under_anchor_with_limits(
     })?;
 
     let mut state = ScanState {
-        allowed_refs,
-        self_store_path,
         remaining_bytes: max_bytes,
         remaining_entries: max_entries,
     };
 
-    match st.st_mode & libc::S_IFMT {
+    let tree = match st.st_mode & libc::S_IFMT {
         libc::S_IFREG => {
             state.charge_entry(last_comp.len(), 0, &display_full)?;
-            state.read_regular_file(current_fd.as_fd(), &c_last, "", st.st_dev, st.st_ino)
+            state.read_regular_file(current_fd.as_fd(), &c_last, "", st.st_dev, st.st_ino)?
         }
         libc::S_IFDIR => {
             let dir_fd = openat2_strict(
@@ -888,17 +1062,24 @@ fn scan_output_tree_under_anchor_with_limits(
                 path: display_full,
                 source,
             })?;
-            state.scan_dir(dir_fd, "", 0)
+            state.scan_dir(dir_fd, "", 0)?
         }
-        libc::S_IFLNK => Err(PromoteError::SymlinkEscape {
-            path: display_full,
-            reason: "output root itself is a symlink".to_string(),
-        }),
-        other => Err(PromoteError::UnsupportedFileType {
-            path: display_full,
-            mode: other,
-        }),
-    }
+        libc::S_IFLNK => {
+            return Err(PromoteError::SymlinkEscape {
+                path: display_full,
+                reason: "output root itself is a symlink".to_string(),
+            });
+        }
+        other => {
+            return Err(PromoteError::UnsupportedFileType {
+                path: display_full,
+                mode: other,
+            });
+        }
+    };
+
+    validate_tree_symlinks(&tree, allowed_refs, self_store_path)?;
+    Ok(tree)
 }
 
 /// Scans `output_root` strictly using Linux `openat2(RESOLVE_BENEATH |
@@ -1618,5 +1799,73 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, PromoteError::LimitExceeded { .. }));
+    }
+
+    #[test]
+    fn tree_aware_symlink_validation_rejects_chained_relative_escape_and_cycles() {
+        // 1. Chained relative symlink escape:
+        //    `a/b/jump -> ../..` (lexically safe at depth 2)
+        //    `a/b/escape -> jump/../../../etc/shadow` (lexically safe as depth 2+1-3=0,
+        //    but actually resolves to `/../../../etc/shadow` outside output root!).
+        let tmp = TempDir::new().unwrap();
+        let out_dir = tmp.path().join("chained");
+        fs::create_dir_all(out_dir.join("a/b")).unwrap();
+        symlink("../..", out_dir.join("a/b/jump")).unwrap();
+        symlink("jump/../../../etc/shadow", out_dir.join("a/b/escape")).unwrap();
+
+        let err = scan_output_tree(
+            &out_dir,
+            &BTreeSet::new(),
+            OUT_PATH,
+            DEFAULT_MAX_PROMOTE_BYTES,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PromoteError::SymlinkEscape { .. }));
+
+        // 2. Symlink cycle must be rejected once the 40-hop limit is exceeded.
+        let cycle_dir = tmp.path().join("cycle");
+        fs::create_dir_all(cycle_dir.join("a")).unwrap();
+        symlink("loop2", cycle_dir.join("a/loop1")).unwrap();
+        symlink("loop1", cycle_dir.join("a/loop2")).unwrap();
+
+        let err = scan_output_tree(
+            &cycle_dir,
+            &BTreeSet::new(),
+            OUT_PATH,
+            DEFAULT_MAX_PROMOTE_BYTES,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PromoteError::SymlinkEscape { .. }));
+
+        // 3. Chained symlink through allowed external store path followed by `..` escape.
+        let dep = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep";
+        let mut allowed = BTreeSet::new();
+        allowed.insert(dep.to_string());
+        let ext_dir = tmp.path().join("ext-escape");
+        fs::create_dir_all(ext_dir.join("a/b")).unwrap();
+        symlink(dep, ext_dir.join("a/b/dep_link")).unwrap();
+        symlink("dep_link/../secret", ext_dir.join("a/b/escape")).unwrap();
+
+        let err =
+            scan_output_tree(&ext_dir, &allowed, OUT_PATH, DEFAULT_MAX_PROMOTE_BYTES).unwrap_err();
+        assert!(matches!(err, PromoteError::SymlinkEscape { .. }));
+
+        // 4. Valid chained relative symlink staying strictly inside the output tree succeeds.
+        let ok_dir = tmp.path().join("valid-chain");
+        fs::create_dir_all(ok_dir.join("a/b")).unwrap();
+        fs::create_dir_all(ok_dir.join("a/c")).unwrap();
+        fs::write(ok_dir.join("a/c/hello"), b"ok").unwrap();
+        symlink("../c", ok_dir.join("a/b/jump")).unwrap();
+        symlink("jump/hello", ok_dir.join("a/b/ok_link")).unwrap();
+
+        assert!(
+            scan_output_tree(
+                &ok_dir,
+                &BTreeSet::new(),
+                OUT_PATH,
+                DEFAULT_MAX_PROMOTE_BYTES,
+            )
+            .is_ok()
+        );
     }
 }

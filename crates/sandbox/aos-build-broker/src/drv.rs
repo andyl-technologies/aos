@@ -92,10 +92,25 @@ pub enum DrvError {
         /// Offending output name.
         name: String,
     },
+
+    /// Derivation ATerm exceeded parser size or list-element bounds.
+    #[error("derivation ATerm exceeded parser limit: {reason}")]
+    LimitExceeded {
+        /// Human-readable limit description.
+        reason: String,
+    },
 }
 
 /// Maximum permitted length of a Nix derivation output name.
 pub const MAX_OUTPUT_NAME_LEN: usize = 128;
+
+/// Maximum ATerm `.drv` size accepted by [`Derivation::parse`] and session
+/// `.drv` uploads (`4 MiB`).
+pub const MAX_DRV_ATERM_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum elements permitted in any single ATerm list (`outputs`,
+/// `inputDrvs`, `inputSrcs`, `args`, `env`, or output-name lists).
+pub const MAX_DRV_LIST_ELEMENTS: usize = 16_384;
 
 /// Returns `true` when `name` is a safe Nix derivation output name:
 /// non-empty, length `<= 128`, not `"."` or `".."`, no leading `'-'`,
@@ -172,6 +187,14 @@ impl Derivation {
     /// Returns [`DrvError`] if the input violates the `Derive(...)` grammar,
     /// contains malformed escapes or duplicate keys, or has trailing bytes.
     pub fn parse(input: &str) -> Result<Self, DrvError> {
+        if input.len() > MAX_DRV_ATERM_BYTES {
+            return Err(DrvError::LimitExceeded {
+                reason: format!(
+                    "ATerm size {} exceeds maximum of {MAX_DRV_ATERM_BYTES} bytes",
+                    input.len()
+                ),
+            });
+        }
         let mut parser = Parser::new(input);
         let drv = parser.parse_derivation()?;
         parser.expect_eof()?;
@@ -405,6 +428,13 @@ impl<'a> Parser<'a> {
             return Ok(items);
         }
         loop {
+            if items.len() >= MAX_DRV_LIST_ELEMENTS {
+                return Err(DrvError::LimitExceeded {
+                    reason: format!(
+                        "ATerm list exceeded maximum of {MAX_DRV_LIST_ELEMENTS} elements"
+                    ),
+                });
+            }
             items.push(parse_elem(self)?);
             match self.peek() {
                 Some(b',') => self.pos += 1,
@@ -855,5 +885,29 @@ mod tests {
                 "expected Derivation::parse to reject out_name `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn parser_enforces_aterm_size_and_list_element_caps() {
+        let oversized = "a".repeat(MAX_DRV_ATERM_BYTES + 1);
+        assert!(matches!(
+            Derivation::parse(&oversized),
+            Err(DrvError::LimitExceeded { .. })
+        ));
+
+        let mut huge_args = String::from(
+            "Derive([(\"out\",\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x\",\"\",\"\")],[],[],\"x86_64-linux\",\"/bin/sh\",[",
+        );
+        for i in 0..=MAX_DRV_LIST_ELEMENTS {
+            if i > 0 {
+                huge_args.push(',');
+            }
+            huge_args.push_str("\"a\"");
+        }
+        huge_args.push_str("],[])");
+        assert!(matches!(
+            Derivation::parse(&huge_args),
+            Err(DrvError::LimitExceeded { .. })
+        ));
     }
 }

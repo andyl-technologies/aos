@@ -840,6 +840,151 @@ fn mount_idmapped_tree_fd(
     move_mount_fd(tree.as_fd(), target, beneath)
 }
 
+/// Clones a mount tree via `open_tree(OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)`,
+/// applies optional ID-mapping and mount attributes, and attaches it directly
+/// onto an already-opened verified target descriptor via
+/// `move_mount(MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH)`.
+///
+/// # Errors
+/// Returns an I/O error if `open_tree`, `mount_setattr`, or `move_mount` fails.
+#[allow(clippy::too_many_arguments)]
+pub fn mount_idmapped_bind_to_fd(
+    source: &Path,
+    target_fd: BorrowedFd<'_>,
+    userns_fd: Option<BorrowedFd<'_>>,
+    read_only: bool,
+    nosuid_nodev: bool,
+    noexec: bool,
+    recursive: bool,
+) -> io::Result<()> {
+    let mut flags = libc::OPEN_TREE_CLONE | libc::OPEN_TREE_CLOEXEC;
+    if recursive {
+        flags |= libc::AT_RECURSIVE as u32;
+    }
+
+    let c_src = CString::new(source.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in source path"))?;
+    // SAFETY: Raw Linux `open_tree` syscall with valid CString path.
+    let tree_fd = unsafe {
+        libc::syscall(
+            libc::SYS_open_tree,
+            libc::AT_FDCWD,
+            c_src.as_ptr(),
+            flags as libc::c_uint,
+        )
+    };
+    if tree_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `open_tree` returned a new valid detached mount FD.
+    let tree = unsafe { OwnedFd::from_raw_fd(tree_fd as RawFd) };
+    apply_mount_attrs(
+        tree.as_fd(),
+        userns_fd,
+        read_only,
+        nosuid_nodev,
+        noexec,
+        recursive,
+    )?;
+    move_mount_fd_to_fd(tree.as_fd(), target_fd, false)
+}
+
+fn apply_mount_attrs(
+    tree_fd: BorrowedFd<'_>,
+    userns_fd: Option<BorrowedFd<'_>>,
+    read_only: bool,
+    nosuid_nodev: bool,
+    noexec: bool,
+    recursive: bool,
+) -> io::Result<()> {
+    let mut attr_set: u64 = 0;
+    if read_only {
+        attr_set |= 0x0000_0001; // MOUNT_ATTR_RDONLY
+    }
+    if nosuid_nodev {
+        attr_set |= 0x0000_0002 | 0x0000_0004; // MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV
+    }
+    if noexec {
+        attr_set |= 0x0000_0008; // MOUNT_ATTR_NOEXEC
+    }
+    let mut ns_fd_val: u64 = 0;
+    if let Some(ns) = userns_fd {
+        attr_set |= 0x0010_0000; // MOUNT_ATTR_IDMAP
+        ns_fd_val = u64::try_from(ns.as_raw_fd()).unwrap_or(0);
+    }
+
+    if attr_set != 0 {
+        #[repr(C)]
+        struct MountAttr {
+            attr_set: u64,
+            attr_clr: u64,
+            propagation: u64,
+            userns_fd: u64,
+        }
+
+        let attr = MountAttr {
+            attr_set,
+            attr_clr: 0,
+            propagation: 0,
+            userns_fd: ns_fd_val,
+        };
+        let empty = c"";
+        let set_flags = libc::AT_EMPTY_PATH | if recursive { libc::AT_RECURSIVE } else { 0 };
+        // SAFETY: Valid `MountAttr` struct matching Linux `struct mount_attr` UAPI.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_mount_setattr,
+                tree_fd.as_raw_fd(),
+                empty.as_ptr(),
+                set_flags as libc::c_uint,
+                &raw const attr,
+                std::mem::size_of::<MountAttr>(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Moves a detached mount FD directly onto an already-opened target descriptor
+/// using `move_mount(MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH)` so
+/// no host path lookup occurs on guest-writable trees.
+///
+/// # Errors
+/// Returns an I/O error if `move_mount` fails.
+pub fn move_mount_fd_to_fd(
+    tree_fd: BorrowedFd<'_>,
+    target_fd: BorrowedFd<'_>,
+    beneath: bool,
+) -> io::Result<()> {
+    let empty = c"";
+    const MOVE_MOUNT_F_EMPTY_PATH: u32 = 0x0000_0004;
+    const MOVE_MOUNT_T_EMPTY_PATH: u32 = 0x0000_0040;
+    const MOVE_MOUNT_BENEATH: u32 = 0x0000_0200;
+    let mut flags = MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH;
+    if beneath {
+        flags |= MOVE_MOUNT_BENEATH;
+    }
+
+    // SAFETY: Raw Linux `move_mount` syscall with valid open source/target FDs and empty paths.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree_fd.as_raw_fd(),
+            empty.as_ptr(),
+            target_fd.as_raw_fd(),
+            empty.as_ptr(),
+            flags,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Moves a detached mount FD onto `target`, optionally beneath an existing mount (`MOVE_MOUNT_BENEATH`).
 ///
 /// # Errors
@@ -1312,10 +1457,39 @@ fn copy_xattrs(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn openat2_with_resolve(
-    root_dir: &Path,
+/// Opens `path` as a pinned directory anchor descriptor using
+/// `O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW`.
+///
+/// # Errors
+/// Returns an I/O error if `path` contains a NUL byte, does not exist, is a
+/// symlink, or is not a directory.
+pub fn open_dir_anchor(path: &Path) -> io::Result<OwnedFd> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in directory path"))?;
+    // SAFETY: Opening an existing directory anchor with `O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW`.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `open` succeeded and returned a fresh owned file descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Opens `rel` strictly relative to an already-open directory anchor descriptor
+/// using Linux `openat2(2)` with explicit `open_flags`, `mode`, and `resolve_flags`.
+///
+/// # Errors
+/// Returns an I/O error if `rel` contains a NUL byte or `openat2` fails.
+pub fn openat2_from_fd(
+    anchor: BorrowedFd<'_>,
     rel: &str,
     open_flags: u64,
+    mode: u64,
     resolve_flags: u64,
 ) -> io::Result<OwnedFd> {
     #[repr(C)]
@@ -1325,6 +1499,371 @@ fn openat2_with_resolve(
         resolve: u64,
     }
 
+    let rel_str = if rel.is_empty() { "." } else { rel };
+    let c_rel = CString::new(rel_str)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in relative path"))?;
+    let how = OpenHow {
+        flags: open_flags | (libc::O_CLOEXEC as u64),
+        mode,
+        resolve: resolve_flags,
+    };
+    // SAFETY: Raw Linux `openat2` syscall with valid `OpenHow` struct and open anchor FD.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            anchor.as_raw_fd(),
+            c_rel.as_ptr(),
+            &raw const how,
+            std::mem::size_of::<OpenHow>(),
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat2` returned a valid newly opened file descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
+const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+const RESOLVE_STRICT_BENEATH: u64 = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+
+fn split_strict_rel_components(rel: &str) -> io::Result<Vec<&str>> {
+    if rel.starts_with('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("expected relative path beneath anchor, got `{rel}`"),
+        ));
+    }
+    let mut parts = Vec::new();
+    for comp in rel.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("parent traversal `..` forbidden in `{rel}`"),
+            ));
+        }
+        parts.push(comp);
+    }
+    Ok(parts)
+}
+
+/// Walks and creates every directory component of `rel` strictly beneath
+/// `anchor` using `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`
+/// and `mkdirat(2)`, rejecting any symlink or non-directory component before
+/// creating or traversing further.
+///
+/// Returns an `O_RDONLY | O_DIRECTORY | O_CLOEXEC` descriptor pinned to the
+/// verified leaf directory.
+///
+/// # Errors
+/// Returns an I/O error if `rel` escapes `anchor`, traverses a symlink or
+/// non-directory, or if `mkdirat`/`openat2` fails.
+pub fn ensure_dir_beneath_no_symlinks(
+    anchor: BorrowedFd<'_>,
+    rel: &str,
+    mode: u32,
+) -> io::Result<OwnedFd> {
+    let parts = split_strict_rel_components(rel)?;
+    let dir_flags = (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW) as u64;
+    let mut cur = openat2_from_fd(anchor, ".", dir_flags, 0, RESOLVE_STRICT_BENEATH)?;
+
+    for comp in parts {
+        match openat2_from_fd(cur.as_fd(), comp, dir_flags, 0, RESOLVE_STRICT_BENEATH) {
+            Ok(next) => {
+                cur = next;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let c_comp = CString::new(comp).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "NUL in path component")
+                })?;
+                // SAFETY: Creating a single verified child directory under open descriptor `cur`.
+                let rc = unsafe { libc::mkdirat(cur.as_raw_fd(), c_comp.as_ptr(), mode) };
+                if rc != 0 {
+                    let mk_err = io::Error::last_os_error();
+                    if mk_err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(mk_err);
+                    }
+                }
+                cur = openat2_from_fd(cur.as_fd(), comp, dir_flags, 0, RESOLVE_STRICT_BENEATH)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(cur)
+}
+
+/// Ensures a regular file exists at `rel` strictly beneath `anchor` without
+/// following any symlink component, returning a pinned read-only descriptor
+/// verified as `S_IFREG` via `fstat(2)`.
+///
+/// # Errors
+/// Returns an I/O error if `rel` is empty/escaping, traverses or terminates at
+/// a symlink or non-regular file, or cannot be created/opened.
+pub fn ensure_file_beneath_no_symlinks(
+    anchor: BorrowedFd<'_>,
+    rel: &str,
+    mode: u32,
+) -> io::Result<OwnedFd> {
+    let parts = split_strict_rel_components(rel)?;
+    let (leaf, parent_parts) = parts.split_last().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file path beneath anchor must not be empty",
+        )
+    })?;
+
+    let parent_rel = parent_parts.join("/");
+    let parent_fd = ensure_dir_beneath_no_symlinks(anchor, &parent_rel, 0o755)?;
+    let fd = openat2_from_fd(
+        parent_fd.as_fd(),
+        leaf,
+        (libc::O_RDONLY | libc::O_CREAT | libc::O_NOFOLLOW) as u64,
+        u64::from(mode),
+        RESOLVE_STRICT_BENEATH,
+    )?;
+
+    // SAFETY: `fstat` on our newly opened file descriptor.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("target `{rel}` beneath anchor is not a regular file"),
+        ));
+    }
+    Ok(fd)
+}
+
+/// Writes `content` to a regular file at `rel` strictly beneath `anchor` using
+/// `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`.
+///
+/// When `overwrite` is `false`, an existing regular file is left untouched,
+/// while an existing symlink or non-regular file is still rejected fail-closed.
+///
+/// # Errors
+/// Returns an I/O error if any parent or leaf component is a symlink, escapes
+/// `anchor`, is not a regular file, or cannot be written.
+pub fn write_file_beneath_no_symlinks(
+    anchor: BorrowedFd<'_>,
+    rel: &str,
+    content: &[u8],
+    mode: u32,
+    overwrite: bool,
+) -> io::Result<()> {
+    use std::io::Write as _;
+
+    let parts = split_strict_rel_components(rel)?;
+    let (leaf, parent_parts) = parts.split_last().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file path beneath anchor must not be empty",
+        )
+    })?;
+
+    let parent_rel = parent_parts.join("/");
+    let parent_fd = ensure_dir_beneath_no_symlinks(anchor, &parent_rel, 0o755)?;
+
+    if !overwrite {
+        match openat2_from_fd(
+            parent_fd.as_fd(),
+            leaf,
+            (libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW) as u64,
+            u64::from(mode),
+            RESOLVE_STRICT_BENEATH,
+        ) {
+            Ok(fd) => {
+                let mut file = File::from(fd);
+                file.write_all(content)?;
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                let existing = openat2_from_fd(
+                    parent_fd.as_fd(),
+                    leaf,
+                    (libc::O_PATH | libc::O_NOFOLLOW) as u64,
+                    0,
+                    RESOLVE_STRICT_BENEATH,
+                )?;
+                // SAFETY: `fstat` on our newly opened `O_PATH` descriptor.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(existing.as_raw_fd(), &raw mut st) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("existing target `{rel}` beneath anchor is not a regular file"),
+                    ));
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let fd = openat2_from_fd(
+        parent_fd.as_fd(),
+        leaf,
+        (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW) as u64,
+        u64::from(mode),
+        RESOLVE_STRICT_BENEATH,
+    )?;
+    // SAFETY: `fstat` on our newly opened file descriptor.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("target `{rel}` beneath anchor is not a regular file"),
+        ));
+    }
+    let mut file = File::from(fd);
+    file.write_all(content)?;
+    Ok(())
+}
+
+/// Removes a single direct child entry `name` beneath `anchor` via `unlinkat(2)`,
+/// never following symlinks or traversing subdirectories.
+///
+/// # Errors
+/// Returns an I/O error if `name` is not a single path component or `unlinkat` fails.
+pub fn unlink_entry_beneath_no_symlinks(anchor: BorrowedFd<'_>, name: &str) -> io::Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid single entry name `{name}`"),
+        ));
+    }
+    let c_name = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in entry name"))?;
+    // SAFETY: Removing a single direct child entry beneath open directory FD `anchor`.
+    if unsafe { libc::unlinkat(anchor.as_raw_fd(), c_name.as_ptr(), 0) } == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EISDIR) {
+        // SAFETY: Removing a single direct child directory beneath open directory FD `anchor`.
+        if unsafe { libc::unlinkat(anchor.as_raw_fd(), c_name.as_ptr(), libc::AT_REMOVEDIR) } == 0 {
+            return Ok(());
+        }
+        return Err(io::Error::last_os_error());
+    }
+    Err(err)
+}
+
+/// Creates a detached overlayfs mount via `fsopen`/`fsconfig`/`fsmount` using
+/// comma-separated `key=value` options in `opts` and `mount_attrs`.
+///
+/// Intended to be invoked inside `with_idmap_fsuid` so the overlayfs superblock
+/// records the slot's `creator_cred` without performing any path lookup on the
+/// mount target; callers then attach the returned FD to a verified target
+/// directory FD with [`move_mount_fd_to_fd`].
+///
+/// # Errors
+/// Returns an I/O error if `fsopen`, `fsconfig`, or `fsmount` fails.
+pub fn create_detached_overlay_mount(opts: &str, mount_attrs: u64) -> io::Result<OwnedFd> {
+    const FSOPEN_CLOEXEC: u32 = 0x0000_0001;
+    const FSCONFIG_SET_FLAG: u32 = 0;
+    const FSCONFIG_SET_STRING: u32 = 1;
+    const FSCONFIG_CMD_CREATE: u32 = 6;
+    const FSMOUNT_CLOEXEC: u32 = 0x0000_0001;
+
+    let c_fstype = c"overlay";
+    // SAFETY: Raw Linux `fsopen("overlay", FSOPEN_CLOEXEC)` syscall.
+    let fs_fd_raw = unsafe { libc::syscall(libc::SYS_fsopen, c_fstype.as_ptr(), FSOPEN_CLOEXEC) };
+    if fs_fd_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fsopen` returned a valid newly opened filesystem context FD.
+    let fs_fd = unsafe { OwnedFd::from_raw_fd(fs_fd_raw as RawFd) };
+
+    for opt in opts.split(',').filter(|s| !s.is_empty()) {
+        if let Some((key, val)) = opt.split_once('=') {
+            let c_key = CString::new(key)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in overlay key"))?;
+            let c_val = CString::new(val)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in overlay value"))?;
+            // SAFETY: Valid NUL-terminated `key` and `val` passed to `fsconfig(FSCONFIG_SET_STRING)`.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_fsconfig,
+                    fs_fd.as_raw_fd(),
+                    FSCONFIG_SET_STRING,
+                    c_key.as_ptr(),
+                    c_val.as_ptr(),
+                    0i32,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        } else {
+            let c_key = CString::new(opt)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in overlay flag"))?;
+            // SAFETY: Valid NUL-terminated flag key passed to `fsconfig(FSCONFIG_SET_FLAG)`.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_fsconfig,
+                    fs_fd.as_raw_fd(),
+                    FSCONFIG_SET_FLAG,
+                    c_key.as_ptr(),
+                    std::ptr::null::<libc::c_char>(),
+                    0i32,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+
+    // SAFETY: Finalizing the overlayfs superblock via `fsconfig(FSCONFIG_CMD_CREATE)`.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_fsconfig,
+            fs_fd.as_raw_fd(),
+            FSCONFIG_CMD_CREATE,
+            std::ptr::null::<libc::c_char>(),
+            std::ptr::null::<libc::c_char>(),
+            0i32,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: Creating a detached mount descriptor via `fsmount(FSMOUNT_CLOEXEC)`.
+    let mnt_fd_raw = unsafe {
+        libc::syscall(
+            libc::SYS_fsmount,
+            fs_fd.as_raw_fd(),
+            FSMOUNT_CLOEXEC,
+            mount_attrs,
+        )
+    };
+    if mnt_fd_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fsmount` returned a valid newly opened detached mount FD.
+    Ok(unsafe { OwnedFd::from_raw_fd(mnt_fd_raw as RawFd) })
+}
+
+fn openat2_with_resolve(
+    root_dir: &Path,
+    rel: &str,
+    open_flags: u64,
+    resolve_flags: u64,
+) -> io::Result<OwnedFd> {
     let c_root = CString::new(root_dir.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in root path"))?;
     // SAFETY: Opening anchor directory with `O_PATH | O_DIRECTORY | O_CLOEXEC`.
@@ -1339,30 +1878,7 @@ fn openat2_with_resolve(
     }
     // SAFETY: Valid newly opened directory descriptor.
     let dir_owned = unsafe { OwnedFd::from_raw_fd(dir_fd) };
-
-    let rel_str = if rel.is_empty() { "." } else { rel };
-    let c_rel = CString::new(rel_str)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in relative path"))?;
-    let how = OpenHow {
-        flags: open_flags | (libc::O_CLOEXEC as u64),
-        mode: 0,
-        resolve: resolve_flags,
-    };
-    // SAFETY: Raw Linux `openat2` syscall with valid `OpenHow` struct and open anchor FD.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            dir_owned.as_raw_fd(),
-            c_rel.as_ptr(),
-            &raw const how,
-            std::mem::size_of::<OpenHow>(),
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `openat2` returned a valid newly opened file descriptor.
-    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+    openat2_from_fd(dir_owned.as_fd(), rel, open_flags, 0, resolve_flags)
 }
 
 /// Opens `rel` beneath `root_dir` using Linux `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`.
@@ -1969,5 +2485,71 @@ mod tests {
         let outside_sock = outside.join("escape.sock");
         let _outside_listener = UnixListener::bind(&outside_sock).unwrap();
         assert!(verify_socket_beneath_anchor(&anchor, "../outside/escape.sock").is_err());
+    }
+
+    #[test]
+    fn anchor_fd_helpers_reject_planted_symlinks_without_touching_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let upper = tmp.path().join("upper");
+        let host_secret = tmp.path().join("host-secret");
+        fs::create_dir_all(&upper).unwrap();
+        fs::create_dir_all(&host_secret).unwrap();
+        let host_file = host_secret.join("victim");
+        fs::write(&host_file, b"original").unwrap();
+
+        let anchor = open_dir_anchor(&upper).unwrap();
+
+        // Normal nested creation succeeds strictly beneath anchor.
+        let nested_fd =
+            ensure_dir_beneath_no_symlinks(anchor.as_fd(), "nix/var/nix/daemon-socket", 0o755)
+                .unwrap();
+        drop(nested_fd);
+        assert!(upper.join("nix/var/nix/daemon-socket").is_dir());
+
+        // Plant a symlinked `etc` pointing at `host-secret`.
+        symlink(&host_secret, upper.join("etc")).unwrap();
+        assert!(ensure_dir_beneath_no_symlinks(anchor.as_fd(), "etc/nix", 0o755).is_err());
+        assert!(!host_secret.join("nix").exists());
+
+        assert!(
+            write_file_beneath_no_symlinks(anchor.as_fd(), "etc/victim", b"pwned", 0o644, true)
+                .is_err()
+        );
+        assert_eq!(fs::read(&host_file).unwrap(), b"original");
+
+        // Plant a leaf symlink `work -> host-secret` and `resolv -> host-secret/victim`.
+        symlink(&host_secret, upper.join("work")).unwrap();
+        assert!(ensure_dir_beneath_no_symlinks(anchor.as_fd(), "work", 0o755).is_err());
+
+        fs::create_dir_all(upper.join("real-etc")).unwrap();
+        symlink(&host_file, upper.join("real-etc/resolv.conf")).unwrap();
+        assert!(
+            write_file_beneath_no_symlinks(
+                anchor.as_fd(),
+                "real-etc/resolv.conf",
+                b"pwned",
+                0o644,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            ensure_file_beneath_no_symlinks(anchor.as_fd(), "real-etc/resolv.conf", 0o644).is_err()
+        );
+        assert_eq!(fs::read(&host_file).unwrap(), b"original");
+
+        // Parent traversal `..` is rejected up front.
+        assert!(ensure_dir_beneath_no_symlinks(anchor.as_fd(), "../host-secret", 0o755).is_err());
+        assert!(
+            write_file_beneath_no_symlinks(
+                anchor.as_fd(),
+                "../host-secret/victim",
+                b"pwned",
+                0o644,
+                true,
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(&host_file).unwrap(), b"original");
     }
 }

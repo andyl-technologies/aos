@@ -1,8 +1,9 @@
-//! XFS project ID inheritance and project block quota helpers.
+//! XFS project ID inheritance and project block + inode quota helpers.
 //!
 //! Uses Linux `FS_IOC_FSGETXATTR` / `FS_IOC_FSSETXATTR` to assign an XFS
 //! project ID with `FS_XFLAG_PROJINHERIT`, and `quotactl` (`Q_XSETQLIM` /
-//! `Q_XGETQUOTA`) for hard block quota enforcement and live usage queries.
+//! `Q_XGETQUOTA`) for hard block and inode quota enforcement and live usage
+//! queries.
 
 use std::ffi::CString;
 use std::fs::{self, File};
@@ -20,8 +21,34 @@ const Q_XSETQLIM: i32 = ((b'X' as i32) << 8) + 4;
 const Q_XGETQUOTA: i32 = ((b'X' as i32) << 8) + 3;
 const FS_DQUOT_VERSION: i8 = 1;
 const FS_PROJ_QUOTA: u16 = 1 << 2;
+// Linux `<linux/dqblk_xfs.h>` `FS_DQ_*` fieldmask bit positions.
+const FS_DQ_ISOFT: i32 = 1 << 0;
+const FS_DQ_IHARD: i32 = 1 << 1;
+const FS_DQ_BSOFT: i32 = 1 << 2;
 const FS_DQ_BHARD: i32 = 1 << 3;
-const FS_DQ_BSOFT: i32 = 1 << 4;
+
+/// Minimum inode quota assigned to any non-zero XFS project disk quota.
+pub const MIN_PROJECT_INODE_QUOTA: u64 = 4_096;
+/// Average bytes per inode used to derive an XFS project inode limit from `quota_bytes`.
+pub const BYTES_PER_PROJECT_INODE: u64 = 16_384;
+
+/// Computes the default XFS project inode quota for a given disk byte budget.
+///
+/// Returns `0` (unlimited / cleared) when `quota_bytes == 0`, and otherwise
+/// `max(4_096, quota_bytes / 16_384)`.
+#[must_use]
+pub const fn default_inode_quota(quota_bytes: u64) -> u64 {
+    if quota_bytes == 0 {
+        0
+    } else {
+        let scaled = quota_bytes / BYTES_PER_PROJECT_INODE;
+        if scaled < MIN_PROJECT_INODE_QUOTA {
+            MIN_PROJECT_INODE_QUOTA
+        } else {
+            scaled
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -128,11 +155,46 @@ pub fn set_project_inherit(dir: &Path, projid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Sets (or clears when `quota_bytes == 0`) the XFS project hard block limit for `projid`.
+fn build_project_quota_record(projid: u32, quota_bytes: u64, inode_limit: u64) -> FsDiskQuota {
+    let blocks_512 = quota_bytes.div_ceil(512);
+    FsDiskQuota {
+        d_version: FS_DQUOT_VERSION,
+        d_flags: FS_PROJ_QUOTA as i8,
+        d_fieldmask: (FS_DQ_ISOFT | FS_DQ_IHARD | FS_DQ_BSOFT | FS_DQ_BHARD) as u16,
+        d_id: projid,
+        d_blk_hardlimit: blocks_512,
+        d_blk_softlimit: blocks_512,
+        d_ino_hardlimit: inode_limit,
+        d_ino_softlimit: inode_limit,
+        ..FsDiskQuota::default()
+    }
+}
+
+/// Sets (or clears when `quota_bytes == 0`) the XFS project hard/soft block and
+/// inode limits for `projid`, using [`default_inode_quota`] for the inode limit.
 ///
 /// # Errors
 /// Returns an I/O error if the mount is not XFS with project quotas enabled or `quotactl` fails.
 pub fn set_project_quota(pool_path: &Path, projid: u32, quota_bytes: u64) -> io::Result<()> {
+    set_project_quota_with_inodes(
+        pool_path,
+        projid,
+        quota_bytes,
+        default_inode_quota(quota_bytes),
+    )
+}
+
+/// Sets (or clears when `quota_bytes == 0` and `inode_limit == 0`) the XFS
+/// project hard/soft block and inode limits for `projid`.
+///
+/// # Errors
+/// Returns an I/O error if the mount is not XFS with project quotas enabled or `quotactl` fails.
+pub fn set_project_quota_with_inodes(
+    pool_path: &Path,
+    projid: u32,
+    quota_bytes: u64,
+    inode_limit: u64,
+) -> io::Result<()> {
     let (fstype, source) = backing_device(pool_path)?;
     if fstype != "xfs" {
         return Err(io::Error::new(
@@ -146,17 +208,7 @@ pub fn set_project_quota(pool_path: &Path, projid: u32, quota_bytes: u64) -> io:
 
     let c_dev = CString::new(Path::new(&source).as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in device path"))?;
-    let blocks_512 = quota_bytes.div_ceil(512);
-
-    let mut dq = FsDiskQuota {
-        d_version: FS_DQUOT_VERSION,
-        d_flags: FS_PROJ_QUOTA as i8,
-        d_fieldmask: (FS_DQ_BHARD | FS_DQ_BSOFT) as u16,
-        d_id: projid,
-        d_blk_hardlimit: blocks_512,
-        d_blk_softlimit: blocks_512,
-        ..FsDiskQuota::default()
-    };
+    let mut dq = build_project_quota_record(projid, quota_bytes, inode_limit);
 
     // SAFETY: `dq` matches Linux `struct fs_disk_quota` for `Q_XSETQLIM`.
     let rc = unsafe {
@@ -200,4 +252,45 @@ pub fn get_project_usage(pool_path: &Path, projid: u32) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     Ok(dq.d_bcount.saturating_mul(512))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FS_DQ_BHARD, FS_DQ_BSOFT, FS_DQ_IHARD, FS_DQ_ISOFT, MIN_PROJECT_INODE_QUOTA,
+        build_project_quota_record, default_inode_quota,
+    };
+
+    #[test]
+    fn default_inode_quota_clears_on_zero_and_scales_with_floor() {
+        assert_eq!(default_inode_quota(0), 0);
+        assert_eq!(default_inode_quota(1024), MIN_PROJECT_INODE_QUOTA);
+        assert_eq!(
+            default_inode_quota(10 * 1024 * 1024),
+            MIN_PROJECT_INODE_QUOTA
+        );
+        assert_eq!(default_inode_quota(1024 * 1024 * 1024), 65_536);
+    }
+
+    #[test]
+    fn project_quota_record_sets_block_and_inode_hard_and_soft_limits() {
+        let one_gib = 1024 * 1024 * 1024u64;
+        let inodes = default_inode_quota(one_gib);
+        let dq = build_project_quota_record(42, one_gib, inodes);
+        assert_eq!(
+            dq.d_fieldmask,
+            (FS_DQ_ISOFT | FS_DQ_IHARD | FS_DQ_BSOFT | FS_DQ_BHARD) as u16
+        );
+        assert_eq!(dq.d_fieldmask, 0x000f);
+        assert_eq!(dq.d_id, 42);
+        assert_eq!(dq.d_blk_hardlimit, one_gib / 512);
+        assert_eq!(dq.d_blk_softlimit, one_gib / 512);
+        assert_eq!(dq.d_ino_hardlimit, 65_536);
+        assert_eq!(dq.d_ino_softlimit, 65_536);
+
+        let cleared = build_project_quota_record(42, 0, default_inode_quota(0));
+        assert_eq!(cleared.d_blk_hardlimit, 0);
+        assert_eq!(cleared.d_ino_hardlimit, 0);
+        assert_eq!(cleared.d_fieldmask, 0x000f);
+    }
 }

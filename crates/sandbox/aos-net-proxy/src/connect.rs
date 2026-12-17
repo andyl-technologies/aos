@@ -38,7 +38,7 @@ use aos_sandbox_core::addr::Cidr;
 use aos_sandbox_core::net_proxy::HttpScheme;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use super::admin::PolicyRegistry;
 use super::policy::{
@@ -134,7 +134,7 @@ pub struct ConnectProxy {
     observer: Arc<dyn ProxyObserver>,
     conn_sem: Arc<Semaphore>,
     tunnel_sem: Arc<Semaphore>,
-    per_sandbox_sems: Mutex<BTreeMap<u64, Arc<Semaphore>>>,
+    per_sandbox_sems: Arc<std::sync::Mutex<BTreeMap<u64, Arc<Semaphore>>>>,
 }
 
 impl ConnectProxy {
@@ -154,6 +154,15 @@ impl ConnectProxy {
     ) -> Self {
         let conn_permits = config.max_connections.max(1);
         let tunnel_permits = config.max_tunnels.max(1);
+        let per_sandbox_sems = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+        let weak_sems = Arc::downgrade(&per_sandbox_sems);
+        registry.on_remove(move |sandbox_id| {
+            if let Some(sems) = weak_sems.upgrade()
+                && let Ok(mut map) = sems.lock()
+            {
+                map.remove(&sandbox_id);
+            }
+        });
         Self {
             config,
             registry,
@@ -165,8 +174,14 @@ impl ConnectProxy {
             observer,
             conn_sem: Arc::new(Semaphore::new(conn_permits)),
             tunnel_sem: Arc::new(Semaphore::new(tunnel_permits)),
-            per_sandbox_sems: Mutex::new(BTreeMap::new()),
+            per_sandbox_sems,
         }
+    }
+
+    /// Returns the number of per-sandbox semaphore entries currently tracked.
+    #[must_use]
+    pub fn tracked_sandbox_semaphores(&self) -> usize {
+        self.per_sandbox_sems.lock().map_or(0, |map| map.len())
     }
 
     /// Accepts TCP connections on `listener`, enforces the pre-spawn global
@@ -188,38 +203,23 @@ impl ConnectProxy {
                     }
                 }
                 accepted = listener.accept() => {
-                    let (mut stream, peer) = accepted.map_err(|err| ProxyError::Transport {
+                    let (stream, peer) = accepted.map_err(|err| ProxyError::Transport {
                         message: format!("accept proxy TCP: {err}"),
                     })?;
                     let _ = stream.set_nodelay(true);
 
+                    // Drop rejected sockets immediately without awaiting an HTTP
+                    // write inline so slow/flooding peers cannot head-of-line
+                    // block the shared accept loop.
                     let Ok(conn_permit) = self.conn_sem.clone().try_acquire_owned() else {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(1),
-                            write_http_error(
-                                &mut stream,
-                                503,
-                                "Service Unavailable",
-                                "proxy connection limit reached",
-                            ),
-                        )
-                        .await;
+                        drop(stream);
                         continue;
                     };
 
                     let sandbox_id = match self.peer_auth.authenticate_tcp(stream.as_fd()) {
                         Ok(PeerIdentity::Sandbox(id)) => id,
                         Ok(PeerIdentity::HostBroker { .. }) | Err(_) => {
-                            let _ = tokio::time::timeout(
-                                Duration::from_secs(1),
-                                write_http_error(
-                                    &mut stream,
-                                    403,
-                                    "Forbidden",
-                                    "unauthenticated proxy peer",
-                                ),
-                            )
-                            .await;
+                            drop(stream);
                             continue;
                         }
                     };
@@ -397,7 +397,10 @@ impl ConnectProxy {
             }
         })?;
         let sbx_sem = {
-            let mut map = self.per_sandbox_sems.lock().await;
+            let mut map = self
+                .per_sandbox_sems
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             Arc::clone(map.entry(sandbox_id).or_insert_with(|| {
                 Arc::new(Semaphore::new(self.config.max_tunnels_per_sandbox.max(1)))
             }))
@@ -733,6 +736,28 @@ impl ConnectProxy {
             return Err(err);
         }
 
+        if policy.require_sni_match && target.literal_ip.is_some() {
+            let err = ProxyError::PolicyDenied {
+                reason: format!(
+                    "IP-literal HTTP target `{}:{}` rejected when require_sni_match is enabled",
+                    target.host, target.port
+                ),
+            };
+            let _ = write_http_error(
+                &mut client,
+                403,
+                "Forbidden",
+                "IP-literal HTTP target rejected by hostname policy",
+            )
+            .await;
+            self.observer.record(ProxyAuditEvent::PolicyDenied {
+                sandbox_id: Some(policy.sandbox_id),
+                domain: policy.disclosure_domain.clone(),
+                reason: err.to_string(),
+            });
+            return Err(err);
+        }
+
         if let Err(err) = self.authorizer.authorize_connect(
             policy,
             &self.config.mode,
@@ -760,7 +785,14 @@ impl ConnectProxy {
         let candidates = if let Some(ip) = target.literal_ip {
             vec![SocketAddr::new(ip, target.port)]
         } else {
-            self.dns.resolve(&target.host, target.port).await?
+            match self.dns.resolve(&target.host, target.port).await {
+                Ok(addrs) => addrs,
+                Err(err) => {
+                    let _ = write_http_error(&mut client, 502, "Bad Gateway", "DNS lookup failed")
+                        .await;
+                    return Err(err);
+                }
+            }
         };
         let mut pinned_addr = None;
         for addr in candidates {

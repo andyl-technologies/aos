@@ -22,7 +22,7 @@ use aos_sandbox_core::init_proto::{ALLOWED_SIGNALS, Control, MAX_CMDS, Reply};
 use serde_json::{Value, json};
 
 use crate::sys::{
-    atomic_write_file, create_pipe, install_init_seccomp_filter, recv_msg_with_fds,
+    atomic_write_file, create_pipe, install_init_seccomp_filter_for_mode, recv_msg_with_fds,
     send_msg_with_fds,
 };
 
@@ -140,7 +140,7 @@ pub fn run_init_with_mode(
 
     // Hardening MUST happen before reading any byte controlled by the payload,
     // and before forking the exec agent or exec'ing guest systemd.
-    install_init_seccomp_filter()?;
+    install_init_seccomp_filter_for_mode(ephemeral)?;
 
     if link_secrets {
         let _ = fs::create_dir_all("/run");
@@ -1056,6 +1056,7 @@ fn apply_supplementary_groups(gid: u32, groups: &[u32]) -> io::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn child_exec_inner(
     c_argv: &[CString],
     c_envp: &[CString],
