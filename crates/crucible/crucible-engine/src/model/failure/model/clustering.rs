@@ -221,16 +221,13 @@ impl FailureClusteringResult {
                 representative.reproduction_artifact,
                 "signature-preserving-representative-artifact",
             )?;
-            let target_fingerprint = original.finding_fingerprint;
             let policy = self.policy;
-            let target_key_for_oracle = target_signature_key.clone();
-            let minimization = original.minimize(config.clone(), |candidate| {
-                let Some(candidate_signature) = signature(candidate)? else {
-                    return Ok(None);
-                };
-                let candidate_key = candidate_signature.signature_key(policy)?;
-                Ok((candidate_key == target_key_for_oracle).then_some(target_fingerprint))
-            })?;
+            let minimization = original.minimize_preserving_signature(
+                config.clone(),
+                policy,
+                &representative.signature,
+                &mut signature,
+            )?;
 
             let minimized_signature = signature(&minimization.minimized)?.ok_or(
                 EngineError::UnifiedOperationEvidenceMismatch {

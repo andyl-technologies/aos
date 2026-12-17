@@ -84,6 +84,7 @@ pub(crate) fn plan_search_invocation_with_artifact_dir(
         store_root: store_root.to_path_buf(),
         artifact_dir: artifact_dir.to_path_buf(),
         findings_out: args.findings_out.clone(),
+        minimize: args.minimize,
         schedule_named_truths,
         retained_evidence,
         delegates_policy_to_advanced_engine: true,

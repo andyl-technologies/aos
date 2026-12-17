@@ -241,7 +241,28 @@ pub(crate) fn run_search_workflow_with_graph_and_failure_oracle(
             &sampling_config,
         )
         .map_err(|error| backend_error(format!("local-double search failed: {error}")))?;
-    let run = sampled.run;
+    let mut run = sampled.run;
+    if plan.minimize {
+        for failure in &mut run.discovered_failures {
+            let target = failure.fingerprint;
+            let config = crucible_engine::MinimizationConfig::new(
+                failure.reproduction_artifact.artifact.seed(),
+            );
+            let minimized = failure
+                .reproduction_artifact
+                .minimize(config, |candidate| {
+                    Ok(
+                        (failure_oracle.failure_for(candidate.configuration) == Some(target))
+                            .then_some(target),
+                    )
+                })
+                .map_err(|error| {
+                    backend_error(format!("local-double search minimization failed: {error}"))
+                })?;
+            failure.configuration = minimized.minimized.configuration;
+            failure.reproduction_artifact = minimized.minimized;
+        }
+    }
     let counterexample_artifact = run
         .discovered_failures
         .first()

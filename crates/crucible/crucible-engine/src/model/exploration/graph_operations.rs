@@ -646,101 +646,74 @@ pub(in crate::model) fn configuration_from_minimization_run(
     }
 
     let minimized = configuration_from_validated_finding(&run.minimized)?;
-    let candidates = minimization_candidates(
-        &run.config(),
-        run.original.artifact.id(),
-        run.original.artifact.schedule(),
-        minimization_candidate_limit(&run.original.artifact),
-    )?;
-    if run.attempts.len() > candidates.len() {
-        return Err(unified_operation_evidence_mismatch(
-            "minimization",
-            "attempt-count",
-        ));
-    }
-
-    let mut accepted = None;
-    for (index, attempt) in run.attempts.iter().enumerate() {
-        let candidate = candidates
-            .get(index)
+    let mut next_attempt = 0_usize;
+    let mut first_call = true;
+    let replayed = run.original.minimize(run.config(), |candidate| {
+        if std::mem::replace(&mut first_call, false) {
+            return Ok(Some(run.target_fingerprint));
+        }
+        let recorded = run
+            .attempts
+            .get(next_attempt)
             .ok_or_else(|| unified_operation_evidence_mismatch("minimization", "attempt-count"))?;
-        if attempt.sequence != index as u64 {
+        if recorded.sequence != next_attempt as u64 {
             return Err(unified_operation_evidence_mismatch(
                 "minimization",
                 "attempt-sequence",
             ));
         }
-        if attempt.removed_indices != candidate.removed_indices {
-            return Err(unified_operation_evidence_mismatch(
-                "minimization",
-                "removed-indices",
-            ));
-        }
-        if attempt.removed_decisions != candidate.removed_decisions {
-            return Err(unified_operation_evidence_mismatch(
-                "minimization",
-                "removed-decisions",
-            ));
-        }
         expect_content_hash(
-            attempt.candidate_schedule,
-            candidate.schedule.content_hash(),
+            recorded.candidate_schedule,
+            candidate.artifact.schedule().content_hash(),
             "minimization-candidate-schedule",
         )?;
-
-        let candidate_configuration = Configuration {
-            def: run.original.artifact.scenario_def(),
-            schedule: candidate.schedule.clone(),
-        };
-        let candidate_finding = FindingReproductionArtifact::capture(
-            run.original.discovery_path,
-            run.target_fingerprint,
-            run.original.artifact.scenario_form(),
-            &candidate_configuration,
-        )?;
         expect_content_hash(
-            attempt.candidate_artifact,
-            candidate_finding.artifact.id(),
+            recorded.candidate_artifact,
+            candidate.artifact.id(),
             "minimization-candidate-artifact",
         )?;
         expect_content_hash(
-            attempt.replayed_state,
-            candidate_finding.replay.state,
+            recorded.replayed_state,
+            candidate.replay.state,
             "minimization-replayed-state",
         )?;
-        if attempt.accepted != (attempt.observed_fingerprint == Some(run.target_fingerprint)) {
+        if recorded.accepted != (recorded.observed_fingerprint == Some(run.target_fingerprint)) {
             return Err(unified_operation_evidence_mismatch(
                 "minimization",
                 "accepted-fingerprint",
             ));
         }
-        if attempt.accepted {
-            accepted = Some(candidate_finding);
-            if index + 1 != run.attempts.len() {
-                return Err(unified_operation_evidence_mismatch(
-                    "minimization",
-                    "attempts-after-accepted",
-                ));
-            }
-            break;
+        next_attempt += 1;
+        Ok(recorded.observed_fingerprint)
+    })?;
+
+    if next_attempt != run.attempts.len() || replayed.attempts.len() != run.attempts.len() {
+        return Err(unified_operation_evidence_mismatch(
+            "minimization",
+            "attempt-count",
+        ));
+    }
+    for (recorded, expected) in run.attempts.iter().zip(&replayed.attempts) {
+        if recorded.removed_indices != expected.removed_indices {
+            return Err(unified_operation_evidence_mismatch(
+                "minimization",
+                "removed-indices",
+            ));
+        }
+        if recorded.removed_decisions != expected.removed_decisions {
+            return Err(unified_operation_evidence_mismatch(
+                "minimization",
+                "removed-decisions",
+            ));
         }
     }
-
-    match accepted {
-        Some(candidate) if candidate == run.minimized => {}
-        Some(_) => {
-            return Err(unified_operation_evidence_mismatch(
-                "minimization",
-                "minimized-candidate",
-            ));
-        }
-        None if run.attempts.len() == candidates.len() && run.minimized == run.original => {}
-        None => {
-            return Err(unified_operation_evidence_mismatch(
-                "minimization",
-                "unaccepted-minimized",
-            ));
-        }
+    if replayed.minimized != run.minimized {
+        let reason = if run.attempts.iter().any(|attempt| attempt.accepted) {
+            "minimized-candidate"
+        } else {
+            "unaccepted-minimized"
+        };
+        return Err(unified_operation_evidence_mismatch("minimization", reason));
     }
 
     Ok(minimized)

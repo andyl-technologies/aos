@@ -61,6 +61,9 @@ pub(in crate::model) fn failure_signature_preserving_minimization_result_materia
                             "latest-campaign-branch"
                         }
                         InterestingScheduleWindowBasis::TerminalSuffix => "terminal-suffix",
+                        InterestingScheduleWindowBasis::FullControllableWindow => {
+                            "full-controllable-window"
+                        }
                     }
                 ));
             }

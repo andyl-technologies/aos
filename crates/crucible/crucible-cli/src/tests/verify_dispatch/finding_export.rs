@@ -880,3 +880,209 @@ fn finding_export_observational_entry(name: &str) -> crucible_engine::SchedulerE
         ),
     )
 }
+
+#[test]
+fn search_and_fuzz_cli_flags_parse_optional_minimize_defaulting_to_false()
+-> Result<(), Box<dyn Error>> {
+    let temp = tempfile::TempDir::new()?;
+    let store_root = temp.path().join("store");
+    fs::create_dir_all(&store_root)?;
+    let scenario_path = temp.path().join("scenario.toml");
+    let scenario_toml = crucible_engine::happy_path_scenario()?
+        .scenario
+        .to_canonical_toml()?;
+    fs::write(&scenario_path, &scenario_toml)?;
+    let scenario_arg = scenario_path.display().to_string();
+
+    let search_default = Cli::try_parse_from(["crucible", "search", &scenario_arg])?;
+    let Commands::Search(ref default_search_args) = search_default.command else {
+        panic!("expected search command");
+    };
+    assert!(!default_search_args.minimize);
+    let default_search_plan = plan_search_invocation(default_search_args, &store_root)?;
+    assert!(!default_search_plan.minimize);
+
+    let search_min = Cli::try_parse_from(["crucible", "search", &scenario_arg, "--minimize"])?;
+    let Commands::Search(ref min_search_args) = search_min.command else {
+        panic!("expected search command");
+    };
+    assert!(min_search_args.minimize);
+    let min_search_plan = plan_search_invocation(min_search_args, &store_root)?;
+    assert!(min_search_plan.minimize);
+
+    let fuzz_default = Cli::try_parse_from([
+        "crucible",
+        "--seed",
+        "42",
+        "fuzz",
+        crucible_engine::FAULT_CAMPAIGN_FAMILY_NAME,
+    ])?;
+    let seed_plan = plan_determinism_ergonomics(
+        &fuzz_default,
+        &FakeSeedEnvironment::default(),
+        &mut FakeSeedEntropySource::new(0),
+    )?
+    .expect("fuzz should resolve a seed");
+    let Commands::Fuzz(ref default_fuzz_args) = fuzz_default.command else {
+        panic!("expected fuzz command");
+    };
+    assert!(!default_fuzz_args.minimize);
+    let default_fuzz_plan = plan_fuzz_invocation(default_fuzz_args, &seed_plan, &store_root)?;
+    assert!(!default_fuzz_plan.minimize);
+
+    let fuzz_min = Cli::try_parse_from([
+        "crucible",
+        "--seed",
+        "42",
+        "fuzz",
+        crucible_engine::FAULT_CAMPAIGN_FAMILY_NAME,
+        "--minimize",
+    ])?;
+    let Commands::Fuzz(ref min_fuzz_args) = fuzz_min.command else {
+        panic!("expected fuzz command");
+    };
+    assert!(min_fuzz_args.minimize);
+    let min_fuzz_plan = plan_fuzz_invocation(min_fuzz_args, &seed_plan, &store_root)?;
+    assert!(min_fuzz_plan.minimize);
+
+    Ok(())
+}
+
+#[test]
+fn triage_minimization_minimizes_timeout_and_guest_crash_findings() -> Result<(), Box<dyn Error>> {
+    let scenario = crucible_engine::happy_path_scenario()?.scenario;
+    let scenario_def = scenario.scenario_def();
+    let node_id = scenario
+        .world()
+        .vm_nodes()
+        .first()
+        .expect("happy-path node")
+        .id
+        .clone();
+    let schedule = crucible_engine::Schedule::from_decisions([
+        crucible_engine::Decision::Override(crucible_engine::OverrideDecision {
+            point: crucible_engine::SchedulingPoint {
+                key: String::from("triage-noise-0"),
+            },
+            choice: crucible_engine::ChoiceTag {
+                name: String::from("enabled"),
+            },
+        }),
+        crucible_engine::Decision::Override(crucible_engine::OverrideDecision {
+            point: crucible_engine::SchedulingPoint {
+                key: String::from("triage-noise-1"),
+            },
+            choice: crucible_engine::ChoiceTag {
+                name: String::from("enabled"),
+            },
+        }),
+    ]);
+    let configuration = crucible_engine::Configuration {
+        def: scenario_def,
+        schedule,
+    };
+
+    let timeout_finding = crucible_engine::FindingReproductionArtifact::capture(
+        crucible_engine::FindingDiscoveryPath::StateSpaceSearch,
+        crucible_engine::ContentHash::from_bytes(b"triage-timeout-finding"),
+        &scenario,
+        &configuration,
+    )?;
+    let timeout_record = crucible_model::FailureTimeoutRecord::new(
+        crucible_model::FailureTimeoutBudgetKind::ExecutionQuanta,
+        Some(64),
+        64,
+        crucible_engine::VirtualTime { ticks: 640 },
+        Some(crucible_engine::Icount { retired: 120 }),
+        Some(node_id.clone()),
+        timeout_finding.artifact.id(),
+    );
+    let timeout_evidence = crate::cli_triage_debug::triage_timeout_evidence(
+        timeout_finding.clone(),
+        timeout_record,
+        crucible_engine::ContentHash::from_bytes(b"timeout-coverage"),
+        Vec::new(),
+    )?;
+
+    let crash_finding = crucible_engine::FindingReproductionArtifact::capture(
+        crucible_engine::FindingDiscoveryPath::CoverageGuidedFuzzing,
+        crucible_engine::ContentHash::from_bytes(b"triage-guest-crash-finding"),
+        &scenario,
+        &configuration,
+    )?;
+    let crash_record = crucible_engine::FailureGuestCrashRecord::new(
+        "kernel-panic",
+        16,
+        crucible_engine::VirtualTime { ticks: 160 },
+        Some(crucible_engine::Icount { retired: 48 }),
+        Some(node_id),
+        crash_finding.artifact.id(),
+    );
+    let crash_evidence = crate::cli_triage_debug::triage_guest_crash_evidence(
+        crash_finding.clone(),
+        crash_record,
+        crucible_engine::ContentHash::from_bytes(b"crash-coverage"),
+        Vec::new(),
+    )?;
+
+    let temp = tempfile::TempDir::new()?;
+    let policy = crucible_engine::SignaturePolicy::default_policy();
+    for (label, item) in [
+        ("timeout", timeout_evidence),
+        ("guest-crash", crash_evidence),
+    ] {
+        let artifact_id = item.finding.artifact.id();
+        let cluster_finding = crucible_engine::FailureClusterFinding::new(
+            artifact_id,
+            item.discovery_signature.clone(),
+        );
+        let ledger =
+            crucible_engine::FailureFindingsLedger::from_signed_findings(
+                [cluster_finding.clone()],
+            )?;
+        let clustering =
+            crucible_engine::FailureClusteringResult::from_findings(policy, [cluster_finding])?;
+        let loaded = LoadedTriageFindings {
+            ledger,
+            evidence: BTreeMap::from([(artifact_id, item)]),
+            campaign_evidence: Vec::new(),
+            artifact_bytes: Vec::new(),
+        };
+        let plan = TriageInvocationPlan {
+            policy,
+            minimize: TriageMinimizeArg::Representative,
+            report_dir: temp.path().join(label),
+            format: crucible_engine::FailureClusterReportFormat::JsonLines,
+            recompute_signatures: false,
+            store_root: temp.path().join(format!("{label}-store")),
+        };
+
+        let result = build_triage_minimization(&plan, &clustering, &loaded)?;
+        assert_eq!(
+            result.runs.len(),
+            1,
+            "{label} should emit one minimization run"
+        );
+        assert_eq!(
+            result.runs[0].disposition,
+            crucible_model::FailureMinimizationDisposition::Minimized,
+            "{label} triage should execute minimization"
+        );
+        assert!(result.runs[0].preserves_signature());
+        assert!(
+            result.runs[0].minimization.shrank(),
+            "{label} triage minimization should shrink irrelevant decisions"
+        );
+        assert_eq!(
+            result.runs[0]
+                .minimization
+                .minimized
+                .artifact
+                .schedule()
+                .len(),
+            0
+        );
+    }
+
+    Ok(())
+}

@@ -333,3 +333,220 @@ fn finding_replay_retains_nonempty_configuration_target_and_causal_evidence() {
             .any(|record| record.id().ok() == Some(property_id))
     );
 }
+
+#[test]
+fn finding_preparation_minimizes_across_multiple_campaign_branches_using_full_controllable_window()
+{
+    let scenario = crucible_engine::happy_path_scenario()
+        .expect("happy-path scenario")
+        .scenario;
+    let scenario_def = scenario.scenario_def();
+    let node_id = scenario
+        .world()
+        .vm_nodes()
+        .first()
+        .expect("happy-path node")
+        .id
+        .clone();
+    let selectable_first = crucible_engine::AppRandomSelectable::new(
+        &scenario_def,
+        node_id.clone(),
+        crucible_engine::RngStreamId::from_name("daemon-finding-prep/multi-branch"),
+        1,
+        8,
+    )
+    .expect("first app-random selectable");
+    let selectable_second = crucible_engine::AppRandomSelectable::new(
+        &scenario_def,
+        node_id,
+        crucible_engine::RngStreamId::from_name("daemon-finding-prep/multi-branch"),
+        2,
+        8,
+    )
+    .expect("second app-random selectable");
+    let make_override = |key: &str| {
+        Decision::Override(crucible_engine::OverrideDecision {
+            point: crucible_engine::SchedulingPoint {
+                key: key.to_owned(),
+            },
+            choice: crucible_engine::ChoiceTag {
+                name: String::from("active"),
+            },
+        })
+    };
+
+    // Build a multi-branch schedule:
+    //   [noise-0, earlier-branch, noise-1, later-branch, causal-crash, noise-2]
+    // Under the pre-fix LatestCampaignBranch suffix window, indices 0..3 would
+    // be frozen forever; under FullControllableWindow + causal ddmin, ALL
+    // earlier irrelevant branches and overrides are shrunk away to [causal-crash].
+    let mut decisions = vec![make_override("noise-0")];
+    let parent_first = Configuration {
+        def: scenario_def.clone(),
+        schedule: Schedule::from_decisions(decisions.clone()),
+    };
+    let branch_first = selectable_first
+        .branch_selection(&parent_first, 2)
+        .expect("earlier branch selection");
+    let discovery_first = selectable_first
+        .into_discovery()
+        .expect("earlier branch discovery");
+    decisions.push(Decision::Selection(SelectionDecision::new(&branch_first)));
+    decisions.push(make_override("noise-1"));
+    let parent_second = Configuration {
+        def: scenario_def.clone(),
+        schedule: Schedule::from_decisions(decisions.clone()),
+    };
+    let branch_second = selectable_second
+        .branch_selection(&parent_second, 5)
+        .expect("later branch selection");
+    let discovery_second = selectable_second
+        .into_discovery()
+        .expect("later branch discovery");
+    decisions.push(Decision::Selection(SelectionDecision::new(&branch_second)));
+    decisions.push(make_override("causal-crash"));
+    decisions.push(make_override("noise-2"));
+
+    let branch_records = [
+        (
+            branch_first.id().expect("branch_first id"),
+            discovery_first,
+            branch_first,
+        ),
+        (
+            branch_second.id().expect("branch_second id"),
+            discovery_second,
+            branch_second,
+        ),
+    ];
+
+    let configuration = Configuration {
+        def: scenario_def,
+        schedule: Schedule::from_decisions(decisions),
+    };
+    let fingerprint = ContentHash::from_bytes(b"multi-branch-guest-crash-fingerprint");
+    let finding = FindingReproductionArtifact::capture(
+        FindingDiscoveryPath::StateSpaceSearch,
+        fingerprint,
+        &scenario,
+        &configuration,
+    )
+    .expect("capture multi-branch finding");
+
+    for (kind, detail) in [
+        (FindingKind::GuestCrash, "guest-crash:kernel-panic"),
+        (FindingKind::Timeout, "timeout:execution-quanta"),
+    ] {
+        let signature = FindingSignature::new(
+            kind,
+            CampaignHash::from_bytes(fingerprint.bytes),
+            None,
+            detail.to_owned(),
+            None,
+            BTreeSet::new(),
+        )
+        .expect("finding signature");
+        let seed = crucible_engine::Seed::from_u64(0x4242);
+        let mut transcript = CrucibleFindingReplayTranscript::new();
+        let mut runs = Vec::new();
+        for pass in [
+            FindingReplayPass::Minimization,
+            FindingReplayPass::Verification,
+        ] {
+            let run = minimize_signature_preserving_finding(
+                &finding,
+                &signature,
+                seed,
+                pass,
+                &mut transcript,
+                |candidate| {
+                    let has_causal = candidate.artifact.schedule().decisions().iter().any(
+                        |d| matches!(d, Decision::Override(ov) if ov.point.key == "causal-crash"),
+                    );
+                    let observed = has_causal.then(|| signature.clone());
+                    let scenario_record =
+                        encode_crucible_scenario_artifact(candidate.artifact.scenario_form())
+                            .expect("candidate scenario");
+                    let config_record = encode_crucible_configuration_artifact(
+                        &scenario_record,
+                        candidate.artifact.schedule(),
+                    )
+                    .expect("candidate configuration");
+                    let mut discoveries = Vec::new();
+                    let mut selections = Vec::new();
+                    for decision in candidate.artifact.schedule().decisions() {
+                        if let Decision::Selection(sel_dec) = decision {
+                            let sel_id = sel_dec
+                                .selection()
+                                .expect("decode selection")
+                                .id()
+                                .expect("selection id");
+                            if let Some((_, disc, sel)) =
+                                branch_records.iter().find(|(id, _, _)| *id == sel_id)
+                            {
+                                discoveries.push(disc.clone());
+                                selections.push(sel.clone());
+                            }
+                        }
+                    }
+                    Ok(CrucibleFindingReplayEvidence::new(
+                        observed,
+                        config_record,
+                        crate::crucible_measurement::empty_test_measurement_set(),
+                        PropertyVerdictSet::new(BTreeMap::new()).expect("empty properties"),
+                        CoverageProjection::new(BTreeSet::new(), BTreeSet::new())
+                            .expect("empty coverage"),
+                        discoveries,
+                        selections,
+                    )
+                    .expect("replay evidence"))
+                },
+            )
+            .expect("signature-preserving minimization pass");
+            runs.push(run);
+        }
+
+        assert_eq!(runs[0], runs[1]);
+        assert!(runs[0].shrank());
+        assert_eq!(
+            runs[0].interesting_window.map(|w| w.basis()),
+            Some(crucible_engine::InterestingScheduleWindowBasis::FullControllableWindow)
+        );
+        assert_eq!(
+            runs[0].minimized.artifact.schedule().len(),
+            1,
+            "full controllable window must shrink earlier campaign branches for {kind:?}"
+        );
+        assert!(matches!(
+            &runs[0].minimized.artifact.schedule().decisions()[0],
+            Decision::Override(ov) if ov.point.key == "causal-crash"
+        ));
+
+        let observation_content = ContentId::for_bytes(
+            ObjectKind::Observation,
+            crucible_campaign::CampaignRecordKind::Observation.schema_version(),
+            detail.as_bytes(),
+        );
+        let observation = ObservationId::parse(&format!(
+            "crucible.campaign.observation@{observation_content}"
+        ))
+        .expect("observation ID");
+        let prepared = prepare_signature_preserving_minimized_finding_candidate(
+            signature,
+            observation,
+            &finding,
+            FindingExactPins::default(),
+            seed,
+            transcript,
+        )
+        .expect("prepare minimized finding candidate");
+        assert_eq!(
+            prepared
+                .minimized()
+                .minimization()
+                .expect("minimization evidence")
+                .policy(),
+            encode_crucible_minimization_policy(runs[0].config())
+        );
+    }
+}

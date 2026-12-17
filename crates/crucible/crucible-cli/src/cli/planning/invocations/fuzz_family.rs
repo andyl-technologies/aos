@@ -73,6 +73,7 @@ pub(crate) fn plan_fuzz_invocation_with_artifact_dir(
         store_root: store_root.to_path_buf(),
         artifact_dir: artifact_dir.to_path_buf(),
         findings_out: args.findings_out.clone(),
+        minimize: args.minimize,
         on_violation: args.on_violation.unwrap_or(SearchOnViolationArg::Stop),
         config,
         delegates_policy_to_advanced_engine: true,

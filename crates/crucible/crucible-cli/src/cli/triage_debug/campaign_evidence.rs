@@ -669,27 +669,19 @@ pub(super) fn build_campaign_triage_minimization(
                     member.reproduction_artifact.to_hex()
                 )));
             }
-            let timeout = member.signature.failure_kind == crucible_engine::FailureKind::Timeout;
             let original = replays.minimization_original.finding().clone();
-            let minimized = if timeout {
-                original.clone()
-            } else {
-                replays.minimization_selected.finding().clone()
-            };
+            let minimized = replays.minimization_selected.finding().clone();
             runs.push(crucible_model::FailureSignaturePreservingMinimizationRun {
                 cluster_id: cluster.id,
                 representative_artifact: member.reproduction_artifact,
                 target_signature_key: target_signature_key.clone(),
                 minimized_signature_key: target_signature_key,
-                disposition: if timeout {
-                    crucible_model::FailureMinimizationDisposition::NotApplicableTimeout
-                } else {
-                    crucible_model::FailureMinimizationDisposition::Minimized
-                },
+                disposition: crucible_model::FailureMinimizationDisposition::Minimized,
                 minimization: crucible_model::MinimizationRun {
                     seed: minimized.artifact.seed(),
                     interesting_window: None,
                     causally_relevant_seqs: None,
+                    max_evaluations: None,
                     target_fingerprint: item.report.finding.finding_fingerprint,
                     original,
                     minimized,

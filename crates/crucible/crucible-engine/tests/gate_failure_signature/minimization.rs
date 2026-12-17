@@ -133,7 +133,7 @@ fn signature_preserving_minimization_extends_base_pass_per_cluster() -> Result<(
     }));
     assert!(minimized.runs.iter().all(|run| {
         run.representative_artifact == run.minimization.original.artifact.id()
-            && run.minimization.accepted_attempts() == 1
+            && run.minimization.accepted_attempts() >= 1
             && run.minimization.minimized.artifact.schedule().len() == 1
     }));
     assert!(minimized.runs.iter().any(|run| {

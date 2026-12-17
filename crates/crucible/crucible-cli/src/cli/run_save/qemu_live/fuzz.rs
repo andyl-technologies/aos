@@ -71,7 +71,63 @@ pub(crate) fn run_local_qemu_fuzz_workflow(
         Some(corpus) => load_qemu_fuzz_corpus(corpus)?,
         None => Vec::new(),
     };
-    let execution = execute_qemu_fuzz_iterations(&execution_context, &family, previous_corpus)?;
+    let mut execution = execute_qemu_fuzz_iterations(&execution_context, &family, previous_corpus)?;
+    let mut minimization_summaries = Vec::new();
+    if plan.minimize {
+        let store = crucible_engine::LocalDagStore::new(plan.store_root.clone());
+        for retained in &mut execution.retained_findings {
+            if let Some(template) = retained.evidence.as_ref() {
+                let config =
+                    crucible_engine::MinimizationConfig::automatic_full_controllable_window(
+                        retained.finding.artifact.seed(),
+                        retained.finding.artifact.schedule(),
+                    );
+                let run = retained
+                    .finding
+                    .minimize_preserving_signature(
+                        config,
+                        crucible_engine::SignaturePolicy::default_policy(),
+                        &template.discovery_signature,
+                        |candidate| {
+                            crate::cli_triage_debug::triage_evidence_for_finding(
+                                candidate.clone(),
+                                template,
+                            )
+                            .map(|item| Some(item.discovery_signature))
+                        },
+                    )
+                    .map_err(|error| {
+                        backend_error(format!("QEMU fuzz finding minimization failed: {error}"))
+                    })?;
+                let original_len = run.original.artifact.schedule().len();
+                let minimized_len = run.minimized.artifact.schedule().len();
+                let attempts = run.attempts.len();
+                let shrank = run.shrank();
+                let stored = run
+                    .minimized
+                    .store_artifact(&store)
+                    .map_err(CliError::Store)?;
+                if stored != run.minimized.artifact.id() {
+                    return Err(artifact_error(
+                        "stored minimized fuzz finding artifact did not match its content identity",
+                    ));
+                }
+                let updated_evidence = crate::cli_triage_debug::triage_evidence_for_finding(
+                    run.minimized.clone(),
+                    template,
+                )
+                .map_err(|error| {
+                    backend_error(format!("rebuild minimized fuzz finding evidence: {error}"))
+                })?;
+                retained.finding = run.minimized;
+                retained.evidence = Some(updated_evidence);
+                minimization_summaries.push(format!(
+                    "configuration={} original_decisions={original_len} minimized_decisions={minimized_len} attempts={attempts} shrank={shrank}",
+                    retained.finding.configuration.to_hex(),
+                ));
+            }
+        }
+    }
     let (retained_entries, store_puts) = match &plan.corpus {
         Some(corpus) => persist_qemu_fuzz_corpus(corpus, &execution.corpus_candidates)?,
         None => (0, 0),
@@ -151,6 +207,15 @@ pub(crate) fn run_local_qemu_fuzz_workflow(
                 campaign.override_observations,
                 campaign.quanta,
             ),
+        });
+    }
+    for summary in minimization_summaries {
+        outcome.canonical_log.push(CanonicalLogEntry {
+            sequence: outcome.canonical_log.len() as u64,
+            virtual_time_ticks: outcome.canonical_log.len() as u64,
+            node: String::from("fuzz"),
+            kind: String::from("fuzz_finding_minimized"),
+            summary,
         });
     }
     let mut findings = Vec::with_capacity(execution.retained_findings.len());
@@ -1115,6 +1180,7 @@ mod finding_tests {
             store_root: PathBuf::from("./.crucible/store"),
             artifact_dir: PathBuf::from("./.crucible"),
             findings_out: None,
+            minimize: false,
             on_violation: SearchOnViolationArg::Stop,
             config: crucible_engine::CoverageGuidedFuzzConfig::new(
                 crucible_engine::Seed::from_u64(1),

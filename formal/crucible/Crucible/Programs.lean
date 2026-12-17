@@ -224,6 +224,7 @@ def crucibleEngine : Program where
      "Crucible.Engine.FaultSignal.SourcesAndPure", "Crucible.Engine.FaultSignal.Spatial",
      "Crucible.Engine.FaultSignal.Stateful", "Crucible.Engine.FaultSignal.StorageAdapter",
      "Crucible.Engine.FaultSignal.Values",
+     "Crucible.Engine.Minimization.CausalDdmin",
      "Crucible.Engine.Scheduler.Admission", "Crucible.Engine.Scheduler.Concurrent",
      "Crucible.Engine.Scheduler.EventCodec", "Crucible.Engine.Scheduler.HeldStop",
      "Crucible.Engine.Scheduler.Horizon", "Crucible.Engine.Scheduler.RunJournal",

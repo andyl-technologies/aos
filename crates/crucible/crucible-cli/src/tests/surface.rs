@@ -1598,6 +1598,7 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "max_quanta",
                 "on_violation",
                 "findings_out",
+                "minimize",
                 "schedule_named_truths",
                 "retained_evidence",
                 "formal_model",
@@ -1638,7 +1639,7 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "finish_timeout_ms",
             ][..],
             concat!(
-                "about=Drive state-space search over the schedule space\nusage=Usage: crucible search [OPTIONS] <SCENARIO>\nscenario=Scenario file (the canonical TOML form) or its content hash\nstrategy=Frontier expansion strategy\nmax_depth=Decision-depth bound\nmax_states=Budget on materialized states\nmax_virtual_time=Virtual-time ceiling per explored attempt\nmax_quanta=Scheduler-quantum ceiling per explored attempt\non_violation=Stop at the first finding, or collect findings within the search bound\nfindings_out=Write the signed findings ledger to this path\nschedule_named_truths=Load schedule-named assertion truth data\nretained_evidence=Load backend-retained assertion evidence\nformal_model=Built-in Lean formal model name to attach (repeatable)\nworkload_oracle=External workload formal oracle executable path (repeatable)\ntrace_profile=Formal trace channel profile. Default: auto\ntrace_enable=Enable one formal trace channel with optional byte cap (`CHAN[:CAP]`)\ntrace_disable=Disable one formal trace channel (`CHAN`)\noracle_mode=Reaction mode when a formal oracle reports a violation. Default: observe\noracle_encoding=Wire encoding negotiated with formal oracle processes. Default: ndjson\nabstract_dedup=Semantic abstract-state deduplication mode for guided exploration. Default: soft\nformal_resolution=Formal validation resolution level. Default: event\n",
+                "about=Drive state-space search over the schedule space\nusage=Usage: crucible search [OPTIONS] <SCENARIO>\nscenario=Scenario file (the canonical TOML form) or its content hash\nstrategy=Frontier expansion strategy\nmax_depth=Decision-depth bound\nmax_states=Budget on materialized states\nmax_virtual_time=Virtual-time ceiling per explored attempt\nmax_quanta=Scheduler-quantum ceiling per explored attempt\non_violation=Stop at the first finding, or collect findings within the search bound\nfindings_out=Write the signed findings ledger to this path\nminimize=Run causal delta-debugging minimization on discovered findings\nschedule_named_truths=Load schedule-named assertion truth data\nretained_evidence=Load backend-retained assertion evidence\nformal_model=Built-in Lean formal model name to attach (repeatable)\nworkload_oracle=External workload formal oracle executable path (repeatable)\ntrace_profile=Formal trace channel profile. Default: auto\ntrace_enable=Enable one formal trace channel with optional byte cap (`CHAN[:CAP]`)\ntrace_disable=Disable one formal trace channel (`CHAN`)\noracle_mode=Reaction mode when a formal oracle reports a violation. Default: observe\noracle_encoding=Wire encoding negotiated with formal oracle processes. Default: ndjson\nabstract_dedup=Semantic abstract-state deduplication mode for guided exploration. Default: soft\nformal_resolution=Formal validation resolution level. Default: event\n",
                 guest_asset_help!(),
                 stage_help!(),
                 execution_limits_help!(),
@@ -1658,6 +1659,7 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "corpus",
                 "on_violation",
                 "findings_out",
+                "minimize",
                 "kernel",
                 "root_image",
                 "initrd",
@@ -1685,7 +1687,7 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "finish_timeout_ms",
             ][..],
             concat!(
-                "about=Coverage-guided fuzzing over a scenario family\nusage=Usage: crucible fuzz [OPTIONS] <FAMILY|--family <path|hash>>\nfamily=A ScenarioFamily to sample\nfamily_flag=A ScenarioFamily to sample\nruns=Number of family instances to run\nmax_virtual_time=Virtual-time ceiling per fuzzed attempt\nmax_quanta=Scheduler-quantum ceiling per fuzzed attempt\ncoverage=Coverage signal guiding sampling\ncorpus=Seed/regression corpus directory\non_violation=Stop at the first finding, or collect findings within the run bound\nfindings_out=Write the signed findings ledger to this path\n",
+                "about=Coverage-guided fuzzing over a scenario family\nusage=Usage: crucible fuzz [OPTIONS] <FAMILY|--family <path|hash>>\nfamily=A ScenarioFamily to sample\nfamily_flag=A ScenarioFamily to sample\nruns=Number of family instances to run\nmax_virtual_time=Virtual-time ceiling per fuzzed attempt\nmax_quanta=Scheduler-quantum ceiling per fuzzed attempt\ncoverage=Coverage signal guiding sampling\ncorpus=Seed/regression corpus directory\non_violation=Stop at the first finding, or collect findings within the run bound\nfindings_out=Write the signed findings ledger to this path\nminimize=Run causal delta-debugging minimization on discovered findings\n",
                 guest_asset_help!(),
                 execution_limits_help!(),
                 campaign_limits_help!(),

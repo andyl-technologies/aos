@@ -65,22 +65,214 @@ impl Error for FindingReproductionArtifactError {
     }
 }
 
+/// Half-open event-log `trace_seq` interval `[trace_seq_start, trace_seq_end)`
+/// emitted while executing a single [`Schedule`] decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DecisionTraceSpan {
+    /// Zero-based index into the recorded [`Schedule`] decision slice.
+    pub decision_idx: usize,
+    /// Inclusive first event-log `trace_seq` owned by [`Self::decision_idx`].
+    pub trace_seq_start: u64,
+    /// Exclusive upper bound on `trace_seq` owned by [`Self::decision_idx`].
+    pub trace_seq_end: u64,
+}
+
+impl DecisionTraceSpan {
+    /// Constructs a validated non-empty decision trace span.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::UnifiedOperationEvidenceMismatch`] when
+    /// `trace_seq_start >= trace_seq_end`.
+    pub fn new(
+        decision_idx: usize,
+        trace_seq_start: u64,
+        trace_seq_end: u64,
+    ) -> Result<Self, EngineError> {
+        if trace_seq_start >= trace_seq_end {
+            return Err(EngineError::UnifiedOperationEvidenceMismatch {
+                operation: "quantum-decision-trace-index",
+                reason: "decision trace span must have trace_seq_start < trace_seq_end",
+            });
+        }
+        Ok(Self {
+            decision_idx,
+            trace_seq_start,
+            trace_seq_end,
+        })
+    }
+
+    /// Reports whether `trace_seq` lies inside `[trace_seq_start, trace_seq_end)`.
+    #[must_use]
+    pub const fn contains_seq(self, trace_seq: u64) -> bool {
+        self.trace_seq_start <= trace_seq && trace_seq < self.trace_seq_end
+    }
+}
+
+/// Monotonic interval table mapping event-log / formal-oracle `trace_seq`
+/// values back to their owning [`Schedule`] decision indices.
+///
+/// Formal oracles emit causal relevance hints in event-log sequence space, where
+/// a single [`Schedule`] decision can emit multiple trace events or interleave
+/// with non-decision observations. Indexing schedule decisions directly by raw
+/// `trace_seq` mis-slices or drops causal decisions; this index resolves each
+/// `trace_seq` to its exact owning decision index in `O(log n)` time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct QuantumDecisionTraceIndex {
+    spans: Vec<DecisionTraceSpan>,
+}
+
+impl QuantumDecisionTraceIndex {
+    /// Returns an empty trace index with no decision spans.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { spans: Vec::new() }
+    }
+
+    /// Builds a validated monotonic trace index from ordered, disjoint spans.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::UnifiedOperationEvidenceMismatch`] if any span is
+    /// empty (`trace_seq_start >= trace_seq_end`) or overlaps/precedes an
+    /// earlier span (`prev.trace_seq_end > next.trace_seq_start`).
+    pub fn from_spans(
+        spans: impl IntoIterator<Item = DecisionTraceSpan>,
+    ) -> Result<Self, EngineError> {
+        let mut validated = Vec::new();
+        let mut prev_end: Option<u64> = None;
+        for span in spans {
+            if span.trace_seq_start >= span.trace_seq_end {
+                return Err(EngineError::UnifiedOperationEvidenceMismatch {
+                    operation: "quantum-decision-trace-index",
+                    reason: "decision trace span must be non-empty",
+                });
+            }
+            if let Some(end) = prev_end
+                && span.trace_seq_start < end
+            {
+                return Err(EngineError::UnifiedOperationEvidenceMismatch {
+                    operation: "quantum-decision-trace-index",
+                    reason: "decision trace spans must be monotonically ordered and disjoint",
+                });
+            }
+            prev_end = Some(span.trace_seq_end);
+            validated.push(span);
+        }
+        Ok(Self { spans: validated })
+    }
+
+    /// Builds a contiguous trace index where decision `i` emitted `counts[i]`
+    /// sequential trace events starting at `trace_seq = 0`.
+    ///
+    /// Zero-count decisions emit no trace events and are skipped while
+    /// preserving monotonic spans for all event-emitting decisions.
+    #[must_use]
+    pub fn from_event_counts(counts: &[u64]) -> Self {
+        let mut spans = Vec::with_capacity(counts.len());
+        let mut cursor = 0_u64;
+        for (decision_idx, &count) in counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let end = cursor.saturating_add(count);
+            if end > cursor {
+                spans.push(DecisionTraceSpan {
+                    decision_idx,
+                    trace_seq_start: cursor,
+                    trace_seq_end: end,
+                });
+                cursor = end;
+            }
+        }
+        Self { spans }
+    }
+
+    /// Builds a trace index from recorded scheduler event-log entries.
+    ///
+    /// Each [`SchedulerEventLogPayload::Decision`] entry starts a span for its
+    /// zero-based decision ordinal that extends until the next decision entry's
+    /// sequence number (or one past the final event sequence for the last
+    /// decision). Observations emitted before the first decision are unmapped.
+    #[must_use]
+    pub fn from_event_log_entries(entries: &[SchedulerEventLogEntry]) -> Self {
+        let Some(last_seq) = entries.iter().map(|entry| entry.sequence()).max() else {
+            return Self::empty();
+        };
+        let trace_end = last_seq.saturating_add(1);
+        let decision_starts: Vec<(usize, u64)> = entries
+            .iter()
+            .filter(|entry| matches!(entry.payload(), SchedulerEventLogPayload::Decision(_)))
+            .enumerate()
+            .map(|(decision_idx, entry)| (decision_idx, entry.sequence()))
+            .collect();
+        if decision_starts.is_empty() {
+            return Self::empty();
+        }
+        let mut spans = Vec::with_capacity(decision_starts.len());
+        for (pos, &(decision_idx, start)) in decision_starts.iter().enumerate() {
+            let end = decision_starts
+                .get(pos + 1)
+                .map_or(trace_end, |&(_, next_start)| next_start);
+            if start < end {
+                spans.push(DecisionTraceSpan {
+                    decision_idx,
+                    trace_seq_start: start,
+                    trace_seq_end: end,
+                });
+            }
+        }
+        Self { spans }
+    }
+
+    /// Returns the ordered decision spans held by this index.
+    #[must_use]
+    pub fn spans(&self) -> &[DecisionTraceSpan] {
+        &self.spans
+    }
+
+    /// Resolves a single event-log `trace_seq` to its owning [`Schedule`]
+    /// decision index in `O(log n)` time, or `None` when outside all spans.
+    #[must_use]
+    pub fn decision_for_trace_seq(&self, trace_seq: u64) -> Option<usize> {
+        let pos = self
+            .spans
+            .partition_point(|span| span.trace_seq_end <= trace_seq);
+        let span = self.spans.get(pos)?;
+        span.contains_seq(trace_seq).then_some(span.decision_idx)
+    }
+
+    /// Projects raw oracle `trace_seq` hints into the ordered set of owning
+    /// [`Schedule`] decision indices.
+    #[must_use]
+    pub fn map_relevant_trace_seqs(
+        &self,
+        trace_seqs: impl IntoIterator<Item = u64>,
+    ) -> BTreeSet<usize> {
+        trace_seqs
+            .into_iter()
+            .filter_map(|seq| self.decision_for_trace_seq(seq))
+            .collect()
+    }
+}
+
 /// Configuration for deterministic finding minimization.
 ///
-/// Candidate enumeration is additionally bounded by
-/// [`MAX_MINIMIZATION_CANDIDATES`] and
-/// [`MAX_MINIMIZATION_CANDIDATE_WORK_BYTES`]. Those compiled limits are part
-/// of the minimization policy retained by campaign adapters.
+/// Candidate evaluation is additionally bounded by
+/// [`MAX_MINIMIZATION_CANDIDATES`], [`MAX_MINIMIZATION_CANDIDATE_WORK_BYTES`],
+/// and any explicit [`Self::max_evaluations`] cap. Those limits are part of the
+/// minimization policy retained by campaign adapters.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MinimizationConfig {
     /// Seed used to order candidate removals with content-address tie-breaks.
     pub seed: Seed,
     interesting_window: Option<InterestingScheduleWindow>,
     /// Optional formal-oracle hint naming causally relevant schedule decision
-    /// sequence indices. When present, minimization schedules irrelevant steps
-    /// for removal first before probing causally relevant steps while
-    /// preserving exact deterministic shortest-schedule output.
+    /// sequence indices. When present, minimization sheds irrelevant steps
+    /// before probing causally relevant steps with deterministic Zeller `ddmin`.
     pub causally_relevant_seqs: Option<BTreeSet<u64>>,
+    /// Optional explicit upper bound on candidate oracle evaluations.
+    max_evaluations: Option<usize>,
 }
 
 /// Maximum replay candidates considered by one deterministic minimization.
@@ -97,6 +289,9 @@ pub enum InterestingScheduleWindowBasis {
     LatestCampaignBranch,
     /// No campaign branch lies in the terminal bound, so the bounded suffix is used.
     TerminalSuffix,
+    /// The window spans the entire schedule so all controllable decisions
+    /// (including earlier campaign branches) can be minimized by `ddmin`.
+    FullControllableWindow,
 }
 
 /// Bounded terminal schedule window selected for automatic minimization.
@@ -142,24 +337,79 @@ impl MinimizationConfig {
             seed,
             interesting_window: None,
             causally_relevant_seqs: None,
+            max_evaluations: None,
         }
     }
 
-    /// Attaches a formal-oracle causal-relevance hint so irrelevant schedule
-    /// steps are scheduled for removal before causally relevant ones.
+    /// Attaches a formal-oracle causal-relevance hint naming owning schedule
+    /// decision indices so irrelevant steps are shed before probing causally
+    /// relevant ones.
     #[must_use]
     pub fn with_causally_relevant_seqs(mut self, seqs: impl IntoIterator<Item = u64>) -> Self {
         self.causally_relevant_seqs = Some(seqs.into_iter().collect());
         self
     }
 
-    /// Returns the optional formal-oracle causal-relevance sequence set.
+    /// Maps raw formal-oracle `trace_seq` hints through `index` into owning
+    /// [`Schedule`] decision indices and attaches them as causal relevance
+    /// hints.
+    #[must_use]
+    pub fn with_causally_relevant_trace_seqs(
+        mut self,
+        index: &QuantumDecisionTraceIndex,
+        trace_seqs: impl IntoIterator<Item = u64>,
+    ) -> Self {
+        let mapped = index
+            .map_relevant_trace_seqs(trace_seqs)
+            .into_iter()
+            .filter_map(|decision_idx| u64::try_from(decision_idx).ok())
+            .collect();
+        self.causally_relevant_seqs = Some(mapped);
+        self
+    }
+
+    /// Bounds the maximum number of candidate oracle evaluations performed by
+    /// this minimization run.
+    #[must_use]
+    pub const fn with_max_evaluations(mut self, max_evaluations: usize) -> Self {
+        self.max_evaluations = Some(max_evaluations);
+        self
+    }
+
+    /// Returns the explicit evaluation budget override, when configured.
+    #[must_use]
+    pub const fn max_evaluations(&self) -> Option<usize> {
+        self.max_evaluations
+    }
+
+    /// Returns the optional formal-oracle causal-relevance decision-index set.
     #[must_use]
     pub const fn causally_relevant_seqs(&self) -> Option<&BTreeSet<u64>> {
         self.causally_relevant_seqs.as_ref()
     }
 
-    /// Selects the bounded terminal schedule window used by automatic findings.
+    /// Selects the full controllable schedule window (`0..schedule.len()`) so
+    /// causal `ddmin` can shrink irrelevant earlier campaign branches as well
+    /// as trailing overrides and preemptions while preserving uncontrollable
+    /// replay-derived records.
+    #[must_use]
+    pub fn automatic_full_controllable_window(seed: Seed, schedule: &Schedule) -> Self {
+        let end = schedule.decisions().len();
+        Self {
+            seed,
+            interesting_window: Some(InterestingScheduleWindow {
+                original_schedule_len: end,
+                start: 0,
+                end,
+                basis: InterestingScheduleWindowBasis::FullControllableWindow,
+            }),
+            causally_relevant_seqs: None,
+            max_evaluations: None,
+        }
+    }
+
+    /// Selects the bounded terminal schedule window used by suffix-constrained
+    /// automatic findings.
     ///
     /// The terminal bound counts controllable explorer interventions
     /// (overrides, preemptions, and campaign branch selections) so trailing
@@ -205,6 +455,7 @@ impl MinimizationConfig {
                 basis,
             }),
             causally_relevant_seqs: None,
+            max_evaluations: None,
         }
     }
 
@@ -215,10 +466,18 @@ impl MinimizationConfig {
     }
 
     pub(super) fn validates_schedule(&self, schedule: &Schedule) -> bool {
-        self.interesting_window.is_none_or(|window| {
-            Self::automatic_interesting_suffix(self.seed, schedule).interesting_window
-                == Some(window)
-        })
+        self.interesting_window
+            .is_none_or(|window| match window.basis() {
+                InterestingScheduleWindowBasis::FullControllableWindow => {
+                    Self::automatic_full_controllable_window(self.seed, schedule).interesting_window
+                        == Some(window)
+                }
+                InterestingScheduleWindowBasis::LatestCampaignBranch
+                | InterestingScheduleWindowBasis::TerminalSuffix => {
+                    Self::automatic_interesting_suffix(self.seed, schedule).interesting_window
+                        == Some(window)
+                }
+            })
     }
 }
 
@@ -283,6 +542,8 @@ pub struct MinimizationRun {
     pub interesting_window: Option<InterestingScheduleWindow>,
     /// Formal-oracle causal relevance hint supplied to this run, when present.
     pub causally_relevant_seqs: Option<BTreeSet<u64>>,
+    /// Explicit evaluation budget override supplied to this run, when present.
+    pub max_evaluations: Option<usize>,
     /// Failure fingerprint that every accepted candidate preserves.
     pub target_fingerprint: ContentHash,
     /// Original self-contained finding artifact.
@@ -301,6 +562,7 @@ impl MinimizationRun {
             seed: self.seed,
             interesting_window: self.interesting_window,
             causally_relevant_seqs: self.causally_relevant_seqs.clone(),
+            max_evaluations: self.max_evaluations,
         }
     }
     /// Returns the number of accepted shrink candidates.

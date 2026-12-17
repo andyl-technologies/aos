@@ -143,13 +143,16 @@ impl FindingReproductionArtifact {
 
     /// Shrinks this finding while preserving its failure fingerprint.
     ///
-    /// The minimizer admits a bounded lexicographic window of shorter recorded
-    /// schedule subsequences in shortest-first order, then applies seeded
-    /// content-address tie-breaks within that admitted window.
+    /// Runs deterministic causal Zeller delta-debugging (`ddmin`, starting at
+    /// granularity `n = 2`, chunk/complement splitting, doubling up to the
+    /// active removable length) followed by an exact 1-minimality verification
+    /// sweep, bounded by the configured evaluation budget. When formal-oracle
+    /// causal relevance hints are attached, irrelevant removable decisions are
+    /// shed first before running `ddmin` over the surviving decisions.
+    ///
     /// Every candidate is replayed as a self-contained artifact before
-    /// `failure_fingerprint` is consulted, and the first preserving candidate is
-    /// therefore the stable shortest artifact within the compiled bounded
-    /// policy under the supplied failure oracle.
+    /// `failure_fingerprint` is consulted, so the returned minimized artifact is
+    /// deterministically reproducible and replay-verified.
     ///
     /// # Errors
     ///
@@ -177,138 +180,61 @@ impl FindingReproductionArtifact {
             });
         }
 
-        let mut attempts = Vec::new();
-        let mut minimized = original.clone();
-        let candidate_limit = minimization_candidate_limit(&original.artifact);
+        let (minimized, attempts) =
+            run_causal_ddmin_minimization(&original, &config, &mut failure_fingerprint)?;
 
-        // When a formal oracle supplies causally relevant decision sequence
-        // indices, probe shedding all irrelevant steps first. If that preserves
-        // the target failure, we only need to check strictly shorter subsets of
-        // the surviving causally relevant steps, preserving exact shortest
-        // minimization output while avoiding probes over irrelevant steps.
-        let mut tested_shed_schedule: Option<ContentHash> = None;
-        let mut causal_phase_completed = false;
-        if let Some((surviving_kept, shed_candidate)) = causal_irrelevant_shed_candidate(
-            &config,
-            original.artifact.id(),
-            original.artifact.schedule(),
-        )? {
-            let shed_schedule_hash = shed_candidate.schedule.content_hash();
-            tested_shed_schedule = Some(shed_schedule_hash);
-            let configuration = Configuration {
-                def: original.artifact.scenario_def(),
-                schedule: shed_candidate.schedule,
-            };
-            let finding = FindingReproductionArtifact::capture(
-                original.discovery_path,
-                target,
-                original.artifact.scenario_form(),
-                &configuration,
-            )?;
-            let observed_fingerprint = failure_fingerprint(&finding)?;
-            let accepted_candidate = observed_fingerprint == Some(target);
-            attempts.push(MinimizationAttempt {
-                sequence: attempts.len() as u64,
-                removed_indices: shed_candidate.removed_indices,
-                removed_decisions: shed_candidate.removed_decisions,
-                candidate_artifact: finding.artifact.id(),
-                candidate_schedule: finding.artifact.schedule().content_hash(),
-                replayed_state: finding.replay.state,
-                observed_fingerprint,
-                accepted: accepted_candidate,
-            });
-
-            if accepted_candidate {
-                minimized = finding;
-                causal_phase_completed = true;
-                let shorter_candidates = causal_shorter_subset_candidates(
-                    &config,
-                    original.artifact.id(),
-                    original.artifact.schedule(),
-                    &surviving_kept,
-                    candidate_limit.saturating_sub(1),
-                );
-                for candidate in shorter_candidates {
-                    let configuration = Configuration {
-                        def: original.artifact.scenario_def(),
-                        schedule: candidate.schedule,
-                    };
-                    let finding = FindingReproductionArtifact::capture(
-                        original.discovery_path,
-                        target,
-                        original.artifact.scenario_form(),
-                        &configuration,
-                    )?;
-                    let observed_fingerprint = failure_fingerprint(&finding)?;
-                    let accepted_shorter = observed_fingerprint == Some(target);
-                    attempts.push(MinimizationAttempt {
-                        sequence: attempts.len() as u64,
-                        removed_indices: candidate.removed_indices,
-                        removed_decisions: candidate.removed_decisions,
-                        candidate_artifact: finding.artifact.id(),
-                        candidate_schedule: finding.artifact.schedule().content_hash(),
-                        replayed_state: finding.replay.state,
-                        observed_fingerprint,
-                        accepted: accepted_shorter,
-                    });
-                    if accepted_shorter {
-                        minimized = finding;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if !causal_phase_completed {
-            let candidates = minimization_candidates(
-                &config,
-                original.artifact.id(),
-                original.artifact.schedule(),
-                candidate_limit,
-            )?;
-
-            for candidate in candidates {
-                if tested_shed_schedule == Some(candidate.schedule.content_hash()) {
-                    continue;
-                }
-                let configuration = Configuration {
-                    def: original.artifact.scenario_def(),
-                    schedule: candidate.schedule,
-                };
-                let finding = FindingReproductionArtifact::capture(
-                    original.discovery_path,
-                    target,
-                    original.artifact.scenario_form(),
-                    &configuration,
-                )?;
-                let observed_fingerprint = failure_fingerprint(&finding)?;
-                let accepted_candidate = observed_fingerprint == Some(target);
-                attempts.push(MinimizationAttempt {
-                    sequence: attempts.len() as u64,
-                    removed_indices: candidate.removed_indices,
-                    removed_decisions: candidate.removed_decisions,
-                    candidate_artifact: finding.artifact.id(),
-                    candidate_schedule: finding.artifact.schedule().content_hash(),
-                    replayed_state: finding.replay.state,
-                    observed_fingerprint,
-                    accepted: accepted_candidate,
-                });
-
-                if accepted_candidate {
-                    minimized = finding;
-                    break;
-                }
-            }
-        }
-
+        let interesting_window = config.interesting_window();
+        let max_evaluations = config.max_evaluations();
         Ok(MinimizationRun {
             seed: config.seed,
-            interesting_window: config.interesting_window(),
+            interesting_window,
             causally_relevant_seqs: config.causally_relevant_seqs,
+            max_evaluations,
             target_fingerprint: target,
             original,
             minimized,
             attempts,
+        })
+    }
+
+    /// Shrinks this finding while preserving both the target [`FailureKind`] and
+    /// policy-projected [`FailureSignatureKey`].
+    ///
+    /// Supports property/assertion violations, deterministic timeouts
+    /// ([`FailureKind::Timeout`]), guest crashes and hangs
+    /// ([`FailureKind::GuestCrash`]), and formal-oracle workload violations
+    /// ([`LeanWorkloadViolation`]). Any candidate producing a different failure
+    /// kind or signature key is rejected so unrelated failures cannot masquerade
+    /// as reproductions of the original finding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] when `target_signature` does not project under
+    /// `policy`, when the starting artifact fails validation or does not
+    /// reproduce `target_signature`, or when candidate replay or
+    /// `signature_oracle` fails.
+    pub fn minimize_preserving_signature<F>(
+        &self,
+        config: MinimizationConfig,
+        policy: SignaturePolicy,
+        target_signature: &FailureSignature,
+        mut signature_oracle: F,
+    ) -> Result<MinimizationRun, EngineError>
+    where
+        F: FnMut(&FindingReproductionArtifact) -> Result<Option<FailureSignature>, EngineError>,
+    {
+        let target_fingerprint = self.finding_fingerprint;
+        let target_kind = target_signature.failure_kind;
+        let target_key = target_signature.signature_key(policy)?;
+        self.minimize(config, |candidate| {
+            let Some(observed) = signature_oracle(candidate)? else {
+                return Ok(None);
+            };
+            if observed.failure_kind != target_kind {
+                return Ok(None);
+            }
+            let observed_key = observed.signature_key(policy)?;
+            Ok((observed_key == target_key).then_some(target_fingerprint))
         })
     }
 
