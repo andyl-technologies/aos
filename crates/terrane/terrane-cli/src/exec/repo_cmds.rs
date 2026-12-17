@@ -12,9 +12,10 @@ use ed25519_dalek::SigningKey;
 use serde_json::json;
 use terrane_catalog::provenance::{DigestTarget, Endorsement};
 use terrane_catalog::recall::{RecallEntry, RecallTarget};
-use terrane_checkout::{ingest_root, scan_directory};
+use terrane_checkout::{ingest_root, scan_directory_streaming};
 use terrane_core::algebra::{MergePolicy, merge as merge_trees};
 use terrane_core::base::Kind;
+use terrane_core::chunker::ChunkerProfile;
 use terrane_core::history::MergeBaseResult;
 use terrane_core::ident::{format_digest, hex_encode};
 use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace};
@@ -22,7 +23,6 @@ use terrane_core::tree::Node;
 use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, StoreKey};
-use terrane_format::manifest::store_file;
 use terrane_format::records::{
     RawRestoreRequest, RestoreTargets, StoreRecord, restore_raw_plan_from,
 };
@@ -286,10 +286,8 @@ pub(super) async fn cmd_commit(
         let scan_join = tokio::task::spawn_blocking(move || {
             let mut pending: ObjBatch = Vec::new();
             let mut pending_bytes: usize = 0;
-            let found = scan_directory(&dir_owned, |bytes| {
-                let (cref, objs) = store_file(bytes)
-                    .map_err(|err| terrane_checkout::CheckoutError::Content(err.to_string()))?;
-                for obj in objs {
+            let found =
+                scan_directory_streaming(&dir_owned, ChunkerProfile::production_ref(), |obj| {
                     pending_bytes = pending_bytes.saturating_add(obj.body.len());
                     pending.push((obj.kind, obj.id, obj.body));
                     if pending.len() >= BATCH_MAX_ITEMS || pending_bytes >= BATCH_MAX_BYTES {
@@ -301,9 +299,8 @@ pub(super) async fn cmd_commit(
                             )
                         })?;
                     }
-                }
-                Ok(cref)
-            })?;
+                    Ok(())
+                })?;
             if !pending.is_empty() {
                 batch_tx.blocking_send(pending).map_err(|_| {
                     terrane_checkout::CheckoutError::Content(

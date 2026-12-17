@@ -212,9 +212,13 @@
 
   renderDomainCache = slug: let
     domCfg = cfg.cache.domains.${slug};
+    configDomain =
+      if domCfg.domain == "public"
+      then "public"
+      else lib.removePrefix "private/" domCfg.domain;
   in ''
     [[caches]]
-    domain = ${builtins.toJSON domCfg.domain}
+    domain = ${builtins.toJSON configDomain}
     directory = ${builtins.toJSON domCfg.directory}
     limit = ${toString domCfg.limit}
     grace = ${toString domCfg.grace}
@@ -243,7 +247,7 @@
     address = ${builtins.toJSON cfg.gateway.address}
     ${tlsLines}maxPack = ${toString cfg.gateway.maxPack}
     maxScanLimit = ${toString cfg.gateway.maxScanLimit}
-    ${lib.optionalString (cfg.gateway.defaultSelector != null) "defaultSelector = ${builtins.toJSON cfg.gateway.defaultSelector}\n"}${lib.optionalString (cfg.gateway.accessTouchTokenFile != null) "accessTouchTokenFile = ${builtins.toJSON cfg.gateway.accessTouchTokenFile}\n"}'';
+    ${lib.optionalString (cfg.gateway.defaultSelector != null) "defaultSelector = ${builtins.toJSON cfg.gateway.defaultSelector}\n"}${lib.optionalString (cfg.gateway.accessTouchTokenFile != null) "accessTouchTokenFile = ${builtins.toJSON cfg.gateway.accessTouchTokenFile}\n"}${lib.optionalString (cfg.gateway.surfaceBearerTokens != null) "surfaceBearerTokens = ${builtins.toJSON cfg.gateway.surfaceBearerTokens}\n"}'';
 
   renderQuorumRule = rule: ''
     [[catalog.quorumRules]]
@@ -499,6 +503,34 @@
   notifySupervision = {
     startup_protocol = "notification";
     notification_access = "main-process";
+  };
+
+  isValidMemoryMax = value:
+    value == "infinity" || builtins.match "([1-9][0-9]*|0)([BKMGT]?)" value != null;
+
+  parseMemoryMax = value:
+    if value == "infinity"
+    then {kind = "unbounded";}
+    else let
+      match = builtins.match "([1-9][0-9]*|0)([BKMGT]?)" value;
+      multipliers = {
+        "" = 1;
+        "B" = 1;
+        "K" = 1024;
+        "M" = 1048576;
+        "G" = 1073741824;
+        "T" = 1099511627776;
+      };
+    in
+      if match == null
+      then throw "Invalid Terrane memoryMax value '${value}': expected bytes with optional B/K/M/G/T suffix or \"infinity\"."
+      else {
+        kind = "maximum";
+        value = (builtins.fromJSON (builtins.elemAt match 0)) * multipliers.${builtins.elemAt match 1};
+      };
+
+  memoryMaxResources = value: {
+    memory_max_bytes = parseMemoryMax value;
   };
 
   storeGcInaccessibleMount = lib.optional (cfg.storeKind == "directory") {
@@ -781,6 +813,7 @@
         stop_timeout_millis = 30000;
       };
       supervision = notifySupervision;
+      resources = memoryMaxResources domCfg.sealMemoryMax;
       dependencies = {
         after = ["local-fs.target" "terrane-accounts.service" "${setupUnit}.service"];
         requires = ["terrane-accounts.service" "${setupUnit}.service"];
@@ -863,6 +896,7 @@
         stop_timeout_millis = 30000;
       };
       supervision = notifySupervision;
+      resources = memoryMaxResources domCfg.memoryMax;
       dependencies = {
         after = ["local-fs.target" "terrane-accounts.service" "${setupUnit}.service" "${sealUnit}.service"];
         requires = ["terrane-accounts.service" "${setupUnit}.service"];
@@ -1164,6 +1198,24 @@ in {
           == null
           || isNonRootCleanAbsolutePath cfg.gateway.accessTouchTokenFile;
         message = "aos.terrane.gateway.accessTouchTokenFile must be a clean non-root absolute path";
+      }
+      {
+        assertion =
+          cfg.gateway.surfaceBearerTokens
+          == null
+          || isNonRootCleanAbsolutePath cfg.gateway.surfaceBearerTokens;
+        message = "aos.terrane.gateway.surfaceBearerTokens must be a clean non-root absolute path";
+      }
+      {
+        assertion =
+          isValidMemoryMax cfg.gateway.memoryMax
+          && isValidMemoryMax cfg.compactor.memoryMax
+          && isValidMemoryMax cfg.collector.memoryMax
+          && isValidMemoryMax cfg.cache.memoryMax
+          && isValidMemoryMax cfg.cache.sealMemoryMax
+          && isValidMemoryMax cfg.fuseMount.memoryMax
+          && builtins.all (slug: isValidMemoryMax cfg.cache.domains.${slug}.memoryMax && isValidMemoryMax cfg.cache.domains.${slug}.sealMemoryMax) domainCacheNames;
+        message = "every Terrane memoryMax/sealMemoryMax option must be \"infinity\" or a non-negative integer with optional B/K/M/G/T suffix";
       }
       {
         assertion =
@@ -1649,6 +1701,7 @@ in {
             stop_timeout_millis = 30000;
           };
           supervision = notifySupervision;
+          resources = memoryMaxResources cfg.gateway.memoryMax;
           dependencies = {
             after = ["network-online.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"];
             requires = ["terrane-accounts.service"];
@@ -1711,6 +1764,7 @@ in {
             stop_timeout_millis = 30000;
           };
           supervision = notifySupervision;
+          resources = memoryMaxResources cfg.collector.memoryMax;
           dependencies = {
             after =
               ["network-online.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"]
@@ -1766,6 +1820,7 @@ in {
             stop_timeout_millis = 30000;
           };
           supervision = notifySupervision;
+          resources = memoryMaxResources cfg.compactor.memoryMax;
           dependencies = {
             after =
               ["network-online.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"]
@@ -1916,6 +1971,7 @@ in {
             stop_timeout_millis = 30000;
           };
           supervision = notifySupervision;
+          resources = memoryMaxResources cfg.cache.sealMemoryMax;
           dependencies = {
             after = ["local-fs.target" "terrane-accounts.service" "terrane-cache-setup.service"];
             requires = ["terrane-accounts.service" "terrane-cache-setup.service"];
@@ -1996,6 +2052,7 @@ in {
             stop_timeout_millis = 30000;
           };
           supervision = notifySupervision;
+          resources = memoryMaxResources cfg.cache.memoryMax;
           dependencies = {
             after = ["local-fs.target" "terrane-accounts.service" "terrane-cache-setup.service" "terrane-seal.service"];
             requires = ["terrane-accounts.service" "terrane-cache-setup.service"];
@@ -2091,6 +2148,7 @@ in {
               stop_timeout_millis = 30000;
             };
             supervision = notifySupervision;
+            resources = memoryMaxResources cfg.fuseMount.memoryMax;
             dependencies = {
               after = ["terrane-accounts.service" "terrane-cached.service"];
               requires = ["terrane-accounts.service"];

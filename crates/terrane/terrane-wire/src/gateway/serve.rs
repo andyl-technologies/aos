@@ -1055,7 +1055,7 @@ fn wal_append_checks_ok<C: GatewayConfig>(
             let Ok(rec) = record_of_attributed(&auth_scheme, &ae) else {
                 return false;
             };
-            if let Some(root) = config.closure_of(&rec) {
+            if let Some(root) = config.publish_root_of(&rec) {
                 let ds = live_store.get_or_insert_with(|| {
                     let visible = store.masked_for_route(readable, route);
                     let visible_backing = backing.map(|b| b.masked_for_route(readable, route));

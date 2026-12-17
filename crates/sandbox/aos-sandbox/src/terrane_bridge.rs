@@ -54,8 +54,11 @@ use terrane_catalog::wal::{EntryKind, WalEntry};
 use terrane_checkout::fs::{CheckoutError, execute_checkout, scan_directory};
 use terrane_checkout::model::ingest_root;
 use terrane_core::base::{ContentRef, Digest, Kind};
+use terrane_core::chunker::ChunkerProfile;
 use terrane_core::history::Commit;
-use terrane_core::ident::{format_digest, hex_decode, hex_encode, object_id, parse_digest};
+use terrane_core::ident::{
+    FILE_DOMAIN, format_digest, hex_decode, hex_encode, object_id, parse_digest,
+};
 use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace, decode_ref_op, encode_ref_op};
 use terrane_core::tree::Node;
 use terrane_format::commit::{
@@ -1282,14 +1285,17 @@ async fn resolve_terrane_tree_verified_from_store(
         ));
     }
 
-    // 3. Derive lazy sealed file keys strictly from `ContentRef` digests so
-    //    `terrane-fuse` starts immediately without downloading file chunks.
-    let mut sealed_set: BTreeSet<Digest> = BTreeSet::new();
-    collect_lazy_sealed_ids(&narrowed, &mut sealed_set);
+    // 3. Stream verified file chunks (O(1 chunk) RAM, zero sealed-cache writes)
+    //    to compute canonical `file_id = BLAKE3("terrane-file-v1\0" || bytes)`
+    //    expected by `terrane-cached`, `terrane-seal`, and `terrane-fuse`.
+    let sealed_map = compute_sealed_file_ids(&narrowed, &backing).await?;
+    let sealed_set: BTreeSet<Digest> = sealed_map.values().copied().collect();
     let sealed_file_ids: Vec<Digest> = sealed_set.into_iter().collect();
 
-    let structural_index = IndexBuilder::compile(&narrowed, lazy_sealed_file_id)
-        .map_err(|e| format!("compile Terrane structural index: {e}"))?;
+    let structural_index = IndexBuilder::compile(&narrowed, |cref| {
+        sealed_map.get(cref).copied().unwrap_or(Digest::ZERO)
+    })
+    .map_err(|e| format!("compile Terrane structural index: {e}"))?;
     let _view = IndexView::validate(&structural_index)
         .map_err(|e| format!("validate Terrane structural index: {e}"))?;
 
@@ -1340,24 +1346,110 @@ fn parse_pack_id_from_key(key: &str) -> Option<Digest> {
     Digest::try_from(raw.as_slice()).ok()
 }
 
-fn lazy_sealed_file_id(cref: &ContentRef) -> Digest {
-    match cref {
-        ContentRef::Inline(d) | ContentRef::Chunked(d) => *d,
-    }
-}
+async fn compute_sealed_file_ids(
+    tree: &Node,
+    backing: &DemandTreeBacking,
+) -> Result<BTreeMap<ContentRef, Digest>, String> {
+    let mut sealed_ids = BTreeMap::new();
+    let mut stack = vec![tree];
+    let profile = ChunkerProfile::production();
 
-fn collect_lazy_sealed_ids(node: &Node, out: &mut BTreeSet<Digest>) {
-    match node {
-        Node::File { content, .. } => {
-            out.insert(lazy_sealed_file_id(content));
-        }
-        Node::Symlink(_) => {}
-        Node::Dir(entries) => {
-            for (_, child) in entries {
-                collect_lazy_sealed_ids(child, out);
+    while let Some(node) = stack.pop() {
+        match node {
+            Node::Dir(entries) => {
+                for (_, child) in entries {
+                    stack.push(child);
+                }
             }
+            Node::File { content, size, .. } => {
+                if sealed_ids.contains_key(content) {
+                    continue;
+                }
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(FILE_DOMAIN.as_bytes());
+                hasher.update(&[0x00]);
+                match *content {
+                    ContentRef::Inline(chunk_id) => {
+                        let raw = backing
+                            .load_object(Kind::Chunk, chunk_id)
+                            .await?
+                            .ok_or_else(|| {
+                                format!(
+                                    "missing inline chunk {} for mount index",
+                                    format_digest(&chunk_id)
+                                )
+                            })?;
+                        if raw.len() as u64 != *size {
+                            return Err(format!(
+                                "inline chunk {} length {} != tree size {size}",
+                                format_digest(&chunk_id),
+                                raw.len()
+                            ));
+                        }
+                        hasher.update(&raw);
+                    }
+                    ContentRef::Chunked(manifest_id) => {
+                        let raw = backing
+                            .load_object(Kind::Manifest, manifest_id)
+                            .await?
+                            .ok_or_else(|| {
+                                format!(
+                                    "missing manifest {} for mount index",
+                                    format_digest(&manifest_id)
+                                )
+                            })?;
+                        let manifest = decode_manifest(&raw)
+                            .map_err(|e| format!("decode manifest for mount index: {e}"))?;
+                        if !manifest.shaped(&profile) {
+                            return Err(format!(
+                                "manifest {} failed shape check for mount index",
+                                format_digest(&manifest_id)
+                            ));
+                        }
+                        if manifest.size != *size {
+                            return Err(format!(
+                                "manifest {} size {} != tree size {size}",
+                                format_digest(&manifest_id),
+                                manifest.size
+                            ));
+                        }
+                        let mut seen_bytes = 0u64;
+                        for (chunk_id, expected_len) in manifest.chunks {
+                            let chunk_raw = backing
+                                .load_object(Kind::Chunk, chunk_id)
+                                .await?
+                                .ok_or_else(|| {
+                                    format!(
+                                        "missing chunk {} for mount index",
+                                        format_digest(&chunk_id)
+                                    )
+                                })?;
+                            if chunk_raw.len() as u64 != expected_len {
+                                return Err(format!(
+                                    "chunk {} length {} != manifest length {expected_len}",
+                                    format_digest(&chunk_id),
+                                    chunk_raw.len()
+                                ));
+                            }
+                            hasher.update(&chunk_raw);
+                            seen_bytes = seen_bytes.saturating_add(expected_len);
+                        }
+                        if seen_bytes != manifest.size {
+                            return Err(format!(
+                                "manifest {} chunk sum {seen_bytes} != declared size {}",
+                                format_digest(&manifest_id),
+                                manifest.size
+                            ));
+                        }
+                    }
+                }
+                sealed_ids.insert(*content, Digest::new(*hasher.finalize().as_bytes()));
+            }
+            Node::Symlink(_) => {}
         }
     }
+
+    Ok(sealed_ids)
 }
 
 fn select_subpath(root: &Node, subpath: &str) -> Result<Node, String> {

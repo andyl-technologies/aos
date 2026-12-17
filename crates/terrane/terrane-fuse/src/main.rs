@@ -13,6 +13,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -97,6 +98,77 @@ fn install_signal_handlers() -> Result<(), String> {
     install_signal_handler(libc::SIGINT, handle_shutdown_signal, 0)?;
     install_signal_handler(libc::SIGTERM, handle_shutdown_signal, 0)?;
     install_signal_handler(libc::SIGHUP, handle_reload_signal, libc::SA_RESTART)?;
+    Ok(())
+}
+
+/// Preserves discretionary group access to `cache_socket` and its parent
+/// directory when `terrane-fuse` starts as `euid == 0` before dropping
+/// capabilities.
+///
+/// Without `CAP_DAC_OVERRIDE`, a `uid=0, gid=0` server cannot traverse a
+/// `3770 terrane-cache:terrane-cache` IPC directory or reconnect to a
+/// `0660 terrane-cache:terrane-cache` `cache.sock` unless the socket's owning
+/// group is present in its supplementary group list. Unprivileged invocations
+/// (such as systemd's `User=terrane-fuse` with `SupplementaryGroups=terrane-cache`)
+/// return immediately.
+fn preserve_cache_socket_group_access(cache_socket: &Path) -> Result<(), String> {
+    // SAFETY: `geteuid` takes no arguments and has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Ok(());
+    }
+
+    let mut needed_gids = Vec::with_capacity(2);
+    if let Ok(meta) = std::fs::metadata(cache_socket) {
+        needed_gids.push(meta.gid());
+    }
+    if let Some(parent) = cache_socket.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(meta) = std::fs::metadata(parent)
+    {
+        needed_gids.push(meta.gid());
+    }
+
+    // SAFETY: `getegid` takes no arguments and has no preconditions.
+    let egid = unsafe { libc::getegid() };
+    // SAFETY: Passing `(0, null)` queries the current supplementary group count.
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count < 0 {
+        return Err(format!("getgroups(count): {}", io::Error::last_os_error()));
+    }
+    let mut groups = vec![0 as libc::gid_t; usize::try_from(count).unwrap_or(0)];
+    if !groups.is_empty() {
+        // SAFETY: `groups` has capacity for `count` `gid_t` elements.
+        let read = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+        if read < 0 {
+            return Err(format!("getgroups: {}", io::Error::last_os_error()));
+        }
+        groups.truncate(usize::try_from(read).unwrap_or(0));
+    }
+
+    let initial_len = groups.len();
+    for gid in needed_gids {
+        if gid != egid && !groups.contains(&gid) {
+            groups.push(gid);
+        }
+    }
+    if groups.len() == initial_len {
+        return Ok(());
+    }
+
+    // SAFETY: `groups` is a valid slice of `libc::gid_t` values and this runs
+    // on the main thread before spawning worker threads or dropping caps.
+    if unsafe { libc::setgroups(groups.len(), groups.as_ptr()) } != 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EPERM) {
+            tracing::warn!(
+                error = %err,
+                "setgroups skipped before capability drop (unprivileged user namespace?)"
+            );
+            return Ok(());
+        }
+        return Err(format!("setgroups(cache socket gid): {err}"));
+    }
+
     Ok(())
 }
 
@@ -478,6 +550,7 @@ fn start_mounted_generation(
                 drop(mount_lock);
 
                 if mode == ReaderMode::Pinned {
+                    preserve_cache_socket_group_access(cache_socket)?;
                     drop_all_capabilities()?;
                 }
                 install_fuse_seccomp(mode == ReaderMode::Following)?;
@@ -503,6 +576,7 @@ fn start_mounted_generation(
             drop(mount_lock);
 
             if mode == ReaderMode::Pinned {
+                preserve_cache_socket_group_access(cache_socket)?;
                 drop_all_capabilities()?;
             }
             install_fuse_seccomp(mode == ReaderMode::Following)?;
@@ -573,6 +647,7 @@ fn run_inherited_fd(
             .map_err(|err| format!("initialize FUSE server: {err}"))?,
     );
     if mode == ReaderMode::Pinned {
+        preserve_cache_socket_group_access(cache_socket)?;
         drop_all_capabilities()?;
     }
     install_fuse_seccomp(false)?;

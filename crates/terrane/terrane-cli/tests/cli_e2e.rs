@@ -1487,9 +1487,17 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
     assert_eq!(fs::read(checkout_dir.join("b.txt"))?, b"keep\n");
     assert_eq!(fs::read(checkout_dir.join("c.txt"))?, b"added\n");
     let fetches_after_cold = gw_state.get_pack_count.load(Ordering::Relaxed);
-    assert_eq!(fetches_after_cold, known_ids.len());
+    // `checkout heads/main` needs c2's commit/tree pack plus the chunk packs for
+    // `a.txt`, `b.txt`, and `c.txt` (at least 3 of the 4 packs; c1's commit pack
+    // is skipped if its digest happens to sort last in `BTreeSet` order).
+    assert!(
+        (3..=known_ids.len()).contains(&fetches_after_cold),
+        "expected 3..={} cold pack fetches, got {fetches_after_cold}",
+        known_ids.len()
+    );
 
-    // Subsequent blame against cache_b hits the local disk cache with zero new HTTP fetches!
+    // `blame` walks c2 -> c1 (fetching c1's commit pack if checkout did not need
+    // it), leaving all packs cached on disk so a repeat `blame` performs 0 fetches!
     let inv_blame = build_gateway_invocation(
         &["blame"],
         &["heads/main", "c.txt"],
@@ -1504,10 +1512,23 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
             .await
             .map_err(|e| e.message)?,
     )?;
-    assert_eq!(blame_json["introduced"], Value::String(c2_id));
+    assert_eq!(blame_json["introduced"], Value::String(c2_id.clone()));
+    let fetches_after_blame = gw_state.get_pack_count.load(Ordering::Relaxed);
+    assert!(
+        fetches_after_blame <= known_ids.len(),
+        "expected <= {} total pack fetches after blame, got {fetches_after_blame}",
+        known_ids.len()
+    );
+
+    let blame_json_cached: Value = serde_json::from_str(
+        &execute_with_pack_cache(&inv_blame, &cache_b)
+            .await
+            .map_err(|e| e.message)?,
+    )?;
+    assert_eq!(blame_json_cached["introduced"], Value::String(c2_id));
     assert_eq!(
         gw_state.get_pack_count.load(Ordering::Relaxed),
-        fetches_after_cold
+        fetches_after_blame
     );
 
     Ok(())
