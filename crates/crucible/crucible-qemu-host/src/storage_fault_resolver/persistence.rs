@@ -66,6 +66,7 @@ pub fn resolve_block_persistence_media_directive<'a>(
             || matches!(
                 action.mapping_output.as_ref(),
                 ResolvedMappingOutput::Activation { active: false }
+                    | ResolvedMappingOutput::Hazard { fired: false, .. }
             )
         {
             continue;

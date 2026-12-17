@@ -45,7 +45,8 @@ pub(super) fn resolved_mapping_output_digest(
         ),
         ResolvedMappingOutput::Hazard {
             probability_millionths,
-        } => format!("hazard={probability_millionths}"),
+            fired,
+        } => format!("hazard={probability_millionths};fired={fired}"),
         ResolvedMappingOutput::Impulse { event } => {
             format!("impulse={}", encoded_value_material(event)?)
         }

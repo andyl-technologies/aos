@@ -157,6 +157,7 @@ pub(super) fn resolved_mapping_output(
     binding: &FaultBinding,
     values: &[SignalValue],
     activation_value: bool,
+    fired: bool,
 ) -> Result<ResolvedMappingOutput, BindingRuntimeError> {
     match binding.mapping() {
         BindingMapping::ActiveWhenTrue { .. }
@@ -178,6 +179,7 @@ pub(super) fn resolved_mapping_output(
             Some(SignalValue::ProbabilityMillionths(probability_millionths)) => {
                 Ok(ResolvedMappingOutput::Hazard {
                     probability_millionths: *probability_millionths,
+                    fired,
                 })
             }
             _ => Err(BindingRuntimeError::MappingType),

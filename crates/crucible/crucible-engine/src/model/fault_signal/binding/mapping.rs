@@ -315,10 +315,12 @@ pub enum ResolvedMappingOutput {
         /// Canonical mapped value.
         value: SignalValue,
     },
-    /// A keyed hazard fired with this admitted probability.
+    /// A keyed hazard evaluated with this admitted probability and authoritative firing outcome.
     Hazard {
-        /// Probability used for the deterministic opportunity decision.
+        /// Probability used for the deterministic opportunity decision (provenance/replay evidence).
         probability_millionths: u32,
+        /// Authoritative single-draw (or `BranchOutcome`-overridden) firing outcome.
+        fired: bool,
     },
     /// One typed event produced an impulse.
     Impulse {

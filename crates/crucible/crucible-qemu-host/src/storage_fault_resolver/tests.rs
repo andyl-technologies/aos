@@ -568,6 +568,7 @@ fn latency_uses_typed_dynamic_value_and_checked_sum() {
         },
         ResolvedMappingOutput::Hazard {
             probability_millionths: 1_000_000,
+            fired: true,
         },
     );
 
@@ -668,6 +669,7 @@ fn production_resolver_mutates_capacity_service_and_delivery_directives() {
         },
         ResolvedMappingOutput::Hazard {
             probability_millionths: 1_000_000,
+            fired: true,
         },
     );
     assert_eq!(reordered.additional_latency_nanos, 75);
@@ -686,6 +688,7 @@ fn production_resolver_mutates_capacity_service_and_delivery_directives() {
         },
         ResolvedMappingOutput::Hazard {
             probability_millionths: 1_000_000,
+            fired: true,
         },
     );
     assert_eq!(duplicated.duplicate_completions.len(), 2);

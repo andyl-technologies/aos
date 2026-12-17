@@ -134,6 +134,7 @@ fn keyed_choices_are_reproducible_and_scenario_owned() {
         },
         ResolvedMappingOutput::Hazard {
             probability_millionths: 1_000_000,
+            fired: true,
         },
     );
     let request = BlockRequest::read(5, 512, 512);
@@ -152,9 +153,39 @@ fn keyed_choices_are_reproducible_and_scenario_owned() {
 }
 
 #[test]
-fn hazard_probability_uses_the_request_keyed_draw() {
-    let latency = action(
-        "small-hazard",
+fn parameter_probability_uses_the_request_keyed_draw_and_hazard_honors_authoritative_fired() {
+    let parameter_latency = action(
+        "small-parameter-probability",
+        EffectLifetime::Opportunity,
+        FaultPhase::Resolve,
+        StorageEffectSpecification::Latency {
+            operations: OperationSet::new(vec![FaultOperation::StorageRead])
+                .unwrap_or_else(|error| panic!("operation set should be valid: {error}")),
+            extra_nanos: 1,
+            jitter_nanos: 0,
+        },
+        ResolvedMappingOutput::Parameter {
+            parameter: MappedEffectParameter::Probability,
+            value: SignalValue::ProbabilityMillionths(1),
+        },
+    );
+    let request = BlockRequest::read(5, 512, 512);
+    let expected = keyed_inclusive(
+        context(),
+        &parameter_latency,
+        &request,
+        b"storage.effect-probability.v1",
+        999_999,
+    ) < 1;
+
+    assert_eq!(
+        probability_applies(context(), &parameter_latency, &request, 1_000_000)
+            .unwrap_or_else(|error| panic!("parameter probability should resolve: {error}")),
+        expected
+    );
+
+    let fired_hazard = action(
+        "small-hazard-fired",
         EffectLifetime::Opportunity,
         FaultPhase::Resolve,
         StorageEffectSpecification::Latency {
@@ -165,21 +196,32 @@ fn hazard_probability_uses_the_request_keyed_draw() {
         },
         ResolvedMappingOutput::Hazard {
             probability_millionths: 1,
+            fired: true,
         },
     );
-    let request = BlockRequest::read(5, 512, 512);
-    let expected = keyed_inclusive(
-        context(),
-        &latency,
-        &request,
-        b"storage.effect-probability.v1",
-        999_999,
-    ) < 1;
+    let suppressed_hazard = action(
+        "large-hazard-not-fired",
+        EffectLifetime::Opportunity,
+        FaultPhase::Resolve,
+        StorageEffectSpecification::Latency {
+            operations: OperationSet::new(vec![FaultOperation::StorageRead])
+                .unwrap_or_else(|error| panic!("operation set should be valid: {error}")),
+            extra_nanos: 1,
+            jitter_nanos: 0,
+        },
+        ResolvedMappingOutput::Hazard {
+            probability_millionths: 999_999,
+            fired: false,
+        },
+    );
 
-    assert_eq!(
-        probability_applies(context(), &latency, &request, 1_000_000)
-            .unwrap_or_else(|error| panic!("hazard should resolve: {error}")),
-        expected
+    assert!(
+        probability_applies(context(), &fired_hazard, &request, 0)
+            .unwrap_or_else(|error| panic!("fired hazard should resolve: {error}"))
+    );
+    assert!(
+        !probability_applies(context(), &suppressed_hazard, &request, 1_000_000)
+            .unwrap_or_else(|error| panic!("suppressed hazard should resolve: {error}"))
     );
 }
 
@@ -199,6 +241,7 @@ fn opportunity_action_requires_exact_opportunity_identity() {
         },
         ResolvedMappingOutput::Hazard {
             probability_millionths: 1_000_000,
+            fired: true,
         },
     );
 
@@ -420,4 +463,384 @@ fn independently_sampled_storage_phases_merge_without_erasing_prior_fields() {
     assert_eq!(accumulated.execution_ticks, 31);
     assert_eq!(accumulated.additional_latency_nanos, 18);
     assert_eq!(accumulated.error_result, Some(BlockFaultResult::IoError));
+}
+
+#[derive(Default)]
+struct AcceptStorageSink {
+    prepared: Option<crucible_engine::model::PreparedActionBatch>,
+}
+
+impl crucible_engine::model::FaultActionSink for AcceptStorageSink {
+    fn prepare_batch(
+        &mut self,
+        actions: &[ResolvedBindingAction],
+    ) -> Result<
+        crucible_engine::model::PreparedActionBatch,
+        Box<crucible_engine::model::RejectedActionBatch>,
+    > {
+        let batch = crucible_engine::model::PreparedActionBatch {
+            transaction: ContentHash::from_bytes(b"storage-hazard-test-tx"),
+            results: actions
+                .iter()
+                .map(|action| crucible_engine::model::PreparedActionResult {
+                    action: action.id(),
+                    precondition: None,
+                    observation: crucible_engine::model::FaultObservation {
+                        semantic_version: crucible_engine::model::FAULT_RUNTIME_STATE_VERSION,
+                        kind: crucible_engine::model::FaultObservationKind::EffectCommitted,
+                        coordinate: action.coordinate,
+                        binding: Some(action.binding.clone()),
+                        target: Some(action.target.clone()),
+                        opportunity: action.opportunity,
+                        evidence: ContentHash::from_bytes(b"storage-hazard-evidence"),
+                    },
+                })
+                .collect(),
+        };
+        self.prepared = Some(batch.clone());
+        Ok(batch)
+    }
+
+    fn commit_batch(
+        &mut self,
+        transaction: ContentHash,
+    ) -> Result<
+        crucible_engine::model::PreparedActionBatch,
+        crucible_engine::model::FaultActionCommitError,
+    > {
+        self.prepared
+            .take()
+            .filter(|batch| batch.transaction == transaction)
+            .ok_or(crucible_engine::model::FaultActionCommitError::Fatal(
+                crucible_engine::model::FaultRuntimeError::UnknownAdapterTransaction,
+            ))
+    }
+
+    fn abort_batch(
+        &mut self,
+        _transaction: ContentHash,
+    ) -> Result<(), crucible_engine::model::FaultRuntimeError> {
+        Ok(())
+    }
+}
+
+struct EmptySignalArtifacts;
+
+impl crucible_engine::model::SignalArtifactProvider for EmptySignalArtifacts {
+    fn inverse_cdf_table(
+        &self,
+        _content: &ContentHash,
+    ) -> Result<
+        crucible_engine::model::InverseCdfTable,
+        crucible_engine::model::SignalEvaluationError,
+    > {
+        Err(
+            crucible_engine::model::SignalEvaluationError::ArtifactContentMismatch(
+                ContentHash::default(),
+            ),
+        )
+    }
+
+    fn evaluate_artifact_source(
+        &self,
+        _node: &crucible_engine::model::SignalNode,
+        _source: &crucible_engine::model::SignalSourceSpecification,
+        _coordinate: &crucible_engine::model::SignalCoordinate,
+        _same_coordinate_sequence: u64,
+        _choice: &crucible_engine::model::SignalChoiceContext,
+        _inputs: &[crucible_engine::model::EvaluatedSignal],
+        _resource_limits: crucible_engine::model::FaultResourceLimits,
+    ) -> Result<
+        crucible_engine::model::EvaluatedSignal,
+        crucible_engine::model::SignalEvaluationError,
+    > {
+        Err(
+            crucible_engine::model::SignalEvaluationError::ArtifactContentMismatch(
+                ContentHash::default(),
+            ),
+        )
+    }
+}
+
+fn storage_hazard_program_and_binding(
+    probability_millionths: u32,
+    search: crucible_engine::model::BindingSearchPolicy,
+) -> (
+    crucible_engine::model::SignalProgram,
+    crucible_engine::model::FaultBinding,
+) {
+    let signal = SignalId::parse("storage-hazard-prob")
+        .unwrap_or_else(|error| panic!("signal ID should be valid: {error}"));
+    let shape = crucible_engine::model::SignalShape::new(
+        crucible_engine::model::SignalValueType::ProbabilityMillionths,
+        crucible_engine::model::SignalUnit::ProbabilityMillionths,
+        0,
+    )
+    .unwrap_or_else(|error| panic!("probability shape should be valid: {error}"));
+    let program = crucible_engine::model::SignalProgram::new(
+        vec![crucible_engine::model::SignalNode {
+            id: signal.clone(),
+            domain: crucible_engine::model::SignalDomain::Operation,
+            output: shape,
+            inputs: Vec::new(),
+            kind: crucible_engine::model::SignalNodeKind::Constant {
+                value: SignalValue::ProbabilityMillionths(probability_millionths),
+            },
+        }],
+        vec![signal.clone()],
+        crucible_engine::model::SignalResourceLimits::default(),
+    )
+    .unwrap_or_else(|error| panic!("signal program should be valid: {error}"));
+    let effect = EffectRequest::new(
+        EFFECT_SEMANTIC_VERSION,
+        EffectLifetime::Opportunity,
+        EffectSpecification::Storage(StorageEffectSpecification::OperationFailure {
+            operations: OperationSet::new(vec![FaultOperation::StorageRead])
+                .unwrap_or_else(|error| panic!("operation set should be valid: {error}")),
+            probability: crucible_engine::model::ProbabilityMillionths::new(probability_millionths)
+                .unwrap_or_else(|error| panic!("probability should be valid: {error}")),
+            status: id("io-error"),
+        }),
+    )
+    .unwrap_or_else(|error| panic!("storage effect should be valid: {error}"));
+    let binding = crucible_engine::model::FaultBinding::new(
+        id("storage-op-failure-hazard"),
+        vec![signal],
+        crucible_engine::model::BindingSampling::AtOpportunity,
+        crucible_engine::model::BindingMapping::Hazard,
+        crucible_engine::model::TargetSelector::Exact(
+            crucible_engine::model::ResolvedTargetSet::new(vec![target()], false)
+                .unwrap_or_else(|error| panic!("target set should be valid: {error}")),
+        ),
+        std::collections::BTreeSet::from([FaultPhase::Resolve]),
+        effect,
+        Some(crucible_engine::model::OpportunityFilter {
+            adapter: crucible_engine::model::FaultAdapter::Storage,
+            operations: OperationSet::new(vec![FaultOperation::StorageRead])
+                .unwrap_or_else(|error| panic!("operation set should be valid: {error}")),
+            phases: std::collections::BTreeSet::from([FaultPhase::Resolve]),
+            target_kinds: std::collections::BTreeSet::from([
+                crucible_engine::model::FaultTargetKind::BlockDevice,
+            ]),
+        }),
+        search,
+        crucible_engine::model::BindingObservabilityPolicy::default(),
+        &program,
+    )
+    .unwrap_or_else(|error| panic!("storage hazard binding should be valid: {error}"));
+    (program, binding)
+}
+
+#[test]
+fn branch_outcome_apply_on_storage_hazard_fires_all_100_opportunities() {
+    let probability = 50_000_u32;
+    let (program, binding) = storage_hazard_program_and_binding(
+        probability,
+        crucible_engine::model::BindingSearchPolicy::BranchOutcome {
+            maximum_branches: PositiveU64::new("maximum_branches", 128)
+                .unwrap_or_else(|error| panic!("branch bound should be valid: {error}")),
+        },
+    );
+    let world = world_with_block_result("io-error", StoragePolicyResult::IoError);
+    let seed = ContentHash::from_bytes(b"storage-branch-outcome-seed");
+    let resolution_context = StorageFaultResolutionContext::new(seed);
+
+    let pairs: Vec<(BlockRequest, u64, FaultOpportunity)> = (1_u64..=100)
+        .map(|sequence| {
+            let request = BlockRequest::read(
+                u32::try_from(sequence).unwrap_or(u32::MAX),
+                sequence * 512,
+                512,
+            );
+            let wire = request
+                .encode()
+                .unwrap_or_else(|error| panic!("request should encode: {error}"));
+            let wire_digest = *blake3::hash(&wire).as_bytes();
+            let opportunity = block_request_fault_opportunity(
+                target(),
+                &request,
+                wire_digest,
+                FaultPhase::Resolve,
+                FaultCoordinate {
+                    virtual_ticks: sequence * 10,
+                    retired_instructions: Some(sequence),
+                },
+                sequence,
+            )
+            .unwrap_or_else(|error| panic!("storage opportunity should be valid: {error}"));
+            (request, sequence, opportunity)
+        })
+        .collect();
+
+    let mut fired_count = 0_usize;
+    for (request, sequence, opportunity) in &pairs {
+        let mut discovery = crucible_engine::model::FaultBindingRuntime::new(
+            &program,
+            vec![binding.clone()],
+            &EmptySignalArtifacts,
+            crucible_engine::model::SignalBoundarySnapshot::default(),
+            seed,
+            crucible_engine::model::FaultResourceLimits::default(),
+        )
+        .unwrap_or_else(|error| panic!("discovery runtime should initialize: {error}"));
+        discovery
+            .evaluate_boundary(
+                FaultCoordinate {
+                    virtual_ticks: 0,
+                    retired_instructions: Some(0),
+                },
+                0,
+                &mut AcceptStorageSink::default(),
+            )
+            .unwrap_or_else(|error| panic!("discovery boundary should succeed: {error}"));
+        let discovered = discovery
+            .evaluate_opportunity(opportunity, 0, &mut AcceptStorageSink::default())
+            .unwrap_or_else(|error| panic!("discovery evaluation should succeed: {error}"));
+        let choice = &discovered.search_choices[0];
+        let apply_overrides = std::collections::BTreeMap::from([(
+            choice.id,
+            crucible_engine::model::SearchOverride {
+                candidate_index: 1,
+                candidates_digest: choice.candidates_digest,
+                candidate: crucible_engine::model::BindingSearchCandidate::Outcome(true),
+                parent_branch: None,
+            },
+        )]);
+
+        let mut runtime = crucible_engine::model::FaultBindingRuntime::new_with_search_overrides(
+            &program,
+            vec![binding.clone()],
+            &EmptySignalArtifacts,
+            crucible_engine::model::SignalBoundarySnapshot::default(),
+            seed,
+            crucible_engine::model::FaultResourceLimits::default(),
+            apply_overrides,
+        )
+        .unwrap_or_else(|error| panic!("overridden runtime should initialize: {error}"));
+        runtime
+            .evaluate_boundary(
+                FaultCoordinate {
+                    virtual_ticks: 0,
+                    retired_instructions: Some(0),
+                },
+                0,
+                &mut AcceptStorageSink::default(),
+            )
+            .unwrap_or_else(|error| panic!("overridden boundary should succeed: {error}"));
+        let evaluation = runtime
+            .evaluate_opportunity(opportunity, 0, &mut AcceptStorageSink::default())
+            .unwrap_or_else(|error| panic!("forced evaluation should succeed: {error}"));
+        assert_eq!(evaluation.actions.len(), 1);
+        assert_eq!(
+            evaluation.actions[0].mapping_output.as_ref(),
+            &ResolvedMappingOutput::Hazard {
+                probability_millionths: probability,
+                fired: true,
+            }
+        );
+        let directive = resolve_block_fault_directive_with_capacity(
+            &world,
+            &target(),
+            request,
+            *sequence,
+            opportunity,
+            1_048_576,
+            resolution_context,
+            &mut unexpected_read_source,
+            evaluation.actions.iter(),
+        )
+        .unwrap_or_else(|error| panic!("storage directive should resolve: {error}"));
+        if directive.error_result == Some(BlockFaultResult::IoError) {
+            fired_count += 1;
+        }
+    }
+    assert_eq!(fired_count, 100);
+}
+
+#[test]
+fn fixed_storage_hazard_matches_single_primary_draw_without_p_squared_attenuation() {
+    let probability = 200_000_u32;
+    let (program, binding) = storage_hazard_program_and_binding(
+        probability,
+        crucible_engine::model::BindingSearchPolicy::Fixed,
+    );
+    let world = world_with_block_result("io-error", StoragePolicyResult::IoError);
+    let seed = ContentHash::from_bytes(b"storage-fixed-single-draw-seed");
+    let resolution_context = StorageFaultResolutionContext::new(seed);
+
+    let mut runtime = crucible_engine::model::FaultBindingRuntime::new(
+        &program,
+        vec![binding],
+        &EmptySignalArtifacts,
+        crucible_engine::model::SignalBoundarySnapshot::default(),
+        seed,
+        crucible_engine::model::FaultResourceLimits::default(),
+    )
+    .unwrap_or_else(|error| panic!("fixed runtime should initialize: {error}"));
+    runtime
+        .evaluate_boundary(
+            FaultCoordinate {
+                virtual_ticks: 0,
+                retired_instructions: Some(0),
+            },
+            0,
+            &mut AcceptStorageSink::default(),
+        )
+        .unwrap_or_else(|error| panic!("fixed boundary should succeed: {error}"));
+
+    let mut primary_fires = 0_usize;
+    let mut storage_fires = 0_usize;
+    for sequence in 1_u64..=200 {
+        let request = BlockRequest::read(
+            u32::try_from(sequence).unwrap_or(u32::MAX),
+            sequence * 512,
+            512,
+        );
+        let wire = request
+            .encode()
+            .unwrap_or_else(|error| panic!("request should encode: {error}"));
+        let wire_digest = *blake3::hash(&wire).as_bytes();
+        let opportunity = block_request_fault_opportunity(
+            target(),
+            &request,
+            wire_digest,
+            FaultPhase::Resolve,
+            FaultCoordinate {
+                virtual_ticks: sequence * 10,
+                retired_instructions: Some(sequence),
+            },
+            sequence,
+        )
+        .unwrap_or_else(|error| panic!("storage opportunity should be valid: {error}"));
+        let evaluation = runtime
+            .evaluate_opportunity(&opportunity, 0, &mut AcceptStorageSink::default())
+            .unwrap_or_else(|error| panic!("fixed evaluation should succeed: {error}"));
+        if !evaluation.actions.is_empty() {
+            primary_fires += 1;
+        }
+        let directive = resolve_block_fault_directive_with_capacity(
+            &world,
+            &target(),
+            &request,
+            sequence,
+            &opportunity,
+            1_048_576,
+            resolution_context,
+            &mut unexpected_read_source,
+            evaluation.actions.iter(),
+        )
+        .unwrap_or_else(|error| panic!("storage directive should resolve: {error}"));
+        if directive.error_result == Some(BlockFaultResult::IoError) {
+            storage_fires += 1;
+        }
+    }
+
+    assert_eq!(
+        storage_fires, primary_fires,
+        "every primary hazard draw must fire in storage without a second adapter RNG draw"
+    );
+    assert!(
+        (25..=60).contains(&primary_fires),
+        "single-draw 20% hazard over 200 opportunities should fire ~40 times (not p^2 ~= 8), got {primary_fires}"
+    );
 }

@@ -366,6 +366,7 @@ pub fn resolve_storage_array_rebuild_failure<'a>(
             || matches!(
                 action.mapping_output.as_ref(),
                 ResolvedMappingOutput::Activation { active: false }
+                    | ResolvedMappingOutput::Hazard { fired: false, .. }
             )
         {
             continue;
@@ -441,6 +442,7 @@ pub fn resolve_storage_array_rebuild_service<'a>(
         if matches!(
             action.mapping_output.as_ref(),
             ResolvedMappingOutput::Activation { active: false }
+                | ResolvedMappingOutput::Hazard { fired: false, .. }
         ) {
             continue;
         }

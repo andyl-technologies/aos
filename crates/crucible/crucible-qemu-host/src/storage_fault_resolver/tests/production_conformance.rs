@@ -302,6 +302,7 @@ fn production_resolver_mutates_failure_and_volatile_cache_directives() {
         },
         ResolvedMappingOutput::Hazard {
             probability_millionths: 1_000_000,
+            fired: true,
         },
     );
     assert_eq!(failed.error_result, Some(BlockFaultResult::IoError));
