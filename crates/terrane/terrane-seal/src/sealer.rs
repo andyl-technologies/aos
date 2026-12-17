@@ -9,7 +9,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, RwLock};
 
 use aos_linux_fsverity::{FsVerityConfig, enable_verity, is_verity_enabled, measure_verity};
 use rustix::fs::{
@@ -311,6 +311,11 @@ pub struct Sealer {
     verity_mode: VerityMode,
     nonce_counter: AtomicU64,
     digest_locks: DigestLockTable,
+    /// Reader/writer gate preventing live `SyncRecover`/`SyncRecoverPage`
+    /// (`clean_transient_dirs`, exclusive write lock) from unlinking active
+    /// `staging/` or `pending/` files while concurrent `seal`/`rename_to_pending`/
+    /// `unlink_pending` calls (shared read locks) are in flight.
+    recovery_gate: RwLock<()>,
 }
 
 impl Sealer {
@@ -326,6 +331,7 @@ impl Sealer {
             verity_mode: VerityMode::Enforced,
             nonce_counter: AtomicU64::new(1),
             digest_locks: DigestLockTable::default(),
+            recovery_gate: RwLock::new(()),
         })
     }
 
@@ -346,6 +352,7 @@ impl Sealer {
             verity_mode: VerityMode::SimulatedForTests,
             nonce_counter: AtomicU64::new(1),
             digest_locks: DigestLockTable::default(),
+            recovery_gate: RwLock::new(()),
         })
     }
 
@@ -389,6 +396,14 @@ impl Sealer {
                 detail: "source descriptor must be a regular file",
             });
         }
+
+        // Hold a shared recovery gate across the entire staging/seal lifecycle
+        // so live `SyncRecover`/`SyncRecoverPage` cannot unlink our active
+        // staging file mid-seal.
+        let _recovery_guard = self.recovery_gate.read().map_err(|_| SealError::Io {
+            operation: "acquire shared recovery gate for seal",
+            source: io::Error::other("sealer recovery gate poisoned"),
+        })?;
 
         // Serialize concurrent seals/deletes targeting the same `claim_id` while
         // allowing distinct files to seal concurrently across worker threads.
@@ -470,8 +485,15 @@ impl Sealer {
             source: errno.into(),
         })?;
 
-        // Step 7: measure kernel fs-verity digest on the immutable file, then
-        // hard-link into sealed/<aa>/<hex>.
+        // Step 7: re-read the finalized, fsynced, fs-verity-enabled inode to
+        // verify BLAKE3 `file_id == claim_id` and `measured_len == claim_len`
+        // (matching `Terrane.Host.Seal.procedure`), measure kernel fs-verity
+        // digest, then hard-link into sealed/<aa>/<hex>.
+        let (verified_id, verified_len, _) = measure_file_id(ro_fd.as_fd(), false)?;
+        if verified_id != claim_id || verified_len != claim_len {
+            return Err(SealError::ClaimMismatch);
+        }
+
         let verity_sha256 = match self.verity_mode {
             VerityMode::Enforced => *measure_verity(ro_fd.as_fd())?.as_bytes(),
             VerityMode::SimulatedForTests => simulated_verity,
@@ -534,6 +556,10 @@ impl Sealer {
     /// Returns [`SealError::NotFound`] if the sealed entry does not exist, or
     /// [`SealError::Io`] on filesystem failure.
     pub fn rename_to_pending(&self, id: Digest) -> Result<(), SealError> {
+        let _recovery_guard = self.recovery_gate.read().map_err(|_| SealError::Io {
+            operation: "acquire shared recovery gate for rename_to_pending",
+            source: io::Error::other("sealer recovery gate poisoned"),
+        })?;
         let _digest_guard = self.digest_locks.acquire(id)?;
         let hex_id = hex_encode(id.as_bytes());
         let bucket_fd = self.dirs.bucket_fd(id.as_bytes()[0]);
@@ -566,6 +592,10 @@ impl Sealer {
     /// Returns [`SealError::NotFound`] if the pending entry does not exist, or
     /// [`SealError::Io`] on filesystem failure.
     pub fn unlink_pending(&self, id: Digest) -> Result<(), SealError> {
+        let _recovery_guard = self.recovery_gate.read().map_err(|_| SealError::Io {
+            operation: "acquire shared recovery gate for unlink_pending",
+            source: io::Error::other("sealer recovery gate poisoned"),
+        })?;
         let _digest_guard = self.digest_locks.acquire(id)?;
         let hex_id = hex_encode(id.as_bytes());
         match unlinkat(self.dirs.pending_fd(), &hex_id, AtFlags::empty()) {
@@ -753,6 +783,14 @@ impl Sealer {
     }
 
     fn clean_transient_dirs(&self, removed: &mut Vec<RemovedItem>) -> Result<(), SealError> {
+        // Exclusive recovery gate ensures zero concurrent `seal`,
+        // `rename_to_pending`, or `unlink_pending` operations have active
+        // entries in `staging/` or `pending/` while recovery sweeps them.
+        let _recovery_guard = self.recovery_gate.write().map_err(|_| SealError::Io {
+            operation: "acquire exclusive recovery gate for transient cleanup",
+            source: io::Error::other("sealer recovery gate poisoned"),
+        })?;
+
         // 1. Clean staging/ residue.
         for raw_name in list_dir_entries(self.dirs.staging_fd())? {
             unlink_entry_any(self.dirs.staging_fd(), &raw_name)?;

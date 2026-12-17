@@ -9,6 +9,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use terrane_host_ipc::{
     CacheRequest, CacheResponse, IpcError, MAX_IPC_FRAME, decode_cache_request,
@@ -16,7 +17,7 @@ use terrane_host_ipc::{
 };
 use tokio::io::Interest;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 use crate::daemon::HostCacheDaemon;
 use crate::error::CacheDaemonError;
@@ -382,6 +383,9 @@ pub async fn serve_listener(
     serve_listener_for_uids(listener, allowed, daemon).await
 }
 
+/// Maximum time spent draining active reader IPC connections on shutdown.
+pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Accepts reader connections on `listener` and spawns one bounded task per
 /// connection, enforcing `allowed_uids` via `SO_PEERCRED` when non-empty.
 ///
@@ -394,38 +398,99 @@ pub async fn serve_listener_for_uids(
     allowed_uids: Vec<u32>,
     daemon: Arc<HostCacheDaemon>,
 ) -> Result<(), CacheDaemonError> {
+    let (_tx, rx) = watch::channel(false);
+    serve_listener_for_uids_until(listener, allowed_uids, daemon, rx).await
+}
+
+/// Accepts reader connections on `listener` until `shutdown_rx` signals `true`
+/// (or its sender drops), then stops accepting new connections and waits up to
+/// [`SHUTDOWN_DRAIN_TIMEOUT`] for in-flight connection tasks to finish cleanly.
+///
+/// # Errors
+///
+/// Returns [`CacheDaemonError::Io`] only if `listener.accept()` fails
+/// irrecoverably.
+pub async fn serve_listener_for_uids_until(
+    listener: UnixListener,
+    allowed_uids: Vec<u32>,
+    daemon: Arc<HostCacheDaemon>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), CacheDaemonError> {
     let allowed_uids = Arc::new(allowed_uids);
     let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let mut active_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+
     loop {
-        let permit =
-            Arc::clone(&conn_limit)
-                .acquire_owned()
-                .await
-                .map_err(|_| CacheDaemonError::Io {
+        while active_tasks.try_join_next().is_some() {}
+
+        let permit = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            acquired = Arc::clone(&conn_limit).acquire_owned() => {
+                acquired.map_err(|_| CacheDaemonError::Io {
                     operation: "acquire connection semaphore permit",
                     source: io::Error::other("connection semaphore closed"),
-                })?;
-
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(source) => {
-                return Err(CacheDaemonError::Io {
-                    operation: "accept reader Unix socket connection",
-                    source,
-                });
+                })?
             }
+        };
+
+        let stream = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                drop(permit);
+                if res.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    drop(permit);
+                    continue;
+                }
+                Err(source) => {
+                    drop(permit);
+                    return Err(CacheDaemonError::Io {
+                        operation: "accept reader Unix socket connection",
+                        source,
+                    });
+                }
+            },
         };
 
         let daemon = Arc::clone(&daemon);
         let allowed_uids = Arc::clone(&allowed_uids);
-        tokio::spawn(async move {
+        let mut conn_shutdown = shutdown_rx.clone();
+        active_tasks.spawn(async move {
             let _permit = permit;
-            if let Err(err) = serve_connection_for_uids(stream, &allowed_uids, daemon).await {
-                tracing::warn!(error = %err, "reader connection terminated with error");
+            tokio::select! {
+                res = serve_connection_for_uids(stream, &allowed_uids, daemon) => {
+                    if let Err(err) = res {
+                        tracing::warn!(error = %err, "reader connection terminated with error");
+                    }
+                }
+                _ = async {
+                    let _ = conn_shutdown.wait_for(|&stop| stop).await;
+                } => {}
             }
         });
     }
+
+    // Drain active connection tasks cleanly on shutdown with a bounded timeout.
+    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+        while active_tasks.join_next().await.is_some() {}
+    })
+    .await;
+    active_tasks.abort_all();
+    while active_tasks.join_next().await.is_some() {}
+
+    Ok(())
 }
 
 #[allow(dead_code)]

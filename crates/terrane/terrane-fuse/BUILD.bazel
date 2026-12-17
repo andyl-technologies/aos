@@ -21,6 +21,8 @@ LIB_SRCS = glob(
 
 FUSE_DEPS = [
     "//crates/linux/aos-linux-fsverity:aos_linux_fsverity",
+    "//crates/linux/aos-linux-seccomp:aos_linux_seccomp",
+    "//crates/terrane/terrane-config:terrane_config",
     "//crates/terrane/terrane-core:terrane_core",
     "//crates/terrane/terrane-host-ipc:terrane_host_ipc",
     "//crates/terrane/terrane-host-model:terrane_host_model",

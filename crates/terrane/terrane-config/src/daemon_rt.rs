@@ -16,14 +16,16 @@
 //!   exposing `/healthz`, `/readyz`, and `/metrics` with atomic readiness state
 //!   and a pluggable Prometheus text renderer.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Write as _};
 use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::linux::net::SocketAddrExt as _;
 use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixDatagram};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -235,6 +237,102 @@ pub fn sd_notify_socket(socket_path: &std::ffi::OsStr, state: &str) -> io::Resul
     let addr = UnixSocketAddr::from_pathname(Path::new(socket_path))?;
     sock.send_to_addr(state.as_bytes(), &addr)?;
     Ok(())
+}
+
+/// Pre-connected systemd `NOTIFY_SOCKET` handle that emits notifications using
+/// `write(2)` rather than creating sockets at send time.
+///
+/// Daemons with strict seccomp allowlists that forbid `socket(2)`, `connect(2)`,
+/// and `sendto(2)` after startup (such as `terrane-seal`) construct an
+/// [`SdNotifier`] via [`SdNotifier::from_env`] before installing seccomp, and
+/// then call [`SdNotifier::notify`] for `"READY=1"` and `"STOPPING=1"` safely
+/// inside the seccomp sandbox.
+pub struct SdNotifier {
+    file: Option<Mutex<File>>,
+}
+
+impl std::fmt::Debug for SdNotifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SdNotifier")
+            .field("connected", &self.file.is_some())
+            .finish()
+    }
+}
+
+impl SdNotifier {
+    /// Connects to the `NOTIFY_SOCKET` environment variable if present and
+    /// non-empty, returning a no-op notifier when unset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if `NOTIFY_SOCKET` is set but creating or
+    /// connecting the Unix datagram socket fails.
+    pub fn from_env() -> io::Result<Self> {
+        let Some(socket_os) = std::env::var_os("NOTIFY_SOCKET") else {
+            return Ok(Self { file: None });
+        };
+        if socket_os.is_empty() {
+            return Ok(Self { file: None });
+        }
+        Self::from_socket_path(&socket_os)
+    }
+
+    /// Connects directly to `socket_path` (supporting `@abstract` names on
+    /// Linux and filesystem paths on Unix).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if creating or connecting the Unix datagram socket
+    /// fails.
+    pub fn from_socket_path(socket_path: &std::ffi::OsStr) -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let raw = socket_path.as_bytes();
+        let sock = UnixDatagram::unbound()?;
+
+        #[cfg(target_os = "linux")]
+        if let Some(abstract_name) = raw.strip_prefix(b"@") {
+            let addr = UnixSocketAddr::from_abstract_name(abstract_name)?;
+            sock.connect_addr(&addr)?;
+            let fd: OwnedFd = sock.into();
+            return Ok(Self {
+                file: Some(Mutex::new(File::from(fd))),
+            });
+        }
+
+        let addr = UnixSocketAddr::from_pathname(Path::new(socket_path))?;
+        sock.connect_addr(&addr)?;
+        let fd: OwnedFd = sock.into();
+        Ok(Self {
+            file: Some(Mutex::new(File::from(fd))),
+        })
+    }
+
+    /// Sends a notification datagram (`"READY=1"`, `"STOPPING=1"`, etc.) using
+    /// `write(2)` on the pre-connected socket.
+    ///
+    /// Returns `Ok(false)` if `NOTIFY_SOCKET` was not configured, and `Ok(true)`
+    /// once the datagram has been written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if writing the datagram fails.
+    pub fn notify(&self, state: &str) -> io::Result<bool> {
+        let Some(ref mutex) = self.file else {
+            return Ok(false);
+        };
+        let mut guard = mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let written = guard.write(state.as_bytes())?;
+        if written != state.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short write to NOTIFY_SOCKET",
+            ));
+        }
+        Ok(true)
+    }
 }
 
 /// Waits asynchronously until the process receives `SIGINT` or `SIGTERM`.
@@ -529,6 +627,32 @@ mod tests {
             panic!("recv");
         };
         assert_eq!(&buf[..n], b"READY=1\nSTATUS=running");
+    }
+
+    #[test]
+    fn sd_notifier_preconnected_sends_ready_and_stopping_via_write() {
+        let Ok(tmp) = TempDir::new() else {
+            panic!("tempdir");
+        };
+        let sock_path = tmp.path().join("notify-preconnected.sock");
+        let Ok(receiver) = UnixDatagram::bind(&sock_path) else {
+            panic!("bind unix datagram");
+        };
+        let Ok(notifier) = SdNotifier::from_socket_path(sock_path.as_os_str()) else {
+            panic!("pre-connect SdNotifier");
+        };
+        assert_eq!(notifier.notify("READY=1").ok(), Some(true));
+        let mut buf = [0u8; 64];
+        let Ok(n1) = receiver.recv(&mut buf) else {
+            panic!("recv READY=1");
+        };
+        assert_eq!(&buf[..n1], b"READY=1");
+
+        assert_eq!(notifier.notify("STOPPING=1").ok(), Some(true));
+        let Ok(n2) = receiver.recv(&mut buf) else {
+            panic!("recv STOPPING=1");
+        };
+        assert_eq!(&buf[..n2], b"STOPPING=1");
     }
 
     #[tokio::test]

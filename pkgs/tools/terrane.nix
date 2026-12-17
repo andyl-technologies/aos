@@ -4,6 +4,7 @@
   mkAosBazelPackage,
   aos-configuration-provider,
   aos-filesystem-provider,
+  composefs,
   coreutils,
   gcc-libs,
   service-management,
@@ -40,7 +41,7 @@ in
       aos-configuration-provider
       aos-filesystem-provider
     ];
-    runtimeDeps = [gcc-libs zstd coreutils systemd];
+    runtimeDeps = [composefs coreutils gcc-libs systemd zstd];
     smokeTest = lib.qualification.commandProbe {
       "primary" = {
         "artifacts" = [];

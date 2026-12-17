@@ -34,10 +34,11 @@ use reqwest::header::{
 };
 use reqwest::{Client, ClientBuilder, Method as ReqMethod, redirect::Policy};
 use terrane_authz::{
-    Envelope, PROOF_HEADER, RootBlock, SELECTOR_HEADER, Token, encode_authorization_header,
-    encode_selector_header_bytes, sign_proof_ed25519,
+    AuthzRequest, Envelope, PROOF_HEADER, RootBlock, SELECTOR_HEADER, Token, Verb,
+    encode_authorization_header, encode_selector_header_bytes, sign_proof_ed25519,
 };
 use terrane_catalog::{Endorsement, RecallEntry, Selector};
+use terrane_cbor::{CborValue, decode as decode_cbor};
 use terrane_core::base::Digest;
 use terrane_core::ident::sha256_hash;
 use terrane_format::domain::Domain;
@@ -940,6 +941,123 @@ impl HttpGatewayClient {
         }
         let bits = decode_has_response(ids.len(), &resp.body)?;
         Ok((bits, resp.store_now))
+    }
+
+    /// Discovers live pack digests in `domain` via authenticated
+    /// `GET /v1/<domain>/packs`.
+    ///
+    /// Returns `Ok(Vec::new())` when an older gateway returns `404 Not Found`
+    /// for the discovery endpoint so callers can degrade gracefully to static
+    /// pack IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on HTTP/transport failure or malformed CBOR body.
+    pub async fn list_packs(&self, domain: &Domain) -> Result<(Vec<Digest>, u64), StoreError> {
+        let domain_path = domain.render().map_err(|_| StoreError::InvalidResponse {
+            message: "invalid domain for pack discovery".to_owned(),
+        })?;
+        let target_path = format!("/v1/{domain_path}/packs");
+        let base = self.base_url.as_str().trim_end_matches('/');
+        let url = Url::parse(&format!("{base}{target_path}")).map_err(|err| StoreError::Http {
+            status: None,
+            message: format!("invalid gateway URL for list_packs: {err}"),
+        })?;
+        let mut wire_target = url.path().to_owned();
+        if let Some(query) = url.query() {
+            wire_target.push('?');
+            wire_target.push_str(query);
+        }
+
+        let authz_req = AuthzRequest {
+            domain: domain.clone(),
+            ref_name: None,
+            verb: Verb::Read,
+        };
+        let timestamp = self.clock.realtime_secs();
+        let nonce = self.nonces.next_nonce()?.to_vec();
+        let envelope = Envelope {
+            method: b"GET".to_vec(),
+            target: wire_target.into_bytes(),
+            body_hash: sha256_hash(&[]).to_vec(),
+            timestamp,
+            nonce,
+            selector_hash: Vec::new(),
+        };
+        let proof = sign_proof_ed25519(&self.token, &self.holder_key, &authz_req, &envelope)?;
+        let auth_hdr =
+            String::from_utf8(encode_authorization_header(&self.token)?).map_err(|err| {
+                StoreError::InvalidResponse {
+                    message: format!("non-UTF8 Authorization header: {err}"),
+                }
+            })?;
+        let proof_hdr = String::from_utf8(proof.encode_header()?).map_err(|err| {
+            StoreError::InvalidResponse {
+                message: format!("non-UTF8 Terrane-Proof header: {err}"),
+            }
+        })?;
+
+        let response = self
+            .client
+            .request(ReqMethod::GET, url)
+            .header(AUTHORIZATION, auth_hdr)
+            .header(HeaderName::from_static("terrane-proof"), proof_hdr)
+            .send()
+            .await
+            .map_err(|err| StoreError::Http {
+                status: err.status().map(|s| s.as_u16()),
+                message: format!("GET {target_path} failed: {err}"),
+            })?;
+
+        let status = response.status();
+        let headers = response.headers().clone();
+        let store_now = headers
+            .get(DATE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_http_date)
+            .unwrap_or_else(|| self.clock.realtime_secs());
+
+        if status == StatusCode::NOT_FOUND {
+            return Ok((Vec::new(), store_now));
+        }
+
+        let body = Self::read_bounded_body(response, MAX_METADATA_RESPONSE_BYTES)
+            .await?
+            .map_err(|err| StoreError::Http {
+                status: err.status().map(|s| s.as_u16()),
+                message: format!("read GET {target_path} body failed: {err}"),
+            })?;
+        let raw_resp = RawResponse {
+            status,
+            headers,
+            body,
+            store_now,
+        };
+        if !raw_resp.status.is_success() {
+            return Err(self.map_error_response(&raw_resp, "GET packs"));
+        }
+
+        let decoded = decode_cbor(&raw_resp.body).map_err(|err| StoreError::InvalidResponse {
+            message: format!("invalid CBOR pack list: {err}"),
+        })?;
+        let CborValue::Array(items) = decoded else {
+            return Err(StoreError::InvalidResponse {
+                message: "expected CBOR array of pack digests".to_owned(),
+            });
+        };
+        let mut packs = Vec::with_capacity(items.len());
+        for item in items {
+            let CborValue::Bytes(raw) = item else {
+                return Err(StoreError::InvalidResponse {
+                    message: "expected 32-byte pack digest in CBOR array".to_owned(),
+                });
+            };
+            let bytes: [u8; 32] = raw.try_into().map_err(|_| StoreError::InvalidResponse {
+                message: "pack digest entry was not 32 bytes".to_owned(),
+            })?;
+            packs.push(Digest::from(bytes));
+        }
+        Ok((packs, store_now))
     }
 
     /// Downloads a full pack or byte range via `GET /v1/<domain>/packs/<id>`.

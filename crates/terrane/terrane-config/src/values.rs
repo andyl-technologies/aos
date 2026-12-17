@@ -138,10 +138,27 @@ pub fn valid_host(host: &str) -> bool {
         && host.split('.').all(|label| !label.is_empty())
 }
 
-/// Returns whether `authority` is a valid `host` or `host:port` gateway
-/// authority with port in `1..=65535` (`Terrane.Cli.validGatewayHost`).
+/// Returns whether `authority` is a valid `host`, `host:port`, `[ipv6]`, or
+/// `[ipv6]:port` gateway authority with port in `1..=65535`
+/// (`Terrane.Cli.validGatewayHost`).
 #[must_use]
 pub fn valid_gateway_host(authority: &str) -> bool {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((addr, rest)) = after_open.split_once(']') else {
+            return false;
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        if rest.is_empty() {
+            return true;
+        }
+        return rest
+            .strip_prefix(':')
+            .and_then(parse_number)
+            .is_some_and(|p| p > 0 && p <= 65_535);
+    }
+
     match authority.split_once(':') {
         None => valid_host(authority),
         Some((host, port_text)) => {
@@ -522,5 +539,17 @@ mod tests {
         assert!(parse_store_url("https://gw.example:8443/").is_some());
         assert!(parse_store_url("https://gw.example:0/").is_none());
         assert!(parse_store_url("https://gw..example/").is_none());
+        assert_eq!(
+            parse_store_url("https://[::1]:8080/"),
+            Some(StoreUrl::Gateway("[::1]:8080".to_owned()))
+        );
+        assert_eq!(
+            parse_store_url("https://[2001:db8::1]"),
+            Some(StoreUrl::Gateway("[2001:db8::1]".to_owned()))
+        );
+        assert!(parse_store_url("https://[::1]:0").is_none());
+        assert!(parse_store_url("https://[::1]:70000").is_none());
+        assert!(parse_store_url("https://[not-ipv6]:8080").is_none());
+        assert!(parse_store_url("https://[::1]trailing").is_none());
     }
 }

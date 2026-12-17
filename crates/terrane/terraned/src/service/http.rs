@@ -23,6 +23,8 @@ use terrane_authz::{
     verify_ed25519_strict, well_formed, within_limits,
 };
 use terrane_catalog::{ACCESS_NAMESPACE, AccessTouch, Selector, WalSegment};
+use terrane_cbor::{CborValue, encode as encode_cbor};
+use terrane_core::base::Digest;
 use terrane_format::domain::Domain;
 use terrane_pack::HardenedZstdCodec;
 use terrane_store::backend::ObjectStore as _;
@@ -829,6 +831,171 @@ fn enqueue_access_touches_if_configured(
     }
 }
 
+/// Parses a pack-discovery route path (`/v1/public/packs` or
+/// `/v1/private/<name>/packs`) into its disclosure [`Domain`].
+fn parse_pack_list_domain(raw_path: &str) -> Option<Domain> {
+    if raw_path == "/v1/public/packs" {
+        return Some(Domain::Public);
+    }
+    let rest = raw_path.strip_prefix("/v1/private/")?;
+    let name = rest.strip_suffix("/packs")?;
+    if name.contains('/') {
+        return None;
+    }
+    Domain::private_from_str(name).ok()
+}
+
+/// Serves authenticated `GET /v1/<domain>/packs`, returning a canonical CBOR
+/// array of sorted 32-byte live pack digests for dynamic host-cache discovery.
+async fn handle_pack_list_route(
+    service: &TerranedService,
+    domain: &Domain,
+    raw_path_bytes: &[u8],
+    headers: &HeaderMap,
+    body: &[u8],
+    now: u64,
+) -> Response<Body> {
+    let cache_control = if matches!(domain, Domain::Private(_)) {
+        Some(PRIVATE_CACHE_CONTROL)
+    } else {
+        None
+    };
+
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| parse_authorization_header_within_limits(v.as_bytes()).ok())
+    else {
+        service.inner.metrics.inc_auth_rejection();
+        return empty_error_response(Outcome::Absent, cache_control, now);
+    };
+    let Some(proof) = headers
+        .get("terrane-proof")
+        .and_then(|v| Proof::parse_header(v.as_bytes()).ok())
+    else {
+        service.inner.metrics.inc_auth_rejection();
+        return empty_error_response(Outcome::Absent, cache_control, now);
+    };
+
+    if !service
+        .inner
+        .replay
+        .accepts(now, proof.timestamp, &proof.nonce)
+    {
+        service.inner.metrics.inc_replay_rejection();
+        return empty_error_response(Outcome::Absent, cache_control, now);
+    }
+
+    if !well_formed(&token) {
+        service.inner.metrics.inc_auth_rejection();
+        return empty_error_response(Outcome::Absent, cache_control, now);
+    }
+    let Ok(encoded_tok) = encode_token(&token) else {
+        service.inner.metrics.inc_auth_rejection();
+        return empty_error_response(Outcome::Absent, cache_control, now);
+    };
+    if !within_limits(&token, encoded_tok.len()) {
+        service.inner.metrics.inc_auth_rejection();
+        return empty_error_response(Outcome::Absent, cache_control, now);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(body);
+    let body_hash: [u8; 32] = hasher.finalize().into();
+    let envelope =
+        Envelope::from_body_hash(b"GET", raw_path_bytes, body_hash.to_vec(), &proof, &[]);
+    let scheme = WireScheme::new(verify_ed25519_strict, &envelope);
+    let needed = AuthzRequest {
+        domain: domain.clone(),
+        ref_name: None,
+        verb: Verb::Read,
+    };
+    if !authorize(
+        &scheme,
+        &service.inner.config.issuers,
+        now,
+        &token,
+        &needed,
+        &proof.signature,
+    ) {
+        service.inner.metrics.inc_auth_rejection();
+        return empty_error_response(Outcome::Absent, cache_control, now);
+    }
+
+    let Ok(tok_id) = token.id() else {
+        service.inner.metrics.inc_auth_rejection();
+        return empty_error_response(Outcome::Absent, cache_control, now);
+    };
+
+    let (revoked, needs_load) = {
+        let state = service.inner.state.read().await;
+        let revoked = state.global_recalls.is_token_revoked(tok_id);
+        let unseen = matches!(domain, Domain::Private(_))
+            && !state.known_domains.contains(domain)
+            && state.gateway.store.get_shelf(domain).is_none();
+        (revoked, unseen)
+    };
+    if revoked {
+        service.inner.metrics.inc_auth_rejection();
+        return empty_error_response(Outcome::Absent, cache_control, now);
+    }
+
+    if !service
+        .inner
+        .replay
+        .accept_and_record(now, proof.timestamp, proof.nonce)
+    {
+        service.inner.metrics.inc_replay_rejection();
+        return empty_error_response(Outcome::Absent, cache_control, now);
+    }
+
+    if needs_load && let Err(err) = service.ensure_domain_loaded(domain).await {
+        tracing::warn!(error = %err, "lazy load of private /v1 domain for pack listing failed");
+    }
+
+    let packs: Vec<Digest> = {
+        let state = service.inner.state.read().await;
+        let mut set = std::collections::BTreeSet::<Digest>::new();
+        for (dom, id) in state.pack_locations.keys() {
+            if dom == domain {
+                set.insert(*id);
+            }
+        }
+        if let Some(shelf) = state.gateway.store.get_shelf(domain) {
+            for ((id, _), _) in &shelf.packs {
+                set.insert(*id);
+            }
+        }
+        set.into_iter().collect()
+    };
+
+    let cbor = CborValue::Array(
+        packs
+            .into_iter()
+            .map(|id| CborValue::Bytes(id.0.to_vec()))
+            .collect(),
+    );
+    let encoded = match encode_cbor(&cbor) {
+        Ok(bytes) => bytes,
+        Err(_) => return empty_error_response(Outcome::Unavailable(5), cache_control, now),
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/cbor")
+        .header(header::CONTENT_LENGTH, encoded.len().to_string());
+    if let Ok(date_val) = HeaderValue::from_str(&format_http_date(now)) {
+        builder = builder.header(header::DATE, date_val);
+    }
+    if let Some(cc) = cache_control
+        && let Ok(val) = HeaderValue::from_str(cc)
+    {
+        builder = builder.header(header::CACHE_CONTROL, val);
+    }
+    builder
+        .body(Body::from(encoded))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
 /// Cryptographically pre-checks a `/v1/private/<name>/...` request against
 /// `global_recalls` and `replay` without mutating `replay`, returning `true`
 /// only when the caller holds a valid, authorized token for `route`.
@@ -1052,6 +1219,14 @@ async fn handle_raw_http_inner(
     let Some(wire_method) = parse_wire_method(&method) else {
         return empty_error_response(Outcome::Absent, fallback_cc, now);
     };
+
+    if wire_method == Method::Get
+        && raw_query_bytes.is_empty()
+        && let Some(pack_domain) = parse_pack_list_domain(raw_path)
+    {
+        return handle_pack_list_route(service, &pack_domain, raw_path_bytes, &headers, &body, now)
+            .await;
+    }
 
     let parsed_route = Route::parse(wire_method, raw_path_bytes, raw_query_bytes);
     let cache_control = parsed_route

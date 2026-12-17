@@ -170,6 +170,23 @@ pub struct GatewayListen {
     /// Optional streaming upload byte ceiling for protocol surfaces (Nix NAR,
     /// REAPI ByteStream, OCI blobs, Actions archives) independent of `max_pack`.
     pub max_surface_upload_bytes: Option<u64>,
+    /// Optional HTTP/1.1 header read timeout in seconds (`> 0`).
+    pub http1_header_read_timeout_secs: Option<u64>,
+    /// Optional HTTP/2 keep-alive ping interval in seconds (`> 0`).
+    pub http2_keep_alive_interval_secs: Option<u64>,
+    /// Optional HTTP/2 keep-alive ping timeout in seconds (`> 0`).
+    pub http2_keep_alive_timeout_secs: Option<u64>,
+    /// Optional object-store request timeout in seconds (`> 0`).
+    pub store_request_timeout_secs: Option<u64>,
+    /// Optional maximum concurrent accepted TCP/TLS client connections (`> 0`).
+    pub max_concurrent_connections: Option<u64>,
+    /// Optional byte budget for the gateway in-memory pack LRU cache (`> 0`).
+    pub pack_cache_bytes: Option<u64>,
+    /// Optional byte budget for the catalog shard LRU cache (`> 0`).
+    pub shard_cache_bytes: Option<u64>,
+    /// Optional maximum future/past timestamp skew in seconds accepted by the
+    /// proof replay cache (`> 0`).
+    pub replay_max_skew_secs: Option<u64>,
 }
 
 /// Optional `[compactor]` daemon configuration for `terrane-compact`
@@ -581,6 +598,13 @@ pub enum Problem {
     BadGcLease,
     /// `[gc].sweep_seconds` is zero.
     ZeroSweepSeconds,
+    /// `[compactor].snapshot_key_file` and `[compactor].ts_key_file` point to the same path.
+    DuplicateCompactorKeyFile,
+    /// A `gateway` tier is marked `home = true` while a server daemon (`[gateway]`,
+    /// `[compactor]`, or `[gc]`) is configured.
+    GatewayHomeTier(String),
+    /// An optional `[gateway]` operational tuning limit or timeout was configured as zero.
+    ZeroGatewayTuning(String),
 }
 
 impl Problem {
@@ -663,6 +687,9 @@ impl Problem {
             Self::EmptyGcHolder => ("emptyGcHolder", Vec::new()),
             Self::BadGcLease => ("badGcLease", Vec::new()),
             Self::ZeroSweepSeconds => ("zeroSweepSeconds", Vec::new()),
+            Self::DuplicateCompactorKeyFile => ("duplicateCompactorKeyFile", Vec::new()),
+            Self::GatewayHomeTier(loc) => ("gatewayHomeTier", vec![loc.clone()]),
+            Self::ZeroGatewayTuning(field) => ("zeroGatewayTuning", vec![field.clone()]),
         }
     }
 }
@@ -1001,6 +1028,32 @@ pub fn gateway_problems(
     {
         out.push(Problem::BadAccessTouchTokenFile(path.clone()));
     }
+    let tuning_fields: [(&str, Option<u64>); 10] = [
+        ("maxReplayEntries", gw.max_replay_entries),
+        ("maxSurfaceUploadBytes", gw.max_surface_upload_bytes),
+        (
+            "http1HeaderReadTimeoutSecs",
+            gw.http1_header_read_timeout_secs,
+        ),
+        (
+            "http2KeepAliveIntervalSecs",
+            gw.http2_keep_alive_interval_secs,
+        ),
+        (
+            "http2KeepAliveTimeoutSecs",
+            gw.http2_keep_alive_timeout_secs,
+        ),
+        ("storeRequestTimeoutSecs", gw.store_request_timeout_secs),
+        ("maxConcurrentConnections", gw.max_concurrent_connections),
+        ("packCacheBytes", gw.pack_cache_bytes),
+        ("shardCacheBytes", gw.shard_cache_bytes),
+        ("replayMaxSkewSecs", gw.replay_max_skew_secs),
+    ];
+    for (field, value) in tuning_fields {
+        if value == Some(0) {
+            out.push(Problem::ZeroGatewayTuning(field.to_owned()));
+        }
+    }
     out
 }
 
@@ -1148,6 +1201,9 @@ pub fn compactor_problems(compactor: Option<&CompactorConfig>) -> Vec<Problem> {
     if !is_non_root_absolute(&c.ts_key_file) {
         out.push(Problem::BadTsKeyFile(c.ts_key_file.clone()));
     }
+    if !c.snapshot_key_file.is_empty() && c.snapshot_key_file == c.ts_key_file {
+        out.push(Problem::DuplicateCompactorKeyFile);
+    }
     if c.poll_seconds == 0 {
         out.push(Problem::ZeroPollSeconds);
     }
@@ -1221,6 +1277,13 @@ pub fn problems(config: &Config) -> Vec<Problem> {
     ));
     out.extend(compactor_problems(config.compactor.as_ref()));
     out.extend(gc_problems(config.gc.as_ref()));
+    if config.gateway.is_some() || config.compactor.is_some() || config.gc.is_some() {
+        for tier in &config.tiers {
+            if tier.home && tier.kind == StoreKind::Gateway {
+                out.push(Problem::GatewayHomeTier(tier.location.clone()));
+            }
+        }
+    }
     out
 }
 

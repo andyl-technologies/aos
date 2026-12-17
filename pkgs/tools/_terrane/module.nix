@@ -76,7 +76,26 @@
   isValidGatewayRest = rest: let
     host = lib.removeSuffix "/" rest;
   in
-    host != "" && builtins.match "[a-z0-9.:-]+" host != null;
+    host != "" && builtins.match "([a-z0-9.-]+(:[0-9]+)?|\\[[0-9a-fA-F:]+\\](:[0-9]+)?)" host != null;
+
+  isPathPrefix = parent: child:
+    parent == child || lib.hasPrefix "${parent}/" child;
+
+  hasNestedPaths = dirs:
+    if builtins.length dirs < 2
+    then false
+    else let
+      indices = lib.range 0 (builtins.length dirs - 1);
+    in
+      builtins.any (
+        i:
+          builtins.any (
+            j:
+              i != j && isPathPrefix (builtins.elemAt dirs i) (builtins.elemAt dirs j)
+          )
+          indices
+      )
+      indices;
 
   isCommitView = view:
     builtins.match "blake3:[0-9a-f]{64}(:.+)?" view != null;
@@ -191,13 +210,32 @@
     variantTtl = ${toString cfg.timing.variantTtl}
   '';
 
-  cacheBlock = lib.optionalString cfg.cache.enable ''
+  renderDomainCache = slug: let
+    domCfg = cfg.cache.domains.${slug};
+  in ''
+    [[caches]]
+    domain = ${builtins.toJSON domCfg.domain}
+    directory = ${builtins.toJSON domCfg.directory}
+    limit = ${toString domCfg.limit}
+    grace = ${toString domCfg.grace}
+    maxInodes = ${toString domCfg.maxInodes}
+    projectId = ${toString domCfg.projectId}
+    ${lib.optionalString (domCfg.tokenFile != null) "tokenFile = ${builtins.toJSON domCfg.tokenFile}\n"}'';
 
-    [cache]
-    directory = ${builtins.toJSON cfg.cache.directory}
-    limit = ${toString cfg.cache.limit}
-    grace = ${toString cfg.cache.grace}
-  '';
+  # Render `[[caches]]` when per-domain isolated host caches are declared;
+  # otherwise render the single legacy `[cache]` table so `[cache]` and
+  # `[[caches]]` are never emitted together (`Terrane.Config.Problem.BothCacheAndCaches`).
+  cacheBlock =
+    if domainCacheNames != []
+    then "\n" + lib.concatStringsSep "\n" (map renderDomainCache domainCacheNames)
+    else
+      lib.optionalString cfg.cache.enable ''
+
+        [cache]
+        directory = ${builtins.toJSON cfg.cache.directory}
+        limit = ${toString cfg.cache.limit}
+        grace = ${toString cfg.cache.grace}
+      '';
 
   gatewayBlock = lib.optionalString cfg.gateway.enable ''
 
@@ -314,6 +352,12 @@
       && (lib.removePrefix "private/" domain) != "public"
     );
 
+  domainCacheDirectories =
+    lib.optionals cfg.cache.enable [cfg.cache.directory]
+    ++ map (slug: cfg.cache.domains.${slug}.directory) domainCacheNames;
+
+  domainCacheDomainNames = map (slug: cfg.cache.domains.${slug}.domain) domainCacheNames;
+
   domainCacheProjectIds =
     lib.optionals cfg.cache.enable [cfg.cache.projectId]
     ++ map (slug: cfg.cache.domains.${slug}.projectId) domainCacheNames;
@@ -321,21 +365,36 @@
   domainCacheAllTiers =
     lib.concatMap (slug: cfg.cache.domains.${slug}.extraTiers) domainCacheNames;
 
+  standardParentDirs = ["/" "/var" "/var/lib" "/var/cache" "/run" "/mnt" "/tmp" "/etc"];
+
+  traversableParentDirs = lib.unique (
+    builtins.filter (dir: !(builtins.elem dir standardParentDirs)) (
+      lib.optional (cfg.storeKind == "directory") (builtins.dirOf localStorePath)
+      ++ lib.optional cfg.cache.enable (builtins.dirOf cfg.cache.directory)
+      ++ map (slug: builtins.dirOf cfg.cache.domains.${slug}.directory) domainCacheNames
+      ++ lib.optional (cfg.fuseMount.enable && cfg.fuseMount.mountpoint != null) (builtins.dirOf cfg.fuseMount.mountpoint)
+    )
+  );
+
   tmpfilesLines =
-    [
+    map (dir: "d ${dir} 0755 root root - -") traversableParentDirs
+    ++ [
       "d ${cfg.ipcDir} 3770 terrane-cache terrane-cache - -"
     ]
     ++ lib.optionals (domainCacheNames != []) [
       "d ${cfg.ipcDir}/domains 3770 terrane-cache terrane-cache - -"
-      "d ${cfg.cache.directory}/domains 0750 terrane-cache terrane-cache - -"
     ]
     ++ lib.concatMap (slug: [
       "d ${cfg.ipcDir}/domains/${slug} 3770 terrane-cache terrane-cache - -"
-      "d ${cfg.cache.directory}/domains/${slug} 0750 terrane-cache terrane-cache - -"
+      "d ${cfg.cache.domains.${slug}.directory} 0750 terrane-cache terrane-cache - -"
     ])
     domainCacheNames
     ++ lib.optionals (cfg.storeKind == "directory") [
       "d ${localStorePath} 2770 terraned terraned - -"
+      # Dedicated collector state subtree owned exclusively by UID 421
+      # (`terrane-gc`) so `terraned`, `terrane-compact`, and `terrane-cached`
+      # cannot modify GC lease or tombstone metadata.
+      "d ${localStorePath}/gc 2770 terrane-gc terrane-gc - -"
     ]
     ++ lib.optionals (cfg.gateway.reapiUnixSocket != null && builtins.dirOf cfg.gateway.reapiUnixSocket != "/run") (
       let
@@ -393,15 +452,60 @@
     ignore_failure = false;
   };
 
+  ignoreFailureCommand = path: arguments: {
+    executable = {
+      inherit path arguments;
+    };
+    ignore_failure = true;
+  };
+
   cfgFile = path: mode: content: {
     input = {
       inherit path mode content;
     };
   };
 
-  envFiles = lib.optional (cfg.environmentFile != null) {
-    source = cfg.environmentFile;
-    optional = false;
+  roleEnvironmentFile = roleFile:
+    if roleFile != null
+    then roleFile
+    else cfg.environmentFile;
+
+  roleEnvFiles = roleFile: let
+    eff = roleEnvironmentFile roleFile;
+  in
+    lib.optional (eff != null) {
+      source = eff;
+      optional = false;
+    };
+
+  # Effective per-role `EnvironmentFile` assignments for enabled roles in
+  # `bucket` mode, checked below so distinct `Terrane.Programs` capabilities
+  # (`CreateOnly`, `CreateSwap`, `ReadWrite`, `ReadOnly`) never share one
+  # credential file.
+  activeBucketRoleEnvFiles = lib.optionals (cfg.storeKind == "bucket") (
+    lib.optional (cfg.gateway.enable && roleEnvironmentFile cfg.gateway.environmentFile != null)
+    (roleEnvironmentFile cfg.gateway.environmentFile)
+    ++ lib.optional (cfg.compactor.enable && roleEnvironmentFile cfg.compactor.environmentFile != null)
+    (roleEnvironmentFile cfg.compactor.environmentFile)
+    ++ lib.optional (cfg.collector.enable && roleEnvironmentFile cfg.collector.environmentFile != null)
+    (roleEnvironmentFile cfg.collector.environmentFile)
+    ++ lib.optional (cfg.cache.enable && roleEnvironmentFile cfg.cache.environmentFile != null)
+    (roleEnvironmentFile cfg.cache.environmentFile)
+    ++ builtins.filter (f: f != null) (
+      map (slug: roleEnvironmentFile cfg.cache.domains.${slug}.environmentFile) domainCacheNames
+    )
+  );
+
+  notifySupervision = {
+    startup_protocol = "notification";
+    notification_access = "main-process";
+  };
+
+  storeGcInaccessibleMount = lib.optional (cfg.storeKind == "directory") {
+    name = "store-gc-inaccessible";
+    source = "${localStorePath}/gc";
+    access = "inaccessible";
+    optional = true;
   };
 
   # Privileged pre-start hardening for `terrane-cache-setup`, retaining root
@@ -458,6 +562,12 @@
       network_families = ["local"];
     };
 
+  # Deliberately disable systemd options that imply a private `CLONE_NEWNS` +
+  # `MS_SLAVE` mount namespace (`ProtectControlGroups`, `ProtectKernelModules`,
+  # `ProtectKernelTunables`, `ProtectKernelLogs`) so the FUSE mount and
+  # following-mode `MOVE_MOUNT_BENEATH` swaps propagate into the host mount
+  # namespace, and allow `@mount` + `capset` so `terrane-fuse` can mount/detach
+  # FUSE and drop `CAP_SYS_ADMIN` immediately after mounting.
   fuseHardening =
     commonHardening
     // {
@@ -466,26 +576,15 @@
         kind = "restricted";
         privileges = ["administer-host"];
       };
+      resource_control_access = "host";
       device_access_scope = "shared";
+      operating_system_log_access = true;
+      operating_system_extension_access = true;
+      operating_system_tunable_access = true;
       network_families = ["local"];
       process_visibility = "all";
+      operation_allow = ["mount" "set-process-privileges"];
     };
-
-  fuseDevicePolicy = {
-    baseline_access = "declared-devices-only";
-    rules = [
-      {
-        selector = {
-          kind = "class";
-          device_type = "character";
-          class = "fuse";
-        };
-        read = true;
-        write = true;
-        create = false;
-      }
-    ];
-  };
 
   setupIsolation = {
     privilege = "privileged";
@@ -530,6 +629,9 @@
   # Deliberately keep host mount/network namespaces so FUSE mounts and
   # following-mode `MOVE_MOUNT_BENEATH` swaps propagate into the host mount
   # namespace; network-less isolation is enforced via `network_families = ["local"]`.
+  # Grant `/dev/fuse` through `isolation.devices` (which renders
+  # `DevicePolicy=closed` + `DeviceAllow="/dev/fuse" rw`) rather than
+  # `char-fuse` (`fuse` is Linux misc device `10:229`, not in `/proc/devices`).
   fuseIsolation = {
     privilege = "unprivileged";
     filesystem = "host";
@@ -538,7 +640,14 @@
     process_visibility = "host";
     termination_scope = "all-processes";
     temporary_directory = "shared";
-    devices = [];
+    devices = [
+      {
+        source = "/dev/fuse";
+        read = true;
+        write = true;
+        create_node = false;
+      }
+    ];
     host_paths = [];
     permit_core_dumps = false;
   };
@@ -557,7 +666,7 @@
     paths;
 
   mkDomainCacheServices = slug: domCfg: let
-    domRoot = "${cfg.cache.directory}/domains/${slug}";
+    domRoot = domCfg.directory;
     domIpc = "${cfg.ipcDir}/domains/${slug}";
     domTierArgList = lib.concatMap (path: ["--tier" path]) domCfg.extraTiers;
     setupUnit = "terrane-cache-setup-${slug}";
@@ -569,12 +678,13 @@
       autoStart = true;
       activationAfter = [
         serviceEffects.terrane-accounts.outputs.resource
-        dirEffects."terrane-ipc-domain-${slug}".outputs.resource
+        dirEffects.terrane-ipc.outputs.resource
         dirEffects."terrane-cache-domain-${slug}".outputs.resource
       ];
       lifecycle = {
         description = "Terrane domain cache (${domCfg.domain}) quota and layout initialization";
         execution_model = "oneshot";
+        start_mode = "enqueue";
         environment_files = [];
         condition = [];
         pre_start = [
@@ -647,6 +757,7 @@
       lifecycle = {
         description = "Terrane network-less fs-verity sealer (${domCfg.domain})";
         execution_model = "foreground";
+        start_mode = "enqueue";
         environment_files = [];
         condition = [];
         pre_start = [];
@@ -669,6 +780,7 @@
         start_timeout_millis = 30000;
         stop_timeout_millis = 30000;
       };
+      supervision = notifySupervision;
       dependencies = {
         after = ["local-fs.target" "terrane-accounts.service" "${setupUnit}.service"];
         requires = ["terrane-accounts.service" "${setupUnit}.service"];
@@ -701,15 +813,18 @@
     ${cacheUnit} = {
       enable = true;
       autoStart = true;
-      activationAfter = [
-        serviceEffects.terrane-accounts.outputs.resource
-        serviceEffects.${setupUnit}.outputs.resource
-        serviceEffects.${sealUnit}.outputs.resource
-      ];
+      activationAfter =
+        [
+          serviceEffects.terrane-accounts.outputs.resource
+          serviceEffects.${setupUnit}.outputs.resource
+          serviceEffects.${sealUnit}.outputs.resource
+        ]
+        ++ lib.optional (cfg.storeKind == "directory") dirEffects.terrane-store.outputs.resource;
       lifecycle = {
         description = "Terrane host content cache daemon (${domCfg.domain})";
         execution_model = "foreground";
-        environment_files = envFiles;
+        start_mode = "enqueue";
+        environment_files = roleEnvFiles domCfg.environmentFile;
         condition = [];
         pre_start = [];
         start = [
@@ -747,6 +862,7 @@
         start_timeout_millis = 30000;
         stop_timeout_millis = 30000;
       };
+      supervision = notifySupervision;
       dependencies = {
         after = ["local-fs.target" "terrane-accounts.service" "${setupUnit}.service" "${sealUnit}.service"];
         requires = ["terrane-accounts.service" "${setupUnit}.service"];
@@ -777,8 +893,9 @@
         ++ lib.optional (cfg.storeKind == "directory") {
           name = "store";
           source = localStorePath;
-          access = "read-write";
+          access = "read-only";
         }
+        ++ storeGcInaccessibleMount
         ++ indexedReadOnlyMounts "tier" domCfg.extraTiers;
       isolation = commonIsolation;
       policy.hardening = commonHardening;
@@ -920,6 +1037,39 @@ in {
         message = "aos.terrane.environmentFile must be a clean non-root absolute path";
       }
       {
+        assertion = cfg.gateway.environmentFile == null || isNonRootCleanAbsolutePath cfg.gateway.environmentFile;
+        message = "aos.terrane.gateway.environmentFile must be a clean non-root absolute path";
+      }
+      {
+        assertion = cfg.compactor.environmentFile == null || isNonRootCleanAbsolutePath cfg.compactor.environmentFile;
+        message = "aos.terrane.compactor.environmentFile must be a clean non-root absolute path";
+      }
+      {
+        assertion = cfg.collector.environmentFile == null || isNonRootCleanAbsolutePath cfg.collector.environmentFile;
+        message = "aos.terrane.collector.environmentFile must be a clean non-root absolute path";
+      }
+      {
+        assertion = cfg.cache.environmentFile == null || isNonRootCleanAbsolutePath cfg.cache.environmentFile;
+        message = "aos.terrane.cache.environmentFile must be a clean non-root absolute path";
+      }
+      {
+        assertion =
+          builtins.all (
+            slug:
+              cfg.cache.domains.${slug}.environmentFile
+              == null
+              || isNonRootCleanAbsolutePath cfg.cache.domains.${slug}.environmentFile
+          )
+          domainCacheNames;
+        message = "every environmentFile in aos.terrane.cache.domains must be a clean non-root absolute path";
+      }
+      {
+        assertion =
+          builtins.length (lib.unique activeBucketRoleEnvFiles)
+          == builtins.length activeBucketRoleEnvFiles;
+        message = "in bucket mode, distinct Terrane roles (gateway, compactor, collector, cache) must not share the same EnvironmentFile (configure role-scoped *.environmentFile paths matching Terrane.Programs)";
+      }
+      {
         assertion = builtins.all (tier: locationMatchesKind tier.kind tier.location) cfg.extraTiers;
         message = "every entry in aos.terrane.extraTiers must have a location scheme matching its kind (directory/shared -> file:///..., bucket -> s3://... or gs://..., gateway -> https://...)";
       }
@@ -965,8 +1115,8 @@ in {
         message = "image exposures in aos.terrane.exposures must be read-only (writer = null)";
       }
       {
-        assertion = builtins.all (exp: !(isMountedSurface exp.surface) || cfg.cache.enable) cfg.exposures;
-        message = "mount and image exposures in aos.terrane.exposures require aos.terrane.cache.enable";
+        assertion = builtins.all (exp: !(isMountedSurface exp.surface) || cfg.cache.enable || domainCacheNames != []) cfg.exposures;
+        message = "mount and image exposures in aos.terrane.exposures require aos.terrane.cache.enable or aos.terrane.cache.domains";
       }
       {
         assertion = let
@@ -974,7 +1124,7 @@ in {
             map (exp: exp.domain) (builtins.filter (exp: isMountedSurface exp.surface) cfg.exposures)
           );
         in
-          !cfg.cache.enable || builtins.length mountedDomains <= 1;
+          !(cfg.cache.enable && domainCacheNames == []) || builtins.length mountedDomains <= 1;
         message = "single legacy [cache] in aos.terrane cannot serve mounted exposures across multiple domains (Terrane.Config.Problem.legacyCacheMultiDomain)";
       }
       {
@@ -1153,7 +1303,7 @@ in {
       }
       {
         assertion = builtins.all isValidDomainCacheSlug domainCacheNames;
-        message = "every key in aos.terrane.cache.domains must be 1-63 lowercase ASCII letters, digits, or hyphens";
+        message = "every key in aos.terrane.cache.domains must be 1-134 lowercase ASCII letters, digits, or hyphens";
       }
       {
         assertion = builtins.all (slug: isValidCacheDomainName cfg.cache.domains.${slug}.domain) domainCacheNames;
@@ -1161,15 +1311,27 @@ in {
       }
       {
         assertion =
+          builtins.length (lib.unique domainCacheDomainNames)
+          == builtins.length domainCacheDomainNames;
+        message = "every entry in aos.terrane.cache.domains must serve a distinct disclosure domain";
+      }
+      {
+        assertion =
           builtins.all (
             slug:
-              cfg.cache.domains.${slug}.limit
-              > 0
+              isNonRootCleanAbsolutePath cfg.cache.domains.${slug}.directory
+              && cfg.cache.domains.${slug}.limit > 0
               && cfg.cache.domains.${slug}.grace >= 0
+              && cfg.cache.domains.${slug}.maxInodes > 0
               && cfg.cache.domains.${slug}.projectId > 0
+              && (cfg.cache.domains.${slug}.tokenFile == null || isNonRootCleanAbsolutePath cfg.cache.domains.${slug}.tokenFile)
           )
           domainCacheNames;
-        message = "every entry in aos.terrane.cache.domains requires positive limit, non-negative grace, and positive projectId";
+        message = "every entry in aos.terrane.cache.domains requires a clean non-root absolute directory, positive limit/maxInodes/projectId, non-negative grace, and optional clean absolute tokenFile";
+      }
+      {
+        assertion = !(hasNestedPaths domainCacheDirectories);
+        message = "cache directories in aos.terrane.cache and aos.terrane.cache.domains must be distinct and must never nest inside one another";
       }
       {
         assertion = builtins.length (lib.unique domainCacheProjectIds) == builtins.length domainCacheProjectIds;
@@ -1377,46 +1539,18 @@ in {
         };
       }
       // lib.optionalAttrs (domainCacheNames != []) (
-        {
-          terrane-ipc-domains.input = {
-            path = "${cfg.ipcDir}/domains";
-            mode = "3770";
-            owner = identityOps.principal.effects.terrane-cache.outputs.name;
-            group = identityOps.group.effects.terrane-cache.outputs.name;
-          };
-          terrane-cache-domains = {
-            lifetime = "persistent";
-            input = {
-              path = "${cfg.cache.directory}/domains";
-              mode = "0750";
-              owner = identityOps.principal.effects.terrane-cache.outputs.name;
-              group = identityOps.group.effects.terrane-cache.outputs.name;
-            };
-          };
-        }
-        // builtins.listToAttrs (lib.concatMap (slug: [
-            {
-              name = "terrane-ipc-domain-${slug}";
-              value.input = {
-                path = "${cfg.ipcDir}/domains/${slug}";
-                mode = "3770";
+        builtins.listToAttrs (map (slug: {
+            name = "terrane-cache-domain-${slug}";
+            value = {
+              lifetime = "persistent";
+              input = {
+                path = cfg.cache.domains.${slug}.directory;
+                mode = "0750";
                 owner = identityOps.principal.effects.terrane-cache.outputs.name;
                 group = identityOps.group.effects.terrane-cache.outputs.name;
               };
-            }
-            {
-              name = "terrane-cache-domain-${slug}";
-              value = {
-                lifetime = "persistent";
-                input = {
-                  path = "${cfg.cache.directory}/domains/${slug}";
-                  mode = "0750";
-                  owner = identityOps.principal.effects.terrane-cache.outputs.name;
-                  group = identityOps.group.effects.terrane-cache.outputs.name;
-                };
-              };
-            }
-          ])
+            };
+          })
           domainCacheNames)
       )
       // lib.optionalAttrs (cfg.fuseMount.enable && cfg.fuseMount.mountpoint != null) {
@@ -1440,11 +1574,13 @@ in {
             fileEffects.terrane-sysusers.outputs.resource
             fileEffects.terrane-tmpfiles.outputs.resource
           ];
-          activationAfter = [
-            identityOps.membership.effects.terrane-reapi-members.outputs.resource
-            identityOps.membership.effects.terrane-cache-members.outputs.resource
-            dirEffects.terrane-ipc.outputs.resource
-          ];
+          activationAfter =
+            [
+              identityOps.membership.effects.terrane-reapi-members.outputs.resource
+              identityOps.membership.effects.terrane-cache-members.outputs.resource
+              dirEffects.terrane-ipc.outputs.resource
+            ]
+            ++ lib.optional (cfg.storeKind == "directory") dirEffects.terrane-store.outputs.resource;
           lifecycle = {
             description = "Terrane system accounts and tmpfiles initialization";
             execution_model = "oneshot";
@@ -1494,7 +1630,8 @@ in {
           lifecycle = {
             description = "Terrane HTTP gateway and protocol surfaces";
             execution_model = "foreground";
-            environment_files = envFiles;
+            start_mode = "enqueue";
+            environment_files = roleEnvFiles cfg.gateway.environmentFile;
             condition = [];
             pre_start = [];
             start = [
@@ -1511,6 +1648,7 @@ in {
             start_timeout_millis = 30000;
             stop_timeout_millis = 30000;
           };
+          supervision = notifySupervision;
           dependencies = {
             after = ["network-online.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"];
             requires = ["terrane-accounts.service"];
@@ -1532,6 +1670,7 @@ in {
               source = localStorePath;
               access = "read-write";
             }
+            ++ storeGcInaccessibleMount
             ++ lib.optional (cfg.gateway.reapiUnixSocket != null) {
               name = "reapi-socket-dir";
               source = builtins.dirOf cfg.gateway.reapiUnixSocket;
@@ -1553,7 +1692,8 @@ in {
           lifecycle = {
             description = "Terrane two-mark garbage collector";
             execution_model = "foreground";
-            environment_files = envFiles;
+            start_mode = "enqueue";
+            environment_files = roleEnvFiles cfg.collector.environmentFile;
             condition = [];
             pre_start = [];
             start = [
@@ -1570,6 +1710,7 @@ in {
             start_timeout_millis = 30000;
             stop_timeout_millis = 30000;
           };
+          supervision = notifySupervision;
           dependencies = {
             after =
               ["network-online.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"]
@@ -1608,11 +1749,12 @@ in {
           lifecycle = {
             description = "Terrane L0 WAL to L1 catalog compactor";
             execution_model = "foreground";
-            environment_files = envFiles;
+            start_mode = "enqueue";
+            environment_files = roleEnvFiles cfg.compactor.environmentFile;
             condition = [];
             pre_start = [];
             start = [
-              (command "${package}/bin/terrane-compact" ["--config" "/etc/terrane/config.toml"])
+              (command "${package}/bin/terrane-compact" ["--config" "/etc/terrane/config.toml" "--all-domains"])
             ];
             post_start = [];
             stop = [];
@@ -1623,6 +1765,7 @@ in {
             start_timeout_millis = 30000;
             stop_timeout_millis = 30000;
           };
+          supervision = notifySupervision;
           dependencies = {
             after =
               ["network-online.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"]
@@ -1657,7 +1800,8 @@ in {
               name = "store";
               source = localStorePath;
               access = "read-write";
-            };
+            }
+            ++ storeGcInaccessibleMount;
           isolation = commonIsolation;
           policy.hardening = commonHardening;
         };
@@ -1675,6 +1819,7 @@ in {
           lifecycle = {
             description = "Terrane host cache project-quota and directory layout initialization";
             execution_model = "oneshot";
+            start_mode = "enqueue";
             environment_files = [];
             condition = [];
             pre_start = [
@@ -1747,6 +1892,7 @@ in {
           lifecycle = {
             description = "Terrane network-less fs-verity file sealer";
             execution_model = "foreground";
+            start_mode = "enqueue";
             environment_files = [];
             condition = [];
             pre_start = [];
@@ -1769,6 +1915,7 @@ in {
             start_timeout_millis = 30000;
             stop_timeout_millis = 30000;
           };
+          supervision = notifySupervision;
           dependencies = {
             after = ["local-fs.target" "terrane-accounts.service" "terrane-cache-setup.service"];
             requires = ["terrane-accounts.service" "terrane-cache-setup.service"];
@@ -1811,7 +1958,8 @@ in {
           lifecycle = {
             description = "Terrane host content cache daemon";
             execution_model = "foreground";
-            environment_files = envFiles;
+            start_mode = "enqueue";
+            environment_files = roleEnvFiles cfg.cache.environmentFile;
             condition = [];
             pre_start = [];
             start = [
@@ -1847,6 +1995,7 @@ in {
             start_timeout_millis = 30000;
             stop_timeout_millis = 30000;
           };
+          supervision = notifySupervision;
           dependencies = {
             after = ["local-fs.target" "terrane-accounts.service" "terrane-cache-setup.service" "terrane-seal.service"];
             requires = ["terrane-accounts.service" "terrane-cache-setup.service"];
@@ -1877,8 +2026,9 @@ in {
             ++ lib.optional (cfg.storeKind == "directory") {
               name = "store";
               source = localStorePath;
-              access = "read-write";
+              access = "read-only";
             }
+            ++ storeGcInaccessibleMount
             ++ indexedReadOnlyMounts "tier" localExtraTierPaths;
           isolation = commonIsolation;
           policy.hardening = commonHardening;
@@ -1902,6 +2052,7 @@ in {
             lifecycle = {
               description = "Terrane read-only FUSE server";
               execution_model = "foreground";
+              start_mode = "enqueue";
               environment_files = [];
               condition = [];
               pre_start = [];
@@ -1918,18 +2069,28 @@ in {
                     cfg.fuseMount.mode
                     "--passthrough"
                   ]
+                  ++ lib.optionals cfg.fuseMount.requireVerity ["--require-verity"]
                   ++ lib.optionals (cfg.fuseMount.leaseId != null) ["--lease" (toString cfg.fuseMount.leaseId)]
                 ))
               ];
               post_start = [];
               stop = [];
-              post_stop = [];
+              # Detach the FUSE mountpoint on stop using ambient `CAP_SYS_ADMIN`
+              # so `pinned` mode (which drops capabilities immediately after mount)
+              # leaves no dangling mount after `systemctl stop terrane-fuse.service`.
+              post_stop = [
+                (ignoreFailureCommand "${package}/bin/terrane-fuse" [
+                  "--detach-mount"
+                  cfg.fuseMount.mountpoint
+                ])
+              ];
               restart = "on-failure";
               restart_delay_millis = 2000;
               remain_after_exit = false;
               start_timeout_millis = 30000;
               stop_timeout_millis = 30000;
             };
+            supervision = notifySupervision;
             dependencies = {
               after = ["terrane-accounts.service" "terrane-cached.service"];
               requires = ["terrane-accounts.service"];
@@ -1944,10 +2105,7 @@ in {
               file_creation_mask = "0022";
             };
             isolation = fuseIsolation;
-            policy = {
-              hardening = fuseHardening;
-              devicePolicy = fuseDevicePolicy;
-            };
+            policy.hardening = fuseHardening;
           }
           // lib.optionalAttrs (cfg.fuseMount.mode == "following") {
             reload = {
