@@ -19,10 +19,13 @@ use terrane_catalog::{ACCESS_NAMESPACE, EntryKind, Variant};
 use terrane_core::base::{ContentRef, Digest};
 
 use crate::actions::{ACTIONS_NAMESPACE, decode_actions_meta_with_size, is_baseline_variant};
-use crate::nix::{NIX_NAMESPACE, decode_nix_wal_meta_details};
+use crate::nix::{
+    NIX_LOG_KEY_PREFIX, NIX_NAMESPACE, NIX_REALISATION_KEY_PREFIX, NixAuxMeta,
+    decode_nix_wal_meta_details,
+};
 use crate::oci::{
     OCI_NAMESPACE, OciKey, decode_blob_meta, decode_manifest_meta_with_size, decode_referrer_meta,
-    decode_tag_meta,
+    decode_repo_blob_key, decode_tag_meta,
 };
 use crate::reapi::{
     REAPI_AC_NAMESPACE, REAPI_CAS_NAMESPACE, decode_reapi_action_meta_details,
@@ -88,6 +91,8 @@ pub struct ProtectionIndex {
     nix_ref_hashes: BTreeSet<Vec<u8>>,
     /// OCI blob hashes (`<64-hex>`) referenced by live OCI manifests.
     oci_blobs: BTreeSet<Vec<u8>>,
+    /// OCI `(repo, blob_hash)` links referenced by live OCI manifests in `repo`.
+    oci_repo_blobs: BTreeSet<(Vec<u8>, Vec<u8>)>,
     /// OCI `(repo, digest)` manifests referenced by live tags, image indexes, or
     /// referrer entries.
     oci_manifests: BTreeSet<(Vec<u8>, Vec<u8>)>,
@@ -133,7 +138,8 @@ impl ProtectionIndex {
                     Some(OciKey::Manifest { repo, digest }) => {
                         if let Some((meta, _)) = decode_manifest_meta_with_size(&v.metadata) {
                             for blob_hash in meta.blob_refs {
-                                idx.oci_blobs.insert(blob_hash);
+                                idx.oci_blobs.insert(blob_hash.clone());
+                                idx.oci_repo_blobs.insert((repo.clone(), blob_hash));
                             }
                             for child_digest in meta.manifest_refs {
                                 idx.oci_manifests.insert((repo.clone(), child_digest));
@@ -187,7 +193,8 @@ impl ProtectionIndex {
                     subject,
                     referrer,
                 }) => self.oci_referrers.contains(&(repo, subject, referrer)),
-                _ => false,
+                _ => decode_repo_blob_key(&candidate.key)
+                    .is_some_and(|pair| self.oci_repo_blobs.contains(&pair)),
             };
         }
 
@@ -208,6 +215,12 @@ impl SurfaceCatalogDescriptor for NixDescriptor {
         if variant.kind != EntryKind::Live {
             return 0;
         }
+        if variant.key.starts_with(NIX_REALISATION_KEY_PREFIX)
+            || variant.key.starts_with(NIX_LOG_KEY_PREFIX)
+        {
+            return NixAuxMeta::decode(&variant.metadata)
+                .map_or(variant.metadata.len() as u64, |m| m.size);
+        }
         decode_nix_wal_meta_details(&variant.metadata)
             .and_then(|(_, nar_size, _)| nar_size)
             .unwrap_or(variant.metadata.len() as u64)
@@ -216,6 +229,13 @@ impl SurfaceCatalogDescriptor for NixDescriptor {
     fn closure_roots(&self, variant: &Variant) -> Vec<Digest> {
         if variant.kind != EntryKind::Live {
             return Vec::new();
+        }
+        if variant.key.starts_with(NIX_REALISATION_KEY_PREFIX)
+            || variant.key.starts_with(NIX_LOG_KEY_PREFIX)
+        {
+            return NixAuxMeta::decode(&variant.metadata)
+                .map(|m| vec![content_ref_digest(&m.content_ref)])
+                .unwrap_or_default();
         }
         match decode_nix_wal_meta_details(&variant.metadata) {
             Some((wm, _, _)) => vec![
@@ -371,7 +391,14 @@ impl SurfaceCatalogDescriptor for OciDescriptor {
                 }
             }
             Some(OciKey::Blob(_)) => 5,
-            None => 0,
+            None => {
+                if decode_repo_blob_key(&variant.key).is_some() {
+                    // Repo blob links evict after manifests (4) and before global blobs (5).
+                    4
+                } else {
+                    0
+                }
+            }
         }
     }
 }

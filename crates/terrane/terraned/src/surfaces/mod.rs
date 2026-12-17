@@ -39,13 +39,27 @@ use self::auth::{AuthCheckError, apply_private_cache_control, status_response};
 use self::oci::oci_error_response;
 use self::reapi::grpc_error;
 
-pub use self::auth::SurfaceAuthContext;
 pub(crate) use self::auth::preverify_surface_auth;
-pub use self::reapi::{decode_grpc_frames, encode_grpc_frame, encode_grpc_frame_raw};
+pub use self::auth::{SurfaceAuthContext, SurfaceBearerRule, load_surface_bearer_tokens};
+pub use self::reapi::{
+    decode_grpc_frames, decode_grpc_frames_with_encoding, encode_grpc_frame, encode_grpc_frame_raw,
+};
 pub use self::staging::{
     ActionsDownloadEntry, ActionsUploadSession, OciUploadSession, ReapiUploadSession, StagedNixNar,
     StagedPayload, SurfaceStaging,
 };
+
+/// Disk-backed temporary file produced by streaming an arbitrarily large
+/// surface HTTP request body (`> 128 MiB`) directly to disk while computing
+/// its wire SHA-256 digest for [`SurfaceAuthContext::precomputed_body_hash`].
+pub(crate) struct StreamedUploadFile {
+    /// Backing temporary file automatically removed on drop.
+    pub(crate) file: tempfile::NamedTempFile,
+    /// Exact wire byte length streamed into [`Self::file`].
+    pub(crate) len: u64,
+    /// Incremental SHA-256 digest of the raw HTTP wire body.
+    pub(crate) sha256: [u8; 32],
+}
 
 /// Default maximum payload size per upload session or decompressed blob (128 MiB).
 pub(super) const DEFAULT_MAX_SURFACE_PAYLOAD: usize = 128 * 1024 * 1024;
@@ -325,6 +339,8 @@ pub(in crate::surfaces) fn record_auth_error_metric(
 pub(crate) fn route_to_surface(raw_path: &str) -> Option<SurfaceId> {
     if raw_path == "/nix-cache-info"
         || raw_path.starts_with("/nar/")
+        || raw_path.starts_with("/realisations/")
+        || raw_path.starts_with("/log/")
         || (raw_path.starts_with('/') && raw_path.ends_with(".narinfo"))
     {
         return Some(SurfaceId::Nix);
@@ -347,6 +363,53 @@ pub(crate) fn route_to_surface(raw_path: &str) -> Option<SurfaceId> {
     None
 }
 
+/// Returns whether `(method, raw_path, raw_query)` is a potentially large
+/// protocol-surface upload route that should stream its request body directly
+/// to a disk-backed [`StreamedUploadFile`] instead of buffering in RAM up to
+/// `max_pack`.
+#[must_use]
+pub(crate) fn is_streaming_surface_upload(
+    method: &Method,
+    raw_path: &str,
+    raw_query: &str,
+) -> bool {
+    (*method == Method::PUT && (raw_path.starts_with("/nar/") || raw_path.starts_with("/log/")))
+        || (*method == Method::POST && raw_path == "/google.bytestream.ByteStream/Write")
+        || (matches!(*method, Method::POST | Method::PUT | Method::PATCH)
+            && raw_path.starts_with("/v2/")
+            && raw_path.contains("/blobs/uploads"))
+        || (*method == Method::PUT
+            && raw_path.starts_with("/_terrane/actions-upload/")
+            && !raw_query.contains("comp=blocklist"))
+}
+
+/// Returns whether a protocol-surface request is a mutating operation that
+/// should be forwarded to `--write-gateway` when running in `--read-only`
+/// zonal sidecar mode.
+#[must_use]
+pub(crate) fn is_surface_mutation(surface: SurfaceId, method: &Method, raw_path: &str) -> bool {
+    match surface {
+        SurfaceId::Nix => matches!(*method, Method::PUT | Method::DELETE),
+        SurfaceId::Reapi => matches!(
+            raw_path,
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs"
+                | "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult"
+                | "/google.bytestream.ByteStream/Write"
+        ),
+        SurfaceId::Oci => matches!(
+            *method,
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        ),
+        SurfaceId::Actions => {
+            matches!(
+                raw_path,
+                "/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry"
+                    | "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload"
+            ) || raw_path.starts_with("/_terrane/actions-upload/")
+        }
+    }
+}
+
 /// Dispatches an async HTTP request to the matching enabled protocol surface.
 ///
 /// Read routes operate strictly under shared `state.read().await` locks with
@@ -361,6 +424,7 @@ pub(crate) async fn dispatch_surface_request(
     raw_query: &str,
     headers: &HeaderMap,
     body: &[u8],
+    streamed_body: Option<StreamedUploadFile>,
     precomputed_body_hash: Option<[u8; 32]>,
     now: u64,
     nonce: [u8; 16],
@@ -415,6 +479,7 @@ pub(crate) async fn dispatch_surface_request(
                 raw_path,
                 headers,
                 body,
+                streamed_body,
                 precomputed_body_hash,
                 now,
                 nonce,
@@ -433,6 +498,7 @@ pub(crate) async fn dispatch_surface_request(
                 raw_path,
                 headers,
                 body,
+                streamed_body,
                 precomputed_body_hash,
                 now,
                 nonce,
@@ -453,6 +519,7 @@ pub(crate) async fn dispatch_surface_request(
                 raw_query,
                 headers,
                 body,
+                streamed_body,
                 precomputed_body_hash,
                 now,
                 nonce,
@@ -473,6 +540,7 @@ pub(crate) async fn dispatch_surface_request(
                 raw_query,
                 headers,
                 body,
+                streamed_body,
                 precomputed_body_hash,
                 now,
                 nonce,

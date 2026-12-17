@@ -638,6 +638,127 @@ pub fn metadata_digest_of(meta_bytes: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Disjoint key prefix in `ns = "nix"` for content-addressed build
+/// realisations (`/realisations/<drv-output-id>.doi`).
+pub const NIX_REALISATION_KEY_PREFIX: &[u8] = b"r/";
+
+/// Disjoint key prefix in `ns = "nix"` for derivation build logs
+/// (`/log/<drv-name>.drv`).
+pub const NIX_LOG_KEY_PREFIX: &[u8] = b"l/";
+
+/// Domain-separation tag for Nix realisation catalog `contentId` digests.
+pub const NIX_REALISATION_DOMAIN: &[u8] = b"terrane-nix-realisation-v1";
+
+/// Domain-separation tag for Nix build log catalog `contentId` digests.
+pub const NIX_LOG_DOMAIN: &[u8] = b"terrane-nix-log-v1";
+
+/// Maximum accepted length of a Nix realisation ID or build-log derivation name.
+pub const MAX_NIX_AUX_ID_LEN: usize = 256;
+
+/// Validates a Nix realisation identifier (`<drv-output-id>` before `.doi`):
+/// non-empty printable ASCII without `/`, `..`, NUL, or whitespace.
+#[must_use]
+pub fn valid_realisation_id(id: &[u8]) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_NIX_AUX_ID_LEN
+        && id.iter().all(|&b| (0x21..=0x7E).contains(&b) && b != b'/')
+        && !id.windows(2).any(|w| w == b"..")
+}
+
+/// Validates a Nix derivation log name (`<drv-name>.drv` after `/log/`):
+/// non-empty printable ASCII ending with `.drv` without `/`, `..`, NUL, or whitespace.
+#[must_use]
+pub fn valid_log_name(name: &[u8]) -> bool {
+    let Some(stem) = name.strip_suffix(b".drv") else {
+        return false;
+    };
+    !stem.is_empty()
+        && name.len() <= MAX_NIX_AUX_ID_LEN
+        && name
+            .iter()
+            .all(|&b| (0x21..=0x7E).contains(&b) && b != b'/')
+        && !name.windows(2).any(|w| w == b"..")
+}
+
+/// Builds the disjoint `ns = "nix"` multimap key `r/<drv-output-id>` for a
+/// content-addressed derivation realisation.
+#[must_use]
+pub fn realisation_key(drv_output_id: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(NIX_REALISATION_KEY_PREFIX.len() + drv_output_id.len());
+    out.extend_from_slice(NIX_REALISATION_KEY_PREFIX);
+    out.extend_from_slice(drv_output_id);
+    out
+}
+
+/// Builds the disjoint `ns = "nix"` multimap key `l/<drv-name>.drv` for a
+/// derivation build log.
+#[must_use]
+pub fn log_key(drv_name: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(NIX_LOG_KEY_PREFIX.len() + drv_name.len());
+    out.extend_from_slice(NIX_LOG_KEY_PREFIX);
+    out.extend_from_slice(drv_name);
+    out
+}
+
+/// Computes a domain-separated BLAKE3 `contentId` for a Nix auxiliary payload
+/// (realisation `.doi` or build log `.drv`).
+#[must_use]
+pub fn nix_aux_content_id(domain_tag: &[u8], payload: &[u8]) -> Digest {
+    domain_hash(domain_tag, payload)
+}
+
+/// Compact `TRNPACK` metadata stored in `WalEntry.metadata` for auxiliary Nix
+/// entries (`r/<drv-output-id>` realisations and `l/<drv-name>.drv` build logs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NixAuxMeta {
+    /// Stored payload byte length.
+    pub size: u64,
+    /// `TRNPACK` [`ContentRef`] storing the raw realisation JSON or log bytes.
+    pub content_ref: ContentRef,
+    /// Optional HTTP `Content-Encoding` header value (e.g. `br`, `gzip`, `zstd`)
+    /// preserved for compressed Nix build logs.
+    pub content_encoding: Option<Vec<u8>>,
+}
+
+impl NixAuxMeta {
+    /// Encodes this metadata into canonical CBOR `[uint(size), content_ref, bytes(encoding)]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`terrane_cbor::CborError`] if CBOR encoding fails.
+    pub fn encode(&self) -> Result<Vec<u8>, terrane_cbor::CborError> {
+        let enc = self.content_encoding.clone().unwrap_or_default();
+        cbor_encode(&CborValue::Array(vec![
+            CborValue::Uint(self.size),
+            content_to_cbor(&self.content_ref),
+            CborValue::Bytes(enc),
+        ]))
+    }
+
+    /// Decodes a [`NixAuxMeta`] from canonical CBOR bytes.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let val = cbor_decode(bytes).ok()?;
+        let items = val.as_array()?;
+        if items.len() != 3 {
+            return None;
+        }
+        let size = items[0].as_uint()?;
+        let content_ref = content_from_cbor(&items[1]).ok()?;
+        let enc_bytes = items[2].as_bytes()?;
+        let content_encoding = if enc_bytes.is_empty() {
+            None
+        } else {
+            Some(enc_bytes.to_vec())
+        };
+        Some(Self {
+            size,
+            content_ref,
+            content_encoding,
+        })
+    }
+}
+
 /// Pre-selection well-formedness check for a [`NixBinding`]
 /// (`Terrane.Nix.Catalog.BindingValid`).
 #[must_use]

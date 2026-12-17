@@ -71,6 +71,11 @@ const GATEWAY_ALLOWED_KEYS: &[&str] = &[
     "readOnly",
     "maxReplayEntries",
     "stagingDir",
+    "loopbackNixAddress",
+    "writeGateway",
+    "surfaceBearerTokens",
+    "publicUrl",
+    "maxSurfaceUploadBytes",
 ];
 const CATALOG_ALLOWED_KEYS: &[&str] = &[
     "catalogId",
@@ -338,6 +343,12 @@ fn parse_gateway_json(value: &Value) -> Result<GatewayListen, ConfigParseError> 
                 .ok_or_else(|| invalid("gateway.maxReplayEntries", "expected unsigned integer"))?,
         ),
     };
+    let max_surface_upload_bytes = match value.get("maxSurfaceUploadBytes") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            invalid("gateway.maxSurfaceUploadBytes", "expected unsigned integer")
+        })?),
+    };
     Ok(GatewayListen {
         address: req_str(value, "address")?.to_owned(),
         tls_cert: opt_str(value, "tlsCert")?,
@@ -350,6 +361,11 @@ fn parse_gateway_json(value: &Value) -> Result<GatewayListen, ConfigParseError> 
         read_only,
         max_replay_entries,
         staging_dir: opt_str(value, "stagingDir")?,
+        loopback_nix_address: opt_str(value, "loopbackNixAddress")?,
+        write_gateway: opt_str(value, "writeGateway")?,
+        surface_bearer_tokens: opt_str(value, "surfaceBearerTokens")?,
+        public_url: opt_str(value, "publicUrl")?,
+        max_surface_upload_bytes,
     })
 }
 
@@ -773,6 +789,11 @@ struct RawGatewayToml {
     read_only: bool,
     max_replay_entries: Option<u64>,
     staging_dir: Option<String>,
+    loopback_nix_address: Option<String>,
+    write_gateway: Option<String>,
+    surface_bearer_tokens: Option<String>,
+    public_url: Option<String>,
+    max_surface_upload_bytes: Option<u64>,
 }
 
 const fn default_max_pack() -> u64 {
@@ -1061,6 +1082,11 @@ pub fn parse_config_toml(input: &str) -> Result<Config, ConfigParseError> {
         read_only: g.read_only,
         max_replay_entries: g.max_replay_entries,
         staging_dir: g.staging_dir,
+        loopback_nix_address: g.loopback_nix_address,
+        write_gateway: g.write_gateway,
+        surface_bearer_tokens: g.surface_bearer_tokens,
+        public_url: g.public_url,
+        max_surface_upload_bytes: g.max_surface_upload_bytes,
     });
 
     let catalog = match raw.catalog {
@@ -1174,6 +1200,11 @@ maxPack = 134217728
 defaultSelector = "tier:10:origin.env=prod;fresh:strict:60"
 maxScanLimit = 500
 accessTouchTokenFile = "/etc/terrane/touch.token"
+loopbackNixAddress = "127.0.0.1:8090"
+writeGateway = "https://gw.internal:8443"
+surfaceBearerTokens = "/etc/terrane/bearer.json"
+publicUrl = "https://cache.example.org"
+maxSurfaceUploadBytes = 4294967296
 
 [catalog]
 catalogId = "42424242424242424242424242424242"

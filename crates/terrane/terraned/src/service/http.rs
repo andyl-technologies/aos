@@ -4,17 +4,23 @@
 //! emission, and gateway/surface request dispatch for `terraned`.
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, OriginalUri, Request as AxumRequest, State};
-use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, Response, StatusCode, header};
-use http_body_util::BodyExt as _;
+use axum::http::{
+    HeaderMap, HeaderName, HeaderValue, Method as HttpMethod, Response, StatusCode, header,
+};
+use ed25519_dalek::{Signer as _, SigningKey};
+use http_body_util::{BodyExt as _, Full};
+use sha2::{Digest as _, Sha256};
 use terrane_authz::{
-    Proof, SELECTOR_HEADER, WireScheme, authorize, encode_token,
-    parse_authorization_header_within_limits, parse_selector_header_bytes, verify_ed25519_strict,
-    well_formed, within_limits,
+    AuthzRequest, Ed25519TokenScheme, Envelope, Preimage, Proof, SELECTOR_HEADER,
+    TokenSignatureScheme as _, Verb, WireScheme, authorize, encode_authorization_header,
+    encode_token, parse_authorization_header_within_limits, parse_selector_header_bytes,
+    verify_ed25519_strict, well_formed, within_limits,
 };
 use terrane_catalog::{ACCESS_NAMESPACE, AccessTouch, Selector, WalSegment};
 use terrane_format::domain::Domain;
@@ -30,9 +36,13 @@ use terrane_wire::gateway::{
 use terrane_wire::route::{ByteRange, Method, Route, cut_target};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::surfaces::{SurfaceId, SurfaceWriter, dispatch_surface_request, route_to_surface};
+use crate::surfaces::{
+    StreamedUploadFile, SurfaceId, SurfaceWriter, dispatch_surface_request,
+    is_streaming_surface_upload, is_surface_mutation, route_to_surface, surface_storage_ref_path,
+};
 
 use super::TerranedService;
+use super::loopback_nix::LoopbackNixPeer;
 use super::persist::{
     apply_effects_to_state, build_access_touch_effect, persist_effects, writer_id_for_token,
 };
@@ -84,6 +94,60 @@ async fn read_body_bounded(mut body: Body, max_bytes: usize) -> Result<Bytes, Bo
             }
         }
     }
+}
+
+/// Streams an HTTP request body directly into a disk-backed temporary file
+/// while incrementally computing its wire SHA-256 digest and enforcing
+/// `max_bytes` and per-frame idle timeouts without buffering the body in RAM.
+async fn stream_body_to_temp_file(
+    mut body: Body,
+    max_bytes: u64,
+    staging_dir: Option<&std::path::Path>,
+) -> Result<StreamedUploadFile, BodyReadError> {
+    let mut tmp = match staging_dir {
+        Some(dir) => {
+            let incoming = dir.join("incoming");
+            let _ = std::fs::create_dir_all(&incoming);
+            tempfile::NamedTempFile::new_in(&incoming).map_err(|_| BodyReadError::TimeoutOrIo)?
+        }
+        None => tempfile::NamedTempFile::new().map_err(|_| BodyReadError::TimeoutOrIo)?,
+    };
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+
+    loop {
+        let next = tokio::time::timeout(BODY_READ_IDLE_TIMEOUT, body.frame())
+            .await
+            .map_err(|_| BodyReadError::TimeoutOrIo)?;
+        match next {
+            None => break,
+            Some(Err(_)) => return Err(BodyReadError::TimeoutOrIo),
+            Some(Ok(frame)) => {
+                if let Ok(data) = frame.into_data() {
+                    let next_total = total
+                        .checked_add(data.len() as u64)
+                        .ok_or(BodyReadError::TooLarge)?;
+                    if next_total > max_bytes {
+                        return Err(BodyReadError::TooLarge);
+                    }
+                    hasher.update(&data);
+                    tmp.as_file_mut()
+                        .write_all(&data)
+                        .map_err(|_| BodyReadError::TimeoutOrIo)?;
+                    total = next_total;
+                }
+            }
+        }
+    }
+    tmp.as_file_mut()
+        .flush()
+        .map_err(|_| BodyReadError::TimeoutOrIo)?;
+    let sha256: [u8; 32] = hasher.finalize().into();
+    Ok(StreamedUploadFile {
+        file: tmp,
+        len: total,
+        sha256,
+    })
 }
 
 fn route_body_limit(method: &HttpMethod, raw_path: &str, max_pack: usize) -> usize {
@@ -225,6 +289,212 @@ fn handle_metrics(service: &TerranedService, method: &HttpMethod) -> Response<Bo
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn forward_to_write_gateway(
+    service: &TerranedService,
+    surface: SurfaceId,
+    method: &HttpMethod,
+    raw_target: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    streamed_body: Option<StreamedUploadFile>,
+    now: u64,
+    nonce: [u8; 16],
+    trusted_local_sidecar: bool,
+) -> Response<Body> {
+    let Some(base_url) = service.inner.config.write_gateway.as_deref() else {
+        return empty_error_response(Outcome::Unavailable(5), None, now);
+    };
+    let client_opt = if surface == SurfaceId::Reapi {
+        service.inner.write_gateway_h2_client.as_ref()
+    } else {
+        service.inner.write_gateway_client.as_ref()
+    };
+    let Some(client) = client_opt else {
+        return empty_error_response(Outcome::Unavailable(5), None, now);
+    };
+
+    let upstream_url = format!("{}{raw_target}", base_url.trim_end_matches('/'));
+    let Ok(req_method) = reqwest::Method::from_bytes(method.as_str().as_bytes()) else {
+        return empty_error_response(Outcome::Invalid, None, now);
+    };
+    let mut req_builder = client.request(req_method, &upstream_url);
+
+    // Forward relevant protocol headers from the caller.
+    for name in [
+        header::CONTENT_TYPE,
+        header::CONTENT_RANGE,
+        header::CONTENT_ENCODING,
+        header::ACCEPT,
+        header::AUTHORIZATION,
+        HeaderName::from_static("terrane-proof"),
+        HeaderName::from_static("grpc-encoding"),
+        HeaderName::from_static("grpc-accept-encoding"),
+        HeaderName::from_static("te"),
+    ] {
+        if let Some(val) = headers.get(&name)
+            && let Ok(v) = reqwest::header::HeaderValue::from_bytes(val.as_bytes())
+        {
+            req_builder = req_builder.header(name.as_str(), v);
+        }
+    }
+
+    let body_sha256: [u8; 32] = match &streamed_body {
+        Some(sf) => sf.sha256,
+        None => {
+            let mut h = Sha256::new();
+            h.update(body);
+            h.finalize().into()
+        }
+    };
+
+    // Trusted local sidecars (loopback Nix or host-UID Unix REAPI) that arrive
+    // without `Authorization` authenticate to the upstream write gateway using
+    // either the configured write-gateway bearer token or the surface exposure
+    // `TokenBundle`.
+    if trusted_local_sidecar && !headers.contains_key(header::AUTHORIZATION) {
+        if let Some(bearer) = service.inner.config.write_gateway_bearer_token.as_deref() {
+            req_builder = req_builder.header("authorization", format!("Bearer {bearer}"));
+        } else {
+            let maybe_bundle_and_policy = {
+                let state = service.inner.state.read().await;
+                let pol = state.surfaces.policy(surface).clone();
+                let bundle = state
+                    .surfaces
+                    .exposure_bundle_for_domain(surface, &pol.domain)
+                    .cloned();
+                bundle.map(|b| (b, pol))
+            };
+            if let Some((bundle, pol)) = maybe_bundle_and_policy
+                && let Ok(seed) = <[u8; 32]>::try_from(bundle.secret_key.as_slice())
+                && let Ok(auth_hdr) = encode_authorization_header(&bundle.token)
+            {
+                let signing_key = SigningKey::from_bytes(&seed);
+                let ref_name = Some(
+                    pol.ref_path
+                        .unwrap_or_else(|| surface_storage_ref_path(surface)),
+                );
+                let authz_req = AuthzRequest {
+                    domain: pol.domain,
+                    ref_name,
+                    verb: Verb::Commit,
+                };
+                let unsigned_proof = Proof {
+                    timestamp: now,
+                    nonce: nonce.to_vec(),
+                    signature: Vec::new(),
+                };
+                let env = Envelope::from_body_hash(
+                    method.as_str().as_bytes(),
+                    raw_target.as_bytes(),
+                    body_sha256.to_vec(),
+                    &unsigned_proof,
+                    &[],
+                );
+                let scheme = Ed25519TokenScheme::new(&env);
+                if let Ok(req_bytes) = scheme.encode(Preimage::Request {
+                    previous: bundle.token.last_signature(),
+                    request: &authz_req,
+                }) {
+                    let sig = signing_key.sign(&req_bytes).to_bytes().to_vec();
+                    let signed_proof = Proof {
+                        timestamp: now,
+                        nonce: nonce.to_vec(),
+                        signature: sig,
+                    };
+                    if let Ok(proof_hdr) = signed_proof.encode_header()
+                        && let (Ok(ah), Ok(ph)) = (
+                            reqwest::header::HeaderValue::from_bytes(&auth_hdr),
+                            reqwest::header::HeaderValue::from_bytes(&proof_hdr),
+                        )
+                    {
+                        req_builder = req_builder
+                            .header("authorization", ah)
+                            .header("terrane-proof", ph);
+                    }
+                }
+            }
+        }
+    }
+
+    let req_builder = if let Some(sf) = streamed_body {
+        match tokio::fs::File::open(sf.file.path()).await {
+            Ok(file) => {
+                // Keep `sf` alive until upload completes by reading via an owned
+                // async stream or tokio::fs::File; on Unix unlinking after open
+                // preserves the open file descriptor.
+                req_builder.body(reqwest::Body::from(file))
+            }
+            Err(_) => return empty_error_response(Outcome::Unavailable(5), None, now),
+        }
+    } else {
+        req_builder.body(body.to_vec())
+    };
+
+    let Ok(upstream_resp) = req_builder.send().await else {
+        return Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("upstream write gateway unreachable"))
+            .unwrap_or_else(|_| Response::new(Body::empty()));
+    };
+
+    let status =
+        StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let resp_headers = upstream_resp.headers().clone();
+    let is_grpc = surface == SurfaceId::Reapi
+        && resp_headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("application/grpc"));
+    let has_header_grpc_status = resp_headers.contains_key("grpc-status");
+    let Ok(resp_bytes) = upstream_resp.bytes().await else {
+        return Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("upstream write gateway read failed"))
+            .unwrap_or_else(|_| Response::new(Body::empty()));
+    };
+
+    if status.is_success() {
+        let _ = service.refresh_from_store().await;
+    }
+
+    let mut builder = Response::builder().status(status);
+    for (name, val) in &resp_headers {
+        if matches!(
+            name.as_str(),
+            "connection" | "transfer-encoding" | "keep-alive" | "content-length"
+        ) {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(name.as_str().as_bytes()),
+            HeaderValue::from_bytes(val.as_bytes()),
+        ) {
+            builder = builder.header(hn, hv);
+        }
+    }
+
+    if is_grpc && !has_header_grpc_status && !resp_bytes.is_empty() {
+        let mut trailers = HeaderMap::new();
+        trailers.insert(
+            HeaderName::from_static("grpc-status"),
+            HeaderValue::from_static("0"),
+        );
+        let framed_body = Full::new(resp_bytes).with_trailers(async move {
+            Some(Ok::<HeaderMap, std::convert::Infallible>(trailers))
+        });
+        return builder
+            .body(Body::new(framed_body))
+            .unwrap_or_else(|_| Response::new(Body::empty()));
+    }
+
+    builder
+        .body(Body::from(resp_bytes))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_surface_request(
     service: &TerranedService,
     method: &HttpMethod,
@@ -233,8 +503,10 @@ async fn handle_surface_request(
     raw_query: &str,
     headers: &HeaderMap,
     body: &[u8],
+    streamed_body: Option<StreamedUploadFile>,
     now: u64,
     local_unix_peer: Option<LocalUnixReapiPeer>,
+    loopback_nix_peer: Option<LoopbackNixPeer>,
 ) -> Response<Body> {
     let maybe_surface = if raw_path == "/reapi/v2/capabilities" {
         Some(SurfaceId::Reapi)
@@ -245,18 +517,50 @@ async fn handle_surface_request(
         return empty_error_response(Outcome::Absent, None, now);
     };
 
-    let (default_surface_domain, surface_fallback_cc) = {
+    let (default_surface_domain, surface_enabled, surface_fallback_cc) = {
         let state = service.inner.state.read().await;
-        let default_dom = state.surfaces.policy(surface_hint).domain.clone();
+        let pol = state.surfaces.policy(surface_hint);
+        let default_dom = pol.domain.clone();
         let cc = if matches!(default_dom, Domain::Private(_)) {
             Some(PRIVATE_CACHE_CONTROL)
         } else {
             None
         };
-        (default_dom, cc)
+        (default_dom, pol.enabled, cc)
     };
 
-    let (unix_preverified_writer, unix_preverified_domain) = if surface_hint == SurfaceId::Reapi
+    let Ok(nonce) = service.inner.nonces.next_nonce() else {
+        return empty_error_response(Outcome::Unavailable(5), surface_fallback_cc, now);
+    };
+
+    // Read-only zonal sidecar with `--write-gateway`: serve reads locally from
+    // same-zone object storage (`OpenMode::ReadOnly`), and forward mutating
+    // surface requests cleanly to the central `terraned` write gateway!
+    if surface_enabled
+        && service.inner.config.read_only
+        && service.inner.config.write_gateway.is_some()
+        && is_surface_mutation(surface_hint, method, raw_path)
+    {
+        let trusted_local = (surface_hint == SurfaceId::Nix && loopback_nix_peer.is_some())
+            || (surface_hint == SurfaceId::Reapi
+                && local_unix_peer.is_some_and(|p| p.uid < SANDBOX_UID_BASE_MIN));
+        service.inner.metrics.inc_surface_request(surface_hint);
+        return forward_to_write_gateway(
+            service,
+            surface_hint,
+            method,
+            raw_target,
+            headers,
+            body,
+            streamed_body,
+            now,
+            nonce,
+            trusted_local,
+        )
+        .await;
+    }
+
+    let (preverified_writer, preverified_domain) = if surface_hint == SurfaceId::Reapi
         && !headers.contains_key(header::AUTHORIZATION)
         && let Some(peer) = local_unix_peer
         && peer.uid < SANDBOX_UID_BASE_MIN
@@ -273,14 +577,26 @@ async fn handle_surface_request(
             }),
             Some(default_surface_domain),
         )
+    } else if surface_hint == SurfaceId::Nix
+        && !headers.contains_key(header::AUTHORIZATION)
+        && loopback_nix_peer.is_some()
+    {
+        (
+            Some(SurfaceWriter {
+                token_id: terrane_core::ident::object_id(
+                    terrane_core::base::Kind::Chunk,
+                    b"terraned-loopback-nix-sidecar",
+                ),
+                author: "loopback-nix-sidecar".to_owned(),
+                origin_claims: Vec::new(),
+            }),
+            Some(default_surface_domain),
+        )
     } else {
         (None, None)
     };
 
-    let Ok(nonce) = service.inner.nonces.next_nonce() else {
-        return empty_error_response(Outcome::Unavailable(5), surface_fallback_cc, now);
-    };
-
+    let precomputed_body_hash = streamed_body.as_ref().map(|sf| sf.sha256);
     let dispatch = dispatch_surface_request(
         service,
         method,
@@ -289,11 +605,12 @@ async fn handle_surface_request(
         raw_query,
         headers,
         body,
-        None,
+        streamed_body,
+        precomputed_body_hash,
         now,
         nonce,
-        unix_preverified_writer,
-        unix_preverified_domain,
+        preverified_writer,
+        preverified_domain,
     )
     .await;
 
@@ -587,6 +904,7 @@ async fn handle_raw_http_inner(
     let method = request.method().clone();
     let headers = request.headers().clone();
     let local_unix_peer = request.extensions().get::<LocalUnixReapiPeer>().copied();
+    let loopback_nix_peer = request.extensions().get::<LoopbackNixPeer>().copied();
 
     let raw_target = uri
         .path_and_query()
@@ -636,6 +954,53 @@ async fn handle_raw_http_inner(
         }
     }
 
+    // Stream large protocol-surface uploads (`PUT /nar/*`, `PUT /log/*`,
+    // `ByteStream/Write`, OCI blob uploads, Actions block uploads) directly to
+    // a disk-backed temp file without buffering in RAM or enforcing the 128 MiB
+    // pack body ceiling.
+    if !is_v1_path && is_streaming_surface_upload(&method, raw_path, raw_query) {
+        let upload_limit = service.effective_surface_upload_limit();
+        let streamed = match stream_body_to_temp_file(
+            request.into_body(),
+            upload_limit,
+            service.inner.config.staging_dir.as_deref(),
+        )
+        .await
+        {
+            Ok(sf) => sf,
+            Err(BodyReadError::TooLarge) => {
+                let surface_cc = if let Some(surface_id) = route_to_surface(raw_path) {
+                    let state = service.inner.state.read().await;
+                    if matches!(state.surfaces.policy(surface_id).domain, Domain::Private(_)) {
+                        Some(PRIVATE_CACHE_CONTROL)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                return empty_error_response(Outcome::TooLarge, surface_cc, now);
+            }
+            Err(BodyReadError::TimeoutOrIo) => {
+                return empty_error_response(Outcome::Invalid, fallback_cc, now);
+            }
+        };
+        return handle_surface_request(
+            service,
+            &method,
+            &raw_target,
+            raw_path,
+            raw_query,
+            &headers,
+            &[],
+            Some(streamed),
+            now,
+            local_unix_peer,
+            loopback_nix_peer,
+        )
+        .await;
+    }
+
     let body_limit = route_body_limit(&method, raw_path, service.inner.config.max_pack);
     let body = match read_body_bounded(request.into_body(), body_limit).await {
         Ok(collected) => collected,
@@ -674,8 +1039,10 @@ async fn handle_raw_http_inner(
             raw_query,
             &headers,
             &body,
+            None,
             now,
             local_unix_peer,
+            loopback_nix_peer,
         )
         .await;
     }

@@ -431,6 +431,64 @@ pub fn serve(info: &Narinfo) -> Vec<u8> {
     render(&rewrite(&info.lines))
 }
 
+/// Rewrites `URL`, `Compression`, `FileHash`, and `FileSize` lines for serving
+/// Zstandard-compressed NARs (`nar/<nar-hash>.nar.zst`) while keeping every
+/// other line verbatim.
+///
+/// If `FileHash` or `FileSize` were absent from `lines`, inserts them right
+/// after `Compression` so stock Nix clients can verify the compressed transfer.
+#[must_use]
+pub fn rewrite_zstd(lines: &[Line], file_hash_b32: &[u8], file_size: u64) -> Vec<Line> {
+    let nar_hash = field(KEY_NAR_HASH, lines).unwrap_or(b"");
+    let bare_hash = if nar_hash.len() >= HASH_PREFIX.len() {
+        &nar_hash[HASH_PREFIX.len()..]
+    } else {
+        b""
+    };
+
+    let mut file_hash_val = Vec::with_capacity(HASH_PREFIX.len() + file_hash_b32.len());
+    file_hash_val.extend_from_slice(HASH_PREFIX);
+    file_hash_val.extend_from_slice(file_hash_b32);
+    let file_size_val = file_size.to_string().into_bytes();
+
+    let has_file_hash = lines.iter().any(|(k, _)| k.as_slice() == KEY_FILE_HASH);
+    let has_file_size = lines.iter().any(|(k, _)| k.as_slice() == KEY_FILE_SIZE);
+
+    let mut out = Vec::with_capacity(lines.len() + 2);
+    for (key, val) in lines {
+        if key.as_slice() == KEY_URL {
+            let mut url = Vec::with_capacity(4 + bare_hash.len() + 8);
+            url.extend_from_slice(b"nar/");
+            url.extend_from_slice(bare_hash);
+            url.extend_from_slice(b".nar.zst");
+            out.push((key.clone(), url));
+        } else if key.as_slice() == KEY_COMPRESSION {
+            out.push((key.clone(), b"zstd".to_vec()));
+            if !has_file_hash {
+                out.push((KEY_FILE_HASH.to_vec(), file_hash_val.clone()));
+            }
+            if !has_file_size {
+                out.push((KEY_FILE_SIZE.to_vec(), file_size_val.clone()));
+            }
+        } else if key.as_slice() == KEY_FILE_HASH {
+            out.push((key.clone(), file_hash_val.clone()));
+        } else if key.as_slice() == KEY_FILE_SIZE {
+            out.push((key.clone(), file_size_val.clone()));
+        } else {
+            out.push((key.clone(), val.clone()));
+        }
+    }
+    out
+}
+
+/// Returns the narinfo text served by the cache for a stored [`Narinfo`] with
+/// `Compression: zstd`, `URL: nar/<nar-hash>.nar.zst`, `FileHash`, and
+/// `FileSize`.
+#[must_use]
+pub fn serve_zstd(info: &Narinfo, file_hash_b32: &[u8], file_size: u64) -> Vec<u8> {
+    render(&rewrite_zstd(&info.lines, file_hash_b32, file_size))
+}
+
 const fn base64_data_value(b: u8) -> Option<u8> {
     if b'A' <= b && b <= b'Z' {
         Some(b - b'A')
@@ -579,5 +637,45 @@ mod tests {
         let last = oversized.len() - 1;
         oversized[last] = b'\n';
         assert_eq!(parse(&oversized), None);
+    }
+
+    #[test]
+    fn serve_zstd_rewrites_url_compression_and_inserts_missing_file_fields() {
+        let text = concat!(
+            "StorePath: /nix/store/7rjj86a15146cq1d3qy068lml7n7ykzm-hello-2.12.1\n",
+            "URL: nar/old.nar.xz\n",
+            "Compression: xz\n",
+            "NarHash: sha256:0000000000000000000000000000000000000000000000000001\n",
+            "NarSize: 4200\n",
+            "References:\n",
+        );
+        let Ok((info, _)) = read(DEFAULT_STORE_DIR, text.as_bytes()) else {
+            panic!("valid narinfo");
+        };
+        let zst_hash = b"0000000000000000000000000000000000000000000000000009";
+        let served = String::from_utf8(serve_zstd(&info, zst_hash, 1024))
+            .unwrap_or_else(|e| panic!("utf8: {e}"));
+        assert!(
+            served.contains(
+                "URL: nar/0000000000000000000000000000000000000000000000000001.nar.zst\n"
+            ),
+            "{served}"
+        );
+        assert!(served.contains("Compression: zstd\n"), "{served}");
+        assert!(
+            served.contains(
+                "FileHash: sha256:0000000000000000000000000000000000000000000000000009\n"
+            ),
+            "{served}"
+        );
+        assert!(served.contains("FileSize: 1024\n"), "{served}");
+
+        // Pure `serve` must remain Compression: none for pr9_vectors conformance.
+        let plain = String::from_utf8(serve(&info)).unwrap_or_else(|e| panic!("utf8: {e}"));
+        assert!(plain.contains("Compression: none\n"), "{plain}");
+        assert!(
+            plain.contains("URL: nar/0000000000000000000000000000000000000000000000000001.nar\n"),
+            "{plain}"
+        );
     }
 }
