@@ -1469,6 +1469,115 @@ impl TerranedService {
         }
     }
 
+    /// Streams verified bytes for the inclusive byte range `[start, end_inclusive]`
+    /// of a [`ContentRef`], reading ONLY the chunks overlapping that range and
+    /// returning `(total_len, ByteStream)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on object-store I/O or manifest decode failure.
+    pub(crate) async fn read_content_range_stream_on_demand(
+        &self,
+        domain: &Domain,
+        cref: &ContentRef,
+        start: u64,
+        end_inclusive: u64,
+    ) -> Result<Option<(u64, ByteStream)>, StoreError> {
+        if start > end_inclusive {
+            return Ok(None);
+        }
+        match cref {
+            ContentRef::Inline(chunk_id) => {
+                let Some(bytes) = self
+                    .read_object_on_demand(domain, Kind::Chunk, chunk_id)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let total_len = bytes.len() as u64;
+                if end_inclusive >= total_len {
+                    return Ok(None);
+                }
+                let Ok(s_idx) = usize::try_from(start) else {
+                    return Ok(None);
+                };
+                let Ok(e_excl) = usize::try_from(end_inclusive.saturating_add(1)) else {
+                    return Ok(None);
+                };
+                let slice = bytes.slice(s_idx..e_excl);
+                let s: ByteStream = Box::pin(stream::once(async move { Ok(slice) }));
+                Ok(Some((total_len, s)))
+            }
+            ContentRef::Chunked(manifest_id) => {
+                let Some(manifest_bytes) = self
+                    .read_object_on_demand(domain, Kind::Manifest, manifest_id)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let Ok(manifest) = decode_manifest(&manifest_bytes) else {
+                    return Ok(None);
+                };
+                let total_len = manifest.size;
+                if end_inclusive >= total_len {
+                    return Ok(None);
+                }
+                let req_end_excl = end_inclusive.saturating_add(1);
+                let mut scheduled: Vec<(Digest, u64, usize, usize)> = Vec::new();
+                let mut cursor: u64 = 0;
+                for (chunk_id, chunk_len) in manifest.chunks {
+                    let chunk_end = cursor.saturating_add(chunk_len);
+                    if chunk_end > start && cursor < req_end_excl {
+                        let rel_start = start.saturating_sub(cursor);
+                        let rel_end = req_end_excl.min(chunk_end).saturating_sub(cursor);
+                        let Ok(s_idx) = usize::try_from(rel_start) else {
+                            return Ok(None);
+                        };
+                        let Ok(e_idx) = usize::try_from(rel_end) else {
+                            return Ok(None);
+                        };
+                        scheduled.push((chunk_id, chunk_len, s_idx, e_idx));
+                    }
+                    cursor = chunk_end;
+                    if cursor >= req_end_excl {
+                        break;
+                    }
+                }
+                let svc = self.clone();
+                let dom = domain.clone();
+                let s: ByteStream = Box::pin(stream::unfold(
+                    (svc, dom, scheduled, 0usize),
+                    |(svc, dom, scheduled, idx)| async move {
+                        if idx >= scheduled.len() {
+                            return None;
+                        }
+                        let (chunk_id, expected_len, s_idx, e_idx) = scheduled[idx];
+                        let end = scheduled.len();
+                        match svc
+                            .read_object_on_demand(&dom, Kind::Chunk, &chunk_id)
+                            .await
+                        {
+                            Ok(Some(bytes)) if bytes.len() as u64 == expected_len => Some((
+                                Ok(bytes.slice(s_idx..e_idx)),
+                                (svc, dom, scheduled, idx + 1),
+                            )),
+                            Ok(_) => Some((
+                                Err(StoreError::InvalidResponse {
+                                    message:
+                                        "missing or length-mismatched chunk during ranged read"
+                                            .to_owned(),
+                                }),
+                                (svc, dom, scheduled, end),
+                            )),
+                            Err(err) => Some((Err(err), (svc, dom, scheduled, end))),
+                        }
+                    },
+                ));
+                Ok(Some((total_len, s)))
+            }
+        }
+    }
+
     /// Returns the total byte length of a [`ContentRef`] by inspecting only
     /// its inline chunk or chunked [`Manifest`] (never reading all chunks).
     ///

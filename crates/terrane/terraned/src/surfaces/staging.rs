@@ -117,6 +117,131 @@ impl StagedPayload {
             let _ = fs::remove_file(path);
         }
     }
+
+    /// Streams all bytes from `src_path` onto the end of this payload without
+    /// buffering the entire file in RAM, promoting in-memory staging to a
+    /// disk-backed file when `fallback_path` is provided and the resulting
+    /// size exceeds 1 MiB.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading `src_path` or writing to the destination
+    /// fails.
+    pub fn append_from_file(
+        &mut self,
+        src_path: &Path,
+        fallback_path: Option<PathBuf>,
+    ) -> std::io::Result<u64> {
+        let src_len = fs::metadata(src_path)?.len();
+        if let Self::Memory(buf) = self
+            && buf
+                .len()
+                .saturating_add(usize::try_from(src_len).unwrap_or(usize::MAX))
+                > 1024 * 1024
+            && let Some(path) = fallback_path
+        {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, &buf)?;
+            let existing = buf.len();
+            *self = Self::File {
+                path,
+                len: existing,
+            };
+        }
+        match self {
+            Self::Memory(buf) => {
+                let mut src = fs::File::open(src_path)?;
+                let mut scratch = [0u8; 64 * 1024];
+                let mut copied = 0u64;
+                loop {
+                    let n = std::io::Read::read(&mut src, &mut scratch)?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&scratch[..n]);
+                    copied = copied.saturating_add(n as u64);
+                }
+                Ok(copied)
+            }
+            Self::File { path, len } => {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut src = fs::File::open(src_path)?;
+                let mut dst = OpenOptions::new().create(true).append(true).open(path)?;
+                let copied = std::io::copy(&mut src, &mut dst)?;
+                *len = len.saturating_add(usize::try_from(copied).unwrap_or(usize::MAX));
+                Ok(copied)
+            }
+        }
+    }
+
+    /// Replaces this payload by streaming bytes from `src_path` without
+    /// buffering the entire file in RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if reading `src_path` or writing the destination fails.
+    pub fn overwrite_from_file(
+        &mut self,
+        src_path: &Path,
+        fallback_path: Option<PathBuf>,
+    ) -> std::io::Result<u64> {
+        let src_len = fs::metadata(src_path)?.len();
+        if matches!(self, Self::Memory(_))
+            && src_len > 1024 * 1024
+            && let Some(path) = fallback_path
+        {
+            *self = Self::File { path, len: 0 };
+        }
+        match self {
+            Self::Memory(buf) => {
+                buf.clear();
+                let mut src = fs::File::open(src_path)?;
+                let mut scratch = [0u8; 64 * 1024];
+                let mut copied = 0u64;
+                loop {
+                    let n = std::io::Read::read(&mut src, &mut scratch)?;
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&scratch[..n]);
+                    copied = copied.saturating_add(n as u64);
+                }
+                Ok(copied)
+            }
+            Self::File { path, len } => {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut src = fs::File::open(src_path)?;
+                let mut dst = fs::File::create(path)?;
+                let copied = std::io::copy(&mut src, &mut dst)?;
+                *len = usize::try_from(copied).unwrap_or(usize::MAX);
+                Ok(copied)
+            }
+        }
+    }
+
+    /// Opens an [`tokio::io::AsyncRead`] stream over this staged payload without
+    /// loading a disk-backed file into RAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if opening a disk-backed payload fails.
+    pub async fn open_async_reader(
+        &self,
+    ) -> std::io::Result<Box<dyn tokio::io::AsyncRead + Unpin + Send>> {
+        match self {
+            Self::Memory(buf) => Ok(Box::new(std::io::Cursor::new(buf.clone()))),
+            Self::File { path, .. } => {
+                let file = tokio::fs::File::open(path).await?;
+                Ok(Box::new(file))
+            }
+        }
+    }
 }
 
 /// Staged Nix NAR archive awaiting its companion `.narinfo`.
@@ -283,6 +408,7 @@ fn key_filename(raw: &[u8]) -> String {
 #[derive(Debug)]
 pub struct SurfaceStaging {
     staging_dir: Option<PathBuf>,
+    spill_dir: Option<tempfile::TempDir>,
     /// Bounded gateway-local staged Nix NAR archives (newest first).
     pub nix_nars: Vec<StagedNixNar>,
     /// Bounded gateway-local staged Nix narinfos (oldest first).
@@ -311,6 +437,7 @@ impl SurfaceStaging {
     pub fn new(staging_dir: Option<PathBuf>) -> Self {
         let mut me = Self {
             staging_dir,
+            spill_dir: None,
             nix_nars: Vec::new(),
             nix_infos: Vec::new(),
             reapi_uploads: BTreeMap::new(),
@@ -327,6 +454,24 @@ impl SurfaceStaging {
     #[must_use]
     pub fn staging_dir(&self) -> Option<&Path> {
         self.staging_dir.as_deref()
+    }
+
+    /// Returns a disk-backed staging path for `(subdir, key)`, using
+    /// `staging_dir` when configured or lazily creating a process-private
+    /// temporary spill directory so large streamed uploads (`> 128 MiB`) never
+    /// buffer in RAM even without explicit `[gateway].stagingDir`.
+    pub fn spill_path(&mut self, subdir: &str, key: &[u8]) -> Option<PathBuf> {
+        if let Some(root) = &self.staging_dir {
+            return Some(root.join(subdir).join(format!("{}.bin", key_filename(key))));
+        }
+        if self.spill_dir.is_none() {
+            self.spill_dir = tempfile::tempdir().ok();
+        }
+        self.spill_dir.as_ref().map(|dir| {
+            dir.path()
+                .join(subdir)
+                .join(format!("{}.bin", key_filename(key)))
+        })
     }
 
     /// Allocates a new empty [`StagedPayload`] for `(subdir, key)`.

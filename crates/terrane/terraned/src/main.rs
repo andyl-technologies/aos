@@ -29,8 +29,9 @@ use terrane_store::memory::MemoryBucket;
 use terrane_store::s3::{S3Config, S3Credentials, S3Store};
 use terraned::{
     DEFAULT_REAPI_UNIX_MODE, DynStore, ReapiUnixPeerPolicy, ReloadableTlsAcceptor, TerranedConfig,
-    TerranedService, bind_reapi_unix_listener, build_router, configure_http_builder,
-    serve_reapi_unix, validate_reapi_unix_mode,
+    TerranedService, bind_loopback_nix_listener, bind_reapi_unix_listener, build_router,
+    configure_http_builder, load_surface_bearer_tokens, serve_loopback_nix, serve_reapi_unix,
+    validate_loopback_socket_addr, validate_reapi_unix_mode,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
@@ -98,6 +99,11 @@ struct CliArgs {
     reapi_unix_allowed_uids: Vec<u32>,
     reapi_unix_allowed_gids: Vec<u32>,
     reapi_domain_tokens: BTreeMap<Domain, String>,
+    loopback_nix_listener: Option<String>,
+    write_gateway: Option<String>,
+    write_gateway_bearer_token: Option<String>,
+    surface_bearer_token_file: Option<String>,
+    public_url: Option<String>,
 }
 
 fn parse_reapi_domain(raw: &str) -> Result<Domain, String> {
@@ -160,7 +166,7 @@ fn load_reapi_domain_bundles(
 fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "Usage: terraned --config <PATH> [--read-only] [--admin-address <ADDR>] [--reapi-unix-socket <PATH>] [--reapi-unix-mode <OCTAL>] [--reapi-unix-allowed-uid <UID>]... [--reapi-unix-allowed-gid <GID>]... [--reapi-domain-token <DOMAIN>=<PATH>]..."
+            "Usage: terraned --config <PATH> [--read-only] [--admin-address <ADDR>] [--reapi-unix-socket <PATH>] [--reapi-unix-mode <OCTAL>] [--reapi-unix-allowed-uid <UID>]... [--reapi-unix-allowed-gid <GID>]... [--reapi-domain-token <DOMAIN>=<PATH>]... [--loopback-nix-listener <ADDR>] [--write-gateway <URL>] [--write-gateway-bearer-token <TOKEN>] [--surface-bearer-token-file <PATH>] [--public-url <URL>]"
         );
         return Ok(None);
     }
@@ -172,6 +178,11 @@ fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     let mut reapi_unix_allowed_uids: Vec<u32> = Vec::new();
     let mut reapi_unix_allowed_gids: Vec<u32> = Vec::new();
     let mut reapi_domain_tokens: BTreeMap<Domain, String> = BTreeMap::new();
+    let mut loopback_nix_listener: Option<String> = None;
+    let mut write_gateway: Option<String> = None;
+    let mut write_gateway_bearer_token: Option<String> = None;
+    let mut surface_bearer_token_file: Option<String> = None;
+    let mut public_url: Option<String> = None;
     let mut idx = 0;
     while idx < args.len() {
         if let Some(val) = args[idx].strip_prefix("--config=") {
@@ -254,11 +265,59 @@ fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
             };
             insert_reapi_domain_token(&mut reapi_domain_tokens, val)?;
             idx += 2;
+        } else if let Some(val) = args[idx].strip_prefix("--loopback-nix-listener=") {
+            loopback_nix_listener = Some(val.to_owned());
+            idx += 1;
+        } else if args[idx] == "--loopback-nix-listener" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("missing value for --loopback-nix-listener".to_owned());
+            };
+            loopback_nix_listener = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = args[idx].strip_prefix("--write-gateway=") {
+            write_gateway = Some(val.to_owned());
+            idx += 1;
+        } else if args[idx] == "--write-gateway" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("missing value for --write-gateway".to_owned());
+            };
+            write_gateway = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = args[idx].strip_prefix("--write-gateway-bearer-token=") {
+            write_gateway_bearer_token = Some(val.to_owned());
+            idx += 1;
+        } else if args[idx] == "--write-gateway-bearer-token" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("missing value for --write-gateway-bearer-token".to_owned());
+            };
+            write_gateway_bearer_token = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = args[idx].strip_prefix("--surface-bearer-token-file=") {
+            surface_bearer_token_file = Some(val.to_owned());
+            idx += 1;
+        } else if args[idx] == "--surface-bearer-token-file" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("missing value for --surface-bearer-token-file".to_owned());
+            };
+            surface_bearer_token_file = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = args[idx].strip_prefix("--public-url=") {
+            public_url = Some(val.to_owned());
+            idx += 1;
+        } else if args[idx] == "--public-url" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("missing value for --public-url".to_owned());
+            };
+            public_url = Some(val.clone());
+            idx += 2;
         } else {
             return Err(format!("unknown argument: {}", args[idx]));
         }
     }
     validate_reapi_unix_mode(reapi_unix_mode)?;
+    if let Some(ref addr) = loopback_nix_listener {
+        validate_loopback_socket_addr(addr)?;
+    }
     let Some(path) = config_path else {
         return Err("missing required flag --config <PATH>".to_owned());
     };
@@ -271,6 +330,11 @@ fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
         reapi_unix_allowed_uids,
         reapi_unix_allowed_gids,
         reapi_domain_tokens,
+        loopback_nix_listener,
+        write_gateway,
+        write_gateway_bearer_token,
+        surface_bearer_token_file,
+        public_url,
     }))
 }
 
@@ -597,6 +661,41 @@ async fn main() -> ExitCode {
     let effective_admin_address = cli
         .admin_address
         .or_else(|| cfg.gateway.as_ref().and_then(|g| g.admin_address.clone()));
+    let effective_loopback_nix = cli.loopback_nix_listener.or_else(|| {
+        cfg.gateway
+            .as_ref()
+            .and_then(|g| g.loopback_nix_address.clone())
+    });
+    if let Some(ref addr) = effective_loopback_nix
+        && let Err(err) = validate_loopback_socket_addr(addr)
+    {
+        eprintln!("terraned: {err}");
+        return ExitCode::from(2);
+    }
+    let effective_write_gateway = cli
+        .write_gateway
+        .or_else(|| cfg.gateway.as_ref().and_then(|g| g.write_gateway.clone()));
+    let effective_write_gateway_token = cli
+        .write_gateway_bearer_token
+        .or_else(|| read_env_nonempty("TERRANE_WRITE_GATEWAY_TOKEN"));
+    let effective_public_url = cli
+        .public_url
+        .or_else(|| cfg.gateway.as_ref().and_then(|g| g.public_url.clone()));
+    let effective_bearer_tokens_path = cli.surface_bearer_token_file.or_else(|| {
+        cfg.gateway
+            .as_ref()
+            .and_then(|g| g.surface_bearer_tokens.clone())
+    });
+    let loaded_bearer_tokens = match effective_bearer_tokens_path.as_deref() {
+        Some(path) => match load_surface_bearer_tokens(Path::new(path)) {
+            Ok(rules) => rules,
+            Err(err) => {
+                eprintln!("terraned: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        None => Vec::new(),
+    };
 
     let tls = match cfg.gateway.as_ref() {
         Some(gw) => match (&gw.tls_cert, &gw.tls_key) {
@@ -668,6 +767,12 @@ async fn main() -> ExitCode {
         gw_config.admin_address = Some(addr.clone());
         gw_config.serve_admin_on_main = false;
     }
+    gw_config.loopback_nix_address = effective_loopback_nix.clone();
+    gw_config.write_gateway = effective_write_gateway;
+    gw_config.write_gateway_bearer_token = effective_write_gateway_token;
+    gw_config.surface_bearer_tokens = loaded_bearer_tokens;
+    gw_config.public_url = effective_public_url;
+    gw_config.tls_enabled = tls.is_some();
     gw_config.sigv4 = sigv4;
     gw_config.sigv4_prefix = sigv4_prefix;
     gw_config.reapi_domain_bundles = reapi_domain_bundles;
@@ -761,10 +866,40 @@ async fn main() -> ExitCode {
         None
     };
 
+    let loopback_nix_handle = if let Some(ref loopback_addr) = effective_loopback_nix {
+        let loopback_listener = match bind_loopback_nix_listener(loopback_addr).await {
+            Ok(l) => l,
+            Err(err) => {
+                let _ = shutdown_tx.send(true);
+                if let Some(handle) = unix_handle {
+                    let _ = handle.await;
+                }
+                if let Some(handle) = refresh_handle {
+                    let _ = handle.await;
+                }
+                if let Some(admin) = admin_handle {
+                    admin.shutdown().await;
+                }
+                eprintln!("terraned: {err}");
+                return ExitCode::from(6);
+            }
+        };
+        let nix_service = service.clone();
+        let loopback_rx = shutdown_tx.subscribe();
+        Some(tokio::spawn(async move {
+            serve_loopback_nix(loopback_listener, nix_service, loopback_rx).await
+        }))
+    } else {
+        None
+    };
+
     let listener = match TcpListener::bind(&address).await {
         Ok(l) => l,
         Err(err) => {
             let _ = shutdown_tx.send(true);
+            if let Some(handle) = loopback_nix_handle {
+                let _ = handle.await;
+            }
             if let Some(handle) = unix_handle {
                 let _ = handle.await;
             }
@@ -784,11 +919,15 @@ async fn main() -> ExitCode {
         listen = %address,
         read_only = effective_read_only,
         admin_address = ?effective_admin_address,
+        loopback_nix = ?effective_loopback_nix,
         "terraned listening"
     );
 
     let serve_result = serve_auto(listener, app, service.clone(), tls).await;
     let _ = shutdown_tx.send(true);
+    if let Some(handle) = loopback_nix_handle {
+        let _ = handle.await;
+    }
     if let Some(handle) = unix_handle {
         let _ = handle.await;
     }
@@ -1079,5 +1218,59 @@ mod tests {
         let mut corrupt_specs = BTreeMap::new();
         corrupt_specs.insert(team_a, corrupt_path.to_string_lossy().into_owned());
         assert!(load_reapi_domain_bundles(&corrupt_specs).is_err());
+    }
+
+    #[test]
+    fn cli_args_parses_pr6_sidecar_and_surface_flags_and_rejects_non_loopback_nix() {
+        let parsed = parse_cli_args(&to_args(&[
+            "--config",
+            "/etc/terrane/config.toml",
+            "--read-only",
+            "--loopback-nix-listener",
+            "127.0.0.1:8090",
+            "--write-gateway=https://gw.internal:8443",
+            "--write-gateway-bearer-token",
+            "wg-secret",
+            "--surface-bearer-token-file=/etc/terrane/bearer.json",
+            "--public-url",
+            "https://cache.example.org",
+        ]))
+        .unwrap_or_else(|e| panic!("parse_cli_args: {e}"))
+        .unwrap_or_else(|| panic!("expected CliArgs"));
+
+        assert!(parsed.read_only);
+        assert_eq!(
+            parsed.loopback_nix_listener.as_deref(),
+            Some("127.0.0.1:8090")
+        );
+        assert_eq!(
+            parsed.write_gateway.as_deref(),
+            Some("https://gw.internal:8443")
+        );
+        assert_eq!(
+            parsed.write_gateway_bearer_token.as_deref(),
+            Some("wg-secret")
+        );
+        assert_eq!(
+            parsed.surface_bearer_token_file.as_deref(),
+            Some("/etc/terrane/bearer.json")
+        );
+        assert_eq!(
+            parsed.public_url.as_deref(),
+            Some("https://cache.example.org")
+        );
+
+        for bad_bind in ["0.0.0.0:8090", "10.0.0.1:8090", "[::]:8090", "not-an-addr"] {
+            assert!(
+                parse_cli_args(&to_args(&[
+                    "--config",
+                    "/etc/terrane/config.toml",
+                    "--loopback-nix-listener",
+                    bad_bind,
+                ]))
+                .is_err(),
+                "non-loopback bind `{bad_bind}` must fail closed"
+            );
+        }
     }
 }

@@ -34,8 +34,10 @@ TERRANED_DEPS = [
 ] + aos_crates_deps([
     "axum",
     "base64",
+    "blake3",
     "bytes",
     "ed25519-dalek",
+    "flate2",
     "futures-util",
     "http",
     "http-body",
@@ -43,6 +45,7 @@ TERRANED_DEPS = [
     "hyper-util",
     "lru",
     "prost",
+    "reqwest",
     "rustls",
     "rustls-pemfile",
     "rustls-pki-types",
@@ -56,6 +59,7 @@ TERRANED_DEPS = [
     "tower",
     "tower-http",
     "tracing",
+    "url",
     "zstd",
 ])
 
@@ -64,8 +68,6 @@ TERRANED_TEST_DEPS = [
 ] + TERRANED_DEPS + aos_crates_deps([
     "lzma-rs",
     "rcgen",
-    "reqwest",
-    "url",
 ])
 
 rust_library(
@@ -99,8 +101,6 @@ rust_test(
         "h2",
         "lzma-rs",
         "rcgen",
-        "reqwest",
-        "url",
     ]),
 )
 

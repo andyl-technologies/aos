@@ -20,15 +20,18 @@ pub use terrane_nar::store_path::StorePath;
 
 pub use catalog::{
     CanonicalClosure, ClosureError, Config, DEFAULT_MAX_STAGED_INFOS, DEFAULT_MAX_STAGED_NARS,
-    DEFAULT_MAX_STAGED_PER_KEY, Entry, INFO_DIR_NAME, NAR_CONTENT_DOMAIN, NIX_BINDING_META_DOMAIN,
-    NIX_NAMESPACE, NixBinding, NixBindingPayload, NixBindingWalMeta, NixError, STORE_DIR_NAME,
-    admit, archive, authorized_canonicalize_closure, binding_valid, build_cache_tree, cache_info,
-    canonicalize_closure, canonicalize_closure_with_variants, closure_lookup,
-    decode_nix_wal_meta_details, encode_nix_wal_meta_with_details, entry, get_nar, get_narinfo,
-    holds, hotcache_authorized_canonicalize_closure, info_entries, metadata_digest_of, missing,
-    nar_content_id, nix_binding_metadata_digest, nix_binding_metadata_value, pick_best_nix_binding,
-    record, select_binding, select_binding_from_tiers, select_binding_with_variants, store_entries,
-    stored, written,
+    DEFAULT_MAX_STAGED_PER_KEY, Entry, INFO_DIR_NAME, MAX_NIX_AUX_ID_LEN, NAR_CONTENT_DOMAIN,
+    NIX_BINDING_META_DOMAIN, NIX_LOG_DOMAIN, NIX_LOG_KEY_PREFIX, NIX_NAMESPACE,
+    NIX_REALISATION_DOMAIN, NIX_REALISATION_KEY_PREFIX, NixAuxMeta, NixBinding, NixBindingPayload,
+    NixBindingWalMeta, NixError, STORE_DIR_NAME, admit, archive, authorized_canonicalize_closure,
+    binding_valid, build_cache_tree, cache_info, canonicalize_closure,
+    canonicalize_closure_with_variants, closure_lookup, decode_nix_wal_meta_details,
+    encode_nix_wal_meta_with_details, entry, get_nar, get_narinfo, holds,
+    hotcache_authorized_canonicalize_closure, info_entries, log_key, metadata_digest_of, missing,
+    nar_content_id, nix_aux_content_id, nix_binding_metadata_digest, nix_binding_metadata_value,
+    pick_best_nix_binding, realisation_key, record, select_binding, select_binding_from_tiers,
+    select_binding_with_variants, store_entries, stored, valid_log_name, valid_realisation_id,
+    written,
 };
 pub use serve::{
     CatalogEntry, Compression, DEFAULT_MAX_DECOMPRESSED_BYTES, Decompressor, Method,
