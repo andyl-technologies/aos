@@ -8,8 +8,8 @@ use terrane_core::algebra::{Change, diff as diff_trees};
 use terrane_core::base::Digest;
 use terrane_core::ident::format_digest;
 use terrane_format::commit::StoredCommit;
-use terrane_jobs::pack_cache::GatewayPackCache;
 
+use super::pack_cache::GatewayPackCache;
 use super::store::{AuthCreds, StoreHandle, resolve_rev_commit_with_loader};
 use super::{
     CliError, render_path_bytes, require_store_raw, selected_domain, selected_ref,

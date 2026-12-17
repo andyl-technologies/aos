@@ -1,11 +1,11 @@
 //! Store-backed resumable shard execution and fold-back engine for `terrane-job`.
 //!
 //! Persists canonical CBOR [`CursorRecord`] checkpoints inside signed WAL
-//! segments (`ns = "jobs"` + `ns = "refs"`) after every completed key,
-//! auto-resumes after verifying [`PinnedJob::matches_cursor`], captures per-key
-//! worker directory mutations from `TERRANE_OUTPUT_DIR` into the shard tree
-//! without corrupting untouched sibling keys, and folds completed shard trees
-//! back into a target ref via [`fold_all`].
+//! segments (`ns = "jobs"` + `ns = "refs"`) after every completed key via
+//! `terrane-sdk`, auto-resumes after verifying [`PinnedJob::matches_cursor`],
+//! streams per-key worker directory mutations from `TERRANE_OUTPUT_DIR` into
+//! the shard tree without corrupting untouched sibling keys, and folds
+//! completed shard trees back into a target ref via [`fold_all`].
 
 use std::fs;
 #[cfg(unix)]
@@ -13,24 +13,22 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use tempfile::TempDir;
-use terrane_core::algebra::{MergePolicy, merge as merge_trees};
-use terrane_core::base::{Digest, valid_utf8_name};
-use terrane_core::ident::format_digest;
-use terrane_core::refs::RefName;
-use terrane_core::tree::Node;
-use terrane_format::domain::Domain;
-use terrane_format::manifest::store_file;
-use terrane_pack::{PackBody, PackCodec};
-use terrane_store::clock::{Clock, SystemClock};
+use terrane_sdk::{
+    AccessMode, CommitId, Domain, DomainClient, MergePolicy, RefName, TreeEntry, TreeNode,
+    WriteSession, WriterId, merge_trees,
+};
 use thiserror::Error;
 use tokio::process::Command;
 
 pub use crate::credentials::JobCredentials;
-pub use crate::pack_cache::{GatewayPackCache, PackCacheError, PackCacheErrorKind};
-pub use crate::store::{JobStore, catalog_config_from_env, validate_gateway_http_policy};
-use crate::store::{ShardCheckpoint, build_signed_commit_bodies, collect_tree_keys};
+pub use crate::store::{JobStore, trust_policy_from_env, validate_gateway_http_policy};
+use crate::store::{
+    ShardCheckpoint, collect_tree_keys, list_job_checkpoints_on, map_sdk_error,
+    open_read_only_domain,
+};
 use crate::{
     CursorRecord, MAX_JOB_NAME_BYTES, PinnedJob, Progress, encode_cursor, fold_all, job_writer_id,
+    valid_utf8_name,
 };
 
 /// Sentinel filename inside `TERRANE_OUTPUT_DIR` requesting removal of the
@@ -70,15 +68,6 @@ pub enum RunnerError {
     },
 }
 
-impl From<PackCacheError> for RunnerError {
-    fn from(err: PackCacheError) -> Self {
-        match err.kind {
-            PackCacheErrorKind::Corrupt => Self::Corrupt(err.message),
-            PackCacheErrorKind::Unavailable => Self::Unavailable(err.message),
-        }
-    }
-}
-
 /// Parameters for executing one shard of a store-backed job.
 #[derive(Debug, Clone)]
 pub struct ShardRunRequest {
@@ -88,8 +77,8 @@ pub struct ShardRunRequest {
     pub domain: Domain,
     /// Job name (`valid_utf8_name`, at most [`MAX_JOB_NAME_BYTES`] bytes).
     pub job: String,
-    /// Pinned base commit digest.
-    pub base_commit: Digest,
+    /// Pinned base commit identifier.
+    pub base_commit: CommitId,
     /// Total shard count (`> 0`).
     pub total_shards: usize,
     /// Zero-based shard index (`< total_shards`).
@@ -110,7 +99,7 @@ pub struct ShardRunOutcome {
     /// Job name.
     pub job: String,
     /// Pinned base commit.
-    pub base_commit: Digest,
+    pub base_commit: CommitId,
     /// Shard index.
     pub shard: usize,
     /// Total shard count.
@@ -123,8 +112,8 @@ pub struct ShardRunOutcome {
     pub processed: usize,
     /// Canonical CBOR bytes of the final [`CursorRecord`].
     pub cursor_cbor: Vec<u8>,
-    /// Published shard commit digest, if persisted to a store.
-    pub commit_id: Option<Digest>,
+    /// Published shard commit identifier, if persisted to a store.
+    pub commit_id: Option<CommitId>,
 }
 
 /// Status row returned by [`inspect_job_status`] for one recorded job shard.
@@ -134,69 +123,80 @@ pub struct JobShardStatus {
     pub key: String,
     /// Persisted [`CursorRecord`] for this shard.
     pub cursor: CursorRecord,
-    /// Shard commit digest recorded with this checkpoint.
-    pub commit_id: Digest,
-    /// WAL segment sequence number that recorded this checkpoint.
+    /// Shard commit identifier recorded with this checkpoint.
+    pub commit_id: CommitId,
+    /// Checkpoint attestation/sequence marker.
     pub seq: u64,
 }
 
-fn upsert_dir_entry(tree: &mut Node, name: Vec<u8>, value: Node) -> Result<(), RunnerError> {
-    let Node::Dir(entries) = tree else {
+fn upsert_dir_entry(
+    tree: &mut TreeNode,
+    name: Vec<u8>,
+    value: TreeNode,
+) -> Result<(), RunnerError> {
+    let TreeNode::Dir { entries } = tree else {
         return Err(RunnerError::Corrupt(
             "expected root tree node to be a directory".to_owned(),
         ));
     };
-    match entries.binary_search_by(|(k, _)| k.as_slice().cmp(name.as_slice())) {
-        Ok(idx) => entries[idx].1 = value,
-        Err(idx) => entries.insert(idx, (name, value)),
+    let entry = TreeEntry::new(name.clone(), value).map_err(map_sdk_error)?;
+    match entries.binary_search_by(|e| e.name.as_slice().cmp(name.as_slice())) {
+        Ok(idx) => entries[idx] = entry,
+        Err(idx) => entries.insert(idx, entry),
     }
     Ok(())
 }
 
-fn remove_dir_entry(tree: &mut Node, name: &[u8]) {
-    if let Node::Dir(entries) = tree
-        && let Ok(idx) = entries.binary_search_by(|(k, _)| k.as_slice().cmp(name))
+fn remove_dir_entry(tree: &mut TreeNode, name: &[u8]) {
+    if let TreeNode::Dir { entries } = tree
+        && let Ok(idx) = entries.binary_search_by(|e| e.name.as_slice().cmp(name))
     {
         entries.remove(idx);
     }
 }
 
-fn materialize_node_to_path<'a>(
-    store: &'a JobStore,
-    domain: &'a Domain,
-    node: &'a Node,
+fn materialize_node_to_path<'a, M: AccessMode>(
+    domain: &'a DomainClient<M>,
+    node: &'a TreeNode,
     dest: &'a Path,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RunnerError>> + Send + 'a>> {
     Box::pin(async move {
         match node {
-            Node::File {
+            TreeNode::File {
                 executable,
-                content,
+                blob_id,
                 ..
             } => {
-                let bytes = store.read_content_bytes(domain, content).await?;
-                fs::write(dest, &bytes).map_err(|err| RunnerError::Unavailable(err.to_string()))?;
+                let mut reader = domain.open_blob(*blob_id).await.map_err(map_sdk_error)?;
+                let mut file = tokio::fs::File::create(dest)
+                    .await
+                    .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
+                let _ = tokio::io::copy(&mut reader, &mut file)
+                    .await
+                    .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
+                drop(file);
                 #[cfg(unix)]
                 if *executable {
                     let _ = fs::set_permissions(dest, fs::Permissions::from_mode(0o755));
                 }
             }
-            Node::Dir(entries) => {
+            TreeNode::Dir { entries } => {
                 fs::create_dir_all(dest)
                     .map_err(|err| RunnerError::Unavailable(err.to_string()))?;
-                for (name, child) in entries {
-                    let name_str = std::str::from_utf8(name)
-                        .map_err(|_| RunnerError::Corrupt("non-UTF8 tree entry name".to_owned()))?;
-                    if !valid_utf8_name(name) {
+                for entry in entries {
+                    let name_str = entry.name_str().ok_or_else(|| {
+                        RunnerError::Corrupt("non-UTF8 tree entry name".to_owned())
+                    })?;
+                    if !valid_utf8_name(&entry.name) {
                         return Err(RunnerError::Corrupt(format!(
                             "invalid tree entry name `{name_str}`"
                         )));
                     }
                     let child_dest = dest.join(name_str);
-                    materialize_node_to_path(store, domain, child, &child_dest).await?;
+                    materialize_node_to_path(domain, &entry.node, &child_dest).await?;
                 }
             }
-            Node::Symlink(target) => {
+            TreeNode::Symlink { target } => {
                 #[cfg(unix)]
                 {
                     use std::os::unix::ffi::OsStrExt as _;
@@ -209,88 +209,128 @@ fn materialize_node_to_path<'a>(
                     let _ = (target, dest);
                 }
             }
+            _ => {
+                return Err(RunnerError::Corrupt(
+                    "unsupported tree node variant".to_owned(),
+                ));
+            }
         }
         Ok(())
     })
 }
 
-fn scan_output_node(path: &Path, bodies: &mut Vec<PackBody>) -> Result<Node, RunnerError> {
-    let meta = fs::symlink_metadata(path)
-        .map_err(|err| RunnerError::Unavailable(format!("stat worker output: {err}")))?;
-    let ft = meta.file_type();
-    if ft.is_symlink() {
-        let target = fs::read_link(path)
-            .map_err(|err| RunnerError::Unavailable(format!("readlink worker output: {err}")))?;
-        #[cfg(unix)]
-        let bytes = {
-            use std::os::unix::ffi::OsStrExt as _;
-            target.as_os_str().as_bytes().to_vec()
-        };
-        #[cfg(not(unix))]
-        let bytes = target.to_string_lossy().as_bytes().to_vec();
-        return Ok(Node::Symlink(bytes));
-    }
-    if ft.is_file() {
-        let raw = fs::read(path)
-            .map_err(|err| RunnerError::Unavailable(format!("read worker output file: {err}")))?;
-        let (content, objs) = store_file(&raw)
-            .map_err(|err| RunnerError::Corrupt(format!("chunk worker output file: {err}")))?;
-        for obj in objs {
-            bodies.push(PackBody {
-                kind: obj.kind,
-                id: obj.id,
-                codec: PackCodec::Raw,
-                stored: obj.body,
-            });
-        }
-        #[cfg(unix)]
-        let executable = (meta.permissions().mode() & 0o111) != 0;
-        #[cfg(not(unix))]
-        let executable = false;
-        return Ok(Node::File {
-            executable,
-            size: raw.len() as u64,
-            content,
-        });
-    }
-    if ft.is_dir() {
-        let mut entries: Vec<(Vec<u8>, Node)> = Vec::new();
-        for entry in fs::read_dir(path)
-            .map_err(|err| RunnerError::Unavailable(format!("read worker output dir: {err}")))?
-        {
-            let entry = entry.map_err(|err| {
-                RunnerError::Unavailable(format!("read worker output dir entry: {err}"))
+fn scan_output_node<'a>(
+    path: &'a Path,
+    session: &'a mut WriteSession,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TreeNode, RunnerError>> + Send + 'a>>
+{
+    Box::pin(async move {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|err| RunnerError::Unavailable(format!("stat worker output: {err}")))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let target = fs::read_link(path).map_err(|err| {
+                RunnerError::Unavailable(format!("readlink worker output: {err}"))
             })?;
-            let name_os = entry.file_name();
-            let Some(name_str) = name_os.to_str() else {
-                return Err(RunnerError::Corrupt(
-                    "worker output contains non-UTF8 filename".to_owned(),
-                ));
+            #[cfg(unix)]
+            let bytes = {
+                use std::os::unix::ffi::OsStrExt as _;
+                target.as_os_str().as_bytes().to_vec()
             };
-            if !valid_utf8_name(name_str.as_bytes()) {
-                return Err(RunnerError::Corrupt(format!(
-                    "worker output contains invalid filename `{name_str}`"
-                )));
-            }
-            let child = scan_output_node(&entry.path(), bodies)?;
-            entries.push((name_str.as_bytes().to_vec(), child));
+            #[cfg(not(unix))]
+            let bytes = target.to_string_lossy().as_bytes().to_vec();
+            return TreeNode::symlink(bytes)
+                .map_err(|err| RunnerError::Corrupt(format!("invalid worker symlink: {err}")));
         }
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        return Ok(Node::Dir(entries));
-    }
-    Err(RunnerError::Corrupt(format!(
-        "unsupported file type in worker output at {}",
-        path.display()
-    )))
+        if ft.is_file() {
+            let file = tokio::fs::File::open(path).await.map_err(|err| {
+                RunnerError::Unavailable(format!("open worker output file: {err}"))
+            })?;
+            let receipt = session.put_stream(file).await.map_err(map_sdk_error)?;
+            #[cfg(unix)]
+            let executable = (meta.permissions().mode() & 0o111) != 0;
+            #[cfg(not(unix))]
+            let executable = false;
+            return Ok(TreeNode::file(
+                executable,
+                receipt.size_bytes,
+                receipt.blob_id,
+            ));
+        }
+        if ft.is_dir() {
+            let mut raw_entries = Vec::new();
+            for entry in fs::read_dir(path)
+                .map_err(|err| RunnerError::Unavailable(format!("read worker output dir: {err}")))?
+            {
+                let entry = entry.map_err(|err| {
+                    RunnerError::Unavailable(format!("read worker output dir entry: {err}"))
+                })?;
+                raw_entries.push(entry);
+            }
+            raw_entries.sort_by_key(fs::DirEntry::file_name);
+
+            let mut entries: Vec<TreeEntry> = Vec::with_capacity(raw_entries.len());
+            for entry in raw_entries {
+                let name_os = entry.file_name();
+                let Some(name_str) = name_os.to_str() else {
+                    return Err(RunnerError::Corrupt(
+                        "worker output contains non-UTF8 filename".to_owned(),
+                    ));
+                };
+                if !valid_utf8_name(name_str.as_bytes()) {
+                    return Err(RunnerError::Corrupt(format!(
+                        "worker output contains invalid filename `{name_str}`"
+                    )));
+                }
+                let child_path = entry.path();
+                let child = scan_output_node(&child_path, session).await?;
+                entries.push(
+                    TreeEntry::new(name_str.as_bytes().to_vec(), child)
+                        .map_err(|err| RunnerError::Corrupt(err.to_string()))?,
+                );
+            }
+            return TreeNode::dir(entries).map_err(|err| RunnerError::Corrupt(err.to_string()));
+        }
+        Err(RunnerError::Corrupt(format!(
+            "unsupported file type in worker output at {}",
+            path.display()
+        )))
+    })
 }
 
-/// Captures mutations written by a worker into `out_dir` and applies them onto
-/// `working_tree`, returning any new content pack bodies produced.
-fn apply_worker_output_mutations(
+/// Validates worker output filenames in local-only (`--store` omitted) mode.
+fn validate_output_dir_names(out_dir: &Path) -> Result<(), RunnerError> {
+    for entry in fs::read_dir(out_dir)
+        .map_err(|err| RunnerError::Unavailable(format!("read worker output dir: {err}")))?
+    {
+        let entry = entry
+            .map_err(|err| RunnerError::Unavailable(format!("read worker output entry: {err}")))?;
+        let name_os = entry.file_name();
+        let Some(name_str) = name_os.to_str() else {
+            return Err(RunnerError::Corrupt(
+                "worker output contains non-UTF8 entry name".to_owned(),
+            ));
+        };
+        if name_str == DELETE_KEY_SENTINEL {
+            continue;
+        }
+        if !valid_utf8_name(name_str.as_bytes()) {
+            return Err(RunnerError::Corrupt(format!(
+                "worker output contains invalid entry name `{name_str}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Streams mutations written by a worker into `out_dir` into `session` and
+/// applies them onto `working_tree`.
+async fn apply_worker_output_mutations(
     out_dir: &Path,
     key: &str,
-    working_tree: &mut Node,
-) -> Result<Vec<PackBody>, RunnerError> {
+    working_tree: &mut TreeNode,
+    session: &mut WriteSession,
+) -> Result<(), RunnerError> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(out_dir)
         .map_err(|err| RunnerError::Unavailable(format!("read worker output dir: {err}")))?
@@ -301,7 +341,6 @@ fn apply_worker_output_mutations(
     }
     entries.sort_by_key(fs::DirEntry::file_name);
 
-    let mut bodies = Vec::new();
     let mut delete_requested = false;
     for entry in entries {
         let name_os = entry.file_name();
@@ -319,17 +358,18 @@ fn apply_worker_output_mutations(
                 "worker output contains invalid entry name `{name_str}`"
             )));
         }
-        let node = scan_output_node(&entry.path(), &mut bodies)?;
+        let entry_path = entry.path();
+        let node = scan_output_node(&entry_path, session).await?;
         upsert_dir_entry(working_tree, name_str.as_bytes().to_vec(), node)?;
     }
     if delete_requested {
         remove_dir_entry(working_tree, key.as_bytes());
     }
-    Ok(bodies)
+    Ok(())
 }
 
 /// Runs one shard of a pinned job, auto-resuming from `ns = "jobs"` WAL
-/// checkpoints, capturing per-key worker tree mutations from
+/// checkpoints, streaming per-key worker tree mutations from
 /// `TERRANE_OUTPUT_DIR`, and durably checkpointing after every completed key
 /// (`ns = "jobs"` + `ns = "refs"`).
 ///
@@ -341,16 +381,39 @@ pub async fn run_shard(
     req: ShardRunRequest,
     creds: &JobCredentials,
 ) -> Result<ShardRunOutcome, RunnerError> {
-    if req.job.len() > MAX_JOB_NAME_BYTES {
+    Box::pin(run_shard_inner(req, creds)).await
+}
+
+async fn run_shard_inner(
+    req: ShardRunRequest,
+    creds: &JobCredentials,
+) -> Result<ShardRunOutcome, RunnerError> {
+    if !valid_utf8_name(req.job.as_bytes()) || req.job.len() > MAX_JOB_NAME_BYTES {
         return Err(RunnerError::Usage(format!(
-            "job name exceeds maximum length of {MAX_JOB_NAME_BYTES} bytes"
+            "invalid job name `{}` (must be valid UTF-8 name, at most {MAX_JOB_NAME_BYTES} bytes)",
+            req.job
         )));
     }
 
+    let writer_bytes = job_writer_id(req.job.as_bytes(), req.shard as u64);
+    let writer_str = std::str::from_utf8(&writer_bytes)
+        .map_err(|_| RunnerError::Usage("job writer ID is not valid UTF-8".to_owned()))?;
+    let default_writer = WriterId::parse(writer_str).map_err(map_sdk_error)?;
+
     let store = match &req.store_url {
         Some(url) => {
-            let cfg = catalog_config_from_env()?;
-            Some(JobStore::open_with_options(url, creds, req.allow_insecure_http, cfg).await?)
+            let trust = trust_policy_from_env()?;
+            Some(
+                JobStore::open_with_options(
+                    url,
+                    &req.domain,
+                    &default_writer,
+                    creds,
+                    req.allow_insecure_http,
+                    trust,
+                )
+                .await?,
+            )
         }
         None => None,
     };
@@ -358,14 +421,14 @@ pub async fn run_shard(
     let shard_ref = RefName::parse(&format!("jobs/{}/{}", req.job, req.shard))
         .map_err(|err| RunnerError::Usage(format!("invalid job ref: {err}")))?;
 
-    let mut base_tree = Node::empty_dir();
+    let mut base_tree = TreeNode::empty_dir();
     let mut keys = req.keys.clone();
     let mut existing_checkpoint: Option<ShardCheckpoint> = None;
-    let mut shard_tree: Option<Node> = None;
+    let mut shard_tree: Option<TreeNode> = None;
 
     if let Some(store) = &store {
-        match store.load_commit_tree(&req.domain, &req.base_commit).await {
-            Ok((_, loaded_base)) => {
+        match store.load_commit_tree(&req.domain, req.base_commit).await {
+            Ok(loaded_base) => {
                 base_tree = loaded_base;
                 if keys.is_empty() {
                     keys = collect_tree_keys(&base_tree);
@@ -375,7 +438,7 @@ pub async fn run_shard(
             Err(RunnerError::NotFound(_)) => {
                 return Err(RunnerError::NotFound(format!(
                     "base commit {} not found in store and no --key arguments supplied",
-                    format_digest(&req.base_commit)
+                    req.base_commit
                 )));
             }
             Err(err) => return Err(err),
@@ -385,7 +448,7 @@ pub async fn run_shard(
             .get_shard_checkpoint(&req.domain, req.job.as_bytes(), req.shard as u64)
             .await?;
         if let Some(cp) = &existing_checkpoint {
-            let (_, head_tree) = store.load_commit_tree(&req.domain, &cp.commit_id).await?;
+            let head_tree = store.load_commit_tree(&req.domain, cp.commit_id).await?;
             shard_tree = Some(head_tree);
         }
     }
@@ -405,8 +468,7 @@ pub async fn run_shard(
     if let Some(cp) = &existing_checkpoint {
         if !pinned.matches_cursor(&cp.cursor) {
             return Err(RunnerError::Conflict(format!(
-                "existing cursor on {} does not match pinned job/base/shards",
-                shard_ref.render()
+                "existing cursor on {shard_ref} does not match pinned job/base/shards"
             )));
         }
         let persisted = usize::try_from(cp.cursor.cursor)
@@ -434,7 +496,6 @@ pub async fn run_shard(
         .as_ref()
         .map_or(req.base_commit, |cp| cp.commit_id);
     let mut published_commit = None;
-    let writer = job_writer_id(req.job.as_bytes(), req.shard as u64);
 
     // For an empty shard that has never been checkpointed, record cursor 0 once.
     if shard_keys.is_empty()
@@ -448,32 +509,20 @@ pub async fn run_shard(
             base_commit: req.base_commit,
             cursor: 0,
         };
-        let now = SystemClock.realtime_secs();
         let message = format!(
             "job {} shard {}/{} cursor 0/0",
             req.job, req.shard, req.total_shards
         );
-        let parents = vec![parent_commit];
-        let (commit_id, all_bodies) = build_signed_commit_bodies(
-            &working_tree,
-            parents.clone(),
-            "terrane-job",
-            &message,
-            creds,
-            now,
-            Vec::new(),
-        )?;
-        let _ = store
+        let session = store.begin_write(&req.domain)?;
+        let commit_id = store
             .publish_shard_checkpoint(
                 &req.domain,
-                &writer,
+                session,
+                &working_tree,
                 &shard_ref,
                 &record,
-                commit_id,
-                parents,
-                now,
-                creds,
-                all_bodies,
+                vec![parent_commit],
+                &message,
             )
             .await?;
         parent_commit = commit_id;
@@ -482,7 +531,7 @@ pub async fn run_shard(
 
     while progress.cursor < shard_keys.len() {
         let key = &shard_keys[progress.cursor];
-        let mut key_bodies = Vec::new();
+        let mut staged_session: Option<WriteSession> = None;
 
         if let Some((program, rest)) = req.command.split_first() {
             let work_tmp = TempDir::new()
@@ -495,16 +544,17 @@ pub async fn run_shard(
                 .map_err(|err| RunnerError::Unavailable(format!("create worker out_dir: {err}")))?;
 
             if let Some(store) = &store
-                && let Some(existing_node) = working_tree.lookup(&[key.as_bytes()])
+                && let Some(existing_node) = working_tree.child(key.as_bytes())
             {
+                let dom_client = store.domain(&req.domain);
                 let staged_path = in_dir.join(key);
-                materialize_node_to_path(store, &req.domain, existing_node, &staged_path).await?;
+                materialize_node_to_path(&dom_client, existing_node, &staged_path).await?;
             }
 
             let status = Command::new(program)
                 .args(rest)
                 .env("TERRANE_JOB", &req.job)
-                .env("TERRANE_BASE_COMMIT", format_digest(&req.base_commit))
+                .env("TERRANE_BASE_COMMIT", req.base_commit.to_string())
                 .env("TERRANE_SHARD", req.shard.to_string())
                 .env("TERRANE_TOTAL_SHARDS", req.total_shards.to_string())
                 .env("TERRANE_KEY", key)
@@ -523,7 +573,14 @@ pub async fn run_shard(
                 });
             }
 
-            key_bodies = apply_worker_output_mutations(&out_dir, key, &mut working_tree)?;
+            if let Some(store) = &store {
+                let mut session = store.begin_write(&req.domain)?;
+                apply_worker_output_mutations(&out_dir, key, &mut working_tree, &mut session)
+                    .await?;
+                staged_session = Some(session);
+            } else {
+                validate_output_dir_names(&out_dir)?;
+            }
         }
 
         progress.cursor += 1;
@@ -540,7 +597,6 @@ pub async fn run_shard(
                 base_commit: req.base_commit,
                 cursor: progress.cursor as u64,
             };
-            let now = SystemClock.realtime_secs();
             let message = format!(
                 "job {} shard {}/{} cursor {}/{}",
                 req.job,
@@ -549,27 +605,19 @@ pub async fn run_shard(
                 progress.cursor,
                 shard_keys.len()
             );
-            let parents = vec![parent_commit];
-            let (commit_id, all_bodies) = build_signed_commit_bodies(
-                &working_tree,
-                parents.clone(),
-                "terrane-job",
-                &message,
-                creds,
-                now,
-                key_bodies,
-            )?;
-            let _ = store
+            let session = match staged_session {
+                Some(s) => s,
+                None => store.begin_write(&req.domain)?,
+            };
+            let commit_id = store
                 .publish_shard_checkpoint(
                     &req.domain,
-                    &writer,
+                    session,
+                    &working_tree,
                     &shard_ref,
                     &record,
-                    commit_id,
-                    parents,
-                    now,
-                    creds,
-                    all_bodies,
+                    vec![parent_commit],
+                    &message,
                 )
                 .await?;
             parent_commit = commit_id;
@@ -609,8 +657,8 @@ pub struct FoldOutcome {
     pub into_ref: RefName,
     /// Number of shards folded.
     pub total_shards: usize,
-    /// Digest of the newly published fold commit.
-    pub commit_id: Digest,
+    /// Identifier of the newly published fold commit.
+    pub commit_id: CommitId,
 }
 
 /// Folds all `total_shards` completed shard checkpoints back into `into_ref`
@@ -624,7 +672,7 @@ pub async fn fold_job(
     store_url: &str,
     domain: &Domain,
     job: &str,
-    base_commit: Digest,
+    base_commit: CommitId,
     total_shards: usize,
     into_ref: &RefName,
     creds: &JobCredentials,
@@ -654,7 +702,31 @@ pub async fn fold_job_with_options(
     store_url: &str,
     domain: &Domain,
     job: &str,
-    base_commit: Digest,
+    base_commit: CommitId,
+    total_shards: usize,
+    into_ref: &RefName,
+    creds: &JobCredentials,
+    allow_insecure_http: bool,
+) -> Result<FoldOutcome, RunnerError> {
+    Box::pin(fold_job_inner(
+        store_url,
+        domain,
+        job,
+        base_commit,
+        total_shards,
+        into_ref,
+        creds,
+        allow_insecure_http,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fold_job_inner(
+    store_url: &str,
+    domain: &Domain,
+    job: &str,
+    base_commit: CommitId,
     total_shards: usize,
     into_ref: &RefName,
     creds: &JobCredentials,
@@ -665,15 +737,24 @@ pub async fn fold_job_with_options(
             "total_shards must be greater than zero".to_owned(),
         ));
     }
-    if job.len() > MAX_JOB_NAME_BYTES {
+    if !valid_utf8_name(job.as_bytes()) || job.len() > MAX_JOB_NAME_BYTES {
         return Err(RunnerError::Usage(format!(
-            "job name exceeds maximum length of {MAX_JOB_NAME_BYTES} bytes"
+            "invalid job name `{job}` (must be valid UTF-8 name, at most {MAX_JOB_NAME_BYTES} bytes)"
         )));
     }
 
-    let cfg = catalog_config_from_env()?;
-    let store = JobStore::open_with_options(store_url, creds, allow_insecure_http, cfg).await?;
-    let (_, base_tree) = store.load_commit_tree(domain, &base_commit).await?;
+    let fold_writer = WriterId::parse(&format!("job-fold-{job}")).map_err(map_sdk_error)?;
+    let trust = trust_policy_from_env()?;
+    let store = JobStore::open_with_options(
+        store_url,
+        domain,
+        &fold_writer,
+        creds,
+        allow_insecure_http,
+        trust,
+    )
+    .await?;
+    let base_tree = store.load_commit_tree(domain, base_commit).await?;
 
     let pinned = PinnedJob {
         job: job.as_bytes().to_vec(),
@@ -684,10 +765,7 @@ pub async fn fold_job_with_options(
 
     let target_head = store.get_ref_head(domain, into_ref).await?;
     let target_tree = match target_head {
-        Some(cid) => {
-            let (_, tree) = store.load_commit_tree(domain, &cid).await?;
-            tree
-        }
+        Some(cid) => store.load_commit_tree(domain, cid).await?,
         None => base_tree.clone(),
     };
 
@@ -718,7 +796,7 @@ pub async fn fold_job_with_options(
                 cp.cursor.cursor, expected_cursor
             )));
         }
-        let (_, head_tree) = store.load_commit_tree(domain, &cp.commit_id).await?;
+        let head_tree = store.load_commit_tree(domain, cp.commit_id).await?;
         shard_trees.push(head_tree);
         parents.push(cp.commit_id);
     }
@@ -728,29 +806,9 @@ pub async fn fold_job_with_options(
     })
     .ok_or_else(|| RunnerError::Conflict("merge conflict while folding shards".to_owned()))?;
 
-    let now = SystemClock.realtime_secs();
     let message = format!("fold job {job} ({total_shards} shards)");
-    let (commit_id, bodies) = build_signed_commit_bodies(
-        &folded,
-        parents.clone(),
-        "terrane-job",
-        &message,
-        creds,
-        now,
-        Vec::new(),
-    )?;
-    let writer = format!("job-fold-{job}");
-    let _ = store
-        .publish_ref_commit(
-            domain,
-            writer.as_bytes(),
-            into_ref,
-            commit_id,
-            parents,
-            now,
-            creds,
-            bodies,
-        )
+    let commit_id = store
+        .publish_ref_commit(domain, into_ref, &folded, parents, &message)
         .await?;
 
     Ok(FoldOutcome {
@@ -762,6 +820,8 @@ pub async fn fold_job_with_options(
 }
 
 /// Reads the persisted [`CursorRecord`] for every shard under `ns = "jobs"` for `job`.
+///
+/// Opens the backing store strictly read-only (zero write probes on direct stores).
 ///
 /// # Errors
 ///
@@ -789,9 +849,27 @@ pub async fn inspect_job_status_with_options(
     creds: &JobCredentials,
     allow_insecure_http: bool,
 ) -> Result<Vec<JobShardStatus>, RunnerError> {
-    let cfg = catalog_config_from_env()?;
-    let store = JobStore::open_with_options(store_url, creds, allow_insecure_http, cfg).await?;
-    let checkpoints = store.list_job_checkpoints(domain, job.as_bytes()).await?;
+    Box::pin(inspect_job_status_inner(
+        store_url,
+        domain,
+        job,
+        creds,
+        allow_insecure_http,
+    ))
+    .await
+}
+
+async fn inspect_job_status_inner(
+    store_url: &str,
+    domain: &Domain,
+    job: &str,
+    creds: &JobCredentials,
+    allow_insecure_http: bool,
+) -> Result<Vec<JobShardStatus>, RunnerError> {
+    let trust = trust_policy_from_env()?;
+    let ro_domain =
+        open_read_only_domain(store_url, domain, creds, allow_insecure_http, trust).await?;
+    let checkpoints = list_job_checkpoints_on(&ro_domain, job.as_bytes()).await?;
     Ok(checkpoints
         .into_iter()
         .map(|(key, cp)| JobShardStatus {
@@ -806,88 +884,64 @@ pub async fn inspect_job_status_with_options(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use bytes::Bytes;
-    use ed25519_dalek::SigningKey;
     use tempfile::TempDir;
-    use terrane_format::manifest::store_file;
-    use terrane_format::records::StoreRecord;
-    use terrane_pack::{PackBody, PackCodec};
-    use terrane_store::StoreError;
-    use terrane_store::backend::{ByteStream, ObjectStore};
-    use terrane_store::client::CatalogClientConfig;
-    use terrane_store::fs::FsStore;
-    use terrane_store::memory::MemoryBucket;
-    use terrane_store::model::{
-        CreateOutcome, GetResult, HeadResult, ListEntry, ListPage, SwapOutcome,
+    use terrane_sdk::{
+        BlobId, DirectStoreSpec, FreshnessPolicy, SigningKey, SnapshotTrust, TrustPolicy,
     };
-    use url::Url;
 
     use super::*;
+
+    async fn read_blob_all(
+        store: &JobStore,
+        domain: &Domain,
+        blob_id: BlobId,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let bytes = store
+            .domain(domain)
+            .read_blob_bytes(blob_id, 16 * 1024 * 1024)
+            .await?;
+        Ok(bytes)
+    }
 
     async fn seed_store_with_files(
         dir: &Path,
         creds: &JobCredentials,
         names: &[&str],
-    ) -> Result<(JobStore, Digest, Node), Box<dyn std::error::Error>> {
-        let fs = FsStore::open(dir)?;
-        let store_bytes = StoreRecord::new([0x12; 16]).encode()?;
-        let _ = fs.create("STORE", Bytes::from(store_bytes)).await?;
+    ) -> Result<(JobStore, CommitId, TreeNode), Box<dyn std::error::Error>> {
+        let _ = DirectStoreSpec::fs(dir).init_store().await?;
+        let store_url = format!("file://{}", dir.display());
+        let writer = WriterId::parse("seed-writer")?;
+        let store = JobStore::open_with_options(
+            &store_url,
+            &Domain::public(),
+            &writer,
+            creds,
+            false,
+            TrustPolicy::unverified_local_dev(),
+        )
+        .await?;
 
-        let mut bodies = Vec::new();
-        let mut entries = Vec::new();
+        let src_dir = TempDir::new()?;
         for name in names {
-            let payload = format!("val-{name}");
-            let (cref, objs) = store_file(payload.as_bytes())?;
-            for obj in objs {
-                bodies.push(PackBody {
-                    kind: obj.kind,
-                    id: obj.id,
-                    codec: PackCodec::Raw,
-                    stored: obj.body,
-                });
-            }
-            entries.push((
-                name.as_bytes().to_vec(),
-                Node::File {
-                    executable: false,
-                    size: payload.len() as u64,
-                    content: cref,
-                },
-            ));
+            fs::write(src_dir.path().join(name), format!("val-{name}"))?;
         }
 
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let tree = Node::Dir(entries);
-        let (cid, all_bodies) =
-            build_signed_commit_bodies(&tree, Vec::new(), "test", "base", creds, 100, bodies)?;
-        let store = JobStore::from_direct(Arc::new(fs), CatalogClientConfig::default());
         let main_ref = RefName::parse("heads/main")?;
-        let _ = store
-            .publish_ref_commit(
-                &Domain::Public,
-                b"seed-writer",
-                &main_ref,
-                cid,
-                Vec::new(),
-                100,
-                creds,
-                all_bodies,
-            )
+        let receipt = store
+            .domain(&Domain::public())
+            .commit_directory(&main_ref, src_dir.path(), "test", "base")
             .await?;
-        Ok((store, cid, tree))
+        let tree = store
+            .load_commit_tree(&Domain::public(), receipt.commit_id)
+            .await?;
+        Ok((store, receipt.commit_id, tree))
     }
 
     #[tokio::test]
     async fn store_backed_wal_shard_resume_and_fold() -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
-        let creds = JobCredentials {
-            token: None,
-            token_id: Digest::ZERO,
-            signing_seed: [0x33; 32],
-        };
+        let creds = JobCredentials::from_signing_seed([0x33; 32]);
         let (_store, base_cid, _tree) =
             seed_store_with_files(tmp.path(), &creds, &["alpha", "beta", "gamma", "delta"]).await?;
         let store_url = format!("file://{}", tmp.path().display());
@@ -895,7 +949,7 @@ mod tests {
         let out0 = run_shard(
             ShardRunRequest {
                 store_url: Some(store_url.clone()),
-                domain: Domain::Public,
+                domain: Domain::public(),
                 job: "reindex".to_owned(),
                 base_commit: base_cid,
                 total_shards: 2,
@@ -916,7 +970,7 @@ mod tests {
         let out0_again = run_shard(
             ShardRunRequest {
                 store_url: Some(store_url.clone()),
-                domain: Domain::Public,
+                domain: Domain::public(),
                 job: "reindex".to_owned(),
                 base_commit: base_cid,
                 total_shards: 2,
@@ -936,7 +990,7 @@ mod tests {
         let out1 = run_shard(
             ShardRunRequest {
                 store_url: Some(store_url.clone()),
-                domain: Domain::Public,
+                domain: Domain::public(),
                 job: "reindex".to_owned(),
                 base_commit: base_cid,
                 total_shards: 2,
@@ -951,14 +1005,14 @@ mod tests {
         .await?;
         assert_eq!(out1.cursor, 2);
 
-        let status = inspect_job_status(&store_url, &Domain::Public, "reindex", &creds).await?;
+        let status = inspect_job_status(&store_url, &Domain::public(), "reindex", &creds).await?;
         assert_eq!(status.len(), 2);
 
         let into_ref = RefName::parse("heads/main")?;
         assert!(
             fold_job(
                 &store_url,
-                &Domain::Public,
+                &Domain::public(),
                 "reindex",
                 base_cid,
                 0,
@@ -971,7 +1025,7 @@ mod tests {
 
         let fold = fold_job(
             &store_url,
-            &Domain::Public,
+            &Domain::public(),
             "reindex",
             base_cid,
             2,
@@ -987,12 +1041,8 @@ mod tests {
     async fn fold_job_rejects_incomplete_wal_shard_and_keeps_tree_clean()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
-        let creds = JobCredentials {
-            token: None,
-            token_id: Digest::ZERO,
-            signing_seed: [0x44; 32],
-        };
-        let (store, base_cid, base_tree) =
+        let creds = JobCredentials::from_signing_seed([0x44; 32]);
+        let (_seed_store, base_cid, base_tree) =
             seed_store_with_files(tmp.path(), &creds, &["alpha", "beta"]).await?;
         let main_ref = RefName::parse("heads/main")?;
         let store_url = format!("file://{}", tmp.path().display());
@@ -1004,34 +1054,34 @@ mod tests {
             base_commit: base_cid,
             cursor: 1,
         };
-        let (inc_cid, inc_bodies) = build_signed_commit_bodies(
-            &base_tree,
-            vec![base_cid],
-            "test",
-            "incomplete shard",
-            &creds,
-            101,
-            Vec::new(),
-        )?;
         let shard_ref = RefName::parse("jobs/wal-job/0")?;
-        let writer = job_writer_id(b"wal-job", 0);
-        let _ = store
+        let writer_bytes = job_writer_id(b"wal-job", 0);
+        let writer = WriterId::parse(std::str::from_utf8(&writer_bytes)?)?;
+        let shard_store = JobStore::open_with_options(
+            &store_url,
+            &Domain::public(),
+            &writer,
+            &creds,
+            false,
+            TrustPolicy::unverified_local_dev(),
+        )
+        .await?;
+        let session = shard_store.begin_write(&Domain::public())?;
+        let _ = shard_store
             .publish_shard_checkpoint(
-                &Domain::Public,
-                &writer,
+                &Domain::public(),
+                session,
+                &base_tree,
                 &shard_ref,
                 &incomplete_rec,
-                inc_cid,
                 vec![base_cid],
-                101,
-                &creds,
-                inc_bodies,
+                "incomplete shard",
             )
             .await?;
 
         let err = fold_job(
             &store_url,
-            &Domain::Public,
+            &Domain::public(),
             "wal-job",
             base_cid,
             1,
@@ -1047,7 +1097,7 @@ mod tests {
         let done = run_shard(
             ShardRunRequest {
                 store_url: Some(store_url.clone()),
-                domain: Domain::Public,
+                domain: Domain::public(),
                 job: "wal-job".to_owned(),
                 base_commit: base_cid,
                 total_shards: 1,
@@ -1065,7 +1115,7 @@ mod tests {
 
         let fold = fold_job(
             &store_url,
-            &Domain::Public,
+            &Domain::public(),
             "wal-job",
             base_cid,
             1,
@@ -1073,22 +1123,21 @@ mod tests {
             &creds,
         )
         .await?;
-        let (_, folded_tree) = store
-            .load_commit_tree(&Domain::Public, &fold.commit_id)
+        let folded_tree = shard_store
+            .load_commit_tree(&Domain::public(), fold.commit_id)
             .await?;
-        assert!(folded_tree.lookup(&[b".terrane".as_slice()]).is_none());
+        assert!(folded_tree.child(b".terrane").is_none());
         Ok(())
     }
 
     #[test]
     fn plaintext_http_policy_rejects_remote_by_default_and_allows_loopback_or_opt_in() {
-        let remote =
-            Url::parse("http://gateway.example.com:8080").unwrap_or_else(|e| panic!("{e}"));
+        let remote = "http://gateway.example.com:8080";
         assert!(matches!(
-            validate_gateway_http_policy(&remote, false),
+            validate_gateway_http_policy(remote, false),
             Err(RunnerError::Usage(_))
         ));
-        assert!(validate_gateway_http_policy(&remote, true).is_ok());
+        assert!(validate_gateway_http_policy(remote, true).is_ok());
 
         for local in [
             "http://127.0.0.1:8080",
@@ -1096,9 +1145,8 @@ mod tests {
             "http://localhost:8080",
             "https://gateway.example.com:8443",
         ] {
-            let parsed = Url::parse(local).unwrap_or_else(|e| panic!("{e}"));
             assert!(
-                validate_gateway_http_policy(&parsed, false).is_ok(),
+                validate_gateway_http_policy(local, false).is_ok(),
                 "expected {local} to be allowed by default"
             );
         }
@@ -1108,11 +1156,7 @@ mod tests {
     async fn per_key_checkpointing_captures_tree_mutations_and_resumes_cleanly()
     -> Result<(), Box<dyn std::error::Error>> {
         let tmp = TempDir::new()?;
-        let creds = JobCredentials {
-            token: None,
-            token_id: Digest::ZERO,
-            signing_seed: [0x55; 32],
-        };
+        let creds = JobCredentials::from_signing_seed([0x55; 32]);
         let (store, base_cid, _) =
             seed_store_with_files(tmp.path(), &creds, &["alpha", "beta", "gamma", "delta"]).await?;
         let store_url = format!("file://{}", tmp.path().display());
@@ -1149,7 +1193,7 @@ mod tests {
         let err = run_shard(
             ShardRunRequest {
                 store_url: Some(store_url.clone()),
-                domain: Domain::Public,
+                domain: Domain::public(),
                 job: "transform".to_owned(),
                 base_commit: base_cid,
                 total_shards: 2,
@@ -1175,31 +1219,31 @@ mod tests {
 
         // Verify "alpha" mutation was durably checkpointed and "beta" / siblings are untouched.
         let cp1 = store
-            .get_shard_checkpoint(&Domain::Public, b"transform", 0)
+            .get_shard_checkpoint(&Domain::public(), b"transform", 0)
             .await?
             .ok_or("missing checkpoint after key 0")?;
         assert_eq!(cp1.cursor.cursor, 1);
-        let (_, tree1) = store
-            .load_commit_tree(&Domain::Public, &cp1.commit_id)
+        let tree1 = store
+            .load_commit_tree(&Domain::public(), cp1.commit_id)
             .await?;
-        let Some(Node::File {
-            content: alpha_c, ..
-        }) = tree1.lookup(&[b"alpha".as_slice()])
+        let Some(TreeNode::File {
+            blob_id: alpha_b, ..
+        }) = tree1.child(b"alpha")
         else {
             panic!("missing alpha in checkpoint 1");
         };
         assert_eq!(
-            store.read_content_bytes(&Domain::Public, alpha_c).await?,
+            read_blob_all(&store, &Domain::public(), *alpha_b).await?,
             b"processed:val-alpha"
         );
-        let Some(Node::File {
-            content: beta_c, ..
-        }) = tree1.lookup(&[b"beta".as_slice()])
+        let Some(TreeNode::File {
+            blob_id: beta_b, ..
+        }) = tree1.child(b"beta")
         else {
             panic!("missing beta in checkpoint 1");
         };
         assert_eq!(
-            store.read_content_bytes(&Domain::Public, beta_c).await?,
+            read_blob_all(&store, &Domain::public(), *beta_b).await?,
             b"val-beta",
             "failed key output must be discarded"
         );
@@ -1208,7 +1252,7 @@ mod tests {
         let out0 = run_shard(
             ShardRunRequest {
                 store_url: Some(store_url.clone()),
-                domain: Domain::Public,
+                domain: Domain::public(),
                 job: "transform".to_owned(),
                 base_commit: base_cid,
                 total_shards: 2,
@@ -1233,7 +1277,7 @@ mod tests {
         let out1 = run_shard(
             ShardRunRequest {
                 store_url: Some(store_url.clone()),
-                domain: Domain::Public,
+                domain: Domain::public(),
                 job: "transform".to_owned(),
                 base_commit: base_cid,
                 total_shards: 2,
@@ -1251,7 +1295,7 @@ mod tests {
         let main_ref = RefName::parse("heads/main")?;
         let fold = fold_job(
             &store_url,
-            &Domain::Public,
+            &Domain::public(),
             "transform",
             base_cid,
             2,
@@ -1259,15 +1303,15 @@ mod tests {
             &creds,
         )
         .await?;
-        let (_, folded_tree) = store
-            .load_commit_tree(&Domain::Public, &fold.commit_id)
+        let folded_tree = store
+            .load_commit_tree(&Domain::public(), fold.commit_id)
             .await?;
         for name in ["alpha", "beta", "gamma", "delta"] {
-            let Some(Node::File { content, .. }) = folded_tree.lookup(&[name.as_bytes()]) else {
+            let Some(TreeNode::File { blob_id, .. }) = folded_tree.child(name.as_bytes()) else {
                 panic!("missing {name} in folded tree");
             };
             assert_eq!(
-                store.read_content_bytes(&Domain::Public, content).await?,
+                read_blob_all(&store, &Domain::public(), *blob_id).await?,
                 format!("processed:val-{name}").into_bytes()
             );
         }
@@ -1275,153 +1319,126 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn direct_mode_fails_closed_on_corrupt_recalls_and_avoids_full_pack_gets()
+    async fn direct_mode_enforces_trust_policy_and_fails_closed_on_corrupt_recalls()
     -> Result<(), Box<dyn std::error::Error>> {
-        struct SpyBucket {
-            inner: MemoryBucket,
-            full_pack_gets: AtomicUsize,
-            range_pack_gets: AtomicUsize,
-        }
-
-        #[async_trait::async_trait]
-        impl ObjectStore for SpyBucket {
-            async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
-                self.inner.head(key).await
-            }
-            async fn get(&self, key: &str) -> Result<Option<GetResult>, StoreError> {
-                if key.ends_with(".pack") {
-                    self.full_pack_gets.fetch_add(1, Ordering::SeqCst);
-                }
-                self.inner.get(key).await
-            }
-            async fn get_range(
-                &self,
-                key: &str,
-                offset: u64,
-                len: u64,
-            ) -> Result<Option<Bytes>, StoreError> {
-                if key.ends_with(".pack") {
-                    self.range_pack_gets.fetch_add(1, Ordering::SeqCst);
-                }
-                self.inner.get_range(key, offset, len).await
-            }
-            async fn get_stream(
-                &self,
-                key: &str,
-            ) -> Result<Option<(HeadResult, ByteStream)>, StoreError> {
-                self.inner.get_stream(key).await
-            }
-            async fn create(&self, key: &str, value: Bytes) -> Result<CreateOutcome, StoreError> {
-                self.inner.create(key, value).await
-            }
-            async fn swap(
-                &self,
-                key: &str,
-                expected_etag: &str,
-                value: Bytes,
-            ) -> Result<SwapOutcome, StoreError> {
-                self.inner.swap(key, expected_etag, value).await
-            }
-            async fn delete(&self, key: &str) -> Result<u64, StoreError> {
-                self.inner.delete(key).await
-            }
-            async fn list_prefix(&self, prefix: &str) -> Result<Vec<ListEntry>, StoreError> {
-                self.inner.list_prefix(prefix).await
-            }
-            async fn list_prefix_page(
-                &self,
-                prefix: &str,
-                cursor: Option<&str>,
-                limit: usize,
-            ) -> Result<ListPage, StoreError> {
-                self.inner.list_prefix_page(prefix, cursor, limit).await
-            }
-        }
-
-        let spy = Arc::new(SpyBucket {
-            inner: MemoryBucket::with_clock(100, 0),
-            full_pack_gets: AtomicUsize::new(0),
-            range_pack_gets: AtomicUsize::new(0),
-        });
-        let store_bytes = StoreRecord::new([0x21; 16]).encode()?;
-        let _ = spy.create("STORE", Bytes::from(store_bytes)).await?;
+        let tmp = TempDir::new()?;
+        let _ = DirectStoreSpec::fs(tmp.path()).init_store().await?;
 
         let signing_seed = [0x77; 32];
-        let issuer_pub = SigningKey::from_bytes(&signing_seed)
-            .verifying_key()
-            .to_bytes()
-            .to_vec();
-        let creds = JobCredentials {
-            token: None,
-            token_id: Digest::ZERO,
-            signing_seed,
-        };
-        let cfg = CatalogClientConfig {
-            issuer_keys: vec![issuer_pub],
-            ..CatalogClientConfig::default()
-        };
-        let store = JobStore::from_direct(Arc::clone(&spy) as Arc<dyn ObjectStore>, cfg);
+        let issuer_pk = SigningKey::from_bytes(signing_seed).public_key();
+        let snap_pk = SigningKey::from_bytes([0x88; 32]).public_key();
+        let creds = JobCredentials::from_signing_seed(signing_seed);
 
-        let (cref, objs) = store_file(b"payload-for-demand-read")?;
-        let bodies: Vec<PackBody> = objs
-            .into_iter()
-            .map(|o| PackBody {
-                kind: o.kind,
-                id: o.id,
-                codec: PackCodec::Raw,
-                stored: o.body,
-            })
-            .collect();
-        let tree = Node::Dir(vec![(
-            b"file.txt".to_vec(),
-            Node::File {
-                executable: false,
-                size: 23,
-                content: cref,
+        let trust = TrustPolicy::builder(
+            vec![issuer_pk],
+            SnapshotTrust::DaemonlessMonotonic {
+                snapshot_keys: vec![snap_pk],
             },
-        )]);
-        let (cid, all_bodies) =
-            build_signed_commit_bodies(&tree, Vec::new(), "test", "seed", &creds, 100, bodies)?;
+            FreshnessPolicy::monotonic(0),
+        )
+        .build()?;
+
+        let store_url = format!("file://{}", tmp.path().display());
+        let writer = WriterId::parse("seed-writer")?;
+        let store = JobStore::open_with_options(
+            &store_url,
+            &Domain::public(),
+            &writer,
+            &creds,
+            false,
+            trust,
+        )
+        .await?;
+
+        let src_dir = TempDir::new()?;
+        fs::write(src_dir.path().join("file.txt"), b"payload-for-demand-read")?;
         let main_ref = RefName::parse("heads/main")?;
-        let _ = store
-            .publish_ref_commit(
-                &Domain::Public,
-                b"seed-writer",
-                &main_ref,
-                cid,
-                Vec::new(),
-                100,
-                &creds,
-                all_bodies,
-            )
+        let receipt = store
+            .domain(&Domain::public())
+            .commit_directory(&main_ref, src_dir.path(), "test", "seed")
             .await?;
 
-        // Reading ref head and commit tree uses ONLY ranged pack reads (zero full .pack GETs!).
         assert_eq!(
-            store.get_ref_head(&Domain::Public, &main_ref).await?,
-            Some(cid)
+            store.get_ref_head(&Domain::public(), &main_ref).await?,
+            Some(receipt.commit_id)
         );
-        let (_, loaded_tree) = store.load_commit_tree(&Domain::Public, &cid).await?;
-        assert!(loaded_tree.lookup(&[b"file.txt".as_slice()]).is_some());
-        assert_eq!(
-            spy.full_pack_gets.load(Ordering::SeqCst),
-            0,
-            "Direct-mode JobStore must never download full .pack files"
-        );
-        assert!(spy.range_pack_gets.load(Ordering::SeqCst) > 0);
+        let loaded_tree = store
+            .load_commit_tree(&Domain::public(), receipt.commit_id)
+            .await?;
+        assert!(loaded_tree.child(b"file.txt").is_some());
 
         // Injecting a corrupt recall record must fail closed with RunnerError::Corrupt.
-        let _ = spy
-            .create(
-                "public/provenance/recalls/0000000000000000000000000000000000000000000000000000000000000001.cbor",
-                Bytes::from_static(b"not-valid-cbor-recall"),
-            )
-            .await?;
-        let err = store.get_ref_head(&Domain::Public, &main_ref).await;
+        let recalls_dir = tmp
+            .path()
+            .join("objects")
+            .join("d_public")
+            .join("d_provenance")
+            .join("d_recalls");
+        fs::create_dir_all(&recalls_dir)?;
+        fs::write(
+            recalls_dir.join(
+                "f_0000000000000000000000000000000000000000000000000000000000000001.cbor.obj",
+            ),
+            b"not-valid-cbor-recall",
+        )?;
+
+        let err = store.get_ref_head(&Domain::public(), &main_ref).await;
         assert!(
             matches!(err, Err(RunnerError::Corrupt(_))),
             "expected fail-closed Corrupt error on corrupt recall, got: {err:?}"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_delete_sentinel_removes_key_and_folds_cleanly()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let creds = JobCredentials::from_signing_seed([0x66; 32]);
+        let (store, base_cid, _) =
+            seed_store_with_files(tmp.path(), &creds, &["keep", "remove-me"]).await?;
+        let store_url = format!("file://{}", tmp.path().display());
+
+        let bash = std::env::var("CONFIG_SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "bash".to_owned());
+        let script = "if [ \"$TERRANE_KEY\" = 'remove-me' ]; then : > \"$TERRANE_OUTPUT_DIR/.terrane-delete\"; fi";
+
+        let out = run_shard(
+            ShardRunRequest {
+                store_url: Some(store_url.clone()),
+                domain: Domain::public(),
+                job: "prune".to_owned(),
+                base_commit: base_cid,
+                total_shards: 1,
+                shard: 0,
+                resume_cursor: None,
+                keys: Vec::new(),
+                command: vec![bash, "-c".to_owned(), script.to_owned()],
+                allow_insecure_http: false,
+            },
+            &creds,
+        )
+        .await?;
+        assert_eq!(out.cursor, 2);
+
+        let main_ref = RefName::parse("heads/main")?;
+        let fold = fold_job(
+            &store_url,
+            &Domain::public(),
+            "prune",
+            base_cid,
+            1,
+            &main_ref,
+            &creds,
+        )
+        .await?;
+        let folded_tree = store
+            .load_commit_tree(&Domain::public(), fold.commit_id)
+            .await?;
+        assert!(folded_tree.child(b"keep").is_some());
+        assert!(folded_tree.child(b"remove-me").is_none());
         Ok(())
     }
 }

@@ -18,14 +18,15 @@ use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::{format_digest, hex_decode, hex_encode};
 use terrane_core::refs::{RefName, RefOp, RefSpace};
 use terrane_gc::runner::{Collector, GcConfig};
-use terrane_jobs::pack_cache::GatewayPackCache;
 use terrane_jobs::runner::{RunnerError, ShardRunRequest, inspect_job_status, run_shard};
+use terrane_jobs::{CommitId as JobCommitId, Domain as JobDomain};
 use terrane_pack::{PackBody, PackCodec};
 use terrane_store::backend::TypedStore;
 use terrane_store::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
 use tokio::process::Command as TokioCommand;
 
 use super::keys::{HolderKeyInput, read_holder_key, read_key_seed};
+use super::pack_cache::GatewayPackCache;
 use super::store::{
     AuthCreds, StoreHandle, check_closure_recalls, make_ref_wal_entry, resolve_rev_commit,
 };
@@ -890,13 +891,20 @@ pub(super) async fn cmd_job_run(
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
     let base_commit = resolve_rev_commit(&store, &domain, &target_rev, selector.as_ref()).await?;
+    let job_domain = JobDomain::parse(
+        &domain
+            .render()
+            .map_err(|err| CliError::new(Failure::Usage, err.to_string()))?,
+    )
+    .map_err(|err| CliError::new(Failure::Usage, err.to_string()))?;
+    let job_creds = creds.as_job_credentials()?;
 
     let outcome = run_shard(
         ShardRunRequest {
             store_url: Some(raw_url.to_owned()),
-            domain,
+            domain: job_domain,
             job: job_name.clone(),
-            base_commit,
+            base_commit: JobCommitId::from_bytes(*base_commit.as_bytes()),
             total_shards,
             shard,
             resume_cursor: None,
@@ -904,7 +912,7 @@ pub(super) async fn cmd_job_run(
             command: inv.args[2..].to_vec(),
             allow_insecure_http: false,
         },
-        &creds.as_job_credentials(),
+        &job_creds,
     )
     .await
     .map_err(map_job_error)?;
@@ -912,13 +920,13 @@ pub(super) async fn cmd_job_run(
     if inv.has_flag("json") {
         Ok(json!({
             "job": outcome.job,
-            "baseCommit": format_digest(&outcome.base_commit),
+            "baseCommit": outcome.base_commit.to_string(),
             "shard": outcome.shard,
             "totalShards": outcome.total_shards,
             "cursor": outcome.cursor,
             "shardLen": outcome.shard_len,
             "processed": outcome.processed,
-            "commit": outcome.commit_id.as_ref().map(format_digest),
+            "commit": outcome.commit_id.map(|c| c.to_string()),
         })
         .to_string())
     } else {
@@ -937,8 +945,15 @@ pub(super) async fn cmd_job_status(inv: &Invocation) -> Result<String, CliError>
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing job name argument"))?;
     let creds = AuthCreds::from_invocation(inv)?;
+    let job_domain = JobDomain::parse(
+        &domain
+            .render()
+            .map_err(|err| CliError::new(Failure::Usage, err.to_string()))?,
+    )
+    .map_err(|err| CliError::new(Failure::Usage, err.to_string()))?;
+    let job_creds = creds.as_job_credentials()?;
 
-    let rows = inspect_job_status(raw_url, &domain, job_name, &creds.as_job_credentials())
+    let rows = inspect_job_status(raw_url, &job_domain, job_name, &job_creds)
         .await
         .map_err(map_job_error)?;
 
@@ -949,11 +964,11 @@ pub(super) async fn cmd_job_status(inv: &Invocation) -> Result<String, CliError>
                 json!({
                     "key": row.key,
                     "seq": row.seq,
-                    "commit": format_digest(&row.commit_id),
+                    "commit": row.commit_id.to_string(),
                     "shard": row.cursor.shard,
                     "cursor": row.cursor.cursor,
                     "totalShards": row.cursor.total_shards,
-                    "baseCommit": format_digest(&row.cursor.base_commit),
+                    "baseCommit": row.cursor.base_commit.to_string(),
                 })
             })
             .collect();

@@ -786,6 +786,17 @@ impl WriteTransport for FaultingWriteTransport {
         self.inner.begin_write(domain)
     }
 
+    fn begin_write_as(
+        &self,
+        domain: &Domain,
+        writer_id: WriterId,
+    ) -> Result<(WriterId, WriteSessionBackend)> {
+        if let Some(fault) = self.faults.take(FaultTarget::BeginWrite) {
+            return Err(fault.into_error("begin_write_as"));
+        }
+        self.inner.begin_write_as(domain, writer_id)
+    }
+
     async fn publish_wal(
         &self,
         domain: &Domain,

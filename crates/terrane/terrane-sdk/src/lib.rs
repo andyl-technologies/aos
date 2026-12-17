@@ -210,7 +210,7 @@ pub use surfaces::{CacheKeyRef, CachePutOptions};
 pub use trees::{
     BlameInfo, CheckoutOptions, CheckoutReceipt, CommitInfo, CommitMetadata, CommitReceipt,
     IngestedDirectory, MergePolicy, PromoteReceipt, ResolvedTree, Rev, SyncReceipt,
-    SyncTerraneClient, TreeChange, TreeView,
+    SyncTerraneClient, TreeChange, TreeView, merge_trees,
 };
 #[cfg(feature = "auth")]
 pub use types::{

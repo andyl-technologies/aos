@@ -26,7 +26,6 @@ use terrane_format::keys::{CatalogKey, StoreKey};
 use terrane_format::records::{
     RawRestoreRequest, RestoreTargets, StoreRecord, restore_raw_plan_from,
 };
-use terrane_jobs::pack_cache::GatewayPackCache;
 use terrane_pack::{PackBody, PackCodec};
 use terrane_store::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
 use terrane_store::model::{CreateOutcome, OpenMode, SwapOutcome};
@@ -37,6 +36,7 @@ use super::mount::{
     read_writable_mount_state, resolve_mountpoint_for_lookup, scan_writable_overlay_tree,
     writable_mount_state_dir, write_writable_mount_state,
 };
+use super::pack_cache::GatewayPackCache;
 use super::store::{
     AuthCreds, StoreHandle, build_signed_commit, check_closure_recalls, resolve_rev_commit,
     resolve_rev_commit_with_loader,
