@@ -25,9 +25,6 @@ pub(super) async fn upload_registry_part(mut request: Request, env: &Env) -> Res
     if request.method() != worker::Method::Put {
         return Response::error("method not allowed", 405);
     }
-    let Some(_permit) = acquire_upload_permit().await else {
-        return upload_capacity_exhausted_response();
-    };
     let url = request.url()?;
     let Some((upload_id, part_number)) = url
         .path()
@@ -71,6 +68,9 @@ pub(super) async fn upload_registry_part(mut request: Request, env: &Env) -> Res
     {
         return Response::error("publication multipart part shape is invalid", 502);
     }
+    let Some(permit) = acquire_upload_permit(preflight.expected_part_size as usize).await else {
+        return upload_capacity_exhausted_response();
+    };
     let read_started_ms = js_sys::Date::now();
     let Some(bytes) =
         read_bounded_body(&mut request, preflight.expected_part_size as usize).await?
@@ -165,12 +165,16 @@ pub(super) async fn upload_registry_part(mut request: Request, env: &Env) -> Res
             etag,
         });
     }
+    let size = bytes.len() as u64;
+    drop(bytes);
+    drop(permit);
+
     let storage_elapsed_ms = (js_sys::Date::now() - storage_started_ms).max(0.0) as u64;
     // Report byte-path costs separately from Native control calls without
     // logging object identifiers, provider URLs, or authorization material.
     worker::console_log!(
         "hybrid_publication_part_stored bytes={} placements={} read_ms={} hash_ms={} storage_ms={}",
-        bytes.len(),
+        size,
         placements.len(),
         read_elapsed_ms,
         hash_elapsed_ms,
@@ -178,7 +182,7 @@ pub(super) async fn upload_registry_part(mut request: Request, env: &Env) -> Res
     );
     let completion_body = serde_json::to_vec(&HybridPublicationPartCompletionRequest {
         admission,
-        size: bytes.len() as u64,
+        size,
         body_sha256,
         prior_hashed_size: preflight.prior_hashed_size,
         next_sha256_state,
@@ -195,9 +199,6 @@ pub(super) async fn upload_cache_part(mut request: Request, env: &Env) -> Result
     if request.method() != worker::Method::Put {
         return Response::error("method not allowed", 405);
     }
-    let Some(_permit) = acquire_upload_permit().await else {
-        return upload_capacity_exhausted_response();
-    };
     let url = request.url()?;
     let Some((upload_id, part_number)) = url
         .path()
@@ -233,6 +234,9 @@ pub(super) async fn upload_cache_part(mut request: Request, env: &Env) -> Result
     {
         return Response::error("cache multipart body limit is invalid", 502);
     }
+    let Some(permit) = acquire_upload_permit(preflight.maximum_part_bytes as usize).await else {
+        return upload_capacity_exhausted_response();
+    };
     let Some(bytes) =
         read_bounded_body(&mut request, preflight.maximum_part_bytes as usize).await?
     else {
@@ -287,6 +291,9 @@ pub(super) async fn upload_cache_part(mut request: Request, env: &Env) -> Result
             }
         }
     };
+    drop(bytes);
+    drop(permit);
+
     let completion_body =
         serde_json::to_vec(&HybridCachePartCompletionRequest { size, sha256, etag }).map_err(
             |error| worker::Error::RustError(format!("cache part completion JSON: {error}")),
@@ -299,9 +306,6 @@ pub(super) async fn upload_registry_object(mut request: Request, env: &Env) -> R
     if request.method() != worker::Method::Put {
         return Response::error("method not allowed", 405);
     }
-    let Some(_permit) = acquire_upload_permit().await else {
-        return upload_capacity_exhausted_response();
-    };
     // Authenticate and freeze the SQL destinations before consuming client bytes.
     let admission_request = upload_phase_request(&request, &[])?;
     let admission_response = proxy_upload_phase(admission_request, env, "admit").await?;
@@ -327,6 +331,9 @@ pub(super) async fn upload_registry_object(mut request: Request, env: &Env) -> R
     {
         return Response::error("publication admission identity is invalid", 502);
     }
+    let Some(permit) = acquire_upload_permit(admission.size as usize).await else {
+        return upload_capacity_exhausted_response();
+    };
     let Some(bytes) = read_bounded_body(&mut request, MAX_CONTROL_BODY_BYTES).await? else {
         return Response::error("publication upload body is too large", 413);
     };
@@ -389,6 +396,8 @@ pub(super) async fn upload_registry_object(mut request: Request, env: &Env) -> R
             return Response::error("publication storage write failed", 503);
         }
     }
+    drop(bytes);
+    drop(permit);
 
     let completion_body = serde_json::to_vec(&HybridPublicationUploadCompletionRequest {
         size,
@@ -413,9 +422,6 @@ pub(super) async fn upload_cache_object(mut request: Request, env: &Env) -> Resu
     if request.method() != worker::Method::Put {
         return Response::error("method not allowed", 405);
     }
-    let Some(_permit) = acquire_upload_permit().await else {
-        return upload_capacity_exhausted_response();
-    };
     let url = request.url()?;
     let Some(encoded_path) = url.path().rsplit('/').next() else {
         return Response::error("invalid cache upload path", 400);
@@ -442,6 +448,9 @@ pub(super) async fn upload_cache_object(mut request: Request, env: &Env) -> Resu
     if preflight.expected_size > MAX_CONTROL_BODY_BYTES as u64 {
         return Response::error("cache upload preflight size is invalid", 502);
     }
+    let Some(permit) = acquire_upload_permit(preflight.expected_size as usize).await else {
+        return upload_capacity_exhausted_response();
+    };
     let Some(bytes) = read_bounded_body(&mut request, preflight.expected_size as usize).await?
     else {
         return Response::error("cache upload body is too large", 413);
@@ -508,6 +517,8 @@ pub(super) async fn upload_cache_object(mut request: Request, env: &Env) -> Resu
         worker::console_error!("hybrid_cache_upload_put_failed: {error:#}");
         return Response::error("cache upload storage write failed", 503);
     }
+    drop(bytes);
+    drop(permit);
 
     let completion = HybridCacheUploadCompletionRequest { size, sha256 };
     let completion_body = serde_json::to_vec(&completion)
