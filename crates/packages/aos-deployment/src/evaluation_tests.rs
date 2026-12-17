@@ -253,3 +253,72 @@ fn co_projection_shares_the_fixed_point_and_missing_observer_is_null() {
         1
     );
 }
+
+#[test]
+fn host_package_selection_projects_and_validates_extra_caches() {
+    if isolated_evaluator_test("host_package_selection_projects_and_validates_extra_caches") {
+        return;
+    }
+
+    let evaluation = session_evaluation(
+        r#"{ system }: { evalPackageModules = args: {
+          config.aos.apm.desiredPackages = [ "terrane" "openssh" ];
+          config.aos.apm.extraCaches = [
+            "http://10.0.0.5:8080/cache/"
+            "https://mirror.internal.example/aos"
+            "http://10.0.0.5:8080/cache"
+            "http://[::1]:9000/local"
+          ];
+        }; }"#,
+    );
+    let staging = tempfile::tempdir().unwrap();
+    let cancellation = CancellationToken::default();
+    let selection = evaluation
+        .host_package_selection(staging.path(), &cancellation)
+        .unwrap();
+
+    assert_eq!(selection.packages, ["openssh", "terrane"]);
+    assert_eq!(
+        selection.extra_caches,
+        [
+            "http://10.0.0.5:8080/cache/",
+            "https://mirror.internal.example/aos",
+            "http://[::1]:9000/local",
+        ]
+    );
+}
+
+#[test]
+fn extra_cache_url_validation_rejects_disallowed_schemes_and_malformed_urls() {
+    for valid in [
+        "https://cache.example.org/aos",
+        "http://10.1.2.3:8080/cache",
+        "http://127.0.0.1:9000",
+        "http://[::1]:8080/cache",
+        "https://[2001:db8::1]/aos/",
+    ] {
+        assert!(
+            validate_extra_cache_url(valid).is_ok(),
+            "expected {valid:?} to be accepted"
+        );
+    }
+
+    for invalid in [
+        "",
+        "file:///var/lib/cache",
+        "s3://bucket/cache",
+        "https://user:pass@cache.example.org/aos",
+        "https://cache.example.org/aos#fragment",
+        "https://cache.example.org/a b",
+        "https://cache.example.org/a\nb",
+        "https://cache.example.org:0/aos",
+        "https://cache.example.org:99999/aos",
+        "https://",
+        "http://[::1/cache",
+    ] {
+        assert!(
+            validate_extra_cache_url(invalid).is_err(),
+            "expected {invalid:?} to be rejected"
+        );
+    }
+}

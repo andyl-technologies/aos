@@ -85,7 +85,7 @@ pub(super) fn apply_profile(
     )?;
 
     if let Some(sources) = sources.as_mut()
-        && let Some(names) = reconcile_bootstrap_sources(
+        && let Some(selection) = reconcile_bootstrap_sources(
             command,
             &profile,
             consumer.current().is_some(),
@@ -98,14 +98,18 @@ pub(super) fn apply_profile(
         // are acquired separately under their original registry release.
         drop(consumer);
         let config = aos_registry_client::config::ApmConfig::load(ProfileScope::System)?;
+        let effective_config = crate::install::native::configuration::with_extra_caches(
+            &config,
+            &selection.extra_caches,
+        );
         return crate::install::native::configuration::apply_from_descriptor(
             crate::install::native::configuration::DescriptorApplyRequest {
-                config: &config,
+                config: &effective_config,
                 profile: &profile,
                 installed: &baseline.installed,
                 descriptor: baseline.descriptor,
                 baseline: baseline.deployment,
-                names,
+                names: selection.packages.into_iter().collect(),
                 cancellation,
             },
             &aos_cli_ui::output::Printer::new(0, true, false),
@@ -256,7 +260,7 @@ fn reconcile_bootstrap_sources(
     baseline: &mut BaselineProfileState,
     sources: &mut BootstrapSources<'_>,
     cancellation: &CancellationToken,
-) -> Result<Option<BTreeSet<String>>> {
+) -> Result<Option<aos_deployment::evaluation::HostPackageSelection>> {
     sources.authority.verify_integrity()?;
     let proof_root = bootstrap::root(&sources.authority.proof)?;
     if has_committed_profile {
@@ -292,15 +296,12 @@ fn reconcile_bootstrap_sources(
 
     let evaluator = build_bootstrap_evaluator(command, baseline)?;
     let mut session = evaluator.session(staging.path());
-    let names: BTreeSet<String> = session
-        .selected_packages(cancellation)?
-        .into_iter()
-        .collect();
-    if !names.is_empty() {
+    let selection = session.host_package_selection(cancellation)?;
+    if !selection.packages.is_empty() {
         baseline
             .admission
             .persist(&command.state_directory.join("registry-admissions"))?;
-        return Ok(Some(names));
+        return Ok(Some(selection));
     }
 
     let projected = session.evaluate_with_observer(60_000, cancellation)?;

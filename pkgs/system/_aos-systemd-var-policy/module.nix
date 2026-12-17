@@ -9,6 +9,9 @@
   # Installer media boots no installed system, so installed-system effects are absent.
   initrdStage = config.aos.boot.stage == "initrd" && !(config.aos.boot.installerMedia or false);
   measuredBoot = config.aos.boot.secureBoot.measuredBoot;
+  hardenedProfile =
+    (config.aos.profiles.canonicalRelease.enable or false)
+    || (config.aos.security.level or null) == "hardened";
   units = {
     bootIdentity = "aos-boot-identity-guard.service";
     deviceEvents = "systemd-udev-settle.service";
@@ -44,6 +47,11 @@
               cfg.signedPcrs
               cfg.pinnedPcrs
               cfg.recoveryKeyPath
+              (
+                if cfg.allowSetupMode
+                then "1"
+                else "0"
+              )
             ];
           };
           ignore_failure = false;
@@ -149,6 +157,17 @@ in {
       default = false;
       description = "Require complete dm-verity root verification before persistent-state unlock.";
     };
+
+    allowSetupMode = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Allow formatting or preserving a temporary plaintext ext4 /var while
+        UEFI Secure Boot is not yet enforcing (Setup Mode). Defaults to false
+        on canonical release and hardened profiles so unencrypted fallback
+        fails closed.
+      '';
+    };
   };
 
   config = {
@@ -159,6 +178,7 @@ in {
       pinnedPcrs = lib.mkDefault measuredBoot.pinnedPcrs;
       recoveryKeyPath = lib.mkDefault measuredBoot.recoveryKeyPath;
       requireVerity = lib.mkDefault config.aos.security.verity.enable;
+      allowSetupMode = lib.mkDefault (!hardenedProfile);
     };
     aos.services."measured-var.aos-var-crypt" = serviceDefinition // {enable = cfg.enable && initrdStage;};
   };

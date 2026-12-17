@@ -146,6 +146,17 @@ pub fn select_fetcher(context: &AcquisitionContext) -> Result<Box<dyn PlatformFe
     Ok(fetcher)
 }
 
+/// Returns the transfer engine configuration used for first-boot metadata fetches.
+///
+/// Redirect following is disabled so pinned or signed boot pointer URLs cannot
+/// be redirected to alternate hosts or downgraded across schemes.
+pub(crate) fn metadata_transfer_config() -> TransferEngineConfig {
+    TransferEngineConfig {
+        follow_http_redirects: false,
+        ..Default::default()
+    }
+}
+
 /// Selects the platform fetcher and returns its exact typed result.
 ///
 /// # Errors
@@ -155,7 +166,7 @@ pub fn select_fetcher(context: &AcquisitionContext) -> Result<Box<dyn PlatformFe
 pub async fn fetch_metadata(context: &AcquisitionContext) -> Result<FetchedMetadata> {
     let fetcher = select_fetcher(context)?;
 
-    let engine = TransferEngine::new(TransferEngineConfig::default());
+    let engine = TransferEngine::new(metadata_transfer_config());
     let http = EngineHttp::new(engine);
 
     fetch_metadata_with(&*fetcher, &http).await

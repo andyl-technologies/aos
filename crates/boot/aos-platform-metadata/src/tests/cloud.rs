@@ -215,6 +215,68 @@ fn pointer_signature_response_is_bounded() {
 }
 
 #[test]
+fn pointer_doc_rejects_disallowed_urls_and_malformed_sha256() {
+    let payload = b"{ valid = true; }";
+    let valid_sha = sha256_hex(payload);
+    let http = RecordedHttp::new().on(
+        RecordedMethod::Get,
+        "https://cfg.example/host.nix",
+        200,
+        payload,
+    );
+
+    for bad_url in [
+        "http://cfg.example/host.nix",
+        "file:///etc/shadow",
+        "s3://bucket/host.nix",
+        "https://user:pass@cfg.example/host.nix",
+        "https://cfg.example/host.nix#frag",
+        "not-a-url",
+    ] {
+        let bad_host = PointerDoc {
+            host_nix_url: bad_url.into(),
+            sha256: valid_sha.clone(),
+            sig_url: None,
+        };
+        assert!(
+            block_on(UserData::Pointer(bad_host).resolve(&http)).is_err(),
+            "expected host_nix_url {bad_url:?} to be rejected"
+        );
+
+        let bad_sig = PointerDoc {
+            host_nix_url: "https://cfg.example/host.nix".into(),
+            sha256: valid_sha.clone(),
+            sig_url: Some(bad_url.into()),
+        };
+        assert!(
+            block_on(UserData::Pointer(bad_sig).resolve(&http)).is_err(),
+            "expected sig_url {bad_url:?} to be rejected"
+        );
+    }
+
+    for bad_sha in [
+        "",
+        "abcd",
+        &valid_sha.to_uppercase(),
+        &format!("sha256:{valid_sha}"),
+        &"g".repeat(64),
+        &"0".repeat(63),
+        &"0".repeat(65),
+    ] {
+        let pointer = PointerDoc {
+            host_nix_url: "https://cfg.example/host.nix".into(),
+            sha256: bad_sha.into(),
+            sig_url: None,
+        };
+        let error = block_on(UserData::Pointer(pointer).resolve(&http)).unwrap_err();
+        assert!(
+            error.to_string().contains("64 lowercase hexadecimal"),
+            "unexpected error for sha256 {bad_sha:?}: {error:#}"
+        );
+    }
+}
+
+#[test]
 fn native_cloud_fetchers_acquire_provider_user_data() {
     let cases: Vec<(Box<dyn PlatformFetcher>, &str, &[u8])> = vec![
         (
