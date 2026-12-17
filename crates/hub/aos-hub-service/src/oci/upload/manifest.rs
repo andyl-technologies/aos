@@ -164,8 +164,8 @@ impl RpcService {
                 .admission()
                 .and_then(|admission| admission.managed_effect.clone())
         });
-        if upload.state != "complete"
-            && let Err(response) = self
+        let cleanup = if upload.state != "complete" {
+            match self
                 .complete_staged_manifest(
                     &owner,
                     &placement,
@@ -179,8 +179,14 @@ impl RpcService {
                 )
                 .await
             {
-                return response;
-            };
+                Ok(cleanup) => Some(cleanup),
+                Err(response) => return response,
+            }
+        } else if upload.cleanup_state == "pending" {
+            Some(OciUploadCleanupRecord { upload, chunks })
+        } else {
+            None
+        };
         if self.hybrid_delivery {
             let Some(original) = proofs.iter().find_map(|proof| proof.admission().cloned()) else {
                 return unavailable_response("manifest has no retained root original", false);
@@ -267,12 +273,22 @@ impl RpcService {
             } else {
                 self.db.index_oci_repository_catalog(&catalog).await
             };
-            if indexed.is_ok() {
-                admitted = true;
-                break;
-            }
-            if attempt < 19 {
-                aos_hub_model::clock::sleep(std::time::Duration::from_millis(5)).await;
+            match indexed {
+                Ok(_) => {
+                    admitted = true;
+                    break;
+                }
+                Err(error) if attempt == 19 => {
+                    tracing::warn!(
+                        repository = %repository.name,
+                        digest = %digest,
+                        %error,
+                        "OCI manifest catalog indexing failed"
+                    );
+                }
+                Err(_) => {
+                    aos_hub_model::clock::sleep(std::time::Duration::from_millis(5)).await;
+                }
             }
         }
         if !admitted {
@@ -294,6 +310,19 @@ impl RpcService {
             return unavailable_response(
                 "manifest acknowledgement needs exact original requery",
                 false,
+            );
+        }
+        // Defer staging cleanup until after catalog admission succeeds:
+        // completing upload cleanup clears the frozen placement/binding pin
+        // columns that guarded catalog indexing requires to still match.
+        if let Some(cleanup) = cleanup
+            && let Err(error) =
+                cleanup_upload_staging(&self.db, self.surface_write.as_ref(), &cleanup, now()).await
+        {
+            tracing::warn!(
+                upload_id = %cleanup.upload.id,
+                %error,
+                "completed OCI manifest left staging cleanup pending"
             );
         }
         manifest_created_response(repository, &reference, digest)
@@ -513,7 +542,7 @@ impl RpcService {
         registry: &aos_hub_db::db::RegistryRecord,
         repository: &OciRepositoryRecord,
         authenticated: Option<&authority::HybridManifestAuthority>,
-    ) -> Result<(), Response> {
+    ) -> Result<OciUploadCleanupRecord, Response> {
         let claim_now = now();
         let revision = self
             .db
@@ -720,20 +749,10 @@ impl RpcService {
                         "failed to settle completed OCI manifest multipart upload"
                     );
                 }
-        let cleanup = OciUploadCleanupRecord {
+        Ok(OciUploadCleanupRecord {
             upload: completed,
             chunks: chunks.to_vec(),
-        };
-        if let Err(error) =
-            cleanup_upload_staging(&self.db, self.surface_write.as_ref(), &cleanup, now()).await
-        {
-            tracing::warn!(
-                upload_id = %cleanup.upload.id,
-                %error,
-                "completed OCI manifest left staging cleanup pending"
-            );
-        }
-        Ok(())
+        })
     }
 
     pub(super) async fn delete_manifest(
