@@ -97,6 +97,16 @@ in {
               '';
             }
           ]
+          ++ builtins.map (cache: {
+            assertion = validRegistryUrl cache.url;
+            message = ''
+              aos.apm.registries.${name}: cache url '${cache.url}' must be a clean
+              https:// URL or loopback http://127.0.0.1 / http://[::1] URL
+              without credentials, fragments, quotes, whitespace, or control
+              characters.
+            '';
+          })
+          registry.caches
           ++ builtins.map (key: {
             assertion = builtins.match (trustKeyPattern name) key != null;
             message = ''

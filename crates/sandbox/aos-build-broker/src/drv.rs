@@ -635,6 +635,31 @@ pub fn sanitize_sandbox_name(raw: &str, prefix: &str) -> String {
     name
 }
 
+/// Returns `true` when `drv` requests the `"kvm"` system feature via either
+/// traditional `requiredSystemFeatures` or `__structuredAttrs` JSON.
+///
+/// The resulting `Spec.kvm = true` remains strictly gated by `HostPolicy.allow_kvm`
+/// on `aos-sandboxd`.
+#[must_use]
+pub fn drv_requires_kvm(drv: &Derivation) -> bool {
+    if drv
+        .env
+        .get("requiredSystemFeatures")
+        .is_some_and(|raw| raw.split_whitespace().any(|feat| feat == "kvm"))
+    {
+        return true;
+    }
+    if let Some(raw_json) = drv.env.get("__json")
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json)
+        && let Some(arr) = val
+            .get("requiredSystemFeatures")
+            .and_then(serde_json::Value::as_array)
+    {
+        return arr.iter().any(|item| item.as_str() == Some("kvm"));
+    }
+    false
+}
+
 /// Plans a flat ephemeral direct-PID-1 child sandbox [`Spec`] for building
 /// `drv`, strictly attenuating any FOD worker network through the Lean-verified
 /// [`attenuate_proxy_network`] function against `parent_network` and failing
@@ -701,7 +726,7 @@ pub fn try_plan_ephemeral_build_spec_attenuated(
         roots: closure_roots,
         limits: worker_limits.to_spec_limits(),
         fuse: false,
-        kvm: false,
+        kvm: drv_requires_kvm(drv),
         network,
         attachments: Vec::new(),
         secrets: Vec::new(),
@@ -781,7 +806,7 @@ pub fn plan_ephemeral_build_spec_attenuated(
         roots,
         limits: WorkerLimits::default().to_spec_limits(),
         fuse: false,
-        kvm: false,
+        kvm: drv_requires_kvm(drv),
         network,
         attachments: Vec::new(),
         secrets: Vec::new(),
@@ -1090,5 +1115,99 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(env_err, DrvError::LimitExceeded { .. }));
+    }
+
+    #[test]
+    fn required_system_features_wires_kvm_flag_in_both_planners() {
+        let offline = offline_network();
+        let base_drv = Derivation::parse(SAMPLE_DRV).unwrap();
+
+        // Without requiredSystemFeatures -> kvm = false.
+        let s_default = try_plan_ephemeral_build_spec_attenuated(
+            Some(7),
+            &base_drv,
+            Vec::new(),
+            "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-base",
+            "public",
+            false,
+            &offline,
+            false,
+            WorkerLimits::default(),
+        )
+        .unwrap();
+        assert!(!s_default.kvm);
+
+        // Non-kvm feature or substring must NOT set kvm.
+        let mut non_kvm = base_drv.clone();
+        non_kvm.env.insert(
+            "requiredSystemFeatures".to_string(),
+            "big-parallel notkvm".to_string(),
+        );
+        assert!(
+            !plan_ephemeral_build_spec_attenuated(
+                Some(7),
+                &non_kvm,
+                Vec::new(),
+                "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-base",
+                "public",
+                false,
+                &offline,
+                false,
+            )
+            .kvm
+        );
+
+        // Traditional space-separated requiredSystemFeatures containing `kvm` sets kvm = true.
+        let mut with_kvm = base_drv.clone();
+        with_kvm.env.insert(
+            "requiredSystemFeatures".to_string(),
+            "big-parallel kvm".to_string(),
+        );
+        let s_try = try_plan_ephemeral_build_spec_attenuated(
+            Some(7),
+            &with_kvm,
+            Vec::new(),
+            "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-base",
+            "public",
+            false,
+            &offline,
+            false,
+            WorkerLimits::default(),
+        )
+        .unwrap();
+        assert!(s_try.kvm);
+        let s_plan = plan_ephemeral_build_spec_attenuated(
+            Some(7),
+            &with_kvm,
+            Vec::new(),
+            "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-base",
+            "public",
+            false,
+            &offline,
+            false,
+        );
+        assert!(s_plan.kvm);
+
+        // Structured attrs `__json` with `requiredSystemFeatures: ["kvm"]` sets kvm = true.
+        let mut structured = base_drv;
+        structured.env.insert(
+            "__json".to_string(),
+            r#"{"requiredSystemFeatures":["benchmark","kvm"]}"#.to_string(),
+        );
+        assert!(
+            try_plan_ephemeral_build_spec_attenuated(
+                Some(7),
+                &structured,
+                Vec::new(),
+                "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-base",
+                "public",
+                false,
+                &offline,
+                false,
+                WorkerLimits::default(),
+            )
+            .unwrap()
+            .kvm
+        );
     }
 }

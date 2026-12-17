@@ -302,9 +302,17 @@ fn native_cloud_fetchers_acquire_provider_user_data() {
     ];
 
     for (fetcher, url, body) in cases {
-        let http = RecordedHttp::new().on(RecordedMethod::Get, url, 200, body);
+        let mut http = RecordedHttp::new().on(RecordedMethod::Get, url, 200, body);
+        if fetcher.platform_id() == "gcp" {
+            http = http.on(
+                RecordedMethod::Get,
+                "http://metadata.google.internal/computeMetadata/v1/instance/attributes/user-data-sig",
+                404,
+                b"",
+            );
+        }
         let user_data = block_on(fetcher.fetch_user_data(&http)).unwrap().unwrap();
-        let UserData::Inline { payload, .. } = user_data else {
+        let UserData::Inline { payload, sig } = user_data else {
             panic!("{} returned a pointer unexpectedly", fetcher.platform_id());
         };
         assert!(
@@ -313,7 +321,95 @@ fn native_cloud_fetchers_acquire_provider_user_data() {
             fetcher.platform_id(),
             payload
         );
+        assert!(sig.is_none());
     }
+}
+
+#[test]
+fn gcp_fetcher_reads_optional_detached_user_data_sig_and_pointer_preserves_outer_sig() {
+    let base = "http://metadata.google.internal/computeMetadata/v1/instance/attributes";
+    let http_with_sig = RecordedHttp::new()
+        .on(
+            RecordedMethod::Get,
+            &format!("{base}/user-data"),
+            200,
+            b"{ gcp = true; }",
+        )
+        .on(
+            RecordedMethod::Get,
+            &format!("{base}/user-data-sig"),
+            200,
+            b"-----BEGIN SSH SIGNATURE-----\nGCP-SIG\n-----END SSH SIGNATURE-----\n",
+        );
+
+    let ud = block_on(GcpFetcher.fetch_user_data(&http_with_sig))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ud,
+        UserData::Inline {
+            payload: b"{ gcp = true; }".to_vec(),
+            sig: Some(
+                "-----BEGIN SSH SIGNATURE-----\nGCP-SIG\n-----END SSH SIGNATURE-----\n".to_string()
+            ),
+        }
+    );
+
+    // 404 on user-data-sig yields sig: None.
+    let http_without_sig = RecordedHttp::new()
+        .on(
+            RecordedMethod::Get,
+            &format!("{base}/user-data"),
+            200,
+            b"{ gcp = true; }",
+        )
+        .on(
+            RecordedMethod::Get,
+            &format!("{base}/user-data-sig"),
+            404,
+            b"",
+        );
+    let ud_unsigned = block_on(GcpFetcher.fetch_user_data(&http_without_sig))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ud_unsigned,
+        UserData::Inline {
+            payload: b"{ gcp = true; }".to_vec(),
+            sig: None,
+        }
+    );
+
+    // When inline user-data is a PointerDoc without sig_url, resolve() preserves the outer sig.
+    let target_body = b"{ from_pointer = true; }";
+    let pin = sha256_hex(target_body);
+    let pointer_json =
+        format!(r#"{{"host_nix_url":"https://cfg.example/host.nix","sha256":"{pin}"}}"#);
+    let http_pointer = RecordedHttp::new()
+        .on(
+            RecordedMethod::Get,
+            &format!("{base}/user-data"),
+            200,
+            pointer_json.as_bytes(),
+        )
+        .on(
+            RecordedMethod::Get,
+            &format!("{base}/user-data-sig"),
+            200,
+            b"OUTER-GCP-SIG",
+        )
+        .on(
+            RecordedMethod::Get,
+            "https://cfg.example/host.nix",
+            200,
+            target_body,
+        );
+    let ud_pointer = block_on(GcpFetcher.fetch_user_data(&http_pointer))
+        .unwrap()
+        .unwrap();
+    let resolved = block_on(ud_pointer.resolve(&http_pointer)).unwrap();
+    assert_eq!(resolved.payload, target_body);
+    assert_eq!(resolved.sig.as_deref(), Some("OUTER-GCP-SIG"));
 }
 
 #[test]

@@ -335,23 +335,10 @@ pub(crate) fn start_build_broker(
         "--allowed-uid-range",
         &allowed_uid_range,
     ]);
-    if config.net_proxy_allow_fod_network {
-        cmd.arg("--allow-fod-network");
-    }
-    if env_flag_enabled("AOS_NET_PROXY_ALLOW_TAINTED_EXPLICIT_CIDR") {
-        cmd.arg("--allow-tainted-explicit-cidr");
-    }
-    if let Some(fetch_sock) = &config.net_proxy_fetch_socket {
-        cmd.args(["--fetch-proxy-socket", &fetch_sock.to_string_lossy()]);
-    }
-    if let Some(reapi_sock) = &config.terrane_reapi_socket
-        && reapi_sock.exists()
-    {
-        cmd.args(["--reapi-socket", &reapi_sock.to_string_lossy()]);
-    }
-    if let Some(wal_dir) = &config.build_broker_wal_dir {
-        cmd.args(["--wal-dir", &wal_dir.to_string_lossy()]);
-    }
+    cmd.args(build_broker_optional_args(
+        config,
+        env_flag_enabled("AOS_NET_PROXY_ALLOW_TAINTED_EXPLICIT_CIDR"),
+    ));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
@@ -429,10 +416,49 @@ pub(crate) fn stop_build_broker(id: u64) {
     }
 }
 
+fn build_broker_optional_args(
+    config: &DaemonConfig,
+    allow_tainted_explicit_cidr: bool,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    if config.net_proxy_allow_fod_network {
+        args.push("--allow-fod-network".to_string());
+    }
+    if allow_tainted_explicit_cidr {
+        args.push("--allow-tainted-explicit-cidr".to_string());
+    }
+    if let Some(fetch_sock) = &config.net_proxy_fetch_socket {
+        args.push("--fetch-proxy-socket".to_string());
+        args.push(fetch_sock.to_string_lossy().into_owned());
+    }
+    if let Some(reapi_sock) = &config.terrane_reapi_socket
+        && reapi_sock.exists()
+    {
+        args.push("--reapi-socket".to_string());
+        args.push(reapi_sock.to_string_lossy().into_owned());
+    }
+    if let Some(wal_dir) = &config.build_broker_wal_dir {
+        args.push("--wal-dir".to_string());
+        args.push(wal_dir.to_string_lossy().into_owned());
+    }
+    for url in &config.build_broker_substituter_urls {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            args.push("--substituter-url".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
+    if config.build_broker_allow_on_demand_substitute {
+        args.push("--allow-on-demand-substitute".to_string());
+    }
+    args
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use super::write_atomic_mode;
+    use super::{build_broker_optional_args, write_atomic_mode};
+    use crate::daemon_server::DaemonConfig;
     use std::fs;
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -449,5 +475,31 @@ mod tests {
 
         let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn broker_optional_args_forward_substituter_urls_and_on_demand_flag() {
+        let mut config = DaemonConfig::from_env();
+        config.net_proxy_allow_fod_network = false;
+        config.net_proxy_fetch_socket = None;
+        config.terrane_reapi_socket = None;
+        config.build_broker_wal_dir = None;
+        config.build_broker_substituter_urls = vec![
+            "https://cache.aos.example".to_string(),
+            "file:///var/cache/nix".to_string(),
+        ];
+        config.build_broker_allow_on_demand_substitute = true;
+
+        let args = build_broker_optional_args(&config, false);
+        assert_eq!(
+            args,
+            vec![
+                "--substituter-url",
+                "https://cache.aos.example",
+                "--substituter-url",
+                "file:///var/cache/nix",
+                "--allow-on-demand-substitute",
+            ]
+        );
     }
 }

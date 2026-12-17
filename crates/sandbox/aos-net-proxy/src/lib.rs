@@ -133,6 +133,14 @@ pub struct NetProxyDaemonConfig {
     /// an outbound destination and verified on accepted `CONNECT` peer IPs.
     #[serde(default)]
     pub sandbox_subnet: Option<String>,
+    /// Additional IPv4 CIDRs unconditionally denied for every outbound request.
+    #[serde(default)]
+    pub denied_cidrs: Vec<String>,
+    /// Optional DNS hostname suffixes denied for guest-supplied `CONNECT` and
+    /// arbitrary URL fetches. When omitted, defaults to
+    /// [`policy::DEFAULT_DENIED_HOST_SUFFIXES`].
+    #[serde(default)]
+    pub denied_host_suffixes: Option<Vec<String>>,
     /// Host-level egress mode (`cache-only`, `mirror-by-hash-only`, or `attenuated-network`).
     #[serde(default)]
     pub egress: FetchEgressMode,
@@ -180,6 +188,8 @@ impl Default for NetProxyDaemonConfig {
             extra_ca_bundle: None,
             terrane_reapi_socket: None,
             sandbox_subnet: None,
+            denied_cidrs: Vec::new(),
+            denied_host_suffixes: None,
             egress: FetchEgressMode::CacheOnly,
         }
     }
@@ -374,8 +384,22 @@ impl NetProxyServer {
         })?);
         let dns: Arc<dyn DnsResolver> = Arc::new(TokioDnsResolver);
         let dialer: Arc<dyn TcpDialer> = Arc::new(TokioPinnedTcpDialer);
-        let authorizer: Arc<dyn EgressAuthorizer> =
-            Arc::new(SandboxNetworkAuthorizer::from_host(sandbox_subnet));
+        let mut parsed_denied_cidrs = Vec::with_capacity(cfg.denied_cidrs.len());
+        for raw in &cfg.denied_cidrs {
+            let cidr = Cidr::parse(raw).ok_or_else(|| ProxyError::PolicyDenied {
+                reason: format!("invalid `deniedCidrs` CIDR `{raw}`"),
+            })?;
+            parsed_denied_cidrs.push(cidr);
+        }
+
+        let mut raw_authorizer = SandboxNetworkAuthorizer::from_host(sandbox_subnet);
+        if !parsed_denied_cidrs.is_empty() {
+            raw_authorizer = raw_authorizer.with_denied_cidrs(parsed_denied_cidrs);
+        }
+        if let Some(suffixes) = &cfg.denied_host_suffixes {
+            raw_authorizer = raw_authorizer.with_denied_host_suffixes(suffixes);
+        }
+        let authorizer: Arc<dyn EgressAuthorizer> = Arc::new(raw_authorizer);
         let mirror_auth: Arc<dyn MirrorAuthProvider> = Arc::new(NoopMirrorAuth);
         let observer: Arc<dyn ProxyObserver> = Arc::new(TracingObserver);
         let peer_auth: Arc<dyn PeerAuthenticator> = Arc::new(KernelPeerAuthenticator::new(
@@ -399,6 +423,7 @@ impl NetProxyServer {
             mirror_auth,
             Arc::clone(&observer),
         ));
+        fetch_proxy.attach_policy_registry(&registry);
         let connect_proxy = Arc::new(ConnectProxy::new(
             ConnectProxyConfig {
                 mode: cfg.egress.clone(),

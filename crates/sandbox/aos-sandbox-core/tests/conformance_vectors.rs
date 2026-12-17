@@ -1528,6 +1528,7 @@ fn run_confine_vector(input: &Value) -> Value {
                 InitRule::ForeignAbi => "foreignAbi",
                 InitRule::NetfilterSocket => "netfilterSocket",
                 InitRule::TerminalInject => "terminalInject",
+                InitRule::CloneNamespace => "cloneNamespace",
             }).collect::<Vec<_>>(),
             "devices": DEVICES,
             "hostSysctls": HOST_SYSCTLS.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>(),
