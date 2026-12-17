@@ -27,7 +27,7 @@ use terrane_core::ident::hex_encode;
 use terrane_format::domain::Domain;
 use terrane_surfaces::actions::{
     self, ACTIONS_ARCHIVE_DOMAIN, ACTIONS_NAMESPACE, ActionsError, actions_key,
-    actions_restore_prefix, decode_actions_key, decode_actions_meta, encode_actions_meta,
+    actions_restore_prefix, decode_actions_key, decode_actions_meta, encode_actions_meta_with_size,
     normalize_key, valid_key,
 };
 use tokio::io::AsyncWriteExt as _;
@@ -1022,11 +1022,11 @@ async fn handle_twirp_finalize(
         Ok::<(), std::io::Error>(())
     };
     let (prod_res, write_res) = tokio::join!(producer, pack_writer.write_content_stream(rx));
-    let (Ok(()), Ok((cref, _))) = (prod_res, write_res) else {
+    let (Ok(()), Ok((cref, written_size))) = (prod_res, write_res) else {
         return persistence_failure_response(SurfaceId::Actions, &policy.domain);
     };
 
-    let Some(meta) = encode_actions_meta(&cref) else {
+    let Some(meta) = encode_actions_meta_with_size(&cref, written_size) else {
         return persistence_failure_response(SurfaceId::Actions, &policy.domain);
     };
     let entry = WalEntry {
