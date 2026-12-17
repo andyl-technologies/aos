@@ -102,7 +102,7 @@ impl PlatformFetcher for GcpFetcher {
 
     async fn fetch_user_data(&self, http: &dyn MetadataHttp) -> Result<Option<UserData>> {
         let headers = [("Metadata-Flavor", "Google")];
-        let base = "http://metadata.google.internal/computeMetadata/v1/instance/attributes";
+        let base = format!("{LINK_LOCAL_BASE}/computeMetadata/v1/instance/attributes");
         let response = http
             .get(&format!("{base}/user-data"), &headers, MAX_USER_DATA_BYTES)
             .await
@@ -131,7 +131,7 @@ impl PlatformFetcher for GcpFetcher {
 
     async fn fetch_facts(&self, http: &dyn MetadataHttp) -> Result<Facts> {
         let headers = [("Metadata-Flavor", "Google")];
-        let base = "http://metadata.google.internal/computeMetadata/v1/instance";
+        let base = format!("{LINK_LOCAL_BASE}/computeMetadata/v1/instance");
         let zone = optional_text(http, &format!("{base}/zone"), &headers).await?;
         Ok(Facts {
             hostname: optional_text(http, &format!("{base}/hostname"), &headers).await?,

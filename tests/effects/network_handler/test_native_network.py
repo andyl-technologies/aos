@@ -248,9 +248,26 @@ class NativeNetworkTests(unittest.TestCase):
         link["addressing"].update(link_local="ipv4", ipv4_link_local_route=True)
         files = common.handler.render(policy([link]))
         text = next(content for name, content in files.items() if name.endswith(".network"))
-        self.assertIn("LinkLocalAddressing=ipv4", text)
+        self.assertIn("LinkLocalAddressing=ipv4\nIPv6AcceptRA=no\n", text)
         self.assertIn("[Route]\nDestination=169.254.0.0/16\nScope=link", text)
         self.assertLess(text.index("DNS="), text.index("[Route]"))
+
+    def test_ipv4_link_local_dhcp_restricts_dhcp_to_ipv4_and_disables_ipv6_ra(self):
+        link = {
+            "name": "initrd-dhcp",
+            "kind": "ethernet",
+            "selector": {"kind": "ethernet"},
+            "addressing": {
+                "dhcp": True,
+                "addresses": [],
+                "dns": [],
+                "link_local": "ipv4",
+                "ipv4_link_local_route": True,
+            },
+        }
+        files = common.handler.render(policy([link]))
+        text = next(content for name, content in files.items() if name.endswith(".network"))
+        self.assertIn("[Network]\nDHCP=ipv4\nLinkLocalAddressing=ipv4\nIPv6AcceptRA=no\n", text)
 
     def test_resolver_preserves_transport_and_local_discovery_policy(self):
         for dnssec in ("yes", "no", "allow-downgrade"):

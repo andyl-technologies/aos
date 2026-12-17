@@ -57,6 +57,17 @@ class NetworkReadinessTests(unittest.TestCase):
                 "fixture-wait-online", "--any", "--timeout=30", "--ipv4", "--ipv6",
             ])
 
+    def test_ipv4_only_address_readiness_does_not_require_ipv6(self):
+        invocation = self.invocation("address-configured")
+        invocation["input"]["families"] = ["ipv4"]
+        with patch.object(common.handler, "command") as commands:
+            result = common.handler.converge(self.arguments("apply"), invocation)
+
+            self.assertEqual(result, {"resource": "systemd-networkd.service"})
+            self.assertEqual(commands.call_args_list[-1].args[0], [
+                "fixture-wait-online", "--any", "--timeout=30", "--ipv4",
+            ])
+
     def test_missing_required_addresses_remain_a_failed_apply(self):
         def manager_command(arguments):
             if arguments[0] == "fixture-wait-online":
