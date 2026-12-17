@@ -44,6 +44,44 @@ pub const DEFAULT_BUILD_TASKS: u64 = 256;
 /// Default disk quota for an ephemeral build child sandbox (`1 GiB`).
 pub const DEFAULT_BUILD_DISK_BYTES: u64 = 1024 * 1024 * 1024;
 
+/// Configurable resource limits applied to ephemeral build worker sandboxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerLimits {
+    /// Memory ceiling in bytes (`MemoryMax=`).
+    pub memory_bytes: u64,
+    /// Disk quota in bytes (XFS project hard limit).
+    pub disk_bytes: u64,
+    /// CPU quota percent (`CPUQuota=`, where `100` = 1 core).
+    pub cpu_percent: u64,
+    /// Tasks/process limit (`TasksMax=`).
+    pub tasks: u64,
+}
+
+impl Default for WorkerLimits {
+    fn default() -> Self {
+        Self {
+            memory_bytes: DEFAULT_BUILD_MEMORY_BYTES,
+            disk_bytes: DEFAULT_BUILD_DISK_BYTES,
+            cpu_percent: DEFAULT_BUILD_CPU_PERCENT,
+            tasks: DEFAULT_BUILD_TASKS,
+        }
+    }
+}
+
+impl WorkerLimits {
+    /// Converts these worker limits into an [`aos_sandbox_core::spec::Limits`]
+    /// struct.
+    #[must_use]
+    pub const fn to_spec_limits(self) -> Limits {
+        Limits {
+            memory: self.memory_bytes,
+            cpu: self.cpu_percent,
+            tasks: self.tasks,
+            disk: self.disk_bytes,
+        }
+    }
+}
+
 /// Errors returned while parsing an ATerm `.drv` expression.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DrvError {
@@ -599,19 +637,98 @@ pub fn sanitize_sandbox_name(raw: &str, prefix: &str) -> String {
 
 /// Plans a flat ephemeral direct-PID-1 child sandbox [`Spec`] for building
 /// `drv`, strictly attenuating any FOD worker network through the Lean-verified
+/// [`attenuate_proxy_network`] function against `parent_network` and failing
+/// closed with [`DrvError::LimitExceeded`] rather than silently truncating if
+/// `closure_roots` exceeds [`MAX_ROOTS`] or the environment exceeds [`MAX_ENV`].
+///
+/// # Errors
+/// Returns [`DrvError::LimitExceeded`] if `closure_roots.len() > MAX_ROOTS` or
+/// valid environment entries exceed [`MAX_ENV`].
+#[allow(clippy::too_many_arguments)]
+pub fn try_plan_ephemeral_build_spec_attenuated(
+    parent_id: Option<u64>,
+    drv: &Derivation,
+    closure_roots: Vec<String>,
+    base: &str,
+    domain: &str,
+    allow_fod_net: bool,
+    parent_network: &Network,
+    allow_tainted_explicit_cidr: bool,
+    worker_limits: WorkerLimits,
+) -> Result<Spec, DrvError> {
+    if closure_roots.len() > MAX_ROOTS {
+        return Err(DrvError::LimitExceeded {
+            reason: format!(
+                "derivation closure roots ({}) exceed MAX_ROOTS ({MAX_ROOTS})",
+                closure_roots.len()
+            ),
+        });
+    }
+
+    let raw_name = drv.env.get("name").map_or("drv", String::as_str);
+    let name = sanitize_sandbox_name(raw_name, "drv");
+
+    let network = if !allow_tainted_explicit_cidr && domain != "public" {
+        offline_network()
+    } else {
+        attenuate_proxy_network(parent_network, drv.is_fod(), allow_fod_net, domain)
+    };
+
+    let mut env = Vec::new();
+    if valid_env_value(domain) {
+        env.push(("TERRANE_DOMAIN".to_string(), domain.to_string()));
+    }
+    env.push(("NIX_BUILD_TOP".to_string(), "/build".to_string()));
+
+    for (key, val) in &drv.env {
+        if key == "TERRANE_DOMAIN" || key == "NIX_BUILD_TOP" {
+            continue;
+        }
+        if valid_env_name(key) && valid_env_value(val) {
+            if env.len() >= MAX_ENV {
+                return Err(DrvError::LimitExceeded {
+                    reason: format!("derivation environment entries exceed MAX_ENV ({MAX_ENV})"),
+                });
+            }
+            env.push((key.clone(), val.clone()));
+        }
+    }
+
+    Ok(Spec {
+        version: 1,
+        name,
+        base: base.to_string(),
+        roots: closure_roots,
+        limits: worker_limits.to_spec_limits(),
+        fuse: false,
+        kvm: false,
+        network,
+        attachments: Vec::new(),
+        secrets: Vec::new(),
+        sockets: Vec::new(),
+        caches: Vec::new(),
+        user: 1000,
+        group: 1000,
+        workdir: "/build".to_string(),
+        env,
+        init_mode: InitMode::Ephemeral,
+        nesting: NestingSpec {
+            max_depth: 0,
+            max_children: 0,
+            parent: parent_id,
+            disk_pool: 0,
+            build_broker: false,
+        },
+    })
+}
+
+/// Plans a flat ephemeral direct-PID-1 child sandbox [`Spec`] for building
+/// `drv`, strictly attenuating any FOD worker network through the Lean-verified
 /// [`attenuate_proxy_network`] function against `parent_network`.
 ///
-/// Properties guaranteed by the returned [`Spec`]:
-/// - `init_mode = InitMode::Ephemeral` (`aos-sbx-init --ephemeral`).
-/// - `nesting.parent = parent_id`, `nesting.max_depth = 0`, `max_children = 0`.
-/// - `roots = closure_roots` (truncated to [`MAX_ROOTS`] if needed).
-/// - Completely offline network (`dns = false`, `allow = []`, `publish = []`)
-///   for all normal derivations and for FODs unless `allow_fod_net` is true AND
-///   `parent_network` permits attenuated egress under `domain`.
-/// - Zero host-authority surfaces (`attachments = []`, `secrets = []`,
-///   `sockets = []`).
-/// - `TERRANE_DOMAIN=<domain>` recorded in `env` for host-side routing and
-///   attestation.
+/// Prefer [`try_plan_ephemeral_build_spec_attenuated`] in production callers
+/// so exceeding [`MAX_ROOTS`] or [`MAX_ENV`] fails explicitly instead of
+/// truncating.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn plan_ephemeral_build_spec_attenuated(
@@ -662,13 +779,9 @@ pub fn plan_ephemeral_build_spec_attenuated(
         name,
         base: base.to_string(),
         roots,
-        limits: Limits {
-            memory: DEFAULT_BUILD_MEMORY_BYTES,
-            cpu: DEFAULT_BUILD_CPU_PERCENT,
-            tasks: DEFAULT_BUILD_TASKS,
-            disk: DEFAULT_BUILD_DISK_BYTES,
-        },
+        limits: WorkerLimits::default().to_spec_limits(),
         fuse: false,
+        kvm: false,
         network,
         attachments: Vec::new(),
         secrets: Vec::new(),
@@ -807,6 +920,7 @@ mod tests {
                 proto: Some(Proto::Tcp),
             }],
             publish: Vec::new(),
+            host_allowlist: Vec::new(),
         };
 
         // Fail-closed when allow_fod_net is false.
@@ -909,5 +1023,72 @@ mod tests {
             Derivation::parse(&huge_args),
             Err(DrvError::LimitExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn try_plan_ephemeral_build_spec_rejects_limit_overflow_and_applies_worker_limits() {
+        let drv = Derivation::parse(SAMPLE_DRV).unwrap();
+        let offline = offline_network();
+        let custom_limits = WorkerLimits {
+            memory_bytes: 2 * 1024 * 1024 * 1024,
+            disk_bytes: 8 * 1024 * 1024 * 1024,
+            cpu_percent: 400,
+            tasks: 1024,
+        };
+
+        let spec = try_plan_ephemeral_build_spec_attenuated(
+            Some(7),
+            &drv,
+            vec!["/nix/store/cccccccccccccccccccccccccccccccc-src.tar".to_string()],
+            "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-base",
+            "public",
+            false,
+            &offline,
+            false,
+            custom_limits,
+        )
+        .unwrap();
+        assert_eq!(spec.limits.memory, custom_limits.memory_bytes);
+        assert_eq!(spec.limits.disk, custom_limits.disk_bytes);
+        assert_eq!(spec.limits.cpu, custom_limits.cpu_percent);
+        assert_eq!(spec.limits.tasks, custom_limits.tasks);
+        assert_eq!(spec.workdir, "/build");
+
+        // Exceeding MAX_ROOTS must return an explicit LimitExceeded error (never silently truncate).
+        let too_many_roots: Vec<String> = (0..=MAX_ROOTS)
+            .map(|i| format!("/nix/store/{i:032x}-root"))
+            .collect();
+        let err = try_plan_ephemeral_build_spec_attenuated(
+            Some(7),
+            &drv,
+            too_many_roots,
+            "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-base",
+            "public",
+            false,
+            &offline,
+            false,
+            custom_limits,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DrvError::LimitExceeded { .. }));
+
+        // Exceeding MAX_ENV must return an explicit LimitExceeded error (never silently truncate).
+        let mut huge_env_drv = drv.clone();
+        for i in 0..=MAX_ENV {
+            huge_env_drv.env.insert(format!("VAR_{i}"), "v".to_string());
+        }
+        let env_err = try_plan_ephemeral_build_spec_attenuated(
+            Some(7),
+            &huge_env_drv,
+            Vec::new(),
+            "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-base",
+            "public",
+            false,
+            &offline,
+            false,
+            custom_limits,
+        )
+        .unwrap_err();
+        assert!(matches!(env_err, DrvError::LimitExceeded { .. }));
     }
 }

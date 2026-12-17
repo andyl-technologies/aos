@@ -107,6 +107,10 @@ structure HostPolicy where
   terraneIssuers : List Text := []
   /-- Optional host directory containing an offline APM package registry. -/
   hostRegistry : Option Text := none
+  /-- Whether opt-in `/dev/kvm` device passthrough may be granted to sandboxes. -/
+  allowKvm : Bool := false
+  /-- Whether host `uid 0` (root / system service owner) is exempt from `maxPerUser`. -/
+  rootExemptFromMaxPerUser : Bool := false
   deriving Repr
 
 /-- The gateway address: the host's end of every sandbox interface, and the
@@ -156,6 +160,7 @@ inductive Refusal where
   | destination (index : Nat)
   | internet
   | publish (index : Nat)
+  | kvm
   deriving Repr, DecidableEq
 
 /-- A refusal as it appears in a reply's `refusals`: `{"refusal": NAME}` or
@@ -173,6 +178,7 @@ def Refusal.code : Refusal → Text × Option Text
   | .destination index => (t!"destination", some (decimal index))
   | .internet => (t!"internet", none)
   | .publish index => (t!"publish", some (decimal index))
+  | .kvm => (t!"kvm", none)
 
 /-- One check: no refusal when it holds. -/
 def need (ok : Bool) (refusal : Refusal) : List Refusal :=
@@ -234,7 +240,8 @@ def checks (pol : HostPolicy) (home : Text) (admin : Bool) (spec : Spec) : List 
      | .internet => need pol.internet .internet
      | .sandbox _ => []),
    (indexed spec.network.publish).flatMap (fun entry =>
-     need (mayPublish pol admin entry.2) (.publish entry.1))]
+     need (mayPublish pol admin entry.2) (.publish entry.1)),
+   need (!spec.kvm || pol.allowKvm) .kvm]
 
 /-- Everything that puts a spec outside the policy. -/
 def refusals (pol : HostPolicy) (home : Text) (admin : Bool) (spec : Spec) : List Refusal :=
@@ -464,5 +471,13 @@ theorem permits_terrane (permits : Permits pol home admin spec) :
   have clean := List.flatMap_eq_nil_iff.mp attachments attachment mem
   simp only [isTerrane, need_nil, Bool.and_eq_true, Bool.or_eq_true] at clean
   simpa using clean
+
+/-- Every permitted spec that requests `/dev/kvm` requires `pol.allowKvm = true`. -/
+theorem permits_kvm (permits : Permits pol home admin spec) (hkvm : spec.kvm = true) :
+    pol.allowKvm = true := by
+  have hcheck : need (!spec.kvm || pol.allowKvm) .kvm = [] :=
+    permits.check (by simp [checks])
+  have h := need_nil.mp hcheck
+  simpa [hkvm] using h
 
 end Sandbox.HostPolicy

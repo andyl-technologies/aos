@@ -315,7 +315,7 @@ theorem verb_known (request : Request) : request.verb ∈ verbs := by
 theorem verbs_surjective (v : Text) (mem : v ∈ verbs) : ∃ r : Request, r.verb = v := by
   let emptySpec : Spec :=
     { version := 1, name := [], base := [], roots := [],
-      limits := ⟨0, 0, 0, 0⟩, fuse := false, network := ⟨false, [], []⟩,
+      limits := ⟨0, 0, 0, 0⟩, fuse := false, network := ⟨false, [], [], []⟩,
       attachments := [], secrets := [], sockets := [], caches := [],
       user := 0, group := 0, workdir := [], env := [] }
   let emptyCmd : Command := ⟨[], [], none, none, none, false, false, 0⟩

@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use aos_sandbox_core::nesting::effective_disclosure_domain;
-use aos_sandbox_core::net_proxy::encode_so_mark;
+use aos_sandbox_core::net_proxy::{HostPattern, encode_so_mark};
 use serde_json::{Value, json};
 
 use crate::ipc::{read_json_frame, write_json_frame};
@@ -91,12 +91,27 @@ pub(crate) fn sync_sandbox_policy_with_ip(
     let connect_allowed = config.net_proxy_connect_enabled && is_online;
     let allow_fetch_network = config.net_proxy_allow_fod_network && is_online;
 
+    let host_allowlist: Vec<Value> = sbx
+        .spec
+        .network
+        .host_allowlist
+        .iter()
+        .map(|raw| {
+            let pat = HostPattern::parse(raw)
+                .ok_or_else(|| format!("sandbox {id} invalid hostAllowlist pattern `{raw}`"))?;
+            Ok(match pat {
+                HostPattern::Exact(v) => json!({"kind": "exact", "value": v}),
+                HostPattern::Wildcard(v) => json!({"kind": "wildcard", "value": v}),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
     let mut policy_obj = json!({
         "sandboxId": id,
         "mark": encode_so_mark(id),
         "disclosureDomain": domain,
         "network": sbx.spec.network.to_json(),
-        "hostAllowlist": [],
+        "hostAllowlist": host_allowlist,
         "connectAllowed": connect_allowed,
         "requireSniMatch": config.net_proxy_require_sni_match,
         "allowFetchNetwork": allow_fetch_network,

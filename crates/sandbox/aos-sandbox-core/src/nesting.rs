@@ -151,6 +151,8 @@ pub enum NestingRefusal {
     BuildBrokerEscalation,
     /// Child requested `fuse = true` while parent has `fuse = false`.
     FuseEscalation,
+    /// Child requested `kvm = true` while parent has `kvm = false`.
+    KvmEscalation,
     /// Child requested a Nix store root outside its parent's allowed root closure.
     RootEscalation,
 }
@@ -171,6 +173,7 @@ impl NestingRefusal {
             Self::DomainEscalation => "domain-escalation",
             Self::BuildBrokerEscalation => "build-broker-escalation",
             Self::FuseEscalation => "fuse-escalation",
+            Self::KvmEscalation => "kvm-escalation",
             Self::RootEscalation => "root-escalation",
         }
     }
@@ -326,9 +329,26 @@ pub fn within_allow(parent: &Allow, child: &Allow) -> bool {
     target_ok && port_ok && proto_ok
 }
 
+/// Returns `true` when hostname allowlist pattern `parent` subsumes `child`.
+#[must_use]
+pub fn host_pattern_covers(parent: &str, child: &str) -> bool {
+    let has_dot_suffix = |host: &str, suffix: &str| -> bool {
+        let h = host.to_ascii_lowercase();
+        let s = format!(".{}", suffix.to_ascii_lowercase());
+        h.len() > s.len() && h.ends_with(&s)
+    };
+    match (parent.strip_prefix("*."), child.strip_prefix("*.")) {
+        (Some(ps), Some(cs)) => ps.eq_ignore_ascii_case(cs) || has_dot_suffix(cs, ps),
+        (Some(ps), None) => has_dot_suffix(child, ps),
+        (None, Some(_)) => false,
+        (None, None) => parent.eq_ignore_ascii_case(child),
+    }
+}
+
 /// Returns `true` when `child` network rules are monotonically attenuated
-/// relative to `parent` (`child.dns => parent.dns`, no `publish`, and every
-/// child allow rule lies within some parent allow rule).
+/// relative to `parent` (`child.dns => parent.dns`, no `publish`, every
+/// child allow rule lies within some parent allow rule, and any parent
+/// hostname allowlist is preserved or narrowed).
 #[must_use]
 pub fn network_attenuated(parent: &Network, child: &Network) -> bool {
     if child.dns && !parent.dns {
@@ -337,10 +357,20 @@ pub fn network_attenuated(parent: &Network, child: &Network) -> bool {
     if !child.publish.is_empty() {
         return false;
     }
-    child
+    let allow_ok = child
         .allow
         .iter()
-        .all(|c| parent.allow.iter().any(|p| within_allow(p, c)))
+        .all(|c| parent.allow.iter().any(|p| within_allow(p, c)));
+    let hosts_ok = parent.host_allowlist.is_empty()
+        || child.allow.is_empty()
+        || (!child.host_allowlist.is_empty()
+            && child.host_allowlist.iter().all(|c| {
+                parent
+                    .host_allowlist
+                    .iter()
+                    .any(|p| host_pattern_covers(p, c))
+            }));
+    allow_ok && hosts_ok
 }
 
 /// Returns `true` when `spec` uses zero host-authority surfaces (no
@@ -406,6 +436,9 @@ pub fn check_child_attenuated(
     }
     if child_spec.fuse && !parent_spec.fuse {
         refusals.push(NestingRefusal::FuseEscalation);
+    }
+    if child_spec.kvm && !parent_spec.kvm {
+        refusals.push(NestingRefusal::KvmEscalation);
     }
     if !child_host_authority_free(child_spec) {
         refusals.push(NestingRefusal::HostAuthorityForbidden);
@@ -530,6 +563,7 @@ mod tests {
                 disk,
             },
             fuse: false,
+            kvm: false,
             network: Network {
                 dns: true,
                 allow: vec![Allow {
@@ -541,6 +575,7 @@ mod tests {
                     proto: None,
                 }],
                 publish: Vec::new(),
+                host_allowlist: Vec::new(),
             },
             attachments: Vec::new(),
             secrets: Vec::new(),

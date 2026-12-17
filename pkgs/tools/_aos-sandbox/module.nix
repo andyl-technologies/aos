@@ -30,6 +30,8 @@
     capacity = cfg.capacity;
     pool = cfg.pool;
     maxPerUser = cfg.maxPerUser;
+    rootExemptFromMaxPerUser = cfg.rootExemptFromMaxPerUser;
+    allowKvm = cfg.allowKvm;
     maxDisk = cfg.maxDisk;
     maxMemory = cfg.maxMemory;
     maxCpu = cfg.maxCpu;
@@ -333,10 +335,20 @@ in {
             default = false;
             description = "Expose /dev/fuse inside the sandbox.";
           };
+          kvm = lib.mkOption {
+            type = lib.types.bool;
+            default = false;
+            description = "Expose /dev/kvm inside the sandbox when host policy permits.";
+          };
           allow = lib.mkOption {
             type = lib.types.listOf lib.types.str;
             default = [];
             description = "Egress allow rules.";
+          };
+          host_allowlist = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [];
+            description = "Hostname allowlist patterns for `aos-net-proxy`.";
           };
           publish = lib.mkOption {
             type = lib.types.listOf lib.types.str;
@@ -865,6 +877,7 @@ in {
             activationAfter =
               [
                 serviceEffects.aos-sandboxd.outputs.resource
+                identityOps.group.effects.aos-sandbox-users.outputs.name
               ]
               ++ lib.optional cfg.netProxy.enable serviceEffects.aos-net-proxy.outputs.resource;
             lifecycle = {
@@ -884,6 +897,28 @@ in {
                     cfg.buildBroker.domain
                     "--daemon-socket"
                     "/run/aos-sandbox/daemon.sock"
+                    "--worker-memory-bytes"
+                    (toString cfg.buildBroker.workerMemoryBytes)
+                    "--worker-disk-bytes"
+                    (toString cfg.buildBroker.workerDiskBytes)
+                    "--worker-cpu-percent"
+                    (toString cfg.buildBroker.workerCpuPercent)
+                    "--worker-tasks"
+                    (toString cfg.buildBroker.workerTasks)
+                    "--max-active-builds"
+                    (toString cfg.buildBroker.maxActiveBuilds)
+                    "--max-promote-bytes"
+                    (toString cfg.buildBroker.maxPromoteBytes)
+                    "--max-add-to-store-bytes"
+                    (toString cfg.buildBroker.maxAddToStoreBytes)
+                    "--socket-group"
+                    (
+                      if cfg.buildBroker.socketGroup != null
+                      then cfg.buildBroker.socketGroup
+                      else cfg.usersGroup
+                    )
+                    "--socket-mode"
+                    cfg.buildBroker.socketMode
                   ]
                   ++ lib.optionals (cfg.buildBroker.reapiListenSocketPath != null) [
                     "--reapi-listen-socket"
@@ -892,6 +927,14 @@ in {
                   ++ lib.optionals (cfg.bases != []) [
                     "--base-image"
                     (builtins.head cfg.bases)
+                  ]
+                  ++ lib.optionals (cfg.buildBroker.closureManifest != null) [
+                    "--closure-manifest"
+                    cfg.buildBroker.closureManifest
+                  ]
+                  ++ lib.optionals (cfg.buildBroker.parentStoreStage != null) [
+                    "--parent-store-stage"
+                    cfg.buildBroker.parentStoreStage
                   ]
                   ++ lib.optionals (cfg.buildBroker.reapiSocketPath != null) [
                     "--reapi-socket"
@@ -905,6 +948,9 @@ in {
                     "--network-policy"
                     cfg.buildBroker.networkPolicyPath
                   ]
+                  ++ lib.concatMap (url: ["--substituter-url" url]) cfg.buildBroker.substituterUrls
+                  ++ lib.optional cfg.buildBroker.allowOnDemandSubstitute "--allow-on-demand-substitute"
+                  ++ lib.optional cfg.buildBroker.readOnlyUpstream "--read-only-upstream"
                   ++ lib.optionals cfg.netProxy.enable [
                     "--fetch-proxy-socket"
                     "/run/aos-net-proxy/fetch.sock"
@@ -964,7 +1010,9 @@ in {
               disk = sbx.disk;
               dns = sbx.dns;
               fuse = sbx.fuse;
+              kvm = sbx.kvm;
               allow = sbx.allow;
+              host_allowlist = sbx.hostAllowlist;
               publish = sbx.publish;
               roots = map builtins.toString sbx.roots;
               workdir = sbx.workdir;

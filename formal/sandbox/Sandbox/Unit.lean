@@ -64,7 +64,8 @@ def propertiesWithSlice (host : Host) (spec : Spec) (sliceOverride : Option Text
   let sliceName := match sliceOverride with
     | some explicit => explicit
     | none =>
-      let selfId := if spec.nestingMaxDepth > 0 then some host.id else none
+      let selfId :=
+        if spec.nestingMaxDepth > 0 || spec.nestingBuildBroker then some host.id else none
       match spec.nestingParent with
       | some parentId => sandboxSliceForChain [parentId] selfId
       | none =>
@@ -90,7 +91,8 @@ def propertiesWithSlice (host : Host) (spec : Spec) (sliceOverride : Option Text
    (t!"StandardError", t!"journal"),
    (t!"LogNamespace", t!"aos-sandbox"),
    (t!"LogExtraFields", t!"AOS_SANDBOX=" ++ decimal host.id)] ++
-  if spec.fuse then [(t!"DeviceAllow", t!"/dev/fuse rwm")] else []
+  (if spec.fuse then [(t!"DeviceAllow", t!"/dev/fuse rwm")] else []) ++
+  (if spec.kvm then [(t!"DeviceAllow", t!"/dev/kvm rw")] else [])
 
 /-- The unit's properties, deriving `Slice=` from `spec`'s nesting fields. -/
 def properties (host : Host) (spec : Spec) : List (Text × Text) :=
@@ -99,7 +101,13 @@ def properties (host : Host) (spec : Spec) : List (Text × Text) :=
 /-- `/dev/fuse` is allowed exactly when the spec asks for it. -/
 theorem fuse_iff (host : Host) (spec : Spec) :
     (t!"DeviceAllow", t!"/dev/fuse rwm") ∈ properties host spec ↔ spec.fuse = true := by
-  cases fuse : spec.fuse <;> simp [properties, propertiesWithSlice, fuse]
+  cases fuse : spec.fuse <;> cases kvm : spec.kvm <;> simp [properties, propertiesWithSlice, fuse, kvm]
+
+/-- `/dev/kvm` is allowed exactly when the spec asks for it (and `HostPolicy`
+permits it). -/
+theorem kvm_iff (host : Host) (spec : Spec) :
+    (t!"DeviceAllow", t!"/dev/kvm rw") ∈ properties host spec ↔ spec.kvm = true := by
+  cases fuse : spec.fuse <;> cases kvm : spec.kvm <;> simp [properties, propertiesWithSlice, fuse, kvm]
 
 /-! ## nspawn arguments -/
 
@@ -215,6 +223,7 @@ def placement (host : Host) (spec : Spec) : List Opt :=
      [⟨.bind, some (Runtime.path host.id .buildSocket ++ t!":/run/host/build.sock")⟩,
       ⟨.bind, some (Runtime.path host.id .reapiSocket ++ t!":/run/host/reapi.sock")⟩]
    else []) ++
+  (if spec.kvm then [⟨.bind, some t!"/dev/kvm"⟩] else []) ++
   spec.secrets.map fun secret =>
     ⟨.loadCredential, some (secret.name ++ t!":" ++ Runtime.path host.id (.secret secret.name))⟩
 
@@ -305,9 +314,10 @@ theorem argv_confinement_flags (host : Host) (spec : Spec) :
 
 /-- No sandbox ever receives a direct host `/nix/store` bind mount or the host
 `nix-daemon` socket: every read-write `--bind` option targets only the
-sandbox's own isolated per-sandbox staging store (`Runtime.store`) or its
+sandbox's own isolated per-sandbox staging store (`Runtime.store`), its
 per-sandbox attenuated nesting/broker Unix sockets (`Runtime.childSocket`,
-`Runtime.buildSocket`, `Runtime.reapiSocket`). -/
+`Runtime.buildSocket`, `Runtime.reapiSocket`), or `/dev/kvm` when explicitly
+requested (`spec.kvm = true`). -/
 theorem argv_no_host_nix_daemon (host : Host) (spec : Spec)
     (hinit : host.init ≠ t!"/nix/store") :
     ⟨.bindRo, some t!"/nix/store"⟩ ∉ options host spec ∧
@@ -315,19 +325,21 @@ theorem argv_no_host_nix_daemon (host : Host) (spec : Spec)
       opt.value = some (Runtime.path host.id .store ++ t!":/nix/store") ∨
       opt.value = some (Runtime.path host.id .childSocket ++ t!":/run/host/sandbox.sock") ∨
       opt.value = some (Runtime.path host.id .buildSocket ++ t!":/run/host/build.sock") ∨
-      opt.value = some (Runtime.path host.id .reapiSocket ++ t!":/run/host/reapi.sock") := by
+      opt.value = some (Runtime.path host.id .reapiSocket ++ t!":/run/host/reapi.sock") ∨
+      (spec.kvm = true ∧ opt.value = some t!"/dev/kvm") := by
   have hnot : ⟨.bindRo, some t!"/nix/store"⟩ ∉ options host spec := by
     intro hmem
     simp only [options, hardening, placement, List.mem_append, List.mem_cons,
       List.not_mem_nil, List.mem_map, or_false] at hmem
     rcases hmem with ((h1 | h2) | h3)
     · simp at h1
-    · rcases h2 with ((((h | h) | h) | h) | h)
+    · rcases h2 with (((((h | h) | h) | h) | h) | h)
       · rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h
         all_goals try (simp [Runtime.path, runDir, runRoot, Runtime.relative] at h)
         · split at h <;> simp at h
         · exact hinit h.symm
       · split at h <;> simp [Runtime.path, runDir, runRoot, Runtime.relative] at h
+      · split at h <;> simp at h
       · split at h <;> simp at h
       · split at h <;> simp at h
       · rcases h with ⟨_, _, h⟩
@@ -337,13 +349,14 @@ theorem argv_no_host_nix_daemon (host : Host) (spec : Spec)
       opt.value = some (Runtime.path host.id .store ++ t!":/nix/store") ∨
       opt.value = some (Runtime.path host.id .childSocket ++ t!":/run/host/sandbox.sock") ∨
       opt.value = some (Runtime.path host.id .buildSocket ++ t!":/run/host/build.sock") ∨
-      opt.value = some (Runtime.path host.id .reapiSocket ++ t!":/run/host/reapi.sock") := by
+      opt.value = some (Runtime.path host.id .reapiSocket ++ t!":/run/host/reapi.sock") ∨
+      (spec.kvm = true ∧ opt.value = some t!"/dev/kvm") := by
     intro opt hmem hkey
     simp only [options, hardening, placement, List.mem_append, List.mem_cons,
       List.not_mem_nil, List.mem_map, or_false] at hmem
     rcases hmem with ((h1 | h2) | h3)
     · rcases h1 with h | h | h | h | h | h | h | h | h <;> subst h <;> simp at hkey
-    · rcases h2 with ((((h | h) | h) | h) | h)
+    · rcases h2 with (((((h | h) | h) | h) | h) | h)
       · rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h
         all_goals subst h
         all_goals try simp at hkey
@@ -358,8 +371,11 @@ theorem argv_no_host_nix_daemon (host : Host) (spec : Spec)
         · simp at h
           rcases h with rfl | rfl
           · right; right; left; rfl
-          · right; right; right; rfl
+          · right; right; right; left; rfl
         · simp at h
+      · cases hkvm : spec.kvm
+        · simp [hkvm] at h
+        · simp [hkvm] at h; subst h; right; right; right; right; exact ⟨rfl, rfl⟩
       · rcases h with ⟨_, _, rfl⟩
         simp at hkey
     · subst h3; simp at hkey
