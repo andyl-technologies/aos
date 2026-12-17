@@ -10,7 +10,9 @@ use crucible_campaign::{
     AttemptResourceLimits, AttemptRetentionPolicyDisposition, AttemptStartMode, ExactCheckpointId,
     ExecutionId, ExecutionRetentionIntent,
 };
-use crucible_engine::ContentHash;
+use crucible_engine::{
+    ContentHash, KernelConsoleCrashDetectorConfig, VirtualTimeHangDetectorConfig,
+};
 
 use crate::executor_supervisor::ExecutionCheckpointHandoff;
 use crate::guest_selectable::{
@@ -56,6 +58,8 @@ pub struct AttemptExecutionContext {
     origin: AttemptExecutionOrigin,
     guest_selectable_diagnostics: GuestSelectableBoundaryDiagnosticRecorder,
     selected_checkpoint: Mutex<Option<crate::executor_supervisor::SelectedExactCheckpointRoot>>,
+    console_crash_detector: KernelConsoleCrashDetectorConfig,
+    hang_detector: VirtualTimeHangDetectorConfig,
 }
 
 impl Clone for AttemptExecutionContext {
@@ -77,6 +81,8 @@ impl Clone for AttemptExecutionContext {
             origin: self.origin,
             guest_selectable_diagnostics: self.guest_selectable_diagnostics.clone(),
             selected_checkpoint: Mutex::new(None),
+            console_crash_detector: self.console_crash_detector.clone(),
+            hang_detector: self.hang_detector,
         }
     }
 }
@@ -142,7 +148,37 @@ impl AttemptExecutionContext {
             origin: AttemptExecutionOrigin::Initial,
             guest_selectable_diagnostics: GuestSelectableBoundaryDiagnosticRecorder::default(),
             selected_checkpoint: Mutex::new(None),
+            console_crash_detector: KernelConsoleCrashDetectorConfig::default(),
+            hang_detector: VirtualTimeHangDetectorConfig::default(),
         }
+    }
+
+    /// Configures host-side console crash detection evaluated at completed
+    /// scheduler quantum boundaries.
+    #[must_use]
+    pub fn with_console_crash_detector(mut self, config: KernelConsoleCrashDetectorConfig) -> Self {
+        self.console_crash_detector = config;
+        self
+    }
+
+    /// Returns the active host-side console crash detector configuration.
+    #[must_use]
+    pub const fn console_crash_detector(&self) -> &KernelConsoleCrashDetectorConfig {
+        &self.console_crash_detector
+    }
+
+    /// Configures deterministic virtual-time hang and tight-spin livelock
+    /// detection evaluated at completed scheduler quantum boundaries.
+    #[must_use]
+    pub const fn with_hang_detector(mut self, config: VirtualTimeHangDetectorConfig) -> Self {
+        self.hang_detector = config;
+        self
+    }
+
+    /// Returns the active virtual-time hang and livelock detector configuration.
+    #[must_use]
+    pub const fn hang_detector(&self) -> VirtualTimeHangDetectorConfig {
+        self.hang_detector
     }
 
     pub(crate) fn install_selected_checkpoint(

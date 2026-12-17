@@ -463,6 +463,13 @@ pub(super) fn recompute_triage_evidence_signature(
                 timeout,
             )
         }
+        crucible_model::FailureClusterReportFailure::GuestCrash(crash) => {
+            crucible_model::FailureSignature::from_recorded_guest_crash(
+                &item.finding,
+                &item.recorded_event_log,
+                crash,
+            )
+        }
     }
     .map_err(|_| CliError::Triage("triage signature recomputation failed".to_string()))
 }
@@ -489,6 +496,16 @@ pub(crate) fn triage_evidence_for_finding(
                 reason: "timeout candidates require live budget replay and are not minimized",
             },
         ),
+        crucible_model::FailureClusterReportFailure::GuestCrash(crash) => {
+            let mut crash = crash.clone();
+            crash.reproduction_artifact = finding.artifact.id();
+            triage_guest_crash_evidence(
+                finding,
+                crash,
+                template.recorded_event_log.coverage_fingerprint(),
+                template.recorded_event_frames.clone(),
+            )
+        }
     }
 }
 
@@ -616,6 +633,35 @@ pub(crate) fn triage_timeout_evidence(
         causal_entries: entries,
         recorded_event_log,
         failure: crucible_model::FailureClusterReportFailure::timeout(timeout),
+        discovery_signature,
+        recorded_event_frames,
+    })
+}
+
+pub(crate) fn triage_guest_crash_evidence(
+    finding: crucible_engine::FindingReproductionArtifact,
+    crash: crucible_engine::FailureGuestCrashRecord,
+    coverage_fingerprint: crucible_engine::ContentHash,
+    recorded_event_frames: Vec<Vec<u8>>,
+) -> Result<TriageFindingEvidence, crucible_model::EngineError> {
+    let entries = triage_causal_entries_from_frames(&recorded_event_frames)?;
+    let recorded_event_log =
+        crucible_model::FailureRecordedEventLog::from_causal_entries_coverage_and_frames(
+            &finding,
+            &entries,
+            coverage_fingerprint,
+            &recorded_event_frames,
+        )?;
+    let discovery_signature = crucible_model::FailureSignature::from_recorded_guest_crash(
+        &finding,
+        &recorded_event_log,
+        &crash,
+    )?;
+    Ok(TriageFindingEvidence {
+        finding,
+        causal_entries: entries,
+        recorded_event_log,
+        failure: crucible_model::FailureClusterReportFailure::guest_crash(crash),
         discovery_signature,
         recorded_event_frames,
     })

@@ -15,10 +15,10 @@ use crucible_campaign::{
     CampaignRepositoryError, CampaignSeed, CampaignSnapshotId, CandidateGeneratorAlgorithm,
     CandidateGeneratorSpec, CandidateSource, ExplorerPolicy, FairnessPolicy,
     GUIDANCE_SIGNAL_ASSERTION_PROXIMITY, GUIDANCE_SIGNAL_FINDING_DIVERGENCE,
-    GUIDANCE_SIGNAL_FINDING_PROPERTY_VIOLATION, GUIDANCE_SIGNAL_FINDING_TIMEOUT, GuidanceWeight,
-    Observation, ObservationId, PlannerClient, PlannerRequest, PlannerResponse, PlannerService,
-    PlanningBudget, PropertyVerdict, PuctPolicy, RetentionPolicy, StopCondition,
-    SubmitCampaignBranchResponse,
+    GUIDANCE_SIGNAL_FINDING_GUEST_CRASH, GUIDANCE_SIGNAL_FINDING_PROPERTY_VIOLATION,
+    GUIDANCE_SIGNAL_FINDING_TIMEOUT, GuidanceWeight, Observation, ObservationId, PlannerClient,
+    PlannerRequest, PlannerResponse, PlannerService, PlanningBudget, PropertyVerdict, PuctPolicy,
+    RetentionPolicy, StopCondition, SubmitCampaignBranchResponse,
 };
 use crucible_engine::Seed;
 
@@ -327,6 +327,7 @@ where
     let mut guidance = BTreeMap::new();
     for (signal, weight_micros) in [
         (GUIDANCE_SIGNAL_FINDING_PROPERTY_VIOLATION, 5_000_000),
+        (GUIDANCE_SIGNAL_FINDING_GUEST_CRASH, 5_000_000),
         (GUIDANCE_SIGNAL_FINDING_DIVERGENCE, 4_000_000),
         (GUIDANCE_SIGNAL_FINDING_TIMEOUT, 2_000_000),
         (GUIDANCE_SIGNAL_ASSERTION_PROXIMITY, 1_000_000),
@@ -786,6 +787,12 @@ mod tests {
             policy
                 .guidance()
                 .get(GUIDANCE_SIGNAL_FINDING_PROPERTY_VIOLATION)
+                .is_some_and(|w| w.weight_micros() > 0)
+        );
+        assert!(
+            policy
+                .guidance()
+                .get(GUIDANCE_SIGNAL_FINDING_GUEST_CRASH)
                 .is_some_and(|w| w.weight_micros() > 0)
         );
         assert!(

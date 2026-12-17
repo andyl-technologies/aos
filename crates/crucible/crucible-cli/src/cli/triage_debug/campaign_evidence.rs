@@ -866,6 +866,9 @@ pub(super) fn validate_campaign_native_signature_binding(
         ) | (
             crucible_campaign::FindingKind::Timeout,
             crucible_engine::FailureKind::Timeout
+        ) | (
+            crucible_campaign::FindingKind::GuestCrash,
+            crucible_engine::FailureKind::GuestCrash
         )
     );
     let native_property = native

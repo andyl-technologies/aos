@@ -172,6 +172,20 @@ pub(in crate::model) fn failure_report_anchor_index(
             validate_divergence_point(event_log, &divergence.to_divergence_point())
         }
         FailureClusterReportFailure::Timeout(timeout) => validate_timeout_point(event_log, timeout),
+        FailureClusterReportFailure::GuestCrash(crash) => {
+            if crash.reproduction_artifact != event_log.artifact() {
+                return Err(EngineError::ReplayTargetMismatch {
+                    expected: event_log.artifact(),
+                    actual: crash.reproduction_artifact,
+                });
+            }
+            event_log.projection.entries().len().checked_sub(1).ok_or(
+                EngineError::UnifiedOperationEvidenceMismatch {
+                    operation: "failure-cluster-report",
+                    reason: "guest crash has no retained causal anchor",
+                },
+            )
+        }
     }
 }
 
@@ -203,6 +217,14 @@ pub(in crate::model) fn failure_signature_for_report_failure(
                 finding,
                 event_log,
                 timeout,
+                normalization,
+            )
+        }
+        FailureClusterReportFailure::GuestCrash(crash) => {
+            FailureSignature::from_recorded_guest_crash_with_normalization(
+                finding,
+                event_log,
+                crash,
                 normalization,
             )
         }
@@ -452,6 +474,37 @@ pub(in crate::model) fn push_failure_report_failure_lines(
             lines.push(format!(
                 "{prefix}.reproduction_artifact={}",
                 content_hash_hex(timeout.reproduction_artifact)
+            ));
+        }
+        FailureClusterReportFailure::GuestCrash(crash) => {
+            lines.push(format!("{prefix}.kind=guest-crash"));
+            lines.push(format!(
+                "{prefix}.crash_class_len={}",
+                crash.crash_class.len()
+            ));
+            lines.push(format!("{prefix}.crash_class={}", crash.crash_class));
+            lines.push(format!(
+                "{prefix}.observed_quanta={}",
+                crash.observed_quanta
+            ));
+            lines.push(format!(
+                "{prefix}.at_virtual_time={}",
+                crash.at_virtual_time.ticks
+            ));
+            lines.push(
+                crash
+                    .at_icount
+                    .map(|icount| format!("{prefix}.at_icount={}", icount.retired))
+                    .unwrap_or_else(|| format!("{prefix}.at_icount=none")),
+            );
+            match &crash.node {
+                Some(node) => lines.push(node_ref_material(&format!("{prefix}.node"), node)),
+                None => lines.push(format!("{prefix}.node=none")),
+            }
+            lines.push(format!("{prefix}.event_kind={}", crash.event_kind));
+            lines.push(format!(
+                "{prefix}.reproduction_artifact={}",
+                content_hash_hex(crash.reproduction_artifact)
             ));
         }
     }

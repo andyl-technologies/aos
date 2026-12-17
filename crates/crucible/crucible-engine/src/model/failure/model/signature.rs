@@ -434,6 +434,71 @@ impl FailureTimeoutRecord {
     }
 }
 
+/// Engine-owned guest crash or deterministic hang/livelock evidence consumed
+/// by failure-signature construction.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct FailureGuestCrashRecord {
+    /// Canonical crash or hang class (for example `kernel-panic` or `hang-idle-deadlock`).
+    pub crash_class: String,
+    /// Scheduler quanta observed at the crash or hang boundary.
+    pub observed_quanta: u64,
+    /// Deterministic virtual time observed at the crash or hang boundary.
+    pub at_virtual_time: VirtualTime,
+    /// Retired instruction count at the boundary, when node-local evidence exists.
+    pub at_icount: Option<Icount>,
+    /// Node attributed to the crash or hang, when node-local evidence exists.
+    pub node: Option<NodeId>,
+    /// Stable event kind carrying the crash class for signature keying.
+    pub event_kind: String,
+    /// Content-addressed reproduction artifact for this run.
+    pub reproduction_artifact: ContentHash,
+}
+
+impl FailureGuestCrashRecord {
+    /// Builds guest-crash evidence for a deterministic crash, panic, or hang boundary.
+    #[must_use]
+    pub fn new(
+        crash_class: impl Into<String>,
+        observed_quanta: u64,
+        at_virtual_time: VirtualTime,
+        at_icount: Option<Icount>,
+        node: Option<NodeId>,
+        reproduction_artifact: ContentHash,
+    ) -> Self {
+        let crash_class = crash_class.into();
+        let event_kind = format!("guest-crash:{crash_class}");
+        Self {
+            crash_class,
+            observed_quanta,
+            at_virtual_time,
+            at_icount,
+            node,
+            event_kind,
+            reproduction_artifact,
+        }
+    }
+
+    /// Returns the first attributable point recorded for this guest crash.
+    #[must_use]
+    pub fn first_failing_point(&self) -> FailureFirstFailingPoint {
+        self.first_failing_point_with(&FailureSymmetryCanonicalizer::identity(
+            ContentHash::default(),
+        ))
+    }
+
+    /// Returns the first attributable point under a symmetry relabeling.
+    #[must_use]
+    pub fn first_failing_point_with(
+        &self,
+        canonicalizer: &FailureSymmetryCanonicalizer,
+    ) -> FailureFirstFailingPoint {
+        FailureFirstFailingPoint {
+            event_kind: self.event_kind.clone(),
+            faulting_node: canonicalizer.canonical_node_option(&self.node),
+        }
+    }
+}
+
 /// Canonical domain separator for [`LeanWorkloadViolation`] evidence digests.
 const LEAN_WORKLOAD_VIOLATION_DOMAIN: &str = "crucible.lean-workload-violation.v1";
 
@@ -774,6 +839,75 @@ impl FailureSignature {
             causal_slice_hash: Some(causal_cone.content_hash()),
             causal_cone: Some(causal_cone),
             at_icount_report_only: timeout.at_icount,
+        })
+    }
+
+    /// Builds a guest-crash signature from recorded crash, panic, or hang evidence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::ReplayTargetMismatch`] when the finding, event
+    /// log, or crash record names a different reproduction artifact.
+    pub fn from_recorded_guest_crash(
+        finding: &FindingReproductionArtifact,
+        event_log: &FailureRecordedEventLog,
+        crash: &FailureGuestCrashRecord,
+    ) -> Result<Self, EngineError> {
+        Self::from_recorded_guest_crash_with_normalization(
+            finding,
+            event_log,
+            crash,
+            &FailureSignatureNormalization::identity(),
+        )
+    }
+
+    /// Builds a guest-crash signature with explicit symmetry normalization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::ReplayTargetMismatch`] when the finding, event
+    /// log, or crash record names a different reproduction artifact.
+    pub fn from_recorded_guest_crash_with_normalization(
+        finding: &FindingReproductionArtifact,
+        event_log: &FailureRecordedEventLog,
+        crash: &FailureGuestCrashRecord,
+        normalization: &FailureSignatureNormalization,
+    ) -> Result<Self, EngineError> {
+        validate_finding_static_identity(finding)?;
+        validate_recorded_event_log_for_finding(finding, event_log)?;
+        if crash.reproduction_artifact != finding.artifact.id() {
+            return Err(EngineError::ReplayTargetMismatch {
+                expected: finding.artifact.id(),
+                actual: crash.reproduction_artifact,
+            });
+        }
+        let canonicalizer = event_log.symmetry_canonicalizer(normalization);
+        let canonical_node = canonicalizer.canonical_node_option(&crash.node);
+        let mut cone_material = match event_log.projection.entries().len().checked_sub(1) {
+            Some(last_index) => {
+                failure_causal_cone_through_index(event_log, last_index, &canonicalizer)
+                    .canonical_material()
+                    .to_owned()
+            }
+            None => String::from("causal_cone_events=0"),
+        };
+        cone_material.push_str(&format!(
+            "\nguest_crash=class:{:?};node:{:?};quanta:{};at:{}",
+            crash.crash_class,
+            canonical_node.as_ref().map(|node| node.name.as_str()),
+            crash.observed_quanta,
+            crash.at_virtual_time.ticks,
+        ));
+        let causal_cone = FailureCausalCone::from_canonical_material(cone_material);
+        Ok(Self {
+            failure_kind: FailureKind::GuestCrash,
+            property: None,
+            first_failing_point: crash.first_failing_point_with(&canonicalizer),
+            coverage_class: event_log.coverage_class(),
+            evidence_binding: event_log.evidence_binding(),
+            causal_slice_hash: Some(causal_cone.content_hash()),
+            causal_cone: Some(causal_cone),
+            at_icount_report_only: crash.at_icount,
         })
     }
 

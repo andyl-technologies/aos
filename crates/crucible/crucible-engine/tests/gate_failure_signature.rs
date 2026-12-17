@@ -764,6 +764,88 @@ fn timeout_signature_keys_stable_budget_domain_not_numeric_counters() -> Result<
 }
 
 #[test]
+fn guest_crash_signature_supports_all_policy_levels_and_triage_replay_codec()
+-> Result<(), Box<dyn Error>> {
+    let scenario = scenario_form()?;
+    let finding = finding_artifact(
+        &scenario,
+        Schedule::empty(),
+        FindingDiscoveryPath::StateSpaceSearch,
+        finding_hash("guest-crash-finding"),
+    )?;
+    let at = VirtualTime { ticks: 88 };
+    let entries = vec![SchedulerEventLogEntry::execution_budget_exhausted(
+        0,
+        at,
+        "execution-quanta",
+    )];
+    let recorded_log = FailureRecordedEventLog::from_causal_entries_and_coverage(
+        &finding,
+        &entries,
+        finding_hash("guest-crash-coverage"),
+    )?;
+    let panic_record = crucible_engine::FailureGuestCrashRecord::new(
+        "kernel-panic",
+        12,
+        at,
+        Some(icount(42)),
+        Some(node("vm0")),
+        finding.artifact.id(),
+    );
+    let hang_record = crucible_engine::FailureGuestCrashRecord::new(
+        "hang-idle-deadlock",
+        12,
+        at,
+        Some(icount(42)),
+        Some(node("vm0")),
+        finding.artifact.id(),
+    );
+
+    let panic_sig =
+        FailureSignature::from_recorded_guest_crash(&finding, &recorded_log, &panic_record)?;
+    let hang_sig =
+        FailureSignature::from_recorded_guest_crash(&finding, &recorded_log, &hang_record)?;
+    assert_eq!(panic_sig.failure_kind, FailureKind::GuestCrash);
+    assert_eq!(hang_sig.failure_kind, FailureKind::GuestCrash);
+    assert!(panic_sig.property.is_none());
+    assert_eq!(
+        panic_sig.first_failing_point.event_kind,
+        "guest-crash:kernel-panic"
+    );
+
+    // Coarse groups by failure kind (`guest-crash`); Default/Fine/Exact separate crash classes.
+    assert_eq!(
+        panic_sig.signature_key(SignaturePolicy::coarse())?,
+        hang_sig.signature_key(SignaturePolicy::coarse())?,
+    );
+    for policy in [
+        SignaturePolicy::default_policy(),
+        SignaturePolicy::fine(),
+        SignaturePolicy::exact(),
+    ] {
+        assert_ne!(
+            panic_sig.signature_key(policy)?,
+            hang_sig.signature_key(policy)?,
+        );
+    }
+
+    // Round-trip through `FailureTriageReplayEvidence` compact binary codec.
+    let evidence = crucible_engine::FailureTriageReplayEvidence::new(
+        finding.clone(),
+        FailureClusterReportFailure::guest_crash(panic_record),
+        entries,
+        finding_hash("guest-crash-coverage"),
+        Vec::new(),
+    )?;
+    let encoded = evidence.to_compact_binary()?;
+    let decoded =
+        crucible_engine::FailureTriageReplayEvidence::from_compact_binary(finding, &encoded)?;
+    assert_eq!(decoded.signature().failure_kind, FailureKind::GuestCrash);
+    assert_eq!(decoded.signature(), &panic_sig);
+    Ok(())
+}
+
+#[test]
 fn timeout_signature_validates_boundary_and_normalizes_symmetric_nodes()
 -> Result<(), Box<dyn Error>> {
     let scenario = scenario_form()?;

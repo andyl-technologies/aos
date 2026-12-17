@@ -9,7 +9,7 @@
 use super::*;
 
 const MAX_PLANNER_CANDIDATE_GUIDANCE_BYTES: usize = 64 * 1024;
-const MAX_PLANNER_CANDIDATE_FINDING_KINDS: usize = 3;
+const MAX_PLANNER_CANDIDATE_FINDING_KINDS: usize = 4;
 const PLANNER_CANDIDATE_GUIDANCE_SCHEMA_VERSION: u32 = 2;
 
 /// Maximum unique canonical choice-domain bytes resolved for one guidance batch.

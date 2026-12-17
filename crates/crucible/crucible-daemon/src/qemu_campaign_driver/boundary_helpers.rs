@@ -538,6 +538,45 @@ pub(super) fn retain_modeled_timeout(
     )))
 }
 
+pub(super) fn retain_modeled_guest_crash(
+    pending: &QemuFreshPendingObservation,
+) -> Option<FailureGuestCrashRecord> {
+    let ModeledStop::GuestCrash(crash_class) = &pending.stop else {
+        return None;
+    };
+    let anchor = pending
+        .event_log
+        .iter()
+        .rev()
+        .find(|entry| {
+            matches!(
+                entry.payload(),
+                SchedulerEventLogPayload::Observable(ObservableEventPayload::ConsoleOutput { .. })
+            )
+        })
+        .or_else(|| pending.event_log.last());
+    let at_virtual_time = anchor.map_or(pending.terminal_at, |entry| {
+        pending.terminal_at.max(entry.at())
+    });
+    let at_icount = anchor.and_then(|entry| {
+        entry
+            .time()
+            .stamp
+            .node
+            .as_ref()
+            .and_then(|_| entry.time().stamp.retired)
+    });
+    let node = anchor.and_then(|entry| entry.time().stamp.node.clone());
+    Some(FailureGuestCrashRecord::new(
+        crash_class.clone(),
+        pending.completed_quanta,
+        at_virtual_time,
+        at_icount,
+        node,
+        ContentHash::default(),
+    ))
+}
+
 pub(super) fn modeled_timeout_limit(
     pending: &QemuFreshPendingObservation,
 ) -> Option<(FailureTimeoutBudgetKind, u64)> {
@@ -588,6 +627,7 @@ pub(super) fn modeled_timeout_limit(
         ModeledStop::BoundedPrimaryTimeout { .. } => return None,
         ModeledStop::ObservationReached { .. }
         | ModeledStop::ModeledTimeout(_)
+        | ModeledStop::GuestCrash(_)
         | ModeledStop::TerminalPassed
         | ModeledStop::TerminalFailed(_) => return None,
     };
@@ -760,6 +800,9 @@ pub(super) fn stop_outcome(
         }
         ModeledStop::ModeledTimeout(name) => {
             Ok(assertion_failure.unwrap_or(StopOutcome::ModeledTimeout(name)))
+        }
+        ModeledStop::GuestCrash(class) => {
+            Ok(assertion_failure.unwrap_or(StopOutcome::GuestCrash(class)))
         }
         ModeledStop::TerminalPassed => {
             Ok(assertion_failure.unwrap_or(StopOutcome::TerminalSuccess))

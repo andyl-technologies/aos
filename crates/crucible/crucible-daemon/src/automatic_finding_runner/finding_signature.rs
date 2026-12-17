@@ -23,8 +23,8 @@ use crate::{CrucibleArtifactError, CrucibleAttemptExecution, encode_crucible_sce
 
 /// Selects the highest-priority authenticated failure represented by an observation.
 ///
-/// Property failures take precedence over a modeled timeout reached
-/// at the same boundary.
+/// Property failures take precedence over guest crashes and hangs, which in
+/// turn take precedence over a modeled timeout reached at the same boundary.
 ///
 /// # Errors
 ///
@@ -35,6 +35,9 @@ pub(crate) fn automatic_finding_signature(
     candidate: &ObservationCandidate,
 ) -> Result<Option<FindingSignature>, CampaignCodecError> {
     if let Some(signature) = property_violation_signature(input, candidate)? {
+        return Ok(Some(signature));
+    }
+    if let Some(signature) = guest_crash_signature(input, candidate)? {
         return Ok(Some(signature));
     }
     let Some(timeout_kind) = observation_timeout_kind(candidate.observation().stop()) else {
@@ -53,6 +56,49 @@ pub(crate) fn automatic_finding_signature(
         BTreeSet::from([coverage]),
     )
     .map(Some)
+}
+
+fn guest_crash_signature(
+    input: &CrucibleAttemptExecution,
+    candidate: &ObservationCandidate,
+) -> Result<Option<FindingSignature>, CampaignCodecError> {
+    let StopOutcome::GuestCrash(crash_class) = candidate.observation().stop() else {
+        return Ok(None);
+    };
+    let fingerprint = guest_crash_fingerprint(input, crash_class)?;
+    let coverage = candidate.coverage().id()?.content_id();
+    FindingSignature::new(
+        FindingKind::GuestCrash,
+        fingerprint,
+        None,
+        crash_class.clone(),
+        Some(FindingTarget::Configuration(candidate.child().id()?)),
+        BTreeSet::from([coverage]),
+    )
+    .map(Some)
+}
+
+fn guest_crash_fingerprint(
+    input: &CrucibleAttemptExecution,
+    failure_class: &str,
+) -> Result<CampaignHash, CampaignCodecError> {
+    let failure_class_bytes = u64::try_from(failure_class.len())
+        .map_err(|_| CampaignCodecError::LimitExceeded {
+            limit: "automatic-finding-failure-class-bytes",
+        })?
+        .to_be_bytes();
+    let mut material = Vec::with_capacity(
+        input.lineage().scenario().as_hash().as_bytes().len()
+            + failure_class_bytes.len()
+            + failure_class.len(),
+    );
+    material.extend_from_slice(&input.lineage().scenario().as_hash().as_bytes());
+    material.extend_from_slice(&failure_class_bytes);
+    material.extend_from_slice(failure_class.as_bytes());
+    Ok(CampaignHash::derive(
+        "crucible.daemon.qemu-guest-crash-fingerprint.v1",
+        &material,
+    ))
 }
 
 fn observation_timeout_kind(stop: &StopOutcome) -> Option<FailureTimeoutBudgetKind> {
@@ -197,6 +243,7 @@ pub(super) fn replay_finding_signature(
             FindingKind::PropertyViolation => return None,
             FindingKind::Divergence => FailureKind::Divergence,
             FindingKind::Timeout => FailureKind::Timeout,
+            FindingKind::GuestCrash => FailureKind::GuestCrash,
         };
         (triage.signature().failure_kind == expected_native_kind).then_some(triage.failure())
     });
@@ -242,6 +289,11 @@ fn replay_finding_signature_for_failure(
             if timeout_failure_class(timeout.budget_kind) == target_signature.failure_class() =>
         {
             timeout_fingerprint(input, target_signature.failure_class())?
+        }
+        (FindingKind::GuestCrash, FailureClusterReportFailure::GuestCrash(crash))
+            if crash.crash_class == target_signature.failure_class() =>
+        {
+            guest_crash_fingerprint(input, target_signature.failure_class())?
         }
         _ => return Ok(None),
     };
@@ -313,6 +365,9 @@ pub(crate) fn bind_qemu_triage_evidence(
         FailureClusterReportFailure::Timeout(record) => {
             record.reproduction_artifact = finding.artifact.id();
         }
+        FailureClusterReportFailure::GuestCrash(record) => {
+            record.reproduction_artifact = finding.artifact.id();
+        }
         FailureClusterReportFailure::Divergence(_) => {}
     }
 
@@ -367,7 +422,8 @@ fn failure_matches_finding(
             property.is_some_and(|property| record.violation.assertion.name == property)
         }
         (FindingKind::Divergence, FailureClusterReportFailure::Divergence(_))
-        | (FindingKind::Timeout, FailureClusterReportFailure::Timeout(_)) => true,
+        | (FindingKind::Timeout, FailureClusterReportFailure::Timeout(_))
+        | (FindingKind::GuestCrash, FailureClusterReportFailure::GuestCrash(_)) => true,
         _ => false,
     }
 }

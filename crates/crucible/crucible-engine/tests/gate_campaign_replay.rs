@@ -433,6 +433,7 @@ fn validate_campaign_signature_binding(
         NativeFailureKind::PropertyViolation => FindingKind::PropertyViolation,
         NativeFailureKind::Divergence => FindingKind::Divergence,
         NativeFailureKind::Timeout => FindingKind::Timeout,
+        NativeFailureKind::GuestCrash => FindingKind::GuestCrash,
     };
     let expected_property = native
         .signature()

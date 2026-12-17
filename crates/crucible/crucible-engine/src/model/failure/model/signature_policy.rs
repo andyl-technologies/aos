@@ -11,6 +11,8 @@ pub enum FailureKind {
     Divergence,
     /// The recorded run exhausted a deterministic execution budget.
     Timeout,
+    /// The recorded run encountered a deterministic guest crash, kernel panic, or hang/livelock.
+    GuestCrash,
 }
 
 /// Closed execution-budget domains that can produce a timeout finding.

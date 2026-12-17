@@ -494,6 +494,13 @@ enum FailureSourceWire {
         at_icount: Option<Icount>,
         node: Option<NodeId>,
     },
+    GuestCrash {
+        crash_class: String,
+        observed_quanta: u64,
+        at_virtual_time: VirtualTime,
+        at_icount: Option<Icount>,
+        node: Option<NodeId>,
+    },
 }
 
 impl FailureSourceWire {
@@ -531,6 +538,13 @@ impl FailureSourceWire {
                 at_virtual_time: timeout.at_virtual_time,
                 at_icount: timeout.at_icount,
                 node: timeout.node.clone(),
+            },
+            FailureClusterReportFailure::GuestCrash(crash) => Self::GuestCrash {
+                crash_class: crash.crash_class.clone(),
+                observed_quanta: crash.observed_quanta,
+                at_virtual_time: crash.at_virtual_time,
+                at_icount: crash.at_icount,
+                node: crash.node.clone(),
             },
         };
         Ok(value)
@@ -598,6 +612,20 @@ impl FailureSourceWire {
             } => FailureClusterReportFailure::timeout(FailureTimeoutRecord::new(
                 budget_kind.into(),
                 configured_limit,
+                observed_quanta,
+                at_virtual_time,
+                at_icount,
+                node,
+                reproduction_artifact,
+            )),
+            Self::GuestCrash {
+                crash_class,
+                observed_quanta,
+                at_virtual_time,
+                at_icount,
+                node,
+            } => FailureClusterReportFailure::guest_crash(FailureGuestCrashRecord::new(
+                crash_class,
                 observed_quanta,
                 at_virtual_time,
                 at_icount,
@@ -767,6 +795,13 @@ fn validate_failure_bounds(failure: &FailureClusterReportFailure) -> Result<(), 
         }
         FailureClusterReportFailure::Timeout(timeout) => {
             if let Some(node) = &timeout.node {
+                add_failure_source_bytes(&mut source_bytes, &node.name)?;
+            }
+        }
+        FailureClusterReportFailure::GuestCrash(crash) => {
+            add_failure_source_bytes(&mut source_bytes, &crash.crash_class)?;
+            add_failure_source_bytes(&mut source_bytes, &crash.event_kind)?;
+            if let Some(node) = &crash.node {
                 add_failure_source_bytes(&mut source_bytes, &node.name)?;
             }
         }
@@ -1012,6 +1047,15 @@ fn recompute_failure_signature(
                 });
             }
             FailureSignature::from_recorded_timeout(finding, recorded_event_log, timeout)
+        }
+        FailureClusterReportFailure::GuestCrash(crash) => {
+            if crash.reproduction_artifact != artifact {
+                return Err(EngineError::UnifiedOperationEvidenceMismatch {
+                    operation: "failure-triage-replay-evidence",
+                    reason: "guest crash failure names another reproduction",
+                });
+            }
+            FailureSignature::from_recorded_guest_crash(finding, recorded_event_log, crash)
         }
     }
 }

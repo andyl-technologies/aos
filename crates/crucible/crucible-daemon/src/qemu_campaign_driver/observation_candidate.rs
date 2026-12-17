@@ -10,6 +10,7 @@ pub(super) fn project_boundary(
 ) -> Result<QemuBoundaryProjection, QemuFreshModeledDriverError> {
     validate_live_network_preselection(&pending)?;
     let timeout = retain_modeled_timeout(&mut pending)?;
+    let guest_crash = retain_modeled_guest_crash(&pending);
     if project_stop {
         record_assertion_seal_input(&pending);
     }
@@ -64,6 +65,9 @@ pub(super) fn project_boundary(
         failures.push(FailureClusterReportFailure::property(
             FailurePropertyViolationRecord::new(evaluation.violation().clone()),
         ));
+    }
+    if let Some(guest_crash) = guest_crash {
+        failures.push(FailureClusterReportFailure::guest_crash(guest_crash));
     }
     if let Some(timeout) = timeout {
         failures.push(FailureClusterReportFailure::timeout(timeout));

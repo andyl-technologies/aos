@@ -442,7 +442,7 @@ fn capture_qemu_finding_replay_material(
     let run_ceiling_ticks = Some(shared_context.recipe().run_ceiling_ticks);
     let mut sides = Vec::with_capacity(2);
     match finding_kind {
-        FindingKind::PropertyViolation | FindingKind::Timeout => {
+        FindingKind::PropertyViolation | FindingKind::Timeout | FindingKind::GuestCrash => {
             let terminal = if finding_kind == FindingKind::Timeout {
                 crate::FindingProductionReplayTerminalOutcome::Timeout
             } else {
