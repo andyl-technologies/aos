@@ -5,6 +5,7 @@
   "aos-linux-project-quota"
   "crucible-store-s3"
   "crucible-determinism"
+  "crucible-symbolize"
   "crucible-qemu-shmem"
   "crucible-qemu-protocol"
   "crucible-ram"

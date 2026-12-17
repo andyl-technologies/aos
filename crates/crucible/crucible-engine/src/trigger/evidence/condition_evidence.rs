@@ -15,6 +15,8 @@ pub(in crate::trigger) fn condition_violation_evidence(
     condition: &Condition,
     actual: bool,
     white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+    code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
+    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
 ) -> HostAssertionViolationEvidence {
     condition_violation_evidence_at(
         prefix,
@@ -22,6 +24,8 @@ pub(in crate::trigger) fn condition_violation_evidence(
         condition,
         actual,
         white_box_policies,
+        code_points,
+        mem_places,
     )
 }
 
@@ -31,20 +35,29 @@ pub(in crate::trigger) fn condition_violation_evidence_at(
     condition: &Condition,
     actual: bool,
     white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+    code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
+    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
 ) -> HostAssertionViolationEvidence {
     let scoped_prefix = condition_prefix_for_evidence_at(prefix, point);
-    condition_observed_evidence(&scoped_prefix, condition, actual, white_box_policies)
-        .unwrap_or_else(|| {
-            evaluation_point_evidence(
-                point,
-                format!(
-                    "predicate {} at virtual_time={} entries={}",
-                    bool_observed_label(actual),
-                    point.at().ticks,
-                    scoped_prefix.scheduler_entries.len()
-                ),
-            )
-        })
+    condition_observed_evidence(
+        &scoped_prefix,
+        condition,
+        actual,
+        white_box_policies,
+        code_points,
+        mem_places,
+    )
+    .unwrap_or_else(|| {
+        evaluation_point_evidence(
+            point,
+            format!(
+                "predicate {} at virtual_time={} entries={}",
+                bool_observed_label(actual),
+                point.at().ticks,
+                scoped_prefix.scheduler_entries.len()
+            ),
+        )
+    })
 }
 
 pub(in crate::trigger) fn condition_prefix_for_evidence_at(
@@ -71,29 +84,68 @@ pub(in crate::trigger) fn condition_observed_evidence(
     condition: &Condition,
     actual: bool,
     white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+    code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
+    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
 ) -> Option<HostAssertionViolationEvidence> {
     match condition {
         Condition::Not { predicate } => {
-            let mut evidence =
-                condition_observed_evidence(prefix, predicate, !actual, white_box_policies)?;
+            let mut evidence = condition_observed_evidence(
+                prefix,
+                predicate,
+                !actual,
+                white_box_policies,
+                code_points,
+                mem_places,
+            )?;
             evidence.observed = format!("not predicate was {actual}; inner {}", evidence.observed);
             Some(evidence)
         }
         Condition::AllOf { predicates } => {
             let predicate = predicates.iter().find(|predicate| {
-                logged_condition_truth(prefix, predicate, white_box_policies) == actual
+                logged_condition_truth(
+                    prefix,
+                    predicate,
+                    white_box_policies,
+                    code_points,
+                    mem_places,
+                ) == actual
             })?;
-            condition_observed_evidence(prefix, predicate, actual, white_box_policies)
+            condition_observed_evidence(
+                prefix,
+                predicate,
+                actual,
+                white_box_policies,
+                code_points,
+                mem_places,
+            )
         }
         Condition::AnyOf { predicates } => {
             let predicate = predicates.iter().find(|predicate| {
-                logged_condition_truth(prefix, predicate, white_box_policies) == actual
+                logged_condition_truth(
+                    prefix,
+                    predicate,
+                    white_box_policies,
+                    code_points,
+                    mem_places,
+                ) == actual
             })?;
-            condition_observed_evidence(prefix, predicate, actual, white_box_policies)
+            condition_observed_evidence(
+                prefix,
+                predicate,
+                actual,
+                white_box_policies,
+                code_points,
+                mem_places,
+            )
         }
-        Condition::Once { predicate } => {
-            condition_observed_evidence(prefix, predicate, actual, white_box_policies)
-        }
+        Condition::Once { predicate } => condition_observed_evidence(
+            prefix,
+            predicate,
+            actual,
+            white_box_policies,
+            code_points,
+            mem_places,
+        ),
         Condition::NetworkMatch { link, predicate } if actual => prefix
             .observable_events_iter()
             .find(|event| {
@@ -135,7 +187,9 @@ pub(in crate::trigger) fn condition_observed_evidence(
                 CodePoint::GuestAddress { address } => {
                     Some(ResolvedCodePoint::guest_address(*address))
                 }
-                CodePoint::Symbol { .. } => None,
+                CodePoint::Symbol { .. } => {
+                    code_points.get(&(node.clone(), point.clone())).copied()
+                }
             }?;
             prefix
                 .observable_events_iter()
@@ -160,7 +214,7 @@ pub(in crate::trigger) fn condition_observed_evidence(
             cmp,
             value,
         } if actual => {
-            let resolved = resolved_mem_place_for_evidence(place)?;
+            let resolved = resolved_mem_place_for_evidence(node, place, mem_places)?;
             prefix
                 .observable_events_iter()
                 .find(|event| {
@@ -294,9 +348,13 @@ pub(in crate::trigger) fn logged_condition_truth(
     prefix: &ConditionEventLogPrefix,
     condition: &Condition,
     white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+    code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
+    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
 ) -> bool {
     let mut evaluation = ConditionEvaluation::from_log_prefix_ref(prefix, false_condition_leaf)
-        .with_white_box_policies(white_box_policies.clone());
+        .with_white_box_policies(white_box_policies.clone())
+        .with_resolved_code_points(code_points.iter().map(|(k, v)| (k.clone(), *v)))
+        .with_resolved_mem_places(mem_places.iter().map(|(k, v)| (k.clone(), v.clone())));
     evaluation.evaluate_condition(condition)
 }
 
@@ -334,7 +392,9 @@ pub(in crate::trigger) fn guest_marker_event_matches_policies(
 }
 
 pub(in crate::trigger) fn resolved_mem_place_for_evidence(
+    node: &NodeId,
     place: &MemPlace,
+    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
 ) -> Option<ResolvedMemPlace> {
     match place {
         MemPlace::PhysicalAddress { address, width } => {
@@ -343,7 +403,9 @@ pub(in crate::trigger) fn resolved_mem_place_for_evidence(
         MemPlace::Register { name, width } => {
             Some(ResolvedMemPlace::register(name.clone(), width.bytes()))
         }
-        MemPlace::VirtualAddress { .. } | MemPlace::Symbol { .. } => None,
+        MemPlace::VirtualAddress { .. } | MemPlace::Symbol { .. } => {
+            mem_places.get(&(node.clone(), place.clone())).cloned()
+        }
     }
 }
 

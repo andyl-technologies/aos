@@ -28,6 +28,7 @@ ENGINE_DEPS = [
     "//crates/crucible/crucible-node-format:crucible_node_format",
     "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
     "//crates/crucible/crucible-store:crucible_store",
+    "//crates/crucible/crucible-symbolize:crucible_symbolize",
     "@aos_crates//:blake3",
     "@aos_crates//:ciborium",
     "@aos_crates//:regex",

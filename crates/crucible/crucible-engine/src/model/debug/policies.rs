@@ -210,18 +210,20 @@ impl DebugTargetResolverReport {
 /// Contract for source-level debug-info ownership.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DebugSymbolResolutionPolicy {
-    /// Whether Crucible provides an in-process symbol server.
+    /// Whether Crucible provides an in-process or networked symbol server.
     pub crucible_symbol_server: bool,
-    /// Whether Crucible parses DWARF or maps source locations itself.
+    /// Whether Crucible parses local operator-supplied DWARF or maps source locations itself.
     pub crucible_dwarf_resolution: bool,
     /// Whether source mapping is delegated to the operator's gdb-protocol client.
     pub operator_gdb_client_resolves_symbols: bool,
-    /// Whether debug info is supplied by the operator instead of the engine.
+    /// Whether debug info is supplied by the operator instead of fetched by the engine.
     pub operator_supplied_debug_info: bool,
+    /// Whether host-side debug-info parsing is strictly read-only and guest-execution-inert.
+    pub guest_execution_inert: bool,
 }
 
 impl DebugSymbolResolutionPolicy {
-    /// Builds the no-symbol-server policy.
+    /// Builds the default interactive-GDB no-symbol-server policy.
     #[must_use]
     pub const fn no_symbol_server() -> Self {
         Self {
@@ -229,16 +231,49 @@ impl DebugSymbolResolutionPolicy {
             crucible_dwarf_resolution: false,
             operator_gdb_client_resolves_symbols: true,
             operator_supplied_debug_info: true,
+            guest_execution_inert: true,
         }
     }
 
-    /// Returns whether Crucible stays out of source mapping.
+    /// Builds the explicit opt-in policy admitting local, read-only, host-side DWARF
+    /// resolution over operator-supplied debug artifacts with zero guest perturbation.
+    #[must_use]
+    pub const fn host_read_only_debuginfo() -> Self {
+        Self {
+            crucible_symbol_server: false,
+            crucible_dwarf_resolution: true,
+            operator_gdb_client_resolves_symbols: true,
+            operator_supplied_debug_info: true,
+            guest_execution_inert: true,
+        }
+    }
+
+    /// Returns whether Crucible stays completely out of source mapping (default GDB mode).
     #[must_use]
     pub const fn proves_no_crucible_symbol_server(&self) -> bool {
         !self.crucible_symbol_server
             && !self.crucible_dwarf_resolution
             && self.operator_gdb_client_resolves_symbols
             && self.operator_supplied_debug_info
+            && self.guest_execution_inert
+    }
+
+    /// Returns whether local read-only host DWARF resolution is explicitly configured
+    /// without any Crucible symbol server or guest execution perturbation.
+    #[must_use]
+    pub const fn proves_host_read_only_debuginfo(&self) -> bool {
+        !self.crucible_symbol_server
+            && self.crucible_dwarf_resolution
+            && self.operator_supplied_debug_info
+            && self.guest_execution_inert
+    }
+
+    /// Returns whether the policy satisfies the debug symbol-resolution boundary:
+    /// no Crucible symbol server, operator-supplied debug info, guest-execution-inert,
+    /// and either pure GDB delegation or explicit read-only host DWARF resolution.
+    #[must_use]
+    pub const fn satisfies_symbol_resolution_boundary(&self) -> bool {
+        self.proves_no_crucible_symbol_server() || self.proves_host_read_only_debuginfo()
     }
 }
 
@@ -452,6 +487,13 @@ impl DebugCliSurfaceContract {
         )
     }
 
+    /// Configures this surface contract to opt into local read-only host DWARF resolution.
+    #[must_use]
+    pub const fn with_host_read_only_debuginfo(mut self) -> Self {
+        self.symbol_resolution = DebugSymbolResolutionPolicy::host_read_only_debuginfo();
+        self
+    }
+
     /// Returns whether this surface satisfies its contract.
     #[must_use]
     pub fn satisfies_debug_surface_contract(&self) -> bool {
@@ -461,7 +503,9 @@ impl DebugCliSurfaceContract {
             && !self.cli_holds_debug_state
             && self.delegates_to_session_commands
             && self.delegates_to_debug_gateway
-            && self.symbol_resolution.proves_no_crucible_symbol_server()
+            && self
+                .symbol_resolution
+                .satisfies_symbol_resolution_boundary()
             && self.multi_vcpu.proves_multi_vcpu_coherence()
             && self.read_mutate_boundary.proves_read_mutate_boundary()
             && self.reverse_latency.proves_reverse_latency_policy()

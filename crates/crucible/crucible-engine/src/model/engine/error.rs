@@ -234,6 +234,24 @@ pub enum EngineError {
         /// Stable validation failure text from the regex compiler.
         reason: String,
     },
+    /// A scenario predicate referenced a symbol that could not be resolved against host debug info.
+    UnresolvedSymbol {
+        /// Node whose predicate referenced the symbol.
+        node: NodeId,
+        /// Unresolved symbol specification (`symbol`, `module!symbol`, `module!symbol+0xoff`).
+        spec: String,
+        /// Stable explanation of why symbol resolution failed.
+        reason: String,
+    },
+    /// A scenario predicate referenced a symbol that matched multiple definitions ambiguously.
+    AmbiguousSymbol {
+        /// Node whose predicate referenced the symbol.
+        node: NodeId,
+        /// Ambiguous symbol specification.
+        spec: String,
+        /// Candidate module/symbol matches that caused the ambiguity.
+        matches: Vec<String>,
+    },
     /// A scenario-builder node template reference names no concrete node.
     ScenarioBuilderUnknownNodeTemplate {
         /// The node that requested a copied template.
@@ -586,6 +604,25 @@ impl fmt::Display for EngineError {
             }
             Self::PropertyPredicateInvalidRegex { reason, .. } => {
                 write!(f, "property predicate regex is invalid: {reason}")
+            }
+            Self::UnresolvedSymbol { node, spec, reason } => {
+                write!(
+                    f,
+                    "unresolved scenario symbol `{spec}` on node `{}`: {reason}",
+                    node.name
+                )
+            }
+            Self::AmbiguousSymbol {
+                node,
+                spec,
+                matches,
+            } => {
+                write!(
+                    f,
+                    "ambiguous scenario symbol `{spec}` on node `{}` across matches: {}",
+                    node.name,
+                    matches.join(", ")
+                )
             }
             Self::ScenarioBuilderUnknownNodeTemplate { .. } => {
                 f.write_str("scenario builder node template is unknown")
