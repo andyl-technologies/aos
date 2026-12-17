@@ -409,6 +409,7 @@ async fn managed_blob_allocation_requires_direct_controls_unless_worker_proxy_is
             .serve_oci_write(
                 &registry,
                 &repository,
+                None,
                 "hub.example.test",
                 request,
                 Method::POST,

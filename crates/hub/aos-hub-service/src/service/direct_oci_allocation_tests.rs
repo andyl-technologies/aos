@@ -25,11 +25,22 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
+    fixture_with_mode(true, aos_hub_db::hybrid_upload::HybridUploadMode::Direct).await
+}
+
+async fn fixture_with_mode(
+    hybrid_delivery: bool,
+    mode: aos_hub_db::hybrid_upload::HybridUploadMode,
+) -> Fixture {
     let (service, db) = cache_upload_tests::delivery_test_service().await;
-    let service = service
-        .with_hybrid_delivery()
-        .with_deployment_id(Some("deployment-one".into()))
-        .unwrap();
+    let service = if hybrid_delivery {
+        service.with_hybrid_delivery()
+    } else {
+        service
+    }
+    .with_deployment_id(Some("deployment-one".into()))
+    .unwrap()
+    .with_hybrid_upload_mode(mode);
     let user = db
         .user_by_email("writer@example.test")
         .await
@@ -390,16 +401,172 @@ fn operation_query_is_singleton_canonical_and_covered_by_original_uri() {
 }
 
 fn initial_route(fixture: &Fixture, repository: &RepositoryName) -> crate::oci::ResolvedOciRoute {
+    initial_route_with_prefix(fixture, repository, None)
+}
+
+fn initial_route_with_prefix(
+    fixture: &Fixture,
+    repository: &RepositoryName,
+    prefix: Option<&str>,
+) -> crate::oci::ResolvedOciRoute {
     crate::oci::ResolvedOciRoute {
         registry_id: Some(fixture.registry.id),
         authority: "registry.example.test".into(),
         scheme: "https".into(),
         access_policy_kind: "hub_auth".into(),
-        repository_prefix: None,
+        repository_prefix: prefix.map(str::to_owned),
         request: crate::oci::OciRequest::BlobUploadCollection {
             repository: repository.clone(),
         },
     }
+}
+
+fn headers_for_grants(fixture: &Fixture, grants: Vec<OciRepositoryGrant>) -> HeaderMap {
+    let grant = OciTokenGrant {
+        subject: format!("token:{}", fixture.auth.token_id),
+        owner_kind: Some(fixture.auth.owner.kind.as_str().to_owned()),
+        owner_incarnation: fixture.auth.owner_incarnation.clone(),
+        authority: "registry.example.test".into(),
+        registry_stable_id: fixture.registry.stable_id.clone(),
+        grants,
+    };
+    let bearer = fixture.service.jwt_keys.mint_oci(&grant, 300).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap(),
+    );
+    headers
+}
+
+async fn seed_repository_blob(
+    fixture: &Fixture,
+    repository_name: &RepositoryName,
+    bytes: &[u8],
+) -> Sha256Digest {
+    let current = clock::now_unix_secs();
+    let digest = Sha256Digest::digest(bytes);
+    let repository = fixture
+        .service
+        .db
+        .ensure_oci_repository(fixture.registry.id, repository_name, current)
+        .await
+        .unwrap();
+    let placement = fixture
+        .service
+        .effective_surface_writer(SurfaceTarget::Registry(fixture.registry.id))
+        .await
+        .unwrap();
+    let revision = fixture
+        .service
+        .db
+        .placement_publication_write_revision(placement.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = format!("token:{}", fixture.auth.token_id);
+
+    let upload = fixture
+        .service
+        .db
+        .begin_oci_upload(&aos_hub_db::db::BeginOciUpload {
+            registry_id: fixture.registry.id,
+            repository_id: repository.id,
+            publication_id: None,
+            writer_id: owner.clone(),
+            token_id: owner.clone(),
+            idempotency_key: format!("seed-{}", uuid::Uuid::new_v4().simple()),
+            expected_digest: Some(digest),
+            expected_size: Some(bytes.len() as u64),
+            maximum_size: 1024 * 1024,
+            now: current,
+            expires_at: current + 600,
+        })
+        .await
+        .unwrap();
+    let mut hash = aos_hub_db::db::OciSha256State::initial();
+    hash.update(bytes).unwrap();
+    let upload = fixture
+        .service
+        .db
+        .append_oci_upload_chunk(&aos_hub_db::db::AppendOciUploadChunk {
+            upload_id: upload.id.clone(),
+            writer_id: owner.clone(),
+            token_id: owner.clone(),
+            expected_resource_version: upload.resource_version,
+            staging_placement_id: placement.id,
+            staging_placement_resource_version: placement.resource_version,
+            staging_binding_id: placement.binding_id,
+            staging_binding_write_revision: revision.revision,
+            chunk: aos_hub_db::db::OciUploadChunkRecord {
+                ordinal: 0,
+                byte_offset: 0,
+                byte_size: bytes.len() as u64,
+                digest,
+                staging_object_key: format!("oci/uploads/{}/chunk-0", upload.id),
+                created_at: current,
+            },
+            next_sha256: hash,
+            now: current,
+        })
+        .await
+        .unwrap();
+    let evidence = fixture
+        .service
+        .db
+        .record_oci_uploaded_object(
+            fixture.registry.id,
+            placement.id,
+            digest,
+            bytes.len() as u64,
+            "\"seeded-etag\"",
+            current,
+        )
+        .await
+        .unwrap();
+    fixture
+        .service
+        .db
+        .claim_oci_upload(&aos_hub_db::db::ClaimOciUpload {
+            upload_id: upload.id.clone(),
+            writer_id: owner.clone(),
+            token_id: owner.clone(),
+            expected_resource_version: upload.resource_version,
+            materialization_placement_id: placement.id,
+            materialization_placement_resource_version: placement.resource_version,
+            materialization_binding_id: placement.binding_id,
+            materialization_binding_write_revision: revision.revision,
+            digest,
+            now: current,
+            lease_expires_at: current + 60,
+        })
+        .await
+        .unwrap();
+    let claimed = fixture
+        .service
+        .db
+        .oci_upload(&upload.id, &owner, &owner, current)
+        .await
+        .unwrap()
+        .unwrap();
+    fixture
+        .service
+        .db
+        .complete_oci_upload(&aos_hub_db::db::CompleteOciUpload {
+            upload_id: upload.id,
+            writer_id: owner.clone(),
+            token_id: owner,
+            expected_resource_version: claimed.resource_version,
+            digest,
+            byte_size: bytes.len() as u64,
+            surface_object_id: evidence.surface_object_id,
+            placement_id: evidence.placement_id,
+            now: current,
+        })
+        .await
+        .unwrap();
+
+    digest
 }
 
 #[tokio::test]
@@ -604,6 +771,193 @@ async fn held_empty_outer_body_iam_revocation_prevents_first_catalog_and_allocat
             .get::<i64>(0)
             .unwrap();
         assert_eq!(count, 0, "{table}");
+    }
+}
+
+#[tokio::test]
+async fn hybrid_direct_blob_allocation_preserves_repository_prefix_in_location() {
+    let fixture =
+        fixture_with_mode(true, aos_hub_db::hybrid_upload::HybridUploadMode::Direct).await;
+    let name = RepositoryName::parse("fresh/image").unwrap();
+    let prefix = "allocation-handler/images";
+    let authorization = headers_for(&fixture, true, &name);
+    let original_query = query('9');
+
+    let response = fixture
+        .service
+        .clone()
+        .serve_oci(
+            initial_route_with_prefix(&fixture, &name, Some(prefix)),
+            axum::http::Method::POST,
+            authorization.clone(),
+            Some(&original_query),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let upload_id = response
+        .headers()
+        .get("docker-upload-uuid")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        location,
+        format!("/v2/{prefix}/fresh/image/blobs/uploads/{upload_id}")
+    );
+
+    let replay = fixture
+        .service
+        .clone()
+        .serve_oci(
+            initial_route_with_prefix(&fixture, &name, Some(prefix)),
+            axum::http::Method::POST,
+            authorization,
+            Some(&original_query),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(replay.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        replay
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        format!("/v2/{prefix}/fresh/image/blobs/uploads/{upload_id}")
+    );
+}
+
+#[tokio::test]
+async fn hybrid_worker_proxy_blob_allocation_preserves_repository_prefix_in_location() {
+    let fixture = fixture_with_mode(
+        true,
+        aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy,
+    )
+    .await;
+    let name = RepositoryName::parse("fresh/image").unwrap();
+    let prefix = "allocation-handler/images";
+    let authorization = headers_for(&fixture, true, &name);
+
+    let response = fixture
+        .service
+        .clone()
+        .serve_oci(
+            initial_route_with_prefix(&fixture, &name, Some(prefix)),
+            axum::http::Method::POST,
+            authorization,
+            None,
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let upload_id = response
+        .headers()
+        .get("docker-upload-uuid")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        location,
+        format!("/v2/{prefix}/fresh/image/blobs/uploads/{upload_id}")
+    );
+}
+
+#[tokio::test]
+async fn cross_repository_mount_localizes_from_and_prefixes_location() {
+    for hybrid in [true, false] {
+        let fixture = fixture_with_mode(
+            hybrid,
+            aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy,
+        )
+        .await;
+        let prefix = "allocation-handler/images";
+        let source = RepositoryName::parse("source/base").unwrap();
+        let destination = RepositoryName::parse("dest/image").unwrap();
+        let digest = seed_repository_blob(&fixture, &source, b"mounted-layer-bytes").await;
+        let authorization = headers_for_grants(
+            &fixture,
+            vec![
+                OciRepositoryGrant {
+                    repository: destination.clone(),
+                    actions: vec!["push".into()],
+                },
+                OciRepositoryGrant {
+                    repository: source.clone(),
+                    actions: vec!["pull".into()],
+                },
+            ],
+        );
+
+        // Unprefixed and cross-namespace `from=` values must fail closed even
+        // when the token holds a pull grant for the registry-local source name.
+        for bad_from in ["source/base", "other-org/images/source/base"] {
+            let query = format!("mount={digest}&from={bad_from}");
+            let denied = fixture
+                .service
+                .clone()
+                .serve_oci(
+                    initial_route_with_prefix(&fixture, &destination, Some(prefix)),
+                    axum::http::Method::POST,
+                    authorization.clone(),
+                    Some(&query),
+                    Body::empty(),
+                )
+                .await;
+            assert_eq!(
+                denied.status(),
+                StatusCode::UNAUTHORIZED,
+                "hybrid={hybrid}, from={bad_from}"
+            );
+        }
+
+        let valid_query = format!("mount={digest}&from={prefix}/source/base");
+        let mounted = fixture
+            .service
+            .clone()
+            .serve_oci(
+                initial_route_with_prefix(&fixture, &destination, Some(prefix)),
+                axum::http::Method::POST,
+                authorization,
+                Some(&valid_query),
+                Body::empty(),
+            )
+            .await;
+        assert_eq!(mounted.status(), StatusCode::CREATED, "hybrid={hybrid}");
+        assert_eq!(
+            mounted
+                .headers()
+                .get(header::LOCATION)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("/v2/{prefix}/dest/image/blobs/{digest}"),
+            "hybrid={hybrid}"
+        );
+        assert_eq!(
+            mounted
+                .headers()
+                .get(crate::oci::CONTENT_DIGEST_HEADER)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            digest.to_string(),
+            "hybrid={hybrid}"
+        );
     }
 }
 
