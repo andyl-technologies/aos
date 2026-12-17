@@ -26,23 +26,149 @@
 //! Secret/Var (opt):  TERRANE_S3_SESSION_TOKEN     (optional STS session token)
 //! ```
 
+use std::cell::RefCell;
+use std::sync::Once;
+
 use js_sys::{Array, Date, Function, Object, Promise, Reflect, Uint8Array};
 use terrane_authz::{KEY_SIZE, parse_selector_header_bytes};
 use terrane_catalog::{QuorumPolicy, Selector};
-use terrane_format::records::STORE_UUID_LEN;
+use terrane_format::records::{STORE_UUID_LEN, StoreRecord};
 use terrane_wire::edge::PRIVATE_CACHE_CONTROL;
 use terrane_wire::errors::Outcome;
 use terrane_wire::route::{ByteRange, Method, Route, cut_target};
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use worker::{Context, Env, Headers, Request, Response, Result as WorkerResult};
+use worker::{Context, Env, Headers, Request, Response, Result as WorkerResult, console_error};
 
 use crate::error::EdgeError;
-use crate::runtime::{EdgeBucketReader, EdgeHttpRequest, EdgeRuntime, EdgeRuntimeConfig};
+use crate::runtime::{
+    EdgeBucketReader, EdgeHttpRequest, EdgeRuntime, EdgeRuntimeConfig, format_http_date,
+};
 use crate::sigv4::SigV4Config;
 
 /// Maximum request body size read on `POST /v1/<domain>/presign` (`64 KiB`).
 const MAX_EDGE_REQUEST_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum single R2 metadata/index/shard object size buffered in the 128 MiB
+/// Worker isolate (`16 MiB`).
+const MAX_R2_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum paginated R2 `list()` pages consumed per `list_prefix` call.
+const MAX_R2_LIST_PAGES: usize = 64;
+
+/// Maximum cumulative keys accumulated per `list_prefix` call.
+const MAX_R2_LIST_KEYS: usize = 32_768;
+
+static PANIC_HOOK_INIT: Once = Once::new();
+
+fn install_panic_hook() {
+    PANIC_HOOK_INIT.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            console_error!("terrane-edge panic: {info}");
+        }));
+    });
+}
+
+struct CachedIsolateConfig {
+    fingerprint: String,
+    config: EdgeRuntimeConfig,
+    store_catalog_id: Option<Vec<u8>>,
+}
+
+thread_local! {
+    static ISOLATE_CONFIG_CACHE: RefCell<Option<CachedIsolateConfig>> = const { RefCell::new(None) };
+}
+
+fn env_fingerprint(env: &Env) -> String {
+    const VARS: &[&str] = &[
+        VAR_HOME_GATEWAY,
+        VAR_ISSUERS,
+        VAR_CATALOG_ID,
+        VAR_SNAPSHOT_KEYS,
+        VAR_TS_KEYS,
+        VAR_MIN_FRESHNESS,
+        VAR_DEFAULT_SELECTOR,
+        VAR_QUORUM_RULES,
+        VAR_S3_ENDPOINT,
+        VAR_S3_BUCKET,
+        VAR_S3_REGION,
+        VAR_S3_PATH_STYLE,
+    ];
+    let mut fp = String::new();
+    for name in VARS {
+        fp.push_str(name);
+        fp.push('=');
+        if let Ok(v) = env.var(name) {
+            fp.push_str(&v.to_string());
+        }
+        fp.push('\n');
+    }
+    for secret in [
+        SECRET_S3_ACCESS_KEY_ID,
+        SECRET_S3_SECRET_ACCESS_KEY,
+        SECRET_S3_SESSION_TOKEN,
+    ] {
+        fp.push_str(secret);
+        fp.push('=');
+        if let Ok(v) = env.secret(secret).or_else(|_| env.var(secret)) {
+            let s = v.to_string();
+            // Include only non-secret length + BLAKE3/SHA-256 hash in the fingerprint.
+            use sha2::Digest as _;
+            let digest = hex::encode(sha2::Sha256::digest(s.as_bytes()));
+            fp.push_str(&digest);
+        }
+        fp.push('\n');
+    }
+    fp
+}
+
+fn get_or_build_config(env: &Env) -> WorkerResult<(String, EdgeRuntimeConfig)> {
+    let fp = env_fingerprint(env);
+    let cached = ISOLATE_CONFIG_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        borrow.as_ref().and_then(|entry| {
+            if entry.fingerprint == fp {
+                let mut cfg = entry.config.clone();
+                if cfg.catalog_id.is_empty()
+                    && let Some(ref cid) = entry.store_catalog_id
+                {
+                    cfg.catalog_id = cid.clone();
+                }
+                Some(cfg)
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(cfg) = cached {
+        return Ok((fp, cfg));
+    }
+
+    let cfg = build_config(env)?;
+    ISOLATE_CONFIG_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some(CachedIsolateConfig {
+            fingerprint: fp.clone(),
+            config: cfg.clone(),
+            store_catalog_id: None,
+        });
+    });
+    Ok((fp, cfg))
+}
+
+fn cache_store_catalog_id(fingerprint: &str, catalog_id: Vec<u8>) {
+    if catalog_id.is_empty() {
+        return;
+    }
+    ISOLATE_CONFIG_CACHE.with(|cell| {
+        if let Some(ref mut entry) = *cell.borrow_mut()
+            && entry.fingerprint == fingerprint
+            && entry.store_catalog_id.is_none()
+        {
+            entry.store_catalog_id = Some(catalog_id);
+        }
+    });
+}
 
 const TERRANE_BUCKET_BINDING: &str = "TERRANE_BUCKET";
 const VAR_HOME_GATEWAY: &str = "TERRANE_HOME_GATEWAY";
@@ -84,6 +210,16 @@ impl EdgeBucketReader for WorkerR2Bucket {
             return Ok(None);
         }
 
+        // Reject oversized objects before buffering them into the 128 MiB isolate.
+        if let Ok(size_val) = Reflect::get(&object, &JsValue::from_str("size"))
+            && let Some(size_f64) = size_val.as_f64()
+            && (!size_f64.is_finite() || size_f64 > MAX_R2_OBJECT_BYTES as f64)
+        {
+            return Err(bucket_err(format!(
+                "R2 get {key}: object size {size_f64} exceeds {MAX_R2_OBJECT_BYTES} byte isolate cap"
+            )));
+        }
+
         let array_buffer_fn: Function = Reflect::get(&object, &JsValue::from_str("arrayBuffer"))
             .map_err(|err| bucket_err(format!("R2 get {key}: arrayBuffer lookup: {err:?}")))?
             .dyn_into()
@@ -97,7 +233,14 @@ impl EdgeBucketReader for WorkerR2Bucket {
             .await
             .map_err(|err| bucket_err(format!("R2 get {key}: read body: {err:?}")))?;
 
-        Ok(Some(Uint8Array::new(&buffer).to_vec()))
+        let arr = Uint8Array::new(&buffer);
+        if (arr.byte_length() as usize) > MAX_R2_OBJECT_BYTES {
+            return Err(bucket_err(format!(
+                "R2 get {key}: buffer length {} exceeds {MAX_R2_OBJECT_BYTES} byte isolate cap",
+                arr.byte_length()
+            )));
+        }
+        Ok(Some(arr.to_vec()))
     }
 
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, EdgeError> {
@@ -108,8 +251,16 @@ impl EdgeBucketReader for WorkerR2Bucket {
 
         let mut keys = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
 
         loop {
+            pages += 1;
+            if pages > MAX_R2_LIST_PAGES {
+                return Err(bucket_err(format!(
+                    "R2 list {prefix}: exceeded {MAX_R2_LIST_PAGES} page cap"
+                )));
+            }
+
             let options = Object::new();
             Reflect::set(
                 &options,
@@ -146,6 +297,11 @@ impl EdgeBucketReader for WorkerR2Bucket {
                     .ok()
                     .and_then(|val| val.as_string())
                 {
+                    if keys.len() >= MAX_R2_LIST_KEYS {
+                        return Err(bucket_err(format!(
+                            "R2 list {prefix}: exceeded {MAX_R2_LIST_KEYS} key cap"
+                        )));
+                    }
                     keys.push(key);
                 }
             }
@@ -160,8 +316,19 @@ impl EdgeBucketReader for WorkerR2Bucket {
                 .ok()
                 .and_then(|val| val.as_string());
             match next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
-                _ => break,
+                Some(next) if !next.is_empty() => {
+                    if cursor.as_deref() == Some(next.as_str()) {
+                        return Err(bucket_err(format!(
+                            "R2 list {prefix}: truncated response repeated cursor `{next}`"
+                        )));
+                    }
+                    cursor = Some(next);
+                }
+                _ => {
+                    return Err(bucket_err(format!(
+                        "R2 list {prefix}: truncated response missing or empty cursor"
+                    )));
+                }
             }
         }
 
@@ -371,9 +538,10 @@ fn parse_content_length(raw: &str) -> Option<usize> {
     trimmed.parse::<usize>().ok()
 }
 
-fn cbor_error_response(outcome: Outcome, is_private: bool) -> WorkerResult<Response> {
+fn cbor_error_response(outcome: Outcome, is_private: bool, now: u64) -> WorkerResult<Response> {
     let headers = Headers::new();
     headers.set("Content-Type", "application/cbor")?;
+    headers.set("Date", &format_http_date(now))?;
     if is_private {
         headers.set("Cache-Control", PRIVATE_CACHE_CONTROL)?;
     }
@@ -391,11 +559,21 @@ enum BodyReadError {
     ReadFailed,
 }
 
+thread_local! {
+    static SWALLOW_REJECTION: Closure<dyn FnMut(JsValue)> = Closure::new(|_err: JsValue| {});
+}
+
 fn cancel_stream_reader(reader: &JsValue) {
     if let Ok(cancel_val) = Reflect::get(reader, &JsValue::from_str("cancel"))
         && let Ok(cancel_fn) = cancel_val.dyn_into::<Function>()
+        && let Ok(result) = cancel_fn.call0(reader)
+        && let Ok(promise) = result.dyn_into::<Promise>()
     {
-        let _ = cancel_fn.call0(reader);
+        // Attach a `.catch()` handler so a rejected `reader.cancel()` Promise
+        // never escapes as an unhandled rejection in the Workers runtime.
+        SWALLOW_REJECTION.with(|handler| {
+            let _ = promise.catch(handler);
+        });
     }
 }
 
@@ -469,42 +647,78 @@ fn current_unix_secs() -> u64 {
 /// edge routes from R2.
 #[worker::event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> {
+    install_panic_hook();
+    let now = current_unix_secs();
     let raw_target = extract_raw_target(&req.inner().url());
     let is_private = raw_target_is_private(&raw_target);
 
-    let Ok(config) = build_config(&env) else {
-        return cbor_error_response(Outcome::Unavailable(5), is_private);
+    let (env_fp, mut config) = match get_or_build_config(&env) {
+        Ok(pair) => pair,
+        Err(err) => {
+            console_error!("terrane-edge config error: {err}");
+            return cbor_error_response(Outcome::Unavailable(5), is_private, now);
+        }
     };
-    let Ok(bucket) = env.bucket(TERRANE_BUCKET_BINDING) else {
-        return cbor_error_response(Outcome::Unavailable(5), is_private);
+    let bucket = match env.bucket(TERRANE_BUCKET_BINDING) {
+        Ok(b) => b,
+        Err(err) => {
+            console_error!(
+                "terrane-edge missing R2 bucket binding `{TERRANE_BUCKET_BINDING}`: {err}"
+            );
+            return cbor_error_response(Outcome::Unavailable(5), is_private, now);
+        }
     };
     let adapter = WorkerR2Bucket {
         bucket: bucket.as_ref().clone(),
     };
+    if config.catalog_id.is_empty()
+        && let Ok(Some(store_bytes)) = adapter.get_object("STORE").await
+        && let Ok(record) = StoreRecord::decode(&store_bytes)
+    {
+        let cid = record.catalog_id().to_vec();
+        cache_store_catalog_id(&env_fp, cid.clone());
+        config.catalog_id = cid;
+    }
     let runtime = EdgeRuntime::new(config, adapter);
 
     let method = req.method().to_string().into_bytes();
     let req_headers = req.headers();
-    let Ok(authorization) = req_headers
+    let authorization = match req_headers
         .get("authorization")
         .map(|v| v.map(String::into_bytes))
-    else {
-        return cbor_error_response(Outcome::Unavailable(5), is_private);
+    {
+        Ok(v) => v,
+        Err(err) => {
+            console_error!("terrane-edge failed reading Authorization header: {err}");
+            return cbor_error_response(Outcome::Unavailable(5), is_private, now);
+        }
     };
-    let Ok(terrane_proof) = req_headers
+    let terrane_proof = match req_headers
         .get("terrane-proof")
         .map(|v| v.map(String::into_bytes))
-    else {
-        return cbor_error_response(Outcome::Unavailable(5), is_private);
+    {
+        Ok(v) => v,
+        Err(err) => {
+            console_error!("terrane-edge failed reading Terrane-Proof header: {err}");
+            return cbor_error_response(Outcome::Unavailable(5), is_private, now);
+        }
     };
-    let Ok(terrane_selector) = req_headers
+    let terrane_selector = match req_headers
         .get("terrane-selector")
         .map(|v| v.map(String::into_bytes))
-    else {
-        return cbor_error_response(Outcome::Unavailable(5), is_private);
+    {
+        Ok(v) => v,
+        Err(err) => {
+            console_error!("terrane-edge failed reading Terrane-Selector header: {err}");
+            return cbor_error_response(Outcome::Unavailable(5), is_private, now);
+        }
     };
-    let Ok(raw_range) = req_headers.get("range") else {
-        return cbor_error_response(Outcome::Unavailable(5), is_private);
+    let raw_range = match req_headers.get("range") {
+        Ok(v) => v,
+        Err(err) => {
+            console_error!("terrane-edge failed reading Range header: {err}");
+            return cbor_error_response(Outcome::Unavailable(5), is_private, now);
+        }
     };
     let (range, invalid_range) = match raw_range {
         None => (None, false),
@@ -519,27 +733,31 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> 
         Some(Route::Presign(_))
     );
     let body = if needs_body {
-        let Ok(content_length_hdr) = req_headers.get("content-length") else {
-            return cbor_error_response(Outcome::Unavailable(5), is_private);
+        let content_length_hdr = match req_headers.get("content-length") {
+            Ok(v) => v,
+            Err(err) => {
+                console_error!("terrane-edge failed reading Content-Length header: {err}");
+                return cbor_error_response(Outcome::Unavailable(5), is_private, now);
+            }
         };
         if let Some(raw_len) = content_length_hdr {
             match parse_content_length(&raw_len) {
                 Some(len) if len <= MAX_EDGE_REQUEST_BODY_BYTES => {}
                 Some(_) => {
-                    return cbor_error_response(Outcome::TooLarge, is_private);
+                    return cbor_error_response(Outcome::TooLarge, is_private, now);
                 }
                 None => {
-                    return cbor_error_response(Outcome::Invalid, is_private);
+                    return cbor_error_response(Outcome::Invalid, is_private, now);
                 }
             }
         }
         match read_body_bounded(&req, MAX_EDGE_REQUEST_BODY_BYTES).await {
             Ok(bytes) => bytes,
             Err(BodyReadError::TooLarge) => {
-                return cbor_error_response(Outcome::TooLarge, is_private);
+                return cbor_error_response(Outcome::TooLarge, is_private, now);
             }
             Err(BodyReadError::ReadFailed) => {
-                return cbor_error_response(Outcome::Invalid, is_private);
+                return cbor_error_response(Outcome::Invalid, is_private, now);
             }
         }
     } else {
@@ -557,11 +775,11 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> 
         body,
     };
 
-    let now = current_unix_secs();
     let edge_resp = match runtime.handle(now, &edge_req).await {
         Ok(resp) => resp,
-        Err(_) => {
-            return cbor_error_response(Outcome::Unavailable(5), is_private);
+        Err(err) => {
+            console_error!("terrane-edge request handling failed: {err}");
+            return cbor_error_response(Outcome::Unavailable(5), is_private, now);
         }
     };
 

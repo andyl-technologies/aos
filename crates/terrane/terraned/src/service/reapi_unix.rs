@@ -12,12 +12,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
+use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use tokio::net::UnixListener;
 use tokio::sync::{Semaphore, watch};
 
+use super::configure_http_builder;
 use super::h2_unix::UnixH2Stream;
 
 /// Maximum concurrent connections served on the Unix-domain REAPI sidecar.
@@ -144,7 +144,7 @@ pub(super) struct LocalUnixReapiPeer {
 ///
 /// Unauthorized peers (including any peer when both allowlists are empty, or
 /// any peer with `uid >= SANDBOX_UID_BASE_MIN`) are disconnected immediately
-/// without attaching [`LocalUnixReapiPeer`].
+/// without attaching local Unix peer identity.
 ///
 /// # Errors
 ///
@@ -210,7 +210,7 @@ pub async fn serve_reapi_unix(
         tokio::spawn(async move {
             let _permit = permit;
             let svc = TowerToHyperService::new(app_clone);
-            let builder = AutoHttpBuilder::new(TokioExecutor::new());
+            let builder = configure_http_builder();
             let io = TokioIo::new(UnixH2Stream::new(stream));
             let conn = builder.serve_connection(io, svc);
             tokio::pin!(conn);

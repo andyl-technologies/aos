@@ -52,8 +52,9 @@ pub use errors::{Advice, Errno, Finding, Outcome, OutcomeKind, advice};
 pub use gateway::{
     DEFAULT_PACK_NONCE, DomainCatalog, Effect, FoundPack, GatewayBody, GatewayConfig,
     GatewayReader, GatewayRequest, GatewayResponse, GatewayResult, GatewayShelf, GatewayState,
-    GatewayStore, PRESIGN_LIFETIME_SECS, StoreOperation, pack_size_of, read_through_on_miss,
-    serve_catalog_manifest, serve_read, valid_byte_range, valid_presign_range, verify_credentials,
+    GatewayStore, PRESIGN_LIFETIME_SECS, StoreOperation, handle_with_replay_tracker, pack_size_of,
+    read_through_on_miss, serve_catalog_manifest, serve_read, valid_byte_range,
+    valid_presign_range, verify_credentials,
 };
 pub use route::{
     ALL_VARIANTS_QUERY, ByteRange, Collection, Condition, ID_TEXT_LENGTH, Method, Route,

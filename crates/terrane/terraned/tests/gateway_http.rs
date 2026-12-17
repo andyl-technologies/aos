@@ -4389,19 +4389,14 @@ async fn reapi_cross_domain_authz_and_private_cache_control() {
         Some("private, no-store")
     );
     assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
-    let (has_tenant_b, hydrated_tenant_b) = service
-        .with_state_mut(|s| {
-            (
-                s.surfaces
-                    .reapi_domain_states
-                    .contains_key("private/tenant-b"),
-                s.hydrated_reapi_domains.contains("private/tenant-b"),
-            )
-        })
+    let domain_b_check =
+        Domain::private_from_str("tenant-b").unwrap_or_else(|e| panic!("domain tenant-b: {e}"));
+    let has_tenant_b = service
+        .with_state(|s| s.gateway.store.get_shelf(&domain_b_check).is_some())
         .await;
     assert!(
-        !has_tenant_b && !hydrated_tenant_b,
-        "read-only FindMissingBlobs must not insert empty domain state or hydrated marker for private/tenant-b"
+        !has_tenant_b,
+        "read-only FindMissingBlobs must not insert empty shelf for private/tenant-b"
     );
 
     // 7. H7: UpdateActionResult referencing a missing output blob MUST fail with
@@ -4774,21 +4769,14 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
         .await;
         let app2 = build_router(svc2.clone());
 
-        // Lazy hydration: before any request targets `private/team-a`, it is NOT
-        // eagerly loaded into `reapi_domain_states` or `hydrated_reapi_domains`.
-        let (pre_state, pre_hydrated) = svc2
-            .with_state_mut(|s| {
-                (
-                    s.surfaces
-                        .reapi_domain_states
-                        .contains_key("private/team-a"),
-                    s.hydrated_reapi_domains.contains("private/team-a"),
-                )
-            })
+        // Lazy loading: before any request targets `private/team-a`, it is NOT
+        // eagerly loaded into gateway shelves.
+        let pre_loaded = svc2
+            .with_state(|s| s.gateway.store.get_shelf(&domain_a).is_some())
             .await;
         assert!(
-            !pre_state && !pre_hydrated,
-            "private/team-a must hydrate lazily on first authorized access after restart"
+            !pre_loaded,
+            "private/team-a must load lazily on first authorized access after restart"
         );
 
         // Isolation 1: `"public"` MUST NOT see `private/team-a` blobs or ActionResult.
@@ -4858,19 +4846,12 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             2,
             "private/team-b must not see private/team-a blobs"
         );
-        let (has_b, hydrated_b) = svc2
-            .with_state_mut(|s| {
-                (
-                    s.surfaces
-                        .reapi_domain_states
-                        .contains_key("private/team-b"),
-                    s.hydrated_reapi_domains.contains("private/team-b"),
-                )
-            })
+        let has_b = svc2
+            .with_state(|s| s.gateway.store.get_shelf(&domain_b).is_some())
             .await;
         assert!(
-            !has_b && !hydrated_b,
-            "read-only probe for empty private/team-b must not allocate domain state or hydrated marker"
+            !has_b,
+            "read-only probe for empty private/team-b must not allocate shelf state"
         );
 
         // Lazy hydration hit: authorized `"private/team-a"` finds ALL persisted blobs
@@ -4917,12 +4898,12 @@ async fn reapi_private_domains_persist_signed_wal_across_fs_store_restart_and_st
             "all persisted private/team-a CAS blobs must be present after restart"
         );
 
-        let hydrated_a = svc2
-            .with_state_mut(|s| s.hydrated_reapi_domains.contains("private/team-a"))
+        let loaded_a = svc2
+            .with_state(|s| s.gateway.store.get_shelf(&domain_a).is_some())
             .await;
         assert!(
-            hydrated_a,
-            "private/team-a must be recorded in hydrated_reapi_domains after hydration"
+            loaded_a,
+            "private/team-a metadata shelf must be loaded after first authorized access"
         );
 
         // Read persisted ByteStream blob back from `private/team-a`.
@@ -5261,15 +5242,11 @@ async fn reapi_per_domain_single_domain_token_bundles_persist_independently_acro
             Some("private, no-store")
         );
         let has_b_after_rollback = svc1
-            .with_state_mut(|s| {
-                s.surfaces
-                    .reapi_domain_states
-                    .contains_key("private/team-b")
-            })
+            .with_state(|s| s.gateway.store.get_shelf(&domain_b).is_some())
             .await;
         assert!(
             !has_b_after_rollback,
-            "failed persistence on brand-new private/team-b must roll back its domain entry"
+            "failed persistence on brand-new private/team-b must not leave a shelf entry behind"
         );
     }
 
@@ -5877,4 +5854,1137 @@ async fn gateway_selector_ordering_exact_private_cache_control_closure_and_priva
         StatusCode::CREATED,
         "WAL append in ns=refs pointing to live public commit closure must succeed"
     );
+}
+
+/// Generates `len` deterministic pseudo-random (incompressible) bytes seeded by `seed`.
+fn pseudo_random_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut out = vec![0u8; len];
+    for chunk in out.chunks_mut(8) {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let val = state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+        chunk.copy_from_slice(&val[..chunk.len()]);
+    }
+    out
+}
+
+#[tokio::test]
+async fn zero_hydration_serves_all_four_surfaces_past_ten_x_lru_overflow_across_restart_and_refresh()
+ {
+    const LRU_CAP: usize = 512 * 1024; // 512 KiB tiny LRU
+    const PAYLOAD_BYTES: usize = 1_600 * 1024; // 1.6 MiB per surface -> > 6.4 MiB (> 12x LRU!)
+
+    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let issuer_key = SigningKey::from_bytes(&[0xC1; 32]);
+    let holder_key = SigningKey::from_bytes(&[0xC2; 32]);
+    let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
+    let now = SystemClock.realtime_secs();
+    let token = issue_public_rw_token(&issuer_key, &holder_key, now);
+    let store_bytes = StoreRecord::new([0xC0; 16])
+        .encode()
+        .unwrap_or_else(|e| panic!("store encode: {e}"));
+
+    // 1. Nix fixture (> 1.6 MiB incompressible NAR)
+    let nix_raw_file = pseudo_random_bytes(1, PAYLOAD_BYTES);
+    let raw_nar = nar::encode(&Lit::File {
+        executable: false,
+        contents: nix_raw_file,
+    });
+    let nar_hash = String::from_utf8(base32::encode(&sha256_hash(&raw_nar))).unwrap_or_default();
+    let zst_nar =
+        zstd::stream::encode_all(raw_nar.as_slice(), 1).unwrap_or_else(|e| panic!("zstd: {e}"));
+    let zst_hash = String::from_utf8(base32::encode(&sha256_hash(&zst_nar))).unwrap_or_default();
+    let store_hash = "9rjj86a15146cq1d3qy068lml7n7ykzm";
+    let narinfo_text = format!(
+        "StorePath: /nix/store/{store_hash}-overflow-1.0\n\
+         URL: nar/{zst_hash}.nar.zst\n\
+         Compression: zstd\n\
+         FileHash: sha256:{zst_hash}\n\
+         FileSize: {}\n\
+         NarHash: sha256:{nar_hash}\n\
+         NarSize: {}\n\
+         References:\n",
+        zst_nar.len(),
+        raw_nar.len(),
+    );
+
+    // 2. REAPI fixture (> 1.6 MiB incompressible CAS blob)
+    let reapi_blob = pseudo_random_bytes(2, PAYLOAD_BYTES);
+    let reapi_blob_d = ProtoDigest::from_blob(&reapi_digest_of(DigestAlg::Sha256, &reapi_blob));
+
+    // 3. OCI fixture (> 1.6 MiB incompressible layer blob + manifest)
+    let oci_blob = pseudo_random_bytes(3, PAYLOAD_BYTES);
+    let oci_blob_digest = String::from_utf8(OciNames::digest_of(&oci_blob)).unwrap_or_default();
+    let oci_manifest = format!(
+        r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"digest":"{oci_blob_digest}","size":{}}},"layers":[{{"digest":"{oci_blob_digest}","size":{}}}]}}"#,
+        oci_blob.len(),
+        oci_blob.len()
+    );
+
+    // 4. Actions fixture (> 1.6 MiB incompressible cache archive)
+    let actions_version = "2222222222222222222222222222222222222222222222222222222222222222";
+    let actions_key = "overflow-actions-v1";
+    let actions_payload = pseudo_random_bytes(4, PAYLOAD_BYTES);
+
+    let open_capped_fs = |nonce_byte: u8| {
+        let path = tmp.path().to_path_buf();
+        let store_bytes = store_bytes.clone();
+        let issuer_pub = issuer_pub.clone();
+        let token = token.clone();
+        let holder_key = holder_key.clone();
+        async move {
+            let fs = FsStore::open(path).unwrap_or_else(|e| panic!("fs: {e}"));
+            let nonces = Arc::new(CounterNonceSource::new([nonce_byte; 8], 1));
+            let typed = TypedStore::open(DynStore(Arc::new(fs)), nonces.as_ref())
+                .await
+                .unwrap_or_else(|e| panic!("typed: {e}"));
+            let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
+            cfg.pack_cache_bytes = LRU_CAP;
+            cfg.exposures = vec![
+                make_exposure(SurfaceKind::Nix, "heads/surface/nix", Domain::Public, true),
+                make_exposure(
+                    SurfaceKind::Reapi,
+                    "heads/surface/reapi",
+                    Domain::Public,
+                    true,
+                ),
+                make_exposure(SurfaceKind::Oci, "heads/surface/oci", Domain::Public, true),
+                make_exposure(
+                    SurfaceKind::Actions,
+                    "heads/surface/actions",
+                    Domain::Public,
+                    true,
+                ),
+            ];
+            cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
+            TerranedService::open(cfg, typed, Arc::new(ManualClock::new(now, now)), nonces)
+                .await
+                .unwrap_or_else(|e| panic!("open: {e}"))
+        }
+    };
+
+    // Instance 1: populate > 6.4 MiB across all 4 surfaces.
+    let main_pack_hex;
+    let main_pack_bytes;
+    {
+        let svc1 = open_capped_fs(0xC3).await;
+        let app1 = build_router(svc1);
+
+        // Also upload one > 1 MiB raw /v1 pack to test direct pack streaming past LRU cap.
+        let chunk_payload = pseudo_random_bytes(5, 1_100 * 1024);
+        let chunk_id = object_id(Kind::Chunk, &chunk_payload);
+        let pack = close_pack(vec![PackBody {
+            kind: Kind::Chunk,
+            id: chunk_id,
+            codec: PackCodec::Raw,
+            stored: chunk_payload,
+        }])
+        .unwrap_or_else(|| panic!("close_pack"));
+        let pack_id = object_id(Kind::Pack, &pack);
+        main_pack_hex = format_digest(&pack_id);
+        main_pack_bytes = pack.clone();
+        let resp = app1
+            .clone()
+            .oneshot(make_signed_request(
+                HttpMethod::PUT,
+                &format!("/v1/public/packs/{main_pack_hex}"),
+                pack,
+                &token,
+                &holder_key,
+                now,
+                [10u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("put pack: {e}"));
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        // Nix
+        let resp = app1
+            .clone()
+            .oneshot(make_signed_surface_request(
+                HttpMethod::PUT,
+                &format!("/nar/{zst_hash}.nar.zst"),
+                None,
+                zst_nar.clone(),
+                &token,
+                &holder_key,
+                Verb::Commit,
+                now,
+                [11u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("nix nar: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resp = app1
+            .clone()
+            .oneshot(make_signed_surface_request(
+                HttpMethod::PUT,
+                &format!("/{store_hash}.narinfo"),
+                None,
+                narinfo_text.as_bytes().to_vec(),
+                &token,
+                &holder_key,
+                Verb::Commit,
+                now,
+                [12u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("nix narinfo: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // REAPI
+        let resp = app1
+            .clone()
+            .oneshot(make_signed_surface_request(
+                HttpMethod::POST,
+                "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+                Some("application/grpc"),
+                encode_grpc_frame(&BatchUpdateBlobsRequest {
+                    instance_name: String::new(),
+                    requests: vec![BatchUpdateBlobsRequestEntry {
+                        digest: Some(reapi_blob_d.clone()),
+                        data: reapi_blob.clone(),
+                        compressor: COMPRESSOR_IDENTITY,
+                    }],
+                    digest_function: DIGEST_FUNCTION_SHA256,
+                }),
+                &token,
+                &holder_key,
+                Verb::Commit,
+                now,
+                [13u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("reapi update: {e}"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
+
+        // OCI
+        let resp = app1
+            .clone()
+            .oneshot(make_signed_surface_request(
+                HttpMethod::POST,
+                &format!("/v2/org/overflow/blobs/uploads/?digest={oci_blob_digest}"),
+                Some("application/octet-stream"),
+                oci_blob.clone(),
+                &token,
+                &holder_key,
+                Verb::Commit,
+                now,
+                [14u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("oci blob: {e}"));
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = app1
+            .clone()
+            .oneshot(make_signed_surface_request(
+                HttpMethod::PUT,
+                "/v2/org/overflow/manifests/latest",
+                Some("application/vnd.oci.image.manifest.v1+json"),
+                oci_manifest.as_bytes().to_vec(),
+                &token,
+                &holder_key,
+                Verb::Commit,
+                now,
+                [15u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("oci manifest: {e}"));
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        // Actions
+        let resp = app1
+            .clone()
+            .oneshot(make_signed_surface_request(
+                HttpMethod::POST,
+                "/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry",
+                Some("application/json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "key": actions_key,
+                    "version": actions_version,
+                }))
+                .unwrap_or_default(),
+                &token,
+                &holder_key,
+                Verb::Commit,
+                now,
+                [16u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("actions create: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK);
+        let create_body = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("collect: {e}"))
+            .to_bytes();
+        let create_json: serde_json::Value =
+            serde_json::from_slice(&create_body).unwrap_or_else(|e| panic!("json: {e}"));
+        let upload_url = create_json["signed_upload_url"]
+            .as_str()
+            .unwrap_or_else(|| panic!("signed_upload_url"));
+        let resp = app1
+            .clone()
+            .oneshot(make_signed_surface_request(
+                HttpMethod::PUT,
+                upload_url,
+                None,
+                actions_payload.clone(),
+                &token,
+                &holder_key,
+                Verb::Commit,
+                now,
+                [17u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("actions put: {e}"));
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let resp = app1
+            .clone()
+            .oneshot(make_signed_surface_request(
+                HttpMethod::POST,
+                "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload",
+                Some("application/json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "key": actions_key,
+                    "version": actions_version,
+                    "size_bytes": actions_payload.len(),
+                }))
+                .unwrap_or_default(),
+                &token,
+                &holder_key,
+                Verb::Commit,
+                now,
+                [18u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("actions finalize: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Instance 2: restart & refresh with tiny 512 KiB LRU (> 12x smaller than stored packs!).
+    let svc2 = open_capped_fs(0xC4).await;
+    svc2.refresh_from_store()
+        .await
+        .unwrap_or_else(|e| panic!("refresh: {e}"));
+
+    // Zero eager pack downloads on open/refresh!
+    assert_eq!(
+        svc2.pack_cache_bytes(),
+        0,
+        "startup and refresh_from_store must NOT eagerly download .pack payloads into RAM"
+    );
+    assert_eq!(
+        svc2.object_cache_bytes(),
+        0,
+        "startup and refresh_from_store must NOT eagerly hydrate decoded objects into RAM"
+    );
+
+    let app2 = build_router(svc2.clone());
+
+    // Read every single artifact back twice (verifying evictions fall back cleanly with zero 404s!).
+    for pass in 0..2u8 {
+        // 0. /v1 pack GET
+        let resp = app2
+            .clone()
+            .oneshot(make_signed_request(
+                HttpMethod::GET,
+                &format!("/v1/public/packs/{main_pack_hex}"),
+                Vec::new(),
+                &token,
+                &holder_key,
+                now,
+                [40u8 + pass; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("wire get: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK, "pass {pass} wire pack GET");
+        let got_pack = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("collect: {e}"))
+            .to_bytes();
+        assert_eq!(got_pack.as_ref(), main_pack_bytes.as_slice());
+
+        // 1. Nix narinfo + streaming zstd NAR
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(HttpMethod::GET)
+                    .uri(format!("/{store_hash}.narinfo"))
+                    .body(Body::empty())
+                    .unwrap_or_else(|e| panic!("req: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("nix info: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK, "pass {pass} nix narinfo");
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(HttpMethod::GET)
+                    .uri(format!("/nar/{nar_hash}.nar"))
+                    .body(Body::empty())
+                    .unwrap_or_else(|e| panic!("req: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("nix nar: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK, "pass {pass} nix nar");
+        let got_raw_nar = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("collect: {e}"))
+            .to_bytes();
+        assert_eq!(got_raw_nar.as_ref(), raw_nar.as_slice());
+
+        // 2. REAPI BatchReadBlobs + ByteStream/Read
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(HttpMethod::POST)
+                    .uri(
+                        "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+                    )
+                    .header(header::CONTENT_TYPE, "application/grpc")
+                    .body(Body::from(encode_grpc_frame(&BatchReadBlobsRequest {
+                        instance_name: String::new(),
+                        digests: vec![reapi_blob_d.clone()],
+                        acceptable_compressors: Vec::new(),
+                        digest_function: DIGEST_FUNCTION_SHA256,
+                    })))
+                    .unwrap_or_else(|e| panic!("req: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("reapi batch read: {e}"));
+        let (st, raw) = grpc_status_and_body(resp).await;
+        assert_eq!(st.as_deref(), Some("0"), "pass {pass} reapi batch read");
+        let frames = decode_grpc_frames(&raw).unwrap_or_else(|e| panic!("frames: {e}"));
+        let br = BatchReadBlobsResponse::decode(frames[0]).unwrap_or_else(|e| panic!("dec: {e}"));
+        assert_eq!(br.responses[0].data, reapi_blob);
+
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(HttpMethod::POST)
+                    .uri("/google.bytestream.ByteStream/Read")
+                    .header(header::CONTENT_TYPE, "application/grpc")
+                    .body(Body::from(encode_grpc_frame(&ReadRequest {
+                        resource_name: format!(
+                            "blobs/{}/{}",
+                            reapi_blob_d.hash, reapi_blob_d.size_bytes
+                        ),
+                        read_offset: 0,
+                        read_limit: 0,
+                    })))
+                    .unwrap_or_else(|e| panic!("req: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("bytestream read: {e}"));
+        let (st, raw) = grpc_status_and_body(resp).await;
+        assert_eq!(st.as_deref(), Some("0"), "pass {pass} bytestream read");
+        let frames = decode_grpc_frames(&raw).unwrap_or_else(|e| panic!("frames: {e}"));
+        let mut streamed = Vec::with_capacity(reapi_blob.len());
+        for f in frames {
+            let rr = ReadResponse::decode(f).unwrap_or_else(|e| panic!("rr: {e}"));
+            streamed.extend_from_slice(&rr.data);
+        }
+        assert_eq!(streamed, reapi_blob);
+
+        // 3. OCI blob + tagged manifest
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(HttpMethod::GET)
+                    .uri(format!("/v2/org/overflow/blobs/{oci_blob_digest}"))
+                    .body(Body::empty())
+                    .unwrap_or_else(|e| panic!("req: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("oci blob get: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK, "pass {pass} oci blob");
+        let got_oci = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("collect: {e}"))
+            .to_bytes();
+        assert_eq!(got_oci.as_ref(), oci_blob.as_slice());
+
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(HttpMethod::GET)
+                    .uri("/v2/org/overflow/manifests/latest")
+                    .body(Body::empty())
+                    .unwrap_or_else(|e| panic!("req: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("oci manifest get: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK, "pass {pass} oci manifest");
+
+        // 4. Actions download URL + streaming archive GET
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(HttpMethod::POST)
+                    .uri("/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "key": actions_key,
+                            "restore_keys": [],
+                            "version": actions_version,
+                        }))
+                        .unwrap_or_default(),
+                    ))
+                    .unwrap_or_else(|e| panic!("req: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("actions url: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK, "pass {pass} actions url");
+        let url_body = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("collect: {e}"))
+            .to_bytes();
+        let url_json: serde_json::Value =
+            serde_json::from_slice(&url_body).unwrap_or_else(|e| panic!("json: {e}"));
+        let dl_url = url_json["signed_download_url"]
+            .as_str()
+            .unwrap_or_else(|| panic!("signed_download_url"));
+        let resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(HttpMethod::GET)
+                    .uri(dl_url)
+                    .body(Body::empty())
+                    .unwrap_or_else(|e| panic!("req: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("actions dl: {e}"));
+        assert_eq!(resp.status(), StatusCode::OK, "pass {pass} actions dl");
+        let got_act = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("collect: {e}"))
+            .to_bytes();
+        assert_eq!(got_act.as_ref(), actions_payload.as_slice());
+
+        // Caches MUST remain strictly within the 512 KiB budget at all times!
+        assert!(
+            svc2.pack_cache_bytes() <= LRU_CAP,
+            "pack_cache_bytes {} exceeded budget {}",
+            svc2.pack_cache_bytes(),
+            LRU_CAP
+        );
+        assert!(
+            svc2.object_cache_bytes() <= LRU_CAP,
+            "object_cache_bytes {} exceeded budget {}",
+            svc2.object_cache_bytes(),
+            LRU_CAP
+        );
+    }
+}
+
+/// Counting [`ObjectStore`] wrapper verifying `--read-only` / `OpenMode::ReadOnly`
+/// issues ZERO mutating object-store operations (`create`, `swap`, `delete`).
+struct CountingStore<B> {
+    inner: B,
+    creates: std::sync::atomic::AtomicUsize,
+    swaps: std::sync::atomic::AtomicUsize,
+    deletes: std::sync::atomic::AtomicUsize,
+}
+
+impl<B> CountingStore<B> {
+    fn new(inner: B) -> Self {
+        Self {
+            inner,
+            creates: std::sync::atomic::AtomicUsize::new(0),
+            swaps: std::sync::atomic::AtomicUsize::new(0),
+            deletes: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn write_ops(&self) -> usize {
+        use std::sync::atomic::Ordering;
+        self.creates.load(Ordering::Relaxed)
+            + self.swaps.load(Ordering::Relaxed)
+            + self.deletes.load(Ordering::Relaxed)
+    }
+}
+
+#[async_trait::async_trait]
+impl<B: ObjectStore> ObjectStore for CountingStore<B> {
+    async fn head(
+        &self,
+        key: &str,
+    ) -> Result<Option<terrane_store::model::HeadResult>, terrane_store::error::StoreError> {
+        self.inner.head(key).await
+    }
+
+    async fn get(
+        &self,
+        key: &str,
+    ) -> Result<Option<terrane_store::model::GetResult>, terrane_store::error::StoreError> {
+        self.inner.get(key).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, terrane_store::error::StoreError> {
+        self.inner.get_range(key, offset, len).await
+    }
+
+    async fn list_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<terrane_store::model::ListEntry>, terrane_store::error::StoreError> {
+        self.inner.list_prefix(prefix).await
+    }
+
+    async fn create(
+        &self,
+        key: &str,
+        value: Bytes,
+    ) -> Result<terrane_store::model::CreateOutcome, terrane_store::error::StoreError> {
+        self.creates
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.create(key, value).await
+    }
+
+    async fn swap(
+        &self,
+        key: &str,
+        if_etag: &str,
+        value: Bytes,
+    ) -> Result<terrane_store::model::SwapOutcome, terrane_store::error::StoreError> {
+        self.swaps
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.swap(key, if_etag, value).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<u64, terrane_store::error::StoreError> {
+        self.deletes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.delete(key).await
+    }
+}
+
+#[tokio::test]
+async fn read_only_mode_opens_with_zero_write_probes_and_rejects_all_mutations() {
+    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let issuer_key = SigningKey::from_bytes(&[0xD1; 32]);
+    let holder_key = SigningKey::from_bytes(&[0xD2; 32]);
+    let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
+    let now = SystemClock.realtime_secs();
+    let token = issue_public_rw_token(&issuer_key, &holder_key, now);
+    let store_bytes = StoreRecord::new([0xD0; 16])
+        .encode()
+        .unwrap_or_else(|e| panic!("store encode: {e}"));
+
+    // 1. Pre-seed one pack and one REAPI blob using a writable writer instance.
+    let reapi_blob = b"zonal-read-only-cas-blob".to_vec();
+    let reapi_d = ProtoDigest::from_blob(&reapi_digest_of(DigestAlg::Sha256, &reapi_blob));
+    let pack_hex;
+    {
+        let svc_w = open_fs_service(
+            tmp.path(),
+            store_bytes.clone(),
+            issuer_pub.clone(),
+            &token,
+            &holder_key,
+            now,
+            [0xD3; 8],
+        )
+        .await;
+        let app_w = build_router(svc_w);
+        let chunk_id = object_id(Kind::Chunk, b"ro-chunk");
+        let pack = close_pack(vec![PackBody {
+            kind: Kind::Chunk,
+            id: chunk_id,
+            codec: PackCodec::Raw,
+            stored: b"ro-chunk".to_vec(),
+        }])
+        .unwrap_or_else(|| panic!("pack"));
+        pack_hex = format_digest(&object_id(Kind::Pack, &pack));
+        let resp = app_w
+            .clone()
+            .oneshot(make_signed_request(
+                HttpMethod::PUT,
+                &format!("/v1/public/packs/{pack_hex}"),
+                pack,
+                &token,
+                &holder_key,
+                now,
+                [20u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("put pack: {e}"));
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let resp = app_w
+            .clone()
+            .oneshot(make_signed_surface_request(
+                HttpMethod::POST,
+                "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+                Some("application/grpc"),
+                encode_grpc_frame(&BatchUpdateBlobsRequest {
+                    instance_name: String::new(),
+                    requests: vec![BatchUpdateBlobsRequestEntry {
+                        digest: Some(reapi_d.clone()),
+                        data: reapi_blob.clone(),
+                        compressor: COMPRESSOR_IDENTITY,
+                    }],
+                    digest_function: DIGEST_FUNCTION_SHA256,
+                }),
+                &token,
+                &holder_key,
+                Verb::Commit,
+                now,
+                [21u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("put blob: {e}"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
+    }
+
+    // 2. Open zonal read-only reader wrapped in `CountingStore`.
+    let fs_ro = FsStore::open(tmp.path()).unwrap_or_else(|e| panic!("fs ro: {e}"));
+    let counting = Arc::new(CountingStore::new(fs_ro));
+    let dyn_store = DynStore(Arc::clone(&counting) as Arc<dyn ObjectStore>);
+    let typed_ro = TypedStore::open_read_only(dyn_store);
+    assert_eq!(
+        counting.write_ops(),
+        0,
+        "TypedStore::open_read_only MUST issue zero write probes"
+    );
+
+    let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
+    cfg.read_only = true;
+    cfg.writable = false;
+    cfg.exposures = vec![
+        make_exposure(SurfaceKind::Nix, "heads/surface/nix", Domain::Public, true),
+        make_exposure(
+            SurfaceKind::Reapi,
+            "heads/surface/reapi",
+            Domain::Public,
+            true,
+        ),
+        make_exposure(SurfaceKind::Oci, "heads/surface/oci", Domain::Public, true),
+        make_exposure(
+            SurfaceKind::Actions,
+            "heads/surface/actions",
+            Domain::Public,
+            true,
+        ),
+    ];
+    let svc_ro = TerranedService::open(
+        cfg,
+        typed_ro,
+        Arc::new(ManualClock::new(now, now)),
+        Arc::new(CounterNonceSource::new([0xD4; 8], 1)),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("open ro: {e}"));
+    svc_ro
+        .refresh_from_store()
+        .await
+        .unwrap_or_else(|e| panic!("refresh ro: {e}"));
+    assert_eq!(
+        counting.write_ops(),
+        0,
+        "TerranedService::open + refresh_from_store in read-only mode MUST issue zero write ops"
+    );
+
+    let app_ro = build_router(svc_ro);
+
+    // Reads succeed!
+    let resp = app_ro
+        .clone()
+        .oneshot(make_signed_request(
+            HttpMethod::GET,
+            &format!("/v1/public/packs/{pack_hex}"),
+            Vec::new(),
+            &token,
+            &holder_key,
+            now,
+            [26u8; 16],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("get pack: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = app_ro
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::POST)
+                .uri("/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs")
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Body::from(encode_grpc_frame(&BatchReadBlobsRequest {
+                    instance_name: String::new(),
+                    digests: vec![reapi_d.clone()],
+                    acceptable_compressors: Vec::new(),
+                    digest_function: DIGEST_FUNCTION_SHA256,
+                })))
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("batch read: {e}"));
+    let (st, raw) = grpc_status_and_body(resp).await;
+    assert_eq!(st.as_deref(), Some("0"));
+    let frames = decode_grpc_frames(&raw).unwrap_or_else(|e| panic!("frames: {e}"));
+    let br = BatchReadBlobsResponse::decode(frames[0]).unwrap_or_else(|e| panic!("dec: {e}"));
+    assert_eq!(br.responses[0].data, reapi_blob);
+
+    // Mutations MUST be rejected cleanly with zero backing-store writes!
+    let deny_pack_hex = format_digest(&object_id(Kind::Pack, b"denied"));
+    let resp = app_ro
+        .clone()
+        .oneshot(make_signed_request(
+            HttpMethod::PUT,
+            &format!("/v1/public/packs/{deny_pack_hex}"),
+            b"denied".to_vec(),
+            &token,
+            &holder_key,
+            now,
+            [22u8; 16],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("mut pack: {e}"));
+    assert!(
+        resp.status() == StatusCode::FORBIDDEN || resp.status() == StatusCode::METHOD_NOT_ALLOWED,
+        "read-only /v1 PUT pack must be rejected, got {}",
+        resp.status()
+    );
+
+    let resp = app_ro
+        .clone()
+        .oneshot(make_signed_surface_request(
+            HttpMethod::POST,
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+            Some("application/grpc"),
+            encode_grpc_frame(&BatchUpdateBlobsRequest {
+                instance_name: String::new(),
+                requests: vec![BatchUpdateBlobsRequestEntry {
+                    digest: Some(reapi_d),
+                    data: reapi_blob,
+                    compressor: COMPRESSOR_IDENTITY,
+                }],
+                digest_function: DIGEST_FUNCTION_SHA256,
+            }),
+            &token,
+            &holder_key,
+            Verb::Commit,
+            now,
+            [23u8; 16],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("mut reapi: {e}"));
+    assert_eq!(
+        grpc_status_of(resp).await.as_deref(),
+        Some("7"),
+        "read-only REAPI BatchUpdateBlobs must return PERMISSION_DENIED (7)"
+    );
+
+    let resp = app_ro
+        .clone()
+        .oneshot(make_signed_surface_request(
+            HttpMethod::POST,
+            "/v2/org/app/blobs/uploads/",
+            None,
+            Vec::new(),
+            &token,
+            &holder_key,
+            Verb::Commit,
+            now,
+            [24u8; 16],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("mut oci: {e}"));
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    let resp = app_ro
+        .clone()
+        .oneshot(make_signed_surface_request(
+            HttpMethod::POST,
+            "/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry",
+            Some("application/json"),
+            serde_json::to_vec(&serde_json::json!({
+                "key": "ro-deny",
+                "version": "3333333333333333333333333333333333333333333333333333333333333333",
+            }))
+            .unwrap_or_default(),
+            &token,
+            &holder_key,
+            Verb::Commit,
+            now,
+            [25u8; 16],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("mut actions: {e}"));
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    assert_eq!(
+        counting.write_ops(),
+        0,
+        "read-only gateway MUST perform zero mutating object-store operations"
+    );
+}
+
+#[tokio::test]
+async fn tls_hot_reload_readyz_draining_metrics_and_disk_staging_across_restart() {
+    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+
+    // 1. Live TLS hot-reload (ReloadableTlsAcceptor): valid swap + corrupt PEM fails closed.
+    let cert_path = tmp.path().join("server.crt");
+    let key_path = tmp.path().join("server.key");
+    let cert1 = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+        .unwrap_or_else(|e| panic!("rcgen1: {e}"));
+    std::fs::write(&cert_path, cert1.cert.pem()).unwrap_or_else(|e| panic!("write c1: {e}"));
+    std::fs::write(&key_path, cert1.signing_key.serialize_pem())
+        .unwrap_or_else(|e| panic!("write k1: {e}"));
+
+    let reloadable = terraned::ReloadableTlsAcceptor::load(cert_path.clone(), key_path.clone())
+        .unwrap_or_else(|e| panic!("load tls: {e}"));
+    let cert2 = rcgen::generate_simple_self_signed(vec!["terrane.local".to_owned()])
+        .unwrap_or_else(|e| panic!("rcgen2: {e}"));
+    std::fs::write(&cert_path, cert2.cert.pem()).unwrap_or_else(|e| panic!("write c2: {e}"));
+    std::fs::write(&key_path, cert2.signing_key.serialize_pem())
+        .unwrap_or_else(|e| panic!("write k2: {e}"));
+    assert!(
+        reloadable.reload().is_ok(),
+        "valid rotated TLS cert/key must hot-reload cleanly"
+    );
+
+    std::fs::write(&cert_path, b"not-a-valid-pem").unwrap_or_else(|e| panic!("write bad: {e}"));
+    assert!(
+        reloadable.reload().is_err(),
+        "corrupt PEM reload must fail closed while preserving the previous acceptor"
+    );
+    let _still_valid = reloadable.current();
+
+    // 2. Disk-backed staging across restart + /readyz draining + expanded /metrics.
+    let store_dir = tmp.path().join("store");
+    let staging_dir = tmp.path().join("staging");
+    let issuer_key = SigningKey::from_bytes(&[0xE1; 32]);
+    let holder_key = SigningKey::from_bytes(&[0xE2; 32]);
+    let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
+    let now = SystemClock.realtime_secs();
+    let token = issue_public_rw_token(&issuer_key, &holder_key, now);
+    let store_bytes = StoreRecord::new([0xE0; 16])
+        .encode()
+        .unwrap_or_else(|e| panic!("store: {e}"));
+
+    let open_staged_svc = |nonce_b: u8| {
+        let sdir = store_dir.clone();
+        let stdir = staging_dir.clone();
+        let sb = store_bytes.clone();
+        let ip = issuer_pub.clone();
+        let tok = token.clone();
+        let hk = holder_key.clone();
+        async move {
+            let fs = FsStore::open(sdir).unwrap_or_else(|e| panic!("fs: {e}"));
+            let nonces = Arc::new(CounterNonceSource::new([nonce_b; 8], 1));
+            let typed = TypedStore::open(DynStore(Arc::new(fs)), nonces.as_ref())
+                .await
+                .unwrap_or_else(|e| panic!("typed: {e}"));
+            let mut cfg = TerranedConfig::new(sb, vec![ip]);
+            cfg.staging_dir = Some(stdir);
+            cfg.exposures = vec![make_exposure(
+                SurfaceKind::Oci,
+                "heads/surface/oci",
+                Domain::Public,
+                true,
+            )];
+            cfg.exposure_bundles = all_surface_bundles(&tok, &hk);
+            TerranedService::open(cfg, typed, Arc::new(ManualClock::new(now, now)), nonces)
+                .await
+                .unwrap_or_else(|e| panic!("open: {e}"))
+        }
+    };
+
+    let part1 = b"staged-chunk-one-".to_vec();
+    let part2 = b"staged-chunk-two".to_vec();
+    let mut full_blob = part1.clone();
+    full_blob.extend_from_slice(&part2);
+    let full_digest = String::from_utf8(OciNames::digest_of(&full_blob)).unwrap_or_default();
+
+    // Instance 1: POST upload session + PATCH first chunk, then shut down!
+    let upload_loc;
+    {
+        let svc1 = open_staged_svc(0xE3).await;
+        let app1 = build_router(svc1);
+        let resp = app1
+            .clone()
+            .oneshot(make_signed_surface_request(
+                HttpMethod::POST,
+                "/v2/org/staged/blobs/uploads/",
+                None,
+                Vec::new(),
+                &token,
+                &holder_key,
+                Verb::Commit,
+                now,
+                [30u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("post: {e}"));
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        upload_loc = resp
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_else(|| panic!("missing location"))
+            .to_owned();
+
+        let resp = app1
+            .clone()
+            .oneshot(make_signed_surface_request(
+                HttpMethod::PATCH,
+                &upload_loc,
+                Some("application/octet-stream"),
+                part1,
+                &token,
+                &holder_key,
+                Verb::Commit,
+                now,
+                [31u8; 16],
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("patch: {e}"));
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    }
+
+    // Instance 2: restart with the same `staging_dir` and finalize with PUT!
+    let svc2 = open_staged_svc(0xE4).await;
+    let app2 = build_router(svc2.clone());
+    let put_uri = format!("{upload_loc}?digest={full_digest}");
+    let resp = app2
+        .clone()
+        .oneshot(make_signed_surface_request(
+            HttpMethod::PUT,
+            &put_uri,
+            Some("application/octet-stream"),
+            part2,
+            &token,
+            &holder_key,
+            Verb::Commit,
+            now,
+            [32u8; 16],
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("put: {e}"));
+    assert_eq!(
+        resp.status(),
+        StatusCode::CREATED,
+        "disk-backed OCI chunked upload session must survive daemon restart"
+    );
+
+    let resp = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri(format!("/v2/org/staged/blobs/{full_digest}"))
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("get: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let got = resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap_or_else(|e| panic!("collect: {e}"))
+        .to_bytes();
+    assert_eq!(got.as_ref(), full_blob.as_slice());
+
+    // /readyz -> 200 when ready, 503 when draining!
+    let resp = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("readyz 1: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    svc2.set_ready(false);
+    let resp = app2
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("readyz 2: {e}"));
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // /metrics exposes expanded PR 4 observability series.
+    let resp = app2
+        .oneshot(
+            Request::builder()
+                .method(HttpMethod::GET)
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap_or_else(|e| panic!("req: {e}")),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("metrics: {e}"));
+    assert_eq!(resp.status(), StatusCode::OK);
+    let metrics_text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("collect: {e}"))
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap_or_default();
+    for expected in [
+        "terrane_http_responses_total{class=\"2xx\"}",
+        "terrane_http_responses_total{class=\"4xx\"}",
+        "terrane_http_responses_total{class=\"5xx\"}",
+        "terrane_auth_rejections_total",
+        "terrane_replay_rejections_total",
+        "terrane_store_refresh_errors_total",
+        "terrane_wal_publish_retries_total",
+        "terrane_active_connections",
+        "terrane_pack_cache_hits_total",
+        "terrane_pack_cache_misses_total",
+        "terrane_pack_cache_bytes",
+        "terrane_replay_cache_entries",
+        "terrane_access_touches_dropped_total",
+    ] {
+        assert!(
+            metrics_text.contains(expected),
+            "expected Prometheus metric `{expected}` in /metrics output:\n{metrics_text}"
+        );
+    }
 }

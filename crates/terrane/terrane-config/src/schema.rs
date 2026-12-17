@@ -141,6 +141,17 @@ pub struct GatewayListen {
     pub max_scan_limit: u64,
     /// Optional clean non-root absolute path to the token bundle for `ns = "access"` touches.
     pub access_touch_token_file: Option<String>,
+    /// Optional dedicated admin HTTP bind address serving `/healthz`, `/readyz`,
+    /// and `/metrics` off the public listener (for example `127.0.0.1:9090`).
+    pub admin_address: Option<String>,
+    /// When `true`, open the home store in `OpenMode::ReadOnly` (zonal reader mode)
+    /// without issuing write probes or accepting mutations.
+    pub read_only: bool,
+    /// Optional override for the sharded proof replay cache capacity.
+    pub max_replay_entries: Option<u64>,
+    /// Optional directory path for persistent multi-step upload staging
+    /// (REAPI ByteStream, OCI chunked uploads, Actions blocks, Nix NARs).
+    pub staging_dir: Option<String>,
 }
 
 /// Optional `[compactor]` daemon configuration for `terrane-compact`

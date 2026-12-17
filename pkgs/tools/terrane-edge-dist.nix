@@ -200,7 +200,7 @@ in
           ];
 
           Object.keys(imports).map(k => {
-              if (!(EXCLUDE_EXPORT.includes(k) | k.startsWith("__"))) {
+              if (!(EXCLUDE_EXPORT.includes(k) || k.startsWith("__"))) {
                   Entrypoint.prototype[k] = imports[k];
               }
           })

@@ -694,19 +694,32 @@ pub fn serve_read<R: GatewayReader>(
                 .collect();
             let present = if !readable.contains(domain) {
                 vec![false; parsed.len()]
+            } else if let Some(fast) = reader.has_objects(domain, &parsed) {
+                fast
             } else if let Some(shelf) = masked_store.get_shelf(domain) {
+                let dead_main: BTreeSet<(Digest, [u8; terrane_format::keys::NONCE_BYTES])> = shelf
+                    .tombstones
+                    .iter()
+                    .map(|((id, nonce), _, _)| (*id, *nonce))
+                    .collect();
+                let dead_wal: BTreeSet<(&[u8], Digest, [u8; terrane_format::keys::NONCE_BYTES])> =
+                    shelf
+                        .wal_tombstones
+                        .iter()
+                        .map(|(w, id, nonce, _)| (w.as_slice(), *id, *nonce))
+                        .collect();
                 let valid_count = parsed.iter().filter(|slot| slot.is_some()).count();
                 if valid_count > 1 {
                     let mut held: BTreeSet<Digest> = BTreeSet::new();
                     for ((pack_id, nonce), idx) in &shelf.packs {
-                        if shelf.is_live(pack_id, nonce) {
+                        if !dead_main.contains(&(*pack_id, *nonce)) {
                             for row in &idx.rows {
                                 held.insert(row.id);
                             }
                         }
                     }
                     for ((writer, pack_id, nonce), idx) in &shelf.wal_packs {
-                        if !shelf.wal_pack_tombstoned(writer, pack_id, nonce) {
+                        if !dead_wal.contains(&(writer.as_slice(), *pack_id, *nonce)) {
                             for row in &idx.rows {
                                 held.insert(row.id);
                             }
@@ -722,10 +735,10 @@ pub fn serve_read<R: GatewayReader>(
                         .map(|slot| {
                             slot.is_some_and(|id| {
                                 shelf.packs.iter().any(|((pack_id, nonce), idx)| {
-                                    shelf.is_live(pack_id, nonce)
+                                    !dead_main.contains(&(*pack_id, *nonce))
                                         && idx.rows.iter().any(|row| row.id == id)
                                 }) || shelf.wal_packs.iter().any(|((w, pack_id, nonce), idx)| {
-                                    !shelf.wal_pack_tombstoned(w, pack_id, nonce)
+                                    !dead_wal.contains(&(w.as_slice(), *pack_id, *nonce))
                                         && idx.rows.iter().any(|row| row.id == id)
                                 })
                             })

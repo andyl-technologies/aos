@@ -144,6 +144,18 @@ impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
         self.current_bytes
     }
 
+    /// Returns the configured maximum byte budget for the cache.
+    #[must_use]
+    pub const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Removes all cached entries and resets the resident byte counter to zero.
+    pub fn clear(&mut self) {
+        self.inner.clear();
+        self.current_bytes = 0;
+    }
+
     /// Returns the number of cached entries.
     #[must_use]
     pub fn len(&self) -> usize {
