@@ -10,14 +10,14 @@
 //! [`read_token_bundle`] refuses any bundle whose group or other permission
 //! bits (`mode & 0o077`) are non-zero.
 
-use std::fs::File;
-use std::io::{Read, Write};
+use std::fmt;
 use std::path::Path;
 
-use rustix::fs::{CWD, Mode, OFlags, fchmod, fstat, openat};
 use terrane_authz::{Token, TokenBundle as WireTokenBundle};
 use terrane_cbor::CborError;
+use terrane_config::secret::{SecretError, load_secret_file, write_secret_file_atomic};
 use thiserror::Error;
+use zeroize::Zeroize;
 
 /// Exact byte length of an Ed25519 private signing seed (`32` bytes).
 pub const HOLDER_PRIVKEY_LEN: usize = 32;
@@ -53,12 +53,27 @@ pub enum BundleError {
 }
 
 /// Pair of a capability [`Token`] and its 32-byte Ed25519 holder private seed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenBundle {
     /// Decoded capability token.
     pub token: Token,
     /// 32-byte Ed25519 holder private key seed.
     pub holder_privkey: [u8; HOLDER_PRIVKEY_LEN],
+}
+
+impl fmt::Debug for TokenBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenBundle")
+            .field("token", &self.token)
+            .field("holder_privkey", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for TokenBundle {
+    fn drop(&mut self) {
+        self.holder_privkey.zeroize();
+    }
 }
 
 /// Encodes a [`TokenBundle`] as canonical CBOR `[token_cbor_bytes, holder_privkey_32B]`,
@@ -86,59 +101,48 @@ pub fn decode_token_bundle(bytes: &[u8]) -> Result<TokenBundle, BundleError> {
     let wire = WireTokenBundle::decode(bytes)?;
     let holder_privkey: [u8; HOLDER_PRIVKEY_LEN] = wire
         .secret_key
+        .as_slice()
         .try_into()
         .map_err(|_| BundleError::InvalidLayout("holder private key must be 32 bytes"))?;
     Ok(TokenBundle {
-        token: wire.token,
+        token: wire.token.clone(),
         holder_privkey,
     })
 }
 
-/// Writes `bundle` to `path` with strict mode `0600` (owner read/write only).
+/// Atomically writes `bundle` to `path` with strict mode `0600` (owner
+/// read/write only) using a sibling staging file, `fsync`, `rename`, and parent
+/// directory `fsync`.
 ///
 /// # Errors
 ///
 /// Returns [`BundleError`] on encoding or filesystem failure.
 pub fn write_token_bundle(path: &Path, bundle: &TokenBundle) -> Result<(), BundleError> {
-    let encoded = encode_token_bundle(bundle)?;
-    let fd = openat(
-        CWD,
-        path,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(TOKEN_BUNDLE_MODE),
-    )
-    .map_err(|err| std::io::Error::from_raw_os_error(err.raw_os_error()))?;
-    fchmod(&fd, Mode::from_raw_mode(TOKEN_BUNDLE_MODE))
-        .map_err(|err| std::io::Error::from_raw_os_error(err.raw_os_error()))?;
-    let mut file = File::from(fd);
-    file.write_all(&encoded)?;
-    Ok(())
+    let mut encoded = encode_token_bundle(bundle)?;
+    let res = write_secret_file_atomic(path, &encoded).map_err(|err| match err {
+        SecretError::InsecurePermissions { mode } => BundleError::InsecurePermissions { mode },
+        SecretError::Io(io_err) => BundleError::Io(io_err),
+        other => BundleError::Io(std::io::Error::other(other.to_string())),
+    });
+    encoded.zeroize();
+    res
 }
 
-/// Reads and decodes a [`TokenBundle`] from `path`, refusing any file with
-/// group or other permission bits set (`mode & 0o077 != 0`).
+/// Reads and decodes a [`TokenBundle`] from `path`, refusing symlinks,
+/// non-regular files, and any file with group or other permission bits set
+/// (`mode & 0o077 != 0`).
 ///
 /// # Errors
 ///
 /// Returns [`BundleError::InsecurePermissions`] when group/other bits are set,
 /// or [`BundleError`] on I/O or decode failure.
 pub fn read_token_bundle(path: &Path) -> Result<TokenBundle, BundleError> {
-    let fd = openat(
-        CWD,
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|err| std::io::Error::from_raw_os_error(err.raw_os_error()))?;
-    let stat = fstat(&fd).map_err(|err| std::io::Error::from_raw_os_error(err.raw_os_error()))?;
-    let mode = stat.st_mode & 0o777;
-    if (mode & 0o077) != 0 {
-        return Err(BundleError::InsecurePermissions { mode });
-    }
-    let mut file = File::from(fd);
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    decode_token_bundle(&bytes)
+    let secret = load_secret_file(path).map_err(|err| match err {
+        SecretError::InsecurePermissions { mode } => BundleError::InsecurePermissions { mode },
+        SecretError::Io(io_err) => BundleError::Io(io_err),
+        other => BundleError::Io(std::io::Error::other(other.to_string())),
+    })?;
+    decode_token_bundle(secret.as_slice())
 }
 
 #[cfg(test)]

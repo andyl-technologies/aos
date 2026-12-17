@@ -5,8 +5,11 @@
 //! `GET /v1/<domain>/packs/<id>` or URLs returned by `POST /v1/<domain>/presign`
 //! can attach arbitrary HTTP `Range: bytes=...` headers directly against S3/R2.
 
+use std::fmt;
+
 use hmac::{Hmac, Mac};
 use sha2::{Digest as _, Sha256};
+use zeroize::Zeroize;
 
 use crate::error::EdgeError;
 
@@ -16,7 +19,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub const MAX_SIGV4_EXPIRES_SECS: u64 = 604_800;
 
 /// Configuration for generating AWS SigV4 presigned GET URLs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SigV4Config {
     /// Base endpoint URL (`https://<host>` or `http://<host>:<port>`), without trailing slash.
     pub endpoint: String,
@@ -33,6 +36,32 @@ pub struct SigV4Config {
     /// Use path-style URLs (`https://<endpoint>/<bucket>/<key>`) when `true`,
     /// or virtual-hosted style (`https://<bucket>.<host>/<key>`) when `false`.
     pub path_style: bool,
+}
+
+impl fmt::Debug for SigV4Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigV4Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"[REDACTED]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("path_style", &self.path_style)
+            .finish()
+    }
+}
+
+impl Drop for SigV4Config {
+    fn drop(&mut self) {
+        self.secret_access_key.zeroize();
+        if let Some(ref mut token) = self.session_token {
+            token.zeroize();
+        }
+    }
 }
 
 /// Generates an AWS SigV4 presigned GET URL for `object_key` starting at
@@ -457,10 +486,8 @@ mod tests {
             session_token: None,
             path_style: false,
         };
-        let mixed = SigV4Config {
-            endpoint: "https://S3.AmazonAWS.COM".to_owned(),
-            ..lower.clone()
-        };
+        let mut mixed = lower.clone();
+        mixed.endpoint = "https://S3.AmazonAWS.COM".to_owned();
 
         let Ok(url_lower) = presign_get_url(&lower, "test.txt", 1_369_353_600, 86_400) else {
             panic!("lower presign");
@@ -526,10 +553,8 @@ mod tests {
             "https://s3.amazonaws.com:99999",
             "https://[::1",
         ] {
-            let cfg = SigV4Config {
-                endpoint: bad_endpoint.to_owned(),
-                ..base_path_style.clone()
-            };
+            let mut cfg = base_path_style.clone();
+            cfg.endpoint = bad_endpoint.to_owned();
             assert!(
                 matches!(
                     presign_get_url(&cfg, "public/packs/a", 1_700_000_000, 900),
@@ -545,10 +570,8 @@ mod tests {
             "http://[::1]:9000",
             "https://acct.r2.cloudflarestorage.com/",
         ] {
-            let cfg = SigV4Config {
-                endpoint: good_endpoint.to_owned(),
-                ..base_path_style.clone()
-            };
+            let mut cfg = base_path_style.clone();
+            cfg.endpoint = good_endpoint.to_owned();
             assert!(
                 presign_get_url(&cfg, "public/packs/a", 1_700_000_000, 900).is_ok(),
                 "endpoint {good_endpoint:?} should be accepted"
@@ -567,10 +590,8 @@ mod tests {
             "-us-east-1",
             "us-east-1-",
         ] {
-            let cfg = SigV4Config {
-                region: bad_region.to_owned(),
-                ..base_path_style.clone()
-            };
+            let mut cfg = base_path_style.clone();
+            cfg.region = bad_region.to_owned();
             assert!(
                 matches!(
                     presign_get_url(&cfg, "public/packs/a", 1_700_000_000, 900),
@@ -581,10 +602,8 @@ mod tests {
         }
 
         // Rejected virtual-hosted bucket labels.
-        let base_vhost = SigV4Config {
-            path_style: false,
-            ..base_path_style
-        };
+        let mut base_vhost = base_path_style.clone();
+        base_vhost.path_style = false;
         let long_bucket = "a".repeat(64);
         for bad_bucket in [
             "",
@@ -603,10 +622,8 @@ mod tests {
             "bad\nctrl",
             long_bucket.as_str(),
         ] {
-            let cfg = SigV4Config {
-                bucket: bad_bucket.to_owned(),
-                ..base_vhost.clone()
-            };
+            let mut cfg = base_vhost.clone();
+            cfg.bucket = bad_bucket.to_owned();
             assert!(
                 matches!(
                     presign_get_url(&cfg, "public/packs/a", 1_700_000_000, 900),
@@ -618,5 +635,13 @@ mod tests {
 
         // `now == u64::MAX` timestamp formatting does not overflow.
         assert!(presign_get_url(&base_vhost, "public/packs/a", u64::MAX, 900).is_ok());
+
+        // `Debug` output redacts secrets.
+        let mut with_tok = base_vhost.clone();
+        with_tok.session_token = Some("super-secret-sts-token".to_owned());
+        let dbg = format!("{with_tok:?}");
+        assert!(!dbg.contains("secret456"));
+        assert!(!dbg.contains("super-secret-sts-token"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

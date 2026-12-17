@@ -206,6 +206,138 @@ impl Decompressor for ProductionDecompressor {
     }
 }
 
+struct BoundedStreamWriter<W> {
+    inner: W,
+    written: u64,
+    max_bytes: u64,
+}
+
+impl<W: Write> Write for BoundedStreamWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next = self.written.checked_add(buf.len() as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decompressed byte count overflow",
+            )
+        })?;
+        if next > self.max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decompressed NAR stream exceeds configured byte cap",
+            ));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Streams uncompressed bytes from `reader` through a Zstandard frame encoder
+/// into `writer` without buffering the full NAR in RAM, returning the number of
+/// compressed bytes written.
+///
+/// # Errors
+///
+/// Returns any [`io::Error`] from reading, compressing, or writing.
+pub fn compress_zstd_stream<R: Read, W: Write>(
+    mut reader: R,
+    writer: W,
+    level: i32,
+) -> io::Result<u64> {
+    struct CountWriter<W> {
+        inner: W,
+        written: u64,
+    }
+
+    impl<W: Write> Write for CountWriter<W> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.written = self.written.saturating_add(n as u64);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    let counting = CountWriter {
+        inner: writer,
+        written: 0,
+    };
+    let mut encoder = zstd::stream::write::Encoder::new(counting, level)?;
+    io::copy(&mut reader, &mut encoder)?;
+    let counting = encoder.finish()?;
+    Ok(counting.written)
+}
+
+/// Streams Zstandard-compressed bytes from `reader` directly into `writer`,
+/// enforcing an upper bound of `max_bytes` decompressed output bytes without
+/// materializing the full NAR in RAM.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if decompression fails or output exceeds `max_bytes`.
+pub fn decompress_zstd_stream<R: Read, W: Write>(
+    reader: R,
+    writer: W,
+    max_bytes: u64,
+) -> io::Result<u64> {
+    let mut decoder = zstd::stream::read::Decoder::new(reader)?;
+    let mut bounded = BoundedStreamWriter {
+        inner: writer,
+        written: 0,
+        max_bytes,
+    };
+    io::copy(&mut decoder, &mut bounded)?;
+    bounded.flush()?;
+    Ok(bounded.written)
+}
+
+/// Decompresses a NAR archive stream (`None`, `Zstd`, or `Xz`) directly from
+/// `reader` into `writer` with a strict `max_bytes` decompressed output cap,
+/// avoiding 512 MiB in-memory buffering.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if decompression fails or output exceeds `max_bytes`.
+pub fn decompress_nar_stream<R: Read, W: Write>(
+    compression: Compression,
+    mut reader: R,
+    writer: W,
+    max_bytes: u64,
+) -> io::Result<u64> {
+    match compression {
+        Compression::None => {
+            let mut bounded = BoundedStreamWriter {
+                inner: writer,
+                written: 0,
+                max_bytes,
+            };
+            io::copy(&mut reader, &mut bounded)?;
+            bounded.flush()?;
+            Ok(bounded.written)
+        }
+        Compression::Zstd => decompress_zstd_stream(reader, writer, max_bytes),
+        Compression::Xz => {
+            let mut buf_reader = io::BufReader::new(reader);
+            let mut bounded = BoundedStreamWriter {
+                inner: writer,
+                written: 0,
+                max_bytes,
+            };
+            lzma_rs::xz_decompress(&mut buf_reader, &mut bounded)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+            bounded.flush()?;
+            Ok(bounded.written)
+        }
+    }
+}
+
 /// Parsed Nix binary-cache URL target (`Terrane.Nix.Serve.Target`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {

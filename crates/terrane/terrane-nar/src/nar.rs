@@ -20,8 +20,12 @@
 //! canonical encoding produced by [`encode`]: non-zero padding bytes, invalid
 //! or out-of-order names, unexpected tokens, and trailing bytes are all refused.
 
-use terrane_core::base::{ContentRef, valid_name};
+use std::io::{self, Read, Write};
+
+use sha2::{Digest as _, Sha256};
+use terrane_core::base::{ContentRef, Digest, valid_name};
 use terrane_core::tree::Node;
+use thiserror::Error;
 
 /// Leading magic token of every NAR archive (`nix-archive-1`).
 pub const TOK_MAGIC: &[u8] = b"nix-archive-1";
@@ -553,6 +557,487 @@ where
     Some(encode(&lit))
 }
 
+/// Fixed scratch buffer size (64 KiB) used by [`validate_nar_stream`] when
+/// skipping regular file contents and symlink targets without buffering them.
+const NAR_STREAM_BUF_SIZE: usize = 64 * 1024;
+
+/// Maximum byte length of a NAR structural token or directory entry name read
+/// into memory during streaming validation (4 KiB).
+const MAX_NAR_TOKEN_LEN: u64 = 4096;
+
+/// Error returned by [`validate_nar_stream`] or [`serialize_nar_stream`].
+#[derive(Debug, Error)]
+pub enum NarStreamError {
+    /// Underlying reader or writer I/O error.
+    #[error("NAR stream I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    /// Stream ended unexpectedly before completing the NAR archive.
+    #[error("unexpected EOF while reading NAR stream")]
+    UnexpectedEof,
+
+    /// Leading token was not `nix-archive-1`.
+    #[error("invalid NAR magic header")]
+    InvalidMagic,
+
+    /// Encountered an unexpected structural token in the NAR grammar.
+    #[error("unexpected NAR structural token")]
+    UnexpectedToken,
+
+    /// One or more 8-byte alignment padding bytes were non-zero.
+    #[error("non-zero padding byte in NAR string")]
+    NonZeroPadding,
+
+    /// A directory entry name violated [`valid_name`].
+    #[error("invalid directory entry name in NAR")]
+    InvalidName,
+
+    /// Directory entries were duplicate or not in strictly ascending byte order.
+    #[error("directory entries in NAR are not strictly sorted")]
+    UnsortedEntries,
+
+    /// Directory nesting exceeded [`MAX_NAR_DEPTH`].
+    #[error("NAR directory nesting exceeds MAX_NAR_DEPTH ({MAX_NAR_DEPTH})")]
+    DepthLimitExceeded,
+
+    /// Extra bytes appeared after the closing `)` of the root node.
+    #[error("trailing bytes after end of NAR archive")]
+    TrailingBytes,
+
+    /// Total archive byte length overflowed `u64`.
+    #[error("NAR byte length overflowed u64")]
+    SizeOverflow,
+
+    /// Input [`Node`] was not canonical and cannot be serialized as a NAR.
+    #[error("tree node is not canonical")]
+    NotCanonical,
+
+    /// Streamed file callback wrote a different byte count than declared.
+    #[error("streamed file size mismatch: expected {expected} bytes, wrote {actual}")]
+    SizeMismatch {
+        /// Declared file byte length in [`Node::File`].
+        expected: u64,
+        /// Actual byte count written by the file streamer.
+        actual: u64,
+    },
+
+    /// File content provider failed to supply bytes for a referenced file.
+    #[error("content stream failed: {0}")]
+    Content(String),
+}
+
+/// Cryptographic digests and exact byte length computed in a single streaming
+/// pass by [`validate_nar_stream`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarDigestSummary {
+    /// Exact total byte length of the validated NAR stream.
+    pub size: u64,
+    /// SHA-256 digest of the complete NAR byte stream (as used by `.narinfo` `NarHash`).
+    pub sha256: [u8; 32],
+    /// BLAKE3 digest of the complete NAR byte stream.
+    pub blake3: Digest,
+}
+
+const fn pad_u64(len: u64) -> usize {
+    ((8 - (len % 8)) % 8) as usize
+}
+
+struct HashingNarReader<R> {
+    inner: R,
+    sha256: Sha256,
+    blake3: blake3::Hasher,
+    total_bytes: u64,
+}
+
+impl<R: Read> HashingNarReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            sha256: Sha256::new(),
+            blake3: blake3::Hasher::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn read_exact_bytes(&mut self, buf: &mut [u8]) -> Result<(), NarStreamError> {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match self.inner.read(&mut buf[filled..]) {
+                Ok(0) => return Err(NarStreamError::UnexpectedEof),
+                Ok(n) => {
+                    self.sha256.update(&buf[filled..filled + n]);
+                    self.blake3.update(&buf[filled..filled + n]);
+                    self.total_bytes = self
+                        .total_bytes
+                        .checked_add(n as u64)
+                        .ok_or(NarStreamError::SizeOverflow)?;
+                    filled += n;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(NarStreamError::Io(err)),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_u64_le(&mut self) -> Result<u64, NarStreamError> {
+        let mut hdr = [0u8; 8];
+        self.read_exact_bytes(&mut hdr)?;
+        Ok(u64::from_le_bytes(hdr))
+    }
+
+    fn read_padding(&mut self, len: u64) -> Result<(), NarStreamError> {
+        let padding = pad_u64(len);
+        if padding == 0 {
+            return Ok(());
+        }
+        let mut pad_buf = [0u8; 7];
+        self.read_exact_bytes(&mut pad_buf[..padding])?;
+        if pad_buf[..padding].iter().any(|&b| b != 0) {
+            return Err(NarStreamError::NonZeroPadding);
+        }
+        Ok(())
+    }
+
+    fn read_small_str(&mut self) -> Result<Vec<u8>, NarStreamError> {
+        let len = self.read_u64_le()?;
+        if len > MAX_NAR_TOKEN_LEN {
+            return Err(NarStreamError::UnexpectedToken);
+        }
+        let len_usize = usize::try_from(len).map_err(|_| NarStreamError::UnexpectedToken)?;
+        let mut out = vec![0u8; len_usize];
+        self.read_exact_bytes(&mut out)?;
+        self.read_padding(len)?;
+        Ok(out)
+    }
+
+    fn expect_str(&mut self, expected: &[u8]) -> Result<(), NarStreamError> {
+        let len = self.read_u64_le()?;
+        if len != expected.len() as u64 {
+            return Err(NarStreamError::UnexpectedToken);
+        }
+        let mut buf = [0u8; 32];
+        let slice = if expected.len() <= buf.len() {
+            &mut buf[..expected.len()]
+        } else {
+            return Err(NarStreamError::UnexpectedToken);
+        };
+        self.read_exact_bytes(slice)?;
+        if slice != expected {
+            return Err(NarStreamError::UnexpectedToken);
+        }
+        self.read_padding(len)?;
+        Ok(())
+    }
+
+    fn skip_str(&mut self, scratch: &mut [u8]) -> Result<(), NarStreamError> {
+        let len = self.read_u64_le()?;
+        let mut rem = len;
+        while rem > 0 {
+            let chunk = usize::try_from(rem.min(scratch.len() as u64)).unwrap_or(scratch.len());
+            self.read_exact_bytes(&mut scratch[..chunk])?;
+            rem -= chunk as u64;
+        }
+        self.read_padding(len)?;
+        Ok(())
+    }
+
+    fn verify_eof(&mut self) -> Result<(), NarStreamError> {
+        let mut probe = [0u8; 1];
+        loop {
+            match self.inner.read(&mut probe) {
+                Ok(0) => return Ok(()),
+                Ok(_) => return Err(NarStreamError::TrailingBytes),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(NarStreamError::Io(err)),
+            }
+        }
+    }
+
+    fn finish(self) -> NarDigestSummary {
+        let sha256: [u8; 32] = self.sha256.finalize().into();
+        let blake3 = Digest::new(*self.blake3.finalize().as_bytes());
+        NarDigestSummary {
+            size: self.total_bytes,
+            sha256,
+            blake3,
+        }
+    }
+}
+
+/// Validates a canonical `nix-archive-1` stream in a single pass with
+/// `O(depth)` memory (bounded by [`MAX_NAR_DEPTH`]) while simultaneously
+/// computing its exact byte length, SHA-256 digest, and BLAKE3 digest.
+///
+/// Unlike [`parse`], this function never materializes file contents or a full
+/// [`Lit`] tree in RAM, making it safe for multi-GiB Nix store paths.
+///
+/// # Errors
+///
+/// Returns [`NarStreamError`] if the stream violates canonical NAR framing,
+/// has non-zero padding bytes, unsorted or invalid entry names, exceeds
+/// [`MAX_NAR_DEPTH`], has trailing bytes, or encounters an I/O failure.
+pub fn validate_nar_stream<R: Read>(reader: R) -> Result<NarDigestSummary, NarStreamError> {
+    enum State {
+        ExpectNode,
+        NextEntry,
+    }
+
+    struct DirFrame {
+        previous: Option<Vec<u8>>,
+        current_name: Option<Vec<u8>>,
+    }
+
+    let mut r = HashingNarReader::new(reader);
+    let mut scratch = vec![0u8; NAR_STREAM_BUF_SIZE];
+
+    r.expect_str(TOK_MAGIC).map_err(|err| match err {
+        NarStreamError::UnexpectedToken => NarStreamError::InvalidMagic,
+        other => other,
+    })?;
+
+    let mut frames: Vec<DirFrame> = Vec::new();
+    let mut state = State::ExpectNode;
+
+    loop {
+        match state {
+            State::ExpectNode => {
+                r.expect_str(TOK_OPEN)?;
+                r.expect_str(TOK_TYPE)?;
+                let kind = r.read_small_str()?;
+
+                let node_finished = if kind == TOK_REGULAR {
+                    let tag = r.read_small_str()?;
+                    if tag == TOK_EXECUTABLE {
+                        r.expect_str(b"")?;
+                        r.expect_str(TOK_CONTENTS)?;
+                        r.skip_str(&mut scratch)?;
+                        r.expect_str(TOK_CLOSE)?;
+                    } else if tag == TOK_CONTENTS {
+                        r.skip_str(&mut scratch)?;
+                        r.expect_str(TOK_CLOSE)?;
+                    } else {
+                        return Err(NarStreamError::UnexpectedToken);
+                    }
+                    true
+                } else if kind == TOK_SYMLINK {
+                    r.expect_str(TOK_TARGET)?;
+                    r.skip_str(&mut scratch)?;
+                    r.expect_str(TOK_CLOSE)?;
+                    true
+                } else if kind == TOK_DIRECTORY {
+                    if frames.len() >= MAX_NAR_DEPTH {
+                        return Err(NarStreamError::DepthLimitExceeded);
+                    }
+                    frames.push(DirFrame {
+                        previous: None,
+                        current_name: None,
+                    });
+                    state = State::NextEntry;
+                    false
+                } else {
+                    return Err(NarStreamError::UnexpectedToken);
+                };
+
+                if node_finished {
+                    if let Some(frame) = frames.last_mut() {
+                        r.expect_str(TOK_CLOSE)?;
+                        let name = frame
+                            .current_name
+                            .take()
+                            .ok_or(NarStreamError::UnexpectedToken)?;
+                        frame.previous = Some(name);
+                        state = State::NextEntry;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            State::NextEntry => {
+                let tag = r.read_small_str()?;
+                if tag == TOK_CLOSE {
+                    let _ = frames.pop().ok_or(NarStreamError::UnexpectedToken)?;
+                    if let Some(parent) = frames.last_mut() {
+                        r.expect_str(TOK_CLOSE)?;
+                        let name = parent
+                            .current_name
+                            .take()
+                            .ok_or(NarStreamError::UnexpectedToken)?;
+                        parent.previous = Some(name);
+                        state = State::NextEntry;
+                    } else {
+                        break;
+                    }
+                } else if tag == TOK_ENTRY {
+                    r.expect_str(TOK_OPEN)?;
+                    r.expect_str(TOK_NAME)?;
+                    let name = r.read_small_str()?;
+                    if !valid_name(&name) {
+                        return Err(NarStreamError::InvalidName);
+                    }
+                    let frame = frames.last_mut().ok_or(NarStreamError::UnexpectedToken)?;
+                    if let Some(prev) = &frame.previous
+                        && prev.as_slice() >= name.as_slice()
+                    {
+                        return Err(NarStreamError::UnsortedEntries);
+                    }
+                    r.expect_str(TOK_NODE)?;
+                    frame.current_name = Some(name);
+                    state = State::ExpectNode;
+                } else {
+                    return Err(NarStreamError::UnexpectedToken);
+                }
+            }
+        }
+    }
+
+    r.verify_eof()?;
+    Ok(r.finish())
+}
+
+struct CountingWriter<'a, W: ?Sized> {
+    inner: &'a mut W,
+    written: u64,
+}
+
+impl<W: Write + ?Sized> Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written = self
+            .written
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "NAR length overflow"))?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_str_stream<W: Write>(
+    writer: &mut CountingWriter<'_, W>,
+    text: &[u8],
+) -> Result<(), NarStreamError> {
+    let len = text.len() as u64;
+    writer.write_all(&len.to_le_bytes())?;
+    writer.write_all(text)?;
+    let padding = pad(text.len());
+    if padding > 0 {
+        let zeros = [0u8; 7];
+        writer.write_all(&zeros[..padding])?;
+    }
+    Ok(())
+}
+
+/// Streams a canonical [`Node`] directly into `writer` as a `nix-archive-1`
+/// archive with `O(depth)` memory, avoiding materialization of an intermediate
+/// [`Lit`] tree.
+///
+/// For each regular file, `stream_file` receives the file's [`ContentRef`] and
+/// a writable sink and must write exactly `size` bytes into the sink. Returns
+/// the total number of NAR bytes written.
+///
+/// # Errors
+///
+/// Returns [`NarStreamError::NotCanonical`] if `node` is not canonical,
+/// [`NarStreamError::SizeMismatch`] if `stream_file` writes a byte count
+/// different from the node's declared `size`, or any I/O or callback error.
+pub fn serialize_nar_stream<D, W, F>(
+    node: &Node<D>,
+    writer: &mut W,
+    mut stream_file: F,
+) -> Result<u64, NarStreamError>
+where
+    W: Write,
+    F: FnMut(&ContentRef<D>, &mut dyn Write) -> Result<(), NarStreamError>,
+{
+    if !expressible(node) {
+        return Err(NarStreamError::NotCanonical);
+    }
+
+    enum Task<'a, D> {
+        Node(&'a Node<D>),
+        Entry { name: &'a [u8], child: &'a Node<D> },
+        Close,
+    }
+
+    let mut out = CountingWriter {
+        inner: writer,
+        written: 0,
+    };
+    write_str_stream(&mut out, TOK_MAGIC)?;
+
+    let mut stack = vec![Task::Node(node)];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Node(cur) => {
+                write_str_stream(&mut out, TOK_OPEN)?;
+                write_str_stream(&mut out, TOK_TYPE)?;
+                match cur {
+                    Node::File {
+                        executable,
+                        size,
+                        content,
+                    } => {
+                        write_str_stream(&mut out, TOK_REGULAR)?;
+                        if *executable {
+                            write_str_stream(&mut out, TOK_EXECUTABLE)?;
+                            write_str_stream(&mut out, b"")?;
+                        }
+                        write_str_stream(&mut out, TOK_CONTENTS)?;
+                        out.write_all(&size.to_le_bytes())?;
+
+                        let before = out.written;
+                        stream_file(content, &mut out)?;
+                        let actual = out.written.saturating_sub(before);
+                        if actual != *size {
+                            return Err(NarStreamError::SizeMismatch {
+                                expected: *size,
+                                actual,
+                            });
+                        }
+
+                        let padding = pad_u64(*size);
+                        if padding > 0 {
+                            let zeros = [0u8; 7];
+                            out.write_all(&zeros[..padding])?;
+                        }
+                        write_str_stream(&mut out, TOK_CLOSE)?;
+                    }
+                    Node::Symlink(target) => {
+                        write_str_stream(&mut out, TOK_SYMLINK)?;
+                        write_str_stream(&mut out, TOK_TARGET)?;
+                        write_str_stream(&mut out, target)?;
+                        write_str_stream(&mut out, TOK_CLOSE)?;
+                    }
+                    Node::Dir(entries) => {
+                        write_str_stream(&mut out, TOK_DIRECTORY)?;
+                        stack.push(Task::Close);
+                        for (name, child) in entries.iter().rev() {
+                            stack.push(Task::Entry { name, child });
+                        }
+                    }
+                }
+            }
+            Task::Entry { name, child } => {
+                write_str_stream(&mut out, TOK_ENTRY)?;
+                write_str_stream(&mut out, TOK_OPEN)?;
+                write_str_stream(&mut out, TOK_NAME)?;
+                write_str_stream(&mut out, name)?;
+                write_str_stream(&mut out, TOK_NODE)?;
+                stack.push(Task::Close);
+                stack.push(Task::Node(child));
+            }
+            Task::Close => {
+                write_str_stream(&mut out, TOK_CLOSE)?;
+            }
+        }
+    }
+
+    Ok(out.written)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,5 +1141,100 @@ mod tests {
             very_deep = Lit::Dir(vec![(b"x".to_vec(), very_deep)]);
         }
         drop(very_deep);
+    }
+
+    #[test]
+    fn streaming_nar_validator_and_serializer_match_in_memory_and_reject_corrupt() {
+        let tree = Lit::Dir(vec![
+            (
+                b"bin".to_vec(),
+                Lit::Dir(vec![(
+                    b"run".to_vec(),
+                    Lit::File {
+                        executable: true,
+                        contents: b"#!/bin/sh\necho hello\n".to_vec(),
+                    },
+                )]),
+            ),
+            (
+                b"data.bin".to_vec(),
+                Lit::File {
+                    executable: false,
+                    contents: vec![0x5Au8; 150_000],
+                },
+            ),
+            (b"link".to_vec(), Lit::Symlink(b"bin/run".to_vec())),
+        ]);
+
+        let expected_nar = encode(&tree);
+        let expected_sha256: [u8; 32] = Sha256::digest(&expected_nar).into();
+        let expected_blake3 = Digest::new(*blake3::hash(&expected_nar).as_bytes());
+
+        let Ok(summary) = validate_nar_stream(io::Cursor::new(&expected_nar)) else {
+            panic!("validate_nar_stream");
+        };
+        assert_eq!(summary.size, expected_nar.len() as u64);
+        assert_eq!(summary.sha256, expected_sha256);
+        assert_eq!(summary.blake3, expected_blake3);
+
+        // Stream-serialize from Node and confirm bit-for-bit equality with `encode(&tree)`.
+        let mut blobs = std::collections::BTreeMap::new();
+        let node: Node<usize> = store(
+            &mut |bytes| {
+                let id = blobs.len();
+                blobs.insert(id, bytes.to_vec());
+                ContentRef::Inline(id)
+            },
+            &tree,
+        );
+        let mut streamed_nar = Vec::new();
+        let Ok(written) = serialize_nar_stream(&node, &mut streamed_nar, |cref, sink| {
+            let id = match cref {
+                ContentRef::Inline(i) | ContentRef::Chunked(i) => i,
+            };
+            let bytes = blobs
+                .get(id)
+                .ok_or_else(|| NarStreamError::Content("missing blob".to_owned()))?;
+            sink.write_all(bytes)?;
+            Ok(())
+        }) else {
+            panic!("serialize_nar_stream");
+        };
+        assert_eq!(written, expected_nar.len() as u64);
+        assert_eq!(streamed_nar, expected_nar);
+
+        // Trailing byte rejected.
+        let mut with_trailing = expected_nar.clone();
+        with_trailing.push(0);
+        assert!(matches!(
+            validate_nar_stream(io::Cursor::new(&with_trailing)),
+            Err(NarStreamError::TrailingBytes)
+        ));
+
+        // Non-zero padding rejected (`nix-archive-1` is 13 bytes -> padding at 8+13).
+        let mut bad_pad = expected_nar.clone();
+        bad_pad[8 + 13] = 0x01;
+        assert!(matches!(
+            validate_nar_stream(io::Cursor::new(&bad_pad)),
+            Err(NarStreamError::NonZeroPadding)
+        ));
+
+        // Unsorted entries rejected.
+        let unsorted = Lit::Dir(vec![
+            (b"z".to_vec(), Lit::Symlink(b"a".to_vec())),
+            (b"a".to_vec(), Lit::Symlink(b"b".to_vec())),
+        ]);
+        assert!(matches!(
+            validate_nar_stream(io::Cursor::new(encode(&unsorted))),
+            Err(NarStreamError::UnsortedEntries)
+        ));
+
+        // Size mismatch in `serialize_nar_stream` fails closed.
+        let mut bad_out = Vec::new();
+        let size_err = serialize_nar_stream(&node, &mut bad_out, |_cref, sink| {
+            sink.write_all(b"short")?;
+            Ok(())
+        });
+        assert!(matches!(size_err, Err(NarStreamError::SizeMismatch { .. })));
     }
 }

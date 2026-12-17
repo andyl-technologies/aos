@@ -24,6 +24,8 @@ rust_library(
     deps = [
         "//crates/terrane/terrane-core:terrane_core",
     ] + aos_crates_deps([
+        "blake3",
+        "sha2",
         "thiserror",
     ]),
 )
