@@ -450,6 +450,11 @@ fn resolve_args(cli: &Cli) -> Result<ResolvedCompactorArgs, String> {
                     discovered.insert(exp.domain.clone());
                 }
             }
+            for cache in &cfg.caches {
+                if cache.domain.is_valid() {
+                    discovered.insert(cache.domain.clone());
+                }
+            }
         }
         if discovered.is_empty() {
             if cli.all_domains && loaded.is_none() {

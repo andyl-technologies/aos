@@ -12,22 +12,23 @@ use std::sync::{Arc, Mutex};
 use aos_linux_fsverity::measure_verity;
 use async_trait::async_trait;
 use bytes::Bytes;
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, openat, unlinkat};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, fstat, openat, renameat, unlinkat};
 use rustix::time::{ClockId, clock_gettime};
+use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::chunker::ChunkerProfile;
 use terrane_core::ident::{FILE_DOMAIN, hex_encode, object_id};
 use terrane_format::manifest::decode_manifest;
 use terrane_host_ipc::IpcErrorCode;
 use terrane_host_model::cache::{Lease, Ledger, Quarantined};
-use terrane_host_model::evict::{Queues, plan_preferring};
 use terrane_host_model::seal::Dir;
 use terrane_host_model::system::{DEFAULT_BLOCK_SIZE, block_aligned, sealed_disk_charge};
 use terrane_tiers::{HomeStore, TieredReader};
 
 use crate::chunk_store::{ChunkReadOutcome, ChunkStore};
 use crate::error::CacheDaemonError;
-use crate::lease_store::LeaseStore;
+use crate::evict::IndexedQueues;
+use crate::lease_store::{LeaseJournalOp, LeaseStore, OwnedLease};
 use crate::sealer_client::SealerClient;
 use crate::singleflight::SingleFlight;
 
@@ -187,14 +188,19 @@ pub struct HostCacheConfig {
     pub limit_bytes: u64,
     /// Grace period in seconds after explicit lease release.
     pub grace_secs: u64,
-    /// Maximum queue heads examined per S3-FIFO eviction pass.
+    /// Minimum/base number of queue heads examined per S3-FIFO eviction pass.
     pub scan_limit: usize,
+    /// When `true` (default), scales the effective eviction scan budget up to
+    /// `max(scan_limit, 4 * queue_len)` so caches with more than `scan_limit`
+    /// accessed or pinned entries never wedge at `QuotaExceeded`.
+    pub scale_scan_limit_with_queue: bool,
     /// Filesystem block size in bytes (typically 4096).
     pub block_size: u64,
 }
 
 impl HostCacheConfig {
-    /// Creates a configuration with standard defaults (`block_size = 4096`, `scan_limit = 256`).
+    /// Creates a configuration with standard defaults (`block_size = 4096`,
+    /// `scan_limit = 256`, `scale_scan_limit_with_queue = true`).
     #[must_use]
     pub fn new(root: PathBuf, limit_bytes: u64, grace_secs: u64) -> Self {
         Self {
@@ -202,6 +208,7 @@ impl HostCacheConfig {
             limit_bytes,
             grace_secs,
             scan_limit: 256,
+            scale_scan_limit_with_queue: true,
             block_size: DEFAULT_BLOCK_SIZE,
         }
     }
@@ -265,30 +272,46 @@ struct DaemonState {
     next_quarantine: u64,
     reservations: BTreeMap<u64, u64>,
     next_reservation: u64,
-    leases: Vec<Lease<Digest>>,
+    leases: BTreeMap<u64, Lease<Digest>>,
     lease_owners: BTreeMap<u64, u32>,
     /// Secondary refcount index of active leases referencing each digest for
     /// `O(log K)` eviction pinning checks.
     lease_pin_counts: BTreeMap<Digest, usize>,
-    /// Per-digest map of `lease_id -> expiry` supporting exact `now < expiry`
-    /// pin checks without scanning all leases.
+    /// Per-digest map of `lease_id -> expiry` supporting `O(log K)` exact
+    /// `now < expiry` pin and live-lease checks without scanning all leases.
     lease_key_expiries: BTreeMap<Digest, BTreeMap<u64, u64>>,
     next_lease: u64,
-    queues: Queues<Digest>,
+    queues: IndexedQueues<Digest>,
     sealed_meta: BTreeMap<Digest, SealedInfo>,
     /// Maps each resident sealed `file_id` to the chunk digests it covers.
     covered_by: BTreeMap<Digest, Vec<Digest>>,
+    /// Reverse refcount index `chunk_id -> number of resident sealed files covering it`
+    /// for fast covered-chunk preference checks during eviction.
+    covered_chunk_counts: BTreeMap<Digest, usize>,
     handles: BTreeMap<u64, OpenHandle>,
+    /// Secondary refcount index `file_id -> open handle count` for fast pin checks.
+    handle_file_counts: BTreeMap<Digest, usize>,
+    /// Secondary refcount index `inode -> open handle count` for fast draining cleanup.
+    handle_inode_counts: BTreeMap<u64, usize>,
     next_handle: u64,
     conn_handles: BTreeMap<u64, BTreeSet<u64>>,
     /// Unlinked inodes still open: `inode -> charged_bytes`.
     draining: BTreeMap<u64, u64>,
+    /// Incrementally maintained sum of `draining.values()`.
+    draining_total: u64,
     /// Debounced last-access timestamp (60-second buckets) per digest for LRU telemetry.
     last_access: BTreeMap<Digest, u64>,
 }
 
 /// Access-timestamp debounce granularity in seconds (one write per 60s bucket per digest).
 const ACCESS_BUCKET_SECS: u64 = 60;
+
+/// File name under `state/` storing persisted `covered_by` sealed->chunk mappings.
+const COVERED_STATE_FILE_NAME: &str = "covered";
+
+/// Maximum retry iterations in `reserve_with_eviction` when concurrent writers
+/// consume freshly evicted quota before a reservation is recorded.
+const MAX_RESERVE_RETRIES: usize = 8;
 
 impl DaemonState {
     fn new(limit_bytes: u64) -> Self {
@@ -299,18 +322,22 @@ impl DaemonState {
             next_quarantine: 0,
             reservations: BTreeMap::new(),
             next_reservation: 1,
-            leases: Vec::new(),
+            leases: BTreeMap::new(),
             lease_owners: BTreeMap::new(),
             lease_pin_counts: BTreeMap::new(),
             lease_key_expiries: BTreeMap::new(),
             next_lease: 1,
-            queues: Queues::empty(limit_bytes),
+            queues: IndexedQueues::empty(limit_bytes),
             sealed_meta: BTreeMap::new(),
             covered_by: BTreeMap::new(),
+            covered_chunk_counts: BTreeMap::new(),
             handles: BTreeMap::new(),
+            handle_file_counts: BTreeMap::new(),
+            handle_inode_counts: BTreeMap::new(),
             next_handle: 1,
             conn_handles: BTreeMap::new(),
             draining: BTreeMap::new(),
+            draining_total: 0,
             last_access: BTreeMap::new(),
         }
     }
@@ -329,11 +356,186 @@ impl DaemonState {
     }
 
     fn draining_bytes(&self) -> u64 {
-        self.draining.values().copied().sum()
+        self.draining_total
     }
 
     fn total_charge(&self) -> u64 {
-        self.ledger.total().saturating_add(self.draining_bytes())
+        self.ledger.total().saturating_add(self.draining_total)
+    }
+
+    fn insert_resident_entry(&mut self, key: Digest, kind: ResidentKind, size: u64) -> bool {
+        if self.entries.contains_key(&key) {
+            return false;
+        }
+        self.entries.insert(
+            key,
+            ResidentEntry {
+                kind,
+                size,
+                pending: false,
+            },
+        );
+        self.queues.insert_in_place(key, size);
+        self.ledger.resident = self.ledger.resident.saturating_add(size);
+        true
+    }
+
+    fn remove_entry(&mut self, key: &Digest) -> Option<ResidentEntry> {
+        let removed = self.entries.remove(key)?;
+        if removed.pending {
+            self.ledger.pending = self.ledger.pending.saturating_sub(removed.size);
+        } else {
+            self.ledger.resident = self.ledger.resident.saturating_sub(removed.size);
+        }
+        self.last_access.remove(key);
+        Some(removed)
+    }
+
+    fn mark_entry_pending(&mut self, key: &Digest) -> Option<(ResidentKind, u64)> {
+        let entry = self.entries.get_mut(key)?;
+        if entry.pending {
+            return None;
+        }
+        entry.pending = true;
+        self.ledger.resident = self.ledger.resident.saturating_sub(entry.size);
+        self.ledger.pending = self.ledger.pending.saturating_add(entry.size);
+        Some((entry.kind, entry.size))
+    }
+
+    fn restore_pending_entry(&mut self, key: Digest, size: u64) {
+        if let Some(entry) = self.entries.get_mut(&key)
+            && entry.pending
+        {
+            entry.pending = false;
+            self.ledger.pending = self.ledger.pending.saturating_sub(entry.size);
+            self.ledger.resident = self.ledger.resident.saturating_add(entry.size);
+            self.queues.insert_in_place(key, size);
+        }
+    }
+
+    fn add_quarantined(&mut self, q: Quarantined<Digest>) {
+        self.ledger.resident = self.ledger.resident.saturating_add(q.size);
+        self.quarantined.push(q);
+    }
+
+    fn remove_quarantined(&mut self, quarantine_id: u64) {
+        let mut removed_bytes = 0u64;
+        self.quarantined.retain(|q| {
+            if q.id == quarantine_id {
+                removed_bytes = removed_bytes.saturating_add(q.size);
+                false
+            } else {
+                true
+            }
+        });
+        self.ledger.resident = self.ledger.resident.saturating_sub(removed_bytes);
+    }
+
+    fn add_reservation(&mut self, amount: u64) -> u64 {
+        let rid = self.next_reservation;
+        self.next_reservation = rid.saturating_add(1);
+        self.reservations.insert(rid, amount);
+        self.ledger.reserved = self.ledger.reserved.saturating_add(amount);
+        rid
+    }
+
+    fn remove_reservation(&mut self, res_id: u64) {
+        if let Some(amount) = self.reservations.remove(&res_id) {
+            self.ledger.reserved = self.ledger.reserved.saturating_sub(amount);
+        }
+    }
+
+    fn insert_draining(&mut self, inode: u64, charge: u64) {
+        if let Some(prev) = self.draining.insert(inode, charge) {
+            self.draining_total = self.draining_total.saturating_sub(prev);
+        }
+        self.draining_total = self.draining_total.saturating_add(charge);
+    }
+
+    fn insert_draining_if_absent(&mut self, inode: u64, charge: u64) {
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.draining.entry(inode) {
+            slot.insert(charge);
+            self.draining_total = self.draining_total.saturating_add(charge);
+        }
+    }
+
+    fn remove_draining(&mut self, inode: u64) {
+        if let Some(prev) = self.draining.remove(&inode) {
+            self.draining_total = self.draining_total.saturating_sub(prev);
+        }
+    }
+
+    fn set_covered_by(&mut self, file_id: Digest, chunks: Vec<Digest>) {
+        self.remove_covered_by(&file_id);
+        let mut unique = BTreeSet::new();
+        let mut deduped = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            if unique.insert(chunk) {
+                *self.covered_chunk_counts.entry(chunk).or_insert(0) += 1;
+                deduped.push(chunk);
+            }
+        }
+        if !deduped.is_empty() {
+            self.covered_by.insert(file_id, deduped);
+        }
+    }
+
+    fn remove_covered_by(&mut self, file_id: &Digest) -> bool {
+        let Some(chunks) = self.covered_by.remove(file_id) else {
+            return false;
+        };
+        for chunk in chunks {
+            if let Some(count) = self.covered_chunk_counts.get_mut(&chunk) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.covered_chunk_counts.remove(&chunk);
+                }
+            }
+        }
+        true
+    }
+
+    fn track_handle(&mut self, conn_id: u64, file_id: Digest, inode: u64) -> u64 {
+        let hid = self.next_handle;
+        self.next_handle = hid.saturating_add(1);
+        self.handles.insert(
+            hid,
+            OpenHandle {
+                conn_id,
+                file_id,
+                inode,
+            },
+        );
+        self.conn_handles.entry(conn_id).or_default().insert(hid);
+        *self.handle_file_counts.entry(file_id).or_insert(0) += 1;
+        *self.handle_inode_counts.entry(inode).or_insert(0) += 1;
+        hid
+    }
+
+    fn untrack_handle(&mut self, handle_id: u64) -> Option<OpenHandle> {
+        let h = self.handles.remove(&handle_id)?;
+        if let Some(count) = self.handle_file_counts.get_mut(&h.file_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.handle_file_counts.remove(&h.file_id);
+            }
+        }
+        let inode_now_zero = match self.handle_inode_counts.get_mut(&h.inode) {
+            Some(count) => {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.handle_inode_counts.remove(&h.inode);
+                    true
+                } else {
+                    false
+                }
+            }
+            None => true,
+        };
+        if inode_now_zero {
+            self.remove_draining(h.inode);
+        }
+        Some(h)
     }
 
     fn index_lease(&mut self, lease: &Lease<Digest>) {
@@ -379,6 +581,7 @@ impl DaemonState {
         }
     }
 
+    #[cfg(test)]
     fn is_lease_pinned(&self, now: u64, key: &Digest) -> bool {
         if self.lease_pin_counts.get(key).copied().unwrap_or(0) == 0 {
             return false;
@@ -404,32 +607,37 @@ impl DaemonState {
         key: &Digest,
         peer_uid: Option<u32>,
     ) -> bool {
-        self.lease_authorized_for_uid(lease_id, peer_uid)
-            && self
-                .leases
-                .iter()
-                .any(|l| l.id == lease_id && l.live(now) && l.keys.contains(key))
+        if !self.lease_authorized_for_uid(lease_id, peer_uid) {
+            return false;
+        }
+        let Some(lease) = self.leases.get(&lease_id) else {
+            return false;
+        };
+        if !lease.live(now) {
+            return false;
+        }
+        self.lease_key_expiries
+            .get(key)
+            .is_some_and(|expiries| expiries.get(&lease_id).is_some_and(|&exp| now < exp))
     }
 
     fn prune_expired_leases(&mut self, now: u64) {
-        let mut expired = Vec::new();
-        self.leases.retain(|l| {
-            if l.pins(now) {
-                true
-            } else {
-                expired.push(l.clone());
-                false
+        let expired_ids: Vec<u64> = self
+            .leases
+            .iter()
+            .filter_map(|(&id, l)| (!l.pins(now)).then_some(id))
+            .collect();
+        for id in expired_ids {
+            if let Some(lease) = self.leases.remove(&id) {
+                self.unindex_lease(&lease);
             }
-        });
-        for lease in &expired {
-            self.unindex_lease(lease);
-            self.lease_owners.remove(&lease.id);
+            self.lease_owners.remove(&id);
         }
     }
 
-    fn leases_with_owners_snapshot(&self) -> Vec<(Lease<Digest>, Option<u32>)> {
+    fn leases_with_owners_snapshot(&self) -> Vec<OwnedLease> {
         self.leases
-            .iter()
+            .values()
             .cloned()
             .map(|lease| {
                 let owner = self.lease_owners.get(&lease.id).copied();
@@ -438,19 +646,13 @@ impl DaemonState {
             .collect()
     }
 
-    fn has_open_handle(&self, key: &Digest) -> bool {
-        self.handles.values().any(|h| &h.file_id == key)
-    }
-
-    fn non_reclaimable(&self, now: u64, key: &Digest) -> bool {
-        self.is_lease_pinned(now, key) || self.has_open_handle(key)
-    }
-
+    #[cfg(test)]
     fn is_covered(&self, key: &Digest) -> bool {
-        self.covered_by.values().any(|chunks| chunks.contains(key))
+        self.covered_chunk_counts.get(key).copied().unwrap_or(0) > 0
     }
 
-    fn recompute_ledger(&mut self) {
+    #[cfg(test)]
+    fn recomputed_ledger_for_check(&self) -> Ledger {
         let mut resident = 0u64;
         let mut pending = 0u64;
         for entry in self.entries.values() {
@@ -464,11 +666,11 @@ impl DaemonState {
             resident = resident.saturating_add(q.size);
         }
         let reserved = self.reservations.values().copied().sum();
-        self.ledger = Ledger {
+        Ledger {
             resident,
             reserved,
             pending,
-        };
+        }
     }
 }
 
@@ -478,6 +680,8 @@ pub struct HostCacheDaemon {
     chunk_store: Arc<ChunkStore>,
     lease_store: Arc<LeaseStore>,
     lease_persist_lock: tokio::sync::Mutex<()>,
+    access_log_lock: Arc<Mutex<()>>,
+    covered_persist_lock: Arc<Mutex<()>>,
     sealer: SealerClient,
     upstream: Arc<dyn UpstreamFetcher>,
     clock: Arc<dyn HostClock>,
@@ -530,6 +734,8 @@ impl HostCacheDaemon {
             chunk_store,
             lease_store,
             lease_persist_lock: tokio::sync::Mutex::new(()),
+            access_log_lock: Arc::new(Mutex::new(())),
+            covered_persist_lock: Arc::new(Mutex::new(())),
             sealer,
             upstream,
             clock,
@@ -543,7 +749,8 @@ impl HostCacheDaemon {
     }
 
     /// Runs coordinated startup recovery across `terrane-seal`, `chunks/`,
-    /// `quarantine/`, and durable `state/leases`.
+    /// `quarantine/`, durable `state/leases` (+ `state/leases.journal`), and
+    /// persisted `state/covered` mappings.
     ///
     /// # Errors
     ///
@@ -553,17 +760,20 @@ impl HostCacheDaemon {
         let sealed_entries = self.sealer.sync_recover(verify_full).await?;
         let chunk_store = Arc::clone(&self.chunk_store);
         let lease_store = Arc::clone(&self.lease_store);
+        let state_dir = Arc::clone(&self.state_dir_fd);
 
-        let (chunk_report, leases_with_owners) = tokio::task::spawn_blocking(move || {
-            let report = chunk_store.recover_on_startup()?;
-            let leases = lease_store.load_with_owners()?;
-            Ok::<_, CacheDaemonError>((report, leases))
-        })
-        .await
-        .map_err(|err| CacheDaemonError::Io {
-            operation: "join startup recovery task",
-            source: std::io::Error::other(err.to_string()),
-        })??;
+        let (chunk_report, leases_with_owners, persisted_covered) =
+            tokio::task::spawn_blocking(move || {
+                let report = chunk_store.recover_on_startup()?;
+                let leases = lease_store.load_with_owners()?;
+                let covered = load_covered_map(state_dir.as_fd());
+                Ok::<_, CacheDaemonError>((report, leases, covered))
+            })
+            .await
+            .map_err(|err| CacheDaemonError::Io {
+                operation: "join startup recovery task",
+                source: std::io::Error::other(err.to_string()),
+            })??;
         let chunks = chunk_report.chunks;
         let quarantined = chunk_report.quarantined;
 
@@ -578,7 +788,7 @@ impl HostCacheDaemon {
                 st.lease_owners.insert(lease.id, uid);
             }
             st.index_lease(&lease);
-            st.leases.push(lease);
+            st.leases.insert(lease.id, lease);
         }
         st.next_lease = next_lease;
 
@@ -586,7 +796,7 @@ impl HostCacheDaemon {
         for (qid, key, size) in quarantined {
             let charge = block_aligned(block_size, size);
             next_q = next_q.max(qid.saturating_add(1));
-            st.quarantined.push(Quarantined {
+            st.add_quarantined(Quarantined {
                 id: qid,
                 key,
                 size: charge,
@@ -594,31 +804,20 @@ impl HostCacheDaemon {
         }
         st.next_quarantine = next_q;
 
+        let mut surviving_chunks = BTreeSet::new();
         for (id, size) in chunks {
             let charge = block_aligned(block_size, size);
-            st.entries.insert(
-                id,
-                ResidentEntry {
-                    kind: ResidentKind::Chunk,
-                    size: charge,
-                    pending: false,
-                },
-            );
-            st.queues.insert_in_place(id, charge);
+            surviving_chunks.insert(id);
+            st.insert_resident_entry(id, ResidentKind::Chunk, charge);
         }
 
+        let mut surviving_sealed = BTreeSet::new();
         for entry in sealed_entries {
             let charge = entry
                 .allocated_bytes
                 .max(block_aligned(block_size, entry.size));
-            st.entries.insert(
-                entry.id,
-                ResidentEntry {
-                    kind: ResidentKind::Sealed,
-                    size: charge,
-                    pending: false,
-                },
-            );
+            surviving_sealed.insert(entry.id);
+            st.insert_resident_entry(entry.id, ResidentKind::Sealed, charge);
             st.sealed_meta.insert(
                 entry.id,
                 SealedInfo {
@@ -628,10 +827,24 @@ impl HostCacheDaemon {
                     verity_sha256: None,
                 },
             );
-            st.queues.insert_in_place(entry.id, charge);
         }
 
-        st.recompute_ledger();
+        // Reconstruct `covered_by` strictly from surviving sealed files and
+        // surviving chunks so covered-chunk eviction preference is restored
+        // across restarts without retaining stale references.
+        for (file_id, chunk_ids) in persisted_covered {
+            if !surviving_sealed.contains(&file_id) {
+                continue;
+            }
+            let live_chunks: Vec<Digest> = chunk_ids
+                .into_iter()
+                .filter(|cid| surviving_chunks.contains(cid))
+                .collect();
+            if !live_chunks.is_empty() {
+                st.set_covered_by(file_id, live_chunks);
+            }
+        }
+
         Ok(())
     }
 
@@ -732,7 +945,7 @@ impl HostCacheDaemon {
         let now = self.clock.now_secs();
         let expiry = now.saturating_add(ttl_secs);
 
-        let (lease_id, snapshot, access_advanced) = {
+        let (lease_id, journal_op, snapshot, access_advanced) = {
             let mut st = self.lock_state()?;
             // Drop expired non-pinning leases opportunistically before checking capacity.
             st.prune_expired_leases(now);
@@ -759,6 +972,12 @@ impl HostCacheDaemon {
             }
             let id = st.next_lease;
             st.next_lease = id.saturating_add(1);
+            let op = LeaseJournalOp::Acquire {
+                id,
+                keys: keys.clone(),
+                expiry,
+                owner_uid: effective_owner,
+            };
             let new_lease = Lease {
                 id,
                 keys,
@@ -766,26 +985,17 @@ impl HostCacheDaemon {
                 released: false,
             };
             st.index_lease(&new_lease);
-            st.leases.insert(0, new_lease);
+            st.leases.insert(id, new_lease);
             if let Some(uid) = effective_owner {
                 st.lease_owners.insert(id, uid);
             }
-            (id, st.leases_with_owners_snapshot(), access_advanced)
+            (id, op, st.leases_with_owners_snapshot(), access_advanced)
         };
 
-        if let Err(err) = self.persist_leases(snapshot).await {
+        if let Err(err) = self.persist_lease_op(journal_op, snapshot).await {
             if let Ok(mut st) = self.lock_state() {
-                let mut rolled_back = Vec::new();
-                st.leases.retain(|l| {
-                    if l.id == lease_id {
-                        rolled_back.push(l.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                for lease in &rolled_back {
-                    st.unindex_lease(lease);
+                if let Some(rolled_back) = st.leases.remove(&lease_id) {
+                    st.unindex_lease(&rolled_back);
                 }
                 st.lease_owners.remove(&lease_id);
             }
@@ -875,7 +1085,7 @@ impl HostCacheDaemon {
         let _persist_guard = self.lease_persist_lock.lock().await;
         let now = self.clock.now_secs();
 
-        let (prev_keys, prev_expiry, new_len, new_expiry, snapshot, access_advanced) = {
+        let (prev_keys, prev_expiry, new_len, new_expiry, journal_op, snapshot, access_advanced) = {
             let mut st = self.lock_state()?;
             if !st.lease_authorized_for_uid(lease_id, peer_uid) {
                 return Err(CacheDaemonError::LeaseRequired);
@@ -889,16 +1099,12 @@ impl HostCacheDaemon {
                     });
                 }
             }
-            let Some(pos) = st
-                .leases
-                .iter()
-                .position(|l| l.id == lease_id && l.live(now))
-            else {
+            let Some(existing) = st.leases.get(&lease_id).filter(|l| l.live(now)) else {
                 return Err(CacheDaemonError::LeaseRequired);
             };
 
-            let prev_keys = st.leases[pos].keys.clone();
-            let prev_expiry = st.leases[pos].expiry;
+            let prev_keys = existing.keys.clone();
+            let prev_expiry = existing.expiry;
 
             let mut next_set: BTreeSet<Digest> = if replace_keys {
                 BTreeSet::new()
@@ -929,34 +1135,48 @@ impl HostCacheDaemon {
                 }
             }
 
+            let op = LeaseJournalOp::Renew {
+                id: lease_id,
+                keys,
+                expiry: new_expiry,
+                replace_keys,
+            };
+
             let next_vec: Vec<Digest> = next_set.into_iter().collect();
             let new_len = next_vec.len() as u64;
-            let prev_lease = st.leases[pos].clone();
-            st.unindex_lease(&prev_lease);
-            st.leases[pos].keys = next_vec;
-            st.leases[pos].expiry = new_expiry;
-            let updated_lease = st.leases[pos].clone();
-            st.index_lease(&updated_lease);
+            if let Some(prev_lease) = st.leases.get(&lease_id).cloned() {
+                st.unindex_lease(&prev_lease);
+            }
+            if let Some(slot) = st.leases.get_mut(&lease_id) {
+                slot.keys = next_vec;
+                slot.expiry = new_expiry;
+            }
+            if let Some(updated_lease) = st.leases.get(&lease_id).cloned() {
+                st.index_lease(&updated_lease);
+            }
             (
                 prev_keys,
                 prev_expiry,
                 new_len,
                 new_expiry,
+                op,
                 st.leases_with_owners_snapshot(),
                 access_advanced,
             )
         };
 
-        if let Err(err) = self.persist_leases(snapshot).await {
+        if let Err(err) = self.persist_lease_op(journal_op, snapshot).await {
             if let Ok(mut st) = self.lock_state()
-                && let Some(pos) = st.leases.iter().position(|l| l.id == lease_id)
+                && let Some(failed_lease) = st.leases.get(&lease_id).cloned()
             {
-                let failed_lease = st.leases[pos].clone();
                 st.unindex_lease(&failed_lease);
-                st.leases[pos].keys = prev_keys;
-                st.leases[pos].expiry = prev_expiry;
-                let restored_lease = st.leases[pos].clone();
-                st.index_lease(&restored_lease);
+                if let Some(slot) = st.leases.get_mut(&lease_id) {
+                    slot.keys = prev_keys;
+                    slot.expiry = prev_expiry;
+                }
+                if let Some(restored_lease) = st.leases.get(&lease_id).cloned() {
+                    st.index_lease(&restored_lease);
+                }
             }
             return Err(err);
         }
@@ -993,9 +1213,9 @@ impl HostCacheDaemon {
         let now = self.clock.now_secs();
         let grace_expiry = now.saturating_add(self.config.grace_secs);
 
-        let (prev_state, snapshot) = {
+        let (prev_state, journal_op, snapshot) = {
             let mut st = self.lock_state()?;
-            let live_exists = st.leases.iter().any(|l| l.id == lease_id && l.live(now));
+            let live_exists = st.leases.get(&lease_id).is_some_and(|l| l.live(now));
             if !live_exists {
                 return Err(CacheDaemonError::NotFound {
                     detail: format!("live lease {lease_id}"),
@@ -1005,33 +1225,31 @@ impl HostCacheDaemon {
                 return Err(CacheDaemonError::LeaseRequired);
             }
 
-            let mut prev: Option<(bool, u64, Vec<Digest>)> = None;
-            for lease in &mut st.leases {
-                if lease.id == lease_id && lease.live(now) {
-                    prev = Some((lease.released, lease.expiry, lease.keys.clone()));
-                    lease.released = true;
-                    lease.expiry = grace_expiry;
-                }
-            }
-            let Some((prev_rel, prev_exp, updated_keys)) = prev else {
+            let Some(lease) = st.leases.get_mut(&lease_id).filter(|l| l.live(now)) else {
                 return Err(CacheDaemonError::NotFound {
                     detail: format!("live lease {lease_id}"),
                 });
             };
+            let prev_rel = lease.released;
+            let prev_exp = lease.expiry;
+            let updated_keys = lease.keys.clone();
+            lease.released = true;
+            lease.expiry = grace_expiry;
             st.update_lease_expiry(lease_id, &updated_keys, grace_expiry);
-            ((prev_rel, prev_exp), st.leases_with_owners_snapshot())
+            let op = LeaseJournalOp::Release {
+                id: lease_id,
+                grace_expiry,
+            };
+            ((prev_rel, prev_exp), op, st.leases_with_owners_snapshot())
         };
 
-        if let Err(err) = self.persist_leases(snapshot).await {
-            if let Ok(mut st) = self.lock_state() {
-                let mut reverted_keys = Vec::new();
-                for lease in &mut st.leases {
-                    if lease.id == lease_id {
-                        lease.released = prev_state.0;
-                        lease.expiry = prev_state.1;
-                        reverted_keys = lease.keys.clone();
-                    }
-                }
+        if let Err(err) = self.persist_lease_op(journal_op, snapshot).await {
+            if let Ok(mut st) = self.lock_state()
+                && let Some(lease) = st.leases.get_mut(&lease_id)
+            {
+                lease.released = prev_state.0;
+                lease.expiry = prev_state.1;
+                let reverted_keys = lease.keys.clone();
                 if !reverted_keys.is_empty() {
                     st.update_lease_expiry(lease_id, &reverted_keys, prev_state.1);
                 }
@@ -1130,17 +1348,7 @@ impl HostCacheDaemon {
         let (handle_id, access_advanced) = {
             let mut st = self.lock_state()?;
             let advanced = st.record_access(file_id, now);
-            let hid = st.next_handle;
-            st.next_handle = hid.saturating_add(1);
-            st.handles.insert(
-                hid,
-                OpenHandle {
-                    conn_id,
-                    file_id,
-                    inode,
-                },
-            );
-            st.conn_handles.entry(conn_id).or_default().insert(hid);
+            let hid = st.track_handle(conn_id, file_id, inode);
 
             // If eviction removed the sealed entry while openat was in flight,
             // account for this open unlinked inode in `draining` immediately.
@@ -1151,7 +1359,7 @@ impl HostCacheDaemon {
             if resident {
                 st.queues.access_in_place(&file_id);
             } else {
-                st.draining.entry(inode).or_insert(opened_charge);
+                st.insert_draining_if_absent(inode, opened_charge);
             }
             (hid, advanced)
         };
@@ -1171,7 +1379,12 @@ impl HostCacheDaemon {
             .unwrap_or_default()
     }
 
-    fn write_access_log_snapshot(state_dir: &Path, snapshot: &BTreeMap<Digest, u64>) {
+    fn write_access_log_snapshot(
+        lock: &Mutex<()>,
+        state_dir: &Path,
+        seq: u64,
+        snapshot: &BTreeMap<Digest, u64>,
+    ) {
         if snapshot.is_empty() {
             return;
         }
@@ -1182,10 +1395,13 @@ impl HostCacheDaemon {
             buf.push_str(&ts.to_string());
             buf.push('\n');
         }
-        let tmp = state_dir.join(".access-log.txt.tmp");
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = state_dir.join(format!(".access-log.{}.{seq:016x}.tmp", std::process::id()));
         let dst = state_dir.join("access-log.txt");
-        if std::fs::write(&tmp, buf.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &dst);
+        if std::fs::write(&tmp, buf.as_bytes()).is_ok() && std::fs::rename(&tmp, &dst).is_err() {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -1194,7 +1410,8 @@ impl HostCacheDaemon {
     pub fn flush_access_log(&self) {
         let snapshot = self.access_snapshot();
         let state_dir = self.config.root.join("state");
-        Self::write_access_log_snapshot(&state_dir, &snapshot);
+        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
+        Self::write_access_log_snapshot(&self.access_log_lock, &state_dir, seq, &snapshot);
     }
 
     /// Offloads [`Self::flush_access_log`] file I/O off Tokio worker threads
@@ -1205,8 +1422,10 @@ impl HostCacheDaemon {
             return;
         }
         let state_dir = self.config.root.join("state");
+        let lock = Arc::clone(&self.access_log_lock);
+        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
         let _ = tokio::task::spawn_blocking(move || {
-            Self::write_access_log_snapshot(&state_dir, &snapshot);
+            Self::write_access_log_snapshot(&lock, &state_dir, seq, &snapshot);
         })
         .await;
     }
@@ -1276,17 +1495,11 @@ impl HostCacheDaemon {
                 detail: format!("open handle {handle_id} for connection {conn_id}"),
             });
         }
-        let removed = st.handles.remove(&handle_id);
+        let _ = st.untrack_handle(handle_id);
         if let Some(set) = st.conn_handles.get_mut(&conn_id) {
             set.remove(&handle_id);
             if set.is_empty() {
                 st.conn_handles.remove(&conn_id);
-            }
-        }
-        if let Some(h) = removed {
-            let still_open = st.handles.values().any(|other| other.inode == h.inode);
-            if !still_open {
-                st.draining.remove(&h.inode);
             }
         }
         Ok(())
@@ -1302,17 +1515,8 @@ impl HostCacheDaemon {
         let Some(handle_ids) = st.conn_handles.remove(&conn_id) else {
             return;
         };
-        let mut affected_inodes = BTreeSet::new();
         for hid in handle_ids {
-            if let Some(h) = st.handles.remove(&hid) {
-                affected_inodes.insert(h.inode);
-            }
-        }
-        for ino in affected_inodes {
-            let still_open = st.handles.values().any(|other| other.inode == ino);
-            if !still_open {
-                st.draining.remove(&ino);
-            }
+            let _ = st.untrack_handle(hid);
         }
     }
 
@@ -1590,43 +1794,103 @@ impl HostCacheDaemon {
             }
         };
 
-        // Reserve the full peak sealing footprint: the unlinked staging fd in
-        // state/ plus the sealed file + fs-verity tree in staging/ -> sealed/.
-        // Never clamp against limit_bytes: reject oversized files with QuotaExceeded.
         let sealed_charge = sealed_disk_charge(self.config.block_size, logical_len);
-        let staging_charge = block_aligned(self.config.block_size, logical_len);
-        let reserve_amount = sealed_charge.saturating_add(staging_charge);
-        if sealed_charge > self.config.limit_bytes || reserve_amount > self.config.limit_bytes {
+        if sealed_charge > self.config.limit_bytes {
             return Err(CacheDaemonError::QuotaExceeded {
-                needed: reserve_amount,
+                needed: sealed_charge,
             });
         }
 
-        let res_id = self.reserve_with_eviction(reserve_amount).await?;
-
-        let stream_res: Result<(OwnedFd, Vec<Digest>), CacheDaemonError> = async {
-            let mut file = self.create_empty_anonymous_staging_file().await?;
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(FILE_DOMAIN.as_bytes());
-            hasher.update(&[0x00]);
-            let mut written_total = 0u64;
-            let mut covered_chunks = Vec::new();
-
-            match plan {
-                SealPlan::Inline { chunk_id, bytes } => {
-                    hasher.update(&bytes);
-                    written_total = bytes.len() as u64;
-                    file = write_staging_chunk(file, bytes).await?;
-                    covered_chunks.push(chunk_id);
+        // For `Inline` files, the verified chunk is already resident on disk in
+        // `chunks/<aa>/<hex>`: pass a read-only fd directly to `terrane-seal`
+        // so zero duplicate staging copy is written and only `sealed_charge`
+        // (1x) is reserved instead of 2x–3x.
+        //
+        // For `Chunked` files, reserve `staging_charge` while streaming into an
+        // unlinked staging fd (so chunk fetches do not compete with a premature
+        // `sealed_charge` reservation), then reserve `sealed_charge` for the
+        // `sealer.seal()` handoff and release both cleanly upon completion.
+        let mut staging_res_id: Option<u64> = None;
+        let (fd, covered_chunks, sealed_res_id) = match plan {
+            SealPlan::Inline { chunk_id, bytes } => {
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(FILE_DOMAIN.as_bytes());
+                hasher.update(&[0x00]);
+                hasher.update(&bytes);
+                let computed_id = Digest::new(*hasher.finalize().as_bytes());
+                if computed_id != expected_file_id {
+                    return Err(CacheDaemonError::IntegrityFailed {
+                        detail: "inline chunk file_id did not match expected_file_id".to_owned(),
+                    });
                 }
-                SealPlan::Chunked {
-                    chunks,
-                    logical_len: expected_total,
-                } => {
-                    covered_chunks.reserve(chunks.len());
-                    // Fetch chunks in bounded concurrent windows so multi-chunk
-                    // files overlap upstream/local I/O while keeping staging
-                    // memory strictly bounded and output order deterministic.
+
+                let chunk_store = Arc::clone(&self.chunk_store);
+                let direct_fd =
+                    tokio::task::spawn_blocking(move || chunk_store.open_readonly(chunk_id))
+                        .await
+                        .map_err(|err| CacheDaemonError::Io {
+                            operation: "join open inline chunk readonly task",
+                            source: std::io::Error::other(err.to_string()),
+                        })??;
+
+                if let Some(fd) = direct_fd {
+                    let s_rid = self.reserve_with_eviction(sealed_charge).await?;
+                    (fd, vec![chunk_id], s_rid)
+                } else {
+                    // Fallback if chunk was evicted between fetch and open.
+                    let staging_charge = block_aligned(self.config.block_size, logical_len);
+                    let total_needed = sealed_charge.saturating_add(staging_charge);
+                    if total_needed > self.config.limit_bytes {
+                        return Err(CacheDaemonError::QuotaExceeded {
+                            needed: total_needed,
+                        });
+                    }
+                    let st_rid = self.reserve_with_eviction(staging_charge).await?;
+                    staging_res_id = Some(st_rid);
+                    let file_res = async {
+                        let file = self.create_empty_anonymous_staging_file().await?;
+                        let file = write_staging_chunk(file, bytes).await?;
+                        rewind_staging_file(file).await
+                    }
+                    .await;
+                    let fd = match file_res {
+                        Ok(fd) => fd,
+                        Err(err) => {
+                            self.cancel_reservation(st_rid);
+                            return Err(err);
+                        }
+                    };
+                    let s_rid = match self.reserve_with_eviction(sealed_charge).await {
+                        Ok(rid) => rid,
+                        Err(err) => {
+                            self.cancel_reservation(st_rid);
+                            return Err(err);
+                        }
+                    };
+                    (fd, vec![chunk_id], s_rid)
+                }
+            }
+            SealPlan::Chunked {
+                chunks,
+                logical_len: expected_total,
+            } => {
+                let staging_charge = block_aligned(self.config.block_size, logical_len);
+                let peak_extra = sealed_charge.saturating_add(staging_charge);
+                if peak_extra > self.config.limit_bytes {
+                    return Err(CacheDaemonError::QuotaExceeded { needed: peak_extra });
+                }
+
+                let st_rid = self.reserve_with_eviction(staging_charge).await?;
+                staging_res_id = Some(st_rid);
+
+                let stream_res: Result<(OwnedFd, Vec<Digest>), CacheDaemonError> = async {
+                    let mut file = self.create_empty_anonymous_staging_file().await?;
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(FILE_DOMAIN.as_bytes());
+                    hasher.update(&[0x00]);
+                    let mut written_total = 0u64;
+                    let mut covered_chunks = Vec::with_capacity(chunks.len());
+
                     for window in chunks.chunks(CHUNK_FETCH_CONCURRENCY) {
                         let fetched = if window.len() == 1 {
                             vec![self.fetch_or_load_object(Kind::Chunk, window[0].0).await?]
@@ -1652,41 +1916,45 @@ impl HostCacheDaemon {
                             covered_chunks.push(chunk_id);
                         }
                     }
-                    if written_total != expected_total {
+
+                    if written_total != expected_total || written_total != logical_len {
                         return Err(CacheDaemonError::IntegrityFailed {
                             detail: format!(
-                                "streamed byte count {written_total} != manifest size {expected_total}"
+                                "streamed byte count {written_total} != logical length {logical_len}"
                             ),
                         });
                     }
+
+                    let computed_id = Digest::new(*hasher.finalize().as_bytes());
+                    if computed_id != expected_file_id {
+                        return Err(CacheDaemonError::IntegrityFailed {
+                            detail: "reassembled file_id did not match expected_file_id"
+                                .to_owned(),
+                        });
+                    }
+
+                    let fd = rewind_staging_file(file).await?;
+                    Ok((fd, covered_chunks))
                 }
-            }
+                .await;
 
-            if written_total != logical_len {
-                return Err(CacheDaemonError::IntegrityFailed {
-                    detail: format!(
-                        "streamed byte count {written_total} != logical length {logical_len}"
-                    ),
-                });
-            }
+                let (fd, covered_chunks) = match stream_res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        self.cancel_reservation(st_rid);
+                        return Err(err);
+                    }
+                };
 
-            let computed_id = Digest::new(*hasher.finalize().as_bytes());
-            if computed_id != expected_file_id {
-                return Err(CacheDaemonError::IntegrityFailed {
-                    detail: "reassembled file_id did not match expected_file_id".to_owned(),
-                });
-            }
-
-            let fd = rewind_staging_file(file).await?;
-            Ok((fd, covered_chunks))
-        }
-        .await;
-
-        let (fd, covered_chunks) = match stream_res {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.cancel_reservation(res_id);
-                return Err(err);
+                let s_rid = match self.reserve_with_eviction(sealed_charge).await {
+                    Ok(rid) => rid,
+                    Err(err) => {
+                        drop(fd);
+                        self.cancel_reservation(st_rid);
+                        return Err(err);
+                    }
+                };
+                (fd, covered_chunks, s_rid)
             }
         };
 
@@ -1702,25 +1970,25 @@ impl HostCacheDaemon {
                     allocated_bytes: outcome.allocated_bytes,
                     verity_sha256: Some(outcome.verity_sha256),
                 };
-                let mut st = self.lock_state()?;
-                st.reservations.remove(&res_id);
-                if let std::collections::btree_map::Entry::Vacant(slot) =
-                    st.entries.entry(expected_file_id)
-                {
-                    slot.insert(ResidentEntry {
-                        kind: ResidentKind::Sealed,
-                        size: charge,
-                        pending: false,
-                    });
-                    st.queues.insert_in_place(expected_file_id, charge);
-                }
-                st.sealed_meta.insert(expected_file_id, info);
-                st.covered_by.insert(expected_file_id, covered_chunks);
-                st.recompute_ledger();
+                let covered_snapshot = {
+                    let mut st = self.lock_state()?;
+                    st.remove_reservation(sealed_res_id);
+                    if let Some(st_rid) = staging_res_id {
+                        st.remove_reservation(st_rid);
+                    }
+                    st.insert_resident_entry(expected_file_id, ResidentKind::Sealed, charge);
+                    st.sealed_meta.insert(expected_file_id, info);
+                    st.set_covered_by(expected_file_id, covered_chunks);
+                    st.covered_by.clone()
+                };
+                self.persist_covered_map_async(covered_snapshot).await;
                 Ok(info)
             }
             Err(err) => {
-                self.cancel_reservation(res_id);
+                self.cancel_reservation(sealed_res_id);
+                if let Some(st_rid) = staging_res_id {
+                    self.cancel_reservation(st_rid);
+                }
                 Err(err)
             }
         }
@@ -1814,8 +2082,7 @@ impl HostCacheDaemon {
             })??;
 
         let mut st = self.lock_state()?;
-        st.quarantined.retain(|q| q.id != quarantine_id);
-        st.recompute_ledger();
+        st.remove_quarantined(quarantine_id);
         Ok(())
     }
 
@@ -1915,14 +2182,13 @@ impl HostCacheDaemon {
                     // free the active key slot so immediate re-fetch & re-admit can proceed.
                     let charge = block_aligned(self.config.block_size, size);
                     let mut st = self.lock_state()?;
-                    st.entries.remove(&id);
+                    st.remove_entry(&id);
                     st.queues.forget_in_place(&id);
-                    st.quarantined.push(Quarantined {
+                    st.add_quarantined(Quarantined {
                         id: qid,
                         key: id,
                         size: charge,
                     });
-                    st.recompute_ledger();
                 } else {
                     // File was already removed or replaced by a different inode;
                     // re-verify before re-fetching and never leak a phantom ledger charge.
@@ -1994,16 +2260,8 @@ impl HostCacheDaemon {
             Ok(written_size) => {
                 let actual_charge = block_aligned(self.config.block_size, written_size);
                 let mut st = self.lock_state()?;
-                st.reservations.remove(&res_id);
-                if let std::collections::btree_map::Entry::Vacant(slot) = st.entries.entry(id) {
-                    slot.insert(ResidentEntry {
-                        kind: ResidentKind::Chunk,
-                        size: actual_charge,
-                        pending: false,
-                    });
-                    st.queues.insert_in_place(id, actual_charge);
-                }
-                st.recompute_ledger();
+                st.remove_reservation(res_id);
+                st.insert_resident_entry(id, ResidentKind::Chunk, actual_charge);
                 Ok(body)
             }
             Err(err) => {
@@ -2017,6 +2275,11 @@ impl HostCacheDaemon {
     /// (preferring covered chunks and skipping lease-pinned & open-handle
     /// entries) when needed.
     ///
+    /// Persists in-place queue state progress (`accessed`-bit clears,
+    /// promotions, and rotations) even when an individual scan budget is
+    /// exhausted so subsequent calls converge instead of livelocking at
+    /// `QuotaExceeded`, and retries cleanly across concurrent reservation races.
+    ///
     /// Never swallows `ChunkStore` or `SealerClient` deletion errors: entries
     /// are removed from `st.entries` ONLY after both phases of deletion commit
     /// on disk.
@@ -2024,169 +2287,203 @@ impl HostCacheDaemon {
         if amount > self.config.limit_bytes {
             return Err(CacheDaemonError::QuotaExceeded { needed: amount });
         }
-        let now = self.clock.now_secs();
 
-        // Plan eviction & mark victims pending under the lock without holding lock across I/O.
-        let victims_to_delete: Vec<(Digest, ResidentKind, u64)> = {
-            let mut st = self.lock_state()?;
-            let need = st
-                .total_charge()
-                .saturating_add(amount)
-                .saturating_sub(self.config.limit_bytes);
+        for _attempt in 0..MAX_RESERVE_RETRIES {
+            let now = self.clock.now_secs();
 
-            if need == 0 {
-                let rid = st.next_reservation;
-                st.next_reservation = rid.saturating_add(1);
-                st.reservations.insert(rid, amount);
-                st.recompute_ledger();
-                return Ok(rid);
-            }
+            // Plan eviction & mark victims pending under the lock without holding lock across I/O.
+            let victims_to_delete: Vec<(Digest, ResidentKind, u64)> = {
+                let mut st = self.lock_state()?;
+                let need = st
+                    .total_charge()
+                    .saturating_add(amount)
+                    .saturating_sub(self.config.limit_bytes);
 
-            let plan = plan_preferring(
-                |k| st.non_reclaimable(now, k),
-                |k| st.is_covered(k),
-                self.config.scan_limit,
-                st.queues.clone(),
-                need,
-            );
-            if !plan.satisfied {
-                return Err(CacheDaemonError::QuotaExceeded { needed: amount });
-            }
-
-            st.queues = plan.queues;
-            let mut to_delete = Vec::with_capacity(plan.victims.len());
-            for victim in &plan.victims {
-                if let Some(entry) = st.entries.get_mut(&victim.key)
-                    && !entry.pending
-                {
-                    entry.pending = true;
-                    to_delete.push((victim.key, entry.kind, entry.size));
+                if need == 0 {
+                    return Ok(st.add_reservation(amount));
                 }
-            }
-            st.recompute_ledger();
-            to_delete
-        };
 
-        // Execute transactional two-phase delete for each victim outside the state mutex.
-        for (key, kind, size) in victims_to_delete {
-            match kind {
-                ResidentKind::Chunk => {
-                    let store = Arc::clone(&self.chunk_store);
-                    let retire_res =
-                        tokio::task::spawn_blocking(move || store.retire_to_pending(key))
-                            .await
-                            .map_err(|err| CacheDaemonError::Io {
-                                operation: "join chunk retire task",
-                                source: std::io::Error::other(err.to_string()),
-                            })?;
-                    if let Err(err) = retire_res {
-                        tracing::warn!(%key, error = %err, "chunk retire_to_pending failed; restoring resident state");
-                        let mut st = self.lock_state()?;
-                        if let Some(entry) = st.entries.get_mut(&key) {
-                            entry.pending = false;
-                            st.queues.insert_in_place(key, size);
-                        }
-                        st.recompute_ledger();
-                        continue;
-                    }
+                let effective_scan_limit = if self.config.scale_scan_limit_with_queue {
+                    self.config
+                        .scan_limit
+                        .max(st.queues.len().saturating_mul(4).max(256))
+                } else {
+                    self.config.scan_limit
+                };
 
-                    let store = Arc::clone(&self.chunk_store);
-                    let unlink_res = tokio::task::spawn_blocking(move || store.unlink_pending(key))
-                        .await
-                        .map_err(|err| CacheDaemonError::Io {
-                            operation: "join chunk unlink task",
-                            source: std::io::Error::other(err.to_string()),
-                        })?;
-                    if let Err(err) = unlink_res {
-                        // File is in pending on disk; keep entry.pending = true so
-                        // ledger.pending retains its quota charge until recovery.
-                        tracing::warn!(%key, error = %err, "chunk unlink_pending failed; retaining pending charge");
-                        continue;
+                // Extract borrow-disjoint references for closures over `DaemonState`.
+                let DaemonState {
+                    queues,
+                    lease_pin_counts,
+                    lease_key_expiries,
+                    handle_file_counts,
+                    covered_chunk_counts,
+                    ..
+                } = &mut *st;
+
+                let plan = queues.plan_preferring_in_place(
+                    |k| {
+                        let lease_pinned = lease_pin_counts.get(k).copied().unwrap_or(0) > 0
+                            && lease_key_expiries
+                                .get(k)
+                                .is_some_and(|m| m.values().any(|&exp| now < exp));
+                        let handle_pinned = handle_file_counts.get(k).copied().unwrap_or(0) > 0;
+                        lease_pinned || handle_pinned
+                    },
+                    |k| covered_chunk_counts.get(k).copied().unwrap_or(0) > 0,
+                    effective_scan_limit,
+                    need,
+                );
+
+                if !plan.satisfied {
+                    // Persist all `accessed`-bit clears, promotions, and
+                    // rotations made in-place so future calls converge, while
+                    // returning only the un-evicted victim keys to the queue.
+                    queues.reinsert_victims(plan.victims);
+                    return Err(CacheDaemonError::QuotaExceeded { needed: amount });
+                }
+
+                let mut to_delete = Vec::with_capacity(plan.victims.len());
+                for victim in &plan.victims {
+                    if let Some((kind, size)) = st.mark_entry_pending(&victim.key) {
+                        to_delete.push((victim.key, kind, size));
                     }
                 }
-                ResidentKind::Sealed => {
-                    match self.sealer.rename_to_pending(key).await {
-                        Ok(())
-                        | Err(CacheDaemonError::SealerRejected {
-                            code: IpcErrorCode::NotFound,
-                            ..
-                        }) => {}
-                        Err(err) => {
-                            tracing::warn!(%key, error = %err, "sealer rename_to_pending failed; restoring resident state");
+                to_delete
+            };
+
+            let mut covered_changed = false;
+            // Execute transactional two-phase delete for each victim outside the state mutex.
+            for (key, kind, size) in victims_to_delete {
+                match kind {
+                    ResidentKind::Chunk => {
+                        let store = Arc::clone(&self.chunk_store);
+                        let retire_res =
+                            tokio::task::spawn_blocking(move || store.retire_to_pending(key))
+                                .await
+                                .map_err(|err| CacheDaemonError::Io {
+                                    operation: "join chunk retire task",
+                                    source: std::io::Error::other(err.to_string()),
+                                })?;
+                        if let Err(err) = retire_res {
+                            tracing::warn!(%key, error = %err, "chunk retire_to_pending failed; restoring resident state");
                             let mut st = self.lock_state()?;
-                            if let Some(entry) = st.entries.get_mut(&key) {
-                                entry.pending = false;
-                                st.queues.insert_in_place(key, size);
+                            st.restore_pending_entry(key, size);
+                            continue;
+                        }
+
+                        let store = Arc::clone(&self.chunk_store);
+                        let unlink_res =
+                            tokio::task::spawn_blocking(move || store.unlink_pending(key))
+                                .await
+                                .map_err(|err| CacheDaemonError::Io {
+                                    operation: "join chunk unlink task",
+                                    source: std::io::Error::other(err.to_string()),
+                                })?;
+                        if let Err(err) = unlink_res {
+                            // File is in pending on disk; keep entry.pending = true so
+                            // ledger.pending retains its quota charge until recovery.
+                            tracing::warn!(%key, error = %err, "chunk unlink_pending failed; retaining pending charge");
+                            continue;
+                        }
+                    }
+                    ResidentKind::Sealed => {
+                        match self.sealer.rename_to_pending(key).await {
+                            Ok(())
+                            | Err(CacheDaemonError::SealerRejected {
+                                code: IpcErrorCode::NotFound,
+                                ..
+                            }) => {}
+                            Err(err) => {
+                                tracing::warn!(%key, error = %err, "sealer rename_to_pending failed; restoring resident state");
+                                let mut st = self.lock_state()?;
+                                st.restore_pending_entry(key, size);
+                                continue;
                             }
-                            st.recompute_ledger();
-                            continue;
+                        }
+
+                        match self.sealer.unlink_pending(key).await {
+                            Ok(())
+                            | Err(CacheDaemonError::SealerRejected {
+                                code: IpcErrorCode::NotFound,
+                                ..
+                            }) => {}
+                            Err(err) => {
+                                tracing::warn!(%key, error = %err, "sealer unlink_pending failed; retaining pending charge");
+                                continue;
+                            }
                         }
                     }
+                }
 
-                    match self.sealer.unlink_pending(key).await {
-                        Ok(())
-                        | Err(CacheDaemonError::SealerRejected {
-                            code: IpcErrorCode::NotFound,
-                            ..
-                        }) => {}
-                        Err(err) => {
-                            tracing::warn!(%key, error = %err, "sealer unlink_pending failed; retaining pending charge");
-                            continue;
+                let mut st = self.lock_state()?;
+                if let Some(removed) = st.remove_entry(&key) {
+                    st.sealed_meta.remove(&key);
+                    if st.remove_covered_by(&key) {
+                        covered_changed = true;
+                    }
+                    // If an open handle appeared concurrently, shift its bytes into draining.
+                    if kind == ResidentKind::Sealed {
+                        let open_inodes: Vec<u64> = st
+                            .handles
+                            .values()
+                            .filter(|h| h.file_id == key)
+                            .map(|h| h.inode)
+                            .collect();
+                        for ino in open_inodes {
+                            st.insert_draining(ino, removed.size);
                         }
                     }
                 }
             }
 
+            if covered_changed {
+                let covered_snapshot = self.lock_state()?.covered_by.clone();
+                self.persist_covered_map_async(covered_snapshot).await;
+            }
+
+            // Final check and record reservation; retry if a concurrent writer
+            // raced and consumed the freed room while we were deleting.
             let mut st = self.lock_state()?;
-            if let Some(removed) = st.entries.remove(&key) {
-                st.sealed_meta.remove(&key);
-                st.covered_by.remove(&key);
-                // If an open handle appeared concurrently, shift its bytes into draining.
-                if kind == ResidentKind::Sealed {
-                    let open_inodes: Vec<u64> = st
-                        .handles
-                        .values()
-                        .filter(|h| h.file_id == key)
-                        .map(|h| h.inode)
-                        .collect();
-                    for ino in open_inodes {
-                        st.draining.insert(ino, removed.size);
-                    }
-                }
+            if st.total_charge().saturating_add(amount) <= self.config.limit_bytes {
+                return Ok(st.add_reservation(amount));
             }
-            st.recompute_ledger();
         }
 
-        // Final check and record reservation.
-        let mut st = self.lock_state()?;
-        if st.total_charge().saturating_add(amount) > self.config.limit_bytes {
-            return Err(CacheDaemonError::QuotaExceeded { needed: amount });
-        }
-        let rid = st.next_reservation;
-        st.next_reservation = rid.saturating_add(1);
-        st.reservations.insert(rid, amount);
-        st.recompute_ledger();
-        Ok(rid)
+        Err(CacheDaemonError::QuotaExceeded { needed: amount })
     }
 
     fn cancel_reservation(&self, res_id: u64) {
         if let Ok(mut st) = self.lock_state() {
-            st.reservations.remove(&res_id);
-            st.recompute_ledger();
+            st.remove_reservation(res_id);
         }
     }
 
-    async fn persist_leases(
+    async fn persist_lease_op(
         &self,
-        leases: Vec<(Lease<Digest>, Option<u32>)>,
+        op: LeaseJournalOp,
+        snapshot_if_compact: Vec<OwnedLease>,
     ) -> Result<(), CacheDaemonError> {
         let store = Arc::clone(&self.lease_store);
-        tokio::task::spawn_blocking(move || store.save_with_owners(&leases))
+        tokio::task::spawn_blocking(move || store.append_op(&op, || snapshot_if_compact))
             .await
             .map_err(|err| CacheDaemonError::Io {
-                operation: "join lease persistence task",
+                operation: "join lease journal persistence task",
                 source: std::io::Error::other(err.to_string()),
             })?
+    }
+
+    async fn persist_covered_map_async(&self, covered: BTreeMap<Digest, Vec<Digest>>) {
+        let state_dir = Arc::clone(&self.state_dir_fd);
+        let lock = Arc::clone(&self.covered_persist_lock);
+        let seq = self.temp_seq.fetch_add(1, Ordering::Relaxed);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = save_covered_map(state_dir.as_fd(), seq, &covered);
+        })
+        .await;
     }
 
     async fn create_empty_anonymous_staging_file(&self) -> Result<File, CacheDaemonError> {
@@ -2249,6 +2546,113 @@ fn measure_verity_in_dir(
     })?;
     let digest = measure_verity(fd.as_fd())?;
     Ok(*digest.as_bytes())
+}
+
+fn load_covered_map(state_dir: rustix::fd::BorrowedFd<'_>) -> BTreeMap<Digest, Vec<Digest>> {
+    use std::io::Read as _;
+
+    let Ok(fd) = openat(
+        state_dir,
+        COVERED_STATE_FILE_NAME,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return BTreeMap::new();
+    };
+    let mut file = File::from(fd);
+    let mut raw = Vec::new();
+    if file.read_to_end(&mut raw).is_err() {
+        return BTreeMap::new();
+    }
+    let Ok(val) = cbor_decode(&raw) else {
+        return BTreeMap::new();
+    };
+    let Some(entries) = val.as_array() else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for entry in entries {
+        let Some(pair) = entry.as_array() else {
+            continue;
+        };
+        if pair.len() != 2 {
+            continue;
+        }
+        let Some(fid_bytes) = pair[0].as_bytes() else {
+            continue;
+        };
+        let Ok(file_id) = Digest::try_from(fid_bytes) else {
+            continue;
+        };
+        let Some(raw_chunks) = pair[1].as_array() else {
+            continue;
+        };
+        let mut chunks = Vec::with_capacity(raw_chunks.len());
+        for raw_chunk in raw_chunks {
+            if let Some(cb) = raw_chunk.as_bytes()
+                && let Ok(cid) = Digest::try_from(cb)
+            {
+                chunks.push(cid);
+            }
+        }
+        if !chunks.is_empty() {
+            out.insert(file_id, chunks);
+        }
+    }
+    out
+}
+
+fn save_covered_map(
+    state_dir: rustix::fd::BorrowedFd<'_>,
+    seq: u64,
+    covered: &BTreeMap<Digest, Vec<Digest>>,
+) -> Result<(), CacheDaemonError> {
+    let items: Vec<CborValue> = covered
+        .iter()
+        .map(|(file_id, chunks)| {
+            let encoded_chunks = chunks
+                .iter()
+                .map(|c| CborValue::Bytes(c.as_bytes().to_vec()))
+                .collect();
+            CborValue::Array(vec![
+                CborValue::Bytes(file_id.as_bytes().to_vec()),
+                CborValue::Array(encoded_chunks),
+            ])
+        })
+        .collect();
+    let encoded = cbor_encode(&CborValue::Array(items))?;
+    let tmp_name = format!("covered.{}.{seq:016x}.tmp", std::process::id());
+    let fd = openat(
+        state_dir,
+        &tmp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(|errno| CacheDaemonError::Io {
+        operation: "create temporary covered map file",
+        source: errno.into(),
+    })?;
+    let write_res = (|| -> Result<(), CacheDaemonError> {
+        let mut file = File::from(fd);
+        file.write_all(&encoded)
+            .map_err(|source| CacheDaemonError::Io {
+                operation: "write temporary covered map file",
+                source,
+            })?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = unlinkat(state_dir, &tmp_name, AtFlags::empty());
+        return Err(err);
+    }
+    if let Err(errno) = renameat(state_dir, &tmp_name, state_dir, COVERED_STATE_FILE_NAME) {
+        let _ = unlinkat(state_dir, &tmp_name, AtFlags::empty());
+        return Err(CacheDaemonError::Io {
+            operation: "rename covered map into place",
+            source: errno.into(),
+        });
+    }
+    Ok(())
 }
 
 async fn write_staging_chunk(mut file: File, bytes: Vec<u8>) -> Result<File, CacheDaemonError> {
@@ -2912,5 +3316,163 @@ mod tests {
                 .await,
             Err(CacheDaemonError::LeaseRequired)
         ));
+    }
+
+    #[tokio::test]
+    async fn eviction_converges_past_256_accessed_entries_and_recovers_covered_by() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        prepare_cache_directory_layout(dir.path()).unwrap_or_else(|e| panic!("layout: {e}"));
+
+        let (client_sock, server_sock) =
+            UnixStream::pair().unwrap_or_else(|e| panic!("socketpair: {e}"));
+        let sealer = Sealer::open_for_tests_without_kernel_verity(dir.path())
+            .unwrap_or_else(|e| panic!("open sealer: {e}"));
+        let _sealer_thread = thread::spawn(move || {
+            let _ = serve_connection(&server_sock, None, &sealer);
+        });
+
+        let upstream = Arc::new(MapUpstream::new());
+        let mut ids = Vec::new();
+        for i in 0u32..300 {
+            let data = format!("chunk-payload-{i:04}-padding");
+            ids.push(upstream.insert(Kind::Chunk, data.as_bytes()));
+        }
+        let extra_data = b"extra-after-300-accessed-entries";
+        let extra_id = upstream.insert(Kind::Chunk, extra_data);
+        let extra_fid = file_id(extra_data);
+
+        let clock = Arc::new(ManualHostClock::new(100));
+        // Capacity for exactly 300 4 KiB blocks so admitting entry 301 MUST evict.
+        let cfg = HostCacheConfig::new(dir.path().to_path_buf(), 300 * 4096, 10);
+        let daemon = HostCacheDaemon::open(
+            cfg.clone(),
+            SealerClient::from_stream(client_sock),
+            Arc::clone(&upstream) as Arc<dyn UpstreamFetcher>,
+            Arc::clone(&clock) as Arc<dyn HostClock>,
+        )
+        .unwrap_or_else(|e| panic!("open daemon: {e}"));
+        daemon
+            .startup_recover(false)
+            .await
+            .unwrap_or_else(|e| panic!("recover: {e}"));
+
+        // Admit 300 chunks and hit every single one so all 300 have `accessed = true`.
+        for &id in &ids {
+            let _ = daemon
+                .fetch_or_load_object(Kind::Chunk, id)
+                .await
+                .unwrap_or_else(|e| panic!("admit chunk: {e}"));
+            let _ = daemon
+                .fetch_or_load_object(Kind::Chunk, id)
+                .await
+                .unwrap_or_else(|e| panic!("hit chunk: {e}"));
+        }
+
+        // Admitting entry 301 must NOT livelock at QuotaExceeded even though
+        // >256 entries had `accessed = true`!
+        let got_extra = daemon
+            .fetch_or_load_object(Kind::Chunk, extra_id)
+            .await
+            .unwrap_or_else(|e| panic!("admit 301st chunk: {e}"));
+        assert_eq!(got_extra, extra_data);
+
+        // Seal `extra_id` inline (zero-copy direct fd) and verify incremental
+        // ledger matches full recomputation + covered_by persists across restart!
+        daemon
+            .seal_from_content_ref(ContentRef::Inline(extra_id), extra_fid)
+            .await
+            .unwrap_or_else(|e| panic!("seal extra: {e}"));
+        {
+            let st = daemon
+                .lock_state()
+                .unwrap_or_else(|e| panic!("lock state: {e}"));
+            assert_eq!(st.ledger, st.recomputed_ledger_for_check());
+            assert!(st.is_covered(&extra_id));
+        }
+
+        // Simulate restart: covered_by must be reconstructed from `state/covered`!
+        daemon
+            .startup_recover(false)
+            .await
+            .unwrap_or_else(|e| panic!("second startup_recover: {e}"));
+        {
+            let st = daemon
+                .lock_state()
+                .unwrap_or_else(|e| panic!("lock state after recover: {e}"));
+            assert!(
+                st.is_covered(&extra_id),
+                "covered_by must survive startup recovery"
+            );
+            assert_eq!(st.ledger, st.recomputed_ledger_for_check());
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_seal_avoids_staging_double_quota_and_evicts_last_access() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        prepare_cache_directory_layout(dir.path()).unwrap_or_else(|e| panic!("layout: {e}"));
+
+        let (client_sock, server_sock) =
+            UnixStream::pair().unwrap_or_else(|e| panic!("socketpair: {e}"));
+        let sealer = Sealer::open_for_tests_without_kernel_verity(dir.path())
+            .unwrap_or_else(|e| panic!("open sealer: {e}"));
+        let _sealer_thread = thread::spawn(move || {
+            let _ = serve_connection(&server_sock, None, &sealer);
+        });
+
+        let upstream = Arc::new(MapUpstream::new());
+        // 16 KiB payload: chunk charge = 16 KiB, sealed_disk_charge(4096, 16384) = 20 KiB.
+        // With a 36 KiB limit, resident chunk (16 KiB) + sealed (20 KiB) fits cleanly
+        // ONLY when zero-copy inline sealing avoids reserving an extra 16 KiB staging copy!
+        let payload = vec![0xABu8; 16 * 1024];
+        let chunk_id = upstream.insert(Kind::Chunk, &payload);
+        let fid = file_id(&payload);
+        let clock = Arc::new(ManualHostClock::new(120));
+
+        // Exact limit for 1x resident chunk + 1x sealed file (ZERO extra staging copy).
+        let exact_limit = 16 * 1024 + sealed_disk_charge(DEFAULT_BLOCK_SIZE, 16 * 1024);
+        let cfg = HostCacheConfig::new(dir.path().to_path_buf(), exact_limit, 10);
+        let daemon = HostCacheDaemon::open(
+            cfg,
+            SealerClient::from_stream(client_sock),
+            Arc::clone(&upstream) as Arc<dyn UpstreamFetcher>,
+            Arc::clone(&clock) as Arc<dyn HostClock>,
+        )
+        .unwrap_or_else(|e| panic!("open daemon: {e}"));
+        daemon
+            .startup_recover(false)
+            .await
+            .unwrap_or_else(|e| panic!("recover: {e}"));
+
+        let sealed = daemon
+            .seal_from_content_ref(ContentRef::Inline(chunk_id), fid)
+            .await
+            .unwrap_or_else(|e| panic!("inline seal under tight quota must succeed: {e}"));
+        assert_eq!(sealed.file_id, fid);
+
+        // Verify `last_access` drops evicted keys instead of growing unboundedly.
+        let other = vec![0xCDu8; 16 * 1024];
+        let other_id = upstream.insert(Kind::Chunk, &other);
+        {
+            let mut st = daemon
+                .lock_state()
+                .unwrap_or_else(|e| panic!("lock state: {e}"));
+            st.record_access(chunk_id, 120);
+            assert!(st.last_access.contains_key(&chunk_id));
+        }
+        let _ = daemon
+            .fetch_or_load_object(Kind::Chunk, other_id)
+            .await
+            .unwrap_or_else(|e| panic!("fetch other forcing eviction of covered chunk_id: {e}"));
+        {
+            let st = daemon
+                .lock_state()
+                .unwrap_or_else(|e| panic!("lock state: {e}"));
+            assert!(
+                !st.last_access.contains_key(&chunk_id),
+                "evicted chunk key must be removed from last_access"
+            );
+            assert_eq!(st.ledger, st.recomputed_ledger_for_check());
+        }
     }
 }

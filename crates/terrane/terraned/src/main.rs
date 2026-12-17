@@ -17,7 +17,9 @@ use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use terrane_authz::TokenBundle;
 use terrane_config::daemon_rt::{init_tracing, sd_notify, shutdown_signal, spawn_admin_server};
-use terrane_config::{StoreUrl, parse_config_toml, parse_store_url, problems};
+use terrane_config::{
+    StoreRouteConfig, StoreRouteMode, StoreUrl, parse_config_toml, parse_store_url, problems,
+};
 use terrane_edge::sigv4::SigV4Config;
 use terrane_format::domain::Domain;
 use terrane_format::records::StoreRecord;
@@ -26,11 +28,13 @@ use terrane_store::clock::{NonceSource, OsNonceSource, SystemClock};
 use terrane_store::fs::FsStore;
 use terrane_store::gcs::{GcsJsonConfig, GcsJsonStore};
 use terrane_store::memory::MemoryBucket;
+use terrane_store::model::OpenMode;
 use terrane_store::s3::{S3Config, S3Credentials, S3Store};
+use terrane_store::scoped::{Route as ScopedRoute, ScopedStore};
 use terraned::{
     DEFAULT_REAPI_UNIX_MODE, DynStore, ReapiUnixPeerPolicy, ReloadableTlsAcceptor, TerranedConfig,
     TerranedService, bind_loopback_nix_listener, bind_reapi_unix_listener, build_router,
-    configure_http_builder, load_surface_bearer_tokens, serve_loopback_nix, serve_reapi_unix,
+    configure_http_builder_with, load_surface_bearer_tokens, serve_loopback_nix, serve_reapi_unix,
     validate_loopback_socket_addr, validate_reapi_unix_mode,
 };
 use tokio::net::TcpListener;
@@ -41,9 +45,6 @@ const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 15;
 
 /// Maximum time allowed for a client TLS handshake before closing the socket.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Maximum number of concurrent accepted client TCP connections.
-const MAX_CONCURRENT_CONNECTIONS: usize = 1024;
 
 /// Maximum time spent draining active connections on SIGTERM/SIGINT.
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -338,16 +339,68 @@ fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     }))
 }
 
+fn map_route_mode(mode: StoreRouteMode, read_only: bool) -> OpenMode {
+    if read_only {
+        return OpenMode::ReadOnly;
+    }
+    match mode {
+        StoreRouteMode::ReadWrite => OpenMode::ReadWrite,
+        StoreRouteMode::CreateSwap => OpenMode::CreateSwap,
+        StoreRouteMode::CreateOnly => OpenMode::CreateOnly,
+        StoreRouteMode::ReadOnly => OpenMode::ReadOnly,
+    }
+}
+
+fn wrap_with_catalog_routes(
+    backend: Arc<dyn ObjectStore>,
+    routes: &[StoreRouteConfig],
+    read_only: bool,
+) -> Result<Arc<dyn ObjectStore>, String> {
+    if routes.is_empty() {
+        return Ok(backend);
+    }
+    let mut scoped_routes = Vec::with_capacity(routes.len());
+    let mut backends: BTreeMap<String, DynStore> = BTreeMap::new();
+    for rt in routes {
+        let prefix = std::str::from_utf8(&rt.prefix)
+            .map_err(|_| "non-UTF8 prefix in [catalog].routes".to_owned())?
+            .to_owned();
+        scoped_routes.push(ScopedRoute {
+            prefix,
+            cred: rt.cred.clone(),
+            bucket: rt.bucket.clone(),
+            mode: map_route_mode(rt.mode, read_only),
+        });
+        backends
+            .entry(rt.bucket.clone())
+            .or_insert_with(|| DynStore(Arc::clone(&backend)));
+    }
+    let scoped = ScopedStore::new(scoped_routes, backends);
+    if !scoped.is_well_formed() {
+        return Err("invalid [catalog].routes routing table".to_owned());
+    }
+    Ok(Arc::new(scoped))
+}
+
 async fn open_typed_store(
     backend: Arc<dyn ObjectStore>,
     location: &str,
     read_only: bool,
+    routes: &[StoreRouteConfig],
     nonces: &dyn NonceSource,
 ) -> Result<TypedStore<DynStore>, String> {
+    let effective_backend = wrap_with_catalog_routes(backend, routes, read_only)?;
     if read_only {
-        Ok(TypedStore::open_read_only(DynStore(backend)))
+        Ok(TypedStore::open_read_only(DynStore(effective_backend)))
+    } else if !routes.is_empty() {
+        // When prefix routes are configured, route enforcement governs per-prefix
+        // capability modes; avoid assuming root `PROBE/` is writable if root is read-only.
+        Ok(TypedStore::from_parts(
+            DynStore(effective_backend),
+            OpenMode::CreateOnly,
+        ))
     } else {
-        TypedStore::open_create_only(DynStore(backend), "", nonces)
+        TypedStore::open_create_only(DynStore(effective_backend), "", nonces)
             .await
             .map_err(|err| format!("probe store {location}: {err}"))
     }
@@ -356,11 +409,12 @@ async fn open_typed_store(
 async fn open_home_store(
     location: &str,
     read_only: bool,
+    routes: &[StoreRouteConfig],
     nonces: &dyn NonceSource,
 ) -> Result<OpenedHomeStore, String> {
     if location == "memory://" {
         let backend: Arc<dyn ObjectStore> = Arc::new(MemoryBucket::new());
-        let store = open_typed_store(backend, location, read_only, nonces).await?;
+        let store = open_typed_store(backend, location, read_only, routes, nonces).await?;
         return Ok(OpenedHomeStore {
             store,
             sigv4: None,
@@ -372,10 +426,14 @@ async fn open_home_store(
     };
     match parsed {
         StoreUrl::File(path) => {
-            let fs_store = FsStore::open(path)
-                .map_err(|err| format!("open filesystem store {location}: {err}"))?;
+            let fs_store = if read_only {
+                FsStore::open_read_only(path)
+            } else {
+                FsStore::open(path)
+            }
+            .map_err(|err| format!("open filesystem store {location}: {err}"))?;
             let backend: Arc<dyn ObjectStore> = Arc::new(fs_store);
-            let store = open_typed_store(backend, location, read_only, nonces).await?;
+            let store = open_typed_store(backend, location, read_only, routes, nonces).await?;
             Ok(OpenedHomeStore {
                 store,
                 sigv4: None,
@@ -407,7 +465,7 @@ async fn open_home_store(
             s3_cfg.credentials = credentials;
             let s3_store = S3Store::from_config(s3_cfg).await;
             let backend: Arc<dyn ObjectStore> = Arc::new(s3_store);
-            let store = open_typed_store(backend, location, read_only, nonces).await?;
+            let store = open_typed_store(backend, location, read_only, routes, nonces).await?;
             Ok(OpenedHomeStore {
                 store,
                 sigv4,
@@ -448,7 +506,7 @@ async fn open_home_store(
                 let sigv4_prefix = prefix;
                 let s3_store = S3Store::from_config(s3_cfg).await;
                 let backend: Arc<dyn ObjectStore> = Arc::new(s3_store);
-                let store = open_typed_store(backend, location, read_only, nonces).await?;
+                let store = open_typed_store(backend, location, read_only, routes, nonces).await?;
                 Ok(OpenedHomeStore {
                     store,
                     sigv4,
@@ -464,7 +522,7 @@ async fn open_home_store(
                 let gcs_store = GcsJsonStore::with_default_auth(gcs_cfg)
                     .map_err(|err| format!("configure GCS JSON API store {location}: {err}"))?;
                 let backend: Arc<dyn ObjectStore> = Arc::new(gcs_store);
-                let store = open_typed_store(backend, location, read_only, nonces).await?;
+                let store = open_typed_store(backend, location, read_only, routes, nonces).await?;
                 Ok(OpenedHomeStore {
                     store,
                     sigv4: None,
@@ -478,16 +536,25 @@ async fn open_home_store(
     }
 }
 
+struct ServerConnectionTuning {
+    max_concurrent_connections: usize,
+    http1_header_read_timeout: Duration,
+    http2_keep_alive_interval: Duration,
+    http2_keep_alive_timeout: Duration,
+}
+
 async fn serve_auto(
     listener: TcpListener,
     app: Router,
     service: TerranedService,
     tls: Option<ReloadableTlsAcceptor>,
+    tuning: ServerConnectionTuning,
 ) -> Result<(), String> {
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let max_conns = tuning.max_concurrent_connections.max(1);
+    let semaphore = Arc::new(Semaphore::new(max_conns));
     let (conn_shutdown_tx, conn_shutdown_rx) = watch::channel(false);
 
     // Spawn SIGHUP live TLS certificate reloader when TLS is enabled.
@@ -546,11 +613,14 @@ async fn serve_auto(
         let tls_acceptor = tls.as_ref().map(ReloadableTlsAcceptor::current);
         let conn_guard = service.track_connection();
         let mut rx = conn_shutdown_rx.clone();
+        let h1_timeout = tuning.http1_header_read_timeout;
+        let h2_interval = tuning.http2_keep_alive_interval;
+        let h2_timeout = tuning.http2_keep_alive_timeout;
         tokio::spawn(async move {
             let _permit = permit;
             let _conn_guard = conn_guard;
             let svc = TowerToHyperService::new(app_clone);
-            let builder = configure_http_builder();
+            let builder = configure_http_builder_with(h1_timeout, h2_interval, h2_timeout);
             if let Some(acceptor) = tls_acceptor {
                 let Ok(Ok(tls_stream)) =
                     tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
@@ -586,7 +656,7 @@ async fn serve_auto(
     service.set_ready(false);
     let _ = sd_notify("STOPPING=1");
     let _ = conn_shutdown_tx.send(true);
-    let total_permits = u32::try_from(MAX_CONCURRENT_CONNECTIONS).unwrap_or(u32::MAX);
+    let total_permits = u32::try_from(max_conns).unwrap_or(u32::MAX);
     let _ = tokio::time::timeout(
         SHUTDOWN_DRAIN_TIMEOUT,
         semaphore.acquire_many(total_permits),
@@ -723,11 +793,23 @@ async fn main() -> ExitCode {
         .or_else(|| cfg.tiers.last())
         .map_or("memory://", |t| t.location.as_str());
 
+    let catalog_routes: &[StoreRouteConfig] = cfg
+        .catalog
+        .as_ref()
+        .map_or(&[], |cat| cat.routes.as_slice());
+
     let OpenedHomeStore {
         store,
         sigv4,
         sigv4_prefix,
-    } = match open_home_store(home_location, effective_read_only, nonces.as_ref()).await {
+    } = match open_home_store(
+        home_location,
+        effective_read_only,
+        catalog_routes,
+        nonces.as_ref(),
+    )
+    .await
+    {
         Ok(opened) => opened,
         Err(err) => {
             eprintln!("terraned: {err}");
@@ -776,6 +858,13 @@ async fn main() -> ExitCode {
     gw_config.sigv4 = sigv4;
     gw_config.sigv4_prefix = sigv4_prefix;
     gw_config.reapi_domain_bundles = reapi_domain_bundles;
+
+    let server_tuning = ServerConnectionTuning {
+        max_concurrent_connections: gw_config.max_concurrent_connections,
+        http1_header_read_timeout: gw_config.http1_header_read_timeout,
+        http2_keep_alive_interval: gw_config.http2_keep_alive_interval,
+        http2_keep_alive_timeout: gw_config.http2_keep_alive_timeout,
+    };
 
     let service = match TerranedService::open(gw_config, store, clock, nonces).await {
         Ok(svc) => svc,
@@ -923,7 +1012,7 @@ async fn main() -> ExitCode {
         "terraned listening"
     );
 
-    let serve_result = serve_auto(listener, app, service.clone(), tls).await;
+    let serve_result = serve_auto(listener, app, service.clone(), tls, server_tuning).await;
     let _ = shutdown_tx.send(true);
     if let Some(handle) = loopback_nix_handle {
         let _ = handle.await;

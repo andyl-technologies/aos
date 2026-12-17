@@ -23,11 +23,12 @@ pub mod service;
 pub mod surfaces;
 
 pub use service::{
-    ActiveConnectionGuard, DEFAULT_MAX_SURFACE_UPLOAD_BYTES, DEFAULT_REAPI_UNIX_MODE, DynStore,
-    LoopbackNixPeer, ReapiUnixPeerPolicy, ReloadableTlsAcceptor, SANDBOX_UID_BASE_MIN,
-    TerranedConfig, TerranedError, TerranedService, TerranedState, UnixH2Stream,
-    bind_loopback_nix_listener, bind_reapi_unix_listener, build_loopback_nix_router, build_router,
-    configure_http_builder, load_tls_acceptor, serve_loopback_nix, serve_reapi_unix,
+    ActiveConnectionGuard, DEFAULT_MAX_CONCURRENT_CONNECTIONS, DEFAULT_MAX_SURFACE_UPLOAD_BYTES,
+    DEFAULT_REAPI_UNIX_MODE, DEFAULT_SHARD_CACHE_BYTES, DynStore, LoopbackNixPeer,
+    ReapiUnixPeerPolicy, ReloadableTlsAcceptor, SANDBOX_UID_BASE_MIN, TerranedConfig,
+    TerranedError, TerranedService, TerranedState, UnixH2Stream, bind_loopback_nix_listener,
+    bind_reapi_unix_listener, build_loopback_nix_router, build_router, configure_http_builder,
+    configure_http_builder_with, load_tls_acceptor, serve_loopback_nix, serve_reapi_unix,
     validate_loopback_socket_addr, validate_reapi_unix_mode,
 };
 pub use surfaces::{

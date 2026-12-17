@@ -1,147 +1,60 @@
 //! Command-line entrypoint for the `terrane-seal` daemon.
 //!
 //! Opens the domain cache directories with mandatory kernel fs-verity
-//! enforcement, runs startup recovery, binds the Unix-domain socket, installs
-//! the default-deny `terrane_seal_profile` seccomp allowlist, and serves
-//! `terrane-cached` requests synchronously.
+//! enforcement, runs startup recovery, pre-connects the systemd `NOTIFY_SOCKET`
+//! handle, binds the Unix-domain socket, installs the default-deny
+//! `terrane_seal_profile` seccomp allowlist, notifies systemd `READY=1`, and
+//! serves `terrane-cached` requests until `SIGTERM`/`SIGINT`.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
-use std::fmt::{self, Write as _};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aos_linux_seccomp::terrane_seal_profile;
 use clap::Parser;
-use rustix::time::{ClockId, clock_gettime};
+use terrane_config::daemon_rt::{SdNotifier, init_tracing};
 use terrane_seal::{Sealer, serve_listener_until};
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Metadata, Subscriber};
-
-/// Minimal zero-dependency structured stderr [`tracing::Subscriber`].
-struct StderrSubscriber {
-    next_span_id: AtomicU64,
-}
-
-impl StderrSubscriber {
-    fn install() {
-        let subscriber = Self {
-            next_span_id: AtomicU64::new(1),
-        };
-        let _ = tracing::subscriber::set_global_default(subscriber);
-    }
-}
-
-struct FieldBuffer {
-    message: Option<String>,
-    fields: String,
-}
-
-impl FieldBuffer {
-    fn new() -> Self {
-        Self {
-            message: None,
-            fields: String::new(),
-        }
-    }
-}
-
-impl Visit for FieldBuffer {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
-        } else {
-            let _ = write!(self.fields, " {}={value:?}", field.name());
-        }
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = Some(value.to_owned());
-        } else {
-            let _ = write!(self.fields, " {}={value:?}", field.name());
-        }
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        let _ = write!(self.fields, " {}={value}", field.name());
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        let _ = write!(self.fields, " {}={value}", field.name());
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        let _ = write!(self.fields, " {}={value}", field.name());
-    }
-}
-
-impl Subscriber for StderrSubscriber {
-    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _span: &Attributes<'_>) -> Id {
-        let id = self.next_span_id.fetch_add(1, Ordering::Relaxed).max(1);
-        Id::from_u64(id)
-    }
-
-    fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-    fn event(&self, event: &Event<'_>) {
-        let meta = event.metadata();
-        let mut buf = FieldBuffer::new();
-        event.record(&mut buf);
-        let ts = u64::try_from(clock_gettime(ClockId::Realtime).tv_sec).unwrap_or(0);
-        let msg = buf.message.as_deref().unwrap_or("");
-        eprintln!(
-            "ts={ts} level={} target={} msg={msg:?}{}",
-            meta.level(),
-            meta.target(),
-            buf.fields
-        );
-    }
-
-    fn enter(&self, _span: &Id) {}
-
-    fn exit(&self, _span: &Id) {}
-}
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
-const SIGINT: i32 = 2;
-const SIGTERM: i32 = 15;
 const SOCKET_MODE: u32 = 0o660;
 
-unsafe extern "C" {
-    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
-    fn siginterrupt(sig: i32, flag: i32) -> i32;
-}
-
-extern "C" fn handle_shutdown_signal(_sig: i32) {
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
-fn install_signal_handlers() {
-    // SAFETY: `handle_shutdown_signal` is strictly async-signal-safe (performs
-    // a single atomic store). `siginterrupt(..., 1)` clears `SA_RESTART` so
-    // blocking `accept(2)` wakes with `EINTR` on SIGINT/SIGTERM.
+fn install_signal_handlers() -> Result<(), String> {
+    // SAFETY: `sigaction` with a zeroed `sigset_t` and async-signal-safe
+    // `handle_shutdown_signal` (single atomic store) without `SA_RESTART` so
+    // blocking `poll(2)` / `accept4(2)` wake promptly with `EINTR`.
     unsafe {
-        let _ = signal(SIGINT, handle_shutdown_signal);
-        let _ = siginterrupt(SIGINT, 1);
-        let _ = signal(SIGTERM, handle_shutdown_signal);
-        let _ = siginterrupt(SIGTERM, 1);
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        sa.sa_flags = 0;
+        if libc::sigemptyset(&mut sa.sa_mask) != 0 {
+            return Err(format!(
+                "sigemptyset failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        for (name, sig) in [("SIGINT", libc::SIGINT), ("SIGTERM", libc::SIGTERM)] {
+            if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+                return Err(format!(
+                    "sigaction({name}) failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 fn remove_stale_socket_if_socket(path: &Path) -> Result<(), String> {
@@ -185,7 +98,13 @@ struct Cli {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    install_signal_handlers();
+    install_signal_handlers()?;
+
+    // Pre-connect `NOTIFY_SOCKET` before installing `terrane_seal_profile`
+    // because the seccomp allowlist intentionally forbids `socket(2)` and
+    // `connect(2)` after startup while allowing `write(2)` on pre-opened FDs.
+    let notifier =
+        SdNotifier::from_env().map_err(|err| format!("connect systemd NOTIFY_SOCKET: {err}"))?;
 
     let sealer = Sealer::open(&cli.root).map_err(|err| format!("open sealer root: {err}"))?;
     let report = sealer
@@ -212,6 +131,9 @@ fn run(cli: Cli) -> Result<(), String> {
         .install()
         .map_err(|err| format!("install terrane-seal seccomp profile: {err}"))?;
 
+    if let Err(err) = notifier.notify("READY=1") {
+        tracing::warn!(error = %err, "failed to emit systemd READY=1 notification");
+    }
     tracing::info!(
         socket = %cli.socket.display(),
         cache_uid = cli.cache_uid,
@@ -221,6 +143,9 @@ fn run(cli: Cli) -> Result<(), String> {
     let res = serve_listener_until(&listener, Some(cli.cache_uid), &sealer, &SHUTDOWN)
         .map_err(|err| format!("sealer accept loop failed: {err}"));
 
+    if let Err(err) = notifier.notify("STOPPING=1") {
+        tracing::warn!(error = %err, "failed to emit systemd STOPPING=1 notification");
+    }
     if let Err(err) = remove_stale_socket_if_socket(&cli.socket) {
         tracing::warn!(socket = %cli.socket.display(), error = %err, "failed to remove socket on shutdown");
     }
@@ -229,7 +154,7 @@ fn run(cli: Cli) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    StderrSubscriber::install();
+    init_tracing(tracing::Level::INFO);
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,

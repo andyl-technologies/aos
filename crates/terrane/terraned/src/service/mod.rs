@@ -44,7 +44,8 @@ use terrane_authz::{
 };
 use terrane_catalog::{CatalogTiming, FreshnessMode, QuorumPolicy, Selector, Tier};
 use terrane_config::{
-    Config as DaemonConfig, DEFAULT_MAX_SCAN_LIMIT, Exposure, SurfaceKind, parse_selector_spec,
+    Config as DaemonConfig, DEFAULT_MAX_SCAN_LIMIT, Exposure, StoreRouteConfig, SurfaceKind,
+    parse_selector_spec,
 };
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::object_id;
@@ -116,21 +117,42 @@ pub const HTTP2_INITIAL_STREAM_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
 /// Enlarged HTTP/2 initial connection flow-control window (16 MiB).
 pub const HTTP2_INITIAL_CONNECTION_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 
+/// Default maximum concurrent accepted TCP/TLS client connections.
+pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 1024;
+
+/// Default byte budget for the in-memory object/shard LRU cache (64 MiB).
+pub const DEFAULT_SHARD_CACHE_BYTES: usize = DEFAULT_PACK_CACHE_BYTES;
+
 /// Builds a hardened HTTP/1.1 + HTTP/2 auto-detection connection builder with
 /// header read timeouts, HTTP/2 keep-alive pings, and enlarged flow-control
 /// windows for high-bandwidth gRPC/ByteStream and pack transfers.
 #[must_use]
 pub fn configure_http_builder() -> AutoHttpBuilder<TokioExecutor> {
+    configure_http_builder_with(
+        HTTP1_HEADER_READ_TIMEOUT,
+        HTTP2_KEEP_ALIVE_INTERVAL,
+        HTTP2_KEEP_ALIVE_TIMEOUT,
+    )
+}
+
+/// Builds a hardened HTTP/1.1 + HTTP/2 auto-detection connection builder using
+/// caller-configured timeouts.
+#[must_use]
+pub fn configure_http_builder_with(
+    http1_header_read_timeout: Duration,
+    http2_keep_alive_interval: Duration,
+    http2_keep_alive_timeout: Duration,
+) -> AutoHttpBuilder<TokioExecutor> {
     let mut builder = AutoHttpBuilder::new(TokioExecutor::new());
     builder
         .http1()
         .timer(TokioTimer::new())
-        .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT);
+        .header_read_timeout(http1_header_read_timeout);
     builder
         .http2()
         .timer(TokioTimer::new())
-        .keep_alive_interval(Some(HTTP2_KEEP_ALIVE_INTERVAL))
-        .keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
+        .keep_alive_interval(Some(http2_keep_alive_interval))
+        .keep_alive_timeout(http2_keep_alive_timeout)
         .initial_stream_window_size(HTTP2_INITIAL_STREAM_WINDOW_BYTES)
         .initial_connection_window_size(HTTP2_INITIAL_CONNECTION_WINDOW_BYTES);
     builder
@@ -448,6 +470,23 @@ pub struct TerranedConfig {
     /// Optional [`BoundedWriterPool`] slot count for direct multi-writer WAL
     /// publishing under `OpenMode::CreateOnly`.
     pub writer_pool_size: Option<usize>,
+    /// HTTP/1.1 header read timeout preventing slow-header attacks.
+    pub http1_header_read_timeout: Duration,
+    /// HTTP/2 keep-alive ping interval.
+    pub http2_keep_alive_interval: Duration,
+    /// HTTP/2 keep-alive ping acknowledgment timeout.
+    pub http2_keep_alive_timeout: Duration,
+    /// Optional request timeout applied to outbound store / write-gateway HTTP calls.
+    pub store_request_timeout: Option<Duration>,
+    /// Maximum concurrent accepted TCP/TLS client connections.
+    pub max_concurrent_connections: usize,
+    /// Optional maximum byte budget for the in-memory object/shard LRU cache
+    /// (defaults to `pack_cache_bytes` when `None`).
+    pub shard_cache_bytes: Option<usize>,
+    /// Maximum timestamp skew in seconds tolerated by the proof replay cache.
+    pub replay_max_skew_secs: u64,
+    /// Prefix-scoped object-store routes from `[catalog].routes`.
+    pub store_routes: Vec<StoreRouteConfig>,
 }
 
 impl std::fmt::Debug for TerranedConfig {
@@ -503,6 +542,17 @@ impl std::fmt::Debug for TerranedConfig {
             .field("tls_enabled", &self.tls_enabled)
             .field("max_surface_upload_bytes", &self.max_surface_upload_bytes)
             .field("writer_pool_size", &self.writer_pool_size)
+            .field("http1_header_read_timeout", &self.http1_header_read_timeout)
+            .field("http2_keep_alive_interval", &self.http2_keep_alive_interval)
+            .field("http2_keep_alive_timeout", &self.http2_keep_alive_timeout)
+            .field("store_request_timeout", &self.store_request_timeout)
+            .field(
+                "max_concurrent_connections",
+                &self.max_concurrent_connections,
+            )
+            .field("shard_cache_bytes", &self.shard_cache_bytes)
+            .field("replay_max_skew_secs", &self.replay_max_skew_secs)
+            .field("store_routes_count", &self.store_routes.len())
             .finish()
     }
 }
@@ -547,6 +597,14 @@ impl TerranedConfig {
             tls_enabled: false,
             max_surface_upload_bytes: None,
             writer_pool_size: None,
+            http1_header_read_timeout: HTTP1_HEADER_READ_TIMEOUT,
+            http2_keep_alive_interval: HTTP2_KEEP_ALIVE_INTERVAL,
+            http2_keep_alive_timeout: HTTP2_KEEP_ALIVE_TIMEOUT,
+            store_request_timeout: None,
+            max_concurrent_connections: DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+            shard_cache_bytes: None,
+            replay_max_skew_secs: MAX_FUTURE_SKEW_SECS,
+            store_routes: Vec::new(),
         }
     }
 
@@ -598,8 +656,42 @@ impl TerranedConfig {
             .and_then(|g| g.surface_bearer_tokens.as_deref())
             .and_then(|p| load_surface_bearer_tokens(Path::new(p)).ok())
             .unwrap_or_default();
+        let http1_header_read_timeout = gw
+            .and_then(|g| g.http1_header_read_timeout_secs)
+            .filter(|&s| s > 0)
+            .map_or(HTTP1_HEADER_READ_TIMEOUT, Duration::from_secs);
+        let http2_keep_alive_interval = gw
+            .and_then(|g| g.http2_keep_alive_interval_secs)
+            .filter(|&s| s > 0)
+            .map_or(HTTP2_KEEP_ALIVE_INTERVAL, Duration::from_secs);
+        let http2_keep_alive_timeout = gw
+            .and_then(|g| g.http2_keep_alive_timeout_secs)
+            .filter(|&s| s > 0)
+            .map_or(HTTP2_KEEP_ALIVE_TIMEOUT, Duration::from_secs);
+        let store_request_timeout = gw
+            .and_then(|g| g.store_request_timeout_secs)
+            .filter(|&s| s > 0)
+            .map(Duration::from_secs);
+        let max_concurrent_connections = gw
+            .and_then(|g| g.max_concurrent_connections)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_MAX_CONCURRENT_CONNECTIONS);
+        let pack_cache_bytes = gw
+            .and_then(|g| g.pack_cache_bytes)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(DEFAULT_PACK_CACHE_BYTES);
+        let shard_cache_bytes = gw
+            .and_then(|g| g.shard_cache_bytes)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0);
+        let replay_max_skew_secs = gw
+            .and_then(|g| g.replay_max_skew_secs)
+            .filter(|&s| s > 0)
+            .unwrap_or(MAX_FUTURE_SKEW_SECS);
 
-        let (snapshot_keys, ts_keys, min_freshness, policies) = match &cfg.catalog {
+        let (snapshot_keys, ts_keys, min_freshness, policies, store_routes) = match &cfg.catalog {
             Some(cat) => (
                 cat.snapshot_keys.clone(),
                 cat.ts_keys.clone(),
@@ -613,8 +705,9 @@ impl TerranedConfig {
                         threshold: r.threshold,
                     })
                     .collect(),
+                cat.routes.clone(),
             ),
-            None => (Vec::new(), Vec::new(), None, Vec::new()),
+            None => (Vec::new(), Vec::new(), None, Vec::new(), Vec::new()),
         };
 
         Self {
@@ -633,7 +726,7 @@ impl TerranedConfig {
             admin_address,
             serve_admin_on_main,
             max_replay_entries,
-            pack_cache_bytes: DEFAULT_PACK_CACHE_BYTES,
+            pack_cache_bytes,
             staging_dir,
             max_pack,
             room: usize::MAX / 2,
@@ -653,6 +746,14 @@ impl TerranedConfig {
             tls_enabled,
             max_surface_upload_bytes,
             writer_pool_size: None,
+            http1_header_read_timeout,
+            http2_keep_alive_interval,
+            http2_keep_alive_timeout,
+            store_request_timeout,
+            max_concurrent_connections,
+            shard_cache_bytes,
+            replay_max_skew_secs,
+            store_routes,
         }
     }
 }
@@ -993,11 +1094,16 @@ fn non_zero_or_one(n: usize) -> NonZeroUsize {
 
 fn build_write_gateway_clients(
     write_gateway: Option<&str>,
+    request_timeout: Option<Duration>,
 ) -> (Option<reqwest::Client>, Option<reqwest::Client>) {
     let Some(_base) = write_gateway.filter(|u| !u.trim().is_empty()) else {
         return (None, None);
     };
-    let http_client = reqwest::Client::builder().no_proxy().build().ok();
+    let mut builder = reqwest::Client::builder().no_proxy();
+    if let Some(timeout) = request_timeout {
+        builder = builder.timeout(timeout);
+    }
+    let http_client = builder.build().ok();
     (http_client.clone(), http_client)
 }
 
@@ -1050,11 +1156,15 @@ impl TerranedService {
         let metrics = TerranedMetrics::default();
         metrics.sync_public_gauges(&state);
         let pack_cache_bytes = config.pack_cache_bytes;
+        let shard_cache_bytes = config.shard_cache_bytes.unwrap_or(pack_cache_bytes);
         let max_replay_entries = config.max_replay_entries;
+        let replay_max_skew_secs = config.replay_max_skew_secs;
         let staging = SurfaceStaging::new(config.staging_dir.clone());
         let writer_pool = build_writer_pool(config.writer_pool_size);
-        let (write_gateway_client, write_gateway_h2_client) =
-            build_write_gateway_clients(config.write_gateway.as_deref());
+        let (write_gateway_client, write_gateway_h2_client) = build_write_gateway_clients(
+            config.write_gateway.as_deref(),
+            config.store_request_timeout,
+        );
         Ok(Self {
             inner: Arc::new(TerranedInner {
                 config,
@@ -1062,9 +1172,9 @@ impl TerranedService {
                 clock,
                 nonces,
                 metrics,
-                replay: ShardedReplayCache::new(max_replay_entries, MAX_FUTURE_SKEW_SECS),
+                replay: ShardedReplayCache::new(max_replay_entries, replay_max_skew_secs),
                 pack_cache: std::sync::Mutex::new(PackLruCache::new(pack_cache_bytes)),
-                object_cache: std::sync::Mutex::new(ByteBudgetLru::new(pack_cache_bytes)),
+                object_cache: std::sync::Mutex::new(ByteBudgetLru::new(shard_cache_bytes)),
                 object_index: std::sync::Mutex::new(ObjectIndex::new()),
                 verified_wal_cache: std::sync::Mutex::new(LruCache::new(non_zero_or_one(
                     MAX_VERIFIED_WAL_CACHE_ENTRIES,
@@ -1154,9 +1264,11 @@ impl TerranedService {
         let delta = scan_store_delta(&store, &domains_to_scan, &KnownStoreKeys::default()).await?;
         let now = clock.realtime_secs();
         let pack_cache_bytes = config.pack_cache_bytes;
+        let shard_cache_bytes = config.shard_cache_bytes.unwrap_or(pack_cache_bytes);
         let max_replay_entries = config.max_replay_entries;
+        let replay_max_skew_secs = config.replay_max_skew_secs;
         let mut pack_cache = PackLruCache::new(pack_cache_bytes);
-        let mut object_cache = ByteBudgetLru::new(pack_cache_bytes);
+        let mut object_cache = ByteBudgetLru::new(shard_cache_bytes);
         let mut object_index = ObjectIndex::new();
         let mut verified_wal_cache = LruCache::new(non_zero_or_one(MAX_VERIFIED_WAL_CACHE_ENTRIES));
         merge_store_delta(
@@ -1176,8 +1288,10 @@ impl TerranedService {
         metrics.set_pack_cache_bytes(pack_cache.total_bytes());
         let staging = SurfaceStaging::new(config.staging_dir.clone());
         let writer_pool = build_writer_pool(config.writer_pool_size);
-        let (write_gateway_client, write_gateway_h2_client) =
-            build_write_gateway_clients(config.write_gateway.as_deref());
+        let (write_gateway_client, write_gateway_h2_client) = build_write_gateway_clients(
+            config.write_gateway.as_deref(),
+            config.store_request_timeout,
+        );
 
         Ok(Self {
             inner: Arc::new(TerranedInner {
@@ -1186,7 +1300,7 @@ impl TerranedService {
                 clock,
                 nonces,
                 metrics,
-                replay: ShardedReplayCache::new(max_replay_entries, MAX_FUTURE_SKEW_SECS),
+                replay: ShardedReplayCache::new(max_replay_entries, replay_max_skew_secs),
                 pack_cache: std::sync::Mutex::new(pack_cache),
                 object_cache: std::sync::Mutex::new(object_cache),
                 object_index: std::sync::Mutex::new(object_index),

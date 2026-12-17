@@ -258,6 +258,12 @@
         };
         description = "Optional per-domain REAPI `TokenBundle` file paths passed to `terraned` via `--reapi-domain-token <domain>=<path>` for durable multi-domain REAPI WAL persistence.";
       };
+
+      environmentFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional clean non-root absolute path to a role-scoped systemd `EnvironmentFile` carrying `CreateOnly` object-store credentials exclusively for `terraned`.";
+      };
     };
 
     catalog = {
@@ -402,6 +408,12 @@
         default = [];
         description = "Distinct non-empty writer token IDs trusted to emit `ns = \"access\"` LRU touches.";
       };
+
+      environmentFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional clean non-root absolute path to a role-scoped systemd `EnvironmentFile` carrying `CreateSwap` object-store credentials exclusively for `terrane-compact`.";
+      };
     };
 
     gc = {
@@ -442,6 +454,12 @@
         default = null;
         description = "Optional legacy override for `aos.terrane.gc.sweepSeconds` (sleep interval in seconds between `terrane-gc` collection cycles).";
       };
+
+      environmentFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional clean non-root absolute path to a role-scoped systemd `EnvironmentFile` carrying `ReadWrite` object-store credentials exclusively for `terrane-gc`.";
+      };
     };
 
     cache = {
@@ -475,12 +493,24 @@
         description = "Nonzero ext4 project quota identifier bound to `cache.directory` during root pre-start setup.";
       };
 
+      environmentFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional clean non-root absolute path to a role-scoped systemd `EnvironmentFile` carrying `ReadOnly` object-store credentials exclusively for `terrane-cached`.";
+      };
+
       domains = lib.mkOption {
-        type = lib.types.attrsOf (lib.types.submodule {
+        type = lib.types.attrsOf (lib.types.submodule ({name, ...}: {
           options = {
             domain = lib.mkOption {
               type = lib.types.str;
               description = "Disclosure domain name (`public` or `private/<name>`) served by this isolated `(terrane-cached, terrane-seal)` pair.";
+            };
+
+            directory = lib.mkOption {
+              type = lib.types.str;
+              default = "/var/cache/terrane-${name}";
+              description = "Clean non-root absolute host cache root directory dedicated to this domain (must never nest inside another cache directory).";
             };
 
             limit = lib.mkOption {
@@ -495,9 +525,27 @@
               description = "Seconds an unleased domain cache entry is retained before eviction.";
             };
 
+            maxInodes = lib.mkOption {
+              type = lib.types.int;
+              default = 1048576;
+              description = "Maximum inode quota rendered into `[[caches]]` for this domain cache.";
+            };
+
             projectId = lib.mkOption {
               type = lib.types.int;
               description = "Nonzero ext4 project quota identifier unique to this disclosure domain cache root.";
+            };
+
+            tokenFile = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Optional clean non-root absolute path to the domain bearer token bundle rendered into `[[caches]]`.";
+            };
+
+            environmentFile = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              description = "Optional clean non-root absolute path to a role-scoped systemd `EnvironmentFile` carrying `ReadOnly` object-store credentials exclusively for `terrane-cached-<slug>`.";
             };
 
             extraTiers = lib.mkOption {
@@ -506,9 +554,9 @@
               description = "Read-only local `--tier` directories dedicated exclusively to this domain (must never be shared across distinct domains).";
             };
           };
-        });
+        }));
         default = {};
-        description = "Per-domain isolated `(terrane-cached, terrane-seal)` daemon pairs keyed by slug (e.g. `public`, `private-team-a`), placing sockets under `<ipcDir>/domains/<slug>/{cache,seal}.sock` and roots under `<cache.directory>/domains/<slug>`.";
+        description = "Per-domain isolated `(terrane-cached, terrane-seal)` daemon pairs keyed by slug (e.g. `public`, `private-team-a`), rendered as `[[caches]]` in `/etc/terrane/config.toml` with sockets under `<ipcDir>/domains/<slug>/{cache,seal}.sock` and sibling roots `/var/cache/terrane-<slug>`.";
       };
     };
 
@@ -541,6 +589,12 @@
         type = lib.types.nullOr lib.types.int;
         default = null;
         description = "Optional explicit host-cache lease identifier; when null, `terrane-fuse` acquires and releases its own lease automatically.";
+      };
+
+      requireVerity = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Require kernel fs-verity protection (`--require-verity`) on `fuseMount.indexPath` before serving.";
       };
     };
   };

@@ -225,6 +225,32 @@ impl ChunkStore {
         }
     }
 
+    /// Opens an existing verified chunk file `chunks/<aa>/<hex>` read-only
+    /// without duplicating it into a temporary staging file.
+    ///
+    /// Returns `Ok(None)` if the chunk was concurrently evicted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::Io`] on unexpected filesystem error.
+    pub fn open_readonly(&self, id: Digest) -> Result<Option<OwnedFd>, CacheDaemonError> {
+        let hex_id = hex_encode(id.as_bytes());
+        let bucket = self.bucket(&id);
+        match openat(
+            bucket,
+            &hex_id,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => Ok(Some(fd)),
+            Err(Errno::NOENT) => Ok(None),
+            Err(errno) => Err(CacheDaemonError::Io {
+                operation: "open chunk file read-only",
+                source: errno.into(),
+            }),
+        }
+    }
+
     /// Moves a corrupted chunk from `chunks/<aa>/<hex>` to
     /// `quarantine/<hex>-<qid>` only if the currently linked file still has the
     /// exact `(expected_dev, expected_ino)` observed during verification.
