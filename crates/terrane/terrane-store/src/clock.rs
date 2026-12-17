@@ -7,8 +7,11 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(feature = "fs")]
 use rustix::io::Errno;
+#[cfg(feature = "fs")]
 use rustix::rand::{GetRandomFlags, getrandom};
+#[cfg(feature = "fs")]
 use rustix::time::{ClockId, clock_gettime};
 use terrane_format::keys::NONCE_BYTES;
 
@@ -40,14 +43,38 @@ impl SystemClock {
 }
 
 impl Clock for SystemClock {
+    #[cfg_attr(not(feature = "fs"), allow(clippy::disallowed_methods))]
     fn boottime_secs(&self) -> u64 {
-        let ts = clock_gettime(ClockId::Boottime);
-        u64::try_from(ts.tv_sec).unwrap_or(0)
+        #[cfg(feature = "fs")]
+        {
+            let ts = clock_gettime(ClockId::Boottime);
+            u64::try_from(ts.tv_sec).unwrap_or(0)
+        }
+        // Fallback monotonic clock when the `fs` (`rustix`) feature is disabled.
+        #[cfg(not(feature = "fs"))]
+        {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            START
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_secs()
+        }
     }
 
+    #[cfg_attr(not(feature = "fs"), allow(clippy::disallowed_methods))]
     fn realtime_secs(&self) -> u64 {
-        let ts = clock_gettime(ClockId::Realtime);
-        u64::try_from(ts.tv_sec).unwrap_or(0)
+        #[cfg(feature = "fs")]
+        {
+            let ts = clock_gettime(ClockId::Realtime);
+            u64::try_from(ts.tv_sec).unwrap_or(0)
+        }
+        // Fallback wall clock when the `fs` (`rustix`) feature is disabled.
+        #[cfg(not(feature = "fs"))]
+        {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        }
     }
 }
 
@@ -134,25 +161,44 @@ impl OsNonceSource {
 impl NonceSource for OsNonceSource {
     fn next_nonce(&self) -> Result<[u8; NONCE_BYTES], StoreError> {
         let mut buf = [0u8; NONCE_BYTES];
-        let mut filled = 0usize;
 
-        while filled < NONCE_BYTES {
-            match getrandom(&mut buf[filled..], GetRandomFlags::empty()) {
-                Ok(0) => {
-                    return Err(StoreError::Entropy {
-                        message: "getrandom returned 0 bytes".to_owned(),
-                    });
-                }
-                Ok(n) => {
-                    filled = filled.saturating_add(n);
-                }
-                Err(Errno::INTR) => continue,
-                Err(errno) => {
-                    return Err(StoreError::Entropy {
-                        message: format!("getrandom failed with errno {}", errno.raw_os_error()),
-                    });
+        #[cfg(feature = "fs")]
+        {
+            let mut filled = 0usize;
+            while filled < NONCE_BYTES {
+                match getrandom(&mut buf[filled..], GetRandomFlags::empty()) {
+                    Ok(0) => {
+                        return Err(StoreError::Entropy {
+                            message: "getrandom returned 0 bytes".to_owned(),
+                        });
+                    }
+                    Ok(n) => {
+                        filled = filled.saturating_add(n);
+                    }
+                    Err(Errno::INTR) => continue,
+                    Err(errno) => {
+                        return Err(StoreError::Entropy {
+                            message: format!(
+                                "getrandom failed with errno {}",
+                                errno.raw_os_error()
+                            ),
+                        });
+                    }
                 }
             }
+        }
+
+        #[cfg(not(feature = "fs"))]
+        {
+            use std::io::Read as _;
+            let mut file =
+                std::fs::File::open("/dev/urandom").map_err(|err| StoreError::Entropy {
+                    message: format!("open /dev/urandom failed: {err}"),
+                })?;
+            file.read_exact(&mut buf)
+                .map_err(|err| StoreError::Entropy {
+                    message: format!("read /dev/urandom failed: {err}"),
+                })?;
         }
 
         Ok(buf)

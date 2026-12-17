@@ -261,11 +261,27 @@ pub struct UploadedDeltaPack {
 pub trait ObjectExistsCheck: Send + Sync {
     /// Returns `true` if object `(kind, id)` is already resolvable in the target domain.
     async fn exists(&self, kind: Kind, id: Digest) -> Result<bool, StoreError>;
+
+    /// Batch-checks whether each `(kind, id)` in `items` is already resolvable
+    /// in the target domain, returning one boolean per input item in order.
+    ///
+    /// The default implementation delegates element-by-element to
+    /// [`Self::exists`]. Backends that support batched membership queries
+    /// (such as HTTP gateways via `/v1/<domain>/has` or direct
+    /// [`crate::client::CatalogClient::has_objects_in_state`]) should override
+    /// this method to avoid one round-trip per object.
+    async fn has_batch(&self, items: &[(Kind, Digest)]) -> Result<Vec<bool>, StoreError> {
+        let mut out = Vec::with_capacity(items.len());
+        for &(kind, id) in items {
+            out.push(self.exists(kind, id).await?);
+        }
+        Ok(out)
+    }
 }
 
 /// Streaming delta-pack writer sealing `TRNPACK` + `.idx` pairs at [`SEAL_AT`]
 /// (32 MiB) into a writer's WAL inbox `<domain>/wal/<writer>/packs/`.
-pub struct StreamingPackWriter<B> {
+pub struct StreamingPackWriter<B: ?Sized> {
     store: Arc<B>,
     nonces: Arc<dyn NonceSource>,
     domain: Domain,
@@ -282,7 +298,7 @@ pub struct StreamingPackWriter<B> {
     uploaded_indexes: Vec<terrane_pack::PackIndex>,
 }
 
-impl<B> std::fmt::Debug for StreamingPackWriter<B> {
+impl<B: ?Sized> std::fmt::Debug for StreamingPackWriter<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StreamingPackWriter")
             .field("domain", &self.domain)
@@ -292,7 +308,7 @@ impl<B> std::fmt::Debug for StreamingPackWriter<B> {
     }
 }
 
-impl<B: ObjectStore> StreamingPackWriter<B> {
+impl<B: ObjectStore + ?Sized> StreamingPackWriter<B> {
     /// Creates a [`StreamingPackWriter`] sealing packs at [`SEAL_AT`] (32 MiB).
     #[must_use]
     pub fn new(
@@ -354,11 +370,6 @@ impl<B: ObjectStore> StreamingPackWriter<B> {
     ) -> Result<Digest, StoreError> {
         let id = object_id(kind, raw_payload);
         if !self.seen_in_session.insert((kind, id)) {
-            return Ok(id);
-        }
-        if let Some(ref dedup) = self.dedup
-            && dedup.exists(kind, id).await?
-        {
             return Ok(id);
         }
 
@@ -492,7 +503,7 @@ impl<B: ObjectStore> StreamingPackWriter<B> {
     }
 
     async fn flush_lane(&mut self, lane: PackFlag) -> Result<(), StoreError> {
-        let bodies = match lane {
+        let mut bodies = match lane {
             PackFlag::Data => {
                 self.data_bytes = 0;
                 std::mem::take(&mut self.data_bodies)
@@ -504,6 +515,28 @@ impl<B: ObjectStore> StreamingPackWriter<B> {
         };
         if bodies.is_empty() {
             return Ok(());
+        }
+
+        if let Some(ref dedup) = self.dedup {
+            let keys: Vec<(Kind, Digest)> = bodies.iter().map(|b| (b.kind, b.id)).collect();
+            let present = dedup.has_batch(&keys).await?;
+            if present.len() != bodies.len() {
+                return Err(StoreError::InvalidResponse {
+                    message: format!(
+                        "ObjectExistsCheck::has_batch returned {} entries for {} items",
+                        present.len(),
+                        bodies.len()
+                    ),
+                });
+            }
+            bodies = bodies
+                .into_iter()
+                .zip(present)
+                .filter_map(|(body, exists)| (!exists).then_some(body))
+                .collect();
+            if bodies.is_empty() {
+                return Ok(());
+            }
         }
 
         let pack_bytes = close_pack(bodies).ok_or_else(|| StoreError::InvalidResponse {
@@ -618,7 +651,7 @@ pub struct PublishedWalSegment {
 
 /// Signed sequential WAL segment publisher with CAS [`CreateOutcome::Taken`]
 /// retry loop that preserves already-uploaded `delta_packs` across retries.
-pub struct WalPublisher<B> {
+pub struct WalPublisher<B: ?Sized> {
     store: Arc<B>,
     domain: Domain,
     writer: Vec<u8>,
@@ -628,7 +661,7 @@ pub struct WalPublisher<B> {
     max_retries: usize,
 }
 
-impl<B> std::fmt::Debug for WalPublisher<B> {
+impl<B: ?Sized> std::fmt::Debug for WalPublisher<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WalPublisher")
             .field("domain", &self.domain)
@@ -639,13 +672,13 @@ impl<B> std::fmt::Debug for WalPublisher<B> {
     }
 }
 
-impl<B> Drop for WalPublisher<B> {
+impl<B: ?Sized> Drop for WalPublisher<B> {
     fn drop(&mut self) {
         self.holder_seed.zeroize();
     }
 }
 
-impl<B: ObjectStore> WalPublisher<B> {
+impl<B: ObjectStore + ?Sized> WalPublisher<B> {
     /// Creates a [`WalPublisher`] targeting `<domain>/wal/<writer>/`.
     #[must_use]
     pub fn new(
@@ -837,7 +870,7 @@ impl<B: ObjectStore> WalPublisher<B> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "memory"))]
 mod tests {
     use futures_util::StreamExt as _;
     use terrane_authz::{
@@ -1272,5 +1305,98 @@ mod tests {
         let l4 = pool.lease_slot();
         assert_eq!(l4.writer_id(), freed.as_slice());
         drop((l0, l2, l3, l4));
+    }
+
+    #[tokio::test]
+    async fn streaming_pack_writer_uses_batched_has_dedup_and_accepts_dyn_object_store() {
+        struct CountingBatchDedup {
+            present: BTreeSet<(Kind, Digest)>,
+            exists_calls: AtomicUsize,
+            batch_calls: AtomicUsize,
+            last_batch_len: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ObjectExistsCheck for CountingBatchDedup {
+            async fn exists(&self, kind: Kind, id: Digest) -> Result<bool, StoreError> {
+                self.exists_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.present.contains(&(kind, id)))
+            }
+
+            async fn has_batch(&self, items: &[(Kind, Digest)]) -> Result<Vec<bool>, StoreError> {
+                self.batch_calls.fetch_add(1, Ordering::SeqCst);
+                self.last_batch_len.store(items.len(), Ordering::SeqCst);
+                Ok(items.iter().map(|it| self.present.contains(it)).collect())
+            }
+        }
+
+        let bucket: Arc<dyn ObjectStore> = Arc::new(MemoryBucket::new());
+        let nonces = Arc::new(CounterNonceSource::new([0x77; 8], 1));
+
+        let existing_a = b"already-stored-chunk-a";
+        let existing_b = b"already-stored-chunk-b";
+        let fresh_c = b"brand-new-chunk-c";
+        let id_a = object_id(Kind::Chunk, existing_a);
+        let id_b = object_id(Kind::Chunk, existing_b);
+        let id_c = object_id(Kind::Chunk, fresh_c);
+
+        let dedup = Arc::new(CountingBatchDedup {
+            present: BTreeSet::from([(Kind::Chunk, id_a), (Kind::Chunk, id_b)]),
+            exists_calls: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
+            last_batch_len: AtomicUsize::new(0),
+        });
+
+        // 1. Mix of 2 existing + 1 new chunk -> single `has_batch` call (0 per-object `exists` calls!)
+        //    and only `fresh_c` is sealed into the uploaded pack.
+        let mut pw = StreamingPackWriter::new(
+            Arc::clone(&bucket),
+            Arc::clone(&nonces) as Arc<dyn NonceSource>,
+            Domain::Public,
+            b"batch-w".to_vec(),
+        )
+        .with_dedup(Arc::clone(&dedup) as Arc<dyn ObjectExistsCheck>);
+
+        assert_eq!(
+            pw.add_object(Kind::Chunk, existing_a).await.ok(),
+            Some(id_a)
+        );
+        assert_eq!(
+            pw.add_object(Kind::Chunk, existing_b).await.ok(),
+            Some(id_b)
+        );
+        assert_eq!(pw.add_object(Kind::Chunk, fresh_c).await.ok(), Some(id_c));
+        assert_eq!(dedup.batch_calls.load(Ordering::SeqCst), 0);
+
+        let Ok(uploaded) = pw.finish_with_indexes().await else {
+            panic!("finish_with_indexes");
+        };
+        assert_eq!(dedup.exists_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(dedup.batch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(dedup.last_batch_len.load(Ordering::SeqCst), 3);
+        assert_eq!(uploaded.len(), 1);
+        assert_eq!(uploaded[0].1.rows.len(), 1);
+        assert_eq!(uploaded[0].1.rows[0].id, id_c);
+
+        // 2. When ALL objects are already present, `finish` uploads ZERO packs.
+        let mut pw_all_dup = StreamingPackWriter::new(
+            Arc::clone(&bucket),
+            nonces as Arc<dyn NonceSource>,
+            Domain::Public,
+            b"batch-w".to_vec(),
+        )
+        .with_dedup(dedup as Arc<dyn ObjectExistsCheck>);
+        assert_eq!(
+            pw_all_dup.add_object(Kind::Chunk, existing_a).await.ok(),
+            Some(id_a)
+        );
+        assert_eq!(
+            pw_all_dup.add_object(Kind::Chunk, existing_b).await.ok(),
+            Some(id_b)
+        );
+        let Ok(empty_uploads) = pw_all_dup.finish().await else {
+            panic!("finish all dup");
+        };
+        assert!(empty_uploads.is_empty());
     }
 }

@@ -57,6 +57,7 @@ use url::Url;
 use crate::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
 use crate::error::StoreError;
 use crate::http_date::parse_http_date;
+pub use crate::url_policy::validate_https_unless_loopback;
 
 /// Maximum number of `421 Misdirected Request` (`NotServed(home)`) hops followed.
 const MAX_MISDIRECTED_HOPS: usize = 2;
@@ -133,6 +134,49 @@ pub enum PackPutOutcome {
         /// Store clock parsed from the HTTP `Date` header.
         store_now: u64,
     },
+}
+
+/// Internal request target routed through [`HttpGatewayClient`]'s shared
+/// signing, retry, `421` home-redirect, and `Date:` capture pipeline.
+enum SignedTarget<'a> {
+    Route(&'a Route),
+    PackList(&'a Domain),
+}
+
+impl SignedTarget<'_> {
+    const fn method(&self) -> Method {
+        match self {
+            Self::Route(route) => route.method(),
+            Self::PackList(_) => Method::Get,
+        }
+    }
+
+    fn render_target(&self) -> Result<String, StoreError> {
+        match self {
+            Self::Route(route) => String::from_utf8(route.render_target()).map_err(|err| {
+                StoreError::InvalidResponse {
+                    message: format!("non-UTF8 route target: {err}"),
+                }
+            }),
+            Self::PackList(domain) => {
+                let domain_path = domain.render().map_err(|_| StoreError::InvalidResponse {
+                    message: "invalid domain for pack discovery".to_owned(),
+                })?;
+                Ok(format!("/v1/{domain_path}/packs"))
+            }
+        }
+    }
+
+    fn required(&self) -> Option<AuthzRequest> {
+        match self {
+            Self::Route(route) => route.required(),
+            Self::PackList(domain) => Some(AuthzRequest {
+                domain: (*domain).clone(),
+                ref_name: None,
+                verb: Verb::Read,
+            }),
+        }
+    }
 }
 
 /// Materialized HTTP response returned by the internal send helpers.
@@ -299,13 +343,12 @@ impl HttpGatewayClient {
     }
 
     /// Builds the full request URL and exact wire request-target (`path` plus
-    /// optional `?query`) for `route` relative to `base_url`.
-    fn build_url_and_target(base_url: &Url, route: &Route) -> Result<(Url, Vec<u8>), StoreError> {
-        let route_target = String::from_utf8(route.render_target()).map_err(|err| {
-            StoreError::InvalidResponse {
-                message: format!("non-UTF8 route target: {err}"),
-            }
-        })?;
+    /// optional `?query`) for `target` relative to `base_url`.
+    fn build_url_and_target(
+        base_url: &Url,
+        target: &SignedTarget<'_>,
+    ) -> Result<(Url, Vec<u8>), StoreError> {
+        let route_target = target.render_target()?;
         let base = base_url.as_str().trim_end_matches('/');
         let url = Url::parse(&format!("{base}{route_target}")).map_err(|err| StoreError::Http {
             status: None,
@@ -320,18 +363,18 @@ impl HttpGatewayClient {
     }
 
     /// Computes fresh signed authentication headers (`Authorization` and
-    /// `Terrane-Proof`) for a single attempt of `route` against `base_url`,
+    /// `Terrane-Proof`) for a single attempt of `target` against `base_url`,
     /// signing the exact wire path+query, body hash, optional `selector_bytes`
     /// hash, and generating a brand-new `(timestamp, nonce)` on every invocation.
     fn sign_for_base(
         &self,
         base_url: &Url,
-        route: &Route,
+        target: &SignedTarget<'_>,
         body: &[u8],
         selector_bytes: &[u8],
     ) -> Result<(Url, Option<(String, String)>), StoreError> {
-        let (url, wire_target) = Self::build_url_and_target(base_url, route)?;
-        let Some(authz_req) = route.required() else {
+        let (url, wire_target) = Self::build_url_and_target(base_url, target)?;
+        let Some(authz_req) = target.required() else {
             return Ok((url, None));
         };
 
@@ -343,7 +386,7 @@ impl HttpGatewayClient {
             blake3::hash(selector_bytes).as_bytes().to_vec()
         };
         let envelope = Envelope {
-            method: route.method().as_bytes().to_vec(),
+            method: target.method().as_bytes().to_vec(),
             target: wire_target,
             body_hash: sha256_hash(body).to_vec(),
             timestamp,
@@ -397,7 +440,12 @@ impl HttpGatewayClient {
         body: &[u8],
         selector_bytes: &[u8],
     ) -> Result<Option<(String, String)>, StoreError> {
-        let (_, headers) = self.sign_for_base(&self.base_url, route, body, selector_bytes)?;
+        let (_, headers) = self.sign_for_base(
+            &self.base_url,
+            &SignedTarget::Route(route),
+            body,
+            selector_bytes,
+        )?;
         Ok(headers)
     }
 
@@ -592,20 +640,20 @@ impl HttpGatewayClient {
     async fn execute_signed_checked(
         &self,
         base_url: &Url,
-        route: &Route,
+        target: &SignedTarget<'_>,
         body: Option<&Bytes>,
         selector_bytes: &[u8],
         extra_headers: &[(HeaderName, String)],
         max_success_bytes: usize,
     ) -> Result<Result<RawResponse, reqwest::Error>, StoreError> {
-        let method = match route.method() {
+        let method = match target.method() {
             Method::Get => ReqMethod::GET,
             Method::Put => ReqMethod::PUT,
             Method::Post => ReqMethod::POST,
         };
         let body_slice = body.map_or(&[][..], Bytes::as_ref);
         let (url, auth_headers) =
-            self.sign_for_base(base_url, route, body_slice, selector_bytes)?;
+            self.sign_for_base(base_url, target, body_slice, selector_bytes)?;
 
         let mut req = self.client.request(method, url);
         if let Some((auth_hdr, proof_hdr)) = auth_headers {
@@ -769,6 +817,24 @@ impl HttpGatewayClient {
         extra_headers: &[(HeaderName, String)],
         max_success_bytes: usize,
     ) -> Result<RawResponse, StoreError> {
+        self.send_signed_idempotent_target(
+            &SignedTarget::Route(route),
+            body,
+            selector_bytes,
+            extra_headers,
+            max_success_bytes,
+        )
+        .await
+    }
+
+    async fn send_signed_idempotent_target(
+        &self,
+        target: &SignedTarget<'_>,
+        body: Option<Bytes>,
+        selector_bytes: &[u8],
+        extra_headers: &[(HeaderName, String)],
+        max_success_bytes: usize,
+    ) -> Result<RawResponse, StoreError> {
         let mut active_base = self.base_url.clone();
         let mut misdirected_hops = 0usize;
         let mut attempt = 0usize;
@@ -777,7 +843,7 @@ impl HttpGatewayClient {
             match self
                 .execute_signed_checked(
                     &active_base,
-                    route,
+                    target,
                     body.as_ref(),
                     selector_bytes,
                     extra_headers,
@@ -797,9 +863,9 @@ impl HttpGatewayClient {
                     }
 
                     if resp.status == StatusCode::TEMPORARY_REDIRECT
-                        && route.method() == Method::Get
+                        && target.method() == Method::Get
                     {
-                        let (req_url, _) = Self::build_url_and_target(&active_base, route)?;
+                        let (req_url, _) = Self::build_url_and_target(&active_base, target)?;
                         return self
                             .follow_get_redirects(&req_url, resp, extra_headers, max_success_bytes)
                             .await;
@@ -855,10 +921,11 @@ impl HttpGatewayClient {
         let mut misdirected_hops = 0usize;
 
         loop {
+            let target = SignedTarget::Route(route);
             match self
                 .execute_signed_checked(
                     &active_base,
-                    route,
+                    &target,
                     body.as_ref(),
                     &[],
                     extra_headers,
@@ -946,93 +1013,27 @@ impl HttpGatewayClient {
     /// Discovers live pack digests in `domain` via authenticated
     /// `GET /v1/<domain>/packs`.
     ///
-    /// Returns `Ok(Vec::new())` when an older gateway returns `404 Not Found`
-    /// for the discovery endpoint so callers can degrade gracefully to static
-    /// pack IDs.
+    /// Routes through the client's signed idempotent request pipeline so transient
+    /// `5xx`/`429` retries, `421 Misdirected Request` home redirects, `307`
+    /// redirects, and `Date:` store-clock capture work identically to every
+    /// other idempotent gateway endpoint.
+    ///
+    /// Returns `Ok((Vec::new(), store_now))` when an older gateway returns
+    /// `404 Not Found` for the discovery endpoint so callers can degrade
+    /// gracefully to static pack IDs.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError`] on HTTP/transport failure or malformed CBOR body.
     pub async fn list_packs(&self, domain: &Domain) -> Result<(Vec<Digest>, u64), StoreError> {
-        let domain_path = domain.render().map_err(|_| StoreError::InvalidResponse {
-            message: "invalid domain for pack discovery".to_owned(),
-        })?;
-        let target_path = format!("/v1/{domain_path}/packs");
-        let base = self.base_url.as_str().trim_end_matches('/');
-        let url = Url::parse(&format!("{base}{target_path}")).map_err(|err| StoreError::Http {
-            status: None,
-            message: format!("invalid gateway URL for list_packs: {err}"),
-        })?;
-        let mut wire_target = url.path().to_owned();
-        if let Some(query) = url.query() {
-            wire_target.push('?');
-            wire_target.push_str(query);
+        let target = SignedTarget::PackList(domain);
+        let raw_resp = self
+            .send_signed_idempotent_target(&target, None, &[], &[], MAX_METADATA_RESPONSE_BYTES)
+            .await?;
+
+        if raw_resp.status == StatusCode::NOT_FOUND {
+            return Ok((Vec::new(), raw_resp.store_now));
         }
-
-        let authz_req = AuthzRequest {
-            domain: domain.clone(),
-            ref_name: None,
-            verb: Verb::Read,
-        };
-        let timestamp = self.clock.realtime_secs();
-        let nonce = self.nonces.next_nonce()?.to_vec();
-        let envelope = Envelope {
-            method: b"GET".to_vec(),
-            target: wire_target.into_bytes(),
-            body_hash: sha256_hash(&[]).to_vec(),
-            timestamp,
-            nonce,
-            selector_hash: Vec::new(),
-        };
-        let proof = sign_proof_ed25519(&self.token, &self.holder_key, &authz_req, &envelope)?;
-        let auth_hdr =
-            String::from_utf8(encode_authorization_header(&self.token)?).map_err(|err| {
-                StoreError::InvalidResponse {
-                    message: format!("non-UTF8 Authorization header: {err}"),
-                }
-            })?;
-        let proof_hdr = String::from_utf8(proof.encode_header()?).map_err(|err| {
-            StoreError::InvalidResponse {
-                message: format!("non-UTF8 Terrane-Proof header: {err}"),
-            }
-        })?;
-
-        let response = self
-            .client
-            .request(ReqMethod::GET, url)
-            .header(AUTHORIZATION, auth_hdr)
-            .header(HeaderName::from_static("terrane-proof"), proof_hdr)
-            .send()
-            .await
-            .map_err(|err| StoreError::Http {
-                status: err.status().map(|s| s.as_u16()),
-                message: format!("GET {target_path} failed: {err}"),
-            })?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-        let store_now = headers
-            .get(DATE)
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_http_date)
-            .unwrap_or_else(|| self.clock.realtime_secs());
-
-        if status == StatusCode::NOT_FOUND {
-            return Ok((Vec::new(), store_now));
-        }
-
-        let body = Self::read_bounded_body(response, MAX_METADATA_RESPONSE_BYTES)
-            .await?
-            .map_err(|err| StoreError::Http {
-                status: err.status().map(|s| s.as_u16()),
-                message: format!("read GET {target_path} body failed: {err}"),
-            })?;
-        let raw_resp = RawResponse {
-            status,
-            headers,
-            body,
-            store_now,
-        };
         if !raw_resp.status.is_success() {
             return Err(self.map_error_response(&raw_resp, "GET packs"));
         }
@@ -1057,7 +1058,7 @@ impl HttpGatewayClient {
             })?;
             packs.push(Digest::from(bytes));
         }
-        Ok((packs, store_now))
+        Ok((packs, raw_resp.store_now))
     }
 
     /// Downloads a full pack or byte range via `GET /v1/<domain>/packs/<id>`.
@@ -2239,5 +2240,91 @@ mod tests {
             Err(StoreError::InvalidResponse { .. })
         ));
         let _ = range_handle.await;
+    }
+
+    #[tokio::test]
+    async fn list_packs_retries_503_follows_421_home_redirect_and_captures_date() {
+        let pack_a = Digest::new([0x41; 32]);
+        let pack_b = Digest::new([0x42; 32]);
+        let Ok(cbor_packs) = terrane_cbor::encode(&CborValue::Array(vec![
+            CborValue::Bytes(pack_a.as_bytes().to_vec()),
+            CborValue::Bytes(pack_b.as_bytes().to_vec()),
+        ])) else {
+            panic!("encode pack list");
+        };
+
+        // Home server returns 503 on attempt 1, then 200 OK with Date header on attempt 2.
+        let cbor_for_home = cbor_packs.clone();
+        let (home_url, home_reqs, home_handle) = spawn_mock_server(2, move |idx, _req| match idx {
+            0 => MockReply {
+                status: 503,
+                reason: "Service Unavailable",
+                headers: vec![
+                    ("Retry-After".to_owned(), "0".to_owned()),
+                    (
+                        "Date".to_owned(),
+                        "Thu, 01 Jan 1970 00:10:00 GMT".to_owned(),
+                    ),
+                ],
+                body: Vec::new(),
+            },
+            _ => MockReply {
+                status: 200,
+                reason: "OK",
+                headers: vec![(
+                    "Date".to_owned(),
+                    "Thu, 01 Jan 1970 00:16:40 GMT".to_owned(),
+                )],
+                body: cbor_for_home.clone(),
+            },
+        })
+        .await;
+
+        // Edge server returns 421 Misdirected Request pointing to `home_url`.
+        let Ok(Some(not_served_body)) =
+            Outcome::NotServed(home_url.as_str().as_bytes().to_vec()).encode_body()
+        else {
+            panic!("encode 421 body");
+        };
+        let (edge_url, edge_reqs, edge_handle) =
+            spawn_mock_server(1, move |_idx, _req| MockReply {
+                status: 421,
+                reason: "Misdirected Request",
+                headers: vec![(
+                    "Date".to_owned(),
+                    "Thu, 01 Jan 1970 00:10:00 GMT".to_owned(),
+                )],
+                body: not_served_body.clone(),
+            })
+            .await;
+
+        let (gw, _, _) = make_test_client(edge_url, 2);
+        let gw = gw.with_allowed_homes(vec![home_url]);
+
+        let Ok((packs, store_now)) = gw.list_packs(&Domain::Public).await else {
+            panic!("list_packs across 421 + 503 retry");
+        };
+        assert_eq!(packs, vec![pack_a, pack_b]);
+        // Thu, 01 Jan 1970 00:16:40 GMT == 1000s
+        assert_eq!(store_now, 1_000);
+
+        let _ = edge_handle.await;
+        let _ = home_handle.await;
+
+        let Ok(e_guard) = edge_reqs.lock() else {
+            panic!("edge lock");
+        };
+        assert_eq!(e_guard.len(), 1);
+        assert_eq!(e_guard[0].target, "/v1/public/packs");
+
+        let Ok(h_guard) = home_reqs.lock() else {
+            panic!("home lock");
+        };
+        assert_eq!(h_guard.len(), 2);
+        // Each retry MUST carry a distinct fresh proof nonce.
+        assert_ne!(
+            h_guard[0].headers.get("terrane-proof"),
+            h_guard[1].headers.get("terrane-proof")
+        );
     }
 }

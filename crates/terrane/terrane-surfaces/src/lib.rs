@@ -38,9 +38,11 @@ pub mod reapi;
 pub mod reapi_proto;
 
 pub use descriptor::{
-    AccessDescriptor, ActionsDescriptor, JOBS_NAMESPACE, JobsDescriptor, NixDescriptor,
-    OciDescriptor, ProtectionIndex, REFS_NAMESPACE, ReapiAcDescriptor, ReapiCasDescriptor,
-    RefsDescriptor, SurfaceCatalogDescriptor, SurfaceRegistry,
+    AccessDescriptor, ActionsDescriptor, GENERIC_CACHE_META_MAGIC, GenericCacheMeta,
+    GenericCacheMetaError, JOBS_NAMESPACE, JobsDescriptor, MAX_GENERIC_REFS,
+    MAX_GENERIC_USER_METADATA_BYTES, NixDescriptor, OciDescriptor, ProtectionIndex, REFS_NAMESPACE,
+    ReapiAcDescriptor, ReapiCasDescriptor, RefsDescriptor, SurfaceCatalogDescriptor,
+    SurfaceRegistry,
 };
 
 use terrane_catalog::Variant;

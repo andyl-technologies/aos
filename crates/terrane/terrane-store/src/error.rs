@@ -4,6 +4,7 @@ use terrane_authz::AuthzError;
 use terrane_catalog::CatalogError;
 use terrane_format::FormatError;
 use terrane_format::keys::KeyClass;
+#[cfg(feature = "gateway")]
 use terrane_wire::{Outcome, WireError};
 use thiserror::Error;
 
@@ -43,6 +44,7 @@ pub enum StoreError {
     Catalog(#[from] CatalogError),
 
     /// Wire protocol body decoding or encoding failed.
+    #[cfg(feature = "gateway")]
     #[error(transparent)]
     Wire(#[from] WireError),
 
@@ -78,6 +80,7 @@ pub enum StoreError {
     },
 
     /// The HTTP gateway returned a decoded Terrane wire error [`Outcome`].
+    #[cfg(feature = "gateway")]
     #[error("gateway returned error outcome {outcome:?} (status={status})")]
     GatewayOutcome {
         /// HTTP status code returned by the gateway.
@@ -132,6 +135,7 @@ pub enum StoreError {
     },
 }
 
+#[cfg(feature = "fs")]
 impl StoreError {
     /// Converts a [`rustix::io::Errno`] into [`StoreError::Errno`].
     #[must_use]

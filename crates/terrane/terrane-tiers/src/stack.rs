@@ -31,18 +31,16 @@ use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::{hex_encode, object_id};
 use terrane_store::terrane_format::domain::Domain;
 use terrane_store::terrane_format::key_listing::ListPrefix;
-use terrane_store::terrane_format::keys::{NONCE_BYTES, StoreKey};
+use terrane_store::terrane_format::keys::StoreKey;
 use terrane_store::terrane_format::wal_keys::WalKey;
-use terrane_store::terrane_pack::verify::decode_and_verify_body;
 use terrane_store::terrane_pack::{
-    FRAME_HEADER_SIZE, HardenedZstdCodec, PackBody, PackBuilder, PackCodec, PackFlag, PackIndex,
-    PackVerifier, SEAL_AT, ZstdCodec, decode_index, encode_index, extract_frame, index_of,
+    FRAME_HEADER_SIZE, HardenedZstdCodec, PackBody, PackBuilder, PackCodec, PackFlag, PackVerifier,
+    SEAL_AT, ZstdCodec, encode_index, index_of,
 };
 use terrane_store::{
-    ByteBudgetLru, ByteStream, CatalogClient, CatalogClientConfig, CreateOutcome,
-    DEFAULT_INDEX_CACHE_BYTES, DEFAULT_OBJECT_CACHE_BYTES, DemandPackReader, GetResult, HeadResult,
-    ListEntry, ListPage, NonceSource, ObjectStore, OsNonceSource, StoreError, StreamingPackWriter,
-    SwapOutcome, TypedStore,
+    ByteBudgetLru, CatalogClient, CatalogClientConfig, CreateOutcome, DEFAULT_OBJECT_CACHE_BYTES,
+    DemandPackReader, NonceSource, ObjectStore, OsNonceSource, StoreError, StreamingPackWriter,
+    TypedStore,
 };
 
 use crate::error::TierError;
@@ -55,9 +53,6 @@ pub const DEFAULT_FS_TIER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Default maximum single-blob size accepted or read by [`FsBlobTier`] (64 MiB).
 pub const DEFAULT_FS_TIER_MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Page size used for bounded `list_prefix_page` calls inside [`PackHomeStore`].
-const PACK_LIST_PAGE_SIZE: usize = 512;
 
 /// One untrusted cache tier backing [`TieredReader`] and [`TieredWriter`].
 #[async_trait]
@@ -76,31 +71,33 @@ pub trait BlobTier: Send + Sync {
     async fn put_blob(&self, id: &Digest, bytes: Bytes) -> Result<(), TierError>;
 }
 
-/// Authoritative home store backing [`TieredReader`] and [`TieredWriter`].
+/// Authoritative `Kind`-aware home store backing [`TieredReader`] and
+/// [`TieredWriter`].
 ///
 /// `has`, WAL appends, and L1 catalog resolution are home-only and never touch
 /// cache tiers (`catalog_home_only`).
 #[async_trait]
 pub trait HomeStore: Send + Sync {
-    /// Fetches object bytes from the home store.
-    async fn get_blob(&self, id: &Digest) -> Result<Option<Bytes>, TierError>;
+    /// Fetches object bytes for `(kind, id)` from the home store.
+    async fn get_object(&self, kind: Kind, id: &Digest) -> Result<Option<Bytes>, TierError>;
 
-    /// Persists object bytes into the home store.
-    async fn put_blob(&self, id: &Digest, bytes: Bytes) -> Result<(), TierError>;
+    /// Persists object bytes for `(kind, id)` into the home store.
+    async fn put_object(&self, kind: Kind, id: &Digest, bytes: Bytes) -> Result<(), TierError>;
 
     /// Persists a batch of `(kind, id, bytes)` objects into the home store.
     ///
     /// Implementations backed by pack stores override this to seal multi-object
     /// compressed packs instead of emitting one pack per object.
-    async fn put_blobs(&self, blobs: &[(Kind, Digest, Bytes)]) -> Result<(), TierError> {
-        for (_, id, bytes) in blobs {
-            self.put_blob(id, bytes.clone()).await?;
+    async fn put_objects(&self, items: &[(Kind, Digest, Bytes)]) -> Result<(), TierError> {
+        for (kind, id, bytes) in items {
+            self.put_object(*kind, id, bytes.clone()).await?;
         }
         Ok(())
     }
 
-    /// Queries home-store resolvability (`has`), bypassing all cache tiers.
-    async fn has(&self, ids: &[Digest]) -> Result<Vec<bool>, TierError>;
+    /// Queries home-store resolvability (`has`) for each `(kind, id)`,
+    /// bypassing all cache tiers.
+    async fn has(&self, items: &[(Kind, Digest)]) -> Result<Vec<bool>, TierError>;
 
     /// Reads an immutable WAL segment `(writer, seq)` directly from the home store.
     async fn read_wal(&self, writer: &[u8], seq: u64) -> Result<Option<Bytes>, TierError>;
@@ -601,84 +598,20 @@ impl BlobTier for FsBlobTier {
     }
 }
 
-/// Private [`ObjectStore`] adapter borrowing the backend of an
-/// `Arc<TypedStore<B>>` so [`PackHomeStore`] can compose [`CatalogClient`],
-/// [`DemandPackReader`], and [`StreamingPackWriter`] directly over the same
-/// store handle without requiring `B: Clone`.
-struct TypedBackendAdapter<B>(Arc<TypedStore<B>>);
-
-#[async_trait]
-impl<B: ObjectStore + 'static> ObjectStore for TypedBackendAdapter<B> {
-    async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
-        self.0.backend().head(key).await
-    }
-
-    async fn get(&self, key: &str) -> Result<Option<GetResult>, StoreError> {
-        self.0.backend().get(key).await
-    }
-
-    async fn get_range(
-        &self,
-        key: &str,
-        offset: u64,
-        len: u64,
-    ) -> Result<Option<Bytes>, StoreError> {
-        self.0.backend().get_range(key, offset, len).await
-    }
-
-    async fn get_stream(&self, key: &str) -> Result<Option<(HeadResult, ByteStream)>, StoreError> {
-        self.0.backend().get_stream(key).await
-    }
-
-    async fn create(&self, key: &str, value: Bytes) -> Result<CreateOutcome, StoreError> {
-        self.0.backend().create(key, value).await
-    }
-
-    async fn swap(
-        &self,
-        key: &str,
-        expected_etag: &str,
-        value: Bytes,
-    ) -> Result<SwapOutcome, StoreError> {
-        self.0.backend().swap(key, expected_etag, value).await
-    }
-
-    async fn delete(&self, key: &str) -> Result<u64, StoreError> {
-        self.0.backend().delete(key).await
-    }
-
-    async fn list_prefix(&self, prefix: &str) -> Result<Vec<ListEntry>, StoreError> {
-        self.0.backend().list_prefix(prefix).await
-    }
-
-    async fn list_prefix_page(
-        &self,
-        prefix: &str,
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> Result<ListPage, StoreError> {
-        self.0
-            .backend()
-            .list_prefix_page(prefix, cursor, limit)
-            .await
-    }
-}
-
 /// In-memory staging buffer used when [`PackHomeStore::with_write_batch_bytes`]
-/// batches multiple [`HomeStore::put_blob`] calls into multi-object packs.
+/// batches multiple [`HomeStore::put_object`] calls into multi-object packs.
 #[derive(Default)]
 struct PendingPackBatch {
-    entries: BTreeMap<Digest, (Kind, Bytes)>,
+    entries: BTreeMap<(Kind, Digest), Bytes>,
     total_bytes: usize,
 }
 
 /// Production [`HomeStore`] adapter over a pack-backed [`TypedStore`].
 ///
-/// Resolves objects on demand via [`CatalogClient`] (`pack-dir` Prolly shards
-/// and live WAL delta `.idx` files) and [`DemandPackReader`] ranged pack reads,
-/// falling back to bounded-cache `<domain>/packs/*.idx` lookups plus single-frame
-/// [`ObjectStore::get_range`] reads for uncompacted main packs (never downloading
-/// full `.pack` files into memory).
+/// Resolves objects on demand via [`CatalogClient`] (live WAL delta `.idx`
+/// files, `pack-dir` Prolly shards, and bounded-LRU `<domain>/packs/*.idx`
+/// fallback) and [`DemandPackReader`] ranged pack reads — never downloading
+/// full `.pack` files into memory.
 ///
 /// Writes compress frames with `C` (default [`HardenedZstdCodec`]) and seal
 /// multi-object `Data` and `Metadata` packs at [`SEAL_AT`] (32 MiB) via
@@ -690,9 +623,8 @@ pub struct PackHomeStore<B, C = HardenedZstdCodec> {
     domain: Domain,
     nonces: Arc<dyn NonceSource>,
     codec: C,
-    catalog: Arc<CatalogClient<TypedBackendAdapter<B>>>,
-    reader: Arc<DemandPackReader<TypedBackendAdapter<B>>>,
-    index_cache: Arc<Mutex<ByteBudgetLru<String, PackIndex>>>,
+    catalog: Arc<CatalogClient<dyn ObjectStore>>,
+    reader: Arc<DemandPackReader<dyn ObjectStore>>,
     wal_writer: Option<Vec<u8>>,
     write_batch_bytes: usize,
     pending: Arc<Mutex<PendingPackBatch>>,
@@ -725,8 +657,10 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> PackHomeStore<B, C> {
         nonces: Arc<dyn NonceSource>,
         codec: C,
     ) -> Self {
-        let adapter = Arc::new(TypedBackendAdapter(Arc::clone(&store)));
-        let catalog = Arc::new(CatalogClient::new(adapter, CatalogClientConfig::default()));
+        let catalog = Arc::new(CatalogClient::new(
+            store.as_object_store(),
+            CatalogClientConfig::default(),
+        ));
         let reader = Arc::new(DemandPackReader::new(
             Arc::clone(&catalog),
             DEFAULT_OBJECT_CACHE_BYTES,
@@ -738,7 +672,6 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> PackHomeStore<B, C> {
             codec,
             catalog,
             reader,
-            index_cache: Arc::new(Mutex::new(ByteBudgetLru::new(DEFAULT_INDEX_CACHE_BYTES))),
             wal_writer: None,
             write_batch_bytes: 0,
             pending: Arc::new(Mutex::new(PendingPackBatch::default())),
@@ -749,8 +682,7 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> PackHomeStore<B, C> {
     /// [`CatalogClient`] and [`DemandPackReader`].
     #[must_use]
     pub fn with_catalog_config(mut self, config: CatalogClientConfig) -> Self {
-        let adapter = Arc::new(TypedBackendAdapter(Arc::clone(&self.store)));
-        let catalog = Arc::new(CatalogClient::new(adapter, config));
+        let catalog = Arc::new(CatalogClient::new(self.store.as_object_store(), config));
         let reader = Arc::new(DemandPackReader::new(
             Arc::clone(&catalog),
             DEFAULT_OBJECT_CACHE_BYTES,
@@ -768,12 +700,13 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> PackHomeStore<B, C> {
         self
     }
 
-    /// Enables cross-call write batching on [`HomeStore::put_blob`], buffering
+    /// Enables cross-call write batching on [`HomeStore::put_object`], buffering
     /// objects until `batch_bytes` accumulate (or until [`Self::flush`] is
-    /// called) instead of emitting one pack per `put_blob` call.
+    /// called) instead of emitting one pack per `put_object` call.
     ///
-    /// Defaults to `0` (each `put_blob` seals immediately; [`HomeStore::put_blobs`]
-    /// always batches its slice into multi-object packs).
+    /// Defaults to `0` (each `put_object` seals immediately;
+    /// [`HomeStore::put_objects`] always batches its slice into multi-object
+    /// packs).
     #[must_use]
     pub const fn with_write_batch_bytes(mut self, batch_bytes: usize) -> Self {
         self.write_batch_bytes = batch_bytes;
@@ -811,14 +744,14 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> PackHomeStore<B, C> {
             guard.total_bytes = 0;
             std::mem::take(&mut guard.entries)
                 .into_iter()
-                .map(|(id, (kind, bytes))| (kind, id, bytes))
+                .map(|((kind, id), bytes)| (kind, id, bytes))
                 .collect()
         };
         if let Err(err) = self.write_pack_batch(&drained).await {
             if let Ok(mut guard) = self.pending.lock() {
                 for (kind, id, bytes) in drained {
                     let len = bytes.len();
-                    if guard.entries.insert(id, (kind, bytes)).is_none() {
+                    if guard.entries.insert((kind, id), bytes).is_none() {
                         guard.total_bytes = guard.total_bytes.saturating_add(len);
                     }
                 }
@@ -833,184 +766,6 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> PackHomeStore<B, C> {
             vec![Domain::Public]
         } else {
             vec![self.domain.clone(), Domain::Public]
-        }
-    }
-
-    async fn list_all_paginated(&self, prefix: &str) -> Result<Vec<ListEntry>, TierError> {
-        let mut all = Vec::new();
-        let mut cursor: Option<String> = None;
-        loop {
-            let page = self
-                .store
-                .backend()
-                .list_prefix_page(prefix, cursor.as_deref(), PACK_LIST_PAGE_SIZE)
-                .await?;
-            all.extend(page.entries);
-            match page.next_cursor {
-                Some(next) if !next.is_empty() => cursor = Some(next),
-                _ => break,
-            }
-        }
-        Ok(all)
-    }
-
-    async fn list_tombstoned_pack_keys(
-        &self,
-        domain: &Domain,
-    ) -> Result<BTreeSet<String>, TierError> {
-        let rendered = domain.render().map_err(StoreError::from)?;
-        let entries = self
-            .list_all_paginated(&format!("gc/trash/{rendered}/"))
-            .await?;
-        let mut tombstoned = BTreeSet::new();
-        for entry in entries {
-            if let Ok(StoreKey::Tombstone { domain, id, nonce }) = StoreKey::parse(&entry.key)
-                && let Ok(pack_key) = (StoreKey::Pack { domain, id, nonce }).render()
-            {
-                tombstoned.insert(pack_key);
-            }
-        }
-        Ok(tombstoned)
-    }
-
-    async fn list_complete_packs(
-        &self,
-        domain: &Domain,
-        tombstoned_pack_keys: Option<&BTreeSet<String>>,
-    ) -> Result<Vec<(Digest, [u8; NONCE_BYTES])>, TierError> {
-        let rendered = domain.render().map_err(StoreError::from)?;
-        let entries = self
-            .list_all_paginated(&format!("{rendered}/packs/"))
-            .await?;
-
-        let mut packs: BTreeSet<(Digest, [u8; NONCE_BYTES])> = BTreeSet::new();
-        let mut indexes: BTreeSet<(Digest, [u8; NONCE_BYTES])> = BTreeSet::new();
-        for entry in entries {
-            match StoreKey::parse(&entry.key) {
-                Ok(StoreKey::Pack { id, nonce, .. }) => {
-                    packs.insert((id, nonce));
-                }
-                Ok(StoreKey::Index { id, nonce, .. }) => {
-                    indexes.insert((id, nonce));
-                }
-                _ => {}
-            }
-        }
-
-        let mut result = Vec::new();
-        for (id, nonce) in indexes {
-            if !packs.contains(&(id, nonce)) {
-                continue;
-            }
-            if let Some(tombstoned) = tombstoned_pack_keys
-                && let Ok(pack_key) = (StoreKey::Pack {
-                    domain: domain.clone(),
-                    id,
-                    nonce,
-                })
-                .render()
-                && tombstoned.contains(&pack_key)
-            {
-                continue;
-            }
-            result.push((id, nonce));
-        }
-        Ok(result)
-    }
-
-    async fn load_pack_index(
-        &self,
-        domain: &Domain,
-        pack_id: Digest,
-        nonce: [u8; NONCE_BYTES],
-    ) -> Result<Option<PackIndex>, TierError> {
-        let idx_key = StoreKey::Index {
-            domain: domain.clone(),
-            id: pack_id,
-            nonce,
-        };
-        let rendered = idx_key.render().map_err(StoreError::from)?;
-        if let Ok(mut guard) = self.index_cache.lock()
-            && let Some(cached) = guard.get_cloned(&rendered)
-        {
-            return Ok(Some(cached));
-        }
-        let Some(got) = self.store.get(&idx_key).await? else {
-            return Ok(None);
-        };
-        match decode_index(&got.value) {
-            Ok(index) => {
-                if let Ok(mut guard) = self.index_cache.lock() {
-                    guard.insert(rendered, index.clone(), got.value.len());
-                }
-                Ok(Some(index))
-            }
-            Err(err) => {
-                tracing::warn!(
-                    domain = ?domain,
-                    %pack_id,
-                    error = %err,
-                    "ignoring corrupted pack index while querying PackHomeStore"
-                );
-                Ok(None)
-            }
-        }
-    }
-
-    async fn read_frame_range(
-        &self,
-        pack_key: &str,
-        offset: u64,
-        length: u64,
-        expected_kind: Kind,
-        expected_id: Digest,
-    ) -> Result<Option<Bytes>, TierError> {
-        let Some(frame_len) = length.checked_add(FRAME_HEADER_SIZE as u64) else {
-            return Ok(None);
-        };
-        let Some(range_bytes) = self
-            .store
-            .backend()
-            .get_range(pack_key, offset, frame_len)
-            .await?
-        else {
-            return Ok(None);
-        };
-        if range_bytes.len() as u64 != frame_len {
-            tracing::warn!(
-                pack_key,
-                offset,
-                expected = frame_len,
-                actual = range_bytes.len(),
-                "ranged pack read returned short slice; skipping"
-            );
-            return Ok(None);
-        }
-        let Some(body) = extract_frame(&range_bytes) else {
-            tracing::warn!(pack_key, offset, "corrupt pack frame header; skipping");
-            return Ok(None);
-        };
-        if body.kind != expected_kind || body.id != expected_id {
-            tracing::warn!(
-                pack_key,
-                offset,
-                object_id = %expected_id,
-                "pack frame identity mismatch; skipping"
-            );
-            return Ok(None);
-        }
-        match decode_and_verify_body(&body, &self.codec) {
-            Ok(decoded) => Ok(Some(Bytes::from(decoded))),
-            Err(err) => {
-                tracing::warn!(
-                    pack_key,
-                    offset,
-                    object_id = %expected_id,
-                    error = %err,
-                    "pack frame verification failed; skipping"
-                );
-                Ok(None)
-            }
         }
     }
 
@@ -1035,9 +790,8 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> PackHomeStore<B, C> {
         // so packs land under `<domain>/wal/<writer>/packs/` with Zstd compression
         // and `SEAL_AT` multi-object sealing.
         if let Some(ref writer_id) = self.wal_writer {
-            let adapter = Arc::new(TypedBackendAdapter(Arc::clone(&self.store)));
             let mut writer = StreamingPackWriter::new(
-                adapter,
+                self.store.as_object_store(),
                 Arc::clone(&self.nonces),
                 self.domain.clone(),
                 writer_id.clone(),
@@ -1148,90 +902,38 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> PackHomeStore<B, C> {
             id: pack_id,
             nonce,
         };
-        let idx_rendered = idx_key.render().map_err(StoreError::from)?;
-        let idx_len = index_bytes.len();
         let _ = self
             .store
             .create(&idx_key, Bytes::from(index_bytes))
             .await?;
-        if let Ok(mut guard) = self.index_cache.lock() {
-            guard.insert(idx_rendered, index, idx_len);
-        }
         Ok(())
     }
 }
 
-const STORABLE_KINDS: [Kind; 4] = [Kind::Chunk, Kind::Manifest, Kind::Node, Kind::Commit];
-
-fn infer_storable_kind(id: &Digest, bytes: &[u8]) -> Option<Kind> {
-    STORABLE_KINDS
-        .into_iter()
-        .find(|&kind| object_id(kind, bytes) == *id)
-}
-
 #[async_trait]
 impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> HomeStore for PackHomeStore<B, C> {
-    async fn get_blob(&self, id: &Digest) -> Result<Option<Bytes>, TierError> {
+    async fn get_object(&self, kind: Kind, id: &Digest) -> Result<Option<Bytes>, TierError> {
         if let Ok(guard) = self.pending.lock()
-            && let Some((_, bytes)) = guard.entries.get(id)
+            && let Some(bytes) = guard.entries.get(&(kind, *id))
         {
             return Ok(Some(bytes.clone()));
         }
 
         for domain in self.search_domains() {
-            // 1. Primary path: demand-driven `pack-dir` / WAL `.idx` + ranged pack read.
-            if let Ok(state) = self.catalog.resolve_domain(&domain).await
-                && (state.manifest.is_some() || !state.wal_delta_packs.is_empty())
-            {
-                for kind in STORABLE_KINDS {
-                    match self.reader.get_object_in_state(&state, kind, *id).await {
-                        Ok(Some(bytes)) => return Ok(Some(bytes)),
-                        Ok(None) => {}
-                        Err(err) => {
-                            tracing::warn!(
-                                domain = ?domain,
-                                object_id = %id,
-                                error = %err,
-                                "DemandPackReader failed; falling back to main pack index scan"
-                            );
-                        }
-                    }
-                }
-            }
-
-            // 2. Fallback for uncompacted main packs: cached `.idx` + single-frame `get_range`.
-            let candidates = self.list_complete_packs(&domain, None).await?;
-            for (pack_id, nonce) in candidates {
-                let Some(index) = self.load_pack_index(&domain, pack_id, nonce).await? else {
-                    continue;
-                };
-                let Some(row) = index.rows.iter().find(|r| r.id == *id) else {
-                    continue;
-                };
-                let pack_key = (StoreKey::Pack {
-                    domain: domain.clone(),
-                    id: pack_id,
-                    nonce,
-                })
-                .render()
-                .map_err(StoreError::from)?;
-                if let Some(decoded) = self
-                    .read_frame_range(&pack_key, row.offset, row.length, row.kind, *id)
-                    .await?
-                {
-                    return Ok(Some(decoded));
-                }
+            let state = self.catalog.resolve_domain(&domain).await?;
+            if let Some(bytes) = self.reader.get_object_in_state(&state, kind, *id).await? {
+                return Ok(Some(bytes));
             }
         }
         Ok(None)
     }
 
-    async fn put_blob(&self, id: &Digest, bytes: Bytes) -> Result<(), TierError> {
-        let Some(kind) = infer_storable_kind(id, &bytes) else {
+    async fn put_object(&self, kind: Kind, id: &Digest, bytes: Bytes) -> Result<(), TierError> {
+        if object_id(kind, &bytes) != *id {
             return Err(TierError::HomeUnavailable {
-                message: format!("payload bytes do not match any storable object kind for {id}"),
+                message: format!("payload bytes do not match object digest {id} for kind {kind:?}"),
             });
-        };
+        }
 
         if self.write_batch_bytes > 0 {
             let should_flush = {
@@ -1242,7 +944,7 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> HomeStore for PackHom
                         message: "pack write batch lock poisoned".to_owned(),
                     })?;
                 let len = bytes.len();
-                if guard.entries.insert(*id, (kind, bytes)).is_none() {
+                if guard.entries.insert((kind, *id), bytes).is_none() {
                     guard.total_bytes = guard.total_bytes.saturating_add(len);
                 }
                 guard.total_bytes >= self.write_batch_bytes
@@ -1256,65 +958,41 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> HomeStore for PackHom
         self.write_pack_batch(&[(kind, *id, bytes)]).await
     }
 
-    async fn put_blobs(&self, blobs: &[(Kind, Digest, Bytes)]) -> Result<(), TierError> {
-        self.write_pack_batch(blobs).await
+    async fn put_objects(&self, items: &[(Kind, Digest, Bytes)]) -> Result<(), TierError> {
+        self.write_pack_batch(items).await
     }
 
-    async fn has(&self, ids: &[Digest]) -> Result<Vec<bool>, TierError> {
-        if ids.is_empty() {
+    async fn has(&self, items: &[(Kind, Digest)]) -> Result<Vec<bool>, TierError> {
+        if items.is_empty() {
             return Ok(Vec::new());
         }
-        let wanted: BTreeSet<Digest> = ids.iter().copied().collect();
-        let mut present: BTreeSet<Digest> = BTreeSet::new();
+        let wanted: BTreeSet<(Kind, Digest)> = items.iter().copied().collect();
+        let mut present: BTreeSet<(Kind, Digest)> = BTreeSet::new();
 
         if let Ok(guard) = self.pending.lock() {
-            for id in &wanted {
-                if guard.entries.contains_key(id) {
-                    present.insert(*id);
+            for item in &wanted {
+                if guard.entries.contains_key(item) {
+                    present.insert(*item);
                 }
             }
             if present.len() == wanted.len() {
-                return Ok(ids.iter().map(|id| present.contains(id)).collect());
+                return Ok(items.iter().map(|item| present.contains(item)).collect());
             }
         }
 
         for domain in self.search_domains() {
-            let tombstoned = self.list_tombstoned_pack_keys(&domain).await?;
-
-            // 1. Check L1 `pack-dir` and live WAL delta pack indexes first.
-            if let Ok(state) = self.catalog.resolve_domain(&domain).await
-                && (state.manifest.is_some() || !state.wal_delta_packs.is_empty())
-            {
-                let remaining: Vec<Digest> = wanted.difference(&present).copied().collect();
-                for id in remaining {
-                    for kind in STORABLE_KINDS {
-                        if let Ok(Some(loc)) =
-                            self.catalog.locate_object_in_state(&state, kind, id).await
-                            && !tombstoned.contains(&loc.pack_key)
-                        {
-                            present.insert(id);
-                            break;
-                        }
-                    }
-                }
-                if present.len() == wanted.len() {
-                    break;
-                }
+            let remaining: Vec<(Kind, Digest)> = wanted.difference(&present).copied().collect();
+            if remaining.is_empty() {
+                break;
             }
-
-            // 2. Fallback for uncompacted main packs (cached `.idx`, excluding tombstoned).
-            let candidates = self.list_complete_packs(&domain, Some(&tombstoned)).await?;
-            for (pack_id, nonce) in candidates {
-                let Some(index) = self.load_pack_index(&domain, pack_id, nonce).await? else {
-                    continue;
-                };
-                for row in index.rows {
-                    if wanted.contains(&row.id) {
-                        present.insert(row.id);
-                    }
-                }
-                if present.len() == wanted.len() {
-                    break;
+            let state = self.catalog.resolve_domain(&domain).await?;
+            let found = self
+                .catalog
+                .has_objects_in_state(&state, &remaining)
+                .await?;
+            for (item, is_present) in remaining.into_iter().zip(found) {
+                if is_present {
+                    present.insert(item);
                 }
             }
             if present.len() == wanted.len() {
@@ -1322,7 +1000,7 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> HomeStore for PackHom
             }
         }
 
-        Ok(ids.iter().map(|id| present.contains(id)).collect())
+        Ok(items.iter().map(|item| present.contains(item)).collect())
     }
 
     async fn read_wal(&self, writer: &[u8], seq: u64) -> Result<Option<Bytes>, TierError> {
@@ -1425,7 +1103,7 @@ impl<H: HomeStore> TieredReader<H> {
         }
 
         if found.is_none()
-            && let Some(bytes) = self.home.get_blob(id).await?
+            && let Some(bytes) = self.home.get_object(kind, id).await?
         {
             if object_id(kind, &bytes) == *id {
                 found = Some(bytes);
@@ -1453,13 +1131,14 @@ impl<H: HomeStore> TieredReader<H> {
         Ok(found)
     }
 
-    /// Queries resolvability (`has`) directly at the home store, bypassing all cache tiers.
+    /// Queries resolvability (`has`) for each `(kind, id)` directly at the home
+    /// store, bypassing all cache tiers.
     ///
     /// # Errors
     ///
     /// Returns [`TierError`] if the home store fails.
-    pub async fn has(&self, ids: &[Digest]) -> Result<Vec<bool>, TierError> {
-        self.home.has(ids).await
+    pub async fn has(&self, items: &[(Kind, Digest)]) -> Result<Vec<bool>, TierError> {
+        self.home.has(items).await
     }
 
     /// Reads a WAL segment `(writer, seq)` directly from the home store,
@@ -1507,7 +1186,7 @@ impl<H: HomeStore> TieredWriter<H> {
     /// which case no cache tier is touched).
     pub async fn put(&self, kind: Kind, bytes: Bytes) -> Result<Digest, TierError> {
         let id = object_id(kind, &bytes);
-        self.home.put_blob(&id, bytes.clone()).await?;
+        self.home.put_object(kind, &id, bytes.clone()).await?;
 
         for (idx, tier) in self.caches.iter().enumerate() {
             if tier.writable()
@@ -1541,7 +1220,7 @@ impl<H: HomeStore> TieredWriter<H> {
             ids.push(id);
             prepared.push((*kind, id, bytes.clone()));
         }
-        self.home.put_blobs(&prepared).await?;
+        self.home.put_objects(&prepared).await?;
 
         for (_, id, bytes) in prepared {
             for (idx, tier) in self.caches.iter().enumerate() {
@@ -1584,7 +1263,7 @@ mod tests {
     use super::*;
 
     struct MockHome {
-        blobs: Mutex<BTreeMap<Digest, Bytes>>,
+        blobs: Mutex<BTreeMap<(Kind, Digest), Bytes>>,
         wals: Mutex<BTreeMap<(Vec<u8>, u64), Bytes>>,
         manifests: Mutex<Vec<String>>,
         accept_writes: AtomicBool,
@@ -1603,27 +1282,31 @@ mod tests {
 
     #[async_trait]
     impl HomeStore for MockHome {
-        async fn get_blob(&self, id: &Digest) -> Result<Option<Bytes>, TierError> {
-            Ok(self.blobs.lock().ok().and_then(|m| m.get(id).cloned()))
+        async fn get_object(&self, kind: Kind, id: &Digest) -> Result<Option<Bytes>, TierError> {
+            Ok(self
+                .blobs
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&(kind, *id)).cloned()))
         }
 
-        async fn put_blob(&self, id: &Digest, bytes: Bytes) -> Result<(), TierError> {
+        async fn put_object(&self, kind: Kind, id: &Digest, bytes: Bytes) -> Result<(), TierError> {
             if !self.accept_writes.load(Ordering::SeqCst) {
                 return Err(TierError::HomeUnavailable {
                     message: "home offline".to_owned(),
                 });
             }
             if let Ok(mut guard) = self.blobs.lock() {
-                guard.insert(*id, bytes);
+                guard.insert((kind, *id), bytes);
             }
             Ok(())
         }
 
-        async fn has(&self, ids: &[Digest]) -> Result<Vec<bool>, TierError> {
+        async fn has(&self, items: &[(Kind, Digest)]) -> Result<Vec<bool>, TierError> {
             let guard = self.blobs.lock().map_err(|_| TierError::HomeUnavailable {
                 message: "lock poisoned".to_owned(),
             })?;
-            Ok(ids.iter().map(|id| guard.contains_key(id)).collect())
+            Ok(items.iter().map(|item| guard.contains_key(item)).collect())
         }
 
         async fn read_wal(&self, writer: &[u8], seq: u64) -> Result<Option<Bytes>, TierError> {
@@ -1676,7 +1359,7 @@ mod tests {
         readonly_corrupt.seed(id, Bytes::from_static(b"readonly-garbage"));
 
         let home = Arc::new(MockHome::new(true));
-        let Ok(()) = home.put_blob(&id, payload.clone()).await else {
+        let Ok(()) = home.put_object(Kind::Chunk, &id, payload.clone()).await else {
             panic!("seed home");
         };
 
@@ -1729,7 +1412,7 @@ mod tests {
 
         // Even if cache holds the blob, `has` checks home only -> false!
         cache.seed(id, data.clone());
-        let Ok(has_res) = reader.has(&[id]).await else {
+        let Ok(has_res) = reader.has(&[(Kind::Chunk, id)]).await else {
             panic!("has");
         };
         assert_eq!(has_res, vec![false]);
@@ -1782,7 +1465,7 @@ mod tests {
             panic!("corrupt file");
         };
         let home = Arc::new(MockHome::new(true));
-        let Ok(()) = home.put_blob(&id, payload.clone()).await else {
+        let Ok(()) = home.put_object(Kind::Chunk, &id, payload.clone()).await else {
             panic!("seed home");
         };
         let reader = TieredReader::new(vec![Arc::new(rw.clone()) as Arc<dyn BlobTier>], home);
@@ -1853,13 +1536,21 @@ mod tests {
         };
 
         // Private domain can resolve & read the Public chunk via fallback.
-        assert_eq!(priv_reader.has(&[chunk_id]).await.ok(), Some(vec![true]));
+        assert_eq!(
+            priv_reader.has(&[(Kind::Chunk, chunk_id)]).await.ok(),
+            Some(vec![true])
+        );
+        // Wrong Kind does NOT match in `has`!
+        assert_eq!(
+            priv_reader.has(&[(Kind::Manifest, chunk_id)]).await.ok(),
+            Some(vec![false])
+        );
         assert_eq!(
             priv_reader.get(Kind::Chunk, &chunk_id).await.ok(),
             Some(Some(chunk.clone()))
         );
 
-        // Tombstoning the Public pack removes it from `has`, while `get_blob` still reads it.
+        // Tombstoning the Public pack removes it from `has`, while `get_object` still reads it.
         let Ok(pack_entries) = store.list_prefix("public/packs/").await else {
             panic!("list public packs");
         };
@@ -1880,9 +1571,12 @@ mod tests {
                     .await;
             }
         }
-        assert_eq!(public_home.has(&[chunk_id]).await.ok(), Some(vec![false]));
         assert_eq!(
-            public_home.get_blob(&chunk_id).await.ok(),
+            public_home.has(&[(Kind::Chunk, chunk_id)]).await.ok(),
+            Some(vec![false])
+        );
+        assert_eq!(
+            public_home.get_object(Kind::Chunk, &chunk_id).await.ok(),
             Some(Some(chunk))
         );
 
@@ -2064,7 +1758,10 @@ mod tests {
     async fn pack_home_store_uses_ranged_reads_and_batches_multi_object_packs() {
         use std::sync::atomic::AtomicUsize;
 
-        use terrane_store::{CounterNonceSource, MemoryBucket};
+        use terrane_store::{
+            ByteStream, CounterNonceSource, GetResult, HeadResult, ListEntry, ListPage,
+            MemoryBucket, SwapOutcome,
+        };
 
         struct SpyStore {
             inner: MemoryBucket,
@@ -2170,10 +1867,10 @@ mod tests {
             .count();
         assert_eq!(pack_count, 1, "5 chunks must be batched into 1 pack");
 
-        // 2. Reading back via get_blob uses ranged reads ONLY (0 full-pack GETs).
+        // 2. Reading back via get_object uses ranged reads ONLY (0 full-pack GETs).
         for (idx, id) in ids.iter().enumerate() {
-            let Ok(Some(got)) = home.get_blob(id).await else {
-                panic!("get_blob {idx}");
+            let Ok(Some(got)) = home.get_object(Kind::Chunk, id).await else {
+                panic!("get_object {idx}");
             };
             assert_eq!(got, chunks[idx].1);
         }
@@ -2187,7 +1884,7 @@ mod tests {
             "PackHomeStore must read frames via get_range"
         );
 
-        // 3. Cross-call write batching buffers multiple put_blob calls until flush().
+        // 3. Cross-call write batching buffers multiple put_object calls until flush().
         let buffered = PackHomeStore::new(
             Arc::clone(&store),
             Domain::Public,
@@ -2198,11 +1895,30 @@ mod tests {
         let c2 = Bytes::from_static(b"buffered-chunk-two");
         let id1 = object_id(Kind::Chunk, &c1);
         let id2 = object_id(Kind::Chunk, &c2);
-        assert!(buffered.put_blob(&id1, c1.clone()).await.is_ok());
-        assert!(buffered.put_blob(&id2, c2.clone()).await.is_ok());
+        assert!(
+            buffered
+                .put_object(Kind::Chunk, &id1, c1.clone())
+                .await
+                .is_ok()
+        );
+        assert!(
+            buffered
+                .put_object(Kind::Chunk, &id2, c2.clone())
+                .await
+                .is_ok()
+        );
         // Still buffered -> readable immediately and no new pack yet.
-        assert_eq!(buffered.get_blob(&id1).await.ok(), Some(Some(c1.clone())));
-        assert_eq!(buffered.has(&[id1, id2]).await.ok(), Some(vec![true, true]));
+        assert_eq!(
+            buffered.get_object(Kind::Chunk, &id1).await.ok(),
+            Some(Some(c1.clone()))
+        );
+        assert_eq!(
+            buffered
+                .has(&[(Kind::Chunk, id1), (Kind::Chunk, id2)])
+                .await
+                .ok(),
+            Some(vec![true, true])
+        );
         let Ok(before_flush) = store.list_prefix("public/packs/").await else {
             panic!("list before flush");
         };
@@ -2225,7 +1941,13 @@ mod tests {
             2,
             "flushing two buffered chunks seals 1 combined pack"
         );
-        assert_eq!(home.get_blob(&id1).await.ok(), Some(Some(c1)));
-        assert_eq!(home.get_blob(&id2).await.ok(), Some(Some(c2)));
+        assert_eq!(
+            home.get_object(Kind::Chunk, &id1).await.ok(),
+            Some(Some(c1))
+        );
+        assert_eq!(
+            home.get_object(Kind::Chunk, &id2).await.ok(),
+            Some(Some(c2))
+        );
     }
 }

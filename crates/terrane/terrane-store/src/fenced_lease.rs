@@ -326,7 +326,7 @@ impl<L> FencedLease<L> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "memory"))]
 mod tests {
     use std::sync::Arc;
 

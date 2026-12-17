@@ -38,11 +38,12 @@ use terrane_catalog::pack_dir::{
     pack_dir_shard_digest, pack_dir_tree_root,
 };
 use terrane_catalog::provenance::{
-    QuorumPolicy, RouterEnv, Selector, Variant, select_from_tiers, sort_tiers_desc,
-    variant_of_record,
+    Endorsement, QuorumPolicy, RouterEnv, Selector, Variant, select_all_from_tiers,
+    select_from_tiers, sort_tiers_desc, variant_of_record,
 };
 use terrane_catalog::recall::{
-    RecallEntry, RecallSet, Snapshot, Timestamp, canonicalize_recalls, effective_recalls,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, FreshnessMode, RecallEntry, RecallSet, Snapshot, Timestamp,
+    canonicalize_recalls, check_freshness_with_skew, effective_recalls,
 };
 use terrane_catalog::wal::{
     Budget, OverlayResult, PulledSegment, PulledSlot, WalSegment, merkle_root, scan_writer_slots,
@@ -174,9 +175,11 @@ impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
 pub struct CatalogClientConfig {
     /// Trusted 32-byte Ed25519 token issuer public keys for validating WAL segments.
     pub issuer_keys: Vec<Vec<u8>>,
-    /// Trusted 32-byte Ed25519 Snapshot authority public keys (verified when non-empty).
+    /// Trusted 32-byte Ed25519 Snapshot authority public keys (verified when non-empty
+    /// or when `require_signed_snapshots` is `true`).
     pub snapshot_keys: Vec<Vec<u8>>,
-    /// Trusted 32-byte Ed25519 Timestamp authority public keys (verified when non-empty).
+    /// Trusted 32-byte Ed25519 Timestamp authority public keys (verified when non-empty
+    /// or when `require_signed_timestamps` is `true`).
     pub ts_keys: Vec<Vec<u8>>,
     /// Positive endorsement quorum policies evaluated during selection.
     pub policies: Vec<QuorumPolicy>,
@@ -190,6 +193,56 @@ pub struct CatalogClientConfig {
     pub index_cache_bytes: usize,
     /// Byte budget for cached verified pack byte ranges.
     pub pack_range_cache_bytes: usize,
+    /// When `true`, `resolve_domain` fails closed if the `STORE` descriptor is absent.
+    pub require_store_record: bool,
+    /// When `true`, `resolve_domain` fails closed if `issuer_keys` is empty and
+    /// strictly requires every admitted WAL segment to validate against `issuer_keys`.
+    pub require_trusted_issuers: bool,
+    /// When `true`, `resolve_domain` fails closed if `snapshot_keys` is empty or
+    /// if a verified Ed25519-signed `Snapshot` is missing or invalid.
+    pub require_signed_snapshots: bool,
+    /// When `true`, `resolve_domain` fails closed if `ts_keys` is empty or if a
+    /// verified Ed25519-signed `Timestamp` is missing or invalid.
+    pub require_signed_timestamps: bool,
+    /// Maximum tolerated forward clock skew (in seconds) between the store clock
+    /// and a signed [`Timestamp::issued_at`] during `FreshnessMode::Strict`
+    /// verification. Defaults to [`DEFAULT_MAX_CLOCK_SKEW_SECS`].
+    pub max_freshness_clock_skew_secs: u64,
+    /// When `true`, `resolve_domain` loads `<domain>/provenance/endorsements/`
+    /// even if `policies` is empty. Endorsements are always loaded whenever
+    /// `policies` is non-empty.
+    pub load_endorsements: bool,
+}
+
+impl CatalogClientConfig {
+    /// Builds a fail-closed production [`CatalogClientConfig`] requiring a
+    /// valid `STORE` record, non-empty trusted `issuer_keys`/`snapshot_keys`/`ts_keys`,
+    /// verified signed Snapshots and Timestamps, endorsement loading, and
+    /// bounded [`DEFAULT_MAX_CLOCK_SKEW_SECS`] clock-skew tolerance.
+    #[must_use]
+    pub fn strict(
+        issuer_keys: Vec<Vec<u8>>,
+        snapshot_keys: Vec<Vec<u8>>,
+        ts_keys: Vec<Vec<u8>>,
+    ) -> Self {
+        Self {
+            issuer_keys,
+            snapshot_keys,
+            ts_keys,
+            policies: Vec::new(),
+            wal_budget: Budget::standard(),
+            hotcache_shard_cache_bytes: DEFAULT_HOTCACHE_SHARD_CACHE_BYTES,
+            pack_dir_shard_cache_bytes: DEFAULT_PACK_DIR_SHARD_CACHE_BYTES,
+            index_cache_bytes: DEFAULT_INDEX_CACHE_BYTES,
+            pack_range_cache_bytes: DEFAULT_PACK_RANGE_CACHE_BYTES,
+            require_store_record: true,
+            require_trusted_issuers: true,
+            require_signed_snapshots: true,
+            require_signed_timestamps: true,
+            max_freshness_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            load_endorsements: true,
+        }
+    }
 }
 
 impl Default for CatalogClientConfig {
@@ -204,6 +257,12 @@ impl Default for CatalogClientConfig {
             pack_dir_shard_cache_bytes: DEFAULT_PACK_DIR_SHARD_CACHE_BYTES,
             index_cache_bytes: DEFAULT_INDEX_CACHE_BYTES,
             pack_range_cache_bytes: DEFAULT_PACK_RANGE_CACHE_BYTES,
+            require_store_record: false,
+            require_trusted_issuers: false,
+            require_signed_snapshots: false,
+            require_signed_timestamps: false,
+            max_freshness_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+            load_endorsements: false,
         }
     }
 }
@@ -247,21 +306,27 @@ pub struct ResolvedDomainCatalog {
     pub wal_delta_packs: Vec<(Vec<u8>, Digest, [u8; NONCE_BYTES])>,
     /// Effective merged global + domain recalls (loaded fail-closed).
     pub recalls: RecallSet,
+    /// Loaded positive endorsements from `<domain>/provenance/endorsements/`.
+    pub endorsements: Vec<Endorsement>,
     /// Observed store clock timestamp.
     pub store_now: u64,
 }
 
+/// Pack identifier and per-upload nonce pair for an uncompacted main pack.
+type MainPackRef = (Digest, [u8; NONCE_BYTES]);
+
 /// Demand-driven catalog client backed by any [`ObjectStore`].
-pub struct CatalogClient<B> {
+pub struct CatalogClient<B: ?Sized> {
     store: Arc<B>,
     config: CatalogClientConfig,
     hotcache_shards: Mutex<ByteBudgetLru<(Domain, Digest), Vec<Record>>>,
     pack_dir_shards: Mutex<ByteBudgetLru<(Domain, Digest), PackDirShard>>,
     indexes: Mutex<ByteBudgetLru<String, PackIndex>>,
     pack_ranges: Mutex<ByteBudgetLru<(String, u64, u64), Bytes>>,
+    main_pack_listings: Mutex<ByteBudgetLru<Domain, Vec<MainPackRef>>>,
 }
 
-impl<B> std::fmt::Debug for CatalogClient<B> {
+impl<B: ?Sized> std::fmt::Debug for CatalogClient<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CatalogClient")
             .field("issuer_keys_count", &self.config.issuer_keys.len())
@@ -271,7 +336,7 @@ impl<B> std::fmt::Debug for CatalogClient<B> {
     }
 }
 
-impl<B: ObjectStore> CatalogClient<B> {
+impl<B: ObjectStore + ?Sized> CatalogClient<B> {
     /// Constructs a new demand-driven [`CatalogClient`] over `store`.
     #[must_use]
     pub fn new(store: Arc<B>, config: CatalogClientConfig) -> Self {
@@ -279,6 +344,8 @@ impl<B: ObjectStore> CatalogClient<B> {
         let pack_dir_shards = Mutex::new(ByteBudgetLru::new(config.pack_dir_shard_cache_bytes));
         let indexes = Mutex::new(ByteBudgetLru::new(config.index_cache_bytes));
         let pack_ranges = Mutex::new(ByteBudgetLru::new(config.pack_range_cache_bytes));
+        let main_pack_budget = config.index_cache_bytes.clamp(64 * 1024, 4 * 1024 * 1024);
+        let main_pack_listings = Mutex::new(ByteBudgetLru::new(main_pack_budget));
         Self {
             store,
             config,
@@ -286,6 +353,7 @@ impl<B: ObjectStore> CatalogClient<B> {
             pack_dir_shards,
             indexes,
             pack_ranges,
+            main_pack_listings,
         }
     }
 
@@ -346,6 +414,31 @@ impl<B: ObjectStore> CatalogClient<B> {
         })
     }
 
+    async fn load_endorsements_for_domain(
+        &self,
+        domain: &Domain,
+        store_now: &mut u64,
+    ) -> Result<Vec<Endorsement>, StoreError> {
+        let dom_str = domain.render()?;
+        let prefix = format!("{dom_str}/provenance/endorsements/");
+        let listed = self.list_all_paginated(&prefix).await?;
+
+        let mut endorsements = Vec::new();
+        for entry in listed {
+            if let Ok(CatalogKey::Endorsement { domain: d, .. }) = CatalogKey::parse(&entry.key)
+                && d == *domain
+                && let Some(got) = self.store.get(&entry.key).await?
+            {
+                *store_now = (*store_now).max(got.store_now);
+                // Ignore malformed positive endorsements (fail-closed: they grant no label).
+                if let Ok(endorsement) = Endorsement::decode(&got.value) {
+                    endorsements.push(endorsement);
+                }
+            }
+        }
+        Ok(endorsements)
+    }
+
     fn verify_snapshot(
         &self,
         snap: &Snapshot,
@@ -365,7 +458,9 @@ impl<B: ObjectStore> CatalogClient<B> {
                 message: "Snapshot does not match companion L1 Manifest".to_owned(),
             });
         }
-        if !self.config.snapshot_keys.is_empty() {
+        let require_sig =
+            self.config.require_signed_snapshots || !self.config.snapshot_keys.is_empty();
+        if require_sig {
             let sig_scheme = Ed25519StrictScheme;
             let preimage = snap.preimage()?;
             let trusted_signer = self.config.snapshot_keys.iter().any(|k| k == &snap.signer);
@@ -380,16 +475,22 @@ impl<B: ObjectStore> CatalogClient<B> {
 
     fn verify_timestamp(
         &self,
+        domain: &Domain,
         ts: &Timestamp,
         snap: Option<&Snapshot>,
         catalog_id: &[u8],
     ) -> Result<(), StoreError> {
-        if !ts.is_well_formed() || (!catalog_id.is_empty() && ts.catalog_id != catalog_id) {
+        if !ts.is_well_formed()
+            || ts.domain != *domain
+            || (!catalog_id.is_empty() && ts.catalog_id != catalog_id)
+        {
             return Err(StoreError::InvalidResponse {
-                message: "Timestamp is malformed or does not match STORE catalog_id".to_owned(),
+                message: "Timestamp is malformed or does not match STORE catalog_id/domain"
+                    .to_owned(),
             });
         }
-        if !self.config.ts_keys.is_empty() {
+        let require_sig = self.config.require_signed_timestamps || !self.config.ts_keys.is_empty();
+        if require_sig {
             let sig_scheme = Ed25519StrictScheme;
             let preimage = ts.preimage()?;
             let trusted_signer = self.config.ts_keys.iter().any(|k| k == &ts.signer);
@@ -411,29 +512,54 @@ impl<B: ObjectStore> CatalogClient<B> {
     }
 
     /// Resolves the latest verified L1 manifest, Snapshot, Timestamp, Hotcache,
-    /// global + domain recalls, and incremental uncompacted L0 WAL overlay for
-    /// `domain` without ever listing the bucket root or downloading full packs.
+    /// global + domain recalls, optional positive endorsements, and incremental
+    /// uncompacted L0 WAL overlay for `domain` without ever listing the bucket
+    /// root or downloading full packs.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] on store I/O failure, corrupt recalls, or invalid
-    /// Snapshot/Timestamp/Hotcache verification.
+    /// Returns [`StoreError`] on store I/O failure, missing required trust
+    /// roots or `STORE` record (under strict configuration), corrupt recalls,
+    /// or invalid Snapshot/Timestamp/Hotcache verification.
     pub async fn resolve_domain(
         &self,
         domain: &Domain,
     ) -> Result<ResolvedDomainCatalog, StoreError> {
+        if self.config.require_trusted_issuers && self.config.issuer_keys.is_empty() {
+            return Err(StoreError::InvalidResponse {
+                message: "CatalogClient requires non-empty trusted issuer_keys".to_owned(),
+            });
+        }
+        if self.config.require_signed_snapshots && self.config.snapshot_keys.is_empty() {
+            return Err(StoreError::InvalidResponse {
+                message: "CatalogClient requires non-empty trusted snapshot_keys".to_owned(),
+            });
+        }
+        if self.config.require_signed_timestamps && self.config.ts_keys.is_empty() {
+            return Err(StoreError::InvalidResponse {
+                message: "CatalogClient requires non-empty trusted ts_keys".to_owned(),
+            });
+        }
+
         let mut store_now: u64 = 0;
 
-        // Read optional STORE catalog_id for WAL validation.
+        // Read STORE catalog_id for WAL, Snapshot, and Timestamp validation.
         let catalog_id = match self.store.get(&StoreKey::Store.render()?).await? {
             Some(got) => {
                 store_now = store_now.max(got.store_now);
                 StoreRecord::decode(&got.value)?.catalog_id().to_vec()
             }
-            None => Vec::new(),
+            None => {
+                if self.config.require_store_record {
+                    return Err(StoreError::InvalidResponse {
+                        message: "required STORE record is missing".to_owned(),
+                    });
+                }
+                Vec::new()
+            }
         };
 
-        // 1. Fetch optional signed Timestamp.
+        // 1. Fetch signed Timestamp (mandatory when `require_signed_timestamps`).
         let ts_key = (CatalogKey::Timestamp {
             domain: domain.clone(),
         })
@@ -442,15 +568,24 @@ impl<B: ObjectStore> CatalogClient<B> {
             Some(got) => {
                 store_now = store_now.max(got.store_now);
                 let ts = Timestamp::decode(&got.value)?;
-                self.verify_timestamp(&ts, None, &catalog_id)?;
+                self.verify_timestamp(domain, &ts, None, &catalog_id)?;
                 Some(ts)
             }
-            None => None,
+            None => {
+                if self.config.require_signed_timestamps {
+                    return Err(StoreError::InvalidResponse {
+                        message: format!("domain `{domain:?}` missing required signed Timestamp"),
+                    });
+                }
+                None
+            }
         };
 
         // 2. Fast path: fetch `_latest` hint + companion Snapshot and validate
         //    against Timestamp & `snapshot_keys`. Fall back to bounded
         //    paginated manifest listing if `_latest` is absent or stale.
+        let snap_keys_required =
+            self.config.require_signed_snapshots || !self.config.snapshot_keys.is_empty();
         let latest_key = (CatalogKey::ManifestLatest {
             domain: domain.clone(),
         })
@@ -479,11 +614,11 @@ impl<B: ObjectStore> CatalogClient<B> {
                         let snap = Snapshot::decode(&got_snap.value)?;
                         self.verify_snapshot(&snap, &manifest, &catalog_id)?;
                         if let Some(ref ts) = timestamp {
-                            self.verify_timestamp(ts, Some(&snap), &catalog_id)?;
+                            self.verify_timestamp(domain, ts, Some(&snap), &catalog_id)?;
                         }
                         resolved_manifest = Some(manifest);
                         resolved_snapshot = Some(snap);
-                    } else if self.config.snapshot_keys.is_empty() {
+                    } else if !snap_keys_required {
                         resolved_manifest = Some(manifest);
                     }
                 }
@@ -525,8 +660,7 @@ impl<B: ObjectStore> CatalogClient<B> {
                     store_now = store_now.max(got.store_now);
                     if let Ok(m) = Manifest::decode(&got.value)
                         && m.is_well_formed()
-                        && (self.config.snapshot_keys.is_empty()
-                            || snap_slots.contains(&(epoch, seq)))
+                        && (!snap_keys_required || snap_slots.contains(&(epoch, seq)))
                     {
                         listed.push((e.key.into_bytes(), m));
                     }
@@ -540,7 +674,6 @@ impl<B: ObjectStore> CatalogClient<B> {
                     .first()
                     .map_or(&[][..], |(_, m)| m.catalog_id.as_slice())
             };
-            let snap_keys_required = !self.config.snapshot_keys.is_empty();
             if let Some(best) = resolve_latest_manifest_keyed(
                 expected_cid,
                 domain,
@@ -559,16 +692,22 @@ impl<B: ObjectStore> CatalogClient<B> {
                     let snap = Snapshot::decode(&got_snap.value)?;
                     self.verify_snapshot(&snap, &best, &catalog_id)?;
                     if let Some(ref ts) = timestamp {
-                        self.verify_timestamp(ts, Some(&snap), &catalog_id)?;
+                        self.verify_timestamp(domain, ts, Some(&snap), &catalog_id)?;
                     }
                     resolved_snapshot = Some(snap);
-                } else if !self.config.snapshot_keys.is_empty() {
+                } else if snap_keys_required {
                     return Err(StoreError::InvalidResponse {
                         message: "latest manifest missing required signed Snapshot".to_owned(),
                     });
                 }
                 resolved_manifest = Some(best);
             }
+        }
+
+        if self.config.require_signed_snapshots && resolved_snapshot.is_none() {
+            return Err(StoreError::InvalidResponse {
+                message: format!("domain `{domain:?}` missing required verified signed Snapshot"),
+            });
         }
 
         // 3. Load and verify companion Hotcache when manifest is present.
@@ -601,6 +740,14 @@ impl<B: ObjectStore> CatalogClient<B> {
         let recalls = match resolved_snapshot.as_ref() {
             Some(snap) => effective_recalls(snap, &extra_recalls),
             None => extra_recalls,
+        };
+
+        // 4b. Load positive endorsements when configured or when quorum policies are present.
+        let endorsements = if self.config.load_endorsements || !self.config.policies.is_empty() {
+            self.load_endorsements_for_domain(domain, &mut store_now)
+                .await?
+        } else {
+            Vec::new()
         };
 
         // 5. Incrementally scan uncompacted L0 WAL segments above manifest watermarks.
@@ -677,29 +824,30 @@ impl<B: ObjectStore> CatalogClient<B> {
                     key_seq: seq,
                     server_created_at: got.created,
                 };
-                let valid = if !self.config.issuer_keys.is_empty() {
-                    validate_segment(
-                        &sig_scheme,
-                        &tok_scheme,
-                        &self.config.issuer_keys,
-                        self.config.wal_budget,
-                        &catalog_id,
-                        domain,
-                        &ps,
-                    )
-                } else {
-                    (catalog_id.is_empty() || ps.segment.header.catalog_id == catalog_id)
-                        && ps.segment.header.domain == *domain
-                        && merkle_root(&ps.segment.entries).ok()
-                            == Some(ps.segment.header.segment_merkle_root)
-                        && segment_preimage(&ps.segment.header).is_ok_and(|pre| {
-                            sig_scheme.verify(
-                                &ps.segment.header.signer,
-                                &pre,
-                                &ps.segment.header.signature,
-                            )
-                        })
-                };
+                let valid =
+                    if self.config.require_trusted_issuers || !self.config.issuer_keys.is_empty() {
+                        validate_segment(
+                            &sig_scheme,
+                            &tok_scheme,
+                            &self.config.issuer_keys,
+                            self.config.wal_budget,
+                            &catalog_id,
+                            domain,
+                            &ps,
+                        )
+                    } else {
+                        (catalog_id.is_empty() || ps.segment.header.catalog_id == catalog_id)
+                            && ps.segment.header.domain == *domain
+                            && merkle_root(&ps.segment.entries).ok()
+                                == Some(ps.segment.header.segment_merkle_root)
+                            && segment_preimage(&ps.segment.header).is_ok_and(|pre| {
+                                sig_scheme.verify(
+                                    &ps.segment.header.signer,
+                                    &pre,
+                                    &ps.segment.header.signature,
+                                )
+                            })
+                    };
 
                 if valid {
                     let mut dps = Vec::new();
@@ -746,8 +894,147 @@ impl<B: ObjectStore> CatalogClient<B> {
             wal_records,
             wal_delta_packs,
             recalls,
+            endorsements,
             store_now,
         })
+    }
+
+    fn check_selector_freshness(
+        &self,
+        state: &ResolvedDomainCatalog,
+        selector: &Selector,
+    ) -> Result<(), StoreError> {
+        let sig_scheme = Ed25519StrictScheme;
+        match selector.freshness {
+            FreshnessMode::Strict { max_age } => {
+                let Some(ref snap) = state.snapshot else {
+                    return Err(StoreError::InvalidResponse {
+                        message: format!(
+                            "domain `{:?}` missing signed Snapshot required by FreshnessMode::Strict",
+                            state.domain
+                        ),
+                    });
+                };
+                if state.timestamp.is_none() {
+                    return Err(StoreError::InvalidResponse {
+                        message: format!(
+                            "domain `{:?}` missing signed Timestamp required by FreshnessMode::Strict",
+                            state.domain
+                        ),
+                    });
+                }
+                let expected_cid =
+                    if !state.catalog_id.is_empty() || self.config.require_store_record {
+                        state.catalog_id.as_slice()
+                    } else {
+                        snap.catalog_id.as_slice()
+                    };
+                if !check_freshness_with_skew(
+                    &sig_scheme,
+                    &self.config.snapshot_keys,
+                    &self.config.ts_keys,
+                    expected_cid,
+                    &state.domain,
+                    FreshnessMode::Strict { max_age },
+                    selector.local_floor_seq,
+                    state.store_now,
+                    self.config.max_freshness_clock_skew_secs,
+                    snap,
+                    state.timestamp.as_ref(),
+                ) {
+                    return Err(StoreError::InvalidResponse {
+                        message: format!(
+                            "domain `{:?}` failed Strict freshness check (max_age={max_age}s, floor={}, now={})",
+                            state.domain, selector.local_floor_seq, state.store_now
+                        ),
+                    });
+                }
+                Ok(())
+            }
+            FreshnessMode::Monotonic => {
+                if let Some(ref snap) = state.snapshot {
+                    let check_sig = self.config.require_signed_snapshots
+                        || !self.config.snapshot_keys.is_empty();
+                    if check_sig {
+                        let expected_cid =
+                            if !state.catalog_id.is_empty() || self.config.require_store_record {
+                                state.catalog_id.as_slice()
+                            } else {
+                                snap.catalog_id.as_slice()
+                            };
+                        if !check_freshness_with_skew(
+                            &sig_scheme,
+                            &self.config.snapshot_keys,
+                            &self.config.ts_keys,
+                            expected_cid,
+                            &state.domain,
+                            FreshnessMode::Monotonic,
+                            selector.local_floor_seq,
+                            state.store_now,
+                            self.config.max_freshness_clock_skew_secs,
+                            snap,
+                            state.timestamp.as_ref(),
+                        ) {
+                            return Err(StoreError::InvalidResponse {
+                                message: format!(
+                                    "domain `{:?}` failed Monotonic freshness/floor check (floor={})",
+                                    state.domain, selector.local_floor_seq
+                                ),
+                            });
+                        }
+                    } else if snap.manifest_seq < selector.local_floor_seq {
+                        return Err(StoreError::InvalidResponse {
+                            message: format!(
+                                "domain `{:?}` snapshot seq {} is below local_floor_seq {}",
+                                state.domain, snap.manifest_seq, selector.local_floor_seq
+                            ),
+                        });
+                    }
+                } else if selector.local_floor_seq > 0 {
+                    let observed_seq = state.manifest.as_ref().map_or(0, |m| m.seq);
+                    if observed_seq < selector.local_floor_seq {
+                        return Err(StoreError::InvalidResponse {
+                            message: format!(
+                                "domain `{:?}` manifest seq {observed_seq} is below local_floor_seq {}",
+                                state.domain, selector.local_floor_seq
+                            ),
+                        });
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Resolves `domain` and returns its latest verified L1 [`Manifest`] after
+    /// enforcing `selector`'s freshness and rollback-floor requirements.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on store I/O, trust-root, or freshness failure.
+    pub async fn get_manifest(
+        &self,
+        domain: &Domain,
+        selector: &Selector,
+    ) -> Result<Option<Manifest>, StoreError> {
+        let state = self.resolve_domain(domain).await?;
+        self.get_manifest_in_state(&state, selector)
+            .map(|m| m.cloned())
+    }
+
+    /// Enforces `selector`'s freshness and rollback-floor requirements on
+    /// `state` and returns its verified L1 [`Manifest`], if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if `state` fails freshness or rollback-floor checks.
+    pub fn get_manifest_in_state<'a>(
+        &self,
+        state: &'a ResolvedDomainCatalog,
+        selector: &Selector,
+    ) -> Result<Option<&'a Manifest>, StoreError> {
+        self.check_selector_freshness(state, selector)?;
+        Ok(state.manifest.as_ref())
     }
 
     async fn fetch_hotcache_shard(
@@ -829,7 +1116,7 @@ impl<B: ObjectStore> CatalogClient<B> {
             &router_env,
             &self.config.policies,
             |_| Vec::new(),
-            &[],
+            &state.endorsements,
             |_| None,
             rec,
         )
@@ -916,11 +1203,12 @@ impl<B: ObjectStore> CatalogClient<B> {
     }
 
     /// Demand-driven point lookup reusing an already-resolved
-    /// [`ResolvedDomainCatalog`].
+    /// [`ResolvedDomainCatalog`], enforcing `selector` freshness and
+    /// rollback-floor requirements.
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] on shard fetch or verification failure.
+    /// Returns [`StoreError`] on freshness, shard fetch, or verification failure.
     pub async fn get_record_in_state(
         &self,
         state: &ResolvedDomainCatalog,
@@ -928,6 +1216,7 @@ impl<B: ObjectStore> CatalogClient<B> {
         key: &[u8],
         selector: &Selector,
     ) -> Result<Option<Variant>, StoreError> {
+        self.check_selector_freshness(state, selector)?;
         let merged = self.get_all_records_in_state(state, ns, key).await?;
         let variants: Vec<Variant> = merged
             .iter()
@@ -942,6 +1231,53 @@ impl<B: ObjectStore> CatalogClient<B> {
         ))
     }
 
+    /// Resolves `domain` and returns all tier-admitted, non-recalled variants
+    /// for `(ns, key)` matching gateway `?all=1` semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on store I/O, freshness, or verification failure.
+    pub async fn get_filtered_variants(
+        &self,
+        domain: &Domain,
+        ns: &[u8],
+        key: &[u8],
+        selector: &Selector,
+    ) -> Result<Vec<Variant>, StoreError> {
+        let state = self.resolve_domain(domain).await?;
+        self.get_filtered_variants_in_state(&state, ns, key, selector)
+            .await
+    }
+
+    /// Returns all tier-admitted, non-recalled variants for `(ns, key)` reusing
+    /// an already-resolved [`ResolvedDomainCatalog`], matching gateway `?all=1`
+    /// (`select_all_from_tiers`) semantics and enforcing `selector` freshness.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on freshness, shard fetch, or verification failure.
+    pub async fn get_filtered_variants_in_state(
+        &self,
+        state: &ResolvedDomainCatalog,
+        ns: &[u8],
+        key: &[u8],
+        selector: &Selector,
+    ) -> Result<Vec<Variant>, StoreError> {
+        self.check_selector_freshness(state, selector)?;
+        let merged = self.get_all_records_in_state(state, ns, key).await?;
+        let variants: Vec<Variant> = merged
+            .iter()
+            .map(|rec| self.record_to_variant(state, rec))
+            .collect();
+        let ordered_tiers = sort_tiers_desc(&selector.tiers);
+        Ok(select_all_from_tiers(
+            &selector.required_local,
+            &state.recalls,
+            &variants,
+            &ordered_tiers,
+        ))
+    }
+
     /// Performs a demand-driven prefix scan over `(domain, ns, prefix)` under
     /// `selector`, fetching ONLY the Hotcache leaf shards overlapping the
     /// requested prefix and returning at most `limit` winning `(key, Variant)`
@@ -949,7 +1285,7 @@ impl<B: ObjectStore> CatalogClient<B> {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] on store I/O or verification failure.
+    /// Returns [`StoreError`] on store I/O, freshness, or verification failure.
     pub async fn prefix_scan(
         &self,
         domain: &Domain,
@@ -968,7 +1304,7 @@ impl<B: ObjectStore> CatalogClient<B> {
     ///
     /// # Errors
     ///
-    /// Returns [`StoreError`] on shard fetch or verification failure.
+    /// Returns [`StoreError`] on freshness, shard fetch, or verification failure.
     pub async fn prefix_scan_in_state(
         &self,
         state: &ResolvedDomainCatalog,
@@ -977,8 +1313,53 @@ impl<B: ObjectStore> CatalogClient<B> {
         selector: &Selector,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Variant)>, StoreError> {
+        let (page, _) = self
+            .prefix_scan_page_in_state(state, ns, prefix, selector, None, limit)
+            .await?;
+        Ok(page.into_iter().map(|v| (v.key.clone(), v)).collect())
+    }
+
+    /// Resolves `domain` and executes one keyset-paginated prefix scan page
+    /// returning `(variants, next_after_cursor)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on store I/O, freshness, or verification failure.
+    pub async fn prefix_scan_page(
+        &self,
+        domain: &Domain,
+        ns: &[u8],
+        prefix: &[u8],
+        sel: &Selector,
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<Variant>, Option<Vec<u8>>), StoreError> {
+        let state = self.resolve_domain(domain).await?;
+        self.prefix_scan_page_in_state(&state, ns, prefix, sel, after, limit)
+            .await
+    }
+
+    /// Keyset-paginated demand-driven prefix scan reusing an already-resolved
+    /// [`ResolvedDomainCatalog`], returning at most `limit` winning [`Variant`]s
+    /// with keys strictly greater than `after` (when `Some`) in ascending key
+    /// order alongside the optional exclusive continuation cursor for the next
+    /// page.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on freshness, shard fetch, or verification failure.
+    pub async fn prefix_scan_page_in_state(
+        &self,
+        state: &ResolvedDomainCatalog,
+        ns: &[u8],
+        prefix: &[u8],
+        sel: &Selector,
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<Variant>, Option<Vec<u8>>), StoreError> {
+        self.check_selector_freshness(state, sel)?;
         if limit == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
 
         let merged = self
@@ -986,28 +1367,41 @@ impl<B: ObjectStore> CatalogClient<B> {
             .await?;
         let mut by_key: BTreeMap<Vec<u8>, Vec<Variant>> = BTreeMap::new();
         for rec in &merged {
+            if let Some(cursor) = after
+                && rec.rkey.key.as_slice() <= cursor
+            {
+                continue;
+            }
             by_key
                 .entry(rec.rkey.key.clone())
                 .or_default()
                 .push(self.record_to_variant(state, rec));
         }
 
-        let ordered_tiers = sort_tiers_desc(&selector.tiers);
-        let mut out = Vec::new();
-        for (k, variants) in by_key {
+        let ordered_tiers = sort_tiers_desc(&sel.tiers);
+        let mut out = Vec::with_capacity(limit.min(by_key.len()));
+        let mut has_more = false;
+        for (_, variants) in by_key {
             if let Some(winner) = select_from_tiers(
-                &selector.required_local,
+                &sel.required_local,
                 &state.recalls,
                 &variants,
                 &ordered_tiers,
             ) {
-                out.push((k, winner));
-                if out.len() >= limit {
+                if out.len() < limit {
+                    out.push(winner);
+                } else {
+                    has_more = true;
                     break;
                 }
             }
         }
-        Ok(out)
+        let next_after = if has_more {
+            out.last().map(|v| v.key.clone())
+        } else {
+            None
+        };
+        Ok((out, next_after))
     }
 
     async fn fetch_pack_index(&self, idx_key: &str) -> Result<Option<PackIndex>, StoreError> {
@@ -1061,9 +1455,173 @@ impl<B: ObjectStore> CatalogClient<B> {
         Ok(shard)
     }
 
+    async fn list_tombstoned_pack_keys(
+        &self,
+        domain: &Domain,
+    ) -> Result<BTreeSet<String>, StoreError> {
+        let dom_str = domain.render()?;
+        let entries = self
+            .list_all_paginated(&format!("gc/trash/{dom_str}/"))
+            .await?;
+        let mut tombstoned = BTreeSet::new();
+        for entry in entries {
+            match StoreKey::parse(&entry.key) {
+                Ok(StoreKey::Tombstone { domain, id, nonce }) => {
+                    if let Ok(pack_key) = (StoreKey::Pack { domain, id, nonce }).render() {
+                        tombstoned.insert(pack_key);
+                    }
+                }
+                Ok(StoreKey::WalTombstone {
+                    domain,
+                    writer,
+                    id,
+                    nonce,
+                }) => {
+                    if let Ok(pack_key) = (WalKey::DeltaPack {
+                        domain,
+                        writer,
+                        id,
+                        nonce,
+                    })
+                    .render()
+                    {
+                        tombstoned.insert(pack_key);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(tombstoned)
+    }
+
+    async fn refresh_complete_main_packs(
+        &self,
+        domain: &Domain,
+    ) -> Result<Vec<(Digest, [u8; NONCE_BYTES])>, StoreError> {
+        let dom_str = domain.render()?;
+        let entries = self
+            .list_all_paginated(&format!("{dom_str}/packs/"))
+            .await?;
+
+        let mut packs: BTreeSet<(Digest, [u8; NONCE_BYTES])> = BTreeSet::new();
+        let mut indexes: BTreeSet<(Digest, [u8; NONCE_BYTES])> = BTreeSet::new();
+        for entry in entries {
+            match StoreKey::parse(&entry.key) {
+                Ok(StoreKey::Pack {
+                    domain: d,
+                    id,
+                    nonce,
+                }) if d == *domain => {
+                    packs.insert((id, nonce));
+                }
+                Ok(StoreKey::Index {
+                    domain: d,
+                    id,
+                    nonce,
+                }) if d == *domain => {
+                    indexes.insert((id, nonce));
+                }
+                _ => {}
+            }
+        }
+
+        let complete: Vec<(Digest, [u8; NONCE_BYTES])> = indexes
+            .into_iter()
+            .filter(|pair| packs.contains(pair))
+            .collect();
+        let byte_cost = complete
+            .len()
+            .saturating_mul(std::mem::size_of::<(Digest, [u8; NONCE_BYTES])>())
+            .max(1);
+        if let Ok(mut guard) = self.main_pack_listings.lock() {
+            guard.insert(domain.clone(), complete.clone(), byte_cost);
+        }
+        Ok(complete)
+    }
+
+    async fn locate_in_main_packs(
+        &self,
+        domain: &Domain,
+        kind: Kind,
+        id: Digest,
+    ) -> Result<Option<LocatedObject>, StoreError> {
+        let mut checked: BTreeSet<(Digest, [u8; NONCE_BYTES])> = BTreeSet::new();
+
+        // Check cached per-domain main-pack listing first to avoid redundant listing RPCs.
+        let cached_packs = self
+            .main_pack_listings
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.get_cloned(domain));
+        if let Some(packs) = cached_packs {
+            for (pack_id, nonce) in packs {
+                checked.insert((pack_id, nonce));
+                let idx_key = (StoreKey::Index {
+                    domain: domain.clone(),
+                    id: pack_id,
+                    nonce,
+                })
+                .render()?;
+                if let Some(idx) = self.fetch_pack_index(&idx_key).await?
+                    && let Some(row) = idx.lookup(kind, &id)
+                {
+                    let pack_key = (StoreKey::Pack {
+                        domain: domain.clone(),
+                        id: pack_id,
+                        nonce,
+                    })
+                    .render()?;
+                    return Ok(Some(LocatedObject {
+                        pack_key,
+                        offset: row.offset,
+                        length: row.length,
+                        codec: row.codec,
+                        kind,
+                        id,
+                    }));
+                }
+            }
+        }
+
+        // Refresh `<domain>/packs/` via bounded paginated `list_prefix_page` on miss.
+        let fresh = self.refresh_complete_main_packs(domain).await?;
+        for (pack_id, nonce) in fresh {
+            if !checked.insert((pack_id, nonce)) {
+                continue;
+            }
+            let idx_key = (StoreKey::Index {
+                domain: domain.clone(),
+                id: pack_id,
+                nonce,
+            })
+            .render()?;
+            if let Some(idx) = self.fetch_pack_index(&idx_key).await?
+                && let Some(row) = idx.lookup(kind, &id)
+            {
+                let pack_key = (StoreKey::Pack {
+                    domain: domain.clone(),
+                    id: pack_id,
+                    nonce,
+                })
+                .render()?;
+                return Ok(Some(LocatedObject {
+                    pack_key,
+                    offset: row.offset,
+                    length: row.length,
+                    codec: row.codec,
+                    kind,
+                    id,
+                }));
+            }
+        }
+
+        Ok(None)
+    }
+
     /// Locates `(kind, id)` within `domain` via live uncompacted WAL delta pack
-    /// `.idx` files first and demand-fetched L1 `pack-dir` shards second —
-    /// never downloading any `.pack` file or listing the bucket root.
+    /// `.idx` files first, demand-fetched L1 `pack-dir` shards second, and
+    /// bounded-LRU uncompacted `<domain>/packs/*.idx` fallback third — never
+    /// downloading any `.pack` file or listing the bucket root.
     ///
     /// # Errors
     ///
@@ -1121,111 +1679,315 @@ impl<B: ObjectStore> CatalogClient<B> {
         }
 
         // 2. Check L1 `pack-dir` index + single matching `pack-dir` shard.
-        let Some(ref manifest) = state.manifest else {
-            return Ok(None);
-        };
-        if manifest.pack_dir_root == Digest::ZERO {
-            return Ok(None);
-        }
-        let pd_root_key = (CatalogKey::PackDir {
-            domain: state.domain.clone(),
-            node_id: manifest.pack_dir_root,
-        })
-        .render()?;
-        let Some(got_root) = self.store.get(&pd_root_key).await? else {
-            return Ok(None);
-        };
-        let shard_metas = decode_pack_dir_index(&got_root.value)?;
-        if pack_dir_tree_root(&shard_metas)? != manifest.pack_dir_root {
-            return Err(StoreError::InvalidResponse {
-                message: "pack-dir root index failed digest verification".to_owned(),
-            });
-        }
-        let Some(meta) = shard_metas
-            .iter()
-            .find(|m| id >= m.min_id && id <= m.max_id)
-        else {
-            return Ok(None);
-        };
-
-        let shard = self
-            .fetch_pack_dir_shard(&state.domain, meta.node_id)
-            .await?;
-        let Some(entry) = shard
-            .binary_search_by_key(&id, |(d, _)| *d)
-            .ok()
-            .map(|idx| &shard[idx].1)
-        else {
-            return Ok(None);
-        };
-        if entry.location.domain() != &state.domain {
-            return Err(StoreError::InvalidResponse {
-                message: "pack-dir entry crosses disclosure domain boundary".to_owned(),
-            });
-        }
-        let Some(pack_key) = entry.location.pack_key() else {
-            return Err(StoreError::InvalidResponse {
-                message: "pack-dir entry contains invalid pack location".to_owned(),
-            });
-        };
-        let idx_key = match &entry.location {
-            PackLocation::Main {
-                domain,
-                pack_id,
-                nonce,
-            } => {
-                let nonce_arr: [u8; NONCE_BYTES] =
-                    nonce
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| StoreError::InvalidResponse {
-                            message: "invalid nonce length in pack-dir Main location".to_owned(),
-                        })?;
-                (StoreKey::Index {
-                    domain: domain.clone(),
-                    id: *pack_id,
-                    nonce: nonce_arr,
-                })
-                .render()?
-            }
-            PackLocation::WalDelta {
-                domain,
-                writer,
-                pack_id,
-                nonce,
-            } => {
-                let nonce_arr: [u8; NONCE_BYTES] =
-                    nonce
-                        .as_slice()
-                        .try_into()
-                        .map_err(|_| StoreError::InvalidResponse {
-                            message: "invalid nonce length in pack-dir WalDelta location"
-                                .to_owned(),
-                        })?;
-                (WalKey::DeltaIndex {
-                    domain: domain.clone(),
-                    writer: writer.clone(),
-                    id: *pack_id,
-                    nonce: nonce_arr,
-                })
-                .render()?
-            }
-        };
-
-        if let Some(idx) = self.fetch_pack_index(&idx_key).await?
-            && let Some(row) = idx.lookup(kind, &id)
+        if let Some(ref manifest) = state.manifest
+            && manifest.pack_dir_root != Digest::ZERO
         {
-            return Ok(Some(LocatedObject {
-                pack_key,
-                offset: row.offset,
-                length: row.length,
-                codec: row.codec,
-                kind,
-                id,
-            }));
+            let pd_root_key = (CatalogKey::PackDir {
+                domain: state.domain.clone(),
+                node_id: manifest.pack_dir_root,
+            })
+            .render()?;
+            if let Some(got_root) = self.store.get(&pd_root_key).await? {
+                let shard_metas = decode_pack_dir_index(&got_root.value)?;
+                if pack_dir_tree_root(&shard_metas)? != manifest.pack_dir_root {
+                    return Err(StoreError::InvalidResponse {
+                        message: "pack-dir root index failed digest verification".to_owned(),
+                    });
+                }
+                if let Some(meta) = shard_metas
+                    .iter()
+                    .find(|m| id >= m.min_id && id <= m.max_id)
+                {
+                    let shard = self
+                        .fetch_pack_dir_shard(&state.domain, meta.node_id)
+                        .await?;
+                    if let Some(entry) = shard
+                        .binary_search_by_key(&id, |(d, _)| *d)
+                        .ok()
+                        .map(|idx| &shard[idx].1)
+                    {
+                        if entry.location.domain() != &state.domain {
+                            return Err(StoreError::InvalidResponse {
+                                message: "pack-dir entry crosses disclosure domain boundary"
+                                    .to_owned(),
+                            });
+                        }
+                        let Some(pack_key) = entry.location.pack_key() else {
+                            return Err(StoreError::InvalidResponse {
+                                message: "pack-dir entry contains invalid pack location".to_owned(),
+                            });
+                        };
+                        let idx_key = match &entry.location {
+                            PackLocation::Main {
+                                domain,
+                                pack_id,
+                                nonce,
+                            } => {
+                                let nonce_arr: [u8; NONCE_BYTES] = nonce
+                                    .as_slice()
+                                    .try_into()
+                                    .map_err(|_| StoreError::InvalidResponse {
+                                        message: "invalid nonce length in pack-dir Main location"
+                                            .to_owned(),
+                                    })?;
+                                (StoreKey::Index {
+                                    domain: domain.clone(),
+                                    id: *pack_id,
+                                    nonce: nonce_arr,
+                                })
+                                .render()?
+                            }
+                            PackLocation::WalDelta {
+                                domain,
+                                writer,
+                                pack_id,
+                                nonce,
+                            } => {
+                                let nonce_arr: [u8; NONCE_BYTES] = nonce
+                                    .as_slice()
+                                    .try_into()
+                                    .map_err(|_| StoreError::InvalidResponse {
+                                        message:
+                                            "invalid nonce length in pack-dir WalDelta location"
+                                                .to_owned(),
+                                    })?;
+                                (WalKey::DeltaIndex {
+                                    domain: domain.clone(),
+                                    writer: writer.clone(),
+                                    id: *pack_id,
+                                    nonce: nonce_arr,
+                                })
+                                .render()?
+                            }
+                        };
+
+                        if let Some(idx) = self.fetch_pack_index(&idx_key).await?
+                            && let Some(row) = idx.lookup(kind, &id)
+                        {
+                            return Ok(Some(LocatedObject {
+                                pack_key,
+                                offset: row.offset,
+                                length: row.length,
+                                codec: row.codec,
+                                kind,
+                                id,
+                            }));
+                        }
+                    }
+                }
+            }
         }
 
-        Ok(None)
+        // 3. Fallback for uncompacted main packs under `<domain>/packs/` using
+        //    paginated `list_prefix_page` and bounded-LRU cached `.idx` files.
+        self.locate_in_main_packs(&state.domain, kind, id).await
+    }
+
+    /// Resolves `domain` and batch-checks resolvability for `items`, excluding
+    /// tombstoned packs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on store I/O or verification failure.
+    pub async fn has_objects(
+        &self,
+        domain: &Domain,
+        items: &[(Kind, Digest)],
+    ) -> Result<Vec<bool>, StoreError> {
+        let state = self.resolve_domain(domain).await?;
+        self.has_objects_in_state(&state, items).await
+    }
+
+    /// Batch-checks whether each `(Kind, Digest)` in `items` is resolvable in
+    /// `state` (across live WAL delta packs, L1 `pack-dir`, and uncompacted
+    /// main packs under `<domain>/packs/`), excluding any pack carrying a GC
+    /// tombstone under `gc/trash/<domain>/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on store I/O or index/shard verification failure.
+    pub async fn has_objects_in_state(
+        &self,
+        state: &ResolvedDomainCatalog,
+        items: &[(Kind, Digest)],
+    ) -> Result<Vec<bool>, StoreError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let tombstoned = self.list_tombstoned_pack_keys(&state.domain).await?;
+        let wanted: BTreeSet<(Kind, Digest)> = items.iter().copied().collect();
+        let mut present: BTreeSet<(Kind, Digest)> = BTreeSet::new();
+
+        // 1. Check live uncompacted WAL delta pack indexes (excluding tombstoned).
+        for (writer, pack_id, nonce) in &state.wal_delta_packs {
+            let pack_key = (WalKey::DeltaPack {
+                domain: state.domain.clone(),
+                writer: writer.clone(),
+                id: *pack_id,
+                nonce: *nonce,
+            })
+            .render()?;
+            if tombstoned.contains(&pack_key) {
+                continue;
+            }
+            let idx_key = (WalKey::DeltaIndex {
+                domain: state.domain.clone(),
+                writer: writer.clone(),
+                id: *pack_id,
+                nonce: *nonce,
+            })
+            .render()?;
+            if let Some(idx) = self.fetch_pack_index(&idx_key).await? {
+                for &(kind, id) in &wanted {
+                    if !present.contains(&(kind, id)) && idx.lookup(kind, &id).is_some() {
+                        present.insert((kind, id));
+                    }
+                }
+                if present.len() == wanted.len() {
+                    return Ok(items.iter().map(|item| present.contains(item)).collect());
+                }
+            }
+        }
+
+        // 2. Check L1 `pack-dir` index + only shards covering remaining wanted digests.
+        if let Some(ref manifest) = state.manifest
+            && manifest.pack_dir_root != Digest::ZERO
+        {
+            let pd_root_key = (CatalogKey::PackDir {
+                domain: state.domain.clone(),
+                node_id: manifest.pack_dir_root,
+            })
+            .render()?;
+            if let Some(got_root) = self.store.get(&pd_root_key).await? {
+                let shard_metas = decode_pack_dir_index(&got_root.value)?;
+                if pack_dir_tree_root(&shard_metas)? != manifest.pack_dir_root {
+                    return Err(StoreError::InvalidResponse {
+                        message: "pack-dir root index failed digest verification".to_owned(),
+                    });
+                }
+
+                let mut by_shard: BTreeMap<Digest, Vec<(Kind, Digest)>> = BTreeMap::new();
+                for &(kind, id) in wanted.difference(&present) {
+                    if let Some(meta) = shard_metas
+                        .iter()
+                        .find(|m| id >= m.min_id && id <= m.max_id)
+                    {
+                        by_shard.entry(meta.node_id).or_default().push((kind, id));
+                    }
+                }
+
+                for (node_id, shard_items) in by_shard {
+                    let shard = self.fetch_pack_dir_shard(&state.domain, node_id).await?;
+                    for (kind, id) in shard_items {
+                        let Some(entry) = shard
+                            .binary_search_by_key(&id, |(d, _)| *d)
+                            .ok()
+                            .map(|idx| &shard[idx].1)
+                        else {
+                            continue;
+                        };
+                        if entry.location.domain() != &state.domain {
+                            return Err(StoreError::InvalidResponse {
+                                message: "pack-dir entry crosses disclosure domain boundary"
+                                    .to_owned(),
+                            });
+                        }
+                        let Some(pack_key) = entry.location.pack_key() else {
+                            return Err(StoreError::InvalidResponse {
+                                message: "pack-dir entry contains invalid pack location".to_owned(),
+                            });
+                        };
+                        if tombstoned.contains(&pack_key) {
+                            continue;
+                        }
+                        let idx_key = match &entry.location {
+                            PackLocation::Main {
+                                domain,
+                                pack_id,
+                                nonce,
+                            } => {
+                                let nonce_arr: [u8; NONCE_BYTES] = nonce
+                                    .as_slice()
+                                    .try_into()
+                                    .map_err(|_| StoreError::InvalidResponse {
+                                        message: "invalid nonce length in pack-dir Main location"
+                                            .to_owned(),
+                                    })?;
+                                (StoreKey::Index {
+                                    domain: domain.clone(),
+                                    id: *pack_id,
+                                    nonce: nonce_arr,
+                                })
+                                .render()?
+                            }
+                            PackLocation::WalDelta {
+                                domain,
+                                writer,
+                                pack_id,
+                                nonce,
+                            } => {
+                                let nonce_arr: [u8; NONCE_BYTES] = nonce
+                                    .as_slice()
+                                    .try_into()
+                                    .map_err(|_| StoreError::InvalidResponse {
+                                        message:
+                                            "invalid nonce length in pack-dir WalDelta location"
+                                                .to_owned(),
+                                    })?;
+                                (WalKey::DeltaIndex {
+                                    domain: domain.clone(),
+                                    writer: writer.clone(),
+                                    id: *pack_id,
+                                    nonce: nonce_arr,
+                                })
+                                .render()?
+                            }
+                        };
+                        if let Some(idx) = self.fetch_pack_index(&idx_key).await?
+                            && idx.lookup(kind, &id).is_some()
+                        {
+                            present.insert((kind, id));
+                        }
+                    }
+                }
+                if present.len() == wanted.len() {
+                    return Ok(items.iter().map(|item| present.contains(item)).collect());
+                }
+            }
+        }
+
+        // 3. Fallback for uncompacted main packs under `<domain>/packs/` (excluding tombstoned).
+        let main_packs = self.refresh_complete_main_packs(&state.domain).await?;
+        for (pack_id, nonce) in main_packs {
+            let pack_key = (StoreKey::Pack {
+                domain: state.domain.clone(),
+                id: pack_id,
+                nonce,
+            })
+            .render()?;
+            if tombstoned.contains(&pack_key) {
+                continue;
+            }
+            let idx_key = (StoreKey::Index {
+                domain: state.domain.clone(),
+                id: pack_id,
+                nonce,
+            })
+            .render()?;
+            if let Some(idx) = self.fetch_pack_index(&idx_key).await? {
+                for &(kind, id) in &wanted {
+                    if !present.contains(&(kind, id)) && idx.lookup(kind, &id).is_some() {
+                        present.insert((kind, id));
+                    }
+                }
+                if present.len() == wanted.len() {
+                    break;
+                }
+            }
+        }
+
+        Ok(items.iter().map(|item| present.contains(item)).collect())
     }
 
     async fn fetch_pack_range(
@@ -1261,19 +2023,19 @@ impl<B: ObjectStore> CatalogClient<B> {
 
 /// Demand-driven verified object and streaming file reader over
 /// [`CatalogClient`] and [`ObjectStore::get_range`].
-pub struct DemandPackReader<B> {
+pub struct DemandPackReader<B: ?Sized> {
     catalog: Arc<CatalogClient<B>>,
     decoded_objects: Mutex<ByteBudgetLru<(Domain, Kind, Digest), Bytes>>,
     codec: HardenedZstdCodec,
 }
 
-impl<B> std::fmt::Debug for DemandPackReader<B> {
+impl<B: ?Sized> std::fmt::Debug for DemandPackReader<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DemandPackReader").finish()
     }
 }
 
-impl<B: ObjectStore + 'static> DemandPackReader<B> {
+impl<B: ObjectStore + ?Sized + 'static> DemandPackReader<B> {
     /// Creates a [`DemandPackReader`] backed by `catalog` with a bounded
     /// `decoded_cache_bytes` LRU cache.
     #[must_use]
@@ -1662,7 +2424,7 @@ impl<B: ObjectStore + 'static> DemandPackReader<B> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "memory"))]
 mod tests {
     use ed25519_dalek::SigningKey;
     use terrane_catalog::hotcache::build_hotcache_with_shards;
@@ -2103,6 +2865,7 @@ mod tests {
             wal_records: Vec::new(),
             wal_delta_packs,
             recalls: RecallSet::new(Vec::new()),
+            endorsements: Vec::new(),
             store_now: 0,
         });
 
@@ -2151,5 +2914,634 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn catalog_client_strict_trust_freshness_endorsements_pagination_variants_and_main_pack_fallback()
+     {
+        use terrane_authz::{
+            Grant, Pattern, RootBlock, Verb, WRITER_ID_CLAIM_KEY, issue_token_ed25519,
+        };
+        use terrane_catalog::provenance::{DigestTarget, Endorsement, ScopedLabel, TrustScope};
+        use terrane_format::records::Tombstone;
+
+        let store = Arc::new(MemoryBucket::with_clock(1_700_000_100, 0));
+        let dyn_store: Arc<dyn ObjectStore> = store.clone();
+
+        let issuer_sk = SigningKey::from_bytes(&[0x11; 32]);
+        let holder_sk = SigningKey::from_bytes(&[0x12; 32]);
+        let snap_sk = SigningKey::from_bytes(&[0x13; 32]);
+        let ts_sk = SigningKey::from_bytes(&[0x14; 32]);
+        let endorser_sk = SigningKey::from_bytes(&[0x15; 32]);
+        let sig_scheme = Ed25519StrictScheme;
+
+        let issuer_pk = issuer_sk.verifying_key().to_bytes().to_vec();
+        let snap_pk = snap_sk.verifying_key().to_bytes().to_vec();
+        let ts_pk = ts_sk.verifying_key().to_bytes().to_vec();
+        let endorser_pk = endorser_sk.verifying_key().to_bytes().to_vec();
+
+        // 1. Strict config fails closed on empty trust keys and missing STORE/Snapshot/Timestamp.
+        let bad_empty_keys = CatalogClient::new(
+            Arc::clone(&dyn_store),
+            CatalogClientConfig::strict(Vec::new(), vec![snap_pk.clone()], vec![ts_pk.clone()]),
+        );
+        assert!(
+            bad_empty_keys
+                .resolve_domain(&Domain::Public)
+                .await
+                .is_err()
+        );
+
+        let strict_cfg = CatalogClientConfig::strict(
+            vec![issuer_pk.clone()],
+            vec![snap_pk.clone()],
+            vec![ts_pk.clone()],
+        );
+        let strict_client = CatalogClient::new(Arc::clone(&dyn_store), strict_cfg.clone());
+        // Missing STORE fails closed!
+        assert!(strict_client.resolve_domain(&Domain::Public).await.is_err());
+
+        // Write STORE -> missing Timestamp still fails closed!
+        let store_rec = StoreRecord::new([0x88; 16]);
+        let Ok(store_bytes) = store_rec.encode() else {
+            panic!("encode STORE");
+        };
+        assert!(matches!(
+            store.create("STORE", Bytes::from(store_bytes)).await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+        assert!(strict_client.resolve_domain(&Domain::Public).await.is_err());
+
+        // 2. Upload TWO uncompacted main packs under `public/packs/` (NOT in pack-dir!).
+        let live_payload = b"uncompacted-main-pack-chunk-live".to_vec();
+        let live_id = object_id(Kind::Chunk, &live_payload);
+        let Some(live_pack) = close_pack(vec![PackBody {
+            kind: Kind::Chunk,
+            id: live_id,
+            codec: PackCodec::Raw,
+            stored: live_payload.clone(),
+        }]) else {
+            panic!("close live pack");
+        };
+        let Ok(live_idx) = index_of(&live_pack) else {
+            panic!("live index_of");
+        };
+        let live_nonce = [0xA1u8; NONCE_BYTES];
+        let Ok(live_pack_key) = (StoreKey::Pack {
+            domain: Domain::Public,
+            id: live_idx.pack,
+            nonce: live_nonce,
+        })
+        .render() else {
+            panic!("live pack key");
+        };
+        let Ok(live_idx_key) = (StoreKey::Index {
+            domain: Domain::Public,
+            id: live_idx.pack,
+            nonce: live_nonce,
+        })
+        .render() else {
+            panic!("live idx key");
+        };
+        let Ok(live_idx_bytes) = encode_index(&live_idx) else {
+            panic!("encode live idx");
+        };
+        assert!(matches!(
+            store.create(&live_pack_key, Bytes::from(live_pack)).await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+        assert!(matches!(
+            store
+                .create(&live_idx_key, Bytes::from(live_idx_bytes))
+                .await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+
+        let tomb_payload = b"uncompacted-main-pack-chunk-tombstoned".to_vec();
+        let tomb_id = object_id(Kind::Chunk, &tomb_payload);
+        let Some(tomb_pack) = close_pack(vec![PackBody {
+            kind: Kind::Chunk,
+            id: tomb_id,
+            codec: PackCodec::Raw,
+            stored: tomb_payload.clone(),
+        }]) else {
+            panic!("close tomb pack");
+        };
+        let Ok(tomb_idx) = index_of(&tomb_pack) else {
+            panic!("tomb index_of");
+        };
+        let tomb_nonce = [0xA2u8; NONCE_BYTES];
+        let Ok(tomb_pack_key) = (StoreKey::Pack {
+            domain: Domain::Public,
+            id: tomb_idx.pack,
+            nonce: tomb_nonce,
+        })
+        .render() else {
+            panic!("tomb pack key");
+        };
+        let Ok(tomb_idx_key) = (StoreKey::Index {
+            domain: Domain::Public,
+            id: tomb_idx.pack,
+            nonce: tomb_nonce,
+        })
+        .render() else {
+            panic!("tomb idx key");
+        };
+        let Ok(tomb_idx_bytes) = encode_index(&tomb_idx) else {
+            panic!("encode tomb idx");
+        };
+        assert!(matches!(
+            store.create(&tomb_pack_key, Bytes::from(tomb_pack)).await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+        assert!(matches!(
+            store
+                .create(&tomb_idx_key, Bytes::from(tomb_idx_bytes))
+                .await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+        // Tombstone the second pack under `gc/trash/public/...`.
+        let Ok(tomb_key) = (StoreKey::Tombstone {
+            domain: Domain::Public,
+            id: tomb_idx.pack,
+            nonce: tomb_nonce,
+        })
+        .render() else {
+            panic!("tomb key");
+        };
+        let Ok(tomb_bytes) = (Tombstone {
+            epoch: 1,
+            written: 1_700_000_050,
+        })
+        .encode() else {
+            panic!("encode tomb");
+        };
+        assert!(matches!(
+            store.create(&tomb_key, Bytes::from(tomb_bytes)).await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+
+        // 3. Build L1 Hotcache with 3 paginated keys + 2 variants on `item/a` (one endorsed, one recalled).
+        let recalled_id = Digest::new([0xDD; 32]);
+        let records = normalize_records(&[
+            Record {
+                rkey: RecordKey {
+                    ns: b"artifacts".to_vec(),
+                    key: b"item/a".to_vec(),
+                    variant_id: Digest::new([0x01; 32]),
+                },
+                val: EntryValue {
+                    content_id: live_id,
+                    unsigned_payload_hash: Digest::new([0x21; 32]),
+                    writer_token_id: Digest::new([0x31; 32]),
+                    metadata: b"endorsed-a".to_vec(),
+                    origin_claims: Vec::new(),
+                    attested_at: 1_700_000_010,
+                    kind: EntryKind::Live,
+                },
+            },
+            Record {
+                rkey: RecordKey {
+                    ns: b"artifacts".to_vec(),
+                    key: b"item/a".to_vec(),
+                    variant_id: Digest::new([0x02; 32]),
+                },
+                val: EntryValue {
+                    content_id: tomb_id,
+                    unsigned_payload_hash: Digest::new([0x22; 32]),
+                    writer_token_id: Digest::new([0x32; 32]),
+                    metadata: b"unendorsed-a".to_vec(),
+                    origin_claims: Vec::new(),
+                    attested_at: 1_700_000_020,
+                    kind: EntryKind::Live,
+                },
+            },
+            Record {
+                rkey: RecordKey {
+                    ns: b"artifacts".to_vec(),
+                    key: b"item/a".to_vec(),
+                    variant_id: Digest::new([0x03; 32]),
+                },
+                val: EntryValue {
+                    content_id: recalled_id,
+                    unsigned_payload_hash: Digest::new([0x23; 32]),
+                    writer_token_id: Digest::new([0x33; 32]),
+                    metadata: b"recalled-a".to_vec(),
+                    origin_claims: Vec::new(),
+                    attested_at: 1_700_000_030,
+                    kind: EntryKind::Live,
+                },
+            },
+            Record {
+                rkey: RecordKey {
+                    ns: b"artifacts".to_vec(),
+                    key: b"item/b".to_vec(),
+                    variant_id: Digest::new([0x04; 32]),
+                },
+                val: EntryValue {
+                    content_id: live_id,
+                    unsigned_payload_hash: Digest::new([0x24; 32]),
+                    writer_token_id: Digest::new([0x34; 32]),
+                    metadata: b"meta-b".to_vec(),
+                    origin_claims: Vec::new(),
+                    attested_at: 1_700_000_010,
+                    kind: EntryKind::Live,
+                },
+            },
+            Record {
+                rkey: RecordKey {
+                    ns: b"artifacts".to_vec(),
+                    key: b"item/c".to_vec(),
+                    variant_id: Digest::new([0x05; 32]),
+                },
+                val: EntryValue {
+                    content_id: live_id,
+                    unsigned_payload_hash: Digest::new([0x25; 32]),
+                    writer_token_id: Digest::new([0x35; 32]),
+                    metadata: b"meta-c".to_vec(),
+                    origin_claims: Vec::new(),
+                    attested_at: 1_700_000_010,
+                    kind: EntryKind::Live,
+                },
+            },
+        ]);
+
+        let Ok((hc, hc_shards)) = build_hotcache_with_shards(&records, 1024) else {
+            panic!("hotcache");
+        };
+        let Ok(hc_hash) = hotcache_digest(&hc) else {
+            panic!("hc_hash");
+        };
+        let Ok(hc_key) = (CatalogKey::Hotcache {
+            domain: Domain::Public,
+            digest: hc_hash,
+        })
+        .render() else {
+            panic!("hc_key");
+        };
+        let Ok(hc_bytes) = hc.encode() else {
+            panic!("hc encode");
+        };
+        assert!(matches!(
+            store.create(&hc_key, Bytes::from(hc_bytes)).await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+        for (node_id, shard_recs) in &hc_shards {
+            let Ok(sb) = encode_shard(shard_recs) else {
+                panic!("encode shard");
+            };
+            let Ok(sk) = (CatalogKey::HotcacheShard {
+                domain: Domain::Public,
+                node_id: *node_id,
+            })
+            .render() else {
+                panic!("shard key");
+            };
+            assert!(matches!(
+                store.create(&sk, Bytes::from(sb)).await,
+                Ok(CreateOutcome::Created { .. })
+            ));
+        }
+
+        // 4. Write Manifest(seq=2), signed Snapshot, and signed Timestamp (`issued_at = 1_700_000_103`,
+        //    which is 3s ahead of store_now = 1_700_000_100 -> allowed under DEFAULT_MAX_CLOCK_SKEW_SECS = 5).
+        let recalls = RecallSet::new(canonicalize_recalls(&[RecallEntry {
+            target: RecallTarget::ContentDigest(recalled_id),
+            reason: b"bad".to_vec(),
+            recalled_at: 1_700_000_040,
+        }]));
+        let manifest = Manifest {
+            catalog_id: store_rec.catalog_id().to_vec(),
+            domain: Domain::Public,
+            seq: 2,
+            prev_seq: 1,
+            prev_manifest_hash: GENESIS_HASH,
+            tree_root: hc.root,
+            pack_dir_root: Digest::ZERO,
+            watermarks: Vec::new(),
+            recall_root: recalls.root(),
+            hotcache_hash: hc_hash,
+            compactor_epoch: 1,
+            created_at: 1_700_000_060,
+        };
+        let Ok(m_bytes) = manifest.encode() else {
+            panic!("manifest encode");
+        };
+        let Ok(m_key) = (CatalogKey::Manifest {
+            domain: Domain::Public,
+            epoch: 1,
+            seq: 2,
+        })
+        .render() else {
+            panic!("m_key");
+        };
+        let Ok(latest_key) = (CatalogKey::ManifestLatest {
+            domain: Domain::Public,
+        })
+        .render() else {
+            panic!("latest_key");
+        };
+        assert!(matches!(
+            store.create(&m_key, Bytes::from(m_bytes.clone())).await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+        assert!(matches!(
+            store.create(&latest_key, Bytes::from(m_bytes)).await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+
+        let Ok(mut snap) = Snapshot::of_manifest(&manifest, recalls, Vec::new(), Vec::new()) else {
+            panic!("snap");
+        };
+        assert!(snap.sign(&sig_scheme, snap_sk.as_bytes()).is_ok());
+        let Ok(snap_digest) = snap.digest() else {
+            panic!("snap digest");
+        };
+        let Ok(snap_bytes) = snap.encode() else {
+            panic!("snap encode");
+        };
+        let Ok(snap_key) = (CatalogKey::Snapshot {
+            domain: Domain::Public,
+            epoch: 1,
+            seq: 2,
+        })
+        .render() else {
+            panic!("snap_key");
+        };
+        assert!(matches!(
+            store.create(&snap_key, Bytes::from(snap_bytes)).await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+
+        let mut ts = Timestamp {
+            catalog_id: store_rec.catalog_id().to_vec(),
+            domain: Domain::Public,
+            snapshot_seq: 2,
+            snapshot_hash: snap_digest,
+            issued_at: 1_700_000_103,
+            expires_at: 1_700_000_200,
+            signer: Vec::new(),
+            signature: Vec::new(),
+        };
+        assert!(ts.sign(&sig_scheme, ts_sk.as_bytes()).is_ok());
+        let Ok(ts_bytes) = ts.encode() else {
+            panic!("ts encode");
+        };
+        let Ok(ts_key) = (CatalogKey::Timestamp {
+            domain: Domain::Public,
+        })
+        .render() else {
+            panic!("ts_key");
+        };
+        assert!(matches!(
+            store.create(&ts_key, Bytes::from(ts_bytes)).await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+
+        // 5. Write a signed positive Endorsement (`qa=passed`) targeting `item/a` -> `live_id`.
+        let mut endorsement = Endorsement {
+            target: DigestTarget {
+                catalog_id: store_rec.catalog_id().to_vec(),
+                domain: Domain::Public,
+                ns: b"artifacts".to_vec(),
+                key: b"item/a".to_vec(),
+                content_id: live_id,
+                closure_digest: None,
+            },
+            label_key: b"qa".to_vec(),
+            label_value: b"passed".to_vec(),
+            expires_at: Some(1_700_000_500),
+            endorser: Vec::new(),
+            signature: Vec::new(),
+        };
+        assert!(
+            endorsement
+                .sign(&sig_scheme, endorser_sk.as_bytes())
+                .is_ok()
+        );
+        let Ok(e_bytes) = endorsement.encode() else {
+            panic!("encode endorsement");
+        };
+        let e_id = blake3::hash(&e_bytes);
+        let Ok(e_key) = (CatalogKey::Endorsement {
+            domain: Domain::Public,
+            target_digest: live_id,
+            id: Digest::new(*e_id.as_bytes()),
+        })
+        .render() else {
+            panic!("endorsement key");
+        };
+        assert!(matches!(
+            store.create(&e_key, Bytes::from(e_bytes)).await,
+            Ok(CreateOutcome::Created { .. })
+        ));
+
+        // Also exercise WalPublisher<dyn ObjectStore> directly over `Arc<dyn ObjectStore>`!
+        let Some(pat) = Pattern::parse(b"**") else {
+            panic!("pattern");
+        };
+        let tok_root = RootBlock {
+            subject: b"dyn-writer".to_vec(),
+            grants: vec![Grant {
+                domain: Domain::Public,
+                pattern: pat,
+                verbs: vec![Verb::Read, Verb::Commit],
+            }],
+            expiry: 2_000_000_000,
+            holder: holder_sk.verifying_key().to_bytes().to_vec(),
+            claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), b"dyn-w".to_vec())],
+        };
+        let Ok(token) = issue_token_ed25519(&issuer_sk, tok_root) else {
+            panic!("issue token");
+        };
+        let pub_dyn = crate::writer::WalPublisher::new(
+            Arc::clone(&dyn_store),
+            Domain::Public,
+            b"dyn-w".to_vec(),
+            token,
+            &holder_sk,
+            Arc::new(crate::clock::ManualClock::new(100, 1_700_000_100)),
+        );
+        assert!(pub_dyn.publish(Vec::new(), &[]).await.is_ok());
+
+        // 6. Strict client with positive quorum policy selects ONLY the endorsed variant!
+        let mut policy_cfg = strict_cfg;
+        policy_cfg.policies.push(QuorumPolicy {
+            label_key: b"qa".to_vec(),
+            label_value: b"passed".to_vec(),
+            authorized_endorsers: vec![endorser_pk],
+            threshold: 1,
+        });
+        let client = Arc::new(CatalogClient::new(Arc::clone(&dyn_store), policy_cfg));
+        let Ok(state) = client.resolve_domain(&Domain::Public).await else {
+            panic!("strict resolve_domain");
+        };
+        assert_eq!(state.endorsements.len(), 1);
+
+        let endorsed_tier = Tier {
+            name: b"qa-tier".to_vec(),
+            required_labels: vec![ScopedLabel::new(
+                TrustScope::Endorsed,
+                b"qa".to_vec(),
+                b"passed".to_vec(),
+            )],
+            priority: 10,
+            allow_fallback_on_miss: false,
+            allow_fallback_on_recall: false,
+        };
+        let open_tier = Tier {
+            name: b"open".to_vec(),
+            required_labels: Vec::new(),
+            priority: 1,
+            allow_fallback_on_miss: true,
+            allow_fallback_on_recall: false,
+        };
+
+        // Strict freshness with 3s forward skew passes under DEFAULT_MAX_CLOCK_SKEW_SECS (5s).
+        let strict_sel = Selector {
+            tiers: vec![endorsed_tier.clone()],
+            required_local: Vec::new(),
+            freshness: FreshnessMode::Strict { max_age: 60 },
+            local_floor_seq: 2,
+        };
+        let Ok(Some(winner)) = client
+            .get_record_in_state(&state, b"artifacts", b"item/a", &strict_sel)
+            .await
+        else {
+            panic!("expected endorsed winner");
+        };
+        assert_eq!(winner.metadata, b"endorsed-a");
+        assert!(client.get_manifest_in_state(&state, &strict_sel).is_ok());
+
+        // Rollback floor > 2 fails closed across get_record / get_filtered_variants / scan / manifest!
+        let rolled_back_sel = Selector {
+            local_floor_seq: 3,
+            ..strict_sel.clone()
+        };
+        assert!(
+            client
+                .get_record_in_state(&state, b"artifacts", b"item/a", &rolled_back_sel)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .get_filtered_variants_in_state(&state, b"artifacts", b"item/a", &rolled_back_sel)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .prefix_scan_page_in_state(
+                    &state,
+                    b"artifacts",
+                    b"item/",
+                    &rolled_back_sel,
+                    None,
+                    10
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .get_manifest_in_state(&state, &rolled_back_sel)
+                .is_err()
+        );
+
+        // Strict freshness past expiry fails closed!
+        let mut stale_state = state.clone();
+        stale_state.store_now = 1_700_000_250;
+        assert!(
+            client
+                .get_record_in_state(&stale_state, b"artifacts", b"item/a", &strict_sel)
+                .await
+                .is_err()
+        );
+
+        // 7. `get_filtered_variants_in_state` matches gateway `?all=1` semantics:
+        //    returns all non-recalled variants in winning tier (2 live variants, excluding recalled!).
+        let open_sel = Selector {
+            tiers: vec![open_tier],
+            required_local: Vec::new(),
+            freshness: FreshnessMode::Strict { max_age: 60 },
+            local_floor_seq: 2,
+        };
+        let Ok(all_variants) = client
+            .get_filtered_variants_in_state(&state, b"artifacts", b"item/a", &open_sel)
+            .await
+        else {
+            panic!("get_filtered_variants_in_state");
+        };
+        assert_eq!(all_variants.len(), 2);
+        assert!(all_variants.iter().all(|v| v.content_id != recalled_id));
+
+        // 8. Keyset-paginated `prefix_scan_page_in_state` walks all 3 keys across 2 pages!
+        let Ok((page1, cursor1)) = client
+            .prefix_scan_page_in_state(&state, b"artifacts", b"item/", &open_sel, None, 2)
+            .await
+        else {
+            panic!("scan page 1");
+        };
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].key, b"item/a");
+        assert_eq!(page1[1].key, b"item/b");
+        assert_eq!(cursor1.as_deref(), Some(b"item/b".as_slice()));
+
+        let Ok((page2, cursor2)) = client
+            .prefix_scan_page_in_state(
+                &state,
+                b"artifacts",
+                b"item/",
+                &open_sel,
+                cursor1.as_deref(),
+                2,
+            )
+            .await
+        else {
+            panic!("scan page 2");
+        };
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].key, b"item/c");
+        assert_eq!(cursor2, None);
+
+        // 9. Uncompacted main-pack fallback locates `live_id` AND `tomb_id` for reads via
+        //    DemandPackReader<dyn ObjectStore>, while `has_objects_in_state` excludes tombstoned packs!
+        let reader = Arc::new(DemandPackReader::new(
+            Arc::clone(&client),
+            DEFAULT_OBJECT_CACHE_BYTES,
+        ));
+        let Ok(Some(got_live)) = reader
+            .get_object_in_state(&state, Kind::Chunk, live_id)
+            .await
+        else {
+            panic!("read uncompacted main pack live_id");
+        };
+        assert_eq!(got_live.as_ref(), live_payload.as_slice());
+
+        let Ok(Some(got_tomb)) = reader
+            .get_object_in_state(&state, Kind::Chunk, tomb_id)
+            .await
+        else {
+            panic!("read tombstoned main pack tomb_id");
+        };
+        assert_eq!(got_tomb.as_ref(), tomb_payload.as_slice());
+
+        let missing_id = Digest::new([0xFF; 32]);
+        let Ok(has_bits) = client
+            .has_objects_in_state(
+                &state,
+                &[
+                    (Kind::Chunk, live_id),
+                    (Kind::Chunk, tomb_id),
+                    (Kind::Manifest, live_id),
+                    (Kind::Chunk, missing_id),
+                ],
+            )
+            .await
+        else {
+            panic!("has_objects_in_state");
+        };
+        assert_eq!(has_bits, vec![true, false, false, false]);
     }
 }
