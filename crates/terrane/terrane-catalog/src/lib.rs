@@ -95,10 +95,11 @@ pub use provenance::{
     verified_hotcache_authorized_select, verified_hotcache_authorized_select_all,
 };
 pub use recall::{
-    DrainState, FreshnessMode, RECALL_DOMAIN, RecallEntry, RecallSet, RecallTarget,
-    SNAPSHOT_DOMAIN, Snapshot, TIMESTAMP_DOMAIN, Timestamp, canonicalize_recalls, check_freshness,
-    effective_recalls, is_recalled, may_prune_tombstone, mk_token_recall, prune_recalls,
-    root_token_id, token_recall_covers_root,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, DrainState, FreshnessMode, RECALL_DOMAIN, RecallEntry, RecallSet,
+    RecallTarget, SNAPSHOT_DOMAIN, Snapshot, TIMESTAMP_DOMAIN, Timestamp, canonicalize_recalls,
+    check_freshness, check_freshness_with_skew, clamp_freshness_now, effective_recalls,
+    is_recalled, may_prune_tombstone, mk_token_recall, prune_recalls, root_token_id,
+    token_recall_covers_root,
 };
 pub use refs::{
     RefBinding, active_heads, dedup_active_heads, is_strict_ancestor_of_admitted,
@@ -327,6 +328,225 @@ mod tests {
         }
         let bad_bytes = terrane_cbor::encode(&bad)?;
         assert!(Hotcache::decode(&bad_bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_latest_manifest_blocks_corrupted_cross_epoch_prev_hash_bypass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let catalog_id = vec![0x42u8; 16];
+        let empty_recall_root = RecallSet::empty().root();
+        let mk_manifest =
+            |seq: u64, epoch: u64, wm_seq: u64, wm_tag: &[u8], prev_seq: u64, prev_hash: Digest| {
+                Manifest {
+                    catalog_id: catalog_id.clone(),
+                    domain: Domain::Public,
+                    seq,
+                    prev_seq,
+                    prev_manifest_hash: prev_hash,
+                    tree_root: Digest::new(
+                        *blake3::hash(format!("tree-{epoch}-{seq}").as_bytes()).as_bytes(),
+                    ),
+                    pack_dir_root: Digest::new(
+                        *blake3::hash(format!("pd-{epoch}-{seq}").as_bytes()).as_bytes(),
+                    ),
+                    watermarks: vec![(
+                        b"w1".to_vec(),
+                        Watermark {
+                            seq: wm_seq,
+                            wal_hash: Digest::new(*blake3::hash(wm_tag).as_bytes()),
+                        },
+                    )],
+                    recall_root: empty_recall_root,
+                    hotcache_hash: GENESIS_HASH,
+                    compactor_epoch: epoch,
+                    created_at: 100 * seq,
+                }
+            };
+
+        let m_prev = mk_manifest(1, 1, 10, b"wal-10", 0, GENESIS_HASH);
+        let h_prev = manifest_hash(&m_prev)?;
+        let bogus_hash = Digest::new([0xEE; 32]);
+
+        // Forged prev_manifest_hash attempting watermark rollback on sole handoff fails closed.
+        let m_forged_rollback = mk_manifest(2, 2, 5, b"wal-5", 1, bogus_hash);
+        assert!(
+            resolve_latest_manifest(
+                &catalog_id,
+                &Domain::Public,
+                |_| true,
+                None,
+                &[m_prev.clone(), m_forged_rollback.clone()],
+            )
+            .is_none()
+        );
+
+        // Even with a second manifest in max_ep, watermark rollback with forged prev_hash fails closed.
+        let h_forged_rb = manifest_hash(&m_forged_rollback)?;
+        let m_after_rollback = mk_manifest(3, 2, 12, b"wal-12", 2, h_forged_rb);
+        assert!(
+            resolve_latest_manifest(
+                &catalog_id,
+                &Domain::Public,
+                |_| true,
+                None,
+                &[m_prev.clone(), m_forged_rollback, m_after_rollback],
+            )
+            .is_none()
+        );
+
+        // Forged prev_manifest_hash on a sole handoff even with non-regressing watermarks fails closed.
+        let m_forged_same_wm = mk_manifest(2, 2, 10, b"wal-10", 1, bogus_hash);
+        assert!(
+            resolve_latest_manifest(
+                &catalog_id,
+                &Domain::Public,
+                |_| true,
+                None,
+                &[m_prev.clone(), m_forged_same_wm],
+            )
+            .is_none()
+        );
+
+        // Valid hash-linked handoff succeeds.
+        let m_valid = mk_manifest(2, 2, 10, b"wal-10", 1, h_prev);
+        assert_eq!(
+            resolve_latest_manifest(
+                &catalog_id,
+                &Domain::Public,
+                |_| true,
+                None,
+                &[m_prev, m_valid.clone()],
+            ),
+            Some(m_valid.clone())
+        );
+
+        // When historical predecessor at prev_seq was GC'd, resolution still succeeds.
+        assert_eq!(
+            resolve_latest_manifest(
+                &catalog_id,
+                &Domain::Public,
+                |_| true,
+                None,
+                std::slice::from_ref(&m_valid),
+            ),
+            Some(m_valid)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn check_freshness_with_skew_bounds_forward_clock_drift()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let catalog_id = vec![0x99u8; 16];
+        let snap_sk = SigningKey::from_bytes(&[0x31; 32]);
+        let ts_sk = SigningKey::from_bytes(&[0x32; 32]);
+        let snap_pk = snap_sk.verifying_key().to_bytes().to_vec();
+        let ts_pk = ts_sk.verifying_key().to_bytes().to_vec();
+
+        let recalls = RecallSet::empty();
+        let mut snap = Snapshot {
+            catalog_id: catalog_id.clone(),
+            domain: Domain::Public,
+            manifest_seq: 3,
+            catalog_root: Digest::new([0x11; 32]),
+            recall_root: recalls.root(),
+            recalls,
+            manifest_hash: Digest::new([0x22; 32]),
+            signer: snap_pk.clone(),
+            signature: Vec::new(),
+        };
+        let snap_pre = snap.preimage()?;
+        snap.signature = snap_sk.sign(&snap_pre).to_bytes().to_vec();
+
+        let mut ts = Timestamp {
+            catalog_id: catalog_id.clone(),
+            domain: Domain::Public,
+            snapshot_seq: 3,
+            snapshot_hash: snap.digest()?,
+            issued_at: 1000,
+            expires_at: 1300,
+            signer: ts_pk.clone(),
+            signature: Vec::new(),
+        };
+        let ts_pre = ts.preimage()?;
+        ts.signature = ts_sk.sign(&ts_pre).to_bytes().to_vec();
+
+        let mode = FreshnessMode::Strict { max_age: 300 };
+
+        // Pure model check_freshness remains strict when now < issued_at.
+        assert!(!check_freshness(
+            &Ed25519StrictScheme,
+            std::slice::from_ref(&snap_pk),
+            std::slice::from_ref(&ts_pk),
+            &catalog_id,
+            &Domain::Public,
+            mode,
+            3,
+            997,
+            &snap,
+            Some(&ts),
+        ));
+
+        // Bounded forward skew (3s <= 5s) succeeds with check_freshness_with_skew.
+        assert!(check_freshness_with_skew(
+            &Ed25519StrictScheme,
+            std::slice::from_ref(&snap_pk),
+            std::slice::from_ref(&ts_pk),
+            &catalog_id,
+            &Domain::Public,
+            mode,
+            3,
+            997,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+            &snap,
+            Some(&ts),
+        ));
+
+        // Exact boundary (5s == 5s) succeeds.
+        assert!(check_freshness_with_skew(
+            &Ed25519StrictScheme,
+            std::slice::from_ref(&snap_pk),
+            std::slice::from_ref(&ts_pk),
+            &catalog_id,
+            &Domain::Public,
+            mode,
+            3,
+            995,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+            &snap,
+            Some(&ts),
+        ));
+
+        // Beyond skew bound (6s > 5s) fails closed.
+        assert!(!check_freshness_with_skew(
+            &Ed25519StrictScheme,
+            std::slice::from_ref(&snap_pk),
+            std::slice::from_ref(&ts_pk),
+            &catalog_id,
+            &Domain::Public,
+            mode,
+            3,
+            994,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+            &snap,
+            Some(&ts),
+        ));
+
+        // Expired timestamp is never extended by skew tolerance.
+        assert!(!check_freshness_with_skew(
+            &Ed25519StrictScheme,
+            std::slice::from_ref(&snap_pk),
+            std::slice::from_ref(&ts_pk),
+            &catalog_id,
+            &Domain::Public,
+            mode,
+            3,
+            1301,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+            &snap,
+            Some(&ts),
+        ));
         Ok(())
     }
 }

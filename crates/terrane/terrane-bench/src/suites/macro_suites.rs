@@ -806,6 +806,7 @@ async fn build_gc_fixture(quick: bool) -> Result<(MemoryBucket, GcConfig, u64), 
         lease_term_secs: 300,
         safety_margin_secs: 60,
         dry_run: false,
+        ..GcConfig::default()
     };
 
     Ok((bucket, cfg, gc_now))

@@ -11,10 +11,11 @@ use terrane_authz::{Proof, Token, WRITER_ID_CLAIM_KEY, WireScheme};
 use terrane_catalog::{
     Endorsement, EntryKind, MAX_ATTEST_SKEW, PulledSegment, RecallTarget, Selector, Snapshot,
     Timestamp, Variant, WalSegment, attribute_segment, authorized_prefix_scan, authorized_select,
-    authorized_select_all, check_freshness, collect_validated_wal_entries,
-    freshness_policy_allowed, hotcache_authorized_select, manifest_hash, record_of_attributed,
-    token_recall_covers_root, validate_segment, verified_hotcache_authorized_prefix_scan,
-    verified_hotcache_authorized_select, verified_hotcache_authorized_select_all, within_budget,
+    authorized_select_all, check_freshness_with_skew, clamp_freshness_now,
+    collect_validated_wal_entries, freshness_policy_allowed, hotcache_authorized_select,
+    manifest_hash, record_of_attributed, token_recall_covers_root, validate_segment,
+    verified_hotcache_authorized_prefix_scan, verified_hotcache_authorized_select,
+    verified_hotcache_authorized_select_all, within_budget,
 };
 use terrane_core::base::Digest;
 use terrane_format::commit::SignatureScheme;
@@ -116,7 +117,18 @@ fn select_on_shelf<R: GatewayReader>(
     let envelope = request.envelope(proof);
     let auth_scheme = WireScheme::new(|k, m, s| reader.verify_signature(k, m, s), &envelope);
     let sig_scheme = ReaderSigScheme(reader);
-    let env = router_env(reader, &sig_scheme, &auth_scheme, domain.clone(), now);
+    let freshness_now = clamp_freshness_now(
+        now,
+        cat.timestamp.as_ref(),
+        reader.max_freshness_clock_skew_secs(),
+    );
+    let env = router_env(
+        reader,
+        &sig_scheme,
+        &auth_scheme,
+        domain.clone(),
+        freshness_now,
+    );
     let extra = cat.uncompacted_recalls(reader);
     if let Some(vhc) = &cat.verified_hotcache {
         verified_hotcache_authorized_select(
@@ -210,7 +222,18 @@ fn select_all_on_shelf<R: GatewayReader>(
     let envelope = request.envelope(proof);
     let auth_scheme = WireScheme::new(|k, m, s| reader.verify_signature(k, m, s), &envelope);
     let sig_scheme = ReaderSigScheme(reader);
-    let env = router_env(reader, &sig_scheme, &auth_scheme, domain.clone(), now);
+    let freshness_now = clamp_freshness_now(
+        now,
+        cat.timestamp.as_ref(),
+        reader.max_freshness_clock_skew_secs(),
+    );
+    let env = router_env(
+        reader,
+        &sig_scheme,
+        &auth_scheme,
+        domain.clone(),
+        freshness_now,
+    );
     let extra = cat.uncompacted_recalls(reader);
     if let Some(vhc) = &cat.verified_hotcache {
         verified_hotcache_authorized_select_all(
@@ -277,7 +300,18 @@ fn scan_on_shelf<R: GatewayReader>(
     let envelope = request.envelope(proof);
     let auth_scheme = WireScheme::new(|k, m, s| reader.verify_signature(k, m, s), &envelope);
     let sig_scheme = ReaderSigScheme(reader);
-    let env = router_env(reader, &sig_scheme, &auth_scheme, domain.clone(), now);
+    let freshness_now = clamp_freshness_now(
+        now,
+        cat.timestamp.as_ref(),
+        reader.max_freshness_clock_skew_secs(),
+    );
+    let env = router_env(
+        reader,
+        &sig_scheme,
+        &auth_scheme,
+        domain.clone(),
+        freshness_now,
+    );
     let extra = cat.uncompacted_recalls(reader);
     if let Some(vhc) = &cat.verified_hotcache {
         verified_hotcache_authorized_prefix_scan(
@@ -546,7 +580,7 @@ pub fn serve_catalog_manifest<R: GatewayReader>(
         return GatewayResponse::absent();
     };
     if freshness_policy_allowed(reader.min_freshness(), sel.freshness)
-        && check_freshness(
+        && check_freshness_with_skew(
             &sig_scheme,
             reader.snapshot_keys(),
             reader.ts_keys(),
@@ -555,6 +589,7 @@ pub fn serve_catalog_manifest<R: GatewayReader>(
             sel.freshness,
             sel.local_floor_seq,
             now,
+            reader.max_freshness_clock_skew_secs(),
             snap,
             cat.timestamp.as_ref(),
         )

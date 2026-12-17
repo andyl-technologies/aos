@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use terrane_config::parse_config_toml;
-use terrane_core::ident::hex_encode;
+use terrane_core::ident::{hex_decode, hex_encode};
 use terrane_gc::{ActiveLease, CatalogTiming, Collector, GcConfig, GcError};
 use terrane_store::{
     Clock, FsStore, NonceSource, OpenMode, OsNonceSource, S3Config, S3Store, SystemClock,
@@ -183,6 +183,14 @@ struct Cli {
     /// Monotonic `CLOCK_BOOTTIME` fencing safety margin in seconds.
     #[arg(long)]
     safety_margin_secs: Option<u64>,
+
+    /// Trusted 64-char hex Ed25519 token issuer public key (repeatable; merged with `issuers` in `--config`).
+    #[arg(long = "issuer-key")]
+    issuer_key: Vec<String>,
+
+    /// Trusted 64-char hex Ed25519 Snapshot authority public key (repeatable; merged with `[catalog].snapshotKeys` in `--config`).
+    #[arg(long = "snapshot-key")]
+    snapshot_key: Vec<String>,
 
     /// Plan collection without mutating or deleting store objects.
     #[arg(long, default_value_t = false)]
@@ -405,11 +413,24 @@ struct ResolvedGcArgs {
     lease_term_secs: u64,
     safety_margin_secs: u64,
     interval_secs: u64,
+    issuer_keys: Vec<Vec<u8>>,
+    snapshot_keys: Vec<Vec<u8>>,
     fs_root: Option<PathBuf>,
     s3_bucket: Option<String>,
     s3_prefix: String,
     gs_bucket: Option<String>,
     gs_prefix: String,
+}
+
+fn parse_ed25519_hex_key(flag: &str, raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed = raw.trim();
+    let bytes = hex_decode(trimmed).map_err(|err| format!("invalid {flag} `{trimmed}`: {err}"))?;
+    if bytes.len() != 32 {
+        return Err(format!(
+            "invalid {flag} `{trimmed}`: expected 32-byte Ed25519 public key (64 hex chars)"
+        ));
+    }
+    Ok(bytes)
 }
 
 fn resolve_gc_args(cli: &Cli) -> Result<ResolvedGcArgs, String> {
@@ -446,6 +467,29 @@ fn resolve_gc_args(cli: &Cli) -> Result<ResolvedGcArgs, String> {
         .or_else(|| cfg_gc.map(|g| g.sweep_seconds))
         .unwrap_or(300);
 
+    let mut issuer_keys = loaded
+        .as_ref()
+        .map(|c| c.issuers.clone())
+        .unwrap_or_default();
+    for raw in &cli.issuer_key {
+        let bytes = parse_ed25519_hex_key("--issuer-key", raw)?;
+        if !issuer_keys.contains(&bytes) {
+            issuer_keys.push(bytes);
+        }
+    }
+
+    let mut snapshot_keys = loaded
+        .as_ref()
+        .and_then(|c| c.catalog.as_ref())
+        .map(|cat| cat.snapshot_keys.clone())
+        .unwrap_or_default();
+    for raw in &cli.snapshot_key {
+        let bytes = parse_ed25519_hex_key("--snapshot-key", raw)?;
+        if !snapshot_keys.contains(&bytes) {
+            snapshot_keys.push(bytes);
+        }
+    }
+
     let mut fs_root = cli.fs_root.clone();
     let mut s3_bucket = cli.s3_bucket.clone();
     let mut s3_prefix = cli.s3_prefix.clone();
@@ -479,6 +523,8 @@ fn resolve_gc_args(cli: &Cli) -> Result<ResolvedGcArgs, String> {
         lease_term_secs,
         safety_margin_secs,
         interval_secs,
+        issuer_keys,
+        snapshot_keys,
         fs_root,
         s3_bucket,
         s3_prefix,
@@ -505,6 +551,8 @@ async fn execute(cli: Cli) -> Result<(), String> {
         timing: resolved.timing,
         lease_term_secs: resolved.lease_term_secs,
         safety_margin_secs: resolved.safety_margin_secs,
+        issuer_keys: resolved.issuer_keys,
+        snapshot_keys: resolved.snapshot_keys,
         dry_run: cli.dry_run,
     };
     config.validate().map_err(|err| err.to_string())?;
@@ -629,5 +677,65 @@ mod tests {
         );
         assert!(resolve_gs_target("gs://my-bucket/a", "b").is_err());
         assert!(resolve_gs_target("..", "").is_err());
+    }
+
+    #[test]
+    fn cli_parses_and_merges_issuer_and_snapshot_keys_with_config() -> TestResult {
+        let tmp = tempfile::TempDir::new()?;
+        let cfg_path = tmp.path().join("config.toml");
+        let cfg_issuer = "1111111111111111111111111111111111111111111111111111111111111111";
+        let cli_issuer = "2222222222222222222222222222222222222222222222222222222222222222";
+        let cfg_snap = "3333333333333333333333333333333333333333333333333333333333333333";
+        let cli_snap = "4444444444444444444444444444444444444444444444444444444444444444";
+        let ts_key = "5555555555555555555555555555555555555555555555555555555555555555";
+        fs::write(
+            &cfg_path,
+            format!(
+                r#"
+issuers = ["{cfg_issuer}"]
+
+[[tiers]]
+kind = "directory"
+location = "file:///tmp/terrane-gc-test"
+home = true
+
+[catalog]
+catalogId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+snapshotKeys = ["{cfg_snap}"]
+tsKeys = ["{ts_key}"]
+compactLeaseTerm = 120
+compactLeaseMargin = 30
+"#
+            ),
+        )?;
+
+        let cli = Cli::try_parse_from([
+            "terrane-gc",
+            "--config",
+            cfg_path.to_str().ok_or("non-utf8 path")?,
+            "--issuer-key",
+            cli_issuer,
+            "--issuer-key",
+            cfg_issuer,
+            "--snapshot-key",
+            cli_snap,
+        ])?;
+        let resolved = resolve_gc_args(&cli)?;
+        assert_eq!(resolved.issuer_keys.len(), 2);
+        assert_eq!(resolved.issuer_keys[0], vec![0x11; 32]);
+        assert_eq!(resolved.issuer_keys[1], vec![0x22; 32]);
+        assert_eq!(resolved.snapshot_keys.len(), 2);
+        assert_eq!(resolved.snapshot_keys[0], vec![0x33; 32]);
+        assert_eq!(resolved.snapshot_keys[1], vec![0x44; 32]);
+
+        let bad_cli = Cli::try_parse_from([
+            "terrane-gc",
+            "--fs-root",
+            "/tmp/store",
+            "--issuer-key",
+            "deadbeef",
+        ])?;
+        assert!(resolve_gc_args(&bad_cli).is_err());
+        Ok(())
     }
 }

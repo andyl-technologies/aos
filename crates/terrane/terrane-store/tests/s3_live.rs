@@ -39,6 +39,17 @@ struct MockS3State {
     gcs_mode: bool,
     repeat_continuation_token: bool,
     omit_list_last_modified: bool,
+    omit_object_last_modified: bool,
+    /// When true, commit conditional PUTs on the server and return 503
+    /// ServiceUnavailable to verify that `create`/`swap` do NOT automatically
+    /// retry into a false 412 Taken/Mismatch.
+    fail_put_503_after_commit: bool,
+    /// When true, the first GET returns 503 WITH a `Date:` header and the
+    /// second GET returns 200 WITHOUT a `Date:` header to verify that
+    /// `ResponseCaptureInterceptor` resets `observed_date` between attempts.
+    retry_get_drops_date_on_second: bool,
+    put_requests: AtomicU64,
+    get_requests: AtomicU64,
     max_list_page: usize,
     clock_secs: AtomicU64,
     next_version: AtomicU64,
@@ -53,6 +64,11 @@ impl MockS3State {
             gcs_mode,
             repeat_continuation_token: false,
             omit_list_last_modified: false,
+            omit_object_last_modified: false,
+            fail_put_503_after_commit: false,
+            retry_get_drops_date_on_second: false,
+            put_requests: AtomicU64::new(0),
+            get_requests: AtomicU64::new(0),
             max_list_page,
             clock_secs: AtomicU64::new(1_750_000_000),
             next_version: AtomicU64::new(1),
@@ -83,6 +99,7 @@ impl MockS3State {
 /// Running local loopback S3-compatible HTTP/1.1 test server.
 struct MockS3Server {
     endpoint: String,
+    state: Arc<MockS3State>,
     handle: JoinHandle<()>,
 }
 
@@ -115,9 +132,10 @@ impl MockS3Server {
             panic!("failed to read local_addr for mock S3 server");
         };
         let state = Arc::new(initial);
+        let server_state = Arc::clone(&state);
         let handle = tokio::spawn(async move {
             while let Ok((stream, _peer)) = listener.accept().await {
-                let conn_state = Arc::clone(&state);
+                let conn_state = Arc::clone(&server_state);
                 tokio::spawn(async move {
                     let _ = handle_connection(stream, conn_state).await;
                 });
@@ -125,6 +143,7 @@ impl MockS3Server {
         });
         Self {
             endpoint: format!("http://{addr}"),
+            state,
             handle,
         }
     }
@@ -579,6 +598,7 @@ async fn route_request(req: HttpRequest, state: &MockS3State) -> HttpResponse {
 
     match req.method.as_str() {
         "PUT" => {
+            state.put_requests.fetch_add(1, Ordering::SeqCst);
             let mut guard = state.objects.lock().await;
             let now = state.tick_secs();
 
@@ -673,6 +693,16 @@ async fn route_request(req: HttpRequest, state: &MockS3State) -> HttpResponse {
                 },
             );
 
+            if state.fail_put_503_after_commit {
+                return xml_error(
+                    503,
+                    "Service Unavailable",
+                    "ServiceUnavailable",
+                    "simulated post-commit gateway 503",
+                    now,
+                );
+            }
+
             let mut headers = vec![
                 ("ETag".to_owned(), etag),
                 ("Date".to_owned(), format_http_date(now)),
@@ -689,8 +719,18 @@ async fn route_request(req: HttpRequest, state: &MockS3State) -> HttpResponse {
             }
         }
         "GET" => {
+            let attempt = state.get_requests.fetch_add(1, Ordering::SeqCst) + 1;
             let guard = state.objects.lock().await;
             let now = state.now_secs();
+            if state.retry_get_drops_date_on_second && attempt == 1 {
+                return xml_error(
+                    503,
+                    "Service Unavailable",
+                    "ServiceUnavailable",
+                    "transient 503 with Date header",
+                    now,
+                );
+            }
             let Some(obj) = guard.get(&key) else {
                 return xml_error(
                     404,
@@ -703,15 +743,19 @@ async fn route_request(req: HttpRequest, state: &MockS3State) -> HttpResponse {
             let mut headers = vec![
                 ("ETag".to_owned(), obj.etag.clone()),
                 (
-                    "Last-Modified".to_owned(),
-                    format_http_date(obj.modified_secs),
-                ),
-                ("Date".to_owned(), format_http_date(now)),
-                (
                     "Content-Type".to_owned(),
                     "application/octet-stream".to_owned(),
                 ),
             ];
+            if !state.omit_object_last_modified {
+                headers.push((
+                    "Last-Modified".to_owned(),
+                    format_http_date(obj.modified_secs),
+                ));
+            }
+            if !(state.retry_get_drops_date_on_second && attempt >= 2) {
+                headers.push(("Date".to_owned(), format_http_date(now)));
+            }
             if state.gcs_mode {
                 headers.push(("x-goog-generation".to_owned(), obj.generation.to_string()));
             }
@@ -740,13 +784,15 @@ async fn route_request(req: HttpRequest, state: &MockS3State) -> HttpResponse {
             };
             let mut headers = vec![
                 ("ETag".to_owned(), obj.etag.clone()),
-                (
-                    "Last-Modified".to_owned(),
-                    format_http_date(obj.modified_secs),
-                ),
                 ("Date".to_owned(), format_http_date(now)),
                 ("Content-Length".to_owned(), obj.body.len().to_string()),
             ];
+            if !state.omit_object_last_modified {
+                headers.push((
+                    "Last-Modified".to_owned(),
+                    format_http_date(obj.modified_secs),
+                ));
+            }
             if state.gcs_mode {
                 headers.push(("x-goog-generation".to_owned(), obj.generation.to_string()));
             }
@@ -1149,6 +1195,106 @@ async fn list_prefix_fails_closed_on_repeated_token_and_missing_last_modified() 
     ));
     assert!(matches!(
         no_mtime_store.list_prefix("").await,
+        Err(StoreError::InvalidResponse { .. })
+    ));
+}
+
+#[tokio::test]
+async fn conditional_puts_disable_sdk_retries_to_prevent_false_taken_or_mismatch() {
+    let mut state = MockS3State::new("noretry-bucket", true, false, 16);
+    state.fail_put_503_after_commit = true;
+    let server = MockS3Server::start_with_state(state).await;
+    let store = S3Store::from_config(S3Config {
+        bucket: "noretry-bucket".to_owned(),
+        prefix: String::new(),
+        region: "us-east-1".to_owned(),
+        endpoint_url: Some(server.endpoint.clone()),
+        force_path_style: true,
+        gcs_interop: false,
+        credentials: Some(S3Credentials {
+            access_key_id: "AKIA_TEST".to_owned(),
+            secret_access_key: "SECRET_TEST".to_owned(),
+            session_token: None,
+        }),
+    })
+    .await;
+
+    // Post-commit 503 on `create` must surface `Err(StoreError::S3)` with
+    // exactly 1 PUT attempt — never retrying into a false `CreateOutcome::Taken`.
+    let res = store.create("lease", Bytes::from_static(b"v1")).await;
+    assert!(matches!(res, Err(StoreError::S3 { .. })));
+    assert_eq!(server.state.put_requests.load(Ordering::SeqCst), 1);
+
+    // Retrieve the committed object's ETag, then verify `swap` also issues
+    // exactly 1 PUT attempt and surfaces `Err(StoreError::S3)` rather than
+    // retrying into a false `SwapOutcome::Mismatch`.
+    let Ok(Some(got)) = store.get("lease").await else {
+        panic!("expected committed object to be readable");
+    };
+    let swap_res = store
+        .swap("lease", &got.etag, Bytes::from_static(b"v2"))
+        .await;
+    assert!(matches!(swap_res, Err(StoreError::S3 { .. })));
+    assert_eq!(server.state.put_requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn response_capture_resets_date_across_retries_and_get_head_require_last_modified() {
+    // 1. Retried GET where attempt 1 returned 503 WITH Date and attempt 2
+    //    returned 200 WITHOUT Date must fail closed (never leaking attempt 1's Date).
+    let mut date_state = MockS3State::new("date-reset-bucket", true, false, 16);
+    date_state.retry_get_drops_date_on_second = true;
+    let date_server = MockS3Server::start_with_state(date_state).await;
+    let date_store = S3Store::from_config(S3Config {
+        bucket: "date-reset-bucket".to_owned(),
+        prefix: String::new(),
+        region: "us-east-1".to_owned(),
+        endpoint_url: Some(date_server.endpoint.clone()),
+        force_path_style: true,
+        gcs_interop: false,
+        credentials: Some(S3Credentials {
+            access_key_id: "AKIA_TEST".to_owned(),
+            secret_access_key: "SECRET_TEST".to_owned(),
+            session_token: None,
+        }),
+    })
+    .await;
+    assert!(matches!(
+        date_store.create("k1", Bytes::from_static(b"v1")).await,
+        Ok(CreateOutcome::Created { .. })
+    ));
+    let get_res = date_store.get("k1").await;
+    assert!(matches!(get_res, Err(StoreError::InvalidResponse { .. })));
+    assert!(date_server.state.get_requests.load(Ordering::SeqCst) >= 2);
+
+    // 2. Missing Last-Modified on GET and HEAD must fail closed with InvalidResponse.
+    let mut nomtime_state = MockS3State::new("nomtime-obj-bucket", true, false, 16);
+    nomtime_state.omit_object_last_modified = true;
+    let nomtime_server = MockS3Server::start_with_state(nomtime_state).await;
+    let nomtime_store = S3Store::from_config(S3Config {
+        bucket: "nomtime-obj-bucket".to_owned(),
+        prefix: String::new(),
+        region: "us-east-1".to_owned(),
+        endpoint_url: Some(nomtime_server.endpoint.clone()),
+        force_path_style: true,
+        gcs_interop: false,
+        credentials: Some(S3Credentials {
+            access_key_id: "AKIA_TEST".to_owned(),
+            secret_access_key: "SECRET_TEST".to_owned(),
+            session_token: None,
+        }),
+    })
+    .await;
+    assert!(matches!(
+        nomtime_store.create("k1", Bytes::from_static(b"v1")).await,
+        Ok(CreateOutcome::Created { .. })
+    ));
+    assert!(matches!(
+        nomtime_store.get("k1").await,
+        Err(StoreError::InvalidResponse { .. })
+    ));
+    assert!(matches!(
+        nomtime_store.head("k1").await,
         Err(StoreError::InvalidResponse { .. })
     ));
 }

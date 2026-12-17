@@ -815,6 +815,31 @@ impl FreshnessMode {
     }
 }
 
+/// Default bounded forward clock-skew tolerance in seconds between an object
+/// store's `Date` clock (used to stamp [`Timestamp::issued_at`]) and a reader
+/// host's wall clock.
+pub const DEFAULT_MAX_CLOCK_SKEW_SECS: u64 = 5;
+
+/// Clamps a reader host's wall clock `now` forward to `ts.issued_at` when `now`
+/// lags `ts.issued_at` by at most `max_clock_skew_secs`.
+///
+/// Never shifts `now` backward and never shifts `now` forward when the skew
+/// exceeds `max_clock_skew_secs`, preserving fail-closed rejection of far-future
+/// or expired timestamps.
+#[must_use]
+pub const fn clamp_freshness_now(
+    now: u64,
+    ts: Option<&Timestamp>,
+    max_clock_skew_secs: u64,
+) -> u64 {
+    match ts {
+        Some(t) if now < t.issued_at && t.issued_at.saturating_sub(now) <= max_clock_skew_secs => {
+            t.issued_at
+        }
+        _ => now,
+    }
+}
+
 /// Verifies snapshot authenticity, store/domain binding, recall commitment,
 /// rollback floor, and optional strict timestamp freshness
 /// (`Terrane.Provenance.checkFreshness`).
@@ -874,4 +899,44 @@ pub fn check_freshness<S: SignatureScheme>(
                 && sig_scheme.verify(&t.signer, &ts_preimage, &t.signature)
         }
     }
+}
+
+/// Verifies snapshot authenticity and freshness like [`check_freshness`], while
+/// tolerating bounded forward clock skew up to `max_clock_skew_secs` when a
+/// reader's wall clock slightly lags the object store's `Date` clock
+/// (`now < ts.issued_at <= now + max_clock_skew_secs`).
+///
+/// Expiry (`now <= ts.expires_at`) and maximum age (`now <= ts.issued_at + max_age`)
+/// remain strictly enforced without extending timestamp validity.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn check_freshness_with_skew<S: SignatureScheme>(
+    sig_scheme: &S,
+    snapshot_keys: &[Vec<u8>],
+    ts_keys: &[Vec<u8>],
+    expected_catalog_id: &[u8],
+    domain: &Domain,
+    mode: FreshnessMode,
+    local_floor_seq: u64,
+    now: u64,
+    max_clock_skew_secs: u64,
+    snap: &Snapshot,
+    ts: Option<&Timestamp>,
+) -> bool {
+    let effective_now = match mode {
+        FreshnessMode::Strict { .. } => clamp_freshness_now(now, ts, max_clock_skew_secs),
+        FreshnessMode::Monotonic => now,
+    };
+    check_freshness(
+        sig_scheme,
+        snapshot_keys,
+        ts_keys,
+        expected_catalog_id,
+        domain,
+        mode,
+        local_floor_seq,
+        effective_now,
+        snap,
+        ts,
+    )
 }
