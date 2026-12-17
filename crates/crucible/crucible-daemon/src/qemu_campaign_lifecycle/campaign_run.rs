@@ -68,6 +68,7 @@ mod executor;
 mod exploration;
 mod finding_export;
 mod formal_guidance;
+mod formal_trace_cache;
 pub mod formal_trace_emitters;
 mod hot_fork;
 mod oracle;
@@ -114,6 +115,9 @@ use formal_guidance::SharedFormalGuidedPlanner;
 pub use formal_guidance::{
     GuardedCampaignFormalOracleError, GuardedCampaignFormalOracleEvaluator,
     GuardedCampaignFormalOracleOutcome,
+};
+pub use formal_trace_cache::{
+    AnchorFormalTraceCache, AnchorTraceEvaluation, FormalTraceCacheBackend,
 };
 pub use hot_fork::HotForkPoolPolicy;
 use oracle::SUPPLEMENTAL_FINDING_SOURCE_SCHEMA;

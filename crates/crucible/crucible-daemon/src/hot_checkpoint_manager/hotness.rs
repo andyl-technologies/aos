@@ -17,6 +17,7 @@ pub struct HotCheckpointHotnessSignals {
     pub(super) descriptor_pressure: u64,
     pub(super) restore_or_replay_cost_paid_elsewhere: u64,
     pub(super) pinned: bool,
+    pub(super) recommended_anchor: bool,
     pub(super) anchor_priority: u32,
 }
 
@@ -33,6 +34,7 @@ impl HotCheckpointHotnessSignals {
             descriptor_pressure: 0,
             restore_or_replay_cost_paid_elsewhere: 0,
             pinned: false,
+            recommended_anchor: false,
             anchor_priority: 0,
         }
     }
@@ -148,6 +150,21 @@ impl HotCheckpointHotnessSignals {
         self
     }
 
+    /// Sets whether the formal oracle explicitly recommended this checkpoint as
+    /// a high-urgency cliff anchor (`false` by default).
+    #[must_use]
+    pub const fn with_recommended_anchor(mut self, recommended_anchor: bool) -> Self {
+        self.recommended_anchor = recommended_anchor;
+        self
+    }
+
+    /// Returns whether the formal oracle explicitly recommended this checkpoint
+    /// as a high-urgency cliff anchor (`false` by default).
+    #[must_use]
+    pub const fn recommended_anchor(self) -> bool {
+        self.recommended_anchor
+    }
+
     /// Sets the optional formal-guidance hot-fork anchor retention priority
     /// tiebreaker (`0` by default).
     ///
@@ -157,6 +174,15 @@ impl HotCheckpointHotnessSignals {
     #[must_use]
     pub const fn with_anchor_priority(mut self, anchor_priority: u32) -> Self {
         self.anchor_priority = anchor_priority;
+        self
+    }
+
+    /// Applies both `recommended_anchor` and `anchor_priority` from a
+    /// formal-guidance [`crucible_campaign::HotForkAnchorScore`].
+    #[must_use]
+    pub const fn with_anchor_score(mut self, score: crucible_campaign::HotForkAnchorScore) -> Self {
+        self.recommended_anchor = score.recommended_anchor;
+        self.anchor_priority = score.to_anchor_priority();
         self
     }
 

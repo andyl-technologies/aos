@@ -41,6 +41,7 @@ pub mod device_subnode;
 pub mod event_catalog;
 pub mod exact_checkpoint;
 pub mod example_corpus;
+pub mod formal_seed_compiler;
 pub mod formal_trace;
 pub mod guest_tape;
 mod local_backend;
@@ -111,6 +112,10 @@ pub use example_corpus::{
     run_fault_campaign_example_default, verify_crash_restart_default_runs,
     verify_example_scenario_runs, verify_happy_path_default_runs,
     verify_partition_recovery_default_runs,
+};
+pub use formal_seed_compiler::{
+    CompiledAdversarialSeed, FormalSeedCompileError, MAX_ADVERSARIAL_SEED_EVENTS,
+    compile_adversarial_seed, compile_adversarial_seeds,
 };
 pub use formal_trace::{
     AbstractDedupMode, AdversarialSeed, ChannelRequirement, ChoiceCandidate,

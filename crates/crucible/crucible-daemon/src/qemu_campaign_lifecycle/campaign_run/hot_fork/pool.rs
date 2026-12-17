@@ -231,21 +231,219 @@ impl HotCheckpointSourceDemoter<ManagedQemuHotForkSourceWorld> for CampaignRunHo
 }
 
 #[derive(Clone, Debug)]
-struct TrackedHotForkAnchor {
-    key: QemuHotForkSourceWorldKey,
-    pinned: bool,
-    is_descendant: bool,
+pub(super) struct TrackedHotForkAnchor<K = QemuHotForkSourceWorldKey> {
+    pub(super) key: K,
+    pub(super) anchor_id: String,
+    pub(super) configuration_id: ContentHash,
+    pub(super) pinned: bool,
+    pub(super) is_descendant: bool,
+    pub(super) recommended_anchor: bool,
+    pub(super) anchor_priority: u32,
+    pub(super) insertion_seq: u64,
+    pub(super) provisional: bool,
+}
+
+/// Deterministic priority tracker implementing `+1` provisional staging,
+/// `HotForkAnchorScore` eviction minimizing `(recommended_anchor,
+/// anchor_priority, insertion_seq)`, and a protected `max_templates / 2`
+/// high-urgency cliff tier.
+#[derive(Clone, Debug)]
+pub(super) struct HotForkAnchorPriorityTracker<K = QemuHotForkSourceWorldKey> {
+    entries: Vec<TrackedHotForkAnchor<K>>,
+    next_insertion_seq: u64,
+    max_templates: usize,
+}
+
+impl<K: Clone + Eq> HotForkAnchorPriorityTracker<K> {
+    pub(super) fn new(max_templates: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            next_insertion_seq: 0,
+            max_templates,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) const fn max_templates(&self) -> usize {
+        self.max_templates
+    }
+
+    #[cfg(test)]
+    pub(super) const fn provisional_capacity(&self) -> usize {
+        self.max_templates.saturating_add(1)
+    }
+
+    pub(super) const fn cliff_tier_cap(&self) -> usize {
+        self.max_templates / 2
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn entries(&self) -> &[TrackedHotForkAnchor<K>] {
+        &self.entries
+    }
+
+    pub(super) fn has_pinned(&self) -> bool {
+        self.entries.iter().any(|entry| entry.pinned)
+    }
+
+    pub(super) fn push(
+        &mut self,
+        key: K,
+        anchor_id: String,
+        configuration_id: ContentHash,
+        pinned: bool,
+        is_descendant: bool,
+        provisional: bool,
+    ) -> u64 {
+        let insertion_seq = self.next_insertion_seq;
+        self.next_insertion_seq = self.next_insertion_seq.saturating_add(1);
+        self.entries.push(TrackedHotForkAnchor {
+            key,
+            anchor_id,
+            configuration_id,
+            pinned,
+            is_descendant,
+            recommended_anchor: false,
+            anchor_priority: 0,
+            insertion_seq,
+            provisional,
+        });
+        insertion_seq
+    }
+
+    pub(super) fn update_score(
+        &mut self,
+        configuration_id: ContentHash,
+        score: crucible_campaign::HotForkAnchorScore,
+    ) -> bool {
+        let mut updated = false;
+        for entry in &mut self.entries {
+            if entry.configuration_id == configuration_id {
+                entry.recommended_anchor = score.recommended_anchor;
+                entry.anchor_priority = score.to_anchor_priority();
+                entry.provisional = false;
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    /// Selects the next eviction victim among entries where `is_available(&key)`
+    /// holds.
+    ///
+    /// Protects the top `max_templates / 2` unpinned `recommended_anchor == true`
+    /// cliff templates (ranked by `(anchor_priority, insertion_seq)` descending)
+    /// whenever any non-protected unpinned available template exists, minimizing
+    /// `(recommended_anchor, anchor_priority, insertion_seq)` across eligible
+    /// candidates.
+    pub(super) fn select_eviction_victim<F>(&self, is_available: F) -> Option<usize>
+    where
+        F: Fn(&K) -> bool,
+    {
+        let cliff_cap = self.cliff_tier_cap();
+        let mut cliff_indices: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !entry.pinned && entry.recommended_anchor)
+            .map(|(index, _)| index)
+            .collect();
+        cliff_indices.sort_by(|&left, &right| {
+            let a = &self.entries[left];
+            let b = &self.entries[right];
+            (b.anchor_priority, b.insertion_seq).cmp(&(a.anchor_priority, a.insertion_seq))
+        });
+        cliff_indices.truncate(cliff_cap);
+
+        let non_protected_victim = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(index, entry)| {
+                !entry.pinned && !cliff_indices.contains(index) && is_available(&entry.key)
+            })
+            .min_by_key(|(_, entry)| {
+                (
+                    entry.recommended_anchor,
+                    entry.anchor_priority,
+                    entry.insertion_seq,
+                )
+            })
+            .map(|(index, _)| index);
+
+        if non_protected_victim.is_some() {
+            return non_protected_victim;
+        }
+
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !entry.pinned && is_available(&entry.key))
+            .min_by_key(|(_, entry)| {
+                (
+                    entry.recommended_anchor,
+                    entry.anchor_priority,
+                    entry.insertion_seq,
+                )
+            })
+            .map(|(index, _)| index)
+    }
+
+    pub(super) fn remove_by_key(&mut self, key: &K) -> Option<TrackedHotForkAnchor<K>> {
+        let index = self.entries.iter().position(|entry| &entry.key == key)?;
+        Some(self.entries.remove(index))
+    }
+
+    pub(super) fn take_descendants_lifo(&mut self) -> Vec<K> {
+        let mut descendants = Vec::new();
+        self.entries.retain(|entry| {
+            if entry.is_descendant {
+                descendants.push(entry.key.clone());
+                false
+            } else {
+                true
+            }
+        });
+        descendants.reverse();
+        descendants
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Derives the canonical cache identifier for one retained hot-fork source key.
+pub(super) fn anchor_cache_id(key: &QemuHotForkSourceWorldKey) -> String {
+    match key.boundary() {
+        crate::QemuHotForkSourceWorldBoundary::CanonicalGenesis => {
+            format!("anchor:{}:genesis", key.configuration().to_hex())
+        }
+        crate::QemuHotForkSourceWorldBoundary::ExactCheckpoint(cp) => {
+            format!(
+                "anchor:{}:{}",
+                key.configuration().to_hex(),
+                cp.content_id().encode()
+            )
+        }
+    }
 }
 
 /// Shared coordinator for one standalone exploration campaign's hot-fork pool.
-pub(super) struct CampaignRunHotForkPoolOwner {
+pub(in crate::qemu_campaign_lifecycle::campaign_run) struct CampaignRunHotForkPoolOwner {
     pub(super) repository: Arc<CampaignRepository>,
     pub(super) store: CampaignExecutorStore,
     pub(super) pool: CampaignRunHotForkPool,
     anchors: SharedHotForkAnchorCatalog,
     descendants: Arc<Mutex<Vec<(QemuHotForkSourceWorldKey, Box<dyn DescendantSourceRetirer>)>>>,
     pending_parent_restores: Arc<Mutex<Vec<DeferredParentLeaseRestore>>>,
-    tracked: Mutex<Vec<TrackedHotForkAnchor>>,
+    tracked: Mutex<HotForkAnchorPriorityTracker>,
+    last_fork_parent_anchor: Mutex<Option<String>>,
+    last_promoted_anchor: Mutex<Option<String>>,
     post_boot_attempted: Mutex<bool>,
     pub(super) post_boot_readiness: crucible_engine::PostBootReadinessTrigger,
     max_templates: usize,
@@ -294,7 +492,9 @@ impl CampaignRunHotForkPoolOwner {
             anchors,
             descendants,
             pending_parent_restores,
-            tracked: Mutex::new(Vec::new()),
+            tracked: Mutex::new(HotForkAnchorPriorityTracker::new(max_templates)),
+            last_fork_parent_anchor: Mutex::new(None),
+            last_promoted_anchor: Mutex::new(None),
             post_boot_attempted: Mutex::new(false),
             post_boot_readiness: request.post_boot_readiness.clone(),
             max_templates,
@@ -303,6 +503,45 @@ impl CampaignRunHotForkPoolOwner {
 
     pub(super) fn anchors(&self) -> SharedHotForkAnchorCatalog {
         Arc::clone(&self.anchors)
+    }
+
+    pub(in crate::qemu_campaign_lifecycle::campaign_run) fn clear_attempt_anchor_context(&self) {
+        if let Ok(mut guard) = self.last_fork_parent_anchor.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.last_promoted_anchor.lock() {
+            *guard = None;
+        }
+    }
+
+    pub(super) fn record_fork_parent_anchor(&self, key: &QemuHotForkSourceWorldKey) {
+        if let Ok(mut guard) = self.last_fork_parent_anchor.lock() {
+            *guard = Some(anchor_cache_id(key));
+        }
+    }
+
+    pub(in crate::qemu_campaign_lifecycle::campaign_run) fn take_last_fork_parent_anchor(
+        &self,
+    ) -> Option<String> {
+        self.last_fork_parent_anchor
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    }
+
+    pub(super) fn record_promoted_anchor(&self, anchor_id: String) {
+        if let Ok(mut guard) = self.last_promoted_anchor.lock() {
+            *guard = Some(anchor_id);
+        }
+    }
+
+    pub(in crate::qemu_campaign_lifecycle::campaign_run) fn take_last_promoted_anchor(
+        &self,
+    ) -> Option<String> {
+        self.last_promoted_anchor
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
     }
 
     pub(super) fn has_anchor(
@@ -316,15 +555,17 @@ impl CampaignRunHotForkPoolOwner {
             .is_ok_and(|guard| guard.get(lineage, scenario, configuration).is_some())
     }
 
-    /// Reports whether the pool has free capacity or at least one idle non-pinned leaf.
+    /// Reports whether the pool has free capacity (including the `+1`
+    /// provisional staging slot) or at least one idle non-pinned leaf.
     pub(super) fn has_admission_headroom(&self) -> bool {
-        if self.pool.retained_world_count() < self.max_templates {
+        if self.pool.retained_world_count() < self.max_templates.saturating_add(1) {
             return true;
         }
         let Ok(tracked) = self.tracked.lock() else {
             return false;
         };
         tracked
+            .entries()
             .iter()
             .any(|entry| !entry.pinned && self.pool.is_source_available(&entry.key))
     }
@@ -340,31 +581,75 @@ impl CampaignRunHotForkPoolOwner {
         }
     }
 
-    /// Evicts the oldest unleased, non-pinned leaf when the pool is at capacity.
+    /// Evicts lowest-priority unleased, non-pinned entries (preserving the
+    /// protected `max_templates / 2` high-urgency cliff tier whenever possible)
+    /// until fewer than `target_capacity` worlds remain.
+    fn ensure_admission_headroom(&self, target_capacity: usize) -> bool {
+        while self.pool.retained_world_count() >= target_capacity {
+            let victim = self.tracked.lock().ok().and_then(|tracked| {
+                let index =
+                    tracked.select_eviction_victim(|key| self.pool.is_source_available(key))?;
+                Some(tracked.entries()[index].key.clone())
+            });
+            let Some(victim_key) = victim else {
+                return false;
+            };
+            let demoted = self
+                .pool
+                .demote_exact_source(&victim_key, HotCheckpointDemotionReason::CapacityPressure)
+                .is_ok();
+            self.drain_pending_parent_restores();
+            if demoted && let Ok(mut tracked) = self.tracked.lock() {
+                let _ = tracked.remove_by_key(&victim_key);
+            } else {
+                return false;
+            }
+        }
+        self.pool.retained_world_count() < target_capacity
+    }
+
+    /// Applies the formal-oracle [`crucible_campaign::HotForkAnchorScore`] to
+    /// any retained template matching `configuration_id` and trims the pool
+    /// back within `max_templates` using priority eviction + the protected
+    /// `max_templates / 2` high-urgency cliff tier.
     ///
-    /// Returns `true` when space is available after eviction.
-    fn ensure_admission_headroom(&self) -> bool {
-        if self.pool.retained_world_count() < self.max_templates {
-            return true;
+    /// Returns the evicted anchor cache IDs so the campaign driver can issue
+    /// `drop_checkpoint` on attached `v2` formal oracles.
+    pub(in crate::qemu_campaign_lifecycle::campaign_run) fn apply_anchor_score_and_trim(
+        &self,
+        configuration_id: ContentHash,
+        score: crucible_campaign::HotForkAnchorScore,
+    ) -> Vec<String> {
+        if let Ok(mut tracked) = self.tracked.lock() {
+            let _ = tracked.update_score(configuration_id, score);
         }
-        let victim = self.tracked.lock().ok().and_then(|tracked| {
-            tracked
-                .iter()
-                .find(|entry| !entry.pinned && self.pool.is_source_available(&entry.key))
-                .map(|entry| entry.key.clone())
-        });
-        let Some(victim_key) = victim else {
-            return false;
-        };
-        let demoted = self
-            .pool
-            .demote_exact_source(&victim_key, HotCheckpointDemotionReason::CapacityPressure)
-            .is_ok();
-        self.drain_pending_parent_restores();
-        if demoted && let Ok(mut tracked) = self.tracked.lock() {
-            tracked.retain(|entry| entry.key != victim_key);
+
+        let mut evicted_anchor_ids = Vec::new();
+        while self.pool.retained_world_count() > self.max_templates {
+            let victim = self.tracked.lock().ok().and_then(|tracked| {
+                let index =
+                    tracked.select_eviction_victim(|key| self.pool.is_source_available(key))?;
+                let entry = &tracked.entries()[index];
+                Some((entry.key.clone(), entry.anchor_id.clone()))
+            });
+            let Some((victim_key, victim_anchor_id)) = victim else {
+                break;
+            };
+            let demoted = self
+                .pool
+                .demote_exact_source(&victim_key, HotCheckpointDemotionReason::CapacityPressure)
+                .is_ok();
+            self.drain_pending_parent_restores();
+            if !demoted {
+                break;
+            }
+            if let Ok(mut tracked) = self.tracked.lock() {
+                let _ = tracked.remove_by_key(&victim_key);
+            }
+            evicted_anchor_ids.push(victim_anchor_id);
         }
-        self.pool.retained_world_count() < self.max_templates
+
+        evicted_anchor_ids
     }
 
     pub(super) fn admit_source(
@@ -373,6 +658,7 @@ impl CampaignRunHotForkPoolOwner {
         source: ProductionVmHotForkSourceWorld,
         fallback_artifact: ConfigurationArtifactId,
         pinned: bool,
+        provisional: bool,
         descendant_retirer: Option<Box<dyn DescendantSourceRetirer>>,
     ) -> bool {
         if self.has_anchor(
@@ -383,7 +669,12 @@ impl CampaignRunHotForkPoolOwner {
             retire_unadmitted_source(source, descendant_retirer);
             return false;
         }
-        if !self.ensure_admission_headroom() {
+        let target_capacity = if provisional {
+            self.max_templates.saturating_add(1)
+        } else {
+            self.max_templates
+        };
+        if !self.ensure_admission_headroom(target_capacity) {
             retire_unadmitted_source(source, descendant_retirer);
             return false;
         }
@@ -417,15 +708,23 @@ impl CampaignRunHotForkPoolOwner {
 
         match admitted {
             Ok(_commit) => {
+                let anchor_id = anchor_cache_id(&key);
+                let configuration_id = key.configuration();
                 if let Ok(mut catalog) = self.anchors.lock() {
                     catalog.register(anchor);
                 }
                 if let Ok(mut tracked) = self.tracked.lock() {
-                    tracked.push(TrackedHotForkAnchor {
+                    tracked.push(
                         key,
+                        anchor_id.clone(),
+                        configuration_id,
                         pinned,
                         is_descendant,
-                    });
+                        provisional,
+                    );
+                }
+                if provisional {
+                    self.record_promoted_anchor(anchor_id);
                 }
                 true
             }
@@ -467,7 +766,7 @@ impl CampaignRunHotForkPoolOwner {
     pub(super) fn should_pin_first_anchor(&self) -> bool {
         self.tracked
             .lock()
-            .is_ok_and(|tracked| !tracked.iter().any(|entry| entry.pinned))
+            .is_ok_and(|tracked| !tracked.has_pinned())
     }
 
     /// Claims the one-shot post-boot template capture slot.
@@ -489,19 +788,7 @@ impl CampaignRunHotForkPoolOwner {
         let descendants_lifo = self
             .tracked
             .lock()
-            .map(|mut tracked| {
-                let mut descendants = Vec::new();
-                tracked.retain(|entry| {
-                    if entry.is_descendant {
-                        descendants.push(entry.key.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                descendants.reverse();
-                descendants
-            })
+            .map(|mut tracked| tracked.take_descendants_lifo())
             .unwrap_or_default();
 
         for key in descendants_lifo {

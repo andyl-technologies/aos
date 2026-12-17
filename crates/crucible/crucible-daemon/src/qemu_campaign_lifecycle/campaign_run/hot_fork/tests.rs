@@ -1252,16 +1252,18 @@ fn campaign_hot_fork_limits_and_fallback_authenticator_enforce_bounds_and_identi
         compute_campaign_hot_fork_limits(&small_scenario, resources, default_policy)
             .expect("small limits");
     assert_eq!(small_max, DEFAULT_SEARCH_HOT_FORK_MAX_TEMPLATES);
+    // Underlying pool limits reserve +1 provisional staging slot for formal-oracle scoring
+    // before `apply_anchor_score_and_trim` restores the steady-state `small_max` bound.
     assert_eq!(
         small_limits.maximum_templates(),
-        DEFAULT_SEARCH_HOT_FORK_MAX_TEMPLATES
+        DEFAULT_SEARCH_HOT_FORK_MAX_TEMPLATES + 1
     );
 
     let (large_max, large_limits) =
         compute_campaign_hot_fork_limits(&large_scenario, resources, default_policy)
             .expect("large limits");
     assert_eq!(large_max, 4);
-    assert_eq!(large_limits.maximum_templates(), 4);
+    assert_eq!(large_limits.maximum_templates(), 5);
 
     // Authenticate thin fallback artifact against the campaign repository.
     let repository = Arc::new(CampaignRepository::new(
@@ -1459,7 +1461,8 @@ fn hot_fork_pool_policy_scales_by_ram_budget_supports_explicit_cap_and_validates
         compute_campaign_hot_fork_limits(&large_scenario, resources, expanded)
             .expect("expanded limits");
     assert_eq!(expanded_max, 12);
-    assert_eq!(expanded_limits.maximum_templates(), 12);
+    // +1 provisional staging slot for pre-scoring promotion before trim.
+    assert_eq!(expanded_limits.maximum_templates(), 13);
 
     // Explicit template override bypasses RAM-budget derivation.
     let explicit = HotForkPoolPolicy::default().with_explicit_max_templates(6);
@@ -1843,4 +1846,114 @@ fn post_boot_readiness_evaluator_covers_guest_marker_console_network_horizon_and
     // Quantum 3: virtual time reaches 500 -> AllOf is now satisfied!
     evaluator.observe_quantum(VirtualTime { ticks: 500 }, &[]);
     assert!(evaluator.is_satisfied());
+}
+
+#[test]
+fn hot_fork_pool_provisional_slot_priority_eviction_and_protected_cliff_tier() {
+    use super::pool::HotForkAnchorPriorityTracker;
+
+    let score = |recommended_anchor: bool, priority: u32| crucible_campaign::HotForkAnchorScore {
+        priority,
+        fork_interest_priority: priority / 1_000,
+        recommended_anchor,
+        min_margin: Some(10),
+        margin_urgency_micros: u64::from(priority),
+        is_novel_abstract_state: false,
+    };
+
+    // Pool capacity = 4 -> provisional staging cap = 5, protected cliff tier cap = 2.
+    let mut tracker = HotForkAnchorPriorityTracker::<u64>::new(4);
+    assert_eq!(tracker.max_templates(), 4);
+    assert_eq!(tracker.provisional_capacity(), 5);
+    assert_eq!(tracker.cliff_tier_cap(), 2);
+
+    let cfg = |n: u8| ContentHash::from_bytes(&[n; 32]);
+
+    // 1. Fill pool to capacity (4): 1 pinned root, 2 recommended cliff anchors, 1 routine anchor.
+    tracker.push(1, String::from("root"), cfg(1), true, false, false);
+    tracker.push(10, String::from("cliff-high"), cfg(10), false, true, true);
+    tracker.update_score(cfg(10), score(true, 950_000));
+    tracker.push(11, String::from("cliff-mid"), cfg(11), false, true, true);
+    tracker.update_score(cfg(11), score(true, 800_000));
+    tracker.push(20, String::from("routine-old"), cfg(20), false, true, true);
+    tracker.update_score(cfg(20), score(false, 200));
+    assert_eq!(tracker.len(), 4);
+
+    // 2. Provisional admission uses the `+1` staging slot (5/5) without evicting
+    // before formal-oracle scoring completes.
+    tracker.push(
+        30,
+        String::from("incoming-cliff"),
+        cfg(30),
+        false,
+        true,
+        true,
+    );
+    assert_eq!(tracker.len(), 5);
+
+    // Score incoming as a routine low-priority template (priority 100 < routine-old 200),
+    // then trim back to <= max_templates (4). Minimum (false, 100, seq=4) is evicted,
+    // leaving both protected cliff anchors (10, 11) and pinned root (1) intact!
+    assert!(tracker.update_score(cfg(30), score(false, 100)));
+    let victim_idx = tracker
+        .select_eviction_victim(|_| true)
+        .expect("victim must exist");
+    let victim = tracker.entries()[victim_idx].key;
+    assert_eq!(
+        victim, 30,
+        "lowest priority non-recommended entry is evicted"
+    );
+    tracker.remove_by_key(&victim);
+    assert_eq!(tracker.len(), 4);
+
+    // 3. Admit a new routine anchor with higher priority than routine-old (20) ->
+    // routine-old (false, 200, seq=3) is evicted instead of earlier cliff-high (seq=1)!
+    tracker.push(
+        31,
+        String::from("routine-higher"),
+        cfg(31),
+        false,
+        true,
+        true,
+    );
+    assert!(tracker.update_score(cfg(31), score(false, 500)));
+    let victim_idx = tracker
+        .select_eviction_victim(|_| true)
+        .expect("victim must exist");
+    let victim = tracker.entries()[victim_idx].key;
+    assert_eq!(
+        victim, 20,
+        "priority eviction must evict routine-old instead of older recommended cliff-high"
+    );
+    tracker.remove_by_key(&victim);
+
+    // 4. Admit a 3rd recommended cliff anchor (priority 700_000, below top-2 cap of 950k & 800k).
+    // Routine anchor (31) is still evicted first because (false, 500) < (true, 700_000).
+    tracker.push(12, String::from("cliff-third"), cfg(12), false, true, true);
+    assert!(tracker.update_score(cfg(12), score(true, 700_000)));
+    let victim_idx = tracker
+        .select_eviction_victim(|_| true)
+        .expect("victim must exist");
+    assert_eq!(tracker.entries()[victim_idx].key, 31);
+    tracker.remove_by_key(&31);
+
+    // 5. Pool now holds [pinned root(1), cliff-high(10, 950k), cliff-mid(11, 800k), cliff-third(12, 700k)].
+    // Admit a 4th super-high cliff anchor (13, 999k) -> top-2 protected tier is {13 (999k), 10 (950k)};
+    // non-protected cliff-third (12, 700k) is evicted while pinned root & protected cliff tier survive!
+    tracker.push(13, String::from("cliff-top"), cfg(13), false, true, true);
+    assert!(tracker.update_score(cfg(13), score(true, 999_000)));
+    let victim_idx = tracker
+        .select_eviction_victim(|_| true)
+        .expect("victim must exist");
+    assert_eq!(tracker.entries()[victim_idx].key, 12);
+    tracker.remove_by_key(&12);
+
+    let surviving: BTreeSet<u64> = tracker.entries().iter().map(|entry| entry.key).collect();
+    assert_eq!(surviving, BTreeSet::from([1, 10, 11, 13]));
+    assert!(tracker.len() <= tracker.max_templates());
+
+    // 6. HotCheckpointHotnessSignals carries both recommended_anchor and anchor_priority.
+    let signals = crate::HotCheckpointHotnessSignals::new().with_anchor_score(score(true, 950_000));
+    assert!(signals.recommended_anchor());
+    assert_eq!(signals.anchor_priority(), 950_000);
 }

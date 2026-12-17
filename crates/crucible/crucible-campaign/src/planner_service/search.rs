@@ -593,22 +593,66 @@ impl FormalGuidedSearchPlannerBasis {
     }
 }
 
+/// Frontier ordering discipline for [`FormalGuidedSearchPlanner`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FormalGuidedSearchOrder {
+    /// Preserves the base [`CanonicalSearchStrategy`] order first (depth for
+    /// BFS/DFS, seeded score for Priority) and uses formal guidance to rank
+    /// ties within that order.
+    #[default]
+    StrategyPrimary,
+    /// Guidance-primary `"best-first"` ordering: ranks candidates by descending
+    /// [`crate::RankedGuidedBranch::total_score_micros`] (including
+    /// `action_prior_micros`, invariant-margin urgency, semantic novelty,
+    /// adversarial seed bonus, and soft-dedup penalty) before falling back to
+    /// `anchor_score`, strategy order, and canonical path tie-breaking.
+    BestFirst,
+}
+
+impl FormalGuidedSearchOrder {
+    /// Returns the canonical wire label for this search order.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StrategyPrimary => "strategy-primary",
+            Self::BestFirst => "best-first",
+        }
+    }
+
+    /// Parses a search-order wire label (`"strategy-primary"` or `"best-first"`).
+    #[must_use]
+    pub fn parse_name(name: &str) -> Option<Self> {
+        match name {
+            "strategy-primary" | "strategy_primary" => Some(Self::StrategyPrimary),
+            "best-first" | "best_first" => Some(Self::BestFirst),
+            _ => None,
+        }
+    }
+}
+
 /// Deterministic BFS/DFS/priority graph-search planner augmented with
-/// formal-oracle margin urgency, fork interest, semantic novelty, and
+/// formal-oracle margin urgency, fork interest, semantic novelty,
+/// action-conditioned choice priors, compiled adversarial seed matchers, and
 /// soft/hard abstract-state deduplication.
 ///
-/// Candidates are ordered first by the configured [`CanonicalSearchStrategy`]
-/// order (depth for BFS/DFS, seeded depth-and-path score for Priority), then
-/// by descending [`GuidedBranchRanker`] priority (`total_score_micros`,
-/// `anchor_score`), and finally by canonical [`crate::BranchPathId`]. Under
-/// [`crate::AbstractDedupMode::Hard`], pruned candidates are skipped from
-/// frontier selection.
+/// Under [`FormalGuidedSearchOrder::StrategyPrimary`] (the default), candidates
+/// are ordered first by the configured [`CanonicalSearchStrategy`] order (depth
+/// for BFS/DFS, seeded depth-and-path score for Priority), then by descending
+/// [`GuidedBranchRanker`] priority (`total_score_micros`, `anchor_score`), and
+/// finally by canonical [`crate::BranchPathId`]. Under
+/// [`FormalGuidedSearchOrder::BestFirst`], candidates are ordered first by
+/// descending `total_score_micros` and `anchor_score`, then strategy order and
+/// canonical path. Under [`crate::AbstractDedupMode::Hard`], pruned candidates
+/// are skipped from frontier selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormalGuidedSearchPlanner {
     strategy: CanonicalSearchStrategy,
+    order: FormalGuidedSearchOrder,
     ranker: GuidedBranchRanker,
     coverage: SemanticCoverageTracker,
     guidance_by_branch_point: BTreeMap<BranchPointId, BranchPointGuidance>,
+    scored_choices_by_branch_point: BTreeMap<BranchPointId, Vec<crate::SuggestedChoice>>,
+    seed_choice_chains: Vec<crate::SeedChoiceChain>,
     adversarial_seeds: Vec<AdversarialSeed>,
 }
 
@@ -618,11 +662,33 @@ impl FormalGuidedSearchPlanner {
     pub fn new(strategy: CanonicalSearchStrategy, config: GuidedRankingConfig) -> Self {
         Self {
             strategy,
+            order: FormalGuidedSearchOrder::StrategyPrimary,
             ranker: GuidedBranchRanker::new(config),
             coverage: SemanticCoverageTracker::new(),
             guidance_by_branch_point: BTreeMap::new(),
+            scored_choices_by_branch_point: BTreeMap::new(),
+            seed_choice_chains: Vec::new(),
             adversarial_seeds: Vec::new(),
         }
+    }
+
+    /// Selects the frontier ordering discipline (`StrategyPrimary` or `BestFirst`).
+    #[must_use]
+    pub const fn with_search_order(mut self, order: FormalGuidedSearchOrder) -> Self {
+        self.order = order;
+        self
+    }
+
+    /// Switches this planner into guidance-primary `"best-first"` ordering.
+    #[must_use]
+    pub const fn with_best_first(self) -> Self {
+        self.with_search_order(FormalGuidedSearchOrder::BestFirst)
+    }
+
+    /// Returns the active [`FormalGuidedSearchOrder`].
+    #[must_use]
+    pub const fn search_order(&self) -> FormalGuidedSearchOrder {
+        self.order
     }
 
     /// Attaches oracle-exported adversarial seeds to this planner.
@@ -630,6 +696,30 @@ impl FormalGuidedSearchPlanner {
     pub fn with_adversarial_seeds(mut self, seeds: Vec<AdversarialSeed>) -> Self {
         self.adversarial_seeds = seeds;
         self
+    }
+
+    /// Attaches compiled [`crate::SeedChoiceChain`] matchers to populate
+    /// [`GuidedBranchCandidate::explicit_seed_id`] automatically.
+    #[must_use]
+    pub fn with_seed_choice_chains(mut self, chains: Vec<crate::SeedChoiceChain>) -> Self {
+        self.seed_choice_chains = chains;
+        self
+    }
+
+    /// Replaces the planner's compiled [`crate::SeedChoiceChain`] matchers.
+    pub fn set_seed_choice_chains(&mut self, chains: Vec<crate::SeedChoiceChain>) {
+        self.seed_choice_chains = chains;
+    }
+
+    /// Associates action-conditioned [`crate::SuggestedChoice`] scores (for example
+    /// from `crucible.formal-oracle.v2` `score_choices`) with `branch_point`.
+    pub fn register_scored_choices(
+        &mut self,
+        branch_point: BranchPointId,
+        choices: Vec<crate::SuggestedChoice>,
+    ) {
+        self.scored_choices_by_branch_point
+            .insert(branch_point, choices);
     }
 
     /// Builds the formal-guided search engine descriptor.
@@ -747,10 +837,27 @@ impl FormalGuidedSearchPlanner {
         let config_id = ConfigurationId::from_hash(CampaignHash::from_bytes(
             candidate.path.content_id().digest(),
         ));
+        let explicit_seed_id = crate::SeedChoiceChain::match_first_seed_id(
+            &self.seed_choice_chains,
+            Some(candidate.depth),
+            &candidate.value,
+            &label,
+        );
+        let scored_prior = self
+            .scored_choices_by_branch_point
+            .get(&candidate.position.branch_point())
+            .map_or(0, |scores| {
+                crate::match_suggested_choice_prior(scores, &candidate.value, &label)
+            });
         if let Some(branch_point_guidance) = self
             .guidance_by_branch_point
             .get(&candidate.position.branch_point())
         {
+            let suggested_prior = crate::match_suggested_choice_prior(
+                &branch_point_guidance.guidance.suggested_choices,
+                &candidate.value,
+                &label,
+            );
             return GuidedBranchCandidate {
                 configuration_id: config_id,
                 branch_label: label,
@@ -758,7 +865,8 @@ impl FormalGuidedSearchPlanner {
                 guidance: Some(branch_point_guidance.guidance.clone()),
                 prior_abstract_visits: branch_point_guidance.prior_abstract_visits,
                 is_novel_semantic_transition: branch_point_guidance.is_novel_semantic_transition,
-                explicit_seed_id: None,
+                action_prior_micros: scored_prior.max(suggested_prior),
+                explicit_seed_id,
             };
         }
         GuidedBranchCandidate {
@@ -768,7 +876,8 @@ impl FormalGuidedSearchPlanner {
             guidance: None,
             prior_abstract_visits: 0,
             is_novel_semantic_transition: false,
-            explicit_seed_id: None,
+            action_prior_micros: scored_prior,
+            explicit_seed_id,
         }
     }
 }
@@ -863,17 +972,26 @@ impl PurePlannerEngine for FormalGuidedSearchPlanner {
             };
             let better = match best_pair {
                 None => true,
-                Some((cur_ranked, cur_carried)) => self
-                    .strategy
-                    .compare_order(carried, cur_carried)
-                    .then_with(|| {
-                        cur_ranked
-                            .total_score_micros
-                            .cmp(&ranked.total_score_micros)
-                    })
-                    .then_with(|| cur_ranked.anchor_score.cmp(&ranked.anchor_score))
-                    .then_with(|| carried.path.cmp(&cur_carried.path))
-                    .is_lt(),
+                Some((cur_ranked, cur_carried)) => match self.order {
+                    FormalGuidedSearchOrder::StrategyPrimary => self
+                        .strategy
+                        .compare_order(carried, cur_carried)
+                        .then_with(|| {
+                            cur_ranked
+                                .total_score_micros
+                                .cmp(&ranked.total_score_micros)
+                        })
+                        .then_with(|| cur_ranked.anchor_score.cmp(&ranked.anchor_score))
+                        .then_with(|| carried.path.cmp(&cur_carried.path))
+                        .is_lt(),
+                    FormalGuidedSearchOrder::BestFirst => cur_ranked
+                        .total_score_micros
+                        .cmp(&ranked.total_score_micros)
+                        .then_with(|| cur_ranked.anchor_score.cmp(&ranked.anchor_score))
+                        .then_with(|| self.strategy.compare_order(carried, cur_carried))
+                        .then_with(|| carried.path.cmp(&cur_carried.path))
+                        .is_lt(),
+                },
             };
             if better {
                 best_pair = Some((ranked, carried));
@@ -956,6 +1074,14 @@ impl PurePlannerEngine for FormalGuidedSearchPlanner {
             terms.insert(
                 "formal-dedup-penalty-micros".to_owned(),
                 i64::try_from(winner.dedup_penalty_micros).map_err(|_| {
+                    CampaignCodecError::LimitExceeded {
+                        limit: "formal-guided-search-planner-evidence",
+                    }
+                })?,
+            );
+            terms.insert(
+                "formal-action-prior-micros".to_owned(),
+                i64::try_from(winner.action_prior_bonus_micros).map_err(|_| {
                     CampaignCodecError::LimitExceeded {
                         limit: "formal-guided-search-planner-evidence",
                     }
@@ -1461,5 +1587,161 @@ mod tests {
             root(7),
         )
         .expect("planning view")
+    }
+
+    #[test]
+    fn formal_guided_search_best_first_ranks_high_prior_deep_branch_ahead_of_shallow_idle() {
+        let basis = FormalGuidedSearchPlanner::basis(CanonicalSearchStrategy::BreadthFirst)
+            .expect("guided bfs basis");
+        let policy = search_policy();
+        let view = search_view();
+        let domain = ChoiceDomain::Boolean(BooleanDomain::new(1).expect("boolean domain"));
+        let domain_id = domain.id().expect("domain id");
+
+        let mut branches = vec![
+            search_branch_request(b"shallow-idle", domain_id),
+            search_branch_request(b"deep-cliff", domain_id),
+        ];
+        branches.sort_by_key(|branch| {
+            PlanningScanPosition::new(branch.branch_point(), branch.id().expect("branch id"))
+        });
+        let shallow_branch = branches[0].clone();
+        let deep_branch = branches[1].clone();
+        let shallow_pos = PlanningScanPosition::new(
+            shallow_branch.branch_point(),
+            shallow_branch.id().expect("shallow id"),
+        );
+        let deep_pos = PlanningScanPosition::new(
+            deep_branch.branch_point(),
+            deep_branch.id().expect("deep id"),
+        );
+
+        let shallow_guidance = BranchPointGuidance {
+            guidance: OracleGuidance {
+                abstract_state_key: String::from("state=idle"),
+                transition_kind: String::from("idle"),
+                margins: BTreeMap::from([(String::from("bdp_headroom"), 4_000)]),
+                fork_interest: crate::ForkInterest {
+                    priority: 50,
+                    tags: Vec::new(),
+                    recommended_anchor: false,
+                },
+                causally_relevant_seqs: Vec::new(),
+                suggested_choices: Vec::new(),
+            },
+            prior_abstract_visits: 0,
+            is_novel_semantic_transition: false,
+        };
+        let deep_guidance = BranchPointGuidance {
+            guidance: OracleGuidance {
+                abstract_state_key: String::from("state=cliff"),
+                transition_kind: String::from("handoff"),
+                margins: BTreeMap::from([(String::from("bdp_headroom"), 5)]),
+                fork_interest: crate::ForkInterest {
+                    priority: 950,
+                    tags: vec![String::from("near_bdp_cliff")],
+                    recommended_anchor: true,
+                },
+                causally_relevant_seqs: vec![1, 2],
+                suggested_choices: vec![crate::SuggestedChoice {
+                    decision_kind: String::from("fault_injection"),
+                    binding_or_node: String::new(),
+                    candidate_value: String::from("false"),
+                    prior_micros: 800_000,
+                    reason: String::from("near_cliff"),
+                }],
+            },
+            prior_abstract_visits: 0,
+            is_novel_semantic_transition: true,
+        };
+
+        let run_two_pages = |planner: &mut FormalGuidedSearchPlanner| {
+            let (page1, _) = search_page_request(
+                basis.engine(),
+                basis.artifact(),
+                basis.initial_state(),
+                &policy,
+                view,
+                None,
+                false,
+                &shallow_branch,
+                &domain,
+                1,
+            );
+            let out1 = planner.plan(&page1).expect("page 1");
+            let PlannerProposalDisposition::ContinueScan { cursor } = out1.proposal().disposition()
+            else {
+                panic!("expected ContinueScan on page 1");
+            };
+            let (page2, _) = search_page_request(
+                basis.engine(),
+                basis.artifact(),
+                out1.proposal().next_state(),
+                &policy,
+                view,
+                cursor.after(),
+                true,
+                &deep_branch,
+                &domain,
+                3,
+            );
+            planner.plan(&page2).expect("page 2")
+        };
+
+        // 1. Default `StrategyPrimary` preserves BFS depth ordering (shallow depth 1 wins).
+        let mut strategy_primary = FormalGuidedSearchPlanner::new(
+            CanonicalSearchStrategy::BreadthFirst,
+            GuidedRankingConfig::default(),
+        );
+        assert_eq!(
+            strategy_primary.search_order(),
+            FormalGuidedSearchOrder::StrategyPrimary
+        );
+        strategy_primary.register_branch_point_guidance(
+            shallow_branch.branch_point(),
+            shallow_guidance.clone(),
+        );
+        strategy_primary
+            .register_branch_point_guidance(deep_branch.branch_point(), deep_guidance.clone());
+        let primary_out = run_two_pages(&mut strategy_primary);
+        let PlannerProposalDisposition::Issue { selected, .. } =
+            primary_out.proposal().disposition()
+        else {
+            panic!("expected Issue");
+        };
+        assert_eq!(*selected, shallow_pos);
+
+        // 2. Guidance-primary `"best-first"` ranks the high-urgency, high-action-prior
+        // deeper branch ahead of the shallow idle branch.
+        let mut best_first = FormalGuidedSearchPlanner::new(
+            CanonicalSearchStrategy::BreadthFirst,
+            GuidedRankingConfig::default(),
+        )
+        .with_best_first();
+        assert_eq!(
+            best_first.search_order(),
+            FormalGuidedSearchOrder::BestFirst
+        );
+        assert_eq!(best_first.search_order().as_str(), "best-first");
+        assert_eq!(
+            FormalGuidedSearchOrder::parse_name("best-first"),
+            Some(FormalGuidedSearchOrder::BestFirst)
+        );
+        best_first.register_branch_point_guidance(shallow_branch.branch_point(), shallow_guidance);
+        best_first.register_branch_point_guidance(deep_branch.branch_point(), deep_guidance);
+        let best_out = run_two_pages(&mut best_first);
+        let PlannerProposalDisposition::Issue { selected, .. } = best_out.proposal().disposition()
+        else {
+            panic!("expected Issue");
+        };
+        assert_eq!(*selected, deep_pos);
+        assert_eq!(
+            best_out
+                .proposal()
+                .explanation()
+                .terms_micros()
+                .get("formal-action-prior-micros"),
+            Some(&800_000)
+        );
     }
 }

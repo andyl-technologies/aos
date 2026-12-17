@@ -139,6 +139,23 @@ impl AbstractDedupArg {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum GuidanceOrderArg {
+    /// Preserve the base search strategy order first and use guidance to rank ties.
+    #[default]
+    #[value(name = "strategy-primary", alias = "strategy_primary")]
+    StrategyPrimary,
+    /// Rank frontier candidates by descending formal-guidance score first.
+    #[value(name = "best-first", alias = "best_first")]
+    BestFirst,
+}
+
+impl GuidanceOrderArg {
+    pub(crate) const fn is_best_first(self) -> bool {
+        matches!(self, Self::BestFirst)
+    }
+}
+
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FormalOracleArgs {
     /// Built-in Lean formal model name to attach (repeatable).
@@ -185,6 +202,14 @@ pub(crate) struct FormalOracleArgs {
         default_value_t = AbstractDedupArg::Soft
     )]
     pub(crate) abstract_dedup: AbstractDedupArg,
+    /// Frontier ordering for formal-guided graph search. Default: strategy-primary.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "strategy-primary|best-first",
+        default_value_t = GuidanceOrderArg::StrategyPrimary
+    )]
+    pub(crate) guidance_order: GuidanceOrderArg,
     /// Formal validation resolution level. Default: event.
     #[arg(
         long,
@@ -424,8 +449,12 @@ impl FormalOracleArgs {
             trace_config,
             mode,
             dedup_mode,
+            guided_best_first: self.guidance_order.is_best_first(),
             clients,
             capabilities,
+            trace_cache: Mutex::new(
+                crucible_daemon::qemu_campaign_lifecycle::AnchorFormalTraceCache::new(),
+            ),
         })
     }
 
@@ -482,8 +511,10 @@ pub(crate) struct ResolvedFormalOracles {
     trace_config: crucible_engine::TraceConfig,
     mode: crucible_session::FormalOracleMode,
     dedup_mode: crucible_engine::AbstractDedupMode,
+    guided_best_first: bool,
     clients: Vec<Arc<Mutex<crucible_session::FormalOracleClient>>>,
     capabilities: Vec<crucible_engine::OracleHelloCapabilities>,
+    trace_cache: Mutex<crucible_daemon::qemu_campaign_lifecycle::AnchorFormalTraceCache>,
 }
 
 impl ResolvedFormalOracles {
@@ -504,6 +535,12 @@ impl ResolvedFormalOracles {
     #[must_use]
     pub(crate) const fn dedup_mode(&self) -> crucible_engine::AbstractDedupMode {
         self.dedup_mode
+    }
+
+    /// Reports whether guidance-primary `"best-first"` ordering was requested.
+    #[must_use]
+    pub(crate) const fn guided_best_first(&self) -> bool {
+        self.guided_best_first
     }
 
     /// Returns the negotiated `hello` capability advertisements for all spawned oracles.
@@ -715,81 +752,108 @@ impl ResolvedFormalOracles {
         ),
         CliError,
     > {
+        self.evaluate_attempt_with_anchor(sink, quantum_index, None, None)
+    }
+
+    /// Evaluates one completed attempt's drained delta trace events through
+    /// [`crucible_daemon::qemu_campaign_lifecycle::AnchorFormalTraceCache`],
+    /// preserving full hot-fork ancestor prefixes across both `v2` checkpointed
+    /// oracles and `v1` ancestor-rope fallback oracles.
+    pub(crate) fn evaluate_attempt_with_anchor(
+        &self,
+        sink: &crucible_session::SessionFormalTraceSink,
+        quantum_index: u64,
+        parent_anchor_id: Option<&str>,
+        child_anchor_id: Option<&str>,
+    ) -> Result<
+        (
+            usize,
+            Option<crucible_campaign::OracleGuidance>,
+            Vec<crucible_session::FormalOracleViolation>,
+        ),
+        CliError,
+    > {
         let drained = sink.drain();
-        let evaluated_events = drained.len();
         if self.clients.is_empty() {
-            return Ok((evaluated_events, None, Vec::new()));
+            return Ok((drained.len(), None, Vec::new()));
         }
 
-        let mut latest_guidance = None;
-        let mut violations = Vec::new();
+        let mut guards: Vec<std::sync::MutexGuard<'_, crucible_session::FormalOracleClient>> =
+            Vec::with_capacity(self.clients.len());
+        for client in &self.clients {
+            guards.push(client.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+        let mut backends: Vec<&mut crucible_session::FormalOracleClient> =
+            guards.iter_mut().map(|guard| &mut **guard).collect();
+
+        let mut cache = self
+            .trace_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let outcome = cache
+            .evaluate_attempt(
+                &mut backends,
+                parent_anchor_id,
+                child_anchor_id,
+                &drained,
+                quantum_index,
+            )
+            .map_err(|error| {
+                backend_error(format!("formal oracle cached evaluation failed: {error}"))
+            })?;
+
+        Ok((
+            outcome.evaluated_events,
+            outcome.guidance,
+            outcome.violations,
+        ))
+    }
+
+    /// Releases an evicted hot-fork anchor from
+    /// [`crucible_daemon::qemu_campaign_lifecycle::AnchorFormalTraceCache`] and
+    /// issues `drop_checkpoint` on every `v2` oracle holding that snapshot.
+    pub(crate) fn drop_anchor_checkpoint(&self, anchor_id: &str) {
+        if self.clients.is_empty() {
+            return;
+        }
+        let mut guards: Vec<std::sync::MutexGuard<'_, crucible_session::FormalOracleClient>> =
+            Vec::with_capacity(self.clients.len());
+        for client in &self.clients {
+            guards.push(client.lock().unwrap_or_else(PoisonError::into_inner));
+        }
+        let mut backends: Vec<&mut crucible_session::FormalOracleClient> =
+            guards.iter_mut().map(|guard| &mut **guard).collect();
+        let mut cache = self
+            .trace_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.drop_anchor(anchor_id, &mut backends);
+    }
+
+    /// Queries every `v2` choice-scoring oracle (`supports_score_choices()`)
+    /// for deterministic action-conditioned priors over `choices`.
+    pub(crate) fn score_choices(
+        &self,
+        choices: &[crucible_campaign::ChoiceCandidate],
+    ) -> Result<Vec<crucible_campaign::SuggestedChoice>, CliError> {
+        if choices.is_empty() || self.clients.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut all_scores = Vec::new();
         for (client, caps) in self.clients.iter().zip(&self.capabilities) {
-            let subscribed = crucible_session::oracle_subscribed_mask(caps);
             let mut guard = client.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.reset(None).map_err(|error| {
+            if !guard.supports_score_choices() {
+                continue;
+            }
+            let scored = guard.score_choices(choices).map_err(|error| {
                 backend_error(format!(
-                    "formal oracle `{}` reset failed: {error}",
+                    "formal oracle `{}` score_choices failed: {error}",
                     caps.oracle_id
                 ))
             })?;
-
-            let filtered: Vec<crucible_engine::FormalTraceEvent> = if subscribed.is_empty() {
-                drained.clone()
-            } else {
-                drained
-                    .iter()
-                    .filter(|event| subscribed.contains(event.channel()))
-                    .cloned()
-                    .collect()
-            };
-
-            if filtered.is_empty() {
-                if caps.supports_guidance {
-                    match guard.query(Some("guidance")) {
-                        Ok(value) if !value.is_null() => {
-                            let parsed: crucible_campaign::OracleGuidance =
-                                serde_json::from_value(value).map_err(|error| {
-                                    backend_error(format!(
-                                        "formal oracle `{}` returned invalid guidance query payload: {error}",
-                                        caps.oracle_id
-                                    ))
-                                })?;
-                            latest_guidance = Some(parsed);
-                        }
-                        Ok(_) => {}
-                        Err(crucible_session::FormalOracleError::ProtocolMismatch { .. }) => {}
-                        Err(error) => {
-                            return Err(backend_error(format!(
-                                "formal oracle `{}` guidance query failed: {error}",
-                                caps.oracle_id
-                            )));
-                        }
-                    }
-                }
-                continue;
-            }
-
-            let verdict = guard
-                .step_batch(quantum_index, &filtered)
-                .map_err(|error| {
-                    backend_error(format!(
-                        "formal oracle `{}` evaluation failed: {error}",
-                        caps.oracle_id
-                    ))
-                })?;
-            match verdict {
-                crucible_session::OracleStepVerdict::Accepted { guidance, .. } => {
-                    if let Some(snapshot) = guidance {
-                        latest_guidance = Some(snapshot);
-                    }
-                }
-                crucible_session::OracleStepVerdict::Violation(violation) => {
-                    violations.push(violation);
-                }
-            }
+            all_scores.extend(scored);
         }
-
-        Ok((evaluated_events, latest_guidance, violations))
+        Ok(all_scores)
     }
 }
 
@@ -1881,6 +1945,198 @@ mod tests {
         assert_eq!(violations3.len(), 1);
         assert_eq!(violations3[0].invariant, "bdp_limit");
         assert_eq!(violations3[0].failed_guard, "frame_exceeded_bdp");
+        Ok(())
+    }
+
+    #[test]
+    fn resolved_formal_oracles_wires_anchor_trace_cache_v2_checkpoints_and_score_choices()
+    -> Result<(), Box<dyn Error>> {
+        use ::crucible_engine::FormalEventSink;
+        use std::os::unix::fs::PermissionsExt;
+
+        // Verify `--guidance-order best-first` CLI flag parsing.
+        let cli = Cli::try_parse_from([
+            "crucible",
+            "search",
+            "builtin:happy-path.scn",
+            "--guidance-order",
+            "best-first",
+        ])?;
+        let Commands::Search(search_args) = &cli.command else {
+            panic!("expected search subcommand");
+        };
+        assert_eq!(
+            search_args.formal_oracle.guidance_order,
+            GuidanceOrderArg::BestFirst
+        );
+
+        let Some(python_path) = which_program("python3") else {
+            return Ok(());
+        };
+        let temp = tempfile::TempDir::new()?;
+        let script = temp.path().join("mock-v2-checkpoint-oracle");
+        let body = format!(
+            concat!(
+                "#!{}\n",
+                "import json, sys\n",
+                "in_flight = 0\n",
+                "step_count = 0\n",
+                "checkpoints = {{}}\n",
+                "for raw in sys.stdin:\n",
+                "    raw = raw.strip()\n",
+                "    if not raw:\n",
+                "        continue\n",
+                "    req = json.loads(raw)\n",
+                "    op = req.get('op')\n",
+                "    if op == 'hello':\n",
+                "        print(json.dumps({{\n",
+                "            'ok': True,\n",
+                "            'protocol': 'crucible.formal-oracle.v2',\n",
+                "            'encoding': req.get('encoding', 'ndjson'),\n",
+                "            'oracle_id': 'test/mock-v2-oracle',\n",
+                "            'oracle_digest': 'blake3:mockv201',\n",
+                "            'model': 'mock-v2',\n",
+                "            'required_channels': [{{'channel': 'net_frames', 'min_payload_bytes': 0}}],\n",
+                "            'optional_channels': [],\n",
+                "            'supports_guidance': True,\n",
+                "            'supports_checkpoints': True,\n",
+                "            'supports_score_choices': True,\n",
+                "        }}), flush=True)\n",
+                "    elif op == 'reset':\n",
+                "        in_flight = 0\n",
+                "        step_count = 0\n",
+                "        print(json.dumps({{'ok': True, 'step_count': 0, 'state': {{}}}}), flush=True)\n",
+                "    elif op == 'checkpoint':\n",
+                "        cid = req['checkpoint_id']\n",
+                "        checkpoints[cid] = (in_flight, step_count)\n",
+                "        print(json.dumps({{'ok': True, 'checkpoint_id': cid, 'state_digest': f'd:{{in_flight}}', 'step_count': step_count}}), flush=True)\n",
+                "    elif op == 'restore':\n",
+                "        cid = req['checkpoint_id']\n",
+                "        if cid not in checkpoints:\n",
+                "            print(json.dumps({{'ok': False, 'error': 'unknown checkpoint'}}), flush=True)\n",
+                "        else:\n",
+                "            in_flight, step_count = checkpoints[cid]\n",
+                "            print(json.dumps({{'ok': True, 'checkpoint_id': cid, 'step_count': step_count, 'state': {{}}}}), flush=True)\n",
+                "    elif op == 'drop_checkpoint':\n",
+                "        cid = req['checkpoint_id']\n",
+                "        checkpoints.pop(cid, None)\n",
+                "        print(json.dumps({{'ok': True}}), flush=True)\n",
+                "    elif op == 'score_choices':\n",
+                "        scores = []\n",
+                "        for c in req.get('choices', []):\n",
+                "            prior = 920000 if c.get('candidate_value') == 'true' else 80000\n",
+                "            scores.append({{\n",
+                "                'decision_kind': c.get('decision_kind', ''),\n",
+                "                'binding_or_node': c.get('binding_or_node', ''),\n",
+                "                'candidate_value': c.get('candidate_value', ''),\n",
+                "                'prior_micros': prior,\n",
+                "                'reason': 'mock_v2_score',\n",
+                "            }})\n",
+                "        print(json.dumps({{'ok': True, 'scores': scores}}), flush=True)\n",
+                "    elif op == 'step_batch':\n",
+                "        violated = False\n",
+                "        applied = 0\n",
+                "        for idx, ev in enumerate(req.get('events', [])):\n",
+                "            step_count += 1\n",
+                "            in_flight += int(ev.get('bytes', 0))\n",
+                "            if in_flight > 500:\n",
+                "                print(json.dumps({{\n",
+                "                    'ok': False,\n",
+                "                    'applied': applied,\n",
+                "                    'state': {{'in_flight': in_flight}},\n",
+                "                    'results': [{{\n",
+                "                        'ok': False,\n",
+                "                        'index': idx,\n",
+                "                        'machine': 'mock-v2',\n",
+                "                        'invariant': 'bdp_inflight_ceiling',\n",
+                "                        'failed_guard': 'cumulative_bdp_exceeded',\n",
+                "                        'reason': f'in_flight {{in_flight}} > 500',\n",
+                "                        'causal_event_seqs': [step_count],\n",
+                "                    }}],\n",
+                "                }}), flush=True)\n",
+                "                violated = True\n",
+                "                break\n",
+                "            applied += 1\n",
+                "        if not violated:\n",
+                "            print(json.dumps({{\n",
+                "                'ok': True,\n",
+                "                'applied': applied,\n",
+                "                'state': {{'in_flight': in_flight}},\n",
+                "                'guidance': {{\n",
+                "                    'abstract_state_key': f'inflight={{in_flight}}',\n",
+                "                    'transition_kind': 'emit',\n",
+                "                    'margins': {{'bdp_headroom': 500 - in_flight}},\n",
+                "                    'fork_interest': {{'priority': 900, 'tags': ['near_bdp_cliff'], 'recommended_anchor': True}},\n",
+                "                    'causally_relevant_seqs': [step_count],\n",
+                "                }},\n",
+                "            }}), flush=True)\n",
+            ),
+            python_path.display()
+        );
+        std::fs::write(&script, body)?;
+        let mut perms = std::fs::metadata(&script)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms)?;
+
+        let args = FormalOracleArgs {
+            workload_oracle: vec![script],
+            guidance_order: GuidanceOrderArg::BestFirst,
+            ..FormalOracleArgs::default()
+        };
+        let resolved = args.spawn_and_resolve()?;
+        assert!(resolved.guided_best_first());
+        let sink = resolved.new_shared_sink();
+
+        let make_frame = |bytes: u32| crucible_engine::FormalTraceEvent::NetFrameObserved {
+            virtual_time_ticks: 100,
+            src_node: String::from("node-a"),
+            dst_node: String::from("node-b"),
+            link_id: String::from("link-0"),
+            priority: 0,
+            seq: 1,
+            bytes,
+            action: String::from("emit"),
+            payload_prefix_hex: String::new(),
+        };
+
+        // 1. Root anchor emits 400 bytes -> accepted and checkpointed as `anchor-root`.
+        sink.record(make_frame(400));
+        let (count1, g1, v1) =
+            resolved.evaluate_attempt_with_anchor(&sink, 1, None, Some("anchor-root"))?;
+        assert_eq!(count1, 1);
+        assert!(v1.is_empty());
+        assert_eq!(
+            g1.expect("root guidance").margins.get("bdp_headroom"),
+            Some(&100)
+        );
+
+        // 2. Hot-forked child emits only 200 delta bytes -> restoring `anchor-root`
+        // yields 400 + 200 = 600 > 500, catching the prefix-dependent violation!
+        sink.record(make_frame(200));
+        let (_, _, v2) =
+            resolved.evaluate_attempt_with_anchor(&sink, 2, Some("anchor-root"), None)?;
+        assert_eq!(v2.len(), 1);
+        assert_eq!(v2[0].invariant, "bdp_inflight_ceiling");
+
+        // 3. v2 `score_choices` RPC returns action-conditioned priors.
+        let scored = resolved.score_choices(&[
+            crucible_campaign::ChoiceCandidate {
+                decision_kind: String::from("fault_injection"),
+                binding_or_node: String::from("link-0"),
+                candidate_value: String::from("false"),
+            },
+            crucible_campaign::ChoiceCandidate {
+                decision_kind: String::from("fault_injection"),
+                binding_or_node: String::from("link-0"),
+                candidate_value: String::from("true"),
+            },
+        ])?;
+        assert_eq!(scored.len(), 2);
+        assert_eq!(scored[0].prior_micros, 80_000);
+        assert_eq!(scored[1].prior_micros, 920_000);
+
+        // 4. Evicting `anchor-root` invokes `drop_checkpoint` cleanly.
+        resolved.drop_anchor_checkpoint("anchor-root");
         Ok(())
     }
 

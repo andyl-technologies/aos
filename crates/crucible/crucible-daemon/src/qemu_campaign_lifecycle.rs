@@ -219,6 +219,7 @@ pub use campaign_run::test_support::{
     run_guarded_default_campaign_test_fixture_with_trace_and_choice_offer,
 };
 pub use campaign_run::{
+    AnchorFormalTraceCache, AnchorTraceEvaluation, FormalTraceCacheBackend,
     GuardedCampaignBranchAcceptance, GuardedCampaignExploration,
     GuardedCampaignExplorationCompletion, GuardedCampaignExplorationStrategy,
     GuardedCampaignFindingExport, GuardedCampaignFindingObjectProof,

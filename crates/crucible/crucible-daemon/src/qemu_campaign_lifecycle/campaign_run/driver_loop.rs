@@ -58,6 +58,7 @@ pub(super) struct DefaultRunContext<'a, S> {
     pub(super) supplemental_finding_oracle: Option<&'a dyn GuardedCampaignFindingOracle>,
     pub(super) formal_oracle: Option<&'a dyn GuardedCampaignFormalOracleEvaluator>,
     pub(super) formal_planner: Option<SharedFormalGuidedPlanner>,
+    pub(super) hot_fork_owner: Option<&'a Arc<hot_fork::CampaignRunHotForkPoolOwner>>,
     pub(super) limits: GuardedCampaignRunLimits,
 }
 
@@ -93,17 +94,70 @@ fn evaluate_formal_oracle_for_observation<S, E>(
     context: &DefaultRunContext<'_, S>,
     observation: &Observation,
     quantum_index: u64,
-) -> Result<GuardedCampaignFormalOracleOutcome, GuardedDefaultCampaignRunError<E>>
+    parent_anchor_id: Option<&str>,
+    child_anchor_id: Option<&str>,
+) -> Result<
+    (Option<Configuration>, GuardedCampaignFormalOracleOutcome),
+    GuardedDefaultCampaignRunError<E>,
+>
 where
     E: Error + 'static,
 {
     let Some(oracle) = context.formal_oracle else {
-        return Ok(GuardedCampaignFormalOracleOutcome::default());
+        let config = if context.hot_fork_owner.is_some() {
+            Some(decode_observation_configuration(context, observation)?)
+        } else {
+            None
+        };
+        return Ok((config, GuardedCampaignFormalOracleOutcome::default()));
     };
     let configuration = decode_observation_configuration(context, observation)?;
-    oracle
-        .evaluate_attempt(&configuration, quantum_index)
-        .map_err(GuardedDefaultCampaignRunError::FormalOracle)
+    let outcome = oracle
+        .evaluate_attempt_with_anchor(
+            &configuration,
+            quantum_index,
+            parent_anchor_id,
+            child_anchor_id,
+        )
+        .map_err(GuardedDefaultCampaignRunError::FormalOracle)?;
+    Ok((Some(configuration), outcome))
+}
+
+fn build_choice_candidates_for_opportunity(
+    repository: &CampaignRepository,
+    opportunity_id: crucible_campaign::ChoiceOpportunityId,
+) -> Vec<crucible_campaign::ChoiceCandidate> {
+    let Ok(opportunity) = repository.load_choice_opportunity(opportunity_id) else {
+        return Vec::new();
+    };
+    let Ok(domain) = repository.load_choice_domain(opportunity.domain()) else {
+        return Vec::new();
+    };
+    let decision_kind = String::from("choice_selection");
+    let binding_or_node = opportunity_id.content_id().encode();
+    let values: Vec<crucible_campaign::ChoiceValue> = match domain {
+        crucible_campaign::ChoiceDomain::Boolean(_) => vec![
+            crucible_campaign::ChoiceValue::Boolean(false),
+            crucible_campaign::ChoiceValue::Boolean(true),
+        ],
+        crucible_campaign::ChoiceDomain::Discrete(discrete) => discrete
+            .alternatives()
+            .iter()
+            .take(64)
+            .map(|(alt_id, _)| crucible_campaign::ChoiceValue::Discrete(*alt_id))
+            .collect(),
+        crucible_campaign::ChoiceDomain::Integer(_) | crucible_campaign::ChoiceDomain::Group(_) => {
+            vec![opportunity.default().clone()]
+        }
+    };
+    values
+        .into_iter()
+        .map(|value| crucible_campaign::ChoiceCandidate {
+            decision_kind: decision_kind.clone(),
+            binding_or_node: binding_or_node.clone(),
+            candidate_value: crucible_campaign::choice_value_wire_label(&value),
+        })
+        .collect()
 }
 
 fn evaluate_supplemental_finding<S, E>(
@@ -171,6 +225,9 @@ where
     if let Some(oracle) = context.formal_oracle {
         oracle.clear_trace_sink();
     }
+    if let Some(hot_fork_owner) = context.hot_fork_owner {
+        hot_fork_owner.clear_attempt_anchor_context();
+    }
     for supervisor_iteration in 0..context.limits.max_supervisor_steps {
         if crate::publish_next_objective_evaluation(
             context.repository,
@@ -181,10 +238,13 @@ where
         {
             continue;
         }
-        if pending_capture.is_none()
-            && let Some(oracle) = context.formal_oracle
-        {
-            oracle.clear_trace_sink();
+        if pending_capture.is_none() {
+            if let Some(oracle) = context.formal_oracle {
+                oracle.clear_trace_sink();
+            }
+            if let Some(hot_fork_owner) = context.hot_fork_owner {
+                hot_fork_owner.clear_attempt_anchor_context();
+            }
         }
         let supervisor_result = supervisor.step();
         let outcome = supervisor_result
@@ -472,10 +532,18 @@ where
             .map_err(GuardedDefaultCampaignRunError::Repository)?;
         let supplemental_finding = evaluate_supplemental_finding(&context, &observation)?;
         let has_supplemental_finding = supplemental_finding.is_some();
-        let formal_outcome = evaluate_formal_oracle_for_observation(
+        let parent_anchor_id = context
+            .hot_fork_owner
+            .and_then(|owner| owner.take_last_fork_parent_anchor());
+        let child_anchor_id = context
+            .hot_fork_owner
+            .and_then(|owner| owner.take_last_promoted_anchor());
+        let (decoded_config, formal_outcome) = evaluate_formal_oracle_for_observation(
             &context,
             &observation,
             execution_boundary.quanta(),
+            parent_anchor_id.as_deref(),
+            child_anchor_id.as_deref(),
         )?;
         let has_formal_oracle_finding = !formal_outcome.violations.is_empty()
             && context.formal_oracle.is_some_and(|oracle| {
@@ -490,6 +558,29 @@ where
             .as_ref()
             .zip(context.formal_planner.as_ref())
             .map(|(guidance, planner)| planner.record_observation_guidance(guidance));
+        if let (Some(hot_fork_owner), Some(configuration)) =
+            (context.hot_fork_owner, decoded_config.as_ref())
+        {
+            let is_novel_abstract_state = formal_branch_guidance.as_ref().is_some_and(|(bp, _)| {
+                !bp.guidance.abstract_state_key.is_empty() && bp.prior_abstract_visits == 0
+            });
+            let anchor_score = formal_outcome.guidance.as_ref().map_or_else(
+                crucible_campaign::HotForkAnchorScore::default,
+                |guidance| {
+                    crucible_campaign::HotForkAnchorScore::from_guidance(
+                        guidance,
+                        is_novel_abstract_state,
+                    )
+                },
+            );
+            let evicted =
+                hot_fork_owner.apply_anchor_score_and_trim(configuration.id(), anchor_score);
+            if let Some(oracle) = context.formal_oracle {
+                for evicted_id in &evicted {
+                    oracle.drop_anchor_checkpoint(evicted_id);
+                }
+            }
+        }
         observations.push(DefaultRunAcceptedObservation {
             id: observation_id,
             virtual_time_ticks,
@@ -696,6 +787,20 @@ where
                                     branch.branch_point(),
                                     bp_guidance.clone(),
                                 );
+                            }
+                            if let (Some(oracle), Some(planner)) =
+                                (context.formal_oracle, context.formal_planner.as_ref())
+                            {
+                                let candidates = build_choice_candidates_for_opportunity(
+                                    context.repository,
+                                    *opportunity,
+                                );
+                                if !candidates.is_empty() {
+                                    let scored = oracle
+                                        .score_choices(&candidates)
+                                        .map_err(GuardedDefaultCampaignRunError::FormalOracle)?;
+                                    planner.register_scored_choices(branch.branch_point(), scored);
+                                }
                             }
                             let submission = SubmitCampaignBranchRequest::new(
                                 context.principal.clone(),

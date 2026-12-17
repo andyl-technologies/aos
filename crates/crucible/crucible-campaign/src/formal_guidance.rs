@@ -22,8 +22,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codec::{Canonical, Encoder};
 use crate::{
-    CampaignCodecError, CampaignHash, CampaignLineage, CampaignPlanningView, ConfigurationId,
-    CoverageProjection, GUIDANCE_MICROS_PER_UNIT, ObjectiveValue, PuctScore,
+    CampaignCodecError, CampaignHash, CampaignLineage, CampaignPlanningView, ChoiceValue,
+    ConfigurationId, CoverageProjection, GUIDANCE_MICROS_PER_UNIT, IntegerValue, ObjectiveValue,
+    PuctScore,
 };
 
 /// Domain separator for protocol-level semantic coverage hashes.
@@ -494,6 +495,9 @@ pub struct GuidedRankingConfig {
     /// Bonus in millionths awarded when a candidate matches an oracle-exported
     /// [`AdversarialSeed`].
     pub adversarial_seed_bonus_micros: u64,
+    /// Weight multiplier applied to per-edge action-conditioned priors
+    /// (`action_prior_micros`, in basis points; `10_000` == 1.0x).
+    pub action_prior_weight_bps: u32,
     /// Scale in millionths against which [`SemanticDedupDecision::Deprioritize`]
     /// basis-point penalties are converted into integer micro-penalties.
     pub dedup_penalty_scale_micros: u64,
@@ -507,6 +511,7 @@ impl Default for GuidedRankingConfig {
             margin_urgency_weight_bps: 10_000,
             fork_interest_weight_micros: 500,
             adversarial_seed_bonus_micros: 500_000,
+            action_prior_weight_bps: 10_000,
             dedup_penalty_scale_micros: 600_000,
         }
     }
@@ -522,6 +527,7 @@ impl GuidedRankingConfig {
             margin_urgency_weight_bps: 10_000,
             fork_interest_weight_micros: 500,
             adversarial_seed_bonus_micros: 500_000,
+            action_prior_weight_bps: 10_000,
             dedup_penalty_scale_micros: 600_000,
         }
     }
@@ -551,6 +557,10 @@ pub struct GuidedBranchCandidate {
     /// Snapshot-derived flag indicating whether this candidate exercises a
     /// previously unseen `(abstract_state_key, transition_kind)` pair.
     pub is_novel_semantic_transition: bool,
+    /// Action-conditioned prior in millionths derived from
+    /// [`OracleGuidance::suggested_choices`] or `crucible.formal-oracle.v2`
+    /// `score_choices`.
+    pub action_prior_micros: u64,
     /// Optional explicit adversarial seed ID targeting this branch.
     pub explicit_seed_id: Option<String>,
 }
@@ -576,6 +586,8 @@ pub struct RankedGuidedBranch {
     pub fork_interest_bonus_micros: u64,
     /// Applied adversarial-seed bonus in millionths.
     pub adversarial_seed_bonus_micros: u64,
+    /// Applied weighted action-conditioned choice prior bonus in millionths.
+    pub action_prior_bonus_micros: u64,
     /// Applied soft-dedup penalty in millionths (`0` for `Explore` / `Prune`).
     pub dedup_penalty_micros: u64,
     /// Saturated total guided priority score in millionths.
@@ -678,6 +690,11 @@ impl GuidedBranchRanker {
         candidate: &GuidedBranchCandidate,
         seeds_by_id: &BTreeMap<&str, &AdversarialSeed>,
     ) -> RankedGuidedBranch {
+        let weighted_action_prior = (u128::from(candidate.action_prior_micros)
+            * u128::from(self.config.action_prior_weight_bps))
+            / u128::from(DEDUP_PENALTY_BPS_SCALE);
+        let action_prior_bonus_micros = weighted_action_prior.min(u128::from(u64::MAX)) as u64;
+
         let Some(guidance) = candidate.guidance.as_ref() else {
             let matched_seed_id = candidate
                 .explicit_seed_id
@@ -690,7 +707,8 @@ impl GuidedBranchRanker {
                 0
             };
             let total = i128::from(candidate.puct.total_micros())
-                + i128::from(adversarial_seed_bonus_micros);
+                + i128::from(adversarial_seed_bonus_micros)
+                + i128::from(action_prior_bonus_micros);
             let total_score_micros = total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
             return RankedGuidedBranch {
                 configuration_id: candidate.configuration_id,
@@ -702,6 +720,7 @@ impl GuidedBranchRanker {
                 margin_urgency_bonus_micros: 0,
                 fork_interest_bonus_micros: 0,
                 adversarial_seed_bonus_micros,
+                action_prior_bonus_micros,
                 dedup_penalty_micros: 0,
                 total_score_micros,
                 anchor_score: HotForkAnchorScore::default(),
@@ -750,6 +769,7 @@ impl GuidedBranchRanker {
             + i128::from(margin_urgency_bonus_micros)
             + i128::from(fork_interest_bonus_micros)
             + i128::from(adversarial_seed_bonus_micros)
+            + i128::from(action_prior_bonus_micros)
             - i128::from(dedup_penalty_micros);
         let total_score_micros = total.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
 
@@ -763,6 +783,7 @@ impl GuidedBranchRanker {
             margin_urgency_bonus_micros,
             fork_interest_bonus_micros,
             adversarial_seed_bonus_micros,
+            action_prior_bonus_micros,
             dedup_penalty_micros,
             total_score_micros,
             anchor_score,
@@ -822,6 +843,169 @@ fn compute_ranking_digest(
     CampaignHash::derive(GUIDED_RANKING_DOMAIN, &encoder.finish())
 }
 
+/// Formats a campaign [`ChoiceValue`] into its deterministic wire label used
+/// when matching [`SuggestedChoice::candidate_value`] and [`SeedChoiceStep::candidate_value`].
+#[must_use]
+pub fn choice_value_wire_label(value: &ChoiceValue) -> String {
+    match value {
+        ChoiceValue::Boolean(true) => String::from("true"),
+        ChoiceValue::Boolean(false) => String::from("false"),
+        ChoiceValue::Integer(IntegerValue::Signed(v)) => v.to_string(),
+        ChoiceValue::Integer(IntegerValue::Unsigned(v)) => v.to_string(),
+        ChoiceValue::Discrete(id) => id.as_hash().to_hex(),
+        ChoiceValue::Group(_) => CampaignHash::derive(
+            "crucible.campaign.choice-value-wire-label.v1",
+            &value.canonical_bytes(),
+        )
+        .to_hex(),
+    }
+}
+
+/// Reports whether a textual `candidate_value` token from a formal oracle
+/// (`suggested_choices`, `score_choices`, or compiled [`AdversarialSeed`] steps)
+/// matches `value` or `branch_label`.
+#[must_use]
+pub fn candidate_value_matches(
+    expected_value: &str,
+    value: &ChoiceValue,
+    branch_label: &str,
+) -> bool {
+    let expected = expected_value.trim();
+    if expected.is_empty() {
+        return false;
+    }
+    if expected == branch_label {
+        return true;
+    }
+    let wire = choice_value_wire_label(value);
+    if expected == wire {
+        return true;
+    }
+    match value {
+        ChoiceValue::Boolean(true) => matches!(
+            expected.to_ascii_lowercase().as_str(),
+            "true" | "1" | "fire" | "inject" | "enable" | "active" | "emit" | "drop" | "loss"
+        ),
+        ChoiceValue::Boolean(false) => matches!(
+            expected.to_ascii_lowercase().as_str(),
+            "false" | "0" | "suppress" | "skip" | "disable" | "inactive" | "pass" | "deliver"
+        ),
+        ChoiceValue::Discrete(id) => {
+            let derived =
+                CampaignHash::derive("crucible.choice.alternative.v1", expected.as_bytes());
+            id.as_hash() == derived || id.as_hash().to_hex() == expected
+        }
+        ChoiceValue::Integer(_) | ChoiceValue::Group(_) => false,
+    }
+}
+
+/// Matches a candidate branch value against action-conditioned
+/// [`SuggestedChoice`] entries (from [`OracleGuidance::suggested_choices`] or
+/// `crucible.formal-oracle.v2` `score_choices`) and returns the highest
+/// matching deterministic prior in millionths (`0` when no entry matches).
+#[must_use]
+pub fn match_suggested_choice_prior(
+    suggested_choices: &[SuggestedChoice],
+    value: &ChoiceValue,
+    branch_label: &str,
+) -> u64 {
+    let mut best_targeted: Option<u64> = None;
+    let mut best_generic: Option<u64> = None;
+    for choice in suggested_choices {
+        if !candidate_value_matches(&choice.candidate_value, value, branch_label) {
+            continue;
+        }
+        if !choice.binding_or_node.is_empty() && branch_label.contains(&choice.binding_or_node) {
+            best_targeted =
+                Some(best_targeted.map_or(choice.prior_micros, |cur| cur.max(choice.prior_micros)));
+        } else if choice.binding_or_node.is_empty() || !branch_label.is_empty() {
+            best_generic =
+                Some(best_generic.map_or(choice.prior_micros, |cur| cur.max(choice.prior_micros)));
+        }
+    }
+    best_targeted.or(best_generic).unwrap_or(0)
+}
+
+/// One deterministic branch-matching step compiled from an [`AdversarialSeed`]
+/// event prefix.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct SeedChoiceStep {
+    /// Optional one-based campaign search depth at which this step applies
+    /// (`None` matches any depth).
+    #[serde(default)]
+    pub depth: Option<u64>,
+    /// Decision family (for example `"fault_injection"`, `"link_state"`,
+    /// `"storage_op"`, `"net_frame"`, or `"guest_marker"`).
+    pub decision_kind: String,
+    /// Target fault binding, link, or node identifier.
+    #[serde(default)]
+    pub binding_or_node: String,
+    /// Expected candidate value label matched against offered [`ChoiceValue`]s.
+    pub candidate_value: String,
+    /// Optional source virtual-time coordinate in ticks.
+    #[serde(default)]
+    pub virtual_time_ticks: Option<u64>,
+}
+
+/// Ordered branch-matching sequence compiled from one [`AdversarialSeed`].
+///
+/// Planners evaluate [`SeedChoiceChain::match_first_seed_id`] against offered
+/// branch selectables to populate [`GuidedBranchCandidate::explicit_seed_id`]
+/// deterministically without depending on input slice order.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct SeedChoiceChain {
+    /// Stable identifier matching [`AdversarialSeed::seed_id`].
+    pub seed_id: String,
+    /// Safety invariant targeted by the originating seed.
+    pub target_invariant: String,
+    /// Ordered branch-matching steps along the seed's steering prefix.
+    #[serde(default)]
+    pub steps: Vec<SeedChoiceStep>,
+}
+
+impl SeedChoiceChain {
+    /// Reports whether any step in this chain matches `(depth, value, branch_label)`.
+    #[must_use]
+    pub fn matches_candidate(
+        &self,
+        depth: Option<u64>,
+        value: &ChoiceValue,
+        branch_label: &str,
+    ) -> bool {
+        self.steps.iter().any(|step| {
+            let depth_ok = match (step.depth, depth) {
+                (Some(expected), Some(actual)) => expected == actual,
+                (None, _) | (_, None) => true,
+            };
+            if !depth_ok {
+                return false;
+            }
+            candidate_value_matches(&step.candidate_value, value, branch_label)
+        })
+    }
+
+    /// Returns the lexicographically smallest matching `seed_id` across `chains`
+    /// so seed matching is strictly independent of slice arrival order.
+    #[must_use]
+    pub fn match_first_seed_id(
+        chains: &[Self],
+        depth: Option<u64>,
+        value: &ChoiceValue,
+        branch_label: &str,
+    ) -> Option<String> {
+        let mut matched: Option<&str> = None;
+        for chain in chains {
+            if chain.matches_candidate(depth, value, branch_label) {
+                matched = Some(match matched {
+                    Some(existing) if existing <= chain.seed_id.as_str() => existing,
+                    _ => chain.seed_id.as_str(),
+                });
+            }
+        }
+        matched.map(str::to_owned)
+    }
+}
+
 fn encode_branch_slice(branches: &[RankedGuidedBranch], encoder: &mut Encoder) {
     encoder.u64(branches.len() as u64);
     for branch in branches {
@@ -830,6 +1014,7 @@ fn encode_branch_slice(branches: &[RankedGuidedBranch], encoder: &mut Encoder) {
         branch.total_score_micros.encode(encoder);
         branch.anchor_score.priority.encode(encoder);
         branch.semantic_coverage_key.encode(encoder);
+        branch.action_prior_bonus_micros.encode(encoder);
         branch.dedup_penalty_micros.encode(encoder);
         branch.matched_seed_id.encode(encoder);
     }

@@ -269,6 +269,7 @@ fn soft_dedup_never_prunes_while_hard_dedup_prunes_revisited_abstract_states() {
         }),
         prior_abstract_visits: 0,
         is_novel_semantic_transition: true,
+        action_prior_micros: 0,
         explicit_seed_id: None,
     };
     let revisited_concrete = GuidedBranchCandidate {
@@ -289,6 +290,7 @@ fn soft_dedup_never_prunes_while_hard_dedup_prunes_revisited_abstract_states() {
         }),
         prior_abstract_visits: 3,
         is_novel_semantic_transition: false,
+        action_prior_micros: 0,
         explicit_seed_id: None,
     };
 
@@ -390,6 +392,7 @@ fn guided_branch_ranking_is_bit_identical_across_1_worker_and_4_worker_orderings
                 }),
                 prior_abstract_visits: idx % 4,
                 is_novel_semantic_transition: idx % 2 == 1,
+                action_prior_micros: 0,
                 explicit_seed_id: None,
             }
         })
@@ -703,6 +706,7 @@ fn guided_vs_unguided_spatial_network_search_finds_cliff_in_strictly_fewer_branc
                     guidance: Some(g),
                     prior_abstract_visits: prior_visits,
                     is_novel_semantic_transition: is_novel,
+                    action_prior_micros: 0,
                     explicit_seed_id: None,
                 }
             })
@@ -1625,4 +1629,124 @@ fn canonical_puct_planner_honors_fairness_breadth_first_and_novelty_reserve() {
             .get("fairness-novelty-reserve-active"),
         Some(&1)
     );
+}
+
+#[test]
+fn action_prior_micros_from_suggested_choices_and_score_choices_boosts_puct_selection() {
+    // Two edges with identical base PUCT scores (edge_a wins lexicographic tie by default).
+    let stats = PuctEdgeStatistics::new(10, 1, 100_000, 500_000, 0, 0, false).expect("stats");
+    let (request, edge_a, pos_a, edge_b, pos_b) = test_puct_request_with_two_candidates_custom(
+        FairnessPolicy::new(0, 0).expect("fairness"),
+        stats,
+        stats,
+    );
+
+    // 1. OracleGuidance.suggested_choices matching edge_b's candidate value (`2`)
+    // boosts edge_b ahead of edge_a via `action_prior_micros`.
+    let mut suggested_planner = FormalGuidedPuctPlanner::new(GuidedRankingConfig::default());
+    let shared_guidance = OracleGuidance {
+        abstract_state_key: String::from("state=contention"),
+        transition_kind: String::from("inject"),
+        margins: BTreeMap::from([(String::from("bdp_headroom"), 500)]),
+        fork_interest: ForkInterest::default(),
+        causally_relevant_seqs: vec![1],
+        suggested_choices: vec![
+            SuggestedChoice {
+                decision_kind: String::from("fault_injection"),
+                binding_or_node: String::new(),
+                candidate_value: String::from("1"),
+                prior_micros: 50_000,
+                reason: String::from("baseline"),
+            },
+            SuggestedChoice {
+                decision_kind: String::from("fault_injection"),
+                binding_or_node: String::new(),
+                candidate_value: String::from("2"),
+                prior_micros: 900_000,
+                reason: String::from("cliff_trigger"),
+            },
+        ],
+    };
+    suggested_planner.register_edge_guidance(edge_a, shared_guidance.clone());
+    suggested_planner.register_edge_guidance(edge_b, shared_guidance);
+    let out_suggested = suggested_planner
+        .plan(&request)
+        .expect("suggested choices plan");
+    let PlannerProposalDisposition::Issue { selected, .. } = out_suggested.proposal().disposition()
+    else {
+        panic!("expected Issue");
+    };
+    assert_eq!(*selected, pos_b);
+    assert_eq!(
+        out_suggested
+            .proposal()
+            .explanation()
+            .terms_micros()
+            .get("formal-action-prior-micros"),
+        Some(&900_000)
+    );
+
+    // 2. Explicit `score_choices` RPC results registered per branch point override
+    // unguided ordering and flip selection to edge_a when `1` scores higher than `2`.
+    let mut scored_planner = FormalGuidedPuctPlanner::new(GuidedRankingConfig::default());
+    scored_planner.register_scored_choices(
+        pos_a.branch_point(),
+        vec![SuggestedChoice {
+            decision_kind: String::from("fault_injection"),
+            binding_or_node: String::new(),
+            candidate_value: String::from("1"),
+            prior_micros: 950_000,
+            reason: String::from("v2_score_choices_prefers_a"),
+        }],
+    );
+    scored_planner.register_scored_choices(
+        pos_b.branch_point(),
+        vec![SuggestedChoice {
+            decision_kind: String::from("fault_injection"),
+            binding_or_node: String::new(),
+            candidate_value: String::from("2"),
+            prior_micros: 100_000,
+            reason: String::from("v2_score_choices_deprioritizes_b"),
+        }],
+    );
+    let out_scored = scored_planner.plan(&request).expect("scored choices plan");
+    let PlannerProposalDisposition::Issue { selected, .. } = out_scored.proposal().disposition()
+    else {
+        panic!("expected Issue");
+    };
+    assert_eq!(*selected, pos_a);
+    assert_eq!(
+        out_scored
+            .proposal()
+            .explanation()
+            .terms_micros()
+            .get("formal-action-prior-micros"),
+        Some(&950_000)
+    );
+
+    // 3. Compiled SeedChoiceChain populates explicit_seed_id and boosts matching edge_b (`2`).
+    let mut seed_planner = FormalGuidedPuctPlanner::new(GuidedRankingConfig::default())
+        .with_adversarial_seeds(vec![AdversarialSeed {
+            seed_id: String::from("seed-rain-fade"),
+            target_invariant: String::from("bdp_inflight_ceiling"),
+            tags: Vec::new(),
+            events: Vec::new(),
+        }])
+        .with_seed_choice_chains(vec![SeedChoiceChain {
+            seed_id: String::from("seed-rain-fade"),
+            target_invariant: String::from("bdp_inflight_ceiling"),
+            steps: vec![SeedChoiceStep {
+                depth: None,
+                decision_kind: String::from("fault_injection"),
+                binding_or_node: String::from("sat-ground-0"),
+                candidate_value: String::from("2"),
+                virtual_time_ticks: Some(25),
+            }],
+        }]);
+    let out_seed = seed_planner.plan(&request).expect("seed chain plan");
+    let PlannerProposalDisposition::Issue { selected, .. } = out_seed.proposal().disposition()
+    else {
+        panic!("expected Issue");
+    };
+    assert_eq!(*selected, pos_b);
 }

@@ -135,16 +135,21 @@ impl HotCheckpointManager {
             .filter(|status| !status.signals.pinned())
             .filter(|status| {
                 candidate.signals.pinned()
-                    || (status.score(), status.signals.anchor_priority())
-                        < (
-                            candidate.signals.score(),
-                            candidate.signals.anchor_priority(),
-                        )
+                    || (
+                        status.score(),
+                        status.signals.recommended_anchor(),
+                        status.signals.anchor_priority(),
+                    ) < (
+                        candidate.signals.score(),
+                        candidate.signals.recommended_anchor(),
+                        candidate.signals.anchor_priority(),
+                    )
             })
             .collect::<Vec<_>>();
         candidates.sort_by_key(|status| {
             (
                 status.score(),
+                status.signals.recommended_anchor(),
                 status.signals.anchor_priority(),
                 status.slot,
             )

@@ -625,6 +625,10 @@ pub struct FormalGuidedPuctPlanner {
     coverage: SemanticCoverageTracker,
     guidance_by_edge: BTreeMap<BranchEdgeId, OracleGuidance>,
     guidance_by_branch_point: BTreeMap<BranchPointId, BranchPointGuidance>,
+    action_prior_by_edge: BTreeMap<BranchEdgeId, u64>,
+    scored_choices_by_branch_point: BTreeMap<BranchPointId, Vec<crate::SuggestedChoice>>,
+    explicit_seed_by_edge: BTreeMap<BranchEdgeId, String>,
+    seed_choice_chains: Vec<crate::SeedChoiceChain>,
     adversarial_seeds: Vec<AdversarialSeed>,
 }
 
@@ -713,6 +717,10 @@ impl FormalGuidedPuctPlanner {
             coverage: SemanticCoverageTracker::new(),
             guidance_by_edge: BTreeMap::new(),
             guidance_by_branch_point: BTreeMap::new(),
+            action_prior_by_edge: BTreeMap::new(),
+            scored_choices_by_branch_point: BTreeMap::new(),
+            explicit_seed_by_edge: BTreeMap::new(),
+            seed_choice_chains: Vec::new(),
             adversarial_seeds: Vec::new(),
         }
     }
@@ -795,6 +803,46 @@ impl FormalGuidedPuctPlanner {
         self.guidance_by_branch_point.insert(branch_point, guidance);
     }
 
+    /// Associates an explicit action-conditioned prior in millionths with `edge`.
+    pub fn register_edge_action_prior(&mut self, edge: BranchEdgeId, prior_micros: u64) {
+        self.action_prior_by_edge.insert(edge, prior_micros);
+    }
+
+    /// Associates action-conditioned [`crate::SuggestedChoice`] scores (for example
+    /// from `crucible.formal-oracle.v2` `score_choices`) with `branch_point`.
+    pub fn register_scored_choices(
+        &mut self,
+        branch_point: BranchPointId,
+        choices: Vec<crate::SuggestedChoice>,
+    ) {
+        self.scored_choices_by_branch_point
+            .insert(branch_point, choices);
+    }
+
+    /// Associates an explicit [`AdversarialSeed`] identifier with `edge`.
+    pub fn register_edge_explicit_seed(&mut self, edge: BranchEdgeId, seed_id: impl Into<String>) {
+        self.explicit_seed_by_edge.insert(edge, seed_id.into());
+    }
+
+    /// Attaches compiled [`crate::SeedChoiceChain`] matchers to populate
+    /// [`GuidedBranchCandidate::explicit_seed_id`] automatically.
+    #[must_use]
+    pub fn with_seed_choice_chains(mut self, chains: Vec<crate::SeedChoiceChain>) -> Self {
+        self.seed_choice_chains = chains;
+        self
+    }
+
+    /// Replaces the planner's compiled [`crate::SeedChoiceChain`] matchers.
+    pub fn set_seed_choice_chains(&mut self, chains: Vec<crate::SeedChoiceChain>) {
+        self.seed_choice_chains = chains;
+    }
+
+    /// Returns the active compiled [`crate::SeedChoiceChain`] slice.
+    #[must_use]
+    pub fn seed_choice_chains(&self) -> &[crate::SeedChoiceChain] {
+        &self.seed_choice_chains
+    }
+
     /// Returns the active deterministic [`GuidedBranchRanker`].
     #[must_use]
     pub const fn ranker(&self) -> &GuidedBranchRanker {
@@ -825,48 +873,106 @@ impl FormalGuidedPuctPlanner {
         &self.adversarial_seeds
     }
 
+    fn resolve_action_prior_micros(
+        &self,
+        guidance: &crate::PlannerCandidateGuidance,
+        branch_label: &str,
+        oracle_guidance: Option<&OracleGuidance>,
+    ) -> u64 {
+        let edge_prior = self
+            .action_prior_by_edge
+            .get(&guidance.edge())
+            .copied()
+            .unwrap_or(0);
+        let scored_prior = self
+            .scored_choices_by_branch_point
+            .get(&guidance.position().branch_point())
+            .map_or(0, |scores| {
+                crate::match_suggested_choice_prior(scores, guidance.value(), branch_label)
+            });
+        let suggested_prior = oracle_guidance.map_or(0, |og| {
+            crate::match_suggested_choice_prior(
+                &og.suggested_choices,
+                guidance.value(),
+                branch_label,
+            )
+        });
+        edge_prior.max(scored_prior).max(suggested_prior)
+    }
+
+    fn resolve_explicit_seed_id(
+        &self,
+        guidance: &crate::PlannerCandidateGuidance,
+        branch_label: &str,
+    ) -> Option<String> {
+        self.explicit_seed_by_edge
+            .get(&guidance.edge())
+            .cloned()
+            .or_else(|| {
+                crate::SeedChoiceChain::match_first_seed_id(
+                    &self.seed_choice_chains,
+                    None,
+                    guidance.value(),
+                    branch_label,
+                )
+            })
+    }
+
     fn build_guided_candidate(
         &self,
         guidance: &crate::PlannerCandidateGuidance,
         score: crate::PuctScore,
     ) -> GuidedBranchCandidate {
+        let branch_label = candidates::guided_candidate_label(guidance);
+        let explicit_seed_id = self.resolve_explicit_seed_id(guidance, &branch_label);
         if let Some(edge_guidance) = self.guidance_by_edge.get(&guidance.edge()) {
             let prior_abstract_visits = self
                 .coverage
                 .state_visits(&edge_guidance.abstract_state_key);
             let is_novel_semantic_transition = self.coverage.is_novel_transition(edge_guidance);
+            let action_prior_micros =
+                self.resolve_action_prior_micros(guidance, &branch_label, Some(edge_guidance));
             return GuidedBranchCandidate {
                 configuration_id: ConfigurationId::from_hash(guidance.edge().as_hash()),
-                branch_label: candidates::guided_candidate_label(guidance),
+                branch_label,
                 puct: score,
                 guidance: Some(edge_guidance.clone()),
                 prior_abstract_visits,
                 is_novel_semantic_transition,
-                explicit_seed_id: None,
+                action_prior_micros,
+                explicit_seed_id,
             };
         }
         if let Some(branch_point_guidance) = self
             .guidance_by_branch_point
             .get(&guidance.position().branch_point())
         {
+            let action_prior_micros = self.resolve_action_prior_micros(
+                guidance,
+                &branch_label,
+                Some(&branch_point_guidance.guidance),
+            );
             return GuidedBranchCandidate {
                 configuration_id: ConfigurationId::from_hash(guidance.edge().as_hash()),
-                branch_label: candidates::guided_candidate_label(guidance),
+                branch_label,
                 puct: score,
                 guidance: Some(branch_point_guidance.guidance.clone()),
                 prior_abstract_visits: branch_point_guidance.prior_abstract_visits,
                 is_novel_semantic_transition: branch_point_guidance.is_novel_semantic_transition,
-                explicit_seed_id: None,
+                action_prior_micros,
+                explicit_seed_id,
             };
         }
+        let action_prior_micros = self.resolve_action_prior_micros(guidance, &branch_label, None);
         GuidedBranchCandidate {
             configuration_id: ConfigurationId::from_hash(guidance.edge().as_hash()),
-            branch_label: candidates::guided_candidate_label(guidance),
+            branch_label,
             puct: score,
             guidance: None,
             prior_abstract_visits: 0,
             is_novel_semantic_transition: false,
-            explicit_seed_id: None,
+            action_prior_micros,
+            explicit_seed_id,
         }
     }
 }
@@ -880,6 +986,10 @@ impl PurePlannerEngine for FormalGuidedPuctPlanner {
         if is_canonical_descriptor
             && self.guidance_by_edge.is_empty()
             && self.guidance_by_branch_point.is_empty()
+            && self.action_prior_by_edge.is_empty()
+            && self.scored_choices_by_branch_point.is_empty()
+            && self.explicit_seed_by_edge.is_empty()
+            && self.seed_choice_chains.is_empty()
             && self.adversarial_seeds.is_empty()
         {
             return CanonicalPuctPlanner.plan(request);
@@ -1081,6 +1191,10 @@ impl PurePlannerEngine for FormalGuidedPuctPlanner {
             terms.insert(
                 "formal-dedup-penalty-micros".to_owned(),
                 guidance_i64(winner.dedup_penalty_micros)?,
+            );
+            terms.insert(
+                "formal-action-prior-micros".to_owned(),
+                guidance_i64(winner.action_prior_bonus_micros)?,
             );
             terms.insert(
                 "formal-anchor-priority".to_owned(),

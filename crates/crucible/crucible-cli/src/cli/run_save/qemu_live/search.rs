@@ -82,6 +82,42 @@ impl GuardedCampaignFormalOracleEvaluator for CliSearchFormalOracleEvaluator {
             violations,
         })
     }
+
+    fn evaluate_attempt_with_anchor(
+        &self,
+        _configuration: &crucible_engine::Configuration,
+        quantum_index: u64,
+        parent_anchor_id: Option<&str>,
+        child_anchor_id: Option<&str>,
+    ) -> Result<GuardedCampaignFormalOracleOutcome, GuardedCampaignFormalOracleError> {
+        let (evaluated_events, guidance, violations) = self
+            .resolved
+            .evaluate_attempt_with_anchor(
+                &self.sink,
+                quantum_index,
+                parent_anchor_id,
+                child_anchor_id,
+            )
+            .map_err(|error| GuardedCampaignFormalOracleError::new(error.to_string()))?;
+        Ok(GuardedCampaignFormalOracleOutcome {
+            evaluated_events,
+            guidance,
+            violations,
+        })
+    }
+
+    fn drop_anchor_checkpoint(&self, anchor_id: &str) {
+        self.resolved.drop_anchor_checkpoint(anchor_id);
+    }
+
+    fn score_choices(
+        &self,
+        choices: &[crucible_campaign::ChoiceCandidate],
+    ) -> Result<Vec<crucible_campaign::SuggestedChoice>, GuardedCampaignFormalOracleError> {
+        self.resolved
+            .score_choices(choices)
+            .map_err(|error| GuardedCampaignFormalOracleError::new(error.to_string()))
+    }
 }
 
 enum QemuSearchSupplementalOracleSource {
@@ -462,6 +498,9 @@ fn run_local_qemu_search_scenario(
             GuardedCampaignExplorationStrategy::Priority { seed }
         }
     };
+    let guided_best_first = formal_oracle
+        .as_ref()
+        .is_some_and(|attachment| attachment.evaluator.resolved.guided_best_first());
     let exploration = GuardedCampaignExploration::new(
         maximum_states,
         plan.max_depth,
@@ -469,6 +508,7 @@ fn run_local_qemu_search_scenario(
         strategy,
     )
     .and_then(|exploration| exploration.with_execution_quanta_timeout(quantum_limit))
+    .map(|exploration| exploration.with_guided_best_first(guided_best_first))
     .map_err(|error| campaign_search_error("build bounded exploration contract", error))?;
     let mut request = GuardedDefaultCampaignRunRequest::new(
         scenario.clone(),

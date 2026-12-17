@@ -73,9 +73,8 @@ mod provider;
 #[cfg(test)]
 mod tests;
 
-use pool::{
-    CampaignRunHotForkDemoter, CampaignRunHotForkFallbackAuthenticator, CampaignRunHotForkPoolOwner,
-};
+pub(super) use pool::CampaignRunHotForkPoolOwner;
+use pool::{CampaignRunHotForkDemoter, CampaignRunHotForkFallbackAuthenticator};
 use provider::{
     CampaignRunFreshPromotingLifecycleFactory, CampaignRunHotForkLifecycleFactory,
     CampaignRunHotForkSourceProvider,
@@ -378,6 +377,12 @@ impl CampaignRunHotForkTeardownGuard {
         Self { owner: Some(owner) }
     }
 
+    /// Returns the shared hot-fork pool coordinator when hot-forking is active.
+    #[must_use]
+    pub(super) fn pool_owner(&self) -> Option<Arc<CampaignRunHotForkPoolOwner>> {
+        self.owner.as_ref().map(Arc::clone)
+    }
+
     /// Explicitly demotes every retained descendant and root source world.
     pub(super) fn orderly_shutdown(&mut self) {
         if let Some(owner) = self.owner.take() {
@@ -579,10 +584,16 @@ fn compute_campaign_hot_fork_limits(
 
     let max_templates = policy.effective_max_templates(total_guest_ram_bytes)?;
 
-    // Reserve headroom for retained templates, chained descendant parent leases,
-    // and one active child execution lease.
-    let slot_budget =
-        u64::try_from(max_templates.saturating_mul(2).saturating_add(2)).unwrap_or(18);
+    // Reserve headroom for retained templates, one `+1` provisional staging
+    // slot awaiting formal-oracle `HotForkAnchorScore` trimming, chained
+    // descendant parent leases, and one active child execution lease.
+    let provisional_max_templates = max_templates.saturating_add(1);
+    let slot_budget = u64::try_from(
+        provisional_max_templates
+            .saturating_mul(2)
+            .saturating_add(2),
+    )
+    .unwrap_or(20);
     let slot_budget_u32 = u32::try_from(slot_budget).unwrap_or(u32::MAX);
     let per_world_ram = resources
         .maximum_resident_bytes()
@@ -616,10 +627,10 @@ fn compute_campaign_hot_fork_limits(
         descriptor_count,
         overlay_count,
     )?;
-    let max_forks_per_window =
-        1_024u32.max(u32::try_from(max_templates.saturating_add(4)).unwrap_or(u32::MAX));
+    let max_forks_per_window = 1_024u32
+        .max(u32::try_from(provisional_max_templates.saturating_add(4)).unwrap_or(u32::MAX));
     let limits = HotCheckpointLimits::new(
-        max_templates,
+        provisional_max_templates,
         ceilings,
         max_forks_per_window,
         policy.rate_window_nanos,

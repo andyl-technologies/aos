@@ -471,13 +471,22 @@ impl PlannerCandidateRanking {
             ),
             None => (0, false),
         };
+        let branch_label = guided_candidate_label(&self.guidance);
+        let action_prior_micros = oracle_guidance.map_or(0, |guidance| {
+            crate::match_suggested_choice_prior(
+                &guidance.suggested_choices,
+                self.guidance.value(),
+                &branch_label,
+            )
+        });
         crate::GuidedBranchCandidate {
             configuration_id: ConfigurationId::from_hash(self.guidance.edge().as_hash()),
-            branch_label: guided_candidate_label(&self.guidance),
+            branch_label,
             puct: self.score,
             guidance: oracle_guidance.cloned(),
             prior_abstract_visits,
             is_novel_semantic_transition,
+            action_prior_micros,
             explicit_seed_id,
         }
     }

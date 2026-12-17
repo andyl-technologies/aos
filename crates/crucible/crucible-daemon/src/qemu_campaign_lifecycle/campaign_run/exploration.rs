@@ -94,6 +94,7 @@ pub struct GuardedCampaignExploration {
     stop_on_finding: bool,
     strategy: GuardedCampaignExplorationStrategy,
     execution_quanta_timeout: Option<u64>,
+    guided_best_first: bool,
 }
 
 impl GuardedCampaignExploration {
@@ -123,7 +124,23 @@ impl GuardedCampaignExploration {
             stop_on_finding,
             strategy,
             execution_quanta_timeout: None,
+            guided_best_first: false,
         })
+    }
+
+    /// Enables or disables guidance-primary `"best-first"` ordering when a
+    /// formal-guided search planner is active (`false` by default).
+    #[must_use]
+    pub const fn with_guided_best_first(mut self, enabled: bool) -> Self {
+        self.guided_best_first = enabled;
+        self
+    }
+
+    /// Reports whether guidance-primary `"best-first"` ordering is enabled for
+    /// formal-guided search planners.
+    #[must_use]
+    pub const fn guided_best_first(self) -> bool {
+        self.guided_best_first
     }
 
     /// Returns the maximum distinct semantic attempts admitted by the campaign.
@@ -361,6 +378,20 @@ where
     .map_err(GuardedDefaultCampaignRunError::Codec)
 }
 
+fn compile_oracle_seed_chains(
+    seeds: &[crucible_campaign::AdversarialSeed],
+) -> Vec<crucible_campaign::SeedChoiceChain> {
+    let mut chains = Vec::new();
+    for seed in seeds {
+        if let Ok(compiled) = crucible_engine::compile_adversarial_seed(seed)
+            && !compiled.choice_chain.steps.is_empty()
+        {
+            chains.push(compiled.choice_chain);
+        }
+    }
+    chains
+}
+
 pub(super) fn local_campaign_planner<E>(
     repository: &std::sync::Arc<CampaignRepository>,
     exploration: Option<GuardedCampaignExploration>,
@@ -403,8 +434,14 @@ where
                     .map_err(GuardedDefaultCampaignRunError::Repository)?;
                 let config =
                     crucible_campaign::GuidedRankingConfig::for_dedup_mode(oracle.dedup_mode());
-                let guided = crucible_campaign::FormalGuidedSearchPlanner::new(strategy, config)
-                    .with_adversarial_seeds(oracle.adversarial_seeds().to_vec());
+                let compiled_chains = compile_oracle_seed_chains(oracle.adversarial_seeds());
+                let mut guided =
+                    crucible_campaign::FormalGuidedSearchPlanner::new(strategy, config)
+                        .with_adversarial_seeds(oracle.adversarial_seeds().to_vec())
+                        .with_seed_choice_chains(compiled_chains);
+                if exploration.is_some_and(GuardedCampaignExploration::guided_best_first) {
+                    guided = guided.with_best_first();
+                }
                 let (shared_engine, handle) = SharedFormalGuidedSearchEngine::new(guided);
                 (
                     basis.engine().clone(),
@@ -438,8 +475,10 @@ where
                     .map_err(GuardedDefaultCampaignRunError::Repository)?;
                 let config =
                     crucible_campaign::GuidedRankingConfig::for_dedup_mode(oracle.dedup_mode());
+                let compiled_chains = compile_oracle_seed_chains(oracle.adversarial_seeds());
                 let guided = crucible_campaign::FormalGuidedPuctPlanner::new(config)
-                    .with_adversarial_seeds(oracle.adversarial_seeds().to_vec());
+                    .with_adversarial_seeds(oracle.adversarial_seeds().to_vec())
+                    .with_seed_choice_chains(compiled_chains);
                 let (shared_engine, handle) = SharedFormalGuidedPuctEngine::new(guided);
                 (
                     basis.engine().clone(),

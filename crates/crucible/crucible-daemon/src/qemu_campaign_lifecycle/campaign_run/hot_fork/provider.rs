@@ -278,10 +278,14 @@ where
             anchor_id,
         );
         let world_id = captured_config.id().to_hex();
-        if self
-            .owner
-            .admit_source(key.clone(), source_world, config_artifact_id, true, None)
-        {
+        if self.owner.admit_source(
+            key.clone(),
+            source_world,
+            config_artifact_id,
+            true,
+            false,
+            None,
+        ) {
             super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
                 &self.formal_sink,
                 &world_id,
@@ -334,6 +338,7 @@ where
         let mut provider = self.owner.pool.provider()?;
         match provider.checkout(key)? {
             Some(lease) => {
+                self.owner.record_fork_parent_anchor(key);
                 self.active_provider = Some(provider);
                 super::super::formal_trace_emitters::emit_hot_fork_phase_transition(
                     &self.formal_sink,
@@ -831,13 +836,16 @@ fn reconcile_staged_promotion(
 
     // Pin the first root anchor admitted into the campaign (typically the root
     // decision point after Linux boot) so deep branch evictions never force a
-    // cold reboot from genesis.
+    // cold reboot from genesis. Admit into the `+1` provisional staging slot
+    // so formal-oracle `HotForkAnchorScore` trimming decides retention after
+    // evaluation completes.
     let pinned = staged.descendant_retirer.is_none() && owner.should_pin_first_anchor();
     let admitted = owner.admit_source(
         staged.key,
         staged.source,
         observation.child_content(),
         pinned,
+        true,
         staged.descendant_retirer,
     );
     super::super::formal_trace_emitters::emit_hot_fork_phase_transition(

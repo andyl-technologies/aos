@@ -167,12 +167,14 @@ where
         runner = runner.without_finding_minimization();
     }
 
-    let result = run_guarded_default_campaign_with_repository(
+    let hot_fork_owner = hot_fork_teardown.pool_owner();
+    let result = run_guarded_default_campaign_with_repository_and_hot_fork(
         request,
         runner,
         execution_evidence,
         repository,
         exact_retention,
+        hot_fork_owner.as_ref(),
     );
     hot_fork_teardown.orderly_shutdown();
     result
@@ -394,6 +396,28 @@ pub(super) fn run_guarded_default_campaign_with_repository<R>(
     execution_evidence: QemuAttemptExecutionEvidence,
     repository: Arc<CampaignRepository>,
     exact_retention: Arc<CampaignRunFindingExactRetentionSource>,
+) -> Result<GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError<R::Error>>
+where
+    R: CrucibleExecutionRunner,
+    R::Error: Error + Send + Sync + 'static,
+{
+    run_guarded_default_campaign_with_repository_and_hot_fork(
+        request,
+        runner,
+        execution_evidence,
+        repository,
+        exact_retention,
+        None,
+    )
+}
+
+fn run_guarded_default_campaign_with_repository_and_hot_fork<R>(
+    request: GuardedDefaultCampaignRunRequest,
+    runner: R,
+    execution_evidence: QemuAttemptExecutionEvidence,
+    repository: Arc<CampaignRepository>,
+    exact_retention: Arc<CampaignRunFindingExactRetentionSource>,
+    hot_fork_owner: Option<&Arc<hot_fork::CampaignRunHotForkPoolOwner>>,
 ) -> Result<GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError<R::Error>>
 where
     R: CrucibleExecutionRunner,
@@ -633,6 +657,7 @@ where
             supplemental_finding_oracle: request.supplemental_finding_oracle.as_deref(),
             formal_oracle: request.formal_oracle.as_deref(),
             formal_planner,
+            hot_fork_owner,
             limits: request.limits,
         },
         vec![created_state, running_state],

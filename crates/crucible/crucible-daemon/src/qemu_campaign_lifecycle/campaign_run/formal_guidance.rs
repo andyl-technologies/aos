@@ -98,6 +98,49 @@ pub trait GuardedCampaignFormalOracleEvaluator: Send + Sync {
         configuration: &Configuration,
         quantum_index: u64,
     ) -> Result<GuardedCampaignFormalOracleOutcome, GuardedCampaignFormalOracleError>;
+
+    /// Evaluates the completed attempt's delta trace events while preserving
+    /// any hot-fork `parent_anchor_id` prefix via `AnchorFormalTraceCache`
+    /// (`v2` checkpoint/restore or `v1` ancestor rope replay) and caching
+    /// `child_anchor_id` when promoted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardedCampaignFormalOracleError`] on any fail-closed oracle
+    /// transport, crash, timeout, reset, restore, or protocol error.
+    fn evaluate_attempt_with_anchor(
+        &self,
+        configuration: &Configuration,
+        quantum_index: u64,
+        parent_anchor_id: Option<&str>,
+        child_anchor_id: Option<&str>,
+    ) -> Result<GuardedCampaignFormalOracleOutcome, GuardedCampaignFormalOracleError> {
+        let _ = (parent_anchor_id, child_anchor_id);
+        self.evaluate_attempt(configuration, quantum_index)
+    }
+
+    /// Drops the retained oracle checkpoint/rope entry for an evicted hot-fork
+    /// `anchor_id` (issuing `drop_checkpoint` on `v2` oracles).
+    fn drop_anchor_checkpoint(&self, anchor_id: &str) {
+        let _ = anchor_id;
+    }
+
+    /// Queries attached `v2` choice-scoring oracles (`score_choices`) for
+    /// action-conditioned priors over `choices`.
+    ///
+    /// Returns an empty vector when no attached oracle advertises
+    /// `supports_score_choices`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuardedCampaignFormalOracleError`] on fail-closed transport,
+    /// timeout, or protocol failure.
+    fn score_choices(
+        &self,
+        _choices: &[crucible_campaign::ChoiceCandidate],
+    ) -> Result<Vec<crucible_campaign::SuggestedChoice>, GuardedCampaignFormalOracleError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Shared handle to a [`FormalGuidedPuctPlanner`] synchronized between the
@@ -203,6 +246,28 @@ impl SharedFormalGuidedPlanner {
             Self::Search(planner) => {
                 let mut guard = planner.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.register_branch_point_guidance(branch_point, guidance);
+            }
+        }
+    }
+
+    /// Associates action-conditioned [`crucible_campaign::SuggestedChoice`]
+    /// scores (from `v2` `score_choices`) with `branch_point`.
+    pub(super) fn register_scored_choices(
+        &self,
+        branch_point: BranchPointId,
+        choices: Vec<crucible_campaign::SuggestedChoice>,
+    ) {
+        if choices.is_empty() {
+            return;
+        }
+        match self {
+            Self::Puct(planner) => {
+                let mut guard = planner.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.register_scored_choices(branch_point, choices);
+            }
+            Self::Search(planner) => {
+                let mut guard = planner.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.register_scored_choices(branch_point, choices);
             }
         }
     }
