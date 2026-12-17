@@ -29,7 +29,6 @@ use terrane_core::ident::{FILE_DOMAIN, format_digest, object_id};
 use terrane_core::tree::Node;
 use terrane_format::manifest::decode_manifest;
 use terrane_index::{IndexBuilder, IndexView};
-use terrane_jobs::pack_cache::{GatewayPackCache, atomic_write_bytes};
 use terrane_mount::composefs;
 use terrane_mount::linux::{
     detach_top_mount, mount_erofs_image, mount_overlay, run_mkcomposefs, scan_upper_dir,
@@ -37,6 +36,7 @@ use terrane_mount::linux::{
 use terrane_mount::overlay;
 use terrane_pack::{PackBody, PackCodec};
 
+use super::pack_cache::{GatewayPackCache, atomic_write_bytes};
 use super::store::{AuthCreds, ObjectLoader, StoreHandle};
 use super::{CliError, render_path_bytes, require_store_raw, selected_domain, selected_selector};
 use crate::parser::{Failure, Invocation, Rev, parse_view};
