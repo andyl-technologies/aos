@@ -22,7 +22,7 @@ use terrane_core::base::{Digest, Kind};
 use terrane_format::domain::Domain;
 use terrane_format::keys::StoreKey;
 use terrane_format::wal_keys::WalKey;
-use terrane_pack::{HardenedZstdCodec, PackIndex};
+use terrane_pack::{HardenedZstdCodec, PackIndex, encode_index};
 use terrane_store::backend::{ObjectStore as _, TypedStore};
 use terrane_store::error::StoreError;
 use terrane_store::model::CreateOutcome;
@@ -40,10 +40,12 @@ use super::{DynStore, TerranedService, TerranedState};
 pub(super) const MAX_SURFACE_WAL_RETRIES: usize = 8;
 
 /// Failure returned by [`persist_effects`], tracking how many leading effects
-/// were already created in the backing store.
+/// were already created in the backing store along with their zero-copy pack
+/// buffers.
 pub(super) struct PersistError {
     pub(super) outcome: Outcome,
     pub(super) applied_count: usize,
+    pub(super) persisted_packs: Vec<Option<Bytes>>,
 }
 
 /// Derives the WAL writer identifier for a [`Token`]: first honoring any
@@ -275,9 +277,9 @@ impl TerranedService {
                 )?
             };
 
-            let effects = [wal_effect];
-            match persist_effects(&self.inner.store, &effects).await {
-                Ok(()) => {
+            let mut effects = [wal_effect];
+            match persist_effects(&self.inner.store, &mut effects).await {
+                Ok(persisted_packs) => {
                     let mut state = self.inner.state.write().await;
                     let mut pack_cache = self
                         .inner
@@ -295,6 +297,7 @@ impl TerranedService {
                         &mut object_index,
                         now,
                         &effects,
+                        &persisted_packs,
                     );
                     self.inner.metrics.sync_public_gauges(&state);
                     self.inner
@@ -431,65 +434,196 @@ pub(super) fn build_access_touch_effect(
 
 /// Persists immutable [`Effect`]s sequentially via create-if-absent store calls.
 ///
+/// Moves raw `.pack` buffers out of [`Effect::PutPack`] and [`Effect::PutWalPack`]
+/// into reference-counted [`Bytes`] so neither store persistence nor subsequent
+/// `pack_cache` insertion clones multi-megabyte pack payloads.
+///
 /// Never holds any `state` lock while performing object-store I/O.
 pub(super) async fn persist_effects(
     store: &TypedStore<DynStore>,
-    effects: &[Effect],
-) -> Result<(), PersistError> {
+    effects: &mut [Effect],
+) -> Result<Vec<Option<Bytes>>, PersistError> {
     let backend = store.backend();
-    for (idx, effect) in effects.iter().enumerate() {
-        let ops = effect.operations().map_err(|_| PersistError {
-            outcome: Outcome::Unavailable(5),
-            applied_count: idx,
-        })?;
-        for op in ops {
-            let outcome = match op {
-                StoreOperation::Create { key, value } => {
-                    store.create(&key, Bytes::from(value)).await
-                }
-                StoreOperation::CreateWal { key, value } => {
-                    let rendered = key.render().map_err(|_| PersistError {
-                        outcome: Outcome::Unavailable(5),
-                        applied_count: idx,
-                    })?;
-                    backend.create(&rendered, Bytes::from(value)).await
-                }
-                StoreOperation::CreateCatalog { key, value } => {
-                    let rendered = key.render().map_err(|_| PersistError {
-                        outcome: Outcome::Unavailable(5),
-                        applied_count: idx,
-                    })?;
-                    backend.create(&rendered, Bytes::from(value)).await
-                }
-            };
-            match outcome {
-                Ok(CreateOutcome::Created { .. }) => {}
-                Ok(CreateOutcome::Taken) => {
-                    // Concurrent writer already occupied this immutable slot.
-                    // For content-addressed recalls/endorsements this is idempotent;
-                    // for sequential WAL segments or packs it surfaces Conflict.
-                    match effect {
-                        Effect::PutEndorsement { .. }
-                        | Effect::PutRecall { .. }
-                        | Effect::PutGlobalRecall { .. } => {}
-                        _ => {
+    let mut persisted_packs: Vec<Option<Bytes>> = Vec::with_capacity(effects.len());
+
+    for (idx, effect) in effects.iter_mut().enumerate() {
+        let mut moved_pack: Option<Bytes> = None;
+
+        match effect {
+            Effect::PutPack {
+                domain,
+                pack,
+                nonce,
+                bytes,
+                index,
+            } => {
+                let pack_bytes = Bytes::from(std::mem::take(bytes));
+                let idx_bytes = encode_index(index).map_err(|_| PersistError {
+                    outcome: Outcome::Unavailable(5),
+                    applied_count: idx,
+                    persisted_packs: std::mem::take(&mut persisted_packs),
+                })?;
+                let pack_key = StoreKey::Pack {
+                    domain: domain.clone(),
+                    id: *pack,
+                    nonce: *nonce,
+                };
+                let idx_key = StoreKey::Index {
+                    domain: domain.clone(),
+                    id: *pack,
+                    nonce: *nonce,
+                };
+
+                for outcome in [
+                    store.create(&pack_key, pack_bytes.clone()).await,
+                    store.create(&idx_key, Bytes::from(idx_bytes)).await,
+                ] {
+                    match outcome {
+                        Ok(CreateOutcome::Created { .. }) => {}
+                        Ok(CreateOutcome::Taken) => {
                             return Err(PersistError {
                                 outcome: Outcome::Conflict,
                                 applied_count: idx,
+                                persisted_packs,
+                            });
+                        }
+                        Err(_) => {
+                            return Err(PersistError {
+                                outcome: Outcome::Unavailable(5),
+                                applied_count: idx,
+                                persisted_packs,
                             });
                         }
                     }
                 }
-                Err(_) => {
-                    return Err(PersistError {
-                        outcome: Outcome::Unavailable(5),
-                        applied_count: idx,
-                    });
+                moved_pack = Some(pack_bytes);
+            }
+            Effect::PutWalPack {
+                domain,
+                writer,
+                pack,
+                nonce,
+                bytes,
+                index,
+            } => {
+                let pack_bytes = Bytes::from(std::mem::take(bytes));
+                let idx_bytes = encode_index(index).map_err(|_| PersistError {
+                    outcome: Outcome::Unavailable(5),
+                    applied_count: idx,
+                    persisted_packs: std::mem::take(&mut persisted_packs),
+                })?;
+                let pack_key = WalKey::DeltaPack {
+                    domain: domain.clone(),
+                    writer: writer.clone(),
+                    id: *pack,
+                    nonce: *nonce,
+                }
+                .render()
+                .map_err(|_| PersistError {
+                    outcome: Outcome::Unavailable(5),
+                    applied_count: idx,
+                    persisted_packs: std::mem::take(&mut persisted_packs),
+                })?;
+                let idx_key = WalKey::DeltaIndex {
+                    domain: domain.clone(),
+                    writer: writer.clone(),
+                    id: *pack,
+                    nonce: *nonce,
+                }
+                .render()
+                .map_err(|_| PersistError {
+                    outcome: Outcome::Unavailable(5),
+                    applied_count: idx,
+                    persisted_packs: std::mem::take(&mut persisted_packs),
+                })?;
+
+                for outcome in [
+                    backend.create(&pack_key, pack_bytes.clone()).await,
+                    backend.create(&idx_key, Bytes::from(idx_bytes)).await,
+                ] {
+                    match outcome {
+                        Ok(CreateOutcome::Created { .. }) => {}
+                        Ok(CreateOutcome::Taken) => {
+                            return Err(PersistError {
+                                outcome: Outcome::Conflict,
+                                applied_count: idx,
+                                persisted_packs,
+                            });
+                        }
+                        Err(_) => {
+                            return Err(PersistError {
+                                outcome: Outcome::Unavailable(5),
+                                applied_count: idx,
+                                persisted_packs,
+                            });
+                        }
+                    }
+                }
+                moved_pack = Some(pack_bytes);
+            }
+            other => {
+                let ops = other.operations().map_err(|_| PersistError {
+                    outcome: Outcome::Unavailable(5),
+                    applied_count: idx,
+                    persisted_packs: std::mem::take(&mut persisted_packs),
+                })?;
+                for op in ops {
+                    let outcome = match op {
+                        StoreOperation::Create { key, value } => {
+                            store.create(&key, Bytes::from(value)).await
+                        }
+                        StoreOperation::CreateWal { key, value } => {
+                            let rendered = key.render().map_err(|_| PersistError {
+                                outcome: Outcome::Unavailable(5),
+                                applied_count: idx,
+                                persisted_packs: std::mem::take(&mut persisted_packs),
+                            })?;
+                            backend.create(&rendered, Bytes::from(value)).await
+                        }
+                        StoreOperation::CreateCatalog { key, value } => {
+                            let rendered = key.render().map_err(|_| PersistError {
+                                outcome: Outcome::Unavailable(5),
+                                applied_count: idx,
+                                persisted_packs: std::mem::take(&mut persisted_packs),
+                            })?;
+                            backend.create(&rendered, Bytes::from(value)).await
+                        }
+                    };
+                    match outcome {
+                        Ok(CreateOutcome::Created { .. }) => {}
+                        Ok(CreateOutcome::Taken) => {
+                            // Concurrent writer already occupied this immutable slot.
+                            // For content-addressed recalls/endorsements this is idempotent;
+                            // for sequential WAL segments or packs it surfaces Conflict.
+                            match other {
+                                Effect::PutEndorsement { .. }
+                                | Effect::PutRecall { .. }
+                                | Effect::PutGlobalRecall { .. } => {}
+                                _ => {
+                                    return Err(PersistError {
+                                        outcome: Outcome::Conflict,
+                                        applied_count: idx,
+                                        persisted_packs,
+                                    });
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            return Err(PersistError {
+                                outcome: Outcome::Unavailable(5),
+                                applied_count: idx,
+                                persisted_packs,
+                            });
+                        }
+                    }
                 }
             }
         }
+
+        persisted_packs.push(moved_pack);
     }
-    Ok(())
+
+    Ok(persisted_packs)
 }
 
 /// Applies already-persisted [`Effect`]s into in-memory [`TerranedState`],
@@ -500,13 +634,14 @@ pub(super) fn apply_effects_to_state(
     object_index: &mut ObjectIndex,
     now: u64,
     effects: &[Effect],
+    persisted_packs: &[Option<Bytes>],
 ) {
     let codec = HardenedZstdCodec::default();
     if !effects.is_empty() {
         state.local_write_epoch = state.local_write_epoch.saturating_add(1);
     }
     let write_epoch = state.local_write_epoch;
-    for effect in effects {
+    for (idx, effect) in effects.iter().enumerate() {
         state.gateway.store.apply(now, effect);
         match effect {
             Effect::PutPack {
@@ -516,8 +651,13 @@ pub(super) fn apply_effects_to_state(
                 bytes,
                 index,
             } => {
+                let pack_bytes = persisted_packs
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .cloned()
+                    .unwrap_or_else(|| Bytes::from(bytes.clone()));
                 state.known_domains.insert(domain.clone());
-                object_index.index_pack_bytes(bytes, &codec);
+                object_index.index_pack_bytes(&pack_bytes, &codec);
                 if let Ok(key) = (StoreKey::Pack {
                     domain: domain.clone(),
                     id: *pack,
@@ -529,12 +669,12 @@ pub(super) fn apply_effects_to_state(
                         domain.clone(),
                         *pack,
                         key.clone(),
-                        bytes.len() as u64,
+                        pack_bytes.len() as u64,
                     );
                     state.index_live_pack_rows(domain, *pack, &key, index);
                     state.local_added_pack_keys.insert(key, write_epoch);
                 }
-                pack_cache.insert((domain.clone(), *pack), Bytes::from(bytes.clone()));
+                pack_cache.insert((domain.clone(), *pack), pack_bytes);
                 state
                     .local_added_packs
                     .insert((domain.clone(), *pack), write_epoch);
@@ -547,8 +687,13 @@ pub(super) fn apply_effects_to_state(
                 bytes,
                 index,
             } => {
+                let pack_bytes = persisted_packs
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .cloned()
+                    .unwrap_or_else(|| Bytes::from(bytes.clone()));
                 state.known_domains.insert(domain.clone());
-                object_index.index_pack_bytes(bytes, &codec);
+                object_index.index_pack_bytes(&pack_bytes, &codec);
                 if let Ok(key) = (WalKey::DeltaPack {
                     domain: domain.clone(),
                     writer: writer.clone(),
@@ -561,12 +706,12 @@ pub(super) fn apply_effects_to_state(
                         domain.clone(),
                         *pack,
                         key.clone(),
-                        bytes.len() as u64,
+                        pack_bytes.len() as u64,
                     );
                     state.index_live_pack_rows(domain, *pack, &key, index);
                     state.local_added_pack_keys.insert(key, write_epoch);
                 }
-                pack_cache.insert((domain.clone(), *pack), Bytes::from(bytes.clone()));
+                pack_cache.insert((domain.clone(), *pack), pack_bytes);
                 state
                     .local_added_wal_packs
                     .insert((domain.clone(), writer.clone(), *pack), write_epoch);

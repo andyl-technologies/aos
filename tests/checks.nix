@@ -433,6 +433,11 @@ in rec {
       terrane-kernel-primitives = import ./vm/terrane-kernel-primitives.nix {inherit pkgs testing;};
       terrane-end-to-end-services = import ./vm/terrane-end-to-end-services.nix {inherit pkgs testing;};
       terrane-systemd-stack = mkFixtureVmCheck ./vm/terrane-systemd-stack.nix;
+      terrane-ci-scale = mkFixtureVmCheck ./vm/terrane-ci-scale.nix;
+      terrane-stock-clients = import ./vm/terrane-stock-clients.nix {inherit pkgs testing;};
+      terrane-retention-gc-chaos = import ./vm/terrane-retention-gc-chaos.nix {inherit pkgs testing;};
+      terrane-ha-resilience = import ./vm/terrane-ha-resilience.nix {inherit pkgs testing;};
+      terrane-host-cache-soak = import ./vm/terrane-host-cache-soak.nix {inherit pkgs testing;};
     };
 
   integration = packageChecks // stdenvChecks;

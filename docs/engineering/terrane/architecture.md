@@ -5,11 +5,12 @@ and a unified L0 write-ahead log (WAL) / L1 Prolly labeled-multimap catalog.
 Every byte lives in one object store (`file://`, `s3://`, or `gs://`) with zero
 external database beside it; concurrency, compaction, provenance, and garbage
 collection are coordinated solely through atomic conditional create
-(`If-None-Match: *` / `x-goog-if-generation-match: 0`) and conditional swap
-(`If-Match` / `x-goog-if-generation-match: <gen>`).
+(`If-None-Match: *` / `ifGenerationMatch=0`) and conditional swap
+(`If-Match` / `ifGenerationMatch=<gen>`).
 
-This page maps the nine programs, their trust boundaries, and the end-to-end
-data flows. See [crate-structure.md](crate-structure.md) for the 30-crate
+This page maps the nine programs, their trust boundaries, the demand-driven
+streaming pipeline, storage backends, stock client surfaces, and host-cache
+isolation. See [crate-structure.md](crate-structure.md) for the 31-crate
 dependency graph and [glossary.md](glossary.md) for terminology.
 
 ## Nine-program privilege split (`Terrane.Programs`)
@@ -18,34 +19,84 @@ dependency graph and [glossary.md](glossary.md) for terminology.
 theorems over Terrane's nine programs (eight native Linux binaries packaged by
 [`pkgs/tools/terrane.nix`](../../../pkgs/tools/terrane.nix) plus one
 WebAssembly edge worker packaged by
-[`pkgs/tools/terrane-edge-dist.nix`](../../../pkgs/tools/terrane-edge-dist.nix)):
+[`pkgs/tools/terrane-edge-dist.nix`](../../../pkgs/tools/terrane-edge-dist.nix)),
+continuously audited against
+[`modules/services/terrane.nix`](../../../modules/services/terrane.nix) and
+`terrane-cli` by `terrane-conformance:capability_audit`:
 
-| Program | System user (`UID:GID`) | Store `OpenMode` | Seccomp profile | Exclusive authority |
+| Program | System user (`UID:GID`) | Store `OpenMode` | Seccomp & systemd confinement | Exclusive authority |
 | --- | --- | --- | --- | --- |
-| `terrane` | Caller | Direct or Gateway | — | Holds caller's `0600` token bundle; never writes host cache dirs |
-| `terraned` | `terraned` (`420:420`) | `CreateOnly` | systemd hardening | Serves 15 `/v1` routes, `/healthz`, `/metrics`, and opt-in Nix/REAPI/OCI/Actions surfaces; holds public keys only |
-| `terrane-gc` | `terrane-gc` (`421:421`) | `ReadWrite` | systemd hardening | Sole program allowed to `DELETE` store objects (`one_collector`) |
-| `terrane-cached` | `terrane-cache` (`422:422`) | `ReadOnly` | `terrane_cached_profile()` (`TSYNC`) | Sole writer of `chunks/`, `quarantine/`, `state/` (`one_cache_writer`); fetches upstream blobs and manages S3-FIFO + leases |
-| `terrane-seal` | `terrane-seal` (`423:423`) | None | `terrane_seal_profile()` (`TSYNC`) | Sole writer of `staging/`, `sealed/`, `pending/` (`one_sealed_writer`); `PrivateNetwork=yes`, `AF_UNIX` only (`sealer_isolated`) |
-| `terrane-fuse` | `terrane-fuse` (`424:424`) | None | `RestrictAddressFamilies=AF_UNIX` | Read-only FUSE 7.40 passthrough over `/dev/fuse` in host mount namespace (`fuse_isolated`) |
-| `terrane-compact` | `terrane-compact` (`425:425`) | `CreateSwap` | `terrane_compact_profile()` (`TSYNC`) | Non-deleting L0->L1 compactor (`compactor_never_deletes`); sole reader (`0400`) of Snapshot and Timestamp signing seeds (`one_compactor_signing_keys`) |
+| `terrane` | Caller | Direct or Gateway | — | Holds caller's `0600` token bundle; delegates compaction to `terrane-compact`; never writes host cache dirs |
+| `terraned` | `terraned` (`420:420`) | `CreateOnly` (or `ReadOnly` with `--read-only`) | `Type=notify`, `MemoryMax`, role `0400` `EnvironmentFile`, `InaccessiblePaths` on `store/gc` | Serves 15 `/v1` routes, admin `/healthz`/`/readyz`/`/metrics`, loopback Nix sidecar, REAPI Unix socket, and opt-in Nix/REAPI/OCI/Actions surfaces; holds public keys only |
+| `terrane-gc` | `terrane-gc` (`421:421`) | `ReadWrite` | `Type=notify`, `MemoryMax`, role `0400` `EnvironmentFile` | Sole program allowed to `DELETE` store objects (`one_collector`) |
+| `terrane-cached` | `terrane-cache` (`422:422`) | `ReadOnly` | `terrane_cached_profile()` (`TSYNC`), `Type=notify`, `MemoryMax`, `ReadOnlyPaths` on local store, `InaccessiblePaths` on `store/gc`, role `0400` `EnvironmentFile` | Sole writer of `chunks/`, `quarantine/`, `state/` (`one_cache_writer`); fetches upstream blobs, discovers gateway packs dynamically, and manages `O(1)` S3-FIFO + incremental lease journal |
+| `terrane-seal` | `terrane-seal` (`423:423`) | None | `terrane_seal_profile()` (`TSYNC`), `Type=notify`, `MemoryMax`, `PrivateNetwork=yes`, `AF_UNIX` only | Sole writer of `staging/`, `sealed/`, `pending/` (`one_sealed_writer`, `sealer_isolated`); `poll(2)` reactor decoupling persistent clients from fs-verity sealing workers |
+| `terrane-fuse` | `terrane-fuse` (`424:424`) | None | `terrane_fuse_profile()` (`TSYNC`), `MemoryMax`, `RestrictAddressFamilies=AF_UNIX`, `--require-verity` | Read-only FUSE 7.40 passthrough over `/dev/fuse` in host mount namespace (`fuse_isolated`) with background lease renewal and pinned-mode capability drop |
+| `terrane-compact` | `terrane-compact` (`425:425`) | `CreateSwap` | `terrane_compact_profile()` (`TSYNC`), `Type=notify`, `MemoryMax`, role `0400` `EnvironmentFile` | Non-deleting L0->L1 compactor (`compactor_never_deletes`), online sparse-pack repacker, and sole reader (`0400`) of Snapshot and Timestamp signing seeds (`one_compactor_signing_keys`) |
 | `terrane-job` | Caller | Direct or Gateway | — | Runs sharded tree jobs, writes `ns = "jobs"` WAL `CursorRecord`s, folds shards |
 | `terrane-edge` | Cloudflare Worker | Read-only R2 (`get_object`, `list_prefix`) | WASM sandbox | Stateless 6-route zero-trust Hotcache reader; returns `421` to home gateway for everything else |
+
+## Storage backends and streaming `ObjectStore`
+
+`terrane-store` provides a unified streaming `ObjectStore` trait
+(`get_stream`, `get_range_stream`, `create_stream`, paginated `list_prefix_page`,
+conditional `create` and `swap`) backed by:
+
+- **`FsStore` (`file://`)**: POSIX directory store with V2 sidecar ETag/mtime
+  caching for `O(1)` `head()`, torn-window hardening, and bounded directory
+  caches.
+- **`S3Store` (`s3://` and GCS HMAC interop)**: Multipart `create_stream`,
+  explicit request timeouts, per-attempt header capture resets, fail-closed
+  `Last-Modified` validation, and automatic SDK retries disabled on conditional
+  `PutObject` so post-commit 5xx/transport drops never turn into false `412`
+  `Taken`/`Mismatch` outcomes.
+- **`GcsJsonStore` (`gs://`)**: Native Google Cloud Storage JSON API client
+  using `ifGenerationMatch=0` / `ifGenerationMatch=<gen>` conditional writes,
+  resumable `create_stream` uploads, ranged streaming reads, paginated listing,
+  and pluggable `GcsTokenSource` authentication (static/env, GCE metadata
+  server, and ADC/WIF STS + IAM impersonation).
+
+All lease-holding daemons (`terrane-compact` and `terrane-gc`) share
+`FencedLease<L>` (`terrane-store::fenced_lease`), sampling monotonic
+`CLOCK_BOOTTIME` strictly before acquisition/renewal RPCs, renewing proactively
+at half-window, and verifying `STORE` UUID before destructive phases.
+
+## Demand-driven catalog and streaming pack pipeline
+
+Every Terrane reader and writer (`terraned`, `terrane-cli`, `terrane-jobs`,
+`terrane-tiers`, and `aos-sandbox`) runs on four bounded-memory abstractions in
+`terrane-store` rather than eagerly hydrating whole stores or buffering large
+artifacts in RAM:
+
+- **`CatalogClient`**: Resolves verified L1 manifests (`_latest` hint +
+  Ed25519 `Snapshot`/`Timestamp` verification + fail-closed global and domain
+  recalls) overlaid with incremental L0 WAL segments behind byte-budgeted LRU
+  caches (`shard_cache_bytes`).
+- **`DemandPackReader`**: Serves arbitrary object reads via ranged `.pack`
+  frame fetches (`get_range` / HTTP `206 Partial Content`) with per-frame
+  digest verification and chunked streaming (`read_stream`).
+- **`StreamingPackWriter`**: Chunks incoming streams through `StreamingChunker`
+  (FastCDC), deduplicates live objects in `O(log N)`, seals zstd `TRNPACK`
+  packs at `32 MiB` (`SEAL_AT`), and uploads `.pack` before `.idx` in strict
+  create-before-reference order.
+- **`WalPublisher`**: Appends signed sequential L0 WAL segments with CAS
+  `Taken` retry loops that preserve already-uploaded `delta_packs` across
+  retries.
 
 ## End-to-end data flows
 
 ### Write path (CLI / surface -> L0 WAL)
 
 ```text
-terrane / terrane-job / surface client
-  │  1. Chunk files (FastCDC) + build Prolly nodes + sign Commit
-  │  2. POST /v1/<domain>/has  (batch presence check)
-  │  3. PUT  /v1/<domain>/wal/<writer>/packs/<id>  (data pack, then metadata pack)
-  │  4. POST /v1/<domain>/wal/<writer>  (If-None-Match: *, signed sequential WAL segment)
+terrane / terrane-job / stock surface client
+  │  1. Stream chunks (StreamingChunker) + deduplicate via POST /v1/<domain>/has
+  │  2. Stream 32 MiB TRNPACKs via StreamingPackWriter (PUT /packs/<id> or /wal/<w>/packs/<id>)
+  │  3. Append signed sequential WAL segment via WalPublisher (If-None-Match: *)
   ▼
-terraned (UID 420, OpenMode::CreateOnly)
-  │  Verifies token chain, PoP, ReplayCache, active TokenId recalls,
+terraned (UID 420, OpenMode::CreateOnly, zero-copy pack persistence)
+  │  Verifies token chain, PoP (64-shard ShardedReplayCache), active recalls,
   │  pack framing/digests, WAL chain (seq, prev_wal_hash, catalog_id)
+  │  Multi-step surface uploads stream directly to disk-backed stagingDir
   ▼
 Home Object Store (file:// | s3:// | gs://)
 ```
@@ -55,15 +106,42 @@ Direct-store writes (`file://`, `s3://`, `gs://`) run the same four-phase
 while gateway writes strip `Effect::PutDeltaIndex` (`Transport::Gateway`) so
 `terraned` verifies the pack and derives `.idx` server-side.
 
-### Compaction path (L0 WAL -> L1 Prolly multimap)
+### Zonal read-only sidecar and stock client surfaces
+
+`terraned` supports two deployment roles over the same bucket:
+
+- **Home read/write gateway (`OpenMode::CreateOnly`)**: Accepts `/v1` writes
+  and opt-in Nix, REAPI v2, OCI Distribution v1.1, and GitHub Actions Cache v2
+  mutations using either `Authorization: Terrane` + `Terrane-Proof` or opt-in
+  per-surface/per-repo `Authorization: Bearer` rules
+  (`gateway.surfaceBearerTokens`), `SO_PEERCRED`-scoped local REAPI Unix
+  sockets (`--reapi-unix-socket` for stock `bazel --remote_cache=unix://...`),
+  and loopback-only Nix sidecar listeners (`--loopback-nix-listener` strictly
+  bound to `127.0.0.1` / `[::1]` for stock `nix copy` / `nix build`).
+- **Zonal read-only reader (`--read-only --write-gateway <URL>`)**: Opens the
+  home store strictly in `OpenMode::ReadOnly` with zero write probes, serves
+  all reads locally via `CatalogClient` + `DemandPackReader`, and forwards
+  mutating stock-client surface requests (such as local `nix copy --to` on the
+  loopback Nix listener) to the upstream home `--write-gateway`.
+
+All four protocol surfaces share `SurfaceCatalogDescriptor` and an `O(N log N)`
+`ProtectionIndex` (`terrane-surfaces::descriptor`) so WAL metadata carries real
+payload byte sizes and cross-record closure references (`reapi-ac -> reapi-cas`,
+Nix `References:`, OCI 6-stratum DAG, and Actions baseline vs PR priority).
+
+### Compaction and online sparse-pack repacking (`terrane-compact`)
 
 ```text
-terrane-compact (UID 425, OpenMode::CreateSwap, TSYNC seccomp)
-  │  1. Acquire <domain>/leases/compact (CLOCK_BOOTTIME fenced)
-  │  2. Validate per-writer L0 WAL prefixes (isolate gaps/corrupt writers)
-  │  3. Fold into L1 Prolly multimap + run retention (TTL / quota / LRU touches)
-  │  4. Commit crash-safely:
-  │     pack-dir shards -> multimap shards -> Hotcache (Bloom) ->
+terrane-compact (UID 425, OpenMode::CreateSwap, TSYNC seccomp, --all-domains)
+  │  1. Acquire <domain>/leases/compact (FencedLease, CLOCK_BOOTTIME fenced)
+  │  2. Validate per-writer L0 WAL prefixes (isolate corrupt/equivocating writers)
+  │  3. Fold O(Delta) into L1 Prolly multimap + decoupled periodic retention
+  │     sweeps (payload-byte quota_bytes, idle_ttl, ProtectionIndex closures)
+  │  4. Optional online sparse-pack repacking (--repack-threshold): stream
+  │     single-witness live objects from fragmented packs into consolidated
+  │     32 MiB main packs (zero DELETE calls)
+  │  5. Commit crash-safely:
+  │     pack-dir shards -> multimap shards -> dynamic Hotcache (Bloom) ->
   │     Manifest -> signed Snapshot -> signed Timestamp -> _latest hint
   ▼
 Home Object Store (zero DELETE calls)
@@ -76,33 +154,46 @@ Edge read:  client -> terrane-edge (WASM) -> R2 (get/list only)
                       ├─ 6 served routes & no uncompacted WAL -> verify Snapshot/Timestamp/Hotcache/Recalls -> 200 / 307
                       └─ write / scan / ?all=1 / live WAL -> 421 NotServed(home) -> client re-signs to terraned
 
-Host mount: workload -> kernel VFS -> terrane-fuse (UID 424, FUSE 7.40 passthrough)
-                                         │  SCM_RIGHTS + SO_PEERCRED (cache.sock)
+Host mount: workload -> kernel VFS -> terrane-fuse (UID 424, FUSE 7.40 passthrough, TSYNC seccomp)
+                                         │  SCM_RIGHTS + SO_PEERCRED (cache.sock) + background lease renewal
                                          ▼
-                                      terrane-cached (UID 422, S3-FIFO + leases)
+                                      terrane-cached (UID 422, O(1) arena S3-FIFO + append-only lease journal)
+                                         │  dynamic gateway pack discovery (GET /v1/<domain>/packs)
                                          │  reassemble fd -> SCM_RIGHTS (seal.sock)
                                          ▼
-                                      terrane-seal (UID 423, PrivateNetwork=yes)
-                                         │  FS_IOC_ENABLE_VERITY + linkat(staging -> sealed)
+                                      terrane-seal (UID 423, PrivateNetwork=yes, poll(2) reactor)
+                                         │  FS_IOC_ENABLE_VERITY + Step-7 BLAKE3 check + linkat(staging -> sealed)
                                          ▼
                                       ext4 (-O verity,project,quota, -o prjquota)
 ```
 
+`terrane-cached` maintains an `O(1)` arena-indexed S3-FIFO eviction engine with
+persisted partial eviction progress, an append-only incremental lease journal
+with compaction (`state/leases.journal`), a bounded LRU pack-index cache, and
+dynamic gateway pack discovery (`GET /v1/<domain>/packs`) so newly pushed packs
+are resolved without restarting the cache daemon.
+
 ### Reclamation path (two-mark catalog GC)
 
-`terrane-gc` (UID `421`, `OpenMode::ReadWrite`) acquires `gc/lease`, runs a
-budget-bounded Phase 1 mark across all domains (preserving cross-domain
-`private/<name> -> public` references) and a Phase 2 pack reachability walk,
-tombstones unreachable packs and metadata past `timing.grace` under `gc/trash/`,
-`gc/trash-wal/`, and `gc/trash-meta/`, restores any tombstoned object that
-becomes reachable again, and deletes strictly in `.idx` -> `.pack` -> tombstone
-order only after a second mark past `grace`.
+`terrane-gc` (UID `421`, `OpenMode::ReadWrite`) acquires `gc/lease` via
+`FencedLease`, runs a deduplicated, bounded-concurrency Phase 1 mark across all
+domains (validating WAL signatures against configured `issuer_keys`, verifying
+companion `Snapshot` signatures against `snapshot_keys`, preserving cross-domain
+`private/<name> -> public` references, and isolating corrupt WALs) and a Phase 2
+pack reachability walk. Unreachable and repacked sparse packs and metadata past
+`timing.grace` are tombstoned under `gc/trash/`, `gc/trash-wal/`, and
+`gc/trash-meta/`, restored on mark resurgence, and deleted strictly in `.idx` ->
+`.pack` -> tombstone order after a second mark past `grace`. Accepted L1
+manifests are deleted strictly tail-only (`min(seq)`) so pinned older manifests
+never cause interior chain holes, while orphaned snapshot-less manifests and
+domain-scoped `PROBE` artifacts age out cleanly past `grace`.
 
 ## Key invariants across subsystem boundaries
 
 - **Single source of specification**: every wire codec, state transition, and
-  security check is mirrored in `formal/terrane/` and locked by 862
-  conformance vectors in `terrane-conformance`
+  security check is mirrored in `formal/terrane/` and locked by 876
+  conformance vectors plus daemon-level conformance and capability-isolation
+  audits in `terrane-conformance`
   ([testing-and-gates.md](testing-and-gates.md)).
 - **Existence hiding**: every unauthorized `/v1/<domain>/...` request maps to
   `404 Absent` (`Wire.Gateway.handle_agree`, `Domains.observe_agree`), and

@@ -35,7 +35,7 @@ use terrane_surfaces::reapi::{
     self, BlobDigest, Capabilities, Compressor, DEFAULT_MAX_TREE_DEPTH, DigestAlg,
     REAPI_AC_NAMESPACE, REAPI_CAS_NAMESPACE, action_key, action_result_content_id,
     cas_blob_content_id, decode_reapi_action_meta, decode_reapi_blob_meta, digest_of, empty_digest,
-    encode_reapi_action_meta, encode_reapi_blob_meta,
+    encode_reapi_action_meta_with_details, encode_reapi_blob_meta_with_size,
 };
 
 fn valid_digest(d: &BlobDigest) -> bool {
@@ -593,7 +593,9 @@ async fn has_cas_blob(
 }
 
 /// Fail-closed transitive output verification for an `ActionResult` directly
-/// against `ns = "reapi-cas"` on demand (zero `state.to_store()` cloning!).
+/// against `ns = "reapi-cas"` on demand (zero `state.to_store()` cloning!),
+/// returning the sorted deduplicated list of referenced `reapi-cas` catalog
+/// keys (`<alg>:<hex>`) for compaction closure protection.
 async fn verify_action_result_outputs_on_demand(
     service: &TerranedService,
     domain: &Domain,
@@ -601,7 +603,7 @@ async fn verify_action_result_outputs_on_demand(
     alg: DigestAlg,
     raw_ar: &[u8],
     now: u64,
-) -> Result<(), (i32, String)> {
+) -> Result<Vec<Vec<u8>>, (i32, String)> {
     let result = ActionResult::decode(raw_ar).map_err(|_| {
         (
             GRPC_INVALID_ARGUMENT,
@@ -611,6 +613,7 @@ async fn verify_action_result_outputs_on_demand(
 
     let mut direct_blobs: Vec<BlobDigest> = Vec::new();
     let mut dir_queue: Vec<(BlobDigest, usize)> = Vec::new();
+    let mut referenced_cas_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
 
     for file in &result.output_files {
         if let Some(d) = &file.digest {
@@ -658,6 +661,7 @@ async fn verify_action_result_outputs_on_demand(
                     "action result references missing CAS Tree blob".to_owned(),
                 ));
             };
+            referenced_cas_keys.insert(action_key(&tree_blob));
             let parsed_tree = Tree::decode(raw_tree.as_slice()).map_err(|_| {
                 (
                     GRPC_INVALID_ARGUMENT,
@@ -712,6 +716,8 @@ async fn verify_action_result_outputs_on_demand(
     for bd in &direct_blobs {
         if !has_cas_blob(service, domain, policy, bd, now).await {
             missing_direct += 1;
+        } else {
+            referenced_cas_keys.insert(action_key(bd));
         }
     }
     if missing_direct > 0 {
@@ -738,6 +744,7 @@ async fn verify_action_result_outputs_on_demand(
                     .to_owned(),
             ));
         };
+        referenced_cas_keys.insert(action_key(&dir_digest));
         let dir_hash = blake3_hash(&raw_dir);
         if !seen_dirs.insert(dir_hash) {
             continue;
@@ -756,13 +763,14 @@ async fn verify_action_result_outputs_on_demand(
                         .to_owned(),
                 ));
             }
+            referenced_cas_keys.insert(action_key(&file_digest));
         }
         for sub_digest in subdirs {
             dir_queue.push((sub_digest, depth + 1));
         }
     }
 
-    Ok(())
+    Ok(referenced_cas_keys.into_iter().collect())
 }
 
 /// Serves the JSON capabilities discovery endpoint `/reapi/v2/capabilities`.
@@ -1546,13 +1554,13 @@ async fn handle_batch_update_blobs(
             continue;
         }
 
-        let Ok((cref, _)) = pack_writer
+        let Ok((cref, written_size)) = pack_writer
             .write_content_stream(std::io::Cursor::new(&raw))
             .await
         else {
             return persistence_failure_response(SurfaceId::Reapi, domain);
         };
-        let Some(meta) = encode_reapi_blob_meta(&cref) else {
+        let Some(meta) = encode_reapi_blob_meta_with_size(&cref, written_size) else {
             return persistence_failure_response(SurfaceId::Reapi, domain);
         };
         wal_entries.push(WalEntry {
@@ -1699,11 +1707,19 @@ async fn handle_update_action_result(
     let action_result = req.action_result.unwrap_or_default();
     let encoded_ar = raw_action_result.unwrap_or_else(|| action_result.encode_to_vec());
 
-    if let Err((code, msg)) =
-        verify_action_result_outputs_on_demand(service, domain, policy, alg, &encoded_ar, now).await
+    let referenced_cas_keys = match verify_action_result_outputs_on_demand(
+        service,
+        domain,
+        policy,
+        alg,
+        &encoded_ar,
+        now,
+    )
+    .await
     {
-        return grpc_error(code, &msg);
-    }
+        Ok(keys) => keys,
+        Err((code, msg)) => return grpc_error(code, &msg),
+    };
 
     let Ok((bundle, writer)) = service
         .resolve_surface_writer(SurfaceId::Reapi, domain, now)
@@ -1712,13 +1728,15 @@ async fn handle_update_action_result(
         return persistence_failure_response(SurfaceId::Reapi, domain);
     };
     let mut pack_writer = service.open_surface_pack_writer(domain, writer.clone());
-    let Ok((cref, _)) = pack_writer
+    let Ok((cref, written_size)) = pack_writer
         .write_content_stream(std::io::Cursor::new(&encoded_ar))
         .await
     else {
         return persistence_failure_response(SurfaceId::Reapi, domain);
     };
-    let Some(meta) = encode_reapi_action_meta(&cref) else {
+    let Some(meta) =
+        encode_reapi_action_meta_with_details(&cref, written_size, &referenced_cas_keys)
+    else {
         return persistence_failure_response(SurfaceId::Reapi, domain);
     };
     let entry = WalEntry {
@@ -2034,13 +2052,13 @@ async fn handle_bytestream_write(
         return persistence_failure_response(SurfaceId::Reapi, domain);
     };
     let mut pack_writer = service.open_surface_pack_writer(domain, writer.clone());
-    let Ok((cref, _)) = pack_writer
+    let Ok((cref, written_size)) = pack_writer
         .write_content_stream(std::io::Cursor::new(&raw))
         .await
     else {
         return persistence_failure_response(SurfaceId::Reapi, domain);
     };
-    let Some(meta) = encode_reapi_blob_meta(&cref) else {
+    let Some(meta) = encode_reapi_blob_meta_with_size(&cref, written_size) else {
         return persistence_failure_response(SurfaceId::Reapi, domain);
     };
     let entry = WalEntry {
@@ -2558,7 +2576,7 @@ async fn handle_bytestream_write_streamed(
     let Ok((cref, written_size)) = pack_writer.write_content_stream(async_file).await else {
         return persistence_failure_response(SurfaceId::Reapi, domain);
     };
-    let Some(meta) = encode_reapi_blob_meta(&cref) else {
+    let Some(meta) = encode_reapi_blob_meta_with_size(&cref, written_size) else {
         return persistence_failure_response(SurfaceId::Reapi, domain);
     };
     let entry = WalEntry {
