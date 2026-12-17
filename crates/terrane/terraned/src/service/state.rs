@@ -727,7 +727,7 @@ impl GatewayReader for WireAdapter<'_> {
         &self.config.policies
     }
 
-    fn closure_of(&self, record: &Record) -> Option<Digest> {
+    fn publish_root_of(&self, record: &Record) -> Option<Digest> {
         record_closure_of(record)
     }
 
@@ -1030,7 +1030,7 @@ fn resolve_single_key(
                 &config.policies,
                 |_| Vec::new(),
                 endorsements,
-                record_closure_of,
+                |_| None,
                 rec,
             )
         })
