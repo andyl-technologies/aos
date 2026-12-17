@@ -78,7 +78,7 @@ let
     aos.apm.registries.example = {
       url = "https://registry.example/aos";
       trustKeys = ["example:Ed25519:QUJDREVGR0g=" "example:Ed25519:SUpLTE1OT1A="];
-      caches = [{url = "file:///var/lib/aos-cache";}];
+      caches = [{url = "https://cache.registry.example/aos";}];
       rootOwnerSigners = ["release-provenance"];
     };
   };
@@ -121,7 +121,7 @@ in {
   mismatchedOperatorRejected = assert rejects {aos.apm.configKeys.ops = ["other:Ed25519:QUJDREVGR0g="];}; true;
   emptyAnchorRejected = assert rejects {aos.apm.configKeys.ops = [];}; true;
   signedWithoutAnchorRejected = assert rejects {aos.config.evalAtBoot.trust = "signed";}; true;
-  registryRotation = assert registry.config.environment.etc."apm/trusted-keys.d/example.pub".text == "example:Ed25519:QUJDREVGR0g=\nexample:Ed25519:SUpLTE1OT1A=\n"; assert lib.hasInfix "public_key = \"example:Ed25519:QUJDREVGR0g=\"" registry.config.environment.etc."apm/registries.d/example.toml".text; true;
+  registryRotation = assert assertionsPass registry; assert registry.config.environment.etc."apm/trusted-keys.d/example.pub".text == "example:Ed25519:QUJDREVGR0g=\nexample:Ed25519:SUpLTE1OT1A=\n"; assert lib.hasInfix "public_key = \"example:Ed25519:QUJDREVGR0g=\"" registry.config.environment.etc."apm/registries.d/example.toml".text; true;
   registryRootOwnerPolicy = assert registry.config.aos.apm.registries.example.rootOwnerSigners == ["release-provenance"]; assert lib.hasInfix ''root_owner_signers = ["release-provenance"]'' registry.config.environment.etc."apm/registries.d/example.toml".text; true;
   defaultRegistryRootOwnerPolicy = assert default.config.aos.apm.registries.andyl.rootOwnerSigners == []; true;
   invalidRegistryNameRejected = assert rejects {
@@ -147,6 +147,27 @@ in {
     aos.apm.registries.evil = {
       url = "https://registry.example/a\"\nrequired = false";
       trustKeys = ["evil:Ed25519:QUJDREVGR0g="];
+    };
+  }; true;
+  remoteHttpRegistryCacheUrlRejected = assert rejects {
+    aos.apm.registries.insecure = {
+      url = "https://registry.example/aos";
+      trustKeys = ["insecure:Ed25519:QUJDREVGR0g="];
+      caches = [{url = "http://cache.registry.example/aos";}];
+    };
+  }; true;
+  fileRegistryCacheUrlRejected = assert rejects {
+    aos.apm.registries.local = {
+      url = "https://registry.example/aos";
+      trustKeys = ["local:Ed25519:QUJDREVGR0g="];
+      caches = [{url = "file:///var/lib/aos-cache";}];
+    };
+  }; true;
+  tomlInjectionRegistryCacheUrlRejected = assert rejects {
+    aos.apm.registries.evil = {
+      url = "https://registry.example/aos";
+      trustKeys = ["evil:Ed25519:QUJDREVGR0g="];
+      caches = [{url = "https://cache.registry.example/a\"\npriority = 999";}];
     };
   }; true;
   registryTomlEscapesUrlAsJson = assert lib.hasInfix ''url = "https://registry.example/a\"\n[registry.signing]\nrequired = false"'' escapedInjectionToml; true;

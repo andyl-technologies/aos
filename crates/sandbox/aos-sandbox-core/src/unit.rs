@@ -331,6 +331,7 @@ mod tests {
         for sc in [
             "unshare",
             "setns",
+            "clone3",
             "bpf",
             "perf_event_open",
             "ptrace",

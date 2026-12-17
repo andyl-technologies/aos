@@ -1623,7 +1623,7 @@ pub fn ensure_file_beneath_no_symlinks(
     let fd = openat2_from_fd(
         parent_fd.as_fd(),
         leaf,
-        (libc::O_RDONLY | libc::O_CREAT | libc::O_NOFOLLOW) as u64,
+        (libc::O_RDONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK) as u64,
         u64::from(mode),
         RESOLVE_STRICT_BENEATH,
     )?;
@@ -1712,7 +1712,8 @@ pub fn write_file_beneath_no_symlinks(
     let fd = openat2_from_fd(
         parent_fd.as_fd(),
         leaf,
-        (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW) as u64,
+        (libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            as u64,
         u64::from(mode),
         RESOLVE_STRICT_BENEATH,
     )?;
@@ -2551,5 +2552,28 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(&host_file).unwrap(), b"original");
+    }
+
+    #[test]
+    fn file_beneath_helpers_reject_guest_fifo_without_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let upper = tmp.path().join("upper");
+        fs::create_dir_all(&upper).unwrap();
+        let fifo_path = upper.join("trap.fifo");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: Creating a named FIFO inside our private temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+        let anchor = open_dir_anchor(&upper).unwrap();
+        // Neither helper may block on a guest-created FIFO without a peer.
+        assert!(ensure_file_beneath_no_symlinks(anchor.as_fd(), "trap.fifo", 0o644).is_err());
+        assert!(
+            write_file_beneath_no_symlinks(anchor.as_fd(), "trap.fifo", b"data", 0o644, true)
+                .is_err()
+        );
+        assert!(
+            write_file_beneath_no_symlinks(anchor.as_fd(), "trap.fifo", b"data", 0o644, false)
+                .is_err()
+        );
     }
 }

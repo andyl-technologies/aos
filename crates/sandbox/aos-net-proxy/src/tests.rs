@@ -2965,3 +2965,60 @@ async fn mirror_same_origin_prefix_auth_url_cap_staging_cap_and_corrupt_l2_fallb
     assert_eq!(recovered.sha256, sha256);
     assert_eq!(up_http.calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn daemon_config_wires_denied_cidrs_suffixes_and_fetch_semaphore_eviction() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg: crate::NetProxyDaemonConfig = serde_json::from_value(serde_json::json!({
+        "cacheDir": dir.path(),
+        "deniedCidrs": ["198.51.100.0/24"],
+        "deniedHostSuffixes": [".internal", ".run.app", ".googleapis.com"],
+        "egress": {
+            "mode": "attenuated-network",
+            "mirrors": [],
+            "allowHttp": false,
+            "allowIpv6": false,
+            "allowTaintedExplicitCidr": false,
+            "maxUrlLen": 2048
+        }
+    }))
+    .unwrap();
+    let server = crate::NetProxyServer::from_config(&cfg).unwrap();
+
+    let mut ctx = public_ctx(777);
+    ctx.network = Network {
+        dns: true,
+        allow: vec![Allow {
+            target: Target::Internet,
+            proto: Some(Proto::Tcp),
+            port: Some(443),
+        }],
+        publish: Vec::new(),
+        host_allowlist: Vec::new(),
+    };
+    let digest = hex::encode(Sha256::digest(b"hello"));
+
+    // Denied host suffix from daemon config is enforced by FetchProxy.
+    let err = server
+        .fetch_proxy
+        .fetch_verified(
+            &ctx,
+            &["https://secret.run.app/blob".to_string()],
+            FetchHashAlg::Sha256,
+            &digest,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ProxyError::PolicyDenied { .. }), "{err:?}");
+    // Running fetch for sandbox 777 created a per-sandbox semaphore entry.
+    assert_eq!(server.fetch_proxy.tracked_sandbox_semaphores(), 1);
+
+    // Removing sandbox 777 from PolicyRegistry evicts FetchProxy's semaphore too.
+    server.registry.remove(777).await;
+    assert_eq!(server.fetch_proxy.tracked_sandbox_semaphores(), 0);
+
+    // Invalid deniedCidrs fails closed on from_config.
+    let mut bad_cfg = cfg;
+    bad_cfg.denied_cidrs = vec!["not-a-cidr".to_string()];
+    assert!(crate::NetProxyServer::from_config(&bad_cfg).is_err());
+}

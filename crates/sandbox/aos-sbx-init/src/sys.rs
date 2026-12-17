@@ -217,7 +217,10 @@ pub fn install_init_seccomp_filter() -> io::Result<()> {
 ///
 /// In ephemeral mode, additionally denies `unshare`, `setns`, `bpf`,
 /// `perf_event_open`, `ptrace`, `mount`, `fsopen`, `fsmount`, `move_mount`,
-/// `open_tree`, and every `AF_NETLINK` socket family with `EPERM`.
+/// `open_tree`, `clone` with any `CLONE_NEW*` namespace-creation flag, and
+/// every `AF_NETLINK` socket family with `EPERM`, and denies `clone3`
+/// unconditionally with `ENOSYS` so glibc `pthread_create` falls back cleanly
+/// to legacy `clone`.
 ///
 /// # Errors
 /// Returns an I/O error if `PR_SET_NO_NEW_PRIVS` or `seccomp(SECCOMP_SET_MODE_FILTER)` fails.
@@ -247,7 +250,6 @@ pub fn install_init_seccomp_filter_for_mode(ephemeral: bool) -> io::Result<()> {
     const BPF_ABS: u16 = 0x20;
     const BPF_JMP: u16 = 0x05;
     const BPF_JEQ: u16 = 0x10;
-    #[cfg(target_arch = "x86_64")]
     const BPF_JSET: u16 = 0x40;
     const BPF_K: u16 = 0x00;
     const BPF_RET: u16 = 0x06;
@@ -255,6 +257,7 @@ pub fn install_init_seccomp_filter_for_mode(ephemeral: bool) -> io::Result<()> {
     const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
     const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
     const DENY_EPERM: u32 = SECCOMP_RET_ERRNO | (libc::EPERM as u32);
+    const DENY_ENOSYS: u32 = SECCOMP_RET_ERRNO | (libc::ENOSYS as u32);
 
     const OFF_NR: u32 = 0;
     const OFF_ARCH: u32 = 4;
@@ -265,6 +268,8 @@ pub fn install_init_seccomp_filter_for_mode(ephemeral: bool) -> io::Result<()> {
     const AF_NETLINK: u32 = 16;
     const NETLINK_NETFILTER: u32 = 12;
     const TIOCSTI: u32 = 0x5412;
+    const EPHEMERAL_BLOCKED_CLONE_FLAGS: u32 =
+        aos_sandbox_core::confine::EPHEMERAL_BLOCKED_CLONE_FLAGS;
 
     #[cfg(target_arch = "x86_64")]
     const AUDIT_ARCH: u32 = 0xc000_003e;
@@ -273,6 +278,8 @@ pub fn install_init_seccomp_filter_for_mode(ephemeral: bool) -> io::Result<()> {
 
     let sys_ioctl = libc::SYS_ioctl as u32;
     let sys_socket = libc::SYS_socket as u32;
+    let sys_clone = libc::SYS_clone as u32;
+    let sys_clone3 = libc::SYS_clone3 as u32;
 
     let mut program = vec![
         SockFilter {
@@ -345,6 +352,59 @@ pub fn install_init_seccomp_filter_for_mode(ephemeral: bool) -> io::Result<()> {
                 k: DENY_EPERM,
             });
         }
+
+        // Deny `clone3` unconditionally with `ENOSYS` so glibc `pthread_create`
+        // falls back cleanly to legacy `clone` without allowing uninspectable
+        // pointer-argument `clone3` namespace flags.
+        program.extend_from_slice(&[
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: sys_clone3,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: DENY_ENOSYS,
+            },
+        ]);
+
+        // Deny `clone(flags, ...)` whenever any `CLONE_NEW*` namespace-creation
+        // flag is set; permit thread/fork `clone` calls without namespace flags.
+        program.extend_from_slice(&[
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 4,
+                k: sys_clone,
+            },
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFF_ARG0_LO,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JSET | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: EPHEMERAL_BLOCKED_CLONE_FLAGS,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: DENY_EPERM,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+        ]);
 
         // Deny all `socket(AF_NETLINK, _, _)` calls in ephemeral workers.
         program.extend_from_slice(&[
@@ -527,6 +587,59 @@ mod tests {
             if ptrace_rc == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
             {
                 unsafe { libc::_exit(14) };
+            }
+
+            // `clone3` must fail unconditionally with ENOSYS (for glibc fallback).
+            let mut clone_args = [0u64; 11];
+            // SAFETY: Testing seccomp rejection of `clone3` with zeroed args struct.
+            let clone3_rc = unsafe {
+                libc::syscall(
+                    libc::SYS_clone3,
+                    clone_args.as_mut_ptr(),
+                    std::mem::size_of_val(&clone_args),
+                )
+            };
+            if clone3_rc >= 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS)
+            {
+                unsafe { libc::_exit(16) };
+            }
+
+            // `clone` with any namespace flag must fail with EPERM.
+            for (idx, flag) in [
+                libc::CLONE_NEWUSER,
+                libc::CLONE_NEWNET,
+                libc::CLONE_NEWNS,
+                libc::CLONE_NEWPID,
+                libc::CLONE_NEWIPC,
+                libc::CLONE_NEWUTS,
+                libc::CLONE_NEWCGROUP,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                // SAFETY: Testing seccomp rejection of `clone` with namespace creation flags.
+                let clone_rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_clone,
+                        (flag | libc::SIGCHLD) as libc::c_ulong,
+                        0usize,
+                        0usize,
+                        0usize,
+                        0usize,
+                    )
+                };
+                if clone_rc >= 0
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+                {
+                    unsafe { libc::_exit(20 + idx as i32) };
+                }
+            }
+
+            // Normal thread creation (`clone3 -> ENOSYS -> clone`) remains allowed.
+            let joined = std::thread::spawn(|| 42u32).join();
+            if !matches!(joined, Ok(42)) {
+                unsafe { libc::_exit(17) };
             }
 
             // Regular `AF_UNIX` sockets remain allowed.

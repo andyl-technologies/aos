@@ -195,6 +195,9 @@
       allowedPeerUids = [0];
       extraCaBundle = cfg.netProxy.extraCaBundle;
       terraneReapiSocket = cfg.netProxy.terraneReapiSocket;
+      sandboxSubnet = cfg.subnet;
+      deniedCidrs = cfg.netProxy.deniedCidrs;
+      deniedHostSuffixes = cfg.netProxy.deniedHostSuffixes;
       egress = netProxyEgressConfig;
     }
     // lib.optionalAttrs cfg.netProxy.connectAllowed {
@@ -839,6 +842,12 @@ in {
                 }
                 // lib.optionalAttrs (cfg.buildBroker.reapiSocketPath != null) {
                   AOS_TERRANE_REAPI_SOCKET = cfg.buildBroker.reapiSocketPath;
+                }
+                // lib.optionalAttrs (cfg.buildBroker.substituterUrls != []) {
+                  AOS_BUILD_BROKER_SUBSTITUTER_URLS = lib.concatStringsSep "," cfg.buildBroker.substituterUrls;
+                }
+                // lib.optionalAttrs cfg.buildBroker.allowOnDemandSubstitute {
+                  AOS_BUILD_BROKER_ALLOW_ON_DEMAND_SUBSTITUTE = "1";
                 }
                 // lib.optionalAttrs cfg.netProxy.enable (
                   {

@@ -31,7 +31,7 @@ use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256, Sha512};
-use tokio::sync::{Mutex, Semaphore, watch};
+use tokio::sync::{Semaphore, watch};
 
 use super::policy::{
     EgressAuthorizer, FetchEgressMode, FetchRequestContext, MirrorEndpoint, ParsedTarget,
@@ -234,7 +234,7 @@ pub struct FetchProxy {
     mirror_auth: Arc<dyn MirrorAuthProvider>,
     observer: Arc<dyn ProxyObserver>,
     global_sem: Arc<Semaphore>,
-    per_sandbox_sems: Mutex<BTreeMap<u64, Arc<Semaphore>>>,
+    per_sandbox_sems: Arc<std::sync::Mutex<BTreeMap<u64, Arc<Semaphore>>>>,
     inflight: std::sync::Mutex<InflightMap>,
     raw_staging_bytes: Arc<AtomicU64>,
 }
@@ -261,10 +261,30 @@ impl FetchProxy {
             mirror_auth,
             observer,
             global_sem: Arc::new(Semaphore::new(global_permits)),
-            per_sandbox_sems: Mutex::new(BTreeMap::new()),
+            per_sandbox_sems: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             inflight: std::sync::Mutex::new(BTreeMap::new()),
             raw_staging_bytes: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Registers a teardown hook on `registry` so removing a sandbox from
+    /// [`crate::admin::PolicyRegistry`] immediately evicts its per-sandbox
+    /// fetch concurrency semaphore.
+    pub fn attach_policy_registry(&self, registry: &crate::admin::PolicyRegistry) {
+        let weak_sems = Arc::downgrade(&self.per_sandbox_sems);
+        registry.on_remove(move |sandbox_id| {
+            if let Some(sems) = weak_sems.upgrade()
+                && let Ok(mut map) = sems.lock()
+            {
+                map.remove(&sandbox_id);
+            }
+        });
+    }
+
+    /// Returns the number of per-sandbox semaphore entries currently tracked.
+    #[must_use]
+    pub fn tracked_sandbox_semaphores(&self) -> usize {
+        self.per_sandbox_sems.lock().map_or(0, |map| map.len())
     }
 
     fn validate_url_count(&self, urls: &[String]) -> Result<(), ProxyError> {
@@ -953,7 +973,10 @@ impl FetchProxy {
 
         let sbx_permit = if let Some(id) = sandbox_id {
             let sem = {
-                let mut map = self.per_sandbox_sems.lock().await;
+                let mut map = self
+                    .per_sandbox_sems
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 Arc::clone(map.entry(id).or_insert_with(|| {
                     Arc::new(Semaphore::new(self.config.max_inflight_per_sandbox.max(1)))
                 }))
