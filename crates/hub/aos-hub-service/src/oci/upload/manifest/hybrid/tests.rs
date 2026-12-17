@@ -32,6 +32,7 @@ struct Storage {
     authorization: String,
     revoke_after_projection: Arc<Mutex<Option<(Arc<Database>, String)>>>,
     compositions: Arc<std::sync::atomic::AtomicUsize>,
+    provide_managed_effect: bool,
 }
 
 #[async_trait::async_trait]
@@ -151,7 +152,11 @@ impl SurfaceWriteProvider for Storage {
         _: &SurfacePlacementRecord,
         expires_at: Option<u64>,
     ) -> Result<Option<aos_hub_db::hybrid_ingress::OciDocumentEffect>> {
-        Ok(Some(fixture_effect(expires_at)))
+        if self.provide_managed_effect {
+            Ok(Some(fixture_effect(expires_at)))
+        } else {
+            Ok(None)
+        }
     }
 
     async fn compose_oci_document(
@@ -225,11 +230,26 @@ impl SurfaceWriteProvider for Storage {
 }
 
 async fn fixture() -> (RpcService, RegistryRecord, OciRepositoryRecord, Storage) {
-    fixture_with_database(Arc::new(Database::open_in_memory().await.unwrap())).await
+    fixture_with_database_and_effect(Arc::new(Database::open_in_memory().await.unwrap()), true)
+        .await
 }
 
+async fn fixture_without_managed_effect()
+-> (RpcService, RegistryRecord, OciRepositoryRecord, Storage) {
+    fixture_with_database_and_effect(Arc::new(Database::open_in_memory().await.unwrap()), false)
+        .await
+}
+
+#[cfg(feature = "postgres")]
 async fn fixture_with_database(
     db: Arc<Database>,
+) -> (RpcService, RegistryRecord, OciRepositoryRecord, Storage) {
+    fixture_with_database_and_effect(db, true).await
+}
+
+async fn fixture_with_database_and_effect(
+    db: Arc<Database>,
+    provide_managed_effect: bool,
 ) -> (RpcService, RegistryRecord, OciRepositoryRecord, Storage) {
     let org_id = db.create_org("manifest", "Manifest").await.unwrap();
     let org = db.org_by_id(org_id).await.unwrap().unwrap();
@@ -336,6 +356,7 @@ async fn fixture_with_database(
         authorization: format!("Bearer {token}"),
         revoke_after_projection: Arc::default(),
         compositions: Arc::default(),
+        provide_managed_effect,
     };
     let service = RpcService::new(
         db.clone(),
@@ -1403,6 +1424,221 @@ async fn absent_or_changed_effect_is_refused_before_quota_or_provider_reservatio
             .is_err());
     }
 
+    assert_eq!(
+        service
+            .db
+            .org_usage(registry.org_id.unwrap())
+            .await
+            .unwrap(),
+        initial
+    );
+    assert_eq!(
+        storage
+            .compositions
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert!(storage.objects.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn managed_hybrid_manifest_and_index_complete_without_managed_effect() {
+    let (service, registry, repository, storage) = fixture_without_managed_effect().await;
+
+    // 1. Push an ImageManifest with a runnable image config when oci_document_effect returns None.
+    let manifest_bytes = runnable_manifest(&service, &repository, &storage).await;
+    let manifest_digest = Sha256Digest::digest(&manifest_bytes);
+    let mut manifest_preflight = preflight(&manifest_bytes);
+    manifest_preflight.media_type = MediaType::OciImageManifest;
+    manifest_preflight.managed_effect = None;
+
+    let mut manifest_headers = index_headers(&storage);
+    manifest_headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/vnd.oci.image.manifest.v1+json"),
+    );
+
+    let preflight_response = service
+        .serve_hybrid_manifest(
+            &registry,
+            &repository,
+            storage.owner.clone(),
+            "hub.example.test",
+            ManifestReference::Digest(manifest_digest),
+            manifest_headers.clone(),
+            None,
+            Body::from(serde_json::to_vec(&manifest_preflight).unwrap()),
+            "preflight",
+        )
+        .await;
+    assert_eq!(preflight_response.status(), StatusCode::OK);
+    let manifest_admission: HybridOciManifestAdmission = serde_json::from_slice(
+        &to_bytes(preflight_response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(manifest_admission.managed_effect.is_none());
+
+    storage.objects.lock().unwrap().insert(
+        manifest_admission.staging_object_key.clone(),
+        manifest_bytes.clone(),
+    );
+    let manifest_query = format!(
+        "{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={}",
+        manifest_admission.upload_id
+    );
+    let manifest_response = service
+        .serve_hybrid_manifest(
+            &registry,
+            &repository,
+            storage.owner.clone(),
+            "hub.example.test",
+            ManifestReference::Digest(manifest_digest),
+            manifest_headers.clone(),
+            Some(&manifest_query),
+            Body::from("{}"),
+            "complete",
+        )
+        .await;
+    let manifest_status = manifest_response.status();
+    let manifest_body = to_bytes(manifest_response.into_body(), 65536)
+        .await
+        .unwrap();
+    assert_eq!(
+        manifest_status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&manifest_body)
+    );
+    assert_eq!(
+        storage
+            .objects
+            .lock()
+            .unwrap()
+            .get(&aos_hub_db::db::oci_blob_object_key(manifest_digest))
+            .unwrap(),
+        &manifest_bytes
+    );
+
+    // 2. Push an ImageIndex referencing the manifest with a tag when managed_effect is None.
+    let index = aos_oci_types::ImageIndex {
+        schema_version: 2,
+        media_type: Some(MediaType::OciImageIndex),
+        artifact_type: None,
+        manifests: vec![aos_oci_types::Descriptor {
+            media_type: MediaType::OciImageManifest,
+            digest: manifest_digest,
+            size: manifest_bytes.len() as u64,
+            urls: Vec::new(),
+            annotations: aos_oci_types::Annotations::new(),
+            data: None,
+            artifact_type: None,
+            platform: Some(aos_oci_types::Platform::linux_amd64()),
+        }],
+        subject: None,
+        annotations: aos_oci_types::Annotations::new(),
+    };
+    let index_bytes = aos_oci_types::to_canonical_json(&index).unwrap();
+    let index_digest = Sha256Digest::digest(&index_bytes);
+    let mut index_preflight = preflight(&index_bytes);
+    index_preflight.media_type = MediaType::OciImageIndex;
+    index_preflight.managed_effect = None;
+    let tag_ref = ManifestReference::Tag(aos_oci_types::Tag::parse("v1").unwrap());
+
+    let index_preflight_response = service
+        .serve_hybrid_manifest(
+            &registry,
+            &repository,
+            storage.owner.clone(),
+            "hub.example.test",
+            tag_ref.clone(),
+            index_headers(&storage),
+            None,
+            Body::from(serde_json::to_vec(&index_preflight).unwrap()),
+            "preflight",
+        )
+        .await;
+    assert_eq!(index_preflight_response.status(), StatusCode::OK);
+    let index_admission: HybridOciManifestAdmission = serde_json::from_slice(
+        &to_bytes(index_preflight_response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(index_admission.managed_effect.is_none());
+
+    storage.objects.lock().unwrap().insert(
+        index_admission.staging_object_key.clone(),
+        index_bytes.clone(),
+    );
+    let index_query = format!(
+        "{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={}",
+        index_admission.upload_id
+    );
+    let index_response = service
+        .serve_hybrid_manifest(
+            &registry,
+            &repository,
+            storage.owner.clone(),
+            "hub.example.test",
+            tag_ref,
+            index_headers(&storage),
+            Some(&index_query),
+            Body::from("{}"),
+            "complete",
+        )
+        .await;
+    let index_status = index_response.status();
+    let index_body = to_bytes(index_response.into_body(), 65536).await.unwrap();
+    assert_eq!(
+        index_status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&index_body)
+    );
+    assert_eq!(
+        storage
+            .objects
+            .lock()
+            .unwrap()
+            .get(&aos_hub_db::db::oci_blob_object_key(index_digest))
+            .unwrap(),
+        &index_bytes
+    );
+    let indexed_tags = service.db.oci_tags(repository.id, 10, None).await.unwrap();
+    let indexed_tag = indexed_tags
+        .iter()
+        .find(|tag| tag.name.as_str() == "v1")
+        .unwrap();
+    assert_eq!(indexed_tag.digest, index_digest);
+}
+
+#[tokio::test]
+async fn unexpected_managed_effect_is_refused_when_provider_returns_none() {
+    let (service, registry, repository, storage) = fixture_without_managed_effect().await;
+    let bytes = b"body carrying an unconfigured managed effect";
+    let initial = service
+        .db
+        .org_usage(registry.org_id.unwrap())
+        .await
+        .unwrap();
+    let unexpected = preflight(bytes);
+    assert!(unexpected.managed_effect.is_some());
+
+    let response = service
+        .reserve_hybrid_manifest_authorized(
+            &registry,
+            &repository,
+            &storage.owner,
+            &ManifestReference::Digest(Sha256Digest::digest(bytes)),
+            unexpected,
+            now() + 300,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         service
             .db

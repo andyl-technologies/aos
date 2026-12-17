@@ -79,6 +79,7 @@ mod control;
 mod fetch;
 mod frozen;
 mod frozen_head;
+mod oci_projection;
 mod protected_inspection;
 mod read_retry;
 #[cfg(test)]
@@ -280,6 +281,7 @@ pub struct RemoteStorageWorkClient {
     capabilities_endpoint: String,
     binding_control_endpoint: String,
     frozen_cleanup_endpoint: String,
+    oci_projection_endpoint: String,
     deployment_id: String,
     key: StorageWorkKey,
     http: reqwest::Client,
@@ -350,6 +352,11 @@ impl RemoteStorageWorkClient {
             origin.origin().ascii_serialization(),
             aos_hub_db::storage_work::binding_custody::STORAGE_FROZEN_CLEANUP_CUSTODY_PATH
         );
+        let oci_projection_endpoint = format!(
+            "{}{}",
+            origin.origin().ascii_serialization(),
+            aos_hub_db::oci_projection::guard::OCI_PROJECTION_PATH
+        );
         let http = aos_http::client::build_client(
             &aos_http::client::HttpClientConfig::default()
                 .with_redirect_policy(aos_http::client::RedirectPolicy::None)
@@ -364,6 +371,7 @@ impl RemoteStorageWorkClient {
             capabilities_endpoint,
             binding_control_endpoint,
             frozen_cleanup_endpoint,
+            oci_projection_endpoint,
             deployment_id,
             key: StorageWorkKey::new(key)?,
             http,
@@ -2135,6 +2143,15 @@ impl SurfaceFetch for HybridSurfaceFetch {
         cursor: Option<&aos_hub_db::tree_projection::GitTreeCursor>,
     ) -> Result<Option<aos_hub_db::tree_projection::GitTreeEntriesPage>> {
         tree_projection::inspect(self, oid, names, cursor).await
+    }
+
+    async fn oci_document_projection(
+        &self,
+        path: &str,
+        descriptor: &aos_oci_types::Descriptor,
+        admission: Option<&aos_hub_db::hybrid_ingress::HybridOciManifestAdmission>,
+    ) -> Result<Option<aos_hub_db::oci_projection::guard::VerifiedOciProjection>> {
+        oci_projection::project(self, path, descriptor, admission).await
     }
 
     fn describe(&self) -> String {

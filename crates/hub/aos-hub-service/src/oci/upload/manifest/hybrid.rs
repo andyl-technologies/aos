@@ -240,9 +240,7 @@ impl RpcService {
                     unavailable_response("manifest effect acceptance is unavailable", false)
                 })?
         };
-        if (external && request.managed_effect.is_some())
-            || (!external && (managed_effect.is_none() || managed_effect != request.managed_effect))
-        {
+        if managed_effect != request.managed_effect {
             return Err(unavailable_response(
                 "manifest effect original is unavailable or changed",
                 false,
@@ -596,8 +594,8 @@ impl RpcService {
                 .oci_document_effect(&placement, u64::try_from(upload.expires_at).ok())
                 .await
             {
-                Ok(Some(effect)) => Some(effect),
-                _ => {
+                Ok(effect) => effect,
+                Err(_) => {
                     return unavailable_response(
                         "manifest original effect acceptance is unavailable",
                         false,
