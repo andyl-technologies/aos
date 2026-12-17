@@ -107,6 +107,9 @@ impl SystemdClient {
     /// bind-mounts it read-only at `/run/host/registry` for offline `apm install`.
     /// When `slice_override` is `Some`, assigns the unit to that explicit
     /// ancestor-chain slice (`aos-sandbox-p<...>.slice`).
+    /// When `ephemeral_output_binds` is non-empty for an [`InitMode::Ephemeral`]
+    /// worker, bind-mounts `/build` and each declared `/nix/store/<output>` path
+    /// writable over the read-only `/nix/store` from `<worker>/work/.aos-out/`.
     ///
     /// # Errors
     /// Returns an error if `StartTransientUnit` or waiting for the start job fails.
@@ -120,11 +123,24 @@ impl SystemdClient {
         has_host_config: bool,
         host_registry: Option<&str>,
         slice_override: Option<&str>,
+        ephemeral_output_binds: &[EphemeralOutputBind],
+        allow_kvm: bool,
     ) -> Result<(), String> {
         let unit_name = unit(host.id);
         let _ = self.reset_failed_unit(&unit_name).await;
 
-        let full_argv = build_nspawn_argv(nspawn_bin, host, spec, host_registry);
+        let scoped_nix = crate::scoped_store::scoped_store_state_path(host.id)
+            .is_file()
+            .then(|| crate::scoped_store::scoped_nix_parent_dir(host.id));
+        let full_argv = build_nspawn_argv_with_options(
+            nspawn_bin,
+            host,
+            spec,
+            host_registry,
+            scoped_nix.as_deref(),
+            ephemeral_output_binds,
+            allow_kvm,
+        );
 
         let mut props: Vec<(String, Value<'_>)> = Vec::new();
         let mut device_allow: Vec<(String, String)> = Vec::new();
@@ -154,6 +170,11 @@ impl SystemdClient {
                 }
                 "DeviceAllow" => {
                     if let Some((dev, perms)) = val.split_once(' ') {
+                        // Defense-in-depth: never expose `/dev/kvm` unless BOTH
+                        // `host_policy.allow_kvm` and `spec.kvm` are true.
+                        if dev == "/dev/kvm" && !(allow_kvm && spec.kvm) {
+                            continue;
+                        }
                         device_allow.push((dev.to_string(), perms.to_string()));
                     }
                 }
@@ -642,6 +663,17 @@ impl SystemdClient {
     }
 }
 
+/// One declared derivation output bind-mounted writable onto its real
+/// `/nix/store/<hash>-<name>` path inside an ephemeral build worker while
+/// remaining backed by `<worker>/work/.aos-out/<name>` on the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EphemeralOutputBind {
+    /// Derivation output name (for example `"out"`, `"dev"`, `"lib"`).
+    pub name: String,
+    /// Target real Nix store path (for example `"/nix/store/<32-nixbase32>-pkg"`).
+    pub store_path: String,
+}
+
 /// Builds the full `systemd-nspawn` argument vector, inserting an optional
 /// read-only `/run/host/registry` bind mount right before `--` when
 /// `host_registry` refers to an existing host directory, and switching to the
@@ -657,20 +689,20 @@ pub fn build_nspawn_argv(
     let scoped_nix = crate::scoped_store::scoped_store_state_path(host.id)
         .is_file()
         .then(|| crate::scoped_store::scoped_nix_parent_dir(host.id));
-    build_nspawn_argv_with_scoped_nix(nspawn_bin, host, spec, host_registry, scoped_nix.as_deref())
+    build_nspawn_argv_with_options(
+        nspawn_bin,
+        host,
+        spec,
+        host_registry,
+        scoped_nix.as_deref(),
+        &[],
+        spec.kvm,
+    )
 }
 
 /// Builds the full `systemd-nspawn` argument vector with an explicit optional
 /// `MS_SHARED` `/nix` parent staging directory for scoped `terrane-fuse`
 /// mounts.
-///
-/// When `scoped_nix_parent` is `Some(dir)`:
-/// - `--bind-ro=<Store>:/nix/store` (or `--bind=...`) is replaced by
-///   `--bind-ro=<dir>:/nix` so `MOVE_MOUNT_BENEATH` reloads on `<dir>/store`
-///   propagate atomically into the running container's `/nix/store`.
-/// - `--bind-ro=<host.init>` is relocated to `--bind-ro=<host.init>:/run/host/init`
-///   and invoked as `/run/host/init` so PID 1 never sits as a submount inside
-///   `/nix/store` and cannot detach on `/nix/store` reload.
 #[must_use]
 pub fn build_nspawn_argv_with_scoped_nix(
     nspawn_bin: &str,
@@ -679,9 +711,64 @@ pub fn build_nspawn_argv_with_scoped_nix(
     host_registry: Option<&str>,
     scoped_nix_parent: Option<&Path>,
 ) -> Vec<String> {
+    build_nspawn_argv_with_options(
+        nspawn_bin,
+        host,
+        spec,
+        host_registry,
+        scoped_nix_parent,
+        &[],
+        spec.kvm,
+    )
+}
+
+/// Builds the full `systemd-nspawn` argument vector with optional scoped
+/// `terrane-fuse` `/nix` parent staging, ephemeral `/nix/store/<output>` +
+/// `/build` bind mounts, and defense-in-depth `allow_kvm` enforcement.
+///
+/// When `scoped_nix_parent` is `Some(dir)`:
+/// - `--bind-ro=<Store>:/nix/store` (or `--bind=...`) is replaced by
+///   `--bind-ro=<dir>:/nix` so `MOVE_MOUNT_BENEATH` reloads on `<dir>/store`
+///   propagate atomically into the running container's `/nix/store`.
+/// - `--bind-ro=<host.init>` is relocated to `--bind-ro=<host.init>:/run/host/init`
+///   and invoked as `/run/host/init` so PID 1 never sits as a submount inside
+///   `/nix/store` and cannot detach on `/nix/store` reload.
+///
+/// When `spec.init_mode == InitMode::Ephemeral` and `ephemeral_output_binds`
+/// is non-empty, binds `<work_root>/.aos-build:/build` and each
+/// `<work_root>/.aos-out/<name>:<store_path>` writable on top of the read-only
+/// `/nix/store` mount.
+#[must_use]
+pub fn build_nspawn_argv_with_options(
+    nspawn_bin: &str,
+    host: &UnitHost,
+    spec: &Spec,
+    host_registry: Option<&str>,
+    scoped_nix_parent: Option<&Path>,
+    ephemeral_output_binds: &[EphemeralOutputBind],
+    allow_kvm: bool,
+) -> Vec<String> {
     let mut full_argv = Vec::new();
     full_argv.push(nspawn_bin.to_string());
     full_argv.extend(unit_argv(host, spec));
+
+    // Defense-in-depth: strip `/dev/kvm` bind unless BOTH host policy and spec allow it.
+    if !(allow_kvm && spec.kvm) {
+        let sep_idx = full_argv
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(full_argv.len());
+        let mut idx = 0;
+        let mut end = sep_idx;
+        while idx < end {
+            if full_argv[idx] == "--bind=/dev/kvm" {
+                full_argv.remove(idx);
+                end -= 1;
+            } else {
+                idx += 1;
+            }
+        }
+    }
 
     if let Some(nix_parent) = scoped_nix_parent {
         let store_path = aos_sandbox_core::layout::Runtime::Store.path(host.id);
@@ -727,6 +814,36 @@ pub fn build_nspawn_argv_with_scoped_nix(
             } else if let Some(sep_idx) = full_argv.iter().position(|arg| arg == "--") {
                 full_argv.insert(sep_idx, var_bind);
             }
+        }
+    }
+
+    if spec.init_mode == InitMode::Ephemeral && !ephemeral_output_binds.is_empty() {
+        let rw_work = PathBuf::from(run_dir(host.id)).join("rw/work");
+        let work_root = if rw_work.is_dir() {
+            rw_work
+        } else {
+            PathBuf::from(sandbox_dir(host.id)).join("work")
+        };
+
+        let mut extra_binds = Vec::with_capacity(1 + ephemeral_output_binds.len());
+        extra_binds.push(format!(
+            "--bind={}:/build",
+            work_root.join(".aos-build").display()
+        ));
+        for bind in ephemeral_output_binds {
+            extra_binds.push(format!(
+                "--bind={}:{}",
+                work_root.join(".aos-out").join(&bind.name).display(),
+                bind.store_path
+            ));
+        }
+
+        if let Some(sep_idx) = full_argv.iter().position(|arg| arg == "--") {
+            for (offset, bind_arg) in extra_binds.into_iter().enumerate() {
+                full_argv.insert(sep_idx + offset, bind_arg);
+            }
+        } else {
+            full_argv.extend(extra_binds);
         }
     }
 
@@ -810,6 +927,7 @@ mod tests {
                 disk: 536_870_912,
             },
             fuse: false,
+            kvm: false,
             user: 0,
             group: 0,
             workdir: "/work".to_string(),
@@ -864,5 +982,94 @@ mod tests {
             &scoped[scoped.len() - 3..],
             &["--", "/run/host/init", "--ephemeral"]
         );
+    }
+
+    #[test]
+    fn build_nspawn_argv_with_options_stages_real_store_outputs_and_gates_kvm() {
+        let host = UnitHost {
+            id: 11,
+            slot: 2,
+            uid_base: 1_048_576,
+            init: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sbx-init".to_string(),
+        };
+        let mut spec = Spec {
+            version: 1,
+            name: "wrk".to_string(),
+            base: "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-base".to_string(),
+            roots: Vec::new(),
+            attachments: Vec::new(),
+            caches: Vec::new(),
+            secrets: Vec::new(),
+            sockets: Vec::new(),
+            network: Network::default(),
+            limits: Limits {
+                memory: 536_870_912,
+                cpu: 200,
+                tasks: 256,
+                disk: 536_870_912,
+            },
+            fuse: false,
+            kvm: true,
+            user: 0,
+            group: 0,
+            workdir: "/work".to_string(),
+            env: Vec::new(),
+            nesting: NestingSpec::default(),
+            init_mode: InitMode::Ephemeral,
+        };
+        let binds = vec![
+            EphemeralOutputBind {
+                name: "out".to_string(),
+                store_path: "/nix/store/cccccccccccccccccccccccccccccccc-hello".to_string(),
+            },
+            EphemeralOutputBind {
+                name: "dev".to_string(),
+                store_path: "/nix/store/dddddddddddddddddddddddddddddddd-hello-dev".to_string(),
+            },
+        ];
+
+        // Host policy denies KVM -> `--bind=/dev/kvm` stripped even if `spec.kvm == true`.
+        let denied_kvm = build_nspawn_argv_with_options(
+            "systemd-nspawn",
+            &host,
+            &spec,
+            None,
+            None,
+            &binds,
+            false,
+        );
+        assert!(!denied_kvm.contains(&"--bind=/dev/kvm".to_string()));
+        assert!(denied_kvm.iter().any(|a| a.ends_with("/.aos-build:/build")));
+        assert!(denied_kvm.iter().any(|a| {
+            a.ends_with("/.aos-out/out:/nix/store/cccccccccccccccccccccccccccccccc-hello")
+        }));
+        assert!(denied_kvm.iter().any(|a| {
+            a.ends_with("/.aos-out/dev:/nix/store/dddddddddddddddddddddddddddddddd-hello-dev")
+        }));
+
+        // Host policy allows KVM -> `--bind=/dev/kvm` retained.
+        let allowed_kvm = build_nspawn_argv_with_options(
+            "systemd-nspawn",
+            &host,
+            &spec,
+            None,
+            None,
+            &binds,
+            true,
+        );
+        assert!(allowed_kvm.contains(&"--bind=/dev/kvm".to_string()));
+
+        // Systemd mode ignores ephemeral output binds.
+        spec.init_mode = InitMode::Systemd;
+        let systemd_argv = build_nspawn_argv_with_options(
+            "systemd-nspawn",
+            &host,
+            &spec,
+            None,
+            None,
+            &binds,
+            false,
+        );
+        assert!(!systemd_argv.iter().any(|a| a.ends_with(":/build")));
     }
 }

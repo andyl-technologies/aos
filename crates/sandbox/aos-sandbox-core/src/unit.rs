@@ -51,7 +51,8 @@ pub fn properties_with_slice(
     let slice_name = match slice_override {
         Some(explicit) => explicit.to_string(),
         None => {
-            let self_id = (spec.nesting.max_depth > 0).then_some(host.id);
+            let self_id =
+                (spec.nesting.max_depth > 0 || spec.nesting.build_broker).then_some(host.id);
             match spec.nesting.parent {
                 Some(parent_id) => sandbox_slice_for_chain(&[parent_id], self_id),
                 None if self_id.is_some() => sandbox_slice_for_chain(&[], self_id),
@@ -89,6 +90,9 @@ pub fn properties_with_slice(
 
     if spec.fuse {
         props.push(("DeviceAllow".to_string(), "/dev/fuse rwm".to_string()));
+    }
+    if spec.kvm {
+        props.push(("DeviceAllow".to_string(), "/dev/kvm rw".to_string()));
     }
 
     props
@@ -173,6 +177,10 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
         ));
     }
 
+    if spec.kvm {
+        args.push("--bind=/dev/kvm".to_string());
+    }
+
     for secret in &spec.secrets {
         args.push(format!(
             "--load-credential={}:{}",
@@ -217,6 +225,7 @@ mod tests {
                 disk: 1_073_741_824,
             },
             fuse: false,
+            kvm: false,
             network: Network::default(),
             attachments: Vec::new(),
             secrets: Vec::new(),
@@ -343,5 +352,27 @@ mod tests {
             "--restrict-address-families=AF_UNIX AF_INET AF_INET6"
         );
         assert_eq!(args.last().map(String::as_str), Some("--ephemeral"));
+    }
+
+    #[test]
+    fn build_broker_gets_parent_slice_and_kvm_emits_device_allow_and_bind() {
+        let mut spec = sample_spec(NestingSpec {
+            max_depth: 0,
+            max_children: 0,
+            parent: None,
+            disk_pool: 0,
+            build_broker: true,
+        });
+        let props = properties(&sample_host(19), &spec);
+        assert_eq!(slice_prop(&props), "aos-sandbox-p19.slice");
+        assert!(props.contains(&("DevicePolicy".to_string(), "closed".to_string())));
+        assert!(!props.contains(&("DeviceAllow".to_string(), "/dev/kvm rw".to_string())));
+        assert!(!argv(&sample_host(19), &spec).contains(&"--bind=/dev/kvm".to_string()));
+
+        spec.kvm = true;
+        let kvm_props = properties(&sample_host(19), &spec);
+        assert!(kvm_props.contains(&("DevicePolicy".to_string(), "closed".to_string())));
+        assert!(kvm_props.contains(&("DeviceAllow".to_string(), "/dev/kvm rw".to_string())));
+        assert!(argv(&sample_host(19), &spec).contains(&"--bind=/dev/kvm".to_string()));
     }
 }

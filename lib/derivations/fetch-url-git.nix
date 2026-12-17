@@ -42,6 +42,7 @@
       inherit name system;
       builder = "builtin:fetchurl";
       url = builtins.head resolvedUrls;
+      urls = resolvedUrls;
 
       # Fixed-output derivation attributes
       outputHash = sha256;

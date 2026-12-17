@@ -245,23 +245,29 @@ pub fn policy_from_json(value: &Value) -> Result<SandboxProxyPolicy, ProxyError>
     let mut host_allowlist = Vec::new();
     if let Some(arr) = value.get("hostAllowlist").and_then(Value::as_array) {
         for item in arr {
-            let pat = match item.get("kind").and_then(Value::as_str) {
-                Some("exact") => HostPattern::Exact(
-                    item.get("value")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                ),
-                Some("wildcard") => HostPattern::Wildcard(
-                    item.get("value")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                ),
-                _ => {
-                    return Err(ProxyError::Ipc {
-                        message: "invalid `hostAllowlist` entry".to_string(),
-                    });
+            let pat = if let Some(raw) = item.as_str() {
+                HostPattern::parse(raw).ok_or_else(|| ProxyError::PolicyDenied {
+                    reason: format!("malformed hostAllowlist entry `{raw}`"),
+                })?
+            } else {
+                match item.get("kind").and_then(Value::as_str) {
+                    Some("exact") => HostPattern::Exact(
+                        item.get("value")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    ),
+                    Some("wildcard") => HostPattern::Wildcard(
+                        item.get("value")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                    ),
+                    _ => {
+                        return Err(ProxyError::Ipc {
+                            message: "invalid `hostAllowlist` entry".to_string(),
+                        });
+                    }
                 }
             };
             if !pat.valid() {

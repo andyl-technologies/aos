@@ -8,8 +8,8 @@ use crate::addr::{Cidr, LINK_LOCAL, LOOPBACK, RESERVED, UNSPECIFIED, block_size}
 use crate::alloc::{UID_SPAN, address as alloc_address, gateway as alloc_gateway};
 use crate::authz::AuthzPolicy;
 use crate::spec::{
-    AttachSource, Publish, SchemaError, SecretSource, Spec, Target, as_object, field_err, get_str,
-    get_str_list, get_u32, get_u64, parse_terrane_base, valid_store_path,
+    AttachSource, Publish, SchemaError, SecretSource, Spec, Target, as_object, field_err,
+    get_bool_or, get_str, get_str_list, get_u32, get_u64, parse_terrane_base, valid_store_path,
 };
 use crate::text::beneath;
 
@@ -113,6 +113,10 @@ pub struct HostPolicy {
     /// Optional host directory containing an offline APM package registry
     /// bind-mounted read-only at `/run/host/registry`.
     pub host_registry: Option<String>,
+    /// Whether opt-in `/dev/kvm` passthrough may be granted to sandboxes.
+    pub allow_kvm: bool,
+    /// Whether host `uid 0` (root / system service owner) is exempt from `max_per_user`.
+    pub root_exempt_from_max_per_user: bool,
 }
 
 /// Policy refusal reason produced by [`HostPolicy::refusals`].
@@ -142,6 +146,8 @@ pub enum Refusal {
     Internet,
     /// Publish rule at `index` is outside the owner's publish authority.
     Publish(usize),
+    /// Spec requested `/dev/kvm` while `policy.allow_kvm` is false.
+    Kvm,
 }
 
 impl Refusal {
@@ -161,6 +167,7 @@ impl Refusal {
             Self::Destination(i) => ("destination", Some(i.to_string())),
             Self::Internet => ("internet", None),
             Self::Publish(i) => ("publish", Some(i.to_string())),
+            Self::Kvm => ("kvm", None),
         }
     }
 
@@ -346,6 +353,9 @@ impl HostPolicy {
                 out.push(Refusal::Publish(index));
             }
         }
+        if spec.kvm && !self.allow_kvm {
+            out.push(Refusal::Kvm);
+        }
 
         out
     }
@@ -442,6 +452,8 @@ impl HostPolicy {
             init: get_str(obj, "init")?.to_string(),
             terrane,
             host_registry,
+            allow_kvm: get_bool_or(obj, "allowKvm", false)?,
+            root_exempt_from_max_per_user: get_bool_or(obj, "rootExemptFromMaxPerUser", false)?,
         })
     }
 
@@ -481,6 +493,8 @@ impl HostPolicy {
             "publishHigh": self.publish_high,
             "init": self.init,
             "hostRegistry": self.host_registry,
+            "allowKvm": self.allow_kvm,
+            "rootExemptFromMaxPerUser": self.root_exempt_from_max_per_user,
             "terrane": {
                 "enabled": self.terrane.enabled,
                 "store": self.terrane.store,
@@ -534,6 +548,8 @@ mod tests {
             init: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sbx-init".to_string(),
             terrane: TerranePolicy::default(),
             host_registry: None,
+            allow_kvm: false,
+            root_exempt_from_max_per_user: false,
         }
     }
 
@@ -563,5 +579,85 @@ mod tests {
                 "expected destination {bad_dest} to invalidate HostPolicy"
             );
         }
+    }
+
+    #[test]
+    fn kvm_passthrough_is_policy_gated_and_root_exemption_honors_capacity_and_pool() {
+        use crate::daemon::{ExistingSandbox, admit};
+        use crate::nesting::NestingSpec;
+        use crate::spec::{InitMode, Limits, Network};
+
+        let mut pol = sample_policy(Vec::new());
+        let mut spec = Spec {
+            version: 1,
+            name: "vm".to_string(),
+            base: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-base".to_string(),
+            roots: Vec::new(),
+            limits: Limits {
+                memory: 536_870_912,
+                cpu: 200,
+                tasks: 256,
+                disk: 1_073_741_824,
+            },
+            fuse: false,
+            kvm: true,
+            network: Network::default(),
+            attachments: Vec::new(),
+            secrets: Vec::new(),
+            sockets: Vec::new(),
+            caches: Vec::new(),
+            user: 0,
+            group: 0,
+            workdir: "/work".to_string(),
+            env: Vec::new(),
+            init_mode: InitMode::Systemd,
+            nesting: NestingSpec::default(),
+        };
+
+        assert_eq!(pol.refusals("/home/u", false, &spec), vec![Refusal::Kvm]);
+        pol.allow_kvm = true;
+        assert!(pol.refusals("/home/u", false, &spec).is_empty());
+
+        spec.kvm = false;
+        pol.allow_kvm = false;
+        assert!(pol.refusals("/home/u", false, &spec).is_empty());
+
+        // Root exemption from max_per_user allows uid 0 up to capacity/pool,
+        // while non-root remains capped at max_per_user.
+        let existing = vec![
+            ExistingSandbox {
+                owner: 0,
+                disk: 1_073_741_824,
+            },
+            ExistingSandbox {
+                owner: 0,
+                disk: 1_073_741_824,
+            },
+        ];
+        assert!(!admit(&pol, &existing, 0, 1_073_741_824));
+        pol.root_exempt_from_max_per_user = true;
+        assert!(admit(&pol, &existing, 0, 1_073_741_824));
+
+        let non_root = vec![
+            ExistingSandbox {
+                owner: 1000,
+                disk: 1_073_741_824,
+            },
+            ExistingSandbox {
+                owner: 1000,
+                disk: 1_073_741_824,
+            },
+        ];
+        assert!(!admit(&pol, &non_root, 1000, 1_073_741_824));
+
+        // Capacity still bounds root.
+        let at_capacity = vec![
+            ExistingSandbox {
+                owner: 0,
+                disk: 1_073_741_824,
+            };
+            4
+        ];
+        assert!(!admit(&pol, &at_capacity, 0, 1_073_741_824));
     }
 }

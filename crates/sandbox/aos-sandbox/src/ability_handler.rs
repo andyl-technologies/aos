@@ -112,9 +112,16 @@ pub struct SandboxEnsureRequest {
     /// Whether `/dev/fuse` is granted inside the sandbox.
     #[serde(default)]
     pub fuse: bool,
+    /// Whether opt-in, host-policy-gated `/dev/kvm` passthrough is requested.
+    #[serde(default)]
+    pub kvm: bool,
     /// Egress allow rules in CLI syntax (`DEST[:PORT][/tcp|/udp]`).
     #[serde(default)]
     pub allow: Vec<String>,
+    /// Optional hostname allowlist patterns (`github.com` or `*.crates.io`)
+    /// enforced by `aos-net-proxy`.
+    #[serde(default)]
+    pub host_allowlist: Vec<String>,
     /// Published host port mappings (`[HOSTADDR:]HOSTPORT:SANDBOXPORT`).
     #[serde(default)]
     pub publish: Vec<String>,
@@ -823,10 +830,12 @@ fn build_spec(req: &SandboxEnsureRequest) -> Result<Spec> {
             disk: req.disk,
         },
         fuse: req.fuse,
+        kvm: req.kvm,
         network: Network {
             dns: req.dns,
             allow,
             publish,
+            host_allowlist: req.host_allowlist.clone(),
         },
         attachments: Vec::new(),
         secrets,
@@ -1217,7 +1226,9 @@ mod tests {
             disk: 512 * 1024 * 1024,
             dns: true,
             fuse: false,
+            kvm: false,
             allow: vec!["internet:443/tcp".to_string()],
+            host_allowlist: Vec::new(),
             publish: vec!["127.0.0.1:8080:80".to_string()],
             roots: Vec::new(),
             workdir: "/work".to_string(),

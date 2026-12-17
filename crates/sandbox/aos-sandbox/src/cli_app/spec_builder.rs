@@ -281,10 +281,12 @@ fn default_spec(name: String, base: String) -> Spec {
             disk: 256 * 1024 * 1024,
         },
         fuse: false,
+        kvm: false,
         network: Network {
             dns: false,
             allow: Vec::new(),
             publish: Vec::new(),
+            host_allowlist: Vec::new(),
         },
         attachments: Vec::new(),
         secrets: Vec::new(),
@@ -556,6 +558,9 @@ fn apply_spec_overlay(spec: &mut Spec, overlay: &Value) -> Result<(), (i32, Stri
     }
     if let Some(fuse) = obj.get("fuse").and_then(Value::as_bool) {
         spec.fuse = fuse;
+    }
+    if let Some(kvm) = obj.get("kvm").and_then(Value::as_bool) {
+        spec.kvm = kvm;
     }
     if let Some(net) = obj.get("network")
         && let Ok(parsed_net) = Network::from_json(net)

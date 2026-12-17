@@ -327,27 +327,37 @@ def owned (existing : List Existing) (owner : Nat) : Nat :=
   (existing.filter fun sandbox => sandbox.owner == owner).length
 
 /-- Whether a new sandbox of `owner` with a disk quota of `disk` bytes may be
-added: the owner is below the per-user ceiling, a slot is free, and the quota
-fits in what the pool has not handed out. Counts are computed from the
-sandboxes that exist; there is no counter to drift. A refusal is the
-`exhausted` response. -/
+added: the owner is below the per-user ceiling (unless host `uid 0` is exempt
+via `pol.rootExemptFromMaxPerUser`), a slot is free, and the quota fits in what
+the pool has not handed out. Counts are computed from the sandboxes that exist;
+there is no counter to drift. A refusal is the `exhausted` response. -/
 def admit (pol : HostPolicy.HostPolicy) (existing : List Existing) (owner disk : Nat) : Bool :=
-  decide (owned existing owner < pol.maxPerUser) && decide (existing.length < pol.capacity) &&
+  (decide (owned existing owner < pol.maxPerUser) ||
+    (pol.rootExemptFromMaxPerUser && owner == 0)) &&
+    decide (existing.length < pol.capacity) &&
     decide (committed existing + disk ≤ pol.pool)
 
 /-- After an admitted sandbox is added, every bound still holds: the disk
-pool is never overcommitted, no user exceeds the ceiling, and every sandbox
-has a slot. -/
+pool is never overcommitted, every non-exempt user stays within the per-user
+ceiling, and every sandbox has a slot. -/
 theorem admit_bounds {pol : HostPolicy.HostPolicy} {existing : List Existing} {owner disk : Nat}
     (admitted : admit pol existing owner disk = true) :
     committed (⟨owner, disk⟩ :: existing) ≤ pol.pool ∧
-      owned (⟨owner, disk⟩ :: existing) owner ≤ pol.maxPerUser ∧
+      ((pol.rootExemptFromMaxPerUser = false ∨ owner ≠ 0) →
+        owned (⟨owner, disk⟩ :: existing) owner ≤ pol.maxPerUser) ∧
       (⟨owner, disk⟩ :: existing : List Existing).length ≤ pol.capacity := by
-  simp only [admit, Bool.and_eq_true, decide_eq_true_eq] at admitted
+  simp only [admit, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at admitted
   refine ⟨?_, ?_, ?_⟩
   · simp only [committed]
     omega
-  · simp only [owned, List.filter_cons, beq_self_eq_true, ite_true, List.length_cons] at admitted ⊢
+  · intro hNotExempt
+    have hlt : owned existing owner < pol.maxPerUser := by
+      rcases admitted.1.1 with hlt | ⟨hroot, hzero⟩
+      · exact hlt
+      · rcases hNotExempt with hf | hne
+        · rw [hf] at hroot; cases hroot
+        · exact absurd hzero hne
+    simp only [owned, List.filter_cons, beq_self_eq_true, ite_true, List.length_cons] at hlt ⊢
     omega
   · simp only [List.length_cons]
     omega
@@ -397,13 +407,14 @@ theorem recovery_spec (id : Nat) (active : Bool) :
       recovery id false = .lock id :: stopEffects id := by
   cases active <;> exact ⟨rfl, rfl⟩
 
-/-- Concrete `Daemon.admit` refines both abstract `Policy.admit` (per-user
-sandbox count) and abstract `Limits.admit` (shared disk pool). -/
+/-- Concrete `Daemon.admit` refines both abstract `Policy.admit` (for every
+non-exempt user) and abstract `Limits.admit` (shared disk pool). -/
 theorem admit_refines_policy_and_limits {pol : HostPolicy.HostPolicy} {existing : List Existing}
     {owner disk : Nat} (admitted : admit pol existing owner disk = true) :
-    Policy.admit pol.maxPerUser (existing.map (·.owner)) owner ≠ none ∧
+    ((pol.rootExemptFromMaxPerUser = false ∨ owner ≠ 0) →
+      Policy.admit pol.maxPerUser (existing.map (·.owner)) owner ≠ none) ∧
       Limits.admit pol.pool (existing.mapIdx fun i e => (i, e.disk)) existing.length disk ≠ none := by
-  simp only [admit, Bool.and_eq_true, decide_eq_true_eq] at admitted
+  simp only [admit, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq] at admitted
   have hown : Policy.owned (existing.map (·.owner)) owner = owned existing owner := by
     simp [Policy.owned, owned, List.filter_map, Function.comp_def]
   have hsum : ∀ (xs : List Existing) (k : Nat),
@@ -423,7 +434,14 @@ theorem admit_refines_policy_and_limits {pol : HostPolicy.HostPolicy} {existing 
   have hzero : Limits.total (existing.mapIdx fun i e => (i, e.disk)) = committed existing := by
     simpa using hsum existing 0
   constructor
-  · simp [Policy.admit, hown, admitted.1.1]
+  · intro hNotExempt
+    have hlt : owned existing owner < pol.maxPerUser := by
+      rcases admitted.1.1 with hlt | ⟨hroot, hzeroOwner⟩
+      · exact hlt
+      · rcases hNotExempt with hf | hne
+        · rw [hf] at hroot; cases hroot
+        · exact absurd hzeroOwner hne
+    simp [Policy.admit, hown, hlt]
   · simp [Limits.admit, hzero, admitted.2]
 
 end Sandbox.Daemon

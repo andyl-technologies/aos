@@ -78,8 +78,8 @@ pub const DEFAULT_EPHEMERAL_BASE: &str =
     "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-ephemeral-base";
 
 /// Default maximum bytes accepted per `AddToStore` / `AddTextToStore` /
-/// `AddToStoreNar` streaming ingest (`64 MiB`).
-pub const DEFAULT_MAX_ADD_TO_STORE_BYTES: u64 = 64 * 1024 * 1024;
+/// `AddToStoreNar` streaming ingest (`512 MiB`).
+pub const DEFAULT_MAX_ADD_TO_STORE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Default maximum concurrent ephemeral child builds per sandbox socket.
 pub const DEFAULT_MAX_ACTIVE_BUILDS: u32 = 4;
@@ -165,6 +165,16 @@ pub struct BrokerConfig {
     /// (default `false`; even when `true`, guest keys are domain-separated from
     /// broker-verified results).
     pub allow_guest_action_cache_write: bool,
+    /// Configurable resource limits applied to ephemeral build workers.
+    pub worker_limits: drv::WorkerLimits,
+    /// Maximum output bytes scanned/streamed per promoted derivation output.
+    pub max_promote_bytes: u64,
+    /// Configured remote binary-cache / REAPI substituter URLs queried when
+    /// `allow_on_demand_substitute` is enabled.
+    pub substituter_urls: Vec<String>,
+    /// When `true`, treat upstream REAPI / remote store as read-only and skip
+    /// upstream CAS uploads without failing builds.
+    pub read_only_upstream: bool,
 }
 
 impl Default for BrokerConfig {
@@ -190,6 +200,10 @@ impl Default for BrokerConfig {
             wal_dir: None,
             allowed_uid_range: None,
             allow_guest_action_cache_write: false,
+            worker_limits: drv::WorkerLimits::default(),
+            max_promote_bytes: promote::DEFAULT_MAX_PROMOTE_BYTES,
+            substituter_urls: Vec::new(),
+            read_only_upstream: false,
         }
     }
 }

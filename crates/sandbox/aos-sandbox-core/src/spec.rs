@@ -34,11 +34,13 @@ use crate::nesting::NestingSpec;
 use crate::text::{beneath, valid_name, valid_path};
 
 /// Maximum number of Nix store roots in one spec.
-pub const MAX_ROOTS: usize = 256;
+pub const MAX_ROOTS: usize = 4096;
 /// Maximum number of network allow rules in one spec.
 pub const MAX_ALLOW: usize = 64;
 /// Maximum number of published ports in one spec.
 pub const MAX_PUBLISH: usize = 16;
+/// Maximum number of hostname allowlist patterns in one spec.
+pub const MAX_HOST_ALLOWLIST: usize = 64;
 /// Maximum number of attachments in one spec.
 pub const MAX_ATTACHMENTS: usize = 32;
 /// Maximum number of secrets in one spec.
@@ -48,7 +50,7 @@ pub const MAX_SOCKETS: usize = 8;
 /// Maximum number of private build caches in one spec.
 pub const MAX_CACHES: usize = 16;
 /// Maximum number of spec environment variables.
-pub const MAX_ENV: usize = 64;
+pub const MAX_ENV: usize = 512;
 /// Maximum size in bytes of a single secret value.
 pub const MAX_SECRET_BYTES: usize = 65_536;
 /// Minimum memory limit in bytes (`64 MiB`).
@@ -159,6 +161,9 @@ pub struct Network {
     pub allow: Vec<Allow>,
     /// Published host ports.
     pub publish: Vec<Publish>,
+    /// Optional hostname allowlist patterns (`github.com` or `*.crates.io`)
+    /// enforced by `aos-net-proxy`.
+    pub host_allowlist: Vec<String>,
 }
 
 impl Network {
@@ -277,6 +282,8 @@ pub struct Spec {
     pub limits: Limits,
     /// Whether `/dev/fuse` is granted.
     pub fuse: bool,
+    /// Whether opt-in, host-policy-gated `/dev/kvm` passthrough is requested.
+    pub kvm: bool,
     /// Network rules and published ports.
     pub network: Network,
     /// Host directory and export attachments.
@@ -340,6 +347,10 @@ pub enum Problem {
     DuplicatePublish,
     /// Too many publish entries.
     TooManyPublish,
+    /// Invalid hostname allowlist pattern at `index`.
+    HostAllowlist(usize),
+    /// Too many hostname allowlist patterns.
+    TooManyHostAllowlist,
     /// Invalid attachment name.
     AttachmentName(String),
     /// Invalid host path for attachment.
@@ -409,6 +420,8 @@ impl Problem {
             Self::PublishPort(i) => ("publishPort", Some(i.to_string())),
             Self::DuplicatePublish => ("duplicatePublish", None),
             Self::TooManyPublish => ("tooManyPublish", None),
+            Self::HostAllowlist(i) => ("hostAllowlist", Some(i.to_string())),
+            Self::TooManyHostAllowlist => ("tooManyHostAllowlist", None),
             Self::AttachmentName(s) => ("attachmentName", Some(s.clone())),
             Self::AttachmentPath(s) => ("attachmentPath", Some(s.clone())),
             Self::AttachmentExport(s) => ("attachmentExport", Some(s.clone())),
@@ -568,6 +581,26 @@ pub fn valid_env_value(input: &str) -> bool {
     !input.contains('\0') && input.chars().count() <= 4096
 }
 
+/// Validates an exact (`github.com`) or suffix-wildcard (`*.crates.io`)
+/// hostname allowlist pattern (`Sandbox.Spec.validHostPattern`).
+#[must_use]
+pub fn valid_host_pattern(pattern: &str) -> bool {
+    let check_host = |s: &str| -> bool {
+        !s.is_empty()
+            && s.chars().count() <= 253
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.'))
+            && !s.starts_with('.')
+            && !s.ends_with('.')
+            && !s.split('.').any(str::is_empty)
+    };
+    if let Some(rest) = pattern.strip_prefix("*.") {
+        check_host(rest) && rest.contains('.')
+    } else {
+        check_host(pattern)
+    }
+}
+
 /// Validates an in-sandbox cache mount path (canonical path outside [`RESERVED_DIRS`]).
 #[must_use]
 pub fn valid_cache_path(path: &str) -> bool {
@@ -663,6 +696,15 @@ impl Spec {
         }
         if self.network.publish.len() > MAX_PUBLISH {
             out.push(Problem::TooManyPublish);
+        }
+
+        for (index, pattern) in self.network.host_allowlist.iter().enumerate() {
+            if !valid_host_pattern(pattern) {
+                out.push(Problem::HostAllowlist(index));
+            }
+        }
+        if self.network.host_allowlist.len() > MAX_HOST_ALLOWLIST {
+            out.push(Problem::TooManyHostAllowlist);
         }
 
         for att in &self.attachments {
@@ -794,6 +836,7 @@ impl Spec {
                 disk: get_u64(limits_obj, "disk")?,
             },
             fuse: get_bool_or(obj, "fuse", false)?,
+            kvm: get_bool_or(obj, "kvm", false)?,
             network,
             attachments: get_array_items(obj, "attachments")?
                 .into_iter()
@@ -853,6 +896,9 @@ impl Spec {
             }),
         );
         obj.insert("fuse".to_string(), Value::from(self.fuse));
+        if self.kvm {
+            obj.insert("kvm".to_string(), Value::from(true));
+        }
         obj.insert("network".to_string(), self.network.to_json());
         obj.insert(
             "attachments".to_string(),
@@ -997,17 +1043,30 @@ impl Network {
                 .into_iter()
                 .map(Publish::from_json)
                 .collect::<Result<Vec<_>, _>>()?,
+            host_allowlist: get_str_list(obj, "hostAllowlist")?,
         })
     }
 
     /// Serializes this network section to JSON.
     #[must_use]
     pub fn to_json(&self) -> Value {
-        serde_json::json!({
-            "dns": self.dns,
-            "allow": self.allow.iter().map(Allow::to_json).collect::<Vec<_>>(),
-            "publish": self.publish.iter().map(Publish::to_json).collect::<Vec<_>>(),
-        })
+        let mut obj = Map::new();
+        obj.insert("dns".to_string(), Value::from(self.dns));
+        obj.insert(
+            "allow".to_string(),
+            Value::Array(self.allow.iter().map(Allow::to_json).collect()),
+        );
+        obj.insert(
+            "publish".to_string(),
+            Value::Array(self.publish.iter().map(Publish::to_json).collect()),
+        );
+        if !self.host_allowlist.is_empty() {
+            obj.insert(
+                "hostAllowlist".to_string(),
+                Value::from(self.host_allowlist.clone()),
+            );
+        }
+        Value::Object(obj)
     }
 }
 
