@@ -982,23 +982,23 @@ impl RpcService {
                 Ok(external) => external,
                 Err(response) => return response,
             };
-            if external
+            let prefix = resolved.repository_prefix.as_deref();
+            let response = if external
                 || self.hybrid_upload_mode
                     == aos_hub_db::hybrid_upload::HybridUploadMode::WorkerProxy
             {
-                return self
-                    .begin_worker_oci_allocation_request(
-                        &registry,
-                        repository_name,
-                        &resolved.authority,
-                        &headers,
-                        query,
-                        body,
-                    )
-                    .await;
-            }
-            return self
-                .begin_direct_oci_allocation_request(
+                self.begin_worker_oci_allocation_request(
+                    &registry,
+                    repository_name,
+                    prefix,
+                    &resolved.authority,
+                    &headers,
+                    query,
+                    body,
+                )
+                .await
+            } else {
+                self.begin_direct_oci_allocation_request(
                     &registry,
                     repository_name,
                     &resolved.authority,
@@ -1006,7 +1006,9 @@ impl RpcService {
                     query,
                     body,
                 )
-                .await;
+                .await
+            };
+            return namespace_response(response, prefix, repository_name);
         }
         let creates_repository = matches!(
             (&resolved.request, &method),
@@ -1057,6 +1059,7 @@ impl RpcService {
                 .serve_oci_write(
                     &registry,
                     &repository,
+                    prefix.as_deref(),
                     &resolved.authority,
                     resolved.request,
                     method,

@@ -264,6 +264,7 @@ impl RpcService {
         &self,
         registry: &RegistryRecord,
         repository: &OciRepositoryRecord,
+        repository_prefix: Option<&str>,
         authority: &str,
         request: OciRequest,
         method: Method,
@@ -385,7 +386,14 @@ impl RpcService {
         match (request, method) {
             (OciRequest::BlobUploadCollection { .. }, Method::POST) => {
                 self.begin_blob_upload(
-                    registry, repository, authority, &owner, &headers, query, body,
+                    registry,
+                    repository,
+                    repository_prefix,
+                    authority,
+                    &owner,
+                    &headers,
+                    query,
+                    body,
                 )
                 .await
             }
@@ -1017,6 +1025,7 @@ impl RpcService {
         &self,
         registry: &RegistryRecord,
         repository: &OciRepositoryRecord,
+        repository_prefix: Option<&str>,
         authority: &str,
         owner: &str,
         headers: &HeaderMap,
@@ -1082,14 +1091,29 @@ impl RpcService {
         drop(body);
 
         if let (Some(source_name), Some(mount)) = (&query.from, query.mount) {
-            if !upload_token_allows(self, headers, registry, source_name, "pull") {
+            // Wire `from=` names on an instance OCI route carry the route's
+            // namespace prefix; localize before checking token grants or the
+            // registry-local catalog so cross-namespace or unprefixed names
+            // fail closed.
+            let local_source = match repository_prefix {
+                Some(prefix) => super::namespace::local_repository(prefix, source_name),
+                None => Some(source_name.clone()),
+            };
+            let Some(source_name) = local_source else {
+                return upload_error(
+                    StatusCode::UNAUTHORIZED,
+                    DistributionErrorCode::Unauthorized,
+                    "cross-repository mount requires source pull authority",
+                );
+            };
+            if !upload_token_allows(self, headers, registry, &source_name, "pull") {
                 return upload_error(
                     StatusCode::UNAUTHORIZED,
                     DistributionErrorCode::Unauthorized,
                     "cross-repository mount requires source pull authority",
                 );
             }
-            let source = match self.db.oci_repository(registry.id, source_name).await {
+            let source = match self.db.oci_repository(registry.id, &source_name).await {
                 Ok(source) => source,
                 Err(_) => return unavailable_response("repository catalog is unavailable", false),
             };
