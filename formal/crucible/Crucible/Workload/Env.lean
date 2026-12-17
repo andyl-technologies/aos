@@ -26,7 +26,7 @@ Every variant carries an internally tagged `"kind"` discriminator matching
 ```text
 {"kind":"net_frame_observed","virtual_time_ticks":1000,"src_node":"sat-tx","dst_node":"ground-rx","link_id":"sat-ground-0","priority":0,"seq":1,"bytes":256,"action":"emit","payload_prefix_hex":""}
 {"kind":"link_state_changed","virtual_time_ticks":500,"link_id":"sat-ground-0","up":true,"bandwidth_bps":8000000,"rtt_us":4000,"loss_ppm":0,"beam_id":"beam-a"}
-{"kind":"disk_op_observed","virtual_time_ticks":2000,"node_id":"node-0","op_kind":"write","lba":64,"len_bytes":4096,"epoch":1}
+{"kind":"disk_op_observed","virtual_time_ticks":2000,"node_id":"node-0","op_kind":"write","lba":64,"len_bytes":4096,"epoch":1,"status_ok":true,"status_code":0,"errno":0,"durable_frontier_epoch":1,"fua":false,"payload_prefix_hex":""}
 {"kind":"node_lifecycle_observed","virtual_time_ticks":0,"node_id":"sat-tx","phase":"boot"}
 {"kind":"applied_fault_observed","virtual_time_ticks":1500,"fault_id":"rain-fade-1","target":"sat-ground-0","fault_kind":"loss","active":true}
 {"kind":"guest_marker_observed","virtual_time_ticks":100,"node_id":"sat-tx","tag":"boot_ready","value":1}
@@ -39,6 +39,18 @@ Every variant carries an internally tagged `"kind"` discriminator matching
 
 * `WorldObs.kindNames_nodup`: all nine wire `"kind"` tags are pairwise distinct.
 * `WorldObs.channel_mem_all`: every observation maps to a valid `TraceChannel`.
+* `transportEpoch_misreports_durability_after_write_error`: pre-fix
+  counterexample proving that reporting `transport_epoch()` instead of
+  `actual_durable_frontier()` on a failed/post-error flush falsely claims
+  durability for volatile writes that are lost on power loss.
+* `authoritative_diskOp_distinguishes_volatile_from_durable`: positive theorem
+  proving that reporting `actual_durable_frontier()`, `statusOk`, `errno`, and
+  `opKind = "power_loss"` accurately separates un-persisted volatile writes from
+  durable epochs across write errors and power loss.
+* `diskOp_extended_json_roundtrip`: positive theorem proving that extended
+  `DiskOp` observations (including failed `EIO` flush and `"power_loss"`)
+  survive `WorldObs.toJson` / `WorldObs.fromJson` round-trip and that legacy
+  minimal `disk_op_observed` payloads decode backward-compatibly with defaults.
 -/
 
 namespace Crucible.Workload
@@ -94,15 +106,53 @@ structure DiskOp where
   virtualTimeTicks : Nat
   /-- Node performing the disk operation. -/
   nodeId : String
-  /-- Operation kind: `"write"`, `"flush"`, `"discard"`, or `"power_loss"`. -/
+  /-- Operation kind: `"read"`, `"write"`, `"flush"`, `"discard"`, or `"power_loss"`. -/
   opKind : String
   /-- Logical block address. -/
   lba : Nat
   /-- Operation length in bytes. -/
   lenBytes : Nat
-  /-- Durability / write epoch counter. -/
+  /-- Durability / write epoch counter (`actual_durable_frontier()`). -/
   epoch : Nat := 0
+  /-- `true` when the storage operation completed with an OK status; `false` on error. -/
+  statusOk : Bool := true
+  /-- Wire status code (`0` = OK, non-zero on error/reset). -/
+  statusCode : Nat := 0
+  /-- Signed POSIX errno (`0` on success, e.g. `5` for `EIO`). -/
+  errno : Int := 0
+  /-- Authoritative persisted durability frontier (`actual_durable_frontier()`),
+  never the transport/controller generation (`transport_epoch()`). -/
+  durableFrontierEpoch : Nat := 0
+  /-- `true` when a write bypassed volatile buffering via FUA / durable completion. -/
+  fua : Bool := false
+  /-- Bounded lowercase hex prefix of the transferred payload. -/
+  payloadPrefixHex : String := ""
   deriving DecidableEq, Repr, BEq
+
+namespace DiskOp
+
+/-- Constructs a `DiskOp` observation representing volatile-cache loss on sudden
+power loss or coupled power-cycle reset. -/
+def powerLoss (virtualTimeTicks : Nat) (nodeId : String) (durableFrontierEpoch : Nat) : DiskOp :=
+  { virtualTimeTicks
+    nodeId
+    opKind := "power_loss"
+    lba := 0
+    lenBytes := 0
+    epoch := durableFrontierEpoch
+    statusOk := true
+    statusCode := 0
+    errno := 0
+    durableFrontierEpoch
+    fua := false
+    payloadPrefixHex := "" }
+
+/-- Reports whether this observation claims that write sequence `seq` has been
+durably persisted (`statusOk = true` and `seq ≤ durableFrontierEpoch`). -/
+def claimsSeqDurable (o : DiskOp) (seq : Nat) : Bool :=
+  o.statusOk && decide (seq ≤ o.durableFrontierEpoch)
+
+end DiskOp
 
 /-- One observed node lifecycle transition. -/
 structure NodeLifecycleObs where
@@ -324,7 +374,13 @@ def toJson : WorldObs → Json
        ("op_kind", Json.str o.opKind),
        ("lba", Json.num o.lba),
        ("len_bytes", Json.num o.lenBytes),
-       ("epoch", Json.num o.epoch)]
+       ("epoch", Json.num o.epoch),
+       ("status_ok", Json.bool o.statusOk),
+       ("status_code", Json.num o.statusCode),
+       ("errno", Json.num (JsonNumber.fromInt o.errno)),
+       ("durable_frontier_epoch", Json.num o.durableFrontierEpoch),
+       ("fua", Json.bool o.fua),
+       ("payload_prefix_hex", Json.str o.payloadPrefixHex)]
   | .nodeLifecycle o =>
     Json.mkObj
       [("kind", Json.str "node_lifecycle_observed"),
@@ -417,7 +473,13 @@ def fromJson (j : Json) : Except String WorldObs := do
         opKind := getOr String j "op_kind" "write"
         lba := getOr Nat j "lba" 0
         lenBytes := getOr Nat j "len_bytes" 0
-        epoch := getOr Nat j "epoch" 0 }
+        epoch := getOr Nat j "epoch" 0
+        statusOk := getOr Bool j "status_ok" true
+        statusCode := getOr Nat j "status_code" 0
+        errno := getOr Int j "errno" 0
+        durableFrontierEpoch := getOr Nat j "durable_frontier_epoch" 0
+        fua := getOr Bool j "fua" false
+        payloadPrefixHex := getOr String j "payload_prefix_hex" "" }
   | "node_lifecycle_observed" =>
     return .nodeLifecycle
       { virtualTimeTicks := getOr Nat j "virtual_time_ticks" 0
@@ -482,5 +544,222 @@ def fromJson (j : Json) : Except String WorldObs := do
     .error s!"unknown workload observation kind '{other}'"
 
 end WorldObs
+
+/-! ## Durability frontier observation soundness and pre-fix counterexample -/
+
+/-- Minimal block-device durability state separating the transport/controller
+generation (`transportEpoch`) from the authoritative persisted write frontier
+(`actualDurableFrontier`) and buffered volatile writes (`volatileWrites`). -/
+structure DiskDurabilityState where
+  /-- Controller/transport epoch incremented on transport resets independent of
+  physical persistence. -/
+  transportEpoch : Nat := 0
+  /-- Authoritative persisted durability frontier (`actual_durable_frontier()`). -/
+  actualDurableFrontier : Nat := 0
+  /-- Write sequence numbers currently buffered only in volatile cache. -/
+  volatileWrites : List Nat := []
+  deriving DecidableEq, Repr, BEq
+
+namespace DiskDurabilityState
+
+/-- Structural invariant: every buffered volatile write sequence lies strictly
+above `actualDurableFrontier`. -/
+def Inv (st : DiskDurabilityState) : Prop :=
+  ∀ w ∈ st.volatileWrites, st.actualDurableFrontier < w
+
+/-- Advances the transport epoch (e.g. controller/transport reset) without
+persisting volatile writes. -/
+def advanceTransportEpoch (st : DiskDurabilityState) : DiskDurabilityState :=
+  { st with transportEpoch := st.transportEpoch + 1 }
+
+/-- Buffers a new volatile write sequence strictly above `actualDurableFrontier`. -/
+def bufferVolatileWrite (st : DiskDurabilityState) (seq : Nat) : DiskDurabilityState :=
+  { st with volatileWrites := st.volatileWrites ++ [seq] }
+
+/-- Resolves a flush operation: an honest successful flush promotes buffered
+volatile writes into `actualDurableFrontier`, whereas a failed flush (`ok = false`,
+e.g. `EIO`) or lying flush leaves `actualDurableFrontier` and `volatileWrites`
+unchanged. -/
+def applyFlush (st : DiskDurabilityState) (ok : Bool) (lie : Bool := false) : DiskDurabilityState :=
+  if ok && !lie then
+    let promoted := st.volatileWrites.foldl Nat.max st.actualDurableFrontier
+    { st with actualDurableFrontier := promoted, volatileWrites := [] }
+  else
+    st
+
+/-- Resolves a FUA/write-through write: advances `actualDurableFrontier` on
+success and leaves it unchanged on error. -/
+def applyFuaWrite (st : DiskDurabilityState) (seq : Nat) (ok : Bool) : DiskDurabilityState :=
+  if ok then
+    { st with actualDurableFrontier := Nat.max st.actualDurableFrontier seq }
+  else
+    st
+
+/-- Simulates sudden power loss / coupled volatile-cache wipe: discards all
+buffered `volatileWrites` while preserving `actualDurableFrontier`. -/
+def applyPowerLoss (st : DiskDurabilityState) : DiskDurabilityState :=
+  { st with volatileWrites := [] }
+
+/-- Pre-fix buggy emitter: reports `transportEpoch` as the durability epoch and
+omits failure status (`statusOk := true`, `errno := 0`). -/
+def emitDiskOpUsingTransportEpoch (st : DiskDurabilityState)
+    (ticks : Nat) (nodeId opKind : String) (lba lenBytes : Nat) : DiskOp :=
+  { virtualTimeTicks := ticks
+    nodeId
+    opKind
+    lba
+    lenBytes
+    epoch := st.transportEpoch
+    statusOk := true
+    statusCode := 0
+    errno := 0
+    durableFrontierEpoch := st.transportEpoch
+    fua := false
+    payloadPrefixHex := "" }
+
+/-- Fixed authoritative emitter: reports `actualDurableFrontier`, exact
+`statusOk`/`statusCode`/`errno`, `fua`, and bounded `payloadPrefixHex`. -/
+def emitDiskOpAuthoritative (st : DiskDurabilityState)
+    (ticks : Nat) (nodeId opKind : String) (lba lenBytes : Nat)
+    (statusOk : Bool) (statusCode : Nat) (errno : Int)
+    (fua : Bool) (payloadPrefixHex : String) : DiskOp :=
+  { virtualTimeTicks := ticks
+    nodeId
+    opKind
+    lba
+    lenBytes
+    epoch := st.actualDurableFrontier
+    statusOk
+    statusCode
+    errno
+    durableFrontierEpoch := st.actualDurableFrontier
+    fua
+    payloadPrefixHex }
+
+/-- Emits an authoritative `"power_loss"` `DiskOp` observation recording the
+surviving `actualDurableFrontier` after volatile-cache wipe. -/
+def emitPowerLossAuthoritative (st : DiskDurabilityState)
+    (ticks : Nat) (nodeId : String) : DiskOp :=
+  DiskOp.powerLoss ticks nodeId st.actualDurableFrontier
+
+end DiskDurabilityState
+
+/-- Pre-fix counterexample: reporting `transport_epoch()` instead of
+`actual_durable_frontier()` on a failed/post-error flush falsely claims
+durability (`claimsSeqDurable 1 = true`) even though volatile write sequence `1`
+was never persisted and is lost across power loss. -/
+theorem transportEpoch_misreports_durability_after_write_error :
+    ∃ (stAfterError stAfterLoss : DiskDurabilityState) (buggyObs : DiskOp),
+      let seq : Nat := 1
+      stAfterError.actualDurableFrontier < seq ∧
+      seq ∈ stAfterError.volatileWrites ∧
+      stAfterLoss = stAfterError.applyPowerLoss ∧
+      stAfterLoss.actualDurableFrontier < seq ∧
+      stAfterLoss.volatileWrites = [] ∧
+      buggyObs = stAfterError.emitDiskOpUsingTransportEpoch 250 "node-0" "flush" 0 0 ∧
+      buggyObs.claimsSeqDurable seq = true := by
+  let st0 : DiskDurabilityState :=
+    { transportEpoch := 2, actualDurableFrontier := 0, volatileWrites := [] }
+  let stWrite := st0.bufferVolatileWrite 1
+  let stAfterError := stWrite.applyFlush false
+  let stAfterLoss := stAfterError.applyPowerLoss
+  let buggyObs := stAfterError.emitDiskOpUsingTransportEpoch 250 "node-0" "flush" 0 0
+  refine ⟨stAfterError, stAfterLoss, buggyObs, ?_, ?_, rfl, ?_, rfl, rfl, ?_⟩
+  · decide
+  · decide
+  · decide
+  · decide
+
+/-- Positive theorem: reporting `actual_durable_frontier()`, `statusOk`, `errno`,
+and `opKind = "power_loss"` accurately distinguishes un-persisted volatile
+writes from durable epochs across failed operations and sudden power loss. -/
+theorem authoritative_diskOp_distinguishes_volatile_from_durable
+    (st : DiskDurabilityState) (hinv : st.Inv)
+    (ticks lba lenBytes statusCode : Nat)
+    (nodeId opKind payloadPrefixHex : String)
+    (statusOk fua : Bool) (errno : Int) :
+    let obs := st.emitDiskOpAuthoritative ticks nodeId opKind lba lenBytes
+      statusOk statusCode errno fua payloadPrefixHex
+    let stLoss := st.applyPowerLoss
+    let lossObs := stLoss.emitPowerLossAuthoritative (ticks + 1) nodeId
+    (∀ w ∈ st.volatileWrites, obs.durableFrontierEpoch < w ∧ obs.claimsSeqDurable w = false) ∧
+    (∀ d, d ≤ st.actualDurableFrontier → d ≤ obs.durableFrontierEpoch) ∧
+    (statusOk = false → obs.statusOk = false ∧ obs.errno = errno) ∧
+    (lossObs.opKind = "power_loss" ∧
+      lossObs.durableFrontierEpoch = stLoss.actualDurableFrontier ∧
+      stLoss.volatileWrites = []) := by
+  intro obs stLoss lossObs
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro w hw
+    have hlt : st.actualDurableFrontier < w := hinv w hw
+    refine ⟨hlt, ?_⟩
+    unfold DiskOp.claimsSeqDurable
+    have hnot : ¬ (w ≤ st.actualDurableFrontier) := Nat.not_le.mpr hlt
+    simp [obs, DiskDurabilityState.emitDiskOpAuthoritative, hnot]
+  · intro d hd
+    exact hd
+  · intro hfail
+    simp [obs, DiskDurabilityState.emitDiskOpAuthoritative, hfail]
+  · simp [lossObs, stLoss, DiskDurabilityState.emitPowerLossAuthoritative,
+      DiskDurabilityState.applyPowerLoss, DiskOp.powerLoss]
+
+/-- Positive round-trip theorem: extended `DiskOp` records (failed `EIO` flush
+with `actual_durable_frontier()`, FUA write with payload prefix, and
+`"power_loss"`) survive JSON encode/decode round-trip, and legacy minimal
+`disk_op_observed` objects decode backward-compatibly with safe defaults. -/
+theorem diskOp_extended_json_roundtrip :
+    let failedFlush : DiskOp :=
+      { virtualTimeTicks := 250
+        nodeId := "node-0"
+        opKind := "flush"
+        lba := 0
+        lenBytes := 0
+        epoch := 3
+        statusOk := false
+        statusCode := 1
+        errno := 5
+        durableFrontierEpoch := 3
+        fua := false
+        payloadPrefixHex := "" }
+    let fuaWrite : DiskOp :=
+      { virtualTimeTicks := 260
+        nodeId := "node-0"
+        opKind := "write"
+        lba := 64
+        lenBytes := 4096
+        epoch := 4
+        statusOk := true
+        statusCode := 0
+        errno := 0
+        durableFrontierEpoch := 4
+        fua := true
+        payloadPrefixHex := "deadbeef" }
+    let lossOp : DiskOp := DiskOp.powerLoss 300 "node-0" 4
+    let legacyJson : Json :=
+      Json.mkObj
+        [("kind", Json.str "disk_op_observed"),
+         ("virtual_time_ticks", Json.num 200),
+         ("node_id", Json.str "sat-tx"),
+         ("op_kind", Json.str "write"),
+         ("lba", Json.num 64),
+         ("len_bytes", Json.num 4096),
+         ("epoch", Json.num 1)]
+    WorldObs.fromJson (WorldObs.toJson (.diskOp failedFlush)) = .ok (.diskOp failedFlush) ∧
+    WorldObs.fromJson (WorldObs.toJson (.diskOp fuaWrite)) = .ok (.diskOp fuaWrite) ∧
+    WorldObs.fromJson (WorldObs.toJson (.diskOp lossOp)) = .ok (.diskOp lossOp) ∧
+    WorldObs.fromJson legacyJson = .ok (.diskOp
+      { virtualTimeTicks := 200
+        nodeId := "sat-tx"
+        opKind := "write"
+        lba := 64
+        lenBytes := 4096
+        epoch := 1
+        statusOk := true
+        statusCode := 0
+        errno := 0
+        durableFrontierEpoch := 0
+        fua := false
+        payloadPrefixHex := "" }) :=
+  ⟨rfl, rfl, rfl, rfl⟩
 
 end Crucible.Workload
