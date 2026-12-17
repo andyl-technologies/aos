@@ -342,17 +342,16 @@ struct ProductionVmBranchConfig {
     seed: Option<Seed>,
 }
 
-fn production_fault_search_overrides(
-    signal_fault_replay: Option<&SignalFaultCampaignReplayPlan>,
+fn production_fault_search_overrides_for_branches(
+    branches: &[crucible_engine::SignalFaultCampaignBranch],
 ) -> Result<
     BTreeMap<crucible_engine::model::SearchChoiceId, crucible_engine::model::SearchOverride>,
     LifecycleApiError,
 > {
     let mut overrides = BTreeMap::new();
-    let mut insert_decisions = |parent: &Configuration,
-                                decisions: &[Decision]|
-     -> Result<(), LifecycleApiError> {
-        for decision in decisions {
+    for branch in branches {
+        let parent = branch.parent();
+        for decision in branch.decisions() {
             let Decision::Override(decision) = decision else {
                 continue;
             };
@@ -373,14 +372,20 @@ fn production_fault_search_overrides(
                 ));
             }
         }
-        Ok(())
-    };
-    if let Some(replay) = signal_fault_replay {
-        for branch in replay.branches() {
-            insert_decisions(branch.parent(), branch.decisions())?;
-        }
     }
     Ok(overrides)
+}
+
+fn production_fault_search_overrides(
+    signal_fault_replay: Option<&SignalFaultCampaignReplayPlan>,
+) -> Result<
+    BTreeMap<crucible_engine::model::SearchChoiceId, crucible_engine::model::SearchOverride>,
+    LifecycleApiError,
+> {
+    match signal_fault_replay {
+        Some(replay) => production_fault_search_overrides_for_branches(replay.branches()),
+        None => Ok(BTreeMap::new()),
+    }
 }
 
 mod evidence;
@@ -556,6 +561,39 @@ pub fn build_production_vm_lifecycle_loop_from_hot_fork_with_launcher<L>(
 where
     L: ProductionVmNodeLauncher + 'static,
 {
+    build_production_vm_lifecycle_loop_from_hot_fork_with_launcher_and_replay(
+        scenario,
+        source,
+        continuation,
+        adoptions,
+        run_state_root,
+        launcher,
+        None,
+    )
+}
+
+/// Builds a hot-forked production lifecycle loop and splices an optional child
+/// signal-fault campaign replay plan whose past prefix matches the hot-fork anchor.
+///
+/// # Errors
+///
+/// Returns [`LifecycleApiError::LoopFactory`] under the same conditions as
+/// [`build_production_vm_lifecycle_loop_from_hot_fork_with_launcher`], or when
+/// `signal_fault_replay` contradicts the anchor's consumed override prefix or
+/// targets a retroactive frontier.
+#[cfg(target_os = "linux")]
+pub(crate) fn build_production_vm_lifecycle_loop_from_hot_fork_with_launcher_and_replay<L>(
+    scenario: &ScenarioDef,
+    source: &ScenarioDefForm,
+    continuation: ProductionVmHotForkWorldContinuation,
+    adoptions: Vec<ProductionVmHotForkNodeAdoption>,
+    run_state_root: impl Into<PathBuf>,
+    launcher: L,
+    signal_fault_replay: Option<&SignalFaultCampaignReplayPlan>,
+) -> Result<ProductionVmLifecycleLoop, LifecycleApiError>
+where
+    L: ProductionVmNodeLauncher + 'static,
+{
     if source.scenario_def() != *scenario || continuation.configuration().def.id() != scenario.id()
     {
         return Err(loop_factory_error(
@@ -623,6 +661,11 @@ where
         journal_position,
         inherited_exact_ram_rebase,
     } = continuation.into_restore_parts(node_generations, run_state_root)?;
+    let config = if let Some(replay) = signal_fault_replay {
+        config.with_signal_fault_campaign_replay(replay.clone())
+    } else {
+        config
+    };
     build_production_vm_lifecycle_loop_with_restore(
         scenario,
         source,

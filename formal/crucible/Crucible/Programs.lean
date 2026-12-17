@@ -82,7 +82,7 @@ def modelCommands : List String :=
    "cnp", "codecs-exec", "control", "control-lifecycle",
    "crypto-blake3", "crypto-sha256", "debug-gateway", "device-exec", "devices",
    "diff-campaign", "fault-adapters-abi", "fault-arena", "fault-engine",
-   "fault-signal", "guidance", "instruction-boundary", "interrupt-model",
+   "fault-signal", "future-overrides", "guidance", "instruction-boundary", "interrupt-model",
    "memory-fault-bus", "node-contract", "node-fault-codec", "order-key",
    "ram-merkle-exec", "ram-paging", "ram-tracker", "register-file", "rng-domain", "rng-exec",
    "rr-boundary", "rr-machine", "scheduler", "shmem", "signal-eval", "spsc-ring",
@@ -213,7 +213,8 @@ def crucibleEngine : Program where
      "Crucible.Device.NinepExec",
      "Crucible.Engine.AutonomousWorld", "Crucible.Engine.ClosedWorld",
      "Crucible.Engine.FaultSignal.Binding2PC", "Crucible.Engine.FaultSignal.Catalog",
-     "Crucible.Engine.FaultSignal.Evaluator", "Crucible.Engine.FaultSignal.HazardSingleDraw",
+     "Crucible.Engine.FaultSignal.Evaluator", "Crucible.Engine.FaultSignal.FutureOverrides",
+     "Crucible.Engine.FaultSignal.HazardSingleDraw",
      "Crucible.Engine.FaultSignal.MirroredSink",
      "Crucible.Engine.FaultSignal.NetworkAdapter", "Crucible.Engine.FaultSignal.ReplayMode",
      "Crucible.Engine.FaultSignal.SourcesAndPure", "Crucible.Engine.FaultSignal.Spatial",
@@ -239,7 +240,7 @@ def crucibleEngine : Program where
     ["accelerator-exec", "autonomous-world", "campaign", "clock-model", "closed-world",
      "codecs-exec", "crypto-blake3",
      "crypto-sha256", "device-exec",
-     "devices", "diff-campaign", "fault-adapters-abi", "fault-signal", "guidance",
+     "devices", "diff-campaign", "fault-adapters-abi", "fault-signal", "future-overrides", "guidance",
      "instruction-boundary", "interrupt-model", "memory-fault-bus", "node-contract",
      "node-fault-codec", "order-key", "ram-merkle-exec", "register-file", "rng-domain",
      "rng-exec", "rr-machine", "scheduler", "signal-eval", "state-root-diff-run",
@@ -276,7 +277,8 @@ def crucibleDaemon : Program where
      "Crucible.Codec.ContentEnvelope", "Crucible.Codec.Jcs", "Crucible.Control",
      "Crucible.Core.Trace", "Crucible.Crypto.Blake3", "Crucible.DebugGateway",
      "Crucible.Engine.AutonomousWorld", "Crucible.Engine.ClosedWorld",
-     "Crucible.Engine.FaultSignal.Catalog", "Crucible.Engine.FaultSignal.HazardSingleDraw",
+     "Crucible.Engine.FaultSignal.Catalog", "Crucible.Engine.FaultSignal.FutureOverrides",
+     "Crucible.Engine.FaultSignal.HazardSingleDraw",
      "Crucible.Engine.FaultSignal.NetworkAdapter",
      "Crucible.Engine.FaultSignal.StorageAdapter", "Crucible.Engine.StateRootV0",
      "Crucible.NodeContract",
@@ -286,7 +288,7 @@ def crucibleDaemon : Program where
   vectors :=
     ["authority", "autonomous-world", "campaign", "closed-world", "cnp", "codecs-exec", "control",
      "crypto-blake3",
-     "debug-gateway", "diff-campaign", "fault-adapters-abi", "node-contract", "ram-merkle-exec",
+     "debug-gateway", "diff-campaign", "fault-adapters-abi", "future-overrides", "node-contract", "ram-merkle-exec",
      "ram-paging", "ram-tracker", "state-root-diff-run", "trace-profile", "vm-lifecycle"]
   denied :=
     [.linkGplQemu, .mutateCanonicalState, .writeCommittedObject, .exceedPublishedCeiling]

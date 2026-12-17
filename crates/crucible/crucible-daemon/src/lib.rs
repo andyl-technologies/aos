@@ -570,11 +570,11 @@ pub use qemu_campaign_driver::{
     QemuSavepointReplayProof,
 };
 pub use qemu_campaign_lifecycle::{
-    GuardedCampaignRunLimits, InteractiveQemuSessionError, QemuAttemptContinuation,
-    QemuAttemptProductionVmLifecycleError, QemuExactCheckpointRefusal, QemuFreshAttemptDriver,
-    QemuFreshAttemptLifecycle, QemuFreshDriveOutcome, QemuFreshExecutionRunnerError,
-    QemuFreshGenesisCheckpointCandidate, QemuFreshGenesisCheckpointError,
-    QemuFreshStartMaterialization, QemuFreshStartReplayError,
+    GuardedCampaignRunLimits, HotForkPoolPolicy, InteractiveQemuSessionError,
+    QemuAttemptContinuation, QemuAttemptProductionVmLifecycleError, QemuExactCheckpointRefusal,
+    QemuFreshAttemptDriver, QemuFreshAttemptLifecycle, QemuFreshDriveOutcome,
+    QemuFreshExecutionRunnerError, QemuFreshGenesisCheckpointCandidate,
+    QemuFreshGenesisCheckpointError, QemuFreshStartMaterialization, QemuFreshStartReplayError,
     build_guarded_interactive_qemu_session, build_guarded_resumed_qemu_session,
 };
 pub(crate) use qemu_campaign_lifecycle::{
@@ -642,6 +642,8 @@ pub use repository_admission::RepositoryAttemptAdmission;
 
 #[cfg(target_os = "linux")]
 pub mod vm_lifecycle;
+#[cfg(target_os = "linux")]
+pub use crucible_qemu_host::QmpClientConfig;
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use vm_lifecycle::{
     AuthenticatedProductionCheckpointCodecFixture, AuthenticatedProductionExactRamCodecFixture,
@@ -649,8 +651,6 @@ pub use vm_lifecycle::{
     build_exact_ram_production_checkpoint_codec_fixture,
     build_streaming_production_checkpoint_codec_fixture,
 };
-#[cfg(target_os = "linux")]
-pub use crucible_qemu_host::QmpClientConfig;
 #[cfg(target_os = "linux")]
 pub use vm_lifecycle::{
     BoundedSchedulerPreemptionEvidence, BoundedSchedulerPreemptionEvidenceSnapshot,

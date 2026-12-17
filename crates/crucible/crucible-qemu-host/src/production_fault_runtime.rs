@@ -16,12 +16,12 @@ use crucible_engine::model::{
     BindingActionKind, BindingEvaluation, BindingSearchChoice, ContentHash, EffectSpecification,
     FaultAdapterManifests, FaultCoordinate, FaultExecutionError, FaultObservation,
     FaultObservationKind, FaultOpportunity, FaultReplayMode, FaultResourceLimitError,
-    FaultResourceLimits, FaultRuntimeCheckpoint, FaultSignalPlan, HostFaultActionSink,
-    HostFaultActionState, HostFaultAdapterManifests, NodeBootPolicy, NodeEffectSpecification,
-    NodeHangScope, NodeLifecycleTransition, NodeStatePolicy, NodeWatchdogPolicy,
-    OwnedFaultExecutionRuntime, ReferencedSignalEvent, ResolvedBindingAction, ResolvedEffectTrace,
-    ResolvedFaultTarget, SearchChoiceId, SearchOverride, SignalArtifactProvider,
-    SignalBoundarySnapshot,
+    FaultResourceLimits, FaultRuntimeCheckpoint, FaultSchedulerCursor, FaultSignalPlan,
+    FutureSearchOverride, HostFaultActionSink, HostFaultActionState, HostFaultAdapterManifests,
+    NodeBootPolicy, NodeEffectSpecification, NodeHangScope, NodeLifecycleTransition,
+    NodeStatePolicy, NodeWatchdogPolicy, OwnedFaultExecutionRuntime, ReferencedSignalEvent,
+    ResolvedBindingAction, ResolvedEffectTrace, ResolvedFaultTarget, SearchChoiceId,
+    SearchOverride, SignalArtifactProvider, SignalBoundarySnapshot,
 };
 use crucible_engine::{BackendError, BackendNetworkOutput, NodeId, SchedulerNetworkCheckpoint};
 use crucible_qemu_shmem::{DequeuedFaultEvent, FaultEventOutcomeV1, FaultTerminalEvidenceV1};
@@ -188,6 +188,12 @@ impl ProductionFaultRuntimeCheckpoint {
     #[must_use]
     pub const fn network_state(&self) -> Option<&ProductionNetworkStateCheckpoint> {
         self.network_state.as_ref()
+    }
+
+    /// Returns the inner signal-fault runtime checkpoint, when the plan is active.
+    #[must_use]
+    pub const fn runtime_checkpoint(&self) -> Option<&FaultRuntimeCheckpoint> {
+        self.runtime.as_ref()
     }
 
     /// Returns the captured execution fingerprint for one QEMU node.

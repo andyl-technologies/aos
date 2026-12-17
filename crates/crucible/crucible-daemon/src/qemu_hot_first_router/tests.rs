@@ -1306,3 +1306,190 @@ fn router_reprobes_catalog_when_demand_provider_registers_strict_ancestor_anchor
     );
     assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn router_skips_retroactive_signal_fault_anchor_and_selects_earlier_ancestor() {
+    use crucible_engine::model::{
+        BindingSearchCandidateSemantics, BindingSearchChoice, FaultObjectId, SearchChoiceId,
+    };
+    use crucible_engine::{SignalFaultCampaignReplayPlan, SignalFaultSelectable};
+
+    let (base_input, result) = test_execution_input();
+    let scenario = base_input.scenario().clone();
+    let lineage_obj = base_input.lineage().clone();
+    let lineage = lineage_obj.id().expect("lineage id");
+    let genesis = base_input.start().configuration().clone();
+    let node_ids: Vec<NodeId> = scenario
+        .world()
+        .vm_nodes()
+        .iter()
+        .map(|node| node.id.clone())
+        .collect();
+
+    // Build a 1-step ancestor (post-boot at t = 20) and a deeper 2-step parent
+    // at t = 100 where a signal-fault choice at t = 100 is about to be branched.
+    let step_1 = crucible_engine::Decision::RngDraw(crucible_engine::RngDecision::ordinal(
+        crucible_engine::RngStreamId::from_name("router-signal-step-1"),
+        0,
+        1,
+    ));
+    let step_2 = crucible_engine::Decision::RngDraw(crucible_engine::RngDecision::ordinal(
+        crucible_engine::RngStreamId::from_name("router-signal-step-2"),
+        0,
+        2,
+    ));
+    let post_boot = Configuration {
+        def: genesis.def.clone(),
+        schedule: crucible_engine::Schedule::from_decisions(vec![step_1.clone()]),
+    };
+    let at_choice_parent = Configuration {
+        def: genesis.def,
+        schedule: crucible_engine::Schedule::from_decisions(vec![step_1, step_2]),
+    };
+
+    let choice_id = SearchChoiceId::new(
+        ContentHash::from_bytes(b"router-signal-prog"),
+        &FaultObjectId::parse("router-binding").expect("binding id"),
+        None,
+        ContentHash::from_bytes(b"router-sample"),
+        ContentHash::from_bytes(b"router-cands"),
+    );
+    let binding_choice = BindingSearchChoice {
+        id: choice_id,
+        candidates_digest: ContentHash::from_bytes(b"router-cands"),
+        candidate_count: 2,
+        candidate_semantics: BindingSearchCandidateSemantics::Outcome,
+        selected_index: Some(0),
+        overridden: false,
+    };
+    let selectable = SignalFaultSelectable::from_binding_choice(
+        &at_choice_parent,
+        VirtualTime { ticks: 100 },
+        &binding_choice,
+    )
+    .expect("signal selectable");
+    let selected = selectable
+        .branch_selection(&at_choice_parent, 1)
+        .expect("branch selection");
+    let branch = selectable
+        .resolve_branch(&selected)
+        .expect("resolve branch");
+    let target = branch.selected().clone();
+    let replay = SignalFaultCampaignReplayPlan::new(target.clone(), vec![branch])
+        .expect("signal replay plan");
+
+    let cp_post_boot = test_checkpoint(0xB1);
+    let cp_at_choice = test_checkpoint(0xB2);
+    let catalog = Arc::new(Mutex::new(HotForkAnchorCatalog::new()));
+    catalog.lock().expect("catalog").register(
+        crate::qemu_hot_fork_world::HotForkAnchorRoot::new(
+            lineage,
+            post_boot.clone(),
+            crate::qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary::ExactCheckpoint(
+                cp_post_boot,
+            ),
+            crate::vm_lifecycle::StateRootV0::from_hash(ContentHash::from_bytes(b"boot-20")),
+            node_ids.clone(),
+        )
+        .expect("post-boot anchor")
+        .with_frontier(VirtualTime { ticks: 20 }),
+    );
+    // Deeper anchor captured at t = 100 (same tick as the future override):
+    // MUST be skipped because t = 100 is retroactive for the future branch at t = 100.
+    catalog.lock().expect("catalog").register(
+        crate::qemu_hot_fork_world::HotForkAnchorRoot::new(
+            lineage,
+            at_choice_parent,
+            crate::qemu_hot_fork_world_factory::QemuHotForkSourceWorldBoundary::ExactCheckpoint(
+                cp_at_choice,
+            ),
+            crate::vm_lifecycle::StateRootV0::from_hash(ContentHash::from_bytes(b"choice-100")),
+            node_ids,
+        )
+        .expect("at-choice anchor")
+        .with_frontier(VirtualTime { ticks: 100 }),
+    );
+
+    let branch_input = CrucibleAttemptExecution::from_test_parts(
+        lineage_obj,
+        scenario,
+        base_input.attempt().clone(),
+        base_input.path().clone(),
+        CrucibleResolvedAttemptStart::Discover {
+            configuration: target.clone(),
+        },
+    )
+    .with_test_signal_fault_replay(replay);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    struct CaptureSelectedAnchorFactory {
+        started_config: Configuration,
+        seen: Arc<Mutex<Vec<(Option<ExactCheckpointId>, Option<ContentHash>)>>>,
+        reconciliations: Arc<AtomicUsize>,
+    }
+    impl QemuHotForkWorldLifecycleFactory for CaptureSelectedAnchorFactory {
+        type Lifecycle = StubHotForkLifecycle;
+        type Error = Infallible;
+
+        fn try_start(
+            &mut self,
+            _input: &CrucibleAttemptExecution,
+            context: &AttemptExecutionContext,
+        ) -> Result<
+            QemuHotForkWorldLifecycleStart<Self::Lifecycle>,
+            AttemptWorkerFailure<Self::Error>,
+        > {
+            self.seen.lock().expect("seen").push((
+                context.resume_checkpoint(),
+                context.hot_fork_source_configuration(),
+            ));
+            Ok(QemuHotForkWorldLifecycleStart::Started(
+                StubHotForkLifecycle {
+                    runtime_basis: context.runtime_basis().expect("runtime basis"),
+                    configuration: self.started_config.clone(),
+                    reconciliations: Arc::clone(&self.reconciliations),
+                },
+            ))
+        }
+
+        fn recover(&mut self, _lifecycle: Self::Lifecycle) -> Result<(), Self::Lifecycle> {
+            Ok(())
+        }
+
+        fn quarantine(&mut self, _lifecycle: Self::Lifecycle) {}
+    }
+
+    let mut router = QemuHotFirstExecutionRouter::new(
+        QemuHotForkWorldExecutionRunner::new(
+            CaptureSelectedAnchorFactory {
+                started_config: target,
+                seen: Arc::clone(&seen),
+                reconciliations: Arc::new(AtomicUsize::new(0)),
+            },
+            StubDriver {
+                result: result.clone(),
+            },
+        ),
+        StubFallbackRunner {
+            result,
+            calls: Arc::clone(&fallback_calls),
+            reconciliations: Arc::new(AtomicUsize::new(0)),
+        },
+    )
+    .with_anchor_catalog(catalog);
+
+    let ctx = test_context(&branch_input, 0xB3);
+    let outcome = router
+        .execute(&branch_input, &ctx)
+        .expect("router selects earlier non-retroactive anchor");
+    assert_eq!(
+        outcome.materialization(),
+        CrucibleMaterializationTier::HotFork
+    );
+    assert_eq!(
+        *seen.lock().expect("seen"),
+        vec![(Some(cp_post_boot), Some(post_boot.id()))]
+    );
+    assert_eq!(fallback_calls.load(Ordering::SeqCst), 0);
+}

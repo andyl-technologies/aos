@@ -1,5 +1,6 @@
 import Crucible.Engine.FaultSignal.Binding2PC
 import Crucible.Engine.FaultSignal.Evaluator
+import Crucible.Engine.FaultSignal.FutureOverrides
 import Crucible.Engine.FaultSignal.MirroredSink
 import Crucible.Engine.FaultSignal.ReplayMode
 import Reference.Json
@@ -353,9 +354,102 @@ def run (input : Json) : Except String Json := do
        ("state", storageOpportunityStateJson st)]
   | other => .error s!"unknown fault-signal vector mode '{other}'"
 
+private def parseOverrideEntry (j : Json) :
+    Except String Crucible.Engine.FaultSignal.FutureOverrides.OverrideEntry := do
+  let choiceId ← field Nat j "choice_id"
+  let candidate ← field Nat j "candidate"
+  let frontier ← field Nat j "frontier"
+  return { choiceId, candidate, frontier }
+
+private def parseOpportunityStep (j : Json) :
+    Except String Crucible.Engine.FaultSignal.FutureOverrides.OpportunityStep := do
+  let choiceId ← field Nat j "choice_id"
+  let defaultCandidate ← field Nat j "default_candidate"
+  let frontier ← field Nat j "frontier"
+  return { choiceId, defaultCandidate, frontier }
+
+private def spliceRefusalName :
+    Crucible.Engine.FaultSignal.FutureOverrides.SpliceRefusal → String
+  | .poisoned => "poisoned"
+  | .duplicateChoiceId => "duplicate_choice_id"
+  | .collidesWithConsumed => "collides_with_consumed"
+  | .retroactiveFrontier => "retroactive_frontier"
+  | .resourceLimitExceeded => "resource_limit_exceeded"
+  | .prefixMismatch => "prefix_mismatch"
+
+private def traceEntryJson (entry : Nat × Nat) : Json :=
+  Json.mkObj [("choice_id", Json.num entry.1), ("candidate", Json.num entry.2)]
+
+/-- Vector command runner for `"future-overrides"`. -/
+def runFutureOverrides (input : Json) : Except String Json := do
+  let maxOverrides := fieldOr Nat input "max_overrides" 8
+  let anchorOverrides ← (items input "anchor_overrides").mapM parseOverrideEntry
+  let prefixOps ← (items input "prefix_ops").mapM parseOpportunityStep
+  let suffixOps ← (items input "suffix_ops").mapM parseOpportunityStep
+  let targetOverrides ← (items input "target_overrides").mapM parseOverrideEntry
+  let mode := fieldOr String input "mode" "validate_and_splice"
+  let poisonAnchor := fieldOr Bool input "poison_anchor" false
+  let baseAnchor :=
+    Crucible.Engine.FaultSignal.FutureOverrides.snapshot
+      (Crucible.Engine.FaultSignal.FutureOverrides.runColdGenesis
+        maxOverrides anchorOverrides prefixOps)
+  let restoredAnchor :=
+    let r := Crucible.Engine.FaultSignal.FutureOverrides.restore baseAnchor
+    if poisonAnchor then { r with poisoned := true } else r
+  let coldRun :=
+    Crucible.Engine.FaultSignal.FutureOverrides.runColdGenesis
+      maxOverrides targetOverrides (prefixOps ++ suffixOps)
+  match mode with
+  | "install_future" =>
+    match Crucible.Engine.FaultSignal.FutureOverrides.installFutureOverrides
+        restoredAnchor targetOverrides with
+    | .error refusal =>
+      return Json.mkObj
+        [("accepted", Json.bool false),
+         ("reason", Json.str (spliceRefusalName refusal))]
+    | .ok spliced =>
+      let restoredRun :=
+        Crucible.Engine.FaultSignal.FutureOverrides.runFrom spliced suffixOps
+      return Json.mkObj
+        [("accepted", Json.bool true),
+         ("cached_checkpoint_valid_after_splice", Json.bool spliced.cachedCheckpointValid),
+         ("consumed_after_splice", listJson (fun (n : Nat) => Json.num n) spliced.consumed),
+         ("restored_trace", listJson traceEntryJson restoredRun.trace),
+         ("cold_trace", listJson traceEntryJson coldRun.trace),
+         ("restored_equals_cold", Json.bool (restoredRun.trace == coldRun.trace))]
+  | "validate_and_splice" =>
+    match Crucible.Engine.FaultSignal.FutureOverrides.validateAndSpliceRestored
+        restoredAnchor targetOverrides with
+    | .error refusal =>
+      return Json.mkObj
+        [("accepted", Json.bool false),
+         ("reason", Json.str (spliceRefusalName refusal))]
+    | .ok spliced =>
+      let restoredRun :=
+        Crucible.Engine.FaultSignal.FutureOverrides.runFrom spliced suffixOps
+      return Json.mkObj
+        [("accepted", Json.bool true),
+         ("cached_checkpoint_valid_after_splice", Json.bool spliced.cachedCheckpointValid),
+         ("consumed_after_splice", listJson (fun (n : Nat) => Json.num n) spliced.consumed),
+         ("restored_trace", listJson traceEntryJson restoredRun.trace),
+         ("cold_trace", listJson traceEntryJson coldRun.trace),
+         ("restored_equals_cold", Json.bool (restoredRun == coldRun))]
+  | "unchecked_counterexample" =>
+    let spliced :=
+      Crucible.Engine.FaultSignal.FutureOverrides.installOverridesUnchecked
+        restoredAnchor targetOverrides
+    let restoredRun :=
+      Crucible.Engine.FaultSignal.FutureOverrides.runFrom spliced suffixOps
+    return Json.mkObj
+      [("accepted", Json.bool true),
+       ("restored_trace", listJson traceEntryJson restoredRun.trace),
+       ("cold_trace", listJson traceEntryJson coldRun.trace),
+       ("restored_equals_cold", Json.bool (restoredRun.trace == coldRun.trace))]
+  | other => .error s!"unknown future-overrides mode '{other}'"
+
 /-- Vector commands exported by `Reference.FaultSignal`. -/
 def commands : List Reference.Command :=
-  [("fault-signal", run)]
+  [("fault-signal", run), ("future-overrides", runFutureOverrides)]
 
 /-! ## Live stateful `"fault-signal"` `OracleModel` -/
 

@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crucible_campaign::{
-    AttemptResourceLimits, CampaignExecutorStore, CampaignLineageId, CampaignRepository,
-    ExactCheckpointId,
+    AttemptResourceLimits, CampaignCodecError, CampaignExecutorStore, CampaignLineageId,
+    CampaignRepository, ExactCheckpointId,
 };
 use crucible_engine::{ContentHash, ScenarioDefForm};
 use crucible_qemu_host::{
@@ -81,13 +81,146 @@ use provider::{
     CampaignRunHotForkSourceProvider,
 };
 
+const DEFAULT_HOT_FORK_RAM_BUDGET_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const DEFAULT_HOT_FORK_MIN_TEMPLATES: usize = 1;
 const DEFAULT_SEARCH_HOT_FORK_MAX_TEMPLATES: usize = 8;
-const LARGE_WORLD_HOT_FORK_MAX_TEMPLATES: usize = 4;
-const LARGE_WORLD_GUEST_RAM_THRESHOLD_BYTES: u64 = 1024 * 1024 * 1024;
+const MIN_WORLD_GUEST_RAM_FLOOR_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_SEARCH_HOT_FORK_RATE_WINDOW_NANOS: u64 = 1_000_000_000;
 const POST_BOOT_READY_GRACE_QUANTA: u64 = 16;
 const DEFAULT_HOT_FORK_SHUTDOWN_STEP_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_HOT_FORK_HOST_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Validated, RAM-budget-aware capacity policy for a campaign hot-fork pool.
+///
+/// By default, the retained template count is derived from
+/// `ram_budget_bytes / world_guest_ram_bytes`, clamped to
+/// `[min_templates, max_templates]` (`[1, 8]` under the default `10 GiB` budget).
+/// Callers may narrow or expand the RAM budget, adjust the clamp bounds, or pin
+/// an explicit template cap via [`Self::with_explicit_max_templates`].
+///
+/// Every field is strictly operational and never enters canonical scenario or
+/// configuration identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotForkPoolPolicy {
+    /// Total host RAM budget (in bytes) dedicated to retained hot-fork templates.
+    pub ram_budget_bytes: u64,
+    /// Lower bound on retained templates when deriving capacity from `ram_budget_bytes`.
+    pub min_templates: usize,
+    /// Upper bound on retained templates when deriving capacity from `ram_budget_bytes`.
+    pub max_templates: usize,
+    /// Optional explicit template ceiling that overrides RAM-budget derivation.
+    pub explicit_max_templates: Option<usize>,
+    /// Fork rate-limiting window in nanoseconds.
+    pub rate_window_nanos: u64,
+}
+
+impl HotForkPoolPolicy {
+    /// Returns this policy with a different host RAM budget in bytes.
+    #[must_use]
+    pub const fn with_ram_budget_bytes(mut self, ram_budget_bytes: u64) -> Self {
+        self.ram_budget_bytes = ram_budget_bytes;
+        self
+    }
+
+    /// Returns this policy with a different minimum template count.
+    #[must_use]
+    pub const fn with_min_templates(mut self, min_templates: usize) -> Self {
+        self.min_templates = min_templates;
+        self
+    }
+
+    /// Returns this policy with a different maximum template count.
+    #[must_use]
+    pub const fn with_max_templates(mut self, max_templates: usize) -> Self {
+        self.max_templates = max_templates;
+        self
+    }
+
+    /// Pins an explicit retained template count, bypassing RAM-budget derivation.
+    #[must_use]
+    pub const fn with_explicit_max_templates(mut self, explicit_max_templates: usize) -> Self {
+        self.explicit_max_templates = Some(explicit_max_templates);
+        self
+    }
+
+    /// Returns this policy with a different fork rate-limiting window in nanoseconds.
+    #[must_use]
+    pub const fn with_rate_window_nanos(mut self, rate_window_nanos: u64) -> Self {
+        self.rate_window_nanos = rate_window_nanos;
+        self
+    }
+
+    /// Validates that every configured operational bound is nonzero and well-ordered.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError::InvalidValue`] when any bound is zero or
+    /// `min_templates > max_templates`.
+    pub fn validate(self) -> Result<(), CampaignCodecError> {
+        if self.ram_budget_bytes == 0 {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "hot-fork pool ram_budget_bytes must be nonzero",
+            });
+        }
+        if self.min_templates == 0 {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "hot-fork pool min_templates must be nonzero",
+            });
+        }
+        if self.max_templates == 0 {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "hot-fork pool max_templates must be nonzero",
+            });
+        }
+        if self.min_templates > self.max_templates {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "hot-fork pool min_templates cannot exceed max_templates",
+            });
+        }
+        if self.explicit_max_templates == Some(0) {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "hot-fork pool explicit_max_templates must be nonzero",
+            });
+        }
+        if self.rate_window_nanos == 0 {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "hot-fork pool rate_window_nanos must be nonzero",
+            });
+        }
+        Ok(())
+    }
+
+    /// Computes the validated template ceiling for one world's guest RAM footprint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError::InvalidValue`] when the policy fails
+    /// [`Self::validate`].
+    pub fn effective_max_templates(
+        self,
+        world_guest_ram_bytes: u64,
+    ) -> Result<usize, CampaignCodecError> {
+        self.validate()?;
+        if let Some(explicit) = self.explicit_max_templates {
+            return Ok(explicit);
+        }
+        let per_world = world_guest_ram_bytes.max(MIN_WORLD_GUEST_RAM_FLOOR_BYTES);
+        let budget_fit = usize::try_from(self.ram_budget_bytes / per_world).unwrap_or(usize::MAX);
+        Ok(budget_fit.clamp(self.min_templates, self.max_templates))
+    }
+}
+
+impl Default for HotForkPoolPolicy {
+    fn default() -> Self {
+        Self {
+            ram_budget_bytes: DEFAULT_HOT_FORK_RAM_BUDGET_BYTES,
+            min_templates: DEFAULT_HOT_FORK_MIN_TEMPLATES,
+            max_templates: DEFAULT_SEARCH_HOT_FORK_MAX_TEMPLATES,
+            explicit_max_templates: None,
+            rate_window_nanos: DEFAULT_SEARCH_HOT_FORK_RATE_WINDOW_NANOS,
+        }
+    }
+}
 
 type SharedHotForkAnchorCatalog = Arc<Mutex<HotForkAnchorCatalog>>;
 type DeferredParentLeaseRestore = Box<dyn FnOnce() + Send>;
@@ -421,6 +554,7 @@ fn hot_fork_async_policy(config: &ProductionVmLifecycleConfig) -> QemuAsyncDrive
 fn compute_campaign_hot_fork_limits(
     scenario: &ScenarioDefForm,
     resources: AttemptResourceLimits,
+    policy: HotForkPoolPolicy,
 ) -> Result<(usize, HotCheckpointLimits), Box<dyn Error + Send + Sync>> {
     let vm_nodes = scenario.world().vm_nodes();
     let node_count = u32::try_from(vm_nodes.len().max(1)).unwrap_or(u32::MAX);
@@ -431,11 +565,7 @@ fn compute_campaign_hot_fork_limits(
         acc.saturating_add(u64::from(node.memory_mib).saturating_mul(1024 * 1024))
     });
 
-    let max_templates = if total_guest_ram_bytes > LARGE_WORLD_GUEST_RAM_THRESHOLD_BYTES {
-        LARGE_WORLD_HOT_FORK_MAX_TEMPLATES
-    } else {
-        DEFAULT_SEARCH_HOT_FORK_MAX_TEMPLATES
-    };
+    let max_templates = policy.effective_max_templates(total_guest_ram_bytes)?;
 
     // Reserve headroom for retained templates, chained descendant parent leases,
     // and one active child execution lease.
@@ -445,7 +575,7 @@ fn compute_campaign_hot_fork_limits(
     let per_world_ram = resources
         .maximum_resident_bytes()
         .max(total_guest_ram_bytes)
-        .max(64 * 1024 * 1024);
+        .max(MIN_WORLD_GUEST_RAM_FLOOR_BYTES);
     let template_bytes = per_world_ram.saturating_mul(slot_budget);
     let expected_private_dirty_bytes = template_bytes;
     let process_count = node_count
@@ -480,7 +610,7 @@ fn compute_campaign_hot_fork_limits(
         max_templates,
         ceilings,
         max_forks_per_window,
-        DEFAULT_SEARCH_HOT_FORK_RATE_WINDOW_NANOS,
+        policy.rate_window_nanos,
     )?;
     Ok((max_templates, limits))
 }

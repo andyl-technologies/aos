@@ -477,7 +477,7 @@ impl<'a> FaultExecutionRuntime<'a> {
 mod capacity_preflight;
 mod owned;
 
-pub use owned::OwnedFaultExecutionRuntime;
+pub use owned::{FutureSearchOverride, OwnedFaultExecutionRuntime};
 
 fn sole_program(plan: &FaultSignalPlan) -> Result<&SignalProgram, FaultExecutionError> {
     match plan.programs() {

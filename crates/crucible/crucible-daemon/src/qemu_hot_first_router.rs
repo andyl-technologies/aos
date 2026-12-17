@@ -103,7 +103,14 @@ where
         let source_config = hot_fork_source_configuration(input);
         let lineage = input.lineage().id().ok()?;
         let anchors = self.anchors.as_ref()?.lock().ok()?;
-        anchors.select_deepest_ancestor(lineage, source_config)
+        let signal_fault_replay = input.signal_fault_replay();
+        if signal_fault_replay.branches().is_empty() {
+            anchors.select_deepest_ancestor(lineage, source_config)
+        } else {
+            anchors.select_deepest_ancestor_matching(lineage, source_config, |anchor| {
+                anchor_compatible_with_signal_fault_replay(anchor, signal_fault_replay)
+            })
+        }
     }
 
     /// Prunes a declined speculative anchor matching its exact retained boundary.
@@ -189,6 +196,38 @@ where
                 crate::CrucibleResolvedAttemptStart::AfterAttempt { .. }
             )
     }
+}
+
+fn anchor_compatible_with_signal_fault_replay(
+    anchor: &crate::qemu_hot_fork_world::HotForkAnchorRoot,
+    replay: &crucible_engine::SignalFaultCampaignReplayPlan,
+) -> bool {
+    let anchor_depth = anchor.schedule_depth();
+    for branch in replay.branches() {
+        let parent_len = branch.parent().schedule.len();
+        let selected_len = branch.selected().schedule.len();
+        if selected_len <= anchor_depth {
+            if anchor
+                .frontier()
+                .is_some_and(|frontier| branch.frontier() > frontier)
+            {
+                return false;
+            }
+        } else if parent_len >= anchor_depth {
+            // A future signal-fault override cannot be spliced retroactively
+            // into an anchor whose fault runtime already evaluated that frontier.
+            if let Some(frontier) = anchor.frontier() {
+                if frontier.ticks > 0 && branch.frontier() <= frontier {
+                    return false;
+                }
+            } else if parent_len == anchor_depth {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn hot_fork_source_configuration(

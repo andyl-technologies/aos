@@ -42,13 +42,14 @@ use crate::{
 
 /// Reports whether an attempt can safely execute from a hot-forked source world.
 ///
-/// Signal-fault replay branches and app-random branch overrides inject plugin
-/// launch arguments at fresh QEMU start, so those attempts decline hot-fork and
-/// use the fresh runner for exact fidelity.
-fn attempt_hot_fork_eligible(input: &CrucibleAttemptExecution) -> bool {
-    if !input.signal_fault_replay().branches().is_empty() {
-        return false;
-    }
+/// Signal-fault replay branches hot-fork cleanly from compatible anchors by
+/// authenticating past consumed overrides and splicing strictly future
+/// `SearchOverride` entries into the restored fault runtime. App-random branch
+/// plans (`AppRandomBranchPlan`) are currently sealed in the cold `Setup`
+/// control-frame memfd (deferred to shmem/protocol ABI v32), so attempts with
+/// non-empty app-random overrides decline hot-fork and use the fresh runner for
+/// exact fidelity.
+pub(super) fn attempt_hot_fork_eligible(input: &CrucibleAttemptExecution) -> bool {
     let target = input.start().configuration();
     match app_random_branch_replay(target) {
         Ok((selections, plans)) => selections.is_empty() && plans.is_empty(),

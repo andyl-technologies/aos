@@ -225,6 +225,172 @@ fn production_search_choices_must_cross_scheduler_boundary_before_checkpoint() {
 }
 
 #[test]
+fn production_fault_runtime_splices_future_overrides_on_restored_checkpoint() {
+    let target = ResolvedFaultTarget::NetworkSegment {
+        segment: object_id("segment-future-splice"),
+        direction: FaultDirection::AToB,
+    };
+    let plan = finite_search_plan(&target);
+    let seed = ContentHash::from_bytes(b"production-future-splice");
+    let mut nodes = QemuNodeSet::new();
+
+    // Discover choice at t = 0 and t = 10.
+    let mut discovery = ProductionFaultRuntime::new(
+        plan.clone(),
+        Some(Arc::new(NoArtifacts)),
+        SignalBoundarySnapshot::default(),
+        seed,
+        test_host_manifests(),
+        &nodes,
+    )
+    .unwrap_or_else(|error| panic!("discovery runtime: {error}"));
+    let eval_0 = discovery
+        .evaluate_boundary(
+            FaultCoordinate {
+                virtual_ticks: 0,
+                retired_instructions: None,
+            },
+            0,
+            &mut nodes,
+        )
+        .unwrap_or_else(|error| panic!("discovery t=0: {error}"));
+    let _ = discovery.drain_search_choices();
+    let decision_0 =
+        eval_0.search_choices[0].override_decisions(ContentHash::from_bytes(b"p0"))[1].clone();
+    let (id_0, ov_0) = SearchOverride::from_override_decision(&decision_0)
+        .unwrap_or_else(|| panic!("decision 0 should decode"));
+
+    let mut discover_10 = ProductionFaultRuntime::new_with_search_overrides(
+        plan.clone(),
+        Some(Arc::new(NoArtifacts)),
+        SignalBoundarySnapshot::default(),
+        seed,
+        test_host_manifests(),
+        &nodes,
+        BTreeMap::from([(id_0, ov_0.clone())]),
+    )
+    .unwrap_or_else(|error| panic!("discovery 10 runtime: {error}"));
+    discover_10
+        .evaluate_boundary(
+            FaultCoordinate {
+                virtual_ticks: 0,
+                retired_instructions: None,
+            },
+            0,
+            &mut nodes,
+        )
+        .unwrap_or_else(|error| panic!("discover 10 at t=0: {error}"));
+    let _ = discover_10.drain_search_choices();
+    let checkpoint_at_0 = discover_10
+        .checkpoint(&mut nodes)
+        .unwrap_or_else(|error| panic!("checkpoint at t=0: {error}"));
+    let eval_10 = discover_10
+        .evaluate_boundary(
+            FaultCoordinate {
+                virtual_ticks: 10,
+                retired_instructions: None,
+            },
+            0,
+            &mut nodes,
+        )
+        .unwrap_or_else(|error| panic!("discover 10 at t=10: {error}"));
+    let _ = discover_10.drain_search_choices();
+    let decision_10 =
+        eval_10.search_choices[0].override_decisions(ContentHash::from_bytes(b"p10"))[0].clone();
+    let (id_10, ov_10) = SearchOverride::from_override_decision(&decision_10)
+        .unwrap_or_else(|| panic!("decision 10 should decode"));
+
+    // Restore at t = 0 and splice future override for t = 10.
+    let mut restored = ProductionFaultRuntime::restore(
+        plan.clone(),
+        Some(Arc::new(NoArtifacts)),
+        seed,
+        checkpoint_at_0,
+        test_host_manifests(),
+        &mut nodes,
+    )
+    .unwrap_or_else(|error| panic!("restore at t=0: {error}"));
+    assert_eq!(
+        restored.consumed_search_overrides(),
+        BTreeMap::from([(id_0, ov_0.clone())])
+    );
+    restored
+        .install_future_search_overrides([
+            crucible_engine::model::FutureSearchOverride::at_frontier(id_10, ov_10.clone(), 10),
+        ])
+        .unwrap_or_else(|error| panic!("splice future override: {error}"));
+    restored
+        .evaluate_boundary(
+            FaultCoordinate {
+                virtual_ticks: 10,
+                retired_instructions: None,
+            },
+            0,
+            &mut nodes,
+        )
+        .unwrap_or_else(|error| panic!("restored t=10: {error}"));
+    let _ = restored.drain_search_choices();
+    restored
+        .verify_search_overrides_consumed()
+        .unwrap_or_else(|error| panic!("restored overrides consumed: {error}"));
+    let restored_final = restored
+        .checkpoint(&mut nodes)
+        .unwrap_or_else(|error| panic!("restored final checkpoint: {error}"));
+
+    // Cold genesis run with both overrides.
+    let mut cold = ProductionFaultRuntime::new_with_search_overrides(
+        plan,
+        Some(Arc::new(NoArtifacts)),
+        SignalBoundarySnapshot::default(),
+        seed,
+        test_host_manifests(),
+        &nodes,
+        BTreeMap::from([(id_0, ov_0), (id_10, ov_10.clone())]),
+    )
+    .unwrap_or_else(|error| panic!("cold runtime: {error}"));
+    for tick in [0, 10] {
+        cold.evaluate_boundary(
+            FaultCoordinate {
+                virtual_ticks: tick,
+                retired_instructions: None,
+            },
+            0,
+            &mut nodes,
+        )
+        .unwrap_or_else(|error| panic!("cold t={tick}: {error}"));
+        let _ = cold.drain_search_choices();
+    }
+    cold.verify_search_overrides_consumed()
+        .unwrap_or_else(|error| panic!("cold overrides consumed: {error}"));
+    let cold_final = cold
+        .checkpoint(&mut nodes)
+        .unwrap_or_else(|error| panic!("cold final checkpoint: {error}"));
+
+    assert_eq!(restored_final.id(), cold_final.id());
+
+    // Inert empty plan rejects non-empty future overrides fail-closed.
+    let empty_plan = FaultSignalPlan::new(Vec::new(), Vec::new(), FaultResourceLimits::default())
+        .unwrap_or_else(|error| panic!("empty plan: {error}"));
+    let mut inert = ProductionFaultRuntime::new(
+        empty_plan,
+        None,
+        SignalBoundarySnapshot::default(),
+        seed,
+        test_host_manifests(),
+        &nodes,
+    )
+    .unwrap_or_else(|error| panic!("inert runtime: {error}"));
+    assert!(inert.install_future_search_overrides([]).is_ok());
+    assert!(
+        inert
+            .install_future_search_overrides([
+                crucible_engine::model::FutureSearchOverride::at_frontier(id_10, ov_10, 10)
+            ])
+            .is_err()
+    );
+}
+
+#[test]
 fn empty_plan_checkpoint_preserves_custom_resource_identity() {
     let mut limits = FaultResourceLimits::default();
     limits.event_records -= 1;

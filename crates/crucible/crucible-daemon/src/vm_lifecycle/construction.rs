@@ -20,7 +20,9 @@ pub(super) use hydration::hydrate_checkpoint_signal_artifacts;
 pub(super) use scheduler_and_faults::shared_multi_node_fault_coordinators_active;
 
 #[cfg(test)]
-use hydration::{hydrate_checkpoint_event_log_dependencies, reject_fresh_fault_replay_on_restore};
+use hydration::{
+    hydrate_checkpoint_event_log_dependencies, validate_restored_fault_replay_alignment,
+};
 
 #[cfg(test)]
 #[path = "construction_tests.rs"]

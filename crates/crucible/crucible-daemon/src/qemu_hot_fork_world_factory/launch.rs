@@ -615,6 +615,9 @@ where
                 CheckedOutSourceDisposition::OwnedByLifecycleOrQuarantine,
             );
         };
+        let child_signal_fault_replay = (!input.signal_fault_replay().branches().is_empty()
+            || !input.signal_fault_replay().network_branches().is_empty())
+        .then_some(input.signal_fault_replay());
         let install_context = QemuHotForkProductionLifecycleContext::new(
             &scenario,
             input.scenario(),
@@ -624,7 +627,8 @@ where
         .with_terminal_checkpoints(
             self.terminal_checkpoints.clone(),
             context.cancellation().clone(),
-        );
+        )
+        .with_signal_fault_replay(child_signal_fault_replay);
         let lifecycle = match complete.install_production_lifecycle(
             install_context,
             source_lease,

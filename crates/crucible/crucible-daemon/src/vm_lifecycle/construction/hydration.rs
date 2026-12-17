@@ -127,7 +127,7 @@ pub(super) fn prepare_construction_basis(
         );
     }
 
-    validate_branch_and_replay_config(scenario, config, restore_checkpoint.is_some())?;
+    validate_branch_and_replay_config(scenario, config, restore_checkpoint.as_ref())?;
     let host_fault_manifests = build_host_fault_manifests()?;
     let checkpoint_dag = prepare_checkpoint_dag(
         scenario,
@@ -239,7 +239,7 @@ pub(super) fn prepare_construction_basis(
 fn validate_branch_and_replay_config(
     scenario: &ScenarioDef,
     config: &ProductionVmLifecycleConfig,
-    restoring: bool,
+    restore_checkpoint: Option<&ProductionVmExactCheckpointSet>,
 ) -> Result<(), LifecycleApiError> {
     if config.branch.is_some() && !config.continuation_branches.is_empty() {
         return Err(loop_factory_error(
@@ -262,7 +262,12 @@ fn validate_branch_and_replay_config(
             "signal-fault replay target names a different scenario",
         ));
     }
-    reject_fresh_fault_replay_on_restore(restoring, config.signal_fault_replay.as_ref())
+    if let (Some(checkpoint), Some(replay)) =
+        (restore_checkpoint, config.signal_fault_replay.as_ref())
+    {
+        let _alignment = validate_restored_fault_replay_alignment(checkpoint, replay)?;
+    }
+    Ok(())
 }
 
 fn build_host_fault_manifests() -> Result<HostFaultAdapterManifests, LifecycleApiError> {
@@ -535,14 +540,159 @@ pub(in crate::vm_lifecycle) fn hydrate_checkpoint_signal_artifacts(
     Ok(())
 }
 
-pub(super) fn reject_fresh_fault_replay_on_restore(
-    restoring: bool,
-    replay: Option<&SignalFaultCampaignReplayPlan>,
-) -> Result<(), LifecycleApiError> {
-    if restoring && replay.is_some_and(|replay| !replay.branches().is_empty()) {
+/// Authenticated partition of a signal-fault replay plan against a restored checkpoint.
+pub(super) struct RestoredFaultReplayAlignment {
+    /// Strictly future branches to enqueue on the restored lifecycle loop.
+    pub(super) future_branches: Vec<crucible_engine::SignalFaultCampaignBranch>,
+    /// Strictly future overrides to splice into the restored fault runtime.
+    pub(super) future_overrides: Vec<crucible_engine::model::FutureSearchOverride>,
+}
+
+/// Authenticates that `replay`'s consumed prefix agrees verbatim with `checkpoint`'s
+/// restored fault continuation and extracts strictly future branches and overrides.
+///
+/// Fails closed if:
+/// - `checkpoint.configuration` is not an exact schedule prefix of `replay.target()`;
+/// - the checkpoint's fault continuation is poisoned;
+/// - any branch straddles the restored schedule boundary;
+/// - any past branch has a frontier after the restored scheduler frontier or its
+///   override set disagrees with `consumed_search_overrides`;
+/// - any future branch targets a retroactive frontier at or before the restored
+///   scheduler frontier or fault runtime cursor;
+/// - any future override duplicates a choice identity or collides with a consumed
+///   override.
+pub(super) fn validate_restored_fault_replay_alignment(
+    checkpoint: &ProductionVmExactCheckpointSet,
+    replay: &SignalFaultCampaignReplayPlan,
+) -> Result<RestoredFaultReplayAlignment, LifecycleApiError> {
+    let runtime_checkpoint = checkpoint
+        .fault_checkpoint
+        .as_ref()
+        .and_then(ProductionFaultRuntimeCheckpoint::runtime_checkpoint);
+    if runtime_checkpoint.is_some_and(|runtime| runtime.poisoned) {
         return Err(loop_factory_error(
-            "exact-checkpoint restore cannot install a fresh signal-fault replay plan",
+            "cannot align signal-fault replay against a poisoned restored fault runtime",
         ));
     }
-    Ok(())
+
+    let consumed_overrides = runtime_checkpoint.map_or_else(BTreeMap::new, |runtime| {
+        runtime
+            .binding_runtime
+            .consumed_search_overrides
+            .iter()
+            .filter_map(|choice_id| {
+                runtime
+                    .binding_runtime
+                    .search_overrides
+                    .get(choice_id)
+                    .map(|search_override| (*choice_id, search_override.clone()))
+            })
+            .collect::<BTreeMap<_, _>>()
+    });
+    let cursor_ticks = runtime_checkpoint.and_then(|runtime| {
+        runtime
+            .binding_runtime
+            .scheduler_cursor
+            .map(|cursor| cursor.virtual_ticks)
+    });
+
+    // Network-only replay plans with zero signal-fault branches and zero
+    // consumed overrides defer directly to network checkpoint identity checks.
+    if replay.branches().is_empty() {
+        if !consumed_overrides.is_empty() {
+            return Err(loop_factory_error(
+                "restored checkpoint consumed signal-fault overrides absent from the replay plan",
+            ));
+        }
+        return Ok(RestoredFaultReplayAlignment {
+            future_branches: Vec::new(),
+            future_overrides: Vec::new(),
+        });
+    }
+
+    let anchor_config = &checkpoint.configuration;
+    let target_config = replay.target();
+    let anchor_len = anchor_config.schedule.len();
+    if target_config.def != anchor_config.def
+        || anchor_len > target_config.schedule.len()
+        || target_config.schedule.decisions()[..anchor_len]
+            != anchor_config.schedule.decisions()[..]
+    {
+        return Err(loop_factory_error(
+            "restored checkpoint configuration is not a prefix of the signal-fault replay target",
+        ));
+    }
+
+    let anchor_frontier = checkpoint.scheduler.frontier();
+    let mut past_branches = Vec::new();
+    let mut future_branches = Vec::new();
+    for branch in replay.branches() {
+        let parent_len = branch.parent().schedule.len();
+        let selected_len = branch.selected().schedule.len();
+        if selected_len <= anchor_len {
+            if branch.frontier() > anchor_frontier {
+                return Err(loop_factory_error(
+                    "signal-fault replay past branch frontier exceeds the restored scheduler frontier",
+                ));
+            }
+            past_branches.push(branch.clone());
+        } else if parent_len >= anchor_len {
+            if (anchor_frontier.ticks > 0 && branch.frontier() <= anchor_frontier)
+                || cursor_ticks.is_some_and(|cursor| branch.frontier().ticks <= cursor)
+            {
+                return Err(loop_factory_error(
+                    "signal-fault replay contains a retroactive branch at or before the restored frontier",
+                ));
+            }
+            future_branches.push(branch.clone());
+        } else {
+            return Err(loop_factory_error(
+                "signal-fault replay branch straddles the restored checkpoint schedule boundary",
+            ));
+        }
+    }
+
+    let expected_past_overrides = production_fault_search_overrides_for_branches(&past_branches)?;
+    if consumed_overrides != expected_past_overrides {
+        return Err(loop_factory_error(
+            "restored checkpoint consumed signal-fault overrides disagree with the replay prefix",
+        ));
+    }
+
+    let mut seen_future_choices = BTreeSet::new();
+    let mut future_overrides = Vec::new();
+    for branch in &future_branches {
+        let parent_id = branch.parent().id();
+        for decision in branch.decisions() {
+            let Decision::Override(decision) = decision else {
+                continue;
+            };
+            if !decision.point.key.starts_with("signal-fault/") {
+                continue;
+            }
+            let (id, search_override) =
+                crucible_engine::model::SearchOverride::from_override_decision(decision)
+                    .ok_or_else(|| loop_factory_error("malformed signal-fault branch override"))?;
+            if search_override.parent_branch != Some(parent_id) {
+                return Err(loop_factory_error(
+                    "signal-fault branch override names a different parent configuration",
+                ));
+            }
+            if consumed_overrides.contains_key(&id) || !seen_future_choices.insert(id) {
+                return Err(loop_factory_error(
+                    "signal-fault future override collides with a consumed or duplicate choice",
+                ));
+            }
+            future_overrides.push(crucible_engine::model::FutureSearchOverride::at_frontier(
+                id,
+                search_override,
+                branch.frontier().ticks,
+            ));
+        }
+    }
+
+    Ok(RestoredFaultReplayAlignment {
+        future_branches,
+        future_overrides,
+    })
 }

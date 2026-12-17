@@ -19,6 +19,52 @@ use checkpoint_size::{
     measure_cbor_bytes,
 };
 
+/// One strictly future finite explorer override scheduled for splicing into a
+/// restored [`OwnedFaultExecutionRuntime`] continuation.
+///
+/// Pairing the override with its expected virtual-time frontier enables
+/// [`OwnedFaultExecutionRuntime::install_future_search_overrides`] to fail
+/// closed whenever a caller attempts to install a retroactive override at or
+/// before the runtime's committed scheduler cursor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FutureSearchOverride {
+    /// Canonical choice identity reached strictly after the restored cursor.
+    pub choice_id: SearchChoiceId,
+    /// Concrete finite explorer override to apply when `choice_id` is reached.
+    pub search_override: SearchOverride,
+    /// Virtual-time frontier at which this choice occurs, when known.
+    ///
+    /// When `Some(ticks)` and the restored runtime has already committed a
+    /// scheduler cursor at or beyond `ticks`, splicing fails closed.
+    pub frontier_ticks: Option<u64>,
+}
+
+impl FutureSearchOverride {
+    /// Builds one future override pinned to an explicit virtual-time frontier.
+    #[must_use]
+    pub const fn at_frontier(
+        choice_id: SearchChoiceId,
+        search_override: SearchOverride,
+        frontier_ticks: u64,
+    ) -> Self {
+        Self {
+            choice_id,
+            search_override,
+            frontier_ticks: Some(frontier_ticks),
+        }
+    }
+
+    /// Builds one future override without an explicit frontier annotation.
+    #[must_use]
+    pub const fn unpinned(choice_id: SearchChoiceId, search_override: SearchOverride) -> Self {
+        Self {
+            choice_id,
+            search_override,
+            frontier_ticks: None,
+        }
+    }
+}
+
 /// An owned, cloneable fault continuation suitable for scheduler state.
 ///
 /// The evaluator borrows its immutable program and artifact provider, so this
@@ -527,6 +573,141 @@ impl OwnedFaultExecutionRuntime {
                 .binding_runtime
                 .consumed_search_overrides
                 .contains(&choice)
+    }
+
+    /// Returns the exact finite search overrides already consumed by execution.
+    #[must_use]
+    pub fn consumed_search_overrides(&self) -> BTreeMap<SearchChoiceId, SearchOverride> {
+        self.state
+            .binding_runtime
+            .consumed_search_overrides
+            .iter()
+            .filter_map(|choice_id| {
+                self.state
+                    .binding_runtime
+                    .search_overrides
+                    .get(choice_id)
+                    .map(|search_override| (*choice_id, search_override.clone()))
+            })
+            .collect()
+    }
+
+    /// Returns the last committed scheduler cursor recorded by the binding runtime.
+    #[must_use]
+    pub const fn scheduler_cursor(&self) -> Option<FaultSchedulerCursor> {
+        self.state.binding_runtime.scheduler_cursor
+    }
+
+    /// Splices strictly future finite explorer overrides into a live or restored
+    /// continuation while preserving every already-consumed override intact.
+    ///
+    /// Previously installed unconsumed overrides are replaced cleanly by
+    /// `future_overrides`, and the lazy `cached_checkpoint` is invalidated so
+    /// subsequent snapshots reflect the spliced future schedule. Any failure
+    /// leaves prior continuation state completely unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FaultExecutionError`] fail-closed when:
+    /// - the continuation is poisoned;
+    /// - `future_overrides` repeats a [`SearchChoiceId`];
+    /// - any override collides with `consumed_search_overrides`;
+    /// - any override specifies a `frontier_ticks` at or before the committed
+    ///   `scheduler_cursor`;
+    /// - the merged override set exceeds `resource_limits.search_choices_per_state`
+    ///   or `resource_limits.fat_checkpoint_bytes`.
+    pub fn install_future_search_overrides(
+        &mut self,
+        future_overrides: impl IntoIterator<Item = FutureSearchOverride>,
+    ) -> Result<(), FaultExecutionError> {
+        if self.state.poisoned {
+            return Err(FaultExecutionError::Poisoned);
+        }
+
+        let program = sole_program(&self.plan)?;
+        let limits = self.plan.resource_limits();
+        let effective_max = effective_checkpoint_limit(limits);
+        let cursor_ticks = self
+            .state
+            .binding_runtime
+            .scheduler_cursor
+            .map(|cursor| cursor.virtual_ticks);
+
+        let mut staged_future = BTreeMap::new();
+        for entry in future_overrides {
+            if self
+                .state
+                .binding_runtime
+                .consumed_search_overrides
+                .contains(&entry.choice_id)
+            {
+                return Err(BindingRuntimeError::SearchChoice.into());
+            }
+            if entry
+                .frontier_ticks
+                .is_some_and(|ticks| cursor_ticks.is_some_and(|cursor| ticks <= cursor))
+            {
+                return Err(BindingRuntimeError::SearchChoice.into());
+            }
+            if staged_future
+                .insert(entry.choice_id, entry.search_override)
+                .is_some()
+            {
+                return Err(BindingRuntimeError::SearchChoice.into());
+            }
+        }
+
+        // Retain every consumed override verbatim and replace only unconsumed
+        // future entries.
+        let mut merged = BTreeMap::new();
+        for choice_id in &self.state.binding_runtime.consumed_search_overrides {
+            let existing = self
+                .state
+                .binding_runtime
+                .search_overrides
+                .get(choice_id)
+                .ok_or(BindingRuntimeError::CheckpointState)?;
+            merged.insert(*choice_id, existing.clone());
+        }
+        for (choice_id, search_override) in staged_future {
+            if merged.insert(choice_id, search_override).is_some() {
+                return Err(BindingRuntimeError::SearchChoice.into());
+            }
+        }
+
+        let total_overrides = u64::try_from(merged.len())
+            .map_err(|_| BindingRuntimeError::CountOverflow("search_choices_per_state"))?;
+        limits
+            .reserve("search_choices_per_state", 0, total_overrides)
+            .map_err(BindingRuntimeError::ResourceLimit)?;
+
+        let mut next_binding_runtime = self.state.binding_runtime.clone();
+        next_binding_runtime.search_overrides = merged;
+        next_binding_runtime.validate(program, &self.state.bindings, self.scenario_seed, limits)?;
+
+        let next_binding_bytes = match measure_cbor_bytes(&next_binding_runtime, effective_max)? {
+            MeasuredCborBytes::Exact(bytes) => bytes,
+            MeasuredCborBytes::Exceeded => {
+                return Err(self
+                    .exact_checkpoint_limit_error(next_binding_runtime, None)
+                    .into());
+            }
+        };
+        let next_total = self.checkpoint_size.projected_with_updated_state(
+            next_binding_bytes,
+            self.checkpoint_size.adapters_bytes,
+        )?;
+        if next_total > effective_max {
+            return Err(self
+                .exact_checkpoint_limit_error(next_binding_runtime, None)
+                .into());
+        }
+
+        // Infallible commit: prior state stayed untouched through every check.
+        self.state.binding_runtime = next_binding_runtime;
+        self.checkpoint_size.binding_runtime_bytes = next_binding_bytes;
+        self.cached_checkpoint = OnceLock::new();
+        Ok(())
     }
 
     /// Returns all committed effects as an unconsumed replay trace.

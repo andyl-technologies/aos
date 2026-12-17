@@ -1247,8 +1247,10 @@ fn campaign_hot_fork_limits_and_fallback_authenticator_enforce_bounds_and_identi
     let resources = AttemptResourceLimits::new(8, 4 * 1024 * 1024 * 1024, 512 * 1024 * 1024, 64)
         .expect("limits");
 
+    let default_policy = HotForkPoolPolicy::default();
     let (small_max, small_limits) =
-        compute_campaign_hot_fork_limits(&small_scenario, resources).expect("small limits");
+        compute_campaign_hot_fork_limits(&small_scenario, resources, default_policy)
+            .expect("small limits");
     assert_eq!(small_max, DEFAULT_SEARCH_HOT_FORK_MAX_TEMPLATES);
     assert_eq!(
         small_limits.maximum_templates(),
@@ -1256,12 +1258,10 @@ fn campaign_hot_fork_limits_and_fallback_authenticator_enforce_bounds_and_identi
     );
 
     let (large_max, large_limits) =
-        compute_campaign_hot_fork_limits(&large_scenario, resources).expect("large limits");
-    assert_eq!(large_max, LARGE_WORLD_HOT_FORK_MAX_TEMPLATES);
-    assert_eq!(
-        large_limits.maximum_templates(),
-        LARGE_WORLD_HOT_FORK_MAX_TEMPLATES
-    );
+        compute_campaign_hot_fork_limits(&large_scenario, resources, default_policy)
+            .expect("large limits");
+    assert_eq!(large_max, 4);
+    assert_eq!(large_limits.maximum_templates(), 4);
 
     // Authenticate thin fallback artifact against the campaign repository.
     let repository = Arc::new(CampaignRepository::new(
@@ -1409,4 +1409,230 @@ fn stop_condition_sanity_for_test_request() {
     let (scenario, _) = multi_choice_scenario(256, 1);
     let req = test_run_request(scenario, &temp, None);
     assert_eq!(req.discovery_stop, StopCondition::NextChoice);
+}
+
+#[test]
+fn hot_fork_pool_policy_scales_by_ram_budget_supports_explicit_cap_and_validates() {
+    let gib = 1024 * 1024 * 1024_u64;
+    let default_policy = HotForkPoolPolicy::default();
+    assert!(default_policy.validate().is_ok());
+
+    // Default 10 GiB budget clamped to [1, 8]:
+    // - 256 MiB world -> 40 -> clamped to 8
+    // - 2 GiB world -> 5
+    // - 2.5 GiB world (5 x 512 MiB) -> 4
+    // - 16 GiB world -> 0 -> clamped to min_templates = 1
+    assert_eq!(
+        default_policy
+            .effective_max_templates(256 * 1024 * 1024)
+            .expect("small world"),
+        8
+    );
+    assert_eq!(
+        default_policy
+            .effective_max_templates(2 * gib)
+            .expect("medium world"),
+        5
+    );
+    assert_eq!(
+        default_policy
+            .effective_max_templates(5 * 512 * 1024 * 1024)
+            .expect("five-node world"),
+        4
+    );
+    assert_eq!(
+        default_policy
+            .effective_max_templates(16 * gib)
+            .expect("huge world"),
+        1
+    );
+
+    // Custom RAM budget and expanded ceiling.
+    let expanded = HotForkPoolPolicy::default()
+        .with_ram_budget_bytes(32 * gib)
+        .with_min_templates(2)
+        .with_max_templates(16)
+        .with_rate_window_nanos(500_000_000);
+    let (large_scenario, _) = multi_choice_scenario(512, 5);
+    let resources = AttemptResourceLimits::new(8, 4 * gib, 512 * 1024 * 1024, 64).expect("limits");
+    let (expanded_max, expanded_limits) =
+        compute_campaign_hot_fork_limits(&large_scenario, resources, expanded)
+            .expect("expanded limits");
+    assert_eq!(expanded_max, 12);
+    assert_eq!(expanded_limits.maximum_templates(), 12);
+
+    // Explicit template override bypasses RAM-budget derivation.
+    let explicit = HotForkPoolPolicy::default().with_explicit_max_templates(6);
+    let (explicit_max, _) = compute_campaign_hot_fork_limits(&large_scenario, resources, explicit)
+        .expect("explicit limits");
+    assert_eq!(explicit_max, 6);
+
+    // Fail-closed validation on invalid bounds.
+    assert!(
+        HotForkPoolPolicy::default()
+            .with_ram_budget_bytes(0)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        HotForkPoolPolicy::default()
+            .with_min_templates(0)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        HotForkPoolPolicy::default()
+            .with_max_templates(0)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        HotForkPoolPolicy::default()
+            .with_min_templates(10)
+            .with_max_templates(4)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        HotForkPoolPolicy::default()
+            .with_explicit_max_templates(0)
+            .validate()
+            .is_err()
+    );
+    assert!(
+        HotForkPoolPolicy::default()
+            .with_rate_window_nanos(0)
+            .validate()
+            .is_err()
+    );
+}
+
+#[test]
+fn attempt_hot_fork_eligible_admits_signal_fault_replay_and_declines_app_random() {
+    use crucible_campaign::{Attempt, AttemptStart, BranchPath};
+    use crucible_engine::model::{
+        BindingSearchCandidateSemantics, BindingSearchChoice, SearchChoiceId,
+    };
+    use crucible_engine::{
+        AppRandomSelectable, BackendRngEvidence, Configuration, Decision, NodeId, RngDecision,
+        RngStreamId, SelectionDecision, SignalFaultCampaignReplayPlan, SignalFaultSelectable,
+        VirtualTime, try_step,
+    };
+
+    let (scenario, _) = multi_choice_scenario(256, 1);
+    let scenario_def = scenario.scenario_def();
+    let genesis = Configuration::genesis(scenario_def.clone());
+    let encoded = crate::encode_crucible_scenario_artifact(&scenario).expect("encode scenario");
+    let config_artifact =
+        crate::encode_crucible_configuration_artifact(&encoded, &genesis.schedule)
+            .expect("encode genesis config");
+    let lineage = crucible_campaign::CampaignLineage::new(
+        encoded.scenario(),
+        encoded.id().expect("scenario artifact id"),
+        config_artifact.configuration(),
+        config_artifact.id().expect("config artifact id"),
+        String::from("0.1.0-test"),
+        String::from("test-qemu"),
+        BTreeMap::from([(
+            String::from("control"),
+            crucible_control_api::CONTROL_PROTOCOL_VERSION,
+        )]),
+        encoded.payload_schema(),
+        crate::EXACT_CHECKPOINT_ROOT_SCHEMA_VERSION,
+    )
+    .expect("lineage");
+    let root_path = BranchPath::new(Vec::new()).expect("root branch path");
+    let attempt = Attempt::new(
+        AttemptStart::Discover {
+            configuration: config_artifact.id().expect("config artifact id"),
+        },
+        root_path.id().expect("path id"),
+        StopCondition::NextChoice,
+    )
+    .expect("attempt");
+
+    // 1. Signal-fault replay branch MUST be hot-fork eligible.
+    let choice_id = SearchChoiceId::new(
+        ContentHash::from_bytes(b"prog"),
+        &crucible_engine::model::FaultObjectId::parse("b1").expect("binding id"),
+        None,
+        ContentHash::from_bytes(b"sample"),
+        ContentHash::from_bytes(b"cands"),
+    );
+    let binding_choice = BindingSearchChoice {
+        id: choice_id,
+        candidates_digest: ContentHash::from_bytes(b"cands"),
+        candidate_count: 2,
+        candidate_semantics: BindingSearchCandidateSemantics::Outcome,
+        selected_index: Some(0),
+        overridden: false,
+    };
+    let selectable = SignalFaultSelectable::from_binding_choice(
+        &genesis,
+        VirtualTime { ticks: 100 },
+        &binding_choice,
+    )
+    .expect("signal fault selectable");
+    let selected = selectable
+        .branch_selection(&genesis, 1)
+        .expect("branch selection");
+    let branch = selectable
+        .resolve_branch(&selected)
+        .expect("resolve branch");
+    let signal_target = branch.selected().clone();
+    let signal_replay = SignalFaultCampaignReplayPlan::new(signal_target.clone(), vec![branch])
+        .expect("signal replay plan");
+    let signal_execution = CrucibleAttemptExecution::from_test_parts(
+        lineage.clone(),
+        scenario.clone(),
+        attempt.clone(),
+        root_path.clone(),
+        crate::CrucibleResolvedAttemptStart::Discover {
+            configuration: signal_target,
+        },
+    )
+    .with_test_signal_fault_replay(signal_replay);
+    assert!(provider::attempt_hot_fork_eligible(&signal_execution));
+
+    // 2. App-random branch replay MUST still decline hot-fork (sealed in cold Setup memfd).
+    let stream = RngStreamId::from_name("app-random/node:6:node-0/stream:3:rng");
+    let mut seeded = scenario_def
+        .seed()
+        .decision_rng()
+        .fork_in_domain(&stream.domain, &stream.name);
+    let raw = seeded.next_u64();
+    let chosen = raw ^ 1;
+    let live = BackendRngEvidence {
+        node: NodeId {
+            name: String::from("node-0"),
+        },
+        stream: stream.clone(),
+        request_id: 1,
+        width: 64,
+        value: chosen,
+    };
+    let after_draw = try_step(
+        &genesis,
+        Decision::RngDraw(RngDecision::ordinal(stream, 0, raw)),
+    )
+    .expect("rng draw step");
+    let app_selection = AppRandomSelectable::from_decision(&scenario_def, &live)
+        .expect("app-random selectable")
+        .branch_selection(&after_draw, chosen)
+        .expect("app-random branch selection");
+    let app_target = try_step(
+        &after_draw,
+        Decision::Selection(SelectionDecision::new(&app_selection)),
+    )
+    .expect("app random selection step");
+    let app_execution = CrucibleAttemptExecution::from_test_parts(
+        lineage,
+        scenario,
+        attempt,
+        root_path,
+        crate::CrucibleResolvedAttemptStart::Discover {
+            configuration: app_target,
+        },
+    );
+    assert!(!provider::attempt_hot_fork_eligible(&app_execution));
 }

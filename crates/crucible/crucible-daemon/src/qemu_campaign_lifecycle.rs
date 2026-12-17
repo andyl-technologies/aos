@@ -233,7 +233,7 @@ pub use campaign_run::{
     GuardedDefaultCampaignObservationSource, GuardedDefaultCampaignProductionRunnerError,
     GuardedDefaultCampaignResumeProof, GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError,
     GuardedDefaultCampaignRunRequest, GuardedDefaultCampaignSavepoint,
-    GuardedDefaultCampaignSupervisorError, GuardedDefaultCampaignWatchFrame,
+    GuardedDefaultCampaignSupervisorError, GuardedDefaultCampaignWatchFrame, HotForkPoolPolicy,
     configure_lifecycle_for_schedule_replay, run_guarded_default_campaign,
     validate_remote_resume_replay_closure,
 };
