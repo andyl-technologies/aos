@@ -110,6 +110,7 @@ pub use retention::{
     ACCESS_NAMESPACE, AccessTouch, NsRetention, RetentionPlan, RetentionPolicy, TouchMap,
     access_touch_key, decode_trusted_access_touch, effective_last_used, extract_access_touches,
     merge_touches, plan_compaction_retention, plan_compaction_retention_fixpoint,
+    plan_compaction_retention_fixpoint_indexed, plan_compaction_retention_indexed,
     plan_ttl_only_retention, tombstone_beats, tombstone_guards_live, tombstone_subsumes_tombstone,
     tombstone_supersedes,
 };
@@ -547,6 +548,202 @@ mod tests {
             &snap,
             Some(&ts),
         ));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn normalize_pack_dir_and_retention_scale_fast_on_10k_entries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Instant;
+
+        // 1. 12,000 pack-dir rows (with duplicates and scrambled order).
+        let loc_old = PackLocation::Main {
+            domain: Domain::Public,
+            pack_id: Digest::new([0x11; 32]),
+            nonce: vec![0xAA; 16],
+        };
+        let loc_new = PackLocation::Main {
+            domain: Domain::Public,
+            pack_id: Digest::new([0x22; 32]),
+            nonce: vec![0xBB; 16],
+        };
+        let mut raw_rows = Vec::with_capacity(12_000);
+        for i in (0u32..10_000).rev() {
+            let id = Digest::new(*blake3::hash(&i.to_be_bytes()).as_bytes());
+            raw_rows.push((
+                id,
+                PackDirEntry {
+                    location: loc_old.clone(),
+                    offset: u64::from(i),
+                    len: 64,
+                },
+            ));
+        }
+        // Overwrite first 2,000 digests with newer entries to verify last-inserted wins.
+        for i in 0u32..2_000 {
+            let id = Digest::new(*blake3::hash(&i.to_be_bytes()).as_bytes());
+            raw_rows.push((
+                id,
+                PackDirEntry {
+                    location: loc_new.clone(),
+                    offset: u64::from(i) + 100_000,
+                    len: 128,
+                },
+            ));
+        }
+
+        let t0 = Instant::now();
+        let norm = normalize_pack_dir(&raw_rows);
+        let pd_elapsed = t0.elapsed();
+        assert_eq!(norm.len(), 10_000);
+        assert!(is_pack_dir_canonical(&norm));
+        let overwritten_id = Digest::new(*blake3::hash(&42u32.to_be_bytes()).as_bytes());
+        let pos = norm
+            .binary_search_by_key(&overwritten_id, |(k, _)| *k)
+            .map_err(|_| "missing overwritten digest")?;
+        assert_eq!(norm[pos].1.location, loc_new);
+        assert_eq!(norm[pos].1.offset, 100_042);
+        assert!(
+            pd_elapsed.as_millis() < 100,
+            "normalize_pack_dir on 12k rows took {}ms (expected < 100ms)",
+            pd_elapsed.as_millis()
+        );
+
+        // 2. 10,000 variants + touches through plan_compaction_retention.
+        let mut variants = Vec::with_capacity(10_000);
+        let mut touches = Vec::with_capacity(2_000);
+        for i in 0u32..10_000 {
+            let vid = Digest::new(*blake3::hash(&i.to_le_bytes()).as_bytes());
+            let key = format!("k-{i:06}").into_bytes();
+            variants.push(Variant {
+                ns: b"nix".to_vec(),
+                key: key.clone(),
+                variant_id: vid,
+                content_id: vid,
+                unsigned_payload_hash: Digest::ZERO,
+                writer_token_id: Digest::new([0x01; 32]),
+                raw_signature: Vec::new(),
+                labels: Vec::new(),
+                attested_at: 1_000 + u64::from(i),
+                metadata: vec![0u8; 32],
+                kind: EntryKind::Live,
+            });
+            if i < 2_000 {
+                touches.push(AccessTouch {
+                    target_ns: b"nix".to_vec(),
+                    target_key: key,
+                    target_variant_id: vid,
+                    last_used: 20_000,
+                });
+            }
+        }
+        let by_ns = |_ns: &[u8]| NsRetention {
+            idle_ttl: Some(5_000),
+            quota_bytes: Some(4_000 * 1_024),
+        };
+        let ns_rank = |_ns: &[u8]| 0u64;
+        let size_of = |_v: &Variant| 1_024u64;
+        let protected = |_live: &[Variant], _v: &Variant| false;
+        let prio = |_v: &Variant| 0u64;
+        let policy = RetentionPolicy {
+            by_ns: &by_ns,
+            ns_rank: &ns_rank,
+            size_of: &size_of,
+            protected_by_live: &protected,
+            eviction_priority: &prio,
+        };
+
+        let t1 = Instant::now();
+        let plan =
+            plan_compaction_retention(&policy, &RecallSet::empty(), &touches, 10_000, &variants);
+        let ret_elapsed = t1.elapsed();
+        assert_eq!(plan.surviving_variants.len(), 4_000);
+        assert_eq!(plan.evicted_variants.len(), 6_000);
+        assert_eq!(plan.surviving_touches.len(), 2_000);
+        assert!(
+            ret_elapsed.as_millis() < 100,
+            "plan_compaction_retention on 10k variants took {}ms (expected < 100ms)",
+            ret_elapsed.as_millis()
+        );
+
+        // 3. O(W) accept_manifest over 2,000 writers.
+        let mut prev_wms = Vec::with_capacity(2_000);
+        let mut cand_wms = Vec::with_capacity(2_000);
+        for i in 0u32..2_000 {
+            let w = format!("writer-{i:04}").into_bytes();
+            let h1 = Digest::new(*blake3::hash(&i.to_be_bytes()).as_bytes());
+            let h2 = Digest::new(*blake3::hash(&(i + 10_000).to_be_bytes()).as_bytes());
+            prev_wms.push((
+                w.clone(),
+                Watermark {
+                    seq: 1,
+                    wal_hash: h1,
+                },
+            ));
+            cand_wms.push((
+                w,
+                Watermark {
+                    seq: 2,
+                    wal_hash: h2,
+                },
+            ));
+        }
+        let m_prev = Manifest {
+            catalog_id: vec![0x42; 16],
+            domain: Domain::Public,
+            seq: 1,
+            prev_seq: 0,
+            prev_manifest_hash: GENESIS_HASH,
+            tree_root: Digest::ZERO,
+            pack_dir_root: Digest::ZERO,
+            watermarks: prev_wms,
+            recall_root: RecallSet::empty().root(),
+            hotcache_hash: Digest::ZERO,
+            compactor_epoch: 1,
+            created_at: 100,
+        };
+        let m_cand = Manifest {
+            seq: 2,
+            prev_seq: 1,
+            prev_manifest_hash: manifest_hash(&m_prev)?,
+            watermarks: cand_wms,
+            ..m_prev.clone()
+        };
+        assert!(accept_manifest(Some(&m_prev), &m_cand));
+
+        // 4. VerifiedHotcache::verify_header serves on-demand lookups without preloading shards.
+        let rec = Record {
+            rkey: RecordKey {
+                ns: b"nix".to_vec(),
+                key: b"hello".to_vec(),
+                variant_id: Digest::new([0x09; 32]),
+            },
+            val: EntryValue {
+                content_id: Digest::new([0x10; 32]),
+                unsigned_payload_hash: Digest::ZERO,
+                writer_token_id: Digest::new([0x11; 32]),
+                metadata: b"m".to_vec(),
+                origin_claims: Vec::new(),
+                attested_at: 500,
+                kind: EntryKind::Live,
+            },
+        };
+        let tree = normalize_records(std::slice::from_ref(&rec));
+        let (hc, shards) = build_hotcache_with_shards(&tree, 128)?;
+        let shard_map: std::collections::BTreeMap<Digest, Vec<Record>> =
+            shards.into_iter().collect();
+        let man = Manifest {
+            tree_root: hc.root,
+            hotcache_hash: hotcache_digest(&hc)?,
+            ..m_prev
+        };
+        let vhc = VerifiedHotcache::verify_header(&man, hc).ok_or("verify_header failed")?;
+        assert!(vhc.shards().is_empty());
+        let got = vhc
+            .lookup_with(&man, |id| shard_map.get(&id).cloned(), b"nix", b"hello")
+            .ok_or("lookup_with failed")?;
+        assert_eq!(got, vec![rec]);
         Ok(())
     }
 }

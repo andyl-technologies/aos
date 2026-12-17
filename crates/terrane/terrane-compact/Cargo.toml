@@ -18,6 +18,7 @@ terrane-core.workspace = true
 terrane-format.workspace = true
 terrane-pack = { path = "../terrane-pack" }
 terrane-store = { path = "../terrane-store" }
+terrane-surfaces.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -29,6 +30,7 @@ aos-linux-seccomp.workspace = true
 [dev-dependencies]
 async-trait.workspace = true
 tempfile.workspace = true
+terrane-gc.workspace = true
 
 [lints]
 workspace = true

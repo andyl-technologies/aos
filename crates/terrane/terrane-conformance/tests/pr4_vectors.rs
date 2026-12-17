@@ -841,6 +841,11 @@ fn render_store_key(key: &StoreKey) -> Value {
     match key {
         StoreKey::Store => json!({ "type": "store" }),
         StoreKey::Probe(nonce) => json!({ "type": "probe", "nonce": hex_encode(nonce) }),
+        StoreKey::DomainProbe { domain, nonce } => json!({
+            "type": "domain_probe",
+            "domain": render_domain(domain),
+            "nonce": hex_encode(nonce),
+        }),
         StoreKey::Lease => json!({ "type": "lease" }),
         StoreKey::Pack { domain, id, nonce } => json!({
             "type": "pack",

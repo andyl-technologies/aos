@@ -18,6 +18,8 @@
 //! compact_lease = [bytes(store(16B)), text(holder), uint(epoch), uint(expiresAt), uint(margin)]
 //! ```
 
+use std::collections::BTreeMap;
+
 use terrane_authz::token::{domain_from_cbor, domain_to_cbor};
 use terrane_authz::{RootBlock, TokenSignatureScheme};
 use terrane_cbor::{CborValue, Decoder, Encoder, decode as cbor_decode, encode as cbor_encode};
@@ -1459,10 +1461,7 @@ pub fn accept_manifest(prev: Option<&Manifest>, cand: &Manifest) -> bool {
         && cand.prev_seq == prev.seq
         && cand.prev_manifest_hash == prev_hash
         && cand.compactor_epoch >= prev.compactor_epoch
-        && prev.watermarks.iter().all(|(w, p_wm)| {
-            let c_wm = cand.watermark_of(w);
-            c_wm.seq > p_wm.seq || (c_wm.seq == p_wm.seq && c_wm.wal_hash == p_wm.wal_hash)
-        })
+        && watermarks_monotonic(prev, cand)
 }
 
 /// Returns the maximum `compactor_epoch` across `manifests` (`0` when empty).
@@ -1476,10 +1475,27 @@ pub fn max_compactor_epoch(manifests: &[Manifest]) -> u64 {
 }
 
 fn has_seq_equivocation(manifests: &[Manifest]) -> bool {
-    for (i, a) in manifests.iter().enumerate() {
-        for b in &manifests[i + 1..] {
-            if a.seq == b.seq && a != b {
-                return true;
+    let mut by_seq: BTreeMap<u64, (Option<Digest>, &Manifest)> = BTreeMap::new();
+    for m in manifests {
+        match by_seq.get_mut(&m.seq) {
+            None => {
+                by_seq.insert(m.seq, (None, m));
+            }
+            Some((cached_hash, first)) => {
+                if *first == m {
+                    continue;
+                }
+                let h_first = match *cached_hash {
+                    Some(h) => Some(h),
+                    None => {
+                        let computed = manifest_hash(first).ok();
+                        *cached_hash = computed;
+                        computed
+                    }
+                };
+                if h_first.is_none() || manifest_hash(m).ok() != h_first || *first != m {
+                    return true;
+                }
             }
         }
     }
@@ -1487,8 +1503,34 @@ fn has_seq_equivocation(manifests: &[Manifest]) -> bool {
 }
 
 fn watermarks_monotonic(prev: &Manifest, cand: &Manifest) -> bool {
+    if watermarks_sorted(&prev.watermarks) && watermarks_sorted(&cand.watermarks) {
+        let mut j = 0usize;
+        for (pw, p_wm) in &prev.watermarks {
+            while j < cand.watermarks.len() && cand.watermarks[j].0.as_slice() < pw.as_slice() {
+                j += 1;
+            }
+            let c_wm =
+                if j < cand.watermarks.len() && cand.watermarks[j].0.as_slice() == pw.as_slice() {
+                    cand.watermarks[j].1
+                } else {
+                    Watermark::EMPTY
+                };
+            if !(c_wm.seq > p_wm.seq || (c_wm.seq == p_wm.seq && c_wm.wal_hash == p_wm.wal_hash)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    let mut cand_map: BTreeMap<&[u8], Watermark> = BTreeMap::new();
+    for (cw, c_wm) in &cand.watermarks {
+        cand_map.entry(cw.as_slice()).or_insert(*c_wm);
+    }
     prev.watermarks.iter().all(|(w, p_wm)| {
-        let c_wm = cand.watermark_of(w);
+        let c_wm = cand_map
+            .get(w.as_slice())
+            .copied()
+            .unwrap_or(Watermark::EMPTY);
         c_wm.seq > p_wm.seq || (c_wm.seq == p_wm.seq && c_wm.wal_hash == p_wm.wal_hash)
     })
 }

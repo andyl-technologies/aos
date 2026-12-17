@@ -679,6 +679,25 @@ impl VerifiedHotcache {
         })
     }
 
+    /// Cryptographically verifies `hc` against `manifest` without preloading
+    /// external shard bodies into RAM.
+    ///
+    /// Use [`Self::lookup_with`] and [`Self::prefix_scan_with`] to fetch and
+    /// verify only the overlapping shards on demand, avoiding duplicating the
+    /// entire catalog in memory.
+    #[must_use]
+    pub fn verify_header(manifest: &Manifest, hc: Hotcache) -> Option<Self> {
+        if !verify_hotcache_against_manifest(manifest, &hc) {
+            return None;
+        }
+        Some(Self {
+            manifest_tree_root: manifest.tree_root,
+            manifest_hotcache_hash: manifest.hotcache_hash,
+            hotcache: hc,
+            shards: BTreeMap::new(),
+        })
+    }
+
     /// Returns the authenticated `Manifest.tree_root` bound to this cache.
     #[must_use]
     pub const fn manifest_tree_root(&self) -> Digest {
@@ -737,6 +756,109 @@ impl VerifiedHotcache {
         }
         if !is_canonical(&out) {
             return None;
+        }
+        Some(out)
+    }
+
+    /// Performs an authenticated point lookup for `(ns, key)` against
+    /// `manifest`, serving from pre-verified shards when present and calling
+    /// `fetch_shard` (and verifying via [`VerifiedShard::verify`]) on demand
+    /// otherwise.
+    ///
+    /// Returns `None` if `manifest` does not match this pre-verified snapshot's
+    /// `(tree_root, hotcache_hash)` or if any shard fails verification.
+    #[must_use]
+    pub fn lookup_with<F>(
+        &self,
+        manifest: &Manifest,
+        mut fetch_shard: F,
+        ns: &[u8],
+        key: &[u8],
+    ) -> Option<Vec<Record>>
+    where
+        F: FnMut(Digest) -> Option<Vec<Record>>,
+    {
+        if manifest.tree_root != self.manifest_tree_root
+            || manifest.hotcache_hash != self.manifest_hotcache_hash
+        {
+            return None;
+        }
+        if !self.hotcache.bloom_test(ns, key) {
+            return Some(Vec::new());
+        }
+
+        let ck = composite_key(ns, key);
+        let start = self
+            .hotcache
+            .shards
+            .partition_point(|meta| meta.max_key.as_slice() < ck.as_slice());
+        let mut out = Vec::new();
+        for meta in &self.hotcache.shards[start..] {
+            if meta.min_key.as_slice() > ck.as_slice() {
+                break;
+            }
+            if !meta.contains(&ck) {
+                continue;
+            }
+            if let Some(shard) = self.shards.get(&meta.node_id) {
+                out.extend(lookup_records_sorted(shard.records(), ns, key));
+            } else {
+                let raw = fetch_shard(meta.node_id)?;
+                let verified = VerifiedShard::verify(meta.node_id, raw)?;
+                out.extend(lookup_records_sorted(verified.records(), ns, key));
+            }
+        }
+        if !is_canonical(&out) {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Performs an authenticated prefix scan for `(ns, key_prefix)` against
+    /// `manifest`, serving from pre-verified shards when present and calling
+    /// `fetch_shard` (and verifying via [`VerifiedShard::verify`]) on demand
+    /// otherwise.
+    ///
+    /// Never short-circuits on the point-lookup Bloom filter. Returns `None`
+    /// if `manifest` does not match this pre-verified snapshot's
+    /// `(tree_root, hotcache_hash)` or if any shard fails verification.
+    #[must_use]
+    pub fn prefix_scan_with<F>(
+        &self,
+        manifest: &Manifest,
+        mut fetch_shard: F,
+        ns: &[u8],
+        key_prefix: &[u8],
+    ) -> Option<Vec<Record>>
+    where
+        F: FnMut(Digest) -> Option<Vec<Record>>,
+    {
+        if manifest.tree_root != self.manifest_tree_root
+            || manifest.hotcache_hash != self.manifest_hotcache_hash
+        {
+            return None;
+        }
+
+        let low = composite_key(ns, key_prefix);
+        let start = self
+            .hotcache
+            .shards
+            .partition_point(|meta| meta.max_key.as_slice() < low.as_slice());
+        let mut out = Vec::new();
+        for meta in &self.hotcache.shards[start..] {
+            if meta.min_key.as_slice() > low.as_slice() && !meta.min_key.starts_with(&low) {
+                break;
+            }
+            if !shard_overlaps_prefix(meta, ns, key_prefix) {
+                continue;
+            }
+            if let Some(shard) = self.shards.get(&meta.node_id) {
+                out.extend(prefix_scan_sorted(shard.records(), ns, key_prefix));
+            } else {
+                let raw = fetch_shard(meta.node_id)?;
+                let verified = VerifiedShard::verify(meta.node_id, raw)?;
+                out.extend(prefix_scan_sorted(verified.records(), ns, key_prefix));
+            }
         }
         Some(out)
     }
