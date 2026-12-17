@@ -5,3 +5,9 @@ filegroup(
     srcs = glob(["vectors/*/*.json"]),
     visibility = ["//visibility:public"],
 )
+
+filegroup(
+    name = "programs_lean",
+    srcs = ["Terrane/Programs.lean"],
+    visibility = ["//visibility:public"],
+)

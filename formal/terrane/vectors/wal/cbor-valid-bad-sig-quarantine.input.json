@@ -1,0 +1,7 @@
+{
+  "op": "cborValidBadSigQuarantine",
+  "domain": "public",
+  "badWriter": "bad-writer",
+  "goodWriter": "good-writer",
+  "now": 1000
+}

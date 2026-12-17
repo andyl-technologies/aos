@@ -116,3 +116,12 @@ aos_rust_doc_test(
     name = "terrane_cli_doc_test",
     crate = ":terrane_cli",
 )
+
+filegroup(
+    name = "manifests",
+    srcs = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
+    visibility = ["//visibility:public"],
+)

@@ -10,8 +10,10 @@
 //!   [`CountingEdgeBucket`] (`EdgeBucketReader` wrapper) capturing exact I/O
 //!   call counts, bytes transferred, and sequential RTT wave depth.
 //! - [`suites`]: Micro-benchmarks (`chunk_hash`, `pack_codec`, `cbor_format`,
-//!   `catalog_ops`) and macro-benchmarks (`compact_gc`, `gateway_http`,
-//!   `edge_rtt`, `host_stack`).
+//!   `catalog_ops`), macro-benchmarks (`compact_gc`, `gateway_http`,
+//!   `edge_rtt`, `host_stack`), all four protocol surfaces (`surfaces`: Nix,
+//!   REAPI v2, OCI v1.1, Actions Cache v2), and scale hot-path suites
+//!   (`edge_extended`, `authz_replay`, `host_cache_scale`, `scale_compact_gc`).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -63,5 +65,16 @@ mod tests {
         assert!(diff.contains("compact_incremental_1k"));
         assert!(diff.contains("edge_catalog_get_hit"));
         assert!(diff.contains("fuse_getattr_5k"));
+        assert!(diff.contains("surface_nix_serve"));
+        assert!(diff.contains("surface_reapi_read"));
+        assert!(diff.contains("surface_oci_serve"));
+        assert!(diff.contains("surface_actions_v2_download"));
+        assert!(diff.contains("edge_presign_batch_8"));
+        assert!(diff.contains("edge_catalog_get_latest_miss"));
+        assert!(diff.contains("sharded_replay_concurrent_8t"));
+        assert!(diff.contains("cached_s3fifo_evict_16k"));
+        assert!(diff.contains("cached_lease_16k_keys"));
+        assert!(diff.contains("compact_retention_pack_dir_50k"));
+        assert!(diff.contains("gc_1000_manifests_cycle"));
     }
 }

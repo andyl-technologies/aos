@@ -37,5 +37,19 @@ terrane-trust.workspace = true
 terrane-wire.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+async-trait.workspace = true
+axum.workspace = true
+ed25519-dalek.workspace = true
+http-body-util.workspace = true
+tempfile.workspace = true
+terrane-cached = { path = "../terrane-cached" }
+terrane-compact.workspace = true
+terrane-edge.workspace = true
+terrane-seal = { path = "../terrane-seal" }
+terraned.workspace = true
+tokio.workspace = true
+tower.workspace = true
+
 [lints]
 workspace = true
