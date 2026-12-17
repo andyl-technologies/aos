@@ -33,10 +33,12 @@ impl RpcService {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn begin_worker_oci_allocation_request(
         &self,
         registry: &RegistryRecord,
         name: &RepositoryName,
+        repository_prefix: Option<&str>,
         authority: &str,
         headers: &HeaderMap,
         raw_query: Option<&str>,
@@ -102,6 +104,7 @@ impl RpcService {
         self.begin_blob_upload(
             registry,
             &repository,
+            repository_prefix,
             authority,
             &owner,
             headers,
