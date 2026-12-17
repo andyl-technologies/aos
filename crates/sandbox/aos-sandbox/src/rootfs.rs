@@ -567,7 +567,7 @@ fn cmd_config_sync(id: u64, job: &Value) -> Result<(), (i32, String)> {
             .map_err(|_| (1, "NUL in config/modules path".to_string()))?;
         // SAFETY: Detaching the previous top mount after `MOVE_MOUNT_BENEATH`
         // placed the replacement mount directly underneath it.
-        let rc = unsafe { libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH) };
+        let rc = unsafe { libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) };
         if rc != 0 {
             let err = io::Error::last_os_error();
             return Err((1, format!("detach old host config mount: {err}")));
@@ -773,8 +773,10 @@ fn unmount_all_under(root: &Path) {
     targets.sort_by_key(|t| std::cmp::Reverse(t.len()));
     for mp in targets {
         if let Ok(c_mp) = CString::new(mp.as_bytes()) {
-            // SAFETY: Unmounting target under sandbox runtime directory.
-            let rc = unsafe { libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH) };
+            // SAFETY: Unmounting target under sandbox runtime directory with
+            // `UMOUNT_NOFOLLOW` so a guest-planted symlink cannot redirect `umount2`.
+            let rc =
+                unsafe { libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) };
             if rc != 0 {
                 let _ = Command::new("umount").args(["-l", &mp]).status();
             }
@@ -811,17 +813,19 @@ struct CapUserData {
 
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 const CAP_DAC_OVERRIDE_MASK: u32 = 1u32 << 1;
+const CAP_DAC_READ_SEARCH_MASK: u32 = 1u32 << 2;
 
 fn idmap_effective_caps(orig_caps: [CapUserData; 2]) -> [CapUserData; 2] {
     let mut caps = orig_caps;
     for entry in &mut caps {
         entry.effective = entry.permitted;
     }
-    // Never re-raise `CAP_DAC_OVERRIDE` while operating on guest-writable trees:
-    // container-owned directories are already owned by `uid_first` on the
-    // ID-mapped overlayfs, and dropping `CAP_DAC_OVERRIDE` prevents bypassing
-    // DAC permissions on any host inode.
-    caps[0].effective &= !CAP_DAC_OVERRIDE_MASK;
+    // Never re-raise `CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH` while
+    // operating on guest-writable trees: container-owned directories are
+    // already owned by `uid_first` on the ID-mapped overlayfs, and dropping
+    // both DAC bypass capabilities prevents bypassing DAC permissions on any
+    // host inode.
+    caps[0].effective &= !(CAP_DAC_OVERRIDE_MASK | CAP_DAC_READ_SEARCH_MASK);
     caps
 }
 
@@ -1442,18 +1446,17 @@ mod tests {
     use crate::sys::{ensure_dir_beneath_no_symlinks, open_dir_anchor};
 
     use super::{
-        CAP_DAC_OVERRIDE_MASK, CapUserData, idmap_effective_caps, prepare_root_mountpoints,
-        terrane_xfs_base_dir_name,
+        CAP_DAC_OVERRIDE_MASK, CAP_DAC_READ_SEARCH_MASK, CapUserData, idmap_effective_caps,
+        prepare_root_mountpoints, terrane_xfs_base_dir_name,
     };
 
     #[test]
-    fn idmap_effective_caps_never_raises_cap_dac_override() {
+    fn idmap_effective_caps_never_raises_cap_dac_override_or_read_search() {
         let cap_sys_admin = 1u32 << 21;
-        let cap_dac_read_search = 1u32 << 2;
         let orig = [
             CapUserData {
                 effective: 0,
-                permitted: CAP_DAC_OVERRIDE_MASK | cap_dac_read_search | cap_sys_admin,
+                permitted: CAP_DAC_OVERRIDE_MASK | CAP_DAC_READ_SEARCH_MASK | cap_sys_admin,
                 inheritable: 0,
             },
             CapUserData {
@@ -1465,10 +1468,8 @@ mod tests {
 
         let scoped = idmap_effective_caps(orig);
         assert_eq!(scoped[0].effective & CAP_DAC_OVERRIDE_MASK, 0);
-        assert_eq!(
-            scoped[0].effective & (cap_dac_read_search | cap_sys_admin),
-            cap_dac_read_search | cap_sys_admin
-        );
+        assert_eq!(scoped[0].effective & CAP_DAC_READ_SEARCH_MASK, 0);
+        assert_eq!(scoped[0].effective & cap_sys_admin, cap_sys_admin);
         assert_eq!(scoped[1].effective, 0x0f);
     }
 

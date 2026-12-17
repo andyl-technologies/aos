@@ -381,4 +381,99 @@ theorem argv_no_host_nix_daemon (host : Host) (spec : Spec)
     · subst h3; simp at hkey
   exact ⟨hnot, hbind⟩
 
+/-- Ephemeral build worker options (`InitMode.ephemeral` with declared
+derivation outputs): mounts the worker's own writable `<work>/.aos-store` at
+`/nix/store` and `<work>/.aos-build` at `/build`, and bind-mounts every
+declared input store path entry read-only on top so declared `$out` paths do
+not pre-exist as directory mountpoints before the builder creates them
+(supporting regular-file, symlink, directory, and raw-unpack outputs). -/
+def ephemeralBuildPlacement (host : Host) (spec : Spec) (inputEntries : List Text) : List Opt :=
+  [⟨.quiet, none⟩,
+   ⟨.notifyReady, some t!"yes"⟩,
+   ⟨.killSignal, some t!"SIGRTMIN+3"⟩,
+   ⟨.console, some t!"pipe"⟩,
+   ⟨.directory, some (Runtime.path host.id .root)⟩,
+   ⟨.machine, some (t!"aos-sandbox-" ++ decimal host.id)⟩,
+   ⟨.resolvConf, some t!"off"⟩,
+   ⟨.timezone, some t!"off"⟩,
+   ⟨.linkJournal, some t!"no"⟩,
+   ⟨.bindRo, some (Runtime.path host.id .resolvConf ++ t!":/etc/resolv.conf")⟩,
+   ⟨.bind, some (Item.path host.id .work ++ t!"/.aos-store:/nix/store")⟩,
+   ⟨.bind, some (Item.path host.id .work ++ t!"/.aos-build:/build")⟩,
+   ⟨.bindRo, some host.init⟩,
+   ⟨.bindRo, some (Runtime.path host.id .mnt ++ t!":/mnt")⟩,
+   ⟨.bindRo, some (Runtime.path host.id .config ++ t!":/run/host/config")⟩,
+   ⟨.bindRo, some (Runtime.path host.id .hostProfile ++ t!":/run/host/profile")⟩] ++
+  (inputEntries.map fun entry =>
+    ⟨.bindRo, some (Runtime.path host.id .store ++ t!"/" ++ entry ++ t!":/nix/store/" ++ entry)⟩) ++
+  (if spec.kvm then [⟨.bind, some t!"/dev/kvm"⟩] else []) ++
+  spec.secrets.map fun secret =>
+    ⟨.loadCredential, some (secret.name ++ t!":" ++ Runtime.path host.id (.secret secret.name))⟩
+
+/-- Full option list for an ephemeral build worker with declared outputs. -/
+def ephemeralBuildOptions (host : Host) (spec : Spec) (inputEntries : List Text) : List Opt :=
+  hardening host .ephemeral ++ ephemeralBuildPlacement host spec inputEntries ++ [⟨.endOfOptions, none⟩]
+
+/-- An ephemeral build worker never receives a direct host `/nix/store` bind
+mount or the host `nix-daemon` socket: every read-write `--bind` targets only
+its own `<work>/.aos-store:/nix/store`, `<work>/.aos-build:/build`, or
+`/dev/kvm` when explicitly requested, while every input entry is mounted
+strictly read-only (`--bind-ro`). -/
+theorem ephemeral_build_no_host_nix_daemon (host : Host) (spec : Spec)
+    (inputEntries : List Text) (hinit : host.init ≠ t!"/nix/store") :
+    ⟨.bindRo, some t!"/nix/store"⟩ ∉ ephemeralBuildOptions host spec inputEntries ∧
+    (∀ entry ∈ inputEntries,
+      ⟨.bindRo, some (Runtime.path host.id .store ++ t!"/" ++ entry ++ t!":/nix/store/" ++ entry)⟩ ∈
+        ephemeralBuildOptions host spec inputEntries) ∧
+    ∀ opt ∈ ephemeralBuildOptions host spec inputEntries, opt.key = .bind →
+      opt.value = some (Item.path host.id .work ++ t!"/.aos-store:/nix/store") ∨
+      opt.value = some (Item.path host.id .work ++ t!"/.aos-build:/build") ∨
+      (spec.kvm = true ∧ opt.value = some t!"/dev/kvm") := by
+  have hnot : ⟨.bindRo, some t!"/nix/store"⟩ ∉ ephemeralBuildOptions host spec inputEntries := by
+    intro hmem
+    simp only [ephemeralBuildOptions, hardening, ephemeralBuildPlacement, List.mem_append,
+      List.mem_cons, List.not_mem_nil, List.mem_map, or_false] at hmem
+    rcases hmem with ((h1 | h2) | h3)
+    · simp at h1
+    · rcases h2 with (((h | h) | h) | h)
+      · rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h
+        all_goals try (simp [Runtime.path, runDir, runRoot, Runtime.relative] at h)
+        · exact hinit h.symm
+      · rcases h with ⟨_, _, h⟩
+        simp [Runtime.path, runDir, runRoot, Runtime.relative] at h
+      · split at h <;> simp at h
+      · rcases h with ⟨_, _, h⟩
+        simp at h
+    · simp at h3
+  have hinputs : ∀ entry ∈ inputEntries,
+      ⟨.bindRo, some (Runtime.path host.id .store ++ t!"/" ++ entry ++ t!":/nix/store/" ++ entry)⟩ ∈
+        ephemeralBuildOptions host spec inputEntries := by
+    intro entry hmem
+    simp only [ephemeralBuildOptions, ephemeralBuildPlacement, List.mem_append, List.mem_map]
+    exact .inl (.inr (.inl (.inl (.inr ⟨entry, hmem, rfl⟩))))
+  have hbind : ∀ opt ∈ ephemeralBuildOptions host spec inputEntries, opt.key = .bind →
+      opt.value = some (Item.path host.id .work ++ t!"/.aos-store:/nix/store") ∨
+      opt.value = some (Item.path host.id .work ++ t!"/.aos-build:/build") ∨
+      (spec.kvm = true ∧ opt.value = some t!"/dev/kvm") := by
+    intro opt hmem hkey
+    simp only [ephemeralBuildOptions, hardening, ephemeralBuildPlacement, List.mem_append,
+      List.mem_cons, List.not_mem_nil, List.mem_map, or_false] at hmem
+    rcases hmem with ((h1 | h2) | h3)
+    · rcases h1 with h | h | h | h | h | h | h | h | h <;> subst h <;> simp at hkey
+    · rcases h2 with (((h | h) | h) | h)
+      · rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h | h
+        all_goals subst h
+        all_goals try simp at hkey
+        · left; rfl
+        · right; left; rfl
+      · rcases h with ⟨_, _, rfl⟩
+        simp at hkey
+      · cases hkvm : spec.kvm
+        · simp [hkvm] at h
+        · simp [hkvm] at h; subst h; right; right; exact ⟨rfl, rfl⟩
+      · rcases h with ⟨_, _, rfl⟩
+        simp at hkey
+    · subst h3; simp at hkey
+  exact ⟨hnot, hinputs, hbind⟩
+
 end Sandbox.Unit

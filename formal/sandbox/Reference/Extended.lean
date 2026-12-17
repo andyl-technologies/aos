@@ -72,6 +72,7 @@ def ruleName : InitRule → String
   | .foreignAbi => "foreignAbi"
   | .netfilterSocket => "netfilterSocket"
   | .terminalInject => "terminalInject"
+  | .cloneNamespace => "cloneNamespace"
 
 def parseEvent (s : String) : Except String Event :=
   match s with

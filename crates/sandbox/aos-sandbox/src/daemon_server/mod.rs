@@ -102,6 +102,10 @@ pub struct DaemonConfig {
     pub terrane_reapi_socket: Option<PathBuf>,
     /// Optional host directory receiving domain-partitioned Terrane WAL records from `aos-build-broker`.
     pub build_broker_wal_dir: Option<PathBuf>,
+    /// Optional binary-cache substituter URLs forwarded to `aos-build-broker` via `--substituter-url`.
+    pub build_broker_substituter_urls: Vec<String>,
+    /// Whether per-sandbox `aos-build-broker` instances pass `--allow-on-demand-substitute`.
+    pub build_broker_allow_on_demand_substitute: bool,
 }
 
 impl DaemonConfig {
@@ -140,6 +144,20 @@ impl DaemonConfig {
             .ok()
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let build_broker_substituter_urls = std::env::var("AOS_BUILD_BROKER_SUBSTITUTER_URLS")
+            .ok()
+            .map(|raw| {
+                raw.split(|c: char| c == ',' || c.is_whitespace())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let build_broker_allow_on_demand_substitute =
+            std::env::var("AOS_BUILD_BROKER_ALLOW_ON_DEMAND_SUBSTITUTE")
+                .ok()
+                .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
 
         Self {
             policy_path: PathBuf::from(
@@ -167,6 +185,8 @@ impl DaemonConfig {
             net_proxy_allow_fod_network,
             terrane_reapi_socket,
             build_broker_wal_dir,
+            build_broker_substituter_urls,
+            build_broker_allow_on_demand_substitute,
         }
     }
 }

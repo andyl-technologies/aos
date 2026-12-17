@@ -246,6 +246,10 @@ pub struct StreamedPromotedOutput {
     pub store_path: String,
     /// Provenance disclosure domain taint `D_drv`.
     pub domain: String,
+    /// Selector tier label attached to provenance metadata.
+    pub selector_tier: String,
+    /// Unix epoch timestamp recorded on the WAL entry.
+    pub attested_at: u64,
     /// Independently computed SHA-256 digest of the canonical NAR stream.
     pub nar_hash_sha256: [u8; 32],
     /// Independently computed BLAKE3 content digest of the canonical NAR stream.
@@ -256,6 +260,8 @@ pub struct StreamedPromotedOutput {
     pub payload_bytes: u64,
     /// Verified direct Nix store references restricted to `allowed_refs`.
     pub references: Vec<String>,
+    /// Optional content digests for each referenced store path.
+    pub ref_nar_hashes: BTreeMap<String, Digest>,
 }
 
 /// Declarative Nix output reference and requisite policy extracted from
@@ -901,14 +907,41 @@ fn validate_tree_symlinks(
                 }
                 Ok(())
             }
-            Lit::Symlink(target) => resolve_symlink_in_tree(
-                root,
-                dir_path,
-                target,
-                rel_prefix,
-                allowed_refs,
-                self_store_path,
-            ),
+            Lit::Symlink(target) => {
+                if rel_prefix.is_empty() && dir_path.is_empty() {
+                    validate_symlink_syntax(rel_prefix, target)?;
+                    if target[0] != b'/' {
+                        return Err(PromoteError::SymlinkEscape {
+                            path: rel_prefix.to_string(),
+                            reason: "root symlink output must target an allowed absolute /nix/store path"
+                                .to_string(),
+                        });
+                    }
+                    match classify_absolute_symlink(
+                        rel_prefix,
+                        target,
+                        allowed_refs,
+                        self_store_path,
+                    )? {
+                        AbsoluteSymlinkKind::ExternalAllowed(subpath) => {
+                            check_external_subpath_confined(rel_prefix, &subpath, &VecDeque::new())
+                        }
+                        AbsoluteSymlinkKind::SelfTree(_) => Err(PromoteError::SymlinkEscape {
+                            path: rel_prefix.to_string(),
+                            reason: "root symlink output cannot target itself".to_string(),
+                        }),
+                    }
+                } else {
+                    resolve_symlink_in_tree(
+                        root,
+                        dir_path,
+                        target,
+                        rel_prefix,
+                        allowed_refs,
+                        self_store_path,
+                    )
+                }
+            }
             Lit::File { .. } => Ok(()),
         }
     }
@@ -1389,63 +1422,99 @@ fn scan_output_tree_under_anchor_with_limits(
     }
 
     let c_last = validate_single_component(last_comp, &display_full)?;
-    let probe_fd = match openat2_strict(
-        current_fd.as_fd(),
-        &c_last,
-        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-    ) {
-        Ok(fd) => fd,
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(PromoteError::SymlinkEscape {
-                path: display_full,
-                reason: "output root itself is a symlink".to_string(),
-            });
-        }
-        Err(source) => {
-            return Err(PromoteError::Io {
-                path: display_full,
-                source,
-            });
-        }
-    };
-
-    let st = fstat_fd(probe_fd.as_fd()).map_err(|source| PromoteError::Io {
-        path: display_full.clone(),
-        source,
-    })?;
-
     let mut state = ScanState {
         remaining_bytes: max_bytes,
         remaining_entries: max_entries,
     };
 
-    let tree = match st.st_mode & libc::S_IFMT {
-        libc::S_IFREG => {
-            state.charge_entry(last_comp.len(), 0, &display_full)?;
-            state.read_regular_file(current_fd.as_fd(), &c_last, "", st.st_dev, st.st_ino)?
-        }
-        libc::S_IFDIR => {
-            let dir_fd = openat2_strict(
-                current_fd.as_fd(),
-                &c_last,
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-            .map_err(|source| PromoteError::Io {
-                path: display_full,
+    let tree = match openat2_strict(
+        current_fd.as_fd(),
+        &c_last,
+        libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+    ) {
+        Ok(probe_fd) => {
+            let st = fstat_fd(probe_fd.as_fd()).map_err(|source| PromoteError::Io {
+                path: display_full.clone(),
                 source,
             })?;
-            state.scan_dir(dir_fd, "", 0)?
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFREG => {
+                    state.charge_entry(last_comp.len(), 0, &display_full)?;
+                    state.read_regular_file(
+                        current_fd.as_fd(),
+                        &c_last,
+                        "",
+                        st.st_dev,
+                        st.st_ino,
+                    )?
+                }
+                libc::S_IFDIR => {
+                    let dir_fd = openat2_strict(
+                        current_fd.as_fd(),
+                        &c_last,
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                    .map_err(|source| PromoteError::Io {
+                        path: display_full,
+                        source,
+                    })?;
+                    state.scan_dir(dir_fd, "", 0)?
+                }
+                libc::S_IFLNK => {
+                    state.charge_entry(last_comp.len(), 0, &display_full)?;
+                    let target =
+                        readlinkat_bytes(current_fd.as_fd(), &c_last).map_err(|source| {
+                            PromoteError::Io {
+                                path: display_full.clone(),
+                                source,
+                            }
+                        })?;
+                    state.charge_bytes(
+                        u64::try_from(target.len()).unwrap_or(u64::MAX),
+                        &display_full,
+                    )?;
+                    validate_symlink_syntax(&display_full, &target)?;
+                    Lit::Symlink(target)
+                }
+                other => {
+                    return Err(PromoteError::UnsupportedFileType {
+                        path: display_full,
+                        mode: other,
+                    });
+                }
+            }
         }
-        libc::S_IFLNK => {
-            return Err(PromoteError::SymlinkEscape {
-                path: display_full,
-                reason: "output root itself is a symlink".to_string(),
-            });
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            let st = fstatat_nofollow(current_fd.as_fd(), &c_last).map_err(|source| {
+                PromoteError::Io {
+                    path: display_full.clone(),
+                    source,
+                }
+            })?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFLNK {
+                return Err(PromoteError::SymlinkEscape {
+                    path: display_full,
+                    reason: "ELOOP on non-symlink output root".to_string(),
+                });
+            }
+            state.charge_entry(last_comp.len(), 0, &display_full)?;
+            let target = readlinkat_bytes(current_fd.as_fd(), &c_last).map_err(|source| {
+                PromoteError::Io {
+                    path: display_full.clone(),
+                    source,
+                }
+            })?;
+            state.charge_bytes(
+                u64::try_from(target.len()).unwrap_or(u64::MAX),
+                &display_full,
+            )?;
+            validate_symlink_syntax(&display_full, &target)?;
+            Lit::Symlink(target)
         }
-        other => {
-            return Err(PromoteError::UnsupportedFileType {
+        Err(source) => {
+            return Err(PromoteError::Io {
                 path: display_full,
-                mode: other,
+                source,
             });
         }
     };
@@ -1543,7 +1612,7 @@ pub fn scan_store_references(bytes: &[u8], allowed_refs: &BTreeSet<String>) -> V
             {
                 found.insert(full_path.clone());
             }
-            idx += prefix.len();
+            idx += prefix.len() - 1;
         } else {
             idx += 1;
         }
@@ -1783,7 +1852,7 @@ impl StreamingRefScanner {
                 {
                     self.found.insert(full_path.clone());
                 }
-                idx += prefix.len();
+                idx += prefix.len() - 1;
             } else {
                 idx += 1;
             }
@@ -1844,6 +1913,7 @@ impl NarStreamHasher {
     }
 }
 
+#[derive(Debug)]
 enum MetaNode {
     File {
         executable: bool,
@@ -1966,6 +2036,14 @@ impl MetaScanState {
                     reason: "invalid directory entry name".to_string(),
                 });
             }
+            // Charge entry count and filename/metadata overhead BEFORE buffering
+            // filenames so million-entry directories cannot OOM the host.
+            let child_rel = if rel_prefix.is_empty() {
+                String::from_utf8_lossy(name_bytes).into_owned()
+            } else {
+                format!("{rel_prefix}/{}", String::from_utf8_lossy(name_bytes))
+            };
+            self.charge_entry(name_bytes.len(), 0, &child_rel)?;
             names.push(name_bytes.to_vec());
         }
 
@@ -1979,7 +2057,6 @@ impl MetaScanState {
             } else {
                 format!("{rel_prefix}/{}", String::from_utf8_lossy(&name))
             };
-            self.charge_entry(name.len(), 0, &child_rel)?;
 
             let c_name =
                 CString::new(name.as_slice()).map_err(|_| PromoteError::SymlinkEscape {
@@ -2469,64 +2546,96 @@ pub fn promote_output_streaming(
         }
 
         let c_last = validate_single_component(last_comp, &display_full)?;
-        let probe_fd = match openat2_strict(
+        let meta = match openat2_strict(
             current_fd.as_fd(),
             &c_last,
             libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         ) {
-            Ok(fd) => fd,
+            Ok(probe_fd) => {
+                let st = fstat_fd(probe_fd.as_fd()).map_err(|source| PromoteError::Io {
+                    path: display_full.clone(),
+                    source,
+                })?;
+                match st.st_mode & libc::S_IFMT {
+                    libc::S_IFREG => {
+                        meta_state.charge_entry(last_comp.len(), 0, &display_full)?;
+                        let size = u64::try_from(st.st_size).unwrap_or(0);
+                        meta_state.charge_bytes(size, &display_full)?;
+                        meta_state.payload_bytes = meta_state.payload_bytes.saturating_add(size);
+                        MetaNode::File {
+                            executable: (st.st_mode & 0o111) != 0,
+                            size,
+                            dev: st.st_dev,
+                            ino: st.st_ino,
+                        }
+                    }
+                    libc::S_IFDIR => {
+                        let dir_fd = openat2_strict(
+                            current_fd.as_fd(),
+                            &c_last,
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                        .map_err(|source| PromoteError::Io {
+                            path: display_full.clone(),
+                            source,
+                        })?;
+                        meta_state.scan_dir_meta(dir_fd, "", 0)?
+                    }
+                    libc::S_IFLNK => {
+                        meta_state.charge_entry(last_comp.len(), 0, &display_full)?;
+                        let target =
+                            readlinkat_bytes(current_fd.as_fd(), &c_last).map_err(|source| {
+                                PromoteError::Io {
+                                    path: display_full.clone(),
+                                    source,
+                                }
+                            })?;
+                        let tlen = u64::try_from(target.len()).unwrap_or(u64::MAX);
+                        meta_state.charge_bytes(tlen, &display_full)?;
+                        meta_state.payload_bytes = meta_state.payload_bytes.saturating_add(tlen);
+                        validate_symlink_syntax(&display_full, &target)?;
+                        MetaNode::Symlink(target)
+                    }
+                    other => {
+                        return Err(PromoteError::UnsupportedFileType {
+                            path: display_full,
+                            mode: other,
+                        });
+                    }
+                }
+            }
             Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-                return Err(PromoteError::SymlinkEscape {
-                    path: display_full,
-                    reason: "output root itself is a symlink".to_string(),
-                });
+                // `RESOLVE_NO_SYMLINKS` returns `ELOOP` on a leaf symlink. Inspect
+                // without following and validate via `validate_tree_symlinks` below.
+                let st = fstatat_nofollow(current_fd.as_fd(), &c_last).map_err(|source| {
+                    PromoteError::Io {
+                        path: display_full.clone(),
+                        source,
+                    }
+                })?;
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFLNK {
+                    return Err(PromoteError::SymlinkEscape {
+                        path: display_full,
+                        reason: "ELOOP on non-symlink output root".to_string(),
+                    });
+                }
+                meta_state.charge_entry(last_comp.len(), 0, &display_full)?;
+                let target = readlinkat_bytes(current_fd.as_fd(), &c_last).map_err(|source| {
+                    PromoteError::Io {
+                        path: display_full.clone(),
+                        source,
+                    }
+                })?;
+                let tlen = u64::try_from(target.len()).unwrap_or(u64::MAX);
+                meta_state.charge_bytes(tlen, &display_full)?;
+                meta_state.payload_bytes = meta_state.payload_bytes.saturating_add(tlen);
+                validate_symlink_syntax(&display_full, &target)?;
+                MetaNode::Symlink(target)
             }
             Err(source) => {
                 return Err(PromoteError::Io {
                     path: display_full,
                     source,
-                });
-            }
-        };
-        let st = fstat_fd(probe_fd.as_fd()).map_err(|source| PromoteError::Io {
-            path: display_full.clone(),
-            source,
-        })?;
-        let meta = match st.st_mode & libc::S_IFMT {
-            libc::S_IFREG => {
-                meta_state.charge_entry(last_comp.len(), 0, &display_full)?;
-                let size = u64::try_from(st.st_size).unwrap_or(0);
-                meta_state.charge_bytes(size, &display_full)?;
-                meta_state.payload_bytes = meta_state.payload_bytes.saturating_add(size);
-                MetaNode::File {
-                    executable: (st.st_mode & 0o111) != 0,
-                    size,
-                    dev: st.st_dev,
-                    ino: st.st_ino,
-                }
-            }
-            libc::S_IFDIR => {
-                let dir_fd = openat2_strict(
-                    current_fd.as_fd(),
-                    &c_last,
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-                .map_err(|source| PromoteError::Io {
-                    path: display_full.clone(),
-                    source,
-                })?;
-                meta_state.scan_dir_meta(dir_fd, "", 0)?
-            }
-            libc::S_IFLNK => {
-                return Err(PromoteError::SymlinkEscape {
-                    path: display_full,
-                    reason: "output root itself is a symlink".to_string(),
-                });
-            }
-            other => {
-                return Err(PromoteError::UnsupportedFileType {
-                    path: display_full,
-                    mode: other,
                 });
             }
         };
@@ -2594,11 +2703,27 @@ pub fn promote_output_streaming(
                 &mut buf,
             )?;
         }
-        MetaNode::Symlink(_) => {
-            return Err(PromoteError::SymlinkEscape {
-                path: display_full,
-                reason: "output root itself is a symlink".to_string(),
-            });
+        MetaNode::Symlink(target) => {
+            nar_hasher.write_str(b"(");
+            nar_hasher.write_str(b"type");
+            nar_hasher.write_str(b"symlink");
+            nar_hasher.write_str(b"target");
+            nar_hasher.write_str(target);
+            nar_hasher.write_str(b")");
+            if let Some(dest) = stage_dest {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|source| PromoteError::Io {
+                        path: parent.display().to_string(),
+                        source,
+                    })?;
+                }
+                std::os::unix::fs::symlink(OsStr::from_bytes(target), dest).map_err(|source| {
+                    PromoteError::Io {
+                        path: dest.display().to_string(),
+                        source,
+                    }
+                })?;
+            }
         }
     }
 
@@ -2675,15 +2800,145 @@ pub fn promote_output_streaming(
         }
     }
 
+    let ref_nar_hashes: BTreeMap<String, Digest> = references
+        .iter()
+        .filter_map(|r| req.ref_nar_hashes.get(r).map(|d| (r.clone(), *d)))
+        .collect();
+
     Ok(StreamedPromotedOutput {
         store_path: req.store_path.to_string(),
         domain: req.output_domain.to_string(),
+        selector_tier: req.selector_tier.to_string(),
+        attested_at: req.attested_at,
         nar_hash_sha256,
         content_digest,
         nar_size,
         payload_bytes: meta_state.payload_bytes,
         references,
+        ref_nar_hashes,
     })
+}
+
+/// Constructs a validated Terrane [`NixBinding`] and [`WalEntry`] from a
+/// verified [`StreamedPromotedOutput`] and its complete canonical NAR bytes.
+///
+/// # Errors
+/// Returns [`PromoteError`] if `streamed.store_path` is invalid, NAR chunking
+/// fails, or the resulting [`NixBinding`] fails Terrane catalog validation.
+pub fn build_catalog_binding_from_nar(
+    streamed: &StreamedPromotedOutput,
+    nar_bytes: &[u8],
+) -> Result<(NixBinding, WalEntry), PromoteError> {
+    let store_path = StorePath::parse_full(DEFAULT_STORE_DIR, streamed.store_path.as_bytes())
+        .ok_or_else(|| PromoteError::InvalidStorePath {
+            path: streamed.store_path.clone(),
+        })?;
+    let mut pinned_refs: Vec<(StorePath, Digest)> = Vec::with_capacity(streamed.references.len());
+    let mut ref_bases: Vec<String> = Vec::with_capacity(streamed.references.len());
+    for ref_path in &streamed.references {
+        if let Some(sp) = StorePath::parse_full(DEFAULT_STORE_DIR, ref_path.as_bytes()) {
+            let digest = streamed
+                .ref_nar_hashes
+                .get(ref_path)
+                .copied()
+                .unwrap_or(Digest::ZERO);
+            ref_bases.push(String::from_utf8_lossy(&sp.base()).into_owned());
+            pinned_refs.push((sp, digest));
+        }
+    }
+
+    let nar_hash_b32 = base32::encode_string(&streamed.nar_hash_sha256);
+    let narinfo_text = format!(
+        "StorePath: {}\n\
+         URL: nar/{nar_hash_b32}.nar\n\
+         Compression: none\n\
+         NarHash: sha256:{nar_hash_b32}\n\
+         NarSize: {}\n\
+         References: {}\n",
+        streamed.store_path,
+        streamed.nar_size,
+        ref_bases.join(" "),
+    );
+    let narinfo = narinfo_text.into_bytes();
+
+    let catalog_nar_id = nar_content_id(nar_bytes);
+    let meta_digest_bytes = nix_binding_metadata_digest(&store_path, &narinfo, &pinned_refs);
+    let meta_digest = Digest::try_from(meta_digest_bytes.as_slice())
+        .map_err(|_| PromoteError::Catalog("invalid 32-byte metadata digest".to_string()))?;
+
+    let (nar_content_ref, _) = store_file(nar_bytes)
+        .map_err(|e| PromoteError::Catalog(format!("chunk NAR for Terrane manifest: {e}")))?;
+    let payload_bytes = NixBindingPayload {
+        store_path: store_path.clone(),
+        narinfo: narinfo.clone(),
+        refs: pinned_refs.clone(),
+        nar_content_ref,
+    }
+    .encode()
+    .map_err(|e| PromoteError::Catalog(e.to_string()))?;
+    let (payload_content_ref, _) = store_file(&payload_bytes)
+        .map_err(|e| PromoteError::Catalog(format!("chunk NixBindingPayload: {e}")))?;
+    let wal_meta = NixBindingWalMeta {
+        payload_content_ref,
+        nar_content_ref,
+        metadata_digest: meta_digest_bytes,
+    }
+    .encode()
+    .map_err(|e| PromoteError::Catalog(e.to_string()))?;
+
+    let wal_entry = WalEntry {
+        ns: NIX_NAMESPACE.to_vec(),
+        key: store_path.hash.clone(),
+        content_id: catalog_nar_id,
+        metadata: wal_meta.clone(),
+        attested_at: streamed.attested_at,
+        kind: EntryKind::Live,
+    };
+
+    let labels = vec![
+        ScopedLabel::new(
+            TrustScope::Origin,
+            b"domain".to_vec(),
+            streamed.domain.as_bytes().to_vec(),
+        ),
+        ScopedLabel::new(
+            TrustScope::Origin,
+            b"tier".to_vec(),
+            streamed.selector_tier.as_bytes().to_vec(),
+        ),
+    ];
+
+    let variant_id = Digest::new(*blake3::hash(nar_bytes).as_bytes());
+    let variant = Variant {
+        ns: NIX_NAMESPACE.to_vec(),
+        key: store_path.hash.clone(),
+        variant_id,
+        content_id: catalog_nar_id,
+        unsigned_payload_hash: meta_digest,
+        writer_token_id: Digest::ZERO,
+        raw_signature: Vec::new(),
+        labels,
+        attested_at: streamed.attested_at,
+        metadata: wal_meta,
+        kind: EntryKind::Live,
+    };
+
+    let nix_binding = NixBinding {
+        store_path,
+        nar_hash: catalog_nar_id,
+        nar_size: streamed.nar_size,
+        refs: pinned_refs,
+        narinfo,
+        variant,
+    };
+
+    if !binding_valid(&NixCatalogConfig::default(), &nix_binding) {
+        return Err(PromoteError::Catalog(
+            "constructed NixBinding failed Terrane validation".to_string(),
+        ));
+    }
+
+    Ok((nix_binding, wal_entry))
 }
 
 /// Scans `<worker>/output`, verifies confinement and optional FOD digest,
@@ -3375,5 +3630,106 @@ mod tests {
             fs::read_link(stage_dst.join("entry")).unwrap(),
             std::path::PathBuf::from("bin/run")
         );
+    }
+
+    #[test]
+    fn reference_scanners_handle_one_byte_slash_overlap() {
+        let dep = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep-1.0";
+        let mut allowed = BTreeSet::new();
+        allowed.insert(dep.to_string());
+
+        // `/nix/store//nix/store/<hash>-dep-1.0` shares the trailing `/` of the
+        // decoy prefix with the leading `/` of the real store path.
+        let payload = format!("/nix/store/{dep}").into_bytes();
+
+        let direct = scan_store_references(&payload, &allowed);
+        assert_eq!(direct, vec![dep.to_string()]);
+
+        let mut streaming = StreamingRefScanner::new(&allowed);
+        streaming.update(&payload);
+        assert_eq!(streaming.finish(), vec![dep.to_string()]);
+    }
+
+    #[test]
+    fn streaming_promotion_supports_allowed_root_symlink_and_rejects_disallowed_target() {
+        let tmp = TempDir::new().unwrap();
+        let anchor_dir = tmp.path().join("work");
+        let store_dir = anchor_dir.join(".aos-store");
+        fs::create_dir_all(&store_dir).unwrap();
+
+        let dep = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-target-pkg";
+        let base_name = OUT_PATH.strip_prefix("/nix/store/").unwrap();
+        let link_path = store_dir.join(base_name);
+        symlink(format!("{dep}/bin/tool"), &link_path).unwrap();
+
+        let mut allowed = BTreeSet::new();
+        allowed.insert(dep.to_string());
+        let ref_nar_hashes = BTreeMap::new();
+        let stage_dst = tmp.path().join("staged-symlink");
+
+        let streamed = promote_output_streaming(
+            &anchor_dir,
+            &[".aos-store", base_name],
+            PromoteRequest {
+                output_dir: &link_path,
+                store_path: OUT_PATH,
+                output_domain: "public",
+                target_domain: "public",
+                selector_tier: "dev",
+                allowed_refs: &allowed,
+                ref_nar_hashes: &ref_nar_hashes,
+                fod_hash: None,
+                attested_at: 100,
+                max_bytes: DEFAULT_MAX_PROMOTE_BYTES,
+            },
+            Some(&stage_dst),
+        )
+        .unwrap();
+
+        assert_eq!(streamed.references, vec![dep.to_string()]);
+        assert_eq!(
+            fs::read_link(&stage_dst).unwrap(),
+            std::path::PathBuf::from(format!("{dep}/bin/tool"))
+        );
+
+        // Disallowed target must still fail with SymlinkEscape.
+        let err = promote_output_streaming(
+            &anchor_dir,
+            &[".aos-store", base_name],
+            PromoteRequest {
+                output_dir: &link_path,
+                store_path: OUT_PATH,
+                output_domain: "public",
+                target_domain: "public",
+                selector_tier: "dev",
+                allowed_refs: &BTreeSet::new(),
+                ref_nar_hashes: &ref_nar_hashes,
+                fod_hash: None,
+                attested_at: 100,
+                max_bytes: DEFAULT_MAX_PROMOTE_BYTES,
+            },
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PromoteError::SymlinkEscape { .. }));
+    }
+
+    #[test]
+    fn meta_scan_enforces_entry_budget_inside_readdir_loop() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("many");
+        fs::create_dir(&dir).unwrap();
+        for i in 0..8 {
+            fs::write(dir.join(format!("f-{i}")), b"x").unwrap();
+        }
+        let dir_fd = open_dir_anchor(&dir).unwrap();
+        let mut meta_state = MetaScanState {
+            remaining_bytes: 1024 * 1024,
+            remaining_entries: 3,
+            payload_bytes: 0,
+        };
+        let err = meta_state.scan_dir_meta(dir_fd, "", 0).unwrap_err();
+        assert!(matches!(err, PromoteError::LimitExceeded { .. }));
+        assert_eq!(meta_state.remaining_entries, 0);
     }
 }

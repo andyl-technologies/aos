@@ -766,7 +766,7 @@ fn cmd_down(id: u64) -> Result<(), (i32, String)> {
     {
         // SAFETY: Detaching dedicated `MS_SHARED` `/nix` parent staging mount on teardown.
         unsafe {
-            let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH);
+            let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW);
         }
     }
 
@@ -782,7 +782,7 @@ fn cmd_down(id: u64) -> Result<(), (i32, String)> {
         if let Ok(c_dst) = CString::new(local_store.as_os_str().as_bytes()) {
             // SAFETY: Detaching local store mount on teardown.
             unsafe {
-                let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH);
+                let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW);
             }
         }
     }
@@ -791,7 +791,7 @@ fn cmd_down(id: u64) -> Result<(), (i32, String)> {
     {
         // SAFETY: Detaching host-profile staging mount on teardown.
         unsafe {
-            let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH);
+            let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW);
         }
     }
     if is_mountpoint(&local_var)
@@ -799,7 +799,7 @@ fn cmd_down(id: u64) -> Result<(), (i32, String)> {
     {
         // SAFETY: Detaching local `/nix/var` mount on teardown.
         unsafe {
-            let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH);
+            let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW);
         }
     }
     Ok(())
