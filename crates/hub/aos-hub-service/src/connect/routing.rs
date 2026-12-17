@@ -362,11 +362,37 @@ pub fn hybrid_control_authority_matches(external_url: &str, authority: &str) -> 
     Ok(actual == expected)
 }
 
+/// Whether `raw_path` carries an OCI Distribution v1.1 spec trailing slash.
+///
+/// Standard OCI Distribution clients require a trailing slash for `/v2/`
+/// and `/v2/<name>/blobs/uploads/`.
+fn is_oci_spec_trailing_slash(raw_path: &str) -> bool {
+    raw_path == "/v2/" || (raw_path.starts_with("/v2/") && raw_path.ends_with("/blobs/uploads/"))
+}
+
+/// Canonicalizes a request path while preserving OCI Distribution v1.1
+/// trailing slashes (`/v2/` and `/v2/<name>/blobs/uploads/`).
+///
+/// The non-slash prefix is still validated under [`canonical_request_path`],
+/// rejecting double slashes, percent-encoded ASCII, dot segments, and every
+/// other non-root trailing slash.
+fn canonical_oci_request_path(raw_path: &str) -> Result<String, ()> {
+    if is_oci_spec_trailing_slash(raw_path) {
+        let trimmed = raw_path.strip_suffix('/').unwrap_or(raw_path);
+        let mut path = canonical_request_path(trimmed)?;
+        path.push('/');
+        Ok(path)
+    } else {
+        canonical_request_path(raw_path)
+    }
+}
+
 /// Resolves the exact OCI path for pre-body hybrid ingress classification.
 ///
 /// Callers supply an already authenticated public authority. This applies the
-/// same canonical path and most-specific route selection as delivery dispatch;
-/// it does not authorize a repository operation or replace the later router.
+/// same canonical path, instance-OCI-route precedence, and most-specific route
+/// selection as delivery dispatch; it does not authorize a repository
+/// operation or replace the later router.
 ///
 /// # Errors
 ///
@@ -383,7 +409,23 @@ pub async fn resolve_hybrid_oci_path(
         .map_err(|_| ())?;
     let host = attested_authority_host(authority.as_str())?;
     let port = authority.port_u16().unwrap_or(443);
-    let path = canonical_request_path(path)?;
+    let path = canonical_oci_request_path(path)?;
+
+    // An enabled instance OCI route owns the host's `/v2` namespace ahead of
+    // any registry-bound route, matching `rewrite_for_route`.
+    let root_path = path.trim_start_matches('/');
+    if (root_path == "v2" || root_path.starts_with("v2/"))
+        && db
+            .inbound_instance_oci_route(&host, port, "https", "layer7")
+            .await
+            .map_err(|_| ())?
+            .is_some()
+    {
+        return crate::oci::parse_oci_path(root_path)
+            .map(Some)
+            .map_err(|_| ());
+    }
+
     let routes = db
         .inbound_routes(&host, port, "https", "layer7")
         .await
@@ -744,15 +786,9 @@ pub async fn rewrite_for_route(
     // mount `/{slug}/` and `/{org}/{registry}/`. Validate their non-slash
     // prefixes under the same strict path rules while rejecting every other
     // non-root trailing slash.
-    let is_oci_spec_trailing_slash = raw_path == "/v2/"
-        || (raw_path.starts_with("/v2/") && raw_path.ends_with("/blobs/uploads/"));
-    let request_path = if is_oci_spec_trailing_slash {
-        let trimmed = raw_path.strip_suffix('/').unwrap_or(raw_path);
-        match canonical_request_path(trimmed) {
-            Ok(mut path) => {
-                path.push('/');
-                path
-            }
+    let request_path = if is_oci_spec_trailing_slash(raw_path) {
+        match canonical_oci_request_path(raw_path) {
+            Ok(path) => path,
             Err(()) => return Err(StatusCode::BAD_REQUEST.into_response()),
         }
     } else if raw_path.len() > 1 && raw_path.ends_with('/') {

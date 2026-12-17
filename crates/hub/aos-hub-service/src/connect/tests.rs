@@ -2055,3 +2055,370 @@ async fn registry_hub_redirect_never_presigns_unverified_signed_image_path() {
         "Registry hub_redirect must never presign an unverified images/ path"
     );
 }
+
+async fn hybrid_layer7_oci_fixture(
+    hostname: &str,
+) -> (aos_hub_db::db::Database, i64, String, i64, String) {
+    use aos_hub_db::db::{
+        Database, EndpointHostInput, EndpointRevisionSpec, GrantResource, NewSurfacePlacementSpec,
+        SurfaceTarget,
+    };
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("acme", "Acme").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    db.grant_consumer_scope(
+        GrantResource::NetworkPolicy {
+            id: "instance:public",
+        },
+        &org.stable_id,
+        "explicit",
+        "test",
+        "request:hybrid-oci-public-boundary",
+    )
+    .await
+    .unwrap();
+
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "binding:hybrid-oci",
+            &org.stable_id,
+            "hybrid-oci",
+            "r2",
+            None,
+            Some("hybrid-oci"),
+            Some("routes"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "main", "public", &[], false)
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".to_string(),
+            binding_id,
+            prefix: "acme/main".to_string(),
+            kind: "complete".to_string(),
+            desired_state: "active".to_string(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+
+    let domain = db
+        .create_delivery_domain(
+            &org.stable_id,
+            Some(org_id),
+            hostname,
+            "plan:hybrid-oci-domain",
+        )
+        .await
+        .unwrap();
+    let endpoint_id = "endpoint:hybrid-oci".to_string();
+    db.create_endpoint(
+        &endpoint_id,
+        &org.stable_id,
+        Some(org_id),
+        "https",
+        &EndpointHostInput::Domain(domain.stable_id),
+        443,
+        "instance:public",
+        &EndpointRevisionSpec {
+            boundary_revision: 1,
+            ingress_kind: "layer7".to_string(),
+            listener_configuration: "listener:hybrid-oci".to_string(),
+            tls_configuration: r#"{"provider":"external","certificate_ref":"secret:test","require_client_certificate":false}"#.to_string(),
+            probe_configuration: r#"{"provider":"native_file","signerSecretRef":"test-probe-key","publicKey":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"}"#.to_string(),
+        },
+        None,
+        "test",
+        "request:endpoint-hybrid-oci",
+    )
+    .await
+    .unwrap();
+
+    (db, registry_id, org.stable_id, placement.id, endpoint_id)
+}
+
+#[tokio::test]
+async fn resolve_hybrid_oci_path_accepts_instance_oci_routes_and_spec_trailing_slashes() {
+    use aos_hub_db::db::{
+        InstanceOciRouteReservation, InstanceOciRouteSpec, RouteSpec, SurfaceTarget,
+    };
+    use aos_oci_types::{ManifestReference, RepositoryName, Tag};
+    use sha2::{Digest as _, Sha256};
+
+    let authority = "oci.example.test";
+    let canonical_url = format!("https://{authority}");
+    let (db, registry_id, owner_stable_id, placement_id, endpoint_id) =
+        hybrid_layer7_oci_fixture(authority).await;
+
+    let access_policy_json = "{}".to_string();
+    let access_policy_digest = hex::encode(Sha256::digest(access_policy_json.as_bytes()));
+
+    // A non-OCI root route on the same endpoint must not shadow an enabled
+    // instance OCI route for `/v2` paths.
+    let route_reservation = [21_u8; 32];
+    db.create_route(
+        "route:non-oci-root",
+        SurfaceTarget::Registry(registry_id),
+        &RouteSpec {
+            consumer_scope_key: owner_stable_id,
+            endpoint_id: endpoint_id.clone(),
+            endpoint_generation: 1,
+            endpoint_ingress_kind: "layer7".to_string(),
+            base_path: String::new(),
+            mode: "hub_proxy".to_string(),
+            access_policy_kind: "public".to_string(),
+            access_policy_digest: access_policy_digest.clone(),
+            access_policy_json: access_policy_json.clone(),
+            access_boundary_id: None,
+            access_boundary_revision: None,
+            external_provider_kind: None,
+            external_provider_resource_id: None,
+            external_provider_revision: None,
+            gateway_id: None,
+            gateway_generation: None,
+            target_binding_id: None,
+            gateway_client_base_path: None,
+            target_placement_prefix: None,
+            placement_id: Some(placement_id),
+            placement_policy_revision_id: None,
+            serves_git: true,
+            serves_cache: false,
+            serves_web: false,
+            serves_oci: false,
+            enabled: true,
+        },
+        &canonical_url,
+        1,
+        &route_reservation,
+        &[(1, route_reservation.to_vec())],
+        None,
+        "test",
+    )
+    .await
+    .unwrap();
+
+    let instance_candidates = vec![(1_i64, route_reservation.to_vec())];
+    db.create_instance_oci_route(
+        "instance-oci:hybrid",
+        &InstanceOciRouteSpec {
+            endpoint_id,
+            endpoint_generation: 1,
+            endpoint_ingress_kind: "layer7".to_string(),
+            access_policy_kind: "public".to_string(),
+            access_policy_digest,
+            access_policy_json,
+            default_registry_id: Some(registry_id),
+            enabled: true,
+        },
+        &canonical_url,
+        &InstanceOciRouteReservation {
+            key_version: 1,
+            digest: &instance_candidates[0].1,
+            candidates: &instance_candidates,
+            bind_existing: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let repo = RepositoryName::parse("acme/main/app").unwrap();
+
+    assert_eq!(
+        resolve_hybrid_oci_path(&db, authority, "/v2/").await,
+        Ok(Some(crate::oci::OciRequest::Ping))
+    );
+    assert_eq!(
+        resolve_hybrid_oci_path(&db, authority, "/v2/acme/main/app/blobs/uploads/").await,
+        Ok(Some(crate::oci::OciRequest::BlobUploadCollection {
+            repository: repo.clone(),
+        }))
+    );
+    assert_eq!(
+        resolve_hybrid_oci_path(&db, authority, "/v2/acme/main/app/blobs/uploads/upload-1").await,
+        Ok(Some(crate::oci::OciRequest::BlobUpload {
+            repository: repo.clone(),
+            upload_id: "upload-1".to_string(),
+        }))
+    );
+    assert_eq!(
+        resolve_hybrid_oci_path(&db, authority, "/v2/acme/main/app/manifests/latest").await,
+        Ok(Some(crate::oci::OciRequest::Manifest {
+            repository: repo,
+            reference: ManifestReference::Tag(Tag::parse("latest").unwrap()),
+        }))
+    );
+
+    // Non-OCI paths on the same host continue to return `Ok(None)`.
+    assert_eq!(
+        resolve_hybrid_oci_path(&db, authority, "/HEAD").await,
+        Ok(None)
+    );
+
+    // Non-spec trailing slashes and non-canonical encodings remain rejected.
+    for rejected in [
+        "/v2/acme/main/app/manifests/latest/",
+        "/other/",
+        "/v2/acme/main/app/blobs/uploads//",
+        "/v2/acme%2fmain/app/blobs/uploads/",
+        "/v2/acme/../main/blobs/uploads/",
+        "/v2/blobs/uploads/",
+        "/v2/acme/main/app/blobs/uploads",
+    ] {
+        assert_eq!(
+            resolve_hybrid_oci_path(&db, authority, rejected).await,
+            Err(()),
+            "expected rejection for {rejected}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resolve_hybrid_oci_path_accepts_registry_oci_routes_and_rejects_non_oci_routes() {
+    use aos_hub_db::db::{RouteSpec, SurfaceTarget};
+    use aos_oci_types::{ManifestReference, RepositoryName, Tag};
+    use sha2::{Digest as _, Sha256};
+
+    let authority = "registry.example.test";
+    let canonical_url = format!("https://{authority}");
+    let (db, registry_id, owner_stable_id, placement_id, endpoint_id) =
+        hybrid_layer7_oci_fixture(authority).await;
+
+    let access_policy_json = "{}".to_string();
+    let access_policy_digest = hex::encode(Sha256::digest(access_policy_json.as_bytes()));
+    let reservation = [22_u8; 32];
+    db.create_route(
+        "route:registry-oci",
+        SurfaceTarget::Registry(registry_id),
+        &RouteSpec {
+            consumer_scope_key: owner_stable_id.clone(),
+            endpoint_id: endpoint_id.clone(),
+            endpoint_generation: 1,
+            endpoint_ingress_kind: "layer7".to_string(),
+            base_path: String::new(),
+            mode: "hub_proxy".to_string(),
+            access_policy_kind: "public".to_string(),
+            access_policy_digest: access_policy_digest.clone(),
+            access_policy_json: access_policy_json.clone(),
+            access_boundary_id: None,
+            access_boundary_revision: None,
+            external_provider_kind: None,
+            external_provider_resource_id: None,
+            external_provider_revision: None,
+            gateway_id: None,
+            gateway_generation: None,
+            target_binding_id: None,
+            gateway_client_base_path: None,
+            target_placement_prefix: None,
+            placement_id: Some(placement_id),
+            placement_policy_revision_id: None,
+            serves_git: false,
+            serves_cache: false,
+            serves_web: false,
+            serves_oci: true,
+            enabled: true,
+        },
+        &canonical_url,
+        1,
+        &reservation,
+        &[(1, reservation.to_vec())],
+        None,
+        "test",
+    )
+    .await
+    .unwrap();
+
+    let repo = RepositoryName::parse("acme/main/app").unwrap();
+    assert_eq!(
+        resolve_hybrid_oci_path(&db, authority, "/v2/").await,
+        Ok(Some(crate::oci::OciRequest::Ping))
+    );
+    assert_eq!(
+        resolve_hybrid_oci_path(&db, authority, "/v2/acme/main/app/blobs/uploads/").await,
+        Ok(Some(crate::oci::OciRequest::BlobUploadCollection {
+            repository: repo.clone(),
+        }))
+    );
+    assert_eq!(
+        resolve_hybrid_oci_path(&db, authority, "/v2/acme/main/app/blobs/uploads/upload-2").await,
+        Ok(Some(crate::oci::OciRequest::BlobUpload {
+            repository: repo.clone(),
+            upload_id: "upload-2".to_string(),
+        }))
+    );
+    assert_eq!(
+        resolve_hybrid_oci_path(&db, authority, "/v2/acme/main/app/manifests/v1").await,
+        Ok(Some(crate::oci::OciRequest::Manifest {
+            repository: repo,
+            reference: ManifestReference::Tag(Tag::parse("v1").unwrap()),
+        }))
+    );
+    for rejected in ["/v2/acme/main/app/manifests/v1/", "/other/"] {
+        assert_eq!(
+            resolve_hybrid_oci_path(&db, authority, rejected).await,
+            Err(()),
+            "expected rejection for {rejected}"
+        );
+    }
+
+    // Switching the registry route to non-OCI must reject OCI paths again.
+    db.update_route(
+        "route:registry-oci",
+        &RouteSpec {
+            consumer_scope_key: owner_stable_id,
+            endpoint_id,
+            endpoint_generation: 1,
+            endpoint_ingress_kind: "layer7".to_string(),
+            base_path: String::new(),
+            mode: "hub_proxy".to_string(),
+            access_policy_kind: "public".to_string(),
+            access_policy_digest,
+            access_policy_json,
+            access_boundary_id: None,
+            access_boundary_revision: None,
+            external_provider_kind: None,
+            external_provider_resource_id: None,
+            external_provider_revision: None,
+            gateway_id: None,
+            gateway_generation: None,
+            target_binding_id: None,
+            gateway_client_base_path: None,
+            target_placement_prefix: None,
+            placement_id: Some(placement_id),
+            placement_policy_revision_id: None,
+            serves_git: true,
+            serves_cache: false,
+            serves_web: false,
+            serves_oci: false,
+            enabled: true,
+        },
+        &canonical_url,
+        1,
+        "test",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resolve_hybrid_oci_path(&db, authority, "/v2/acme/main/app/blobs/uploads/").await,
+        Err(())
+    );
+    assert_eq!(
+        resolve_hybrid_oci_path(&db, authority, "/v2/acme/main/app/manifests/v1").await,
+        Err(())
+    );
+}
