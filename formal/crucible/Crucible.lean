@@ -34,6 +34,7 @@ import Crucible.Engine.ClosedWorld
 import Crucible.Engine.FaultSignal.Binding2PC
 import Crucible.Engine.FaultSignal.Catalog
 import Crucible.Engine.FaultSignal.Evaluator
+import Crucible.Engine.FaultSignal.HazardSingleDraw
 import Crucible.Engine.FaultSignal.MirroredSink
 import Crucible.Engine.FaultSignal.NetworkAdapter
 import Crucible.Engine.FaultSignal.ReplayMode
@@ -214,6 +215,10 @@ privilege and license boundaries.
 * `Crucible.Engine.FaultSignal.Evaluator` — exact-rational acyclic signal DAG
   evaluation, determinism, `inert_fast_path_bisimulation`, and
   `skipActiveRoute_diverges`.
+* `Crucible.Engine.FaultSignal.HazardSingleDraw` — single-draw hazard
+  resolution carrying authoritative `ResolvedMappingOutput.hazard(p, fired)`
+  across `BranchOutcome` overrides and `Fixed` bindings, with pre-fix
+  double-draw counterexamples and positive soundness theorems.
 * `Crucible.Engine.FaultSignal.Binding2PC` — 2PC prepare/commit/rollback/poison
   state machine, `failed_prepare_zero_committed`, `poisoned_rejects_commit`,
   and `commitWithoutPrepare_leaks_partial_effect`.
