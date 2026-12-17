@@ -12,6 +12,7 @@
 use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -19,20 +20,42 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use aos_linux_seccomp::terrane_fuse_profile;
 use clap::{Parser, ValueEnum};
 use rustix::fs::{FileType, fstat};
+use terrane_config::daemon_rt::{init_tracing, sd_notify};
 use terrane_fuse::FuseError;
 use terrane_fuse::server::{
-    FuseServer, IndexStamp, LeaseGuard, LoadedIndex, ServerConfig, ShutdownHandle, UnixCacheClient,
+    FuseServer, IndexStamp, LeaseGuard, LeaseRenewer, LoadedIndex, ServerConfig, ShutdownHandle,
+    UnixCacheClient,
 };
+use terrane_index::file_id;
 use terrane_mount::MountError;
 use terrane_mount::linux::{
-    attach_detached_mount, detach_top_mount, mount_fuse_detached, mount_fuse_dev,
+    MountLock, attach_detached_mount, detach_mount_fd, detach_top_mount, mount_fuse_detached,
+    mount_fuse_dev,
 };
 use terrane_mount::surface::ReaderMode;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static RELOAD: AtomicBool = AtomicBool::new(false);
+
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+const PR_CAP_AMBIENT: libc::c_int = 47;
+const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
+
+#[repr(C)]
+struct CapUserHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[repr(C)]
+struct CapUserData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
 
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
@@ -46,23 +69,93 @@ fn install_signal_handler(
     sig: libc::c_int,
     handler: extern "C" fn(libc::c_int),
     flags: libc::c_int,
-) {
+) -> Result<(), String> {
     // SAFETY: `libc::sigaction` is a plain C struct safe to zero-initialize;
     // `sigemptyset` initializes `sa_mask`; `handler` is strictly
     // async-signal-safe (a single atomic store).
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
-        libc::sigemptyset(&mut sa.sa_mask);
+        if libc::sigemptyset(&mut sa.sa_mask) != 0 {
+            return Err(format!(
+                "sigemptyset(sig={sig}): {}",
+                io::Error::last_os_error()
+            ));
+        }
         sa.sa_sigaction = handler as *const () as usize;
         sa.sa_flags = flags;
-        let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
+        if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+            return Err(format!(
+                "sigaction(sig={sig}): {}",
+                io::Error::last_os_error()
+            ));
+        }
     }
+    Ok(())
 }
 
-fn install_signal_handlers() {
-    install_signal_handler(libc::SIGINT, handle_shutdown_signal, 0);
-    install_signal_handler(libc::SIGTERM, handle_shutdown_signal, 0);
-    install_signal_handler(libc::SIGHUP, handle_reload_signal, libc::SA_RESTART);
+fn install_signal_handlers() -> Result<(), String> {
+    install_signal_handler(libc::SIGINT, handle_shutdown_signal, 0)?;
+    install_signal_handler(libc::SIGTERM, handle_shutdown_signal, 0)?;
+    install_signal_handler(libc::SIGHUP, handle_reload_signal, libc::SA_RESTART)?;
+    Ok(())
+}
+
+/// Drops all ambient, effective, permitted, and inheritable Linux capabilities
+/// (including `CAP_SYS_ADMIN`) on the calling thread.
+fn drop_all_capabilities() -> Result<(), String> {
+    // SAFETY: `prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0)` takes
+    // scalar arguments only and clears the calling thread's ambient set.
+    let rc = unsafe { libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+            return Err(format!("prctl(PR_CAP_AMBIENT_CLEAR_ALL): {err}"));
+        }
+    }
+
+    let hdr = CapUserHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [
+        CapUserData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+        CapUserData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+    ];
+    // SAFETY: `hdr` and `data` match Linux UAPI `__user_cap_header_struct` and
+    // two `__user_cap_data_struct` entries required for `_LINUX_CAPABILITY_VERSION_3`.
+    let cap_rc = unsafe { libc::syscall(libc::SYS_capset, &hdr, data.as_ptr()) };
+    if cap_rc != 0 {
+        return Err(format!("capset(drop all): {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Installs the hardened seccomp-bpf allowlist for `terrane-fuse`.
+fn install_fuse_seccomp(allow_mount: bool) -> Result<(), String> {
+    terrane_fuse_profile(allow_mount)
+        .install()
+        .map_err(|err| format!("install terrane-fuse seccomp profile: {err}"))
+}
+
+fn resolve_mount_lock_path(cli: &Cli, cache_socket: &Path, mountpoint: &Path) -> PathBuf {
+    if let Some(ref explicit) = cli.mount_lock {
+        return explicit.clone();
+    }
+    let dir = cache_socket
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/run/terrane"));
+    let digest = file_id(mountpoint.as_os_str().as_bytes());
+    let hex = digest.to_string();
+    dir.join(format!("mount-{}.lock", &hex[..16]))
 }
 
 fn stat_index_file(path: &Path) -> Option<IndexStamp> {
@@ -114,12 +207,19 @@ impl From<CliReaderMode> for ReaderMode {
 )]
 struct Cli {
     /// Path to the validated binary structural index file.
-    #[arg(long)]
-    index: PathBuf,
+    #[arg(long, required_unless_present = "detach_mount")]
+    index: Option<PathBuf>,
 
     /// Path to the terrane-cached Unix-domain IPC socket.
-    #[arg(long)]
-    cache_socket: PathBuf,
+    #[arg(long, required_unless_present = "detach_mount")]
+    cache_socket: Option<PathBuf>,
+
+    /// Detach the top FUSE mount at this mountpoint (`umount2(MNT_DETACH)`) and exit.
+    #[arg(
+        long,
+        conflicts_with_all = ["index", "cache_socket", "fuse_fd", "mountpoint"]
+    )]
+    detach_mount: Option<PathBuf>,
 
     /// Host-cache lease id pinning sealed files opened by this mount.
     ///
@@ -131,6 +231,16 @@ struct Cli {
     /// Lease TTL in seconds used when auto-acquiring a lease (omitted `--lease`).
     #[arg(long, default_value_t = 3600)]
     lease_ttl: u64,
+
+    /// Maximum content keys pinned per host-cache lease before partitioning
+    /// automatically across multiple leases.
+    #[arg(long, default_value_t = UnixCacheClient::DEFAULT_MAX_KEYS_PER_LEASE)]
+    max_keys_per_lease: usize,
+
+    /// Path to the advisory `flock` lock file serializing mount installations
+    /// and `MOVE_MOUNT_BENEATH` replacements (defaults next to `--cache-socket`).
+    #[arg(long)]
+    mount_lock: Option<PathBuf>,
 
     /// Inherited /dev/fuse file descriptor number (mutually exclusive with --dev-fuse).
     #[arg(long)]
@@ -206,10 +316,13 @@ fn acquire_or_borrow_lease(
         Some(id) => Ok(Arc::new(LeaseGuard::borrowed(Arc::clone(cache), id))),
         None => {
             let keys = index.collect_lease_keys();
-            let id = cache
-                .acquire_lease(&keys, cli.lease_ttl)
+            let partitioned = cache
+                .acquire_leases_partitioned(&keys, cli.lease_ttl, cli.max_keys_per_lease)
                 .map_err(|err| format!("acquire host-cache lease: {err}"))?;
-            Ok(Arc::new(LeaseGuard::owned(Arc::clone(cache), id)))
+            Ok(Arc::new(LeaseGuard::owned_partitioned(
+                Arc::clone(cache),
+                partitioned,
+            )))
         }
     }
 }
@@ -218,6 +331,7 @@ struct Generation {
     lease_id: u64,
     shutdown: ShutdownHandle,
     join: thread::JoinHandle<Result<(), FuseError>>,
+    _renewer: Option<LeaseRenewer>,
 }
 
 fn detach_mount_retrying_eintr(mountpoint: &Path) -> Result<(), MountError> {
@@ -242,12 +356,31 @@ fn detach_mount_retrying_eintr(mountpoint: &Path) -> Result<(), MountError> {
     }))
 }
 
+fn start_lease_renewer(
+    cli: &Cli,
+    cache: &Arc<UnixCacheClient>,
+    lease: &LeaseGuard<UnixCacheClient>,
+) -> Result<Option<LeaseRenewer>, String> {
+    if !lease.owns_lease() {
+        return Ok(None);
+    }
+    LeaseRenewer::start(
+        Arc::clone(cache),
+        lease.lease_ids().to_vec(),
+        cli.lease_ttl.max(1),
+    )
+    .map(Some)
+    .map_err(|err| format!("start background lease renewer: {err}"))
+}
+
 fn start_mounted_generation(
     index: LoadedIndex,
     cache: &Arc<UnixCacheClient>,
     cli: &Cli,
+    cache_socket: &Path,
     mode: ReaderMode,
     mountpoint: &Path,
+    lock_path: &Path,
     beneath: bool,
 ) -> Result<Generation, String> {
     let lease = acquire_or_borrow_lease(cli, &index, cache)?;
@@ -271,7 +404,7 @@ fn start_mounted_generation(
         for_writable_lower: cli.for_writable_lower,
     };
     let server = Arc::new(
-        FuseServer::with_lease(index, config, Arc::clone(cache), lease)
+        FuseServer::with_lease(index, config, Arc::clone(cache), Arc::clone(&lease))
             .map_err(|err| format!("initialize FUSE server: {err}"))?,
     );
     let shutdown = server.shutdown_handle();
@@ -281,39 +414,79 @@ fn start_mounted_generation(
     let uid = cli.uid.unwrap_or(default_uid);
     let gid = cli.gid.unwrap_or(default_gid);
 
-    match mount_fuse_detached(fuse_fd.as_fd(), 0o040_555, uid, gid) {
+    let mut mount_lock = MountLock::acquire(lock_path)
+        .map_err(|err| format!("acquire mount lock {}: {err}", lock_path.display()))?;
+    let next_seq = mount_lock
+        .read_seq()
+        .map_err(|err| format!("read mount lock {}: {err}", lock_path.display()))?
+        .saturating_add(1);
+
+    let join = match mount_fuse_detached(fuse_fd.as_fd(), 0o040_555, uid, gid) {
         Ok(detached) => {
-            // Spawn the generation's worker threads BEFORE `move_mount` so
-            // `FUSE_INIT` is answered immediately once the mount is attached.
-            let join = thread::Builder::new()
-                .name("terrane-fuse-gen".to_owned())
-                .spawn(move || server.serve(fuse_fd))
-                .map_err(|err| format!("spawn FUSE generation thread: {err}"))?;
+            if beneath {
+                // Spawn the replacement generation's worker threads BEFORE
+                // `move_mount(MOVE_MOUNT_BENEATH)` so `FUSE_INIT` is answered
+                // immediately once the mount becomes visible.
+                let join = thread::Builder::new()
+                    .name("terrane-fuse-gen".to_owned())
+                    .spawn(move || server.serve(fuse_fd))
+                    .map_err(|err| format!("spawn FUSE generation thread: {err}"))?;
 
-            if let Err(err) = attach_detached_mount(detached.as_fd(), mountpoint, beneath) {
-                shutdown.request_shutdown();
-                drop(detached);
-                let _ = join.join();
-                return Err(format!(
-                    "attach FUSE mount onto {} (beneath={beneath}): {err}",
-                    mountpoint.display()
-                ));
+                if let Err(err) = attach_detached_mount(detached.as_fd(), mountpoint, true) {
+                    shutdown.request_shutdown();
+                    drop(detached);
+                    let _ = join.join();
+                    return Err(format!(
+                        "attach FUSE mount beneath {}: {err}",
+                        mountpoint.display()
+                    ));
+                }
+
+                if let Err(err) = detach_mount_retrying_eintr(mountpoint) {
+                    // Detach the newly installed beneath-mount on rollback so it
+                    // does not remain orphaned in the mount stack.
+                    if let Err(rb_err) = detach_mount_fd(detached.as_fd()) {
+                        tracing::error!(
+                            mountpoint = %mountpoint.display(),
+                            error = %rb_err,
+                            "failed to detach beneath-mount during MOVE_MOUNT_BENEATH rollback"
+                        );
+                    }
+                    shutdown.request_shutdown();
+                    let _ = join.join();
+                    return Err(format!(
+                        "detach superseded mount at {} after MOVE_MOUNT_BENEATH: {err}",
+                        mountpoint.display()
+                    ));
+                }
+
+                if let Err(err) = mount_lock.write_seq(next_seq) {
+                    tracing::warn!(error = %err, "failed to persist mount lock sequence");
+                }
+                drop(mount_lock);
+                join
+            } else {
+                // Initial mount: attach first, drop capabilities (in pinned mode)
+                // and install seccomp BEFORE spawning workers so every worker
+                // thread inherits the hardened sandbox.
+                attach_detached_mount(detached.as_fd(), mountpoint, false).map_err(|err| {
+                    format!("attach FUSE mount onto {}: {err}", mountpoint.display())
+                })?;
+                if let Err(err) = mount_lock.write_seq(next_seq) {
+                    tracing::warn!(error = %err, "failed to persist mount lock sequence");
+                }
+                drop(mount_lock);
+
+                if mode == ReaderMode::Pinned {
+                    drop_all_capabilities()?;
+                }
+                install_fuse_seccomp(mode == ReaderMode::Following)?;
+
+                thread::Builder::new()
+                    .name("terrane-fuse-gen".to_owned())
+                    .spawn(move || server.serve(fuse_fd))
+                    .map_err(|err| format!("spawn FUSE generation thread: {err}"))?
             }
-
-            if beneath && let Err(err) = detach_mount_retrying_eintr(mountpoint) {
-                shutdown.request_shutdown();
-                let _ = join.join();
-                return Err(format!(
-                    "detach superseded mount at {} after MOVE_MOUNT_BENEATH: {err}",
-                    mountpoint.display()
-                ));
-            }
-
-            Ok(Generation {
-                lease_id,
-                shutdown,
-                join,
-            })
         }
         Err(MountError::Io { source, .. })
             if !beneath
@@ -324,33 +497,60 @@ fn start_mounted_generation(
         {
             mount_fuse_dev(fuse_fd.as_fd(), mountpoint, 0o040_555, uid, gid)
                 .map_err(|err| format!("mount /dev/fuse onto {}: {err}", mountpoint.display()))?;
-            let join = thread::Builder::new()
+            if let Err(err) = mount_lock.write_seq(next_seq) {
+                tracing::warn!(error = %err, "failed to persist mount lock sequence");
+            }
+            drop(mount_lock);
+
+            if mode == ReaderMode::Pinned {
+                drop_all_capabilities()?;
+            }
+            install_fuse_seccomp(mode == ReaderMode::Following)?;
+
+            thread::Builder::new()
                 .name("terrane-fuse-gen".to_owned())
                 .spawn(move || server.serve(fuse_fd))
-                .map_err(|err| format!("spawn FUSE generation thread: {err}"))?;
-            Ok(Generation {
-                lease_id,
-                shutdown,
-                join,
-            })
+                .map_err(|err| format!("spawn FUSE generation thread: {err}"))?
         }
-        Err(err) => Err(format!(
-            "create detached FUSE mount for {}: {err}",
-            mountpoint.display()
-        )),
-    }
+        Err(err) => {
+            return Err(format!(
+                "create detached FUSE mount for {}: {err}",
+                mountpoint.display()
+            ));
+        }
+    };
+
+    let renewer = match start_lease_renewer(cli, cache, &lease) {
+        Ok(renewer) => renewer,
+        Err(err) => {
+            shutdown.request_shutdown();
+            let _ = join.join();
+            return Err(err);
+        }
+    };
+
+    Ok(Generation {
+        lease_id,
+        shutdown,
+        join,
+        _renewer: renewer,
+    })
 }
 
 fn join_generation(generation: Generation) -> Result<(), String> {
-    match generation.join.join() {
+    let Generation { join, _renewer, .. } = generation;
+    let res = match join.join() {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(format!("FUSE serve loop failed: {err}")),
         Err(_) => Err("FUSE generation supervisor thread panicked".to_owned()),
-    }
+    };
+    drop(_renewer);
+    res
 }
 
 fn run_inherited_fd(
     cli: &Cli,
+    cache_socket: &Path,
     raw_fd: i32,
     index: LoadedIndex,
     cache: Arc<UnixCacheClient>,
@@ -369,15 +569,22 @@ fn run_inherited_fd(
         for_writable_lower: cli.for_writable_lower,
     };
     let server = Arc::new(
-        FuseServer::with_lease(index, config, cache, lease)
+        FuseServer::with_lease(index, config, Arc::clone(&cache), Arc::clone(&lease))
             .map_err(|err| format!("initialize FUSE server: {err}"))?,
     );
+    if mode == ReaderMode::Pinned {
+        drop_all_capabilities()?;
+    }
+    install_fuse_seccomp(false)?;
+    let mut renewer = start_lease_renewer(cli, &cache, &lease)?;
+
     let shutdown = server.shutdown_handle();
     let done = Arc::new(AtomicBool::new(false));
     let done_flag = Arc::clone(&done);
     let signal_watcher = thread::spawn(move || {
         while !done_flag.load(Ordering::Acquire) {
             if SHUTDOWN.load(Ordering::Acquire) {
+                let _ = sd_notify("STOPPING=1");
                 shutdown.request_shutdown();
                 break;
             }
@@ -385,23 +592,42 @@ fn run_inherited_fd(
         }
     });
 
+    let _ = sd_notify("READY=1");
     let serve_res = server
         .serve(fuse_fd)
         .map_err(|err| format!("FUSE serve loop failed: {err}"));
+    let _ = sd_notify("STOPPING=1");
     done.store(true, Ordering::Release);
+    if let Some(ref mut r) = renewer {
+        r.stop();
+    }
     let _ = signal_watcher.join();
     serve_res
 }
 
 fn run_mounted(
     cli: &Cli,
+    index_path: &Path,
+    cache_socket: &Path,
     mountpoint: &Path,
     initial_index: LoadedIndex,
     initial_stamp: IndexStamp,
     cache: Arc<UnixCacheClient>,
     mode: ReaderMode,
 ) -> Result<(), String> {
-    let mut active = start_mounted_generation(initial_index, &cache, cli, mode, mountpoint, false)?;
+    let lock_path = resolve_mount_lock_path(cli, cache_socket, mountpoint);
+    let mut active = start_mounted_generation(
+        initial_index,
+        &cache,
+        cli,
+        cache_socket,
+        mode,
+        mountpoint,
+        &lock_path,
+        false,
+    )?;
+    let _ = sd_notify("READY=1");
+
     let mut draining: Vec<Generation> = Vec::new();
     let mut last_stamp = initial_stamp;
     let mut last_failed_probe: Option<IndexStamp> = None;
@@ -421,11 +647,13 @@ fn run_mounted(
         draining = still_draining;
 
         if SHUTDOWN.load(Ordering::Acquire) {
+            let _ = sd_notify("STOPPING=1");
             let _ = detach_top_mount(mountpoint);
             break;
         }
 
         if active.join.is_finished() {
+            let _ = sd_notify("STOPPING=1");
             let active_res = join_generation(active);
             // Best-effort cleanup if the active generation exited before an external unmount.
             let _ = detach_top_mount(mountpoint);
@@ -438,11 +666,11 @@ fn run_mounted(
 
         if mode == ReaderMode::Following {
             let sighup = RELOAD.swap(false, Ordering::AcqRel);
-            let probed_stamp = stat_index_file(&cli.index);
+            let probed_stamp = stat_index_file(index_path);
             let changed = probed_stamp.is_some() && probed_stamp != Some(last_stamp);
 
             if sighup || changed {
-                match LoadedIndex::load_file_with_stamp(&cli.index, cli.require_verity) {
+                match LoadedIndex::load_file_with_stamp(index_path, cli.require_verity) {
                     Ok((next_index, loaded_stamp)) => {
                         match decide_following_reload(loaded_stamp, last_stamp) {
                             ReloadDecision::SkipUnchanged => {
@@ -450,7 +678,14 @@ fn run_mounted(
                             }
                             ReloadDecision::SwapGeneration => {
                                 match start_mounted_generation(
-                                    next_index, &cache, cli, mode, mountpoint, true,
+                                    next_index,
+                                    &cache,
+                                    cli,
+                                    cache_socket,
+                                    mode,
+                                    mountpoint,
+                                    &lock_path,
+                                    true,
                                 ) {
                                     Ok(next_gen) => {
                                         let new_lease_id = next_gen.lease_id;
@@ -459,7 +694,7 @@ fn run_mounted(
                                         last_stamp = loaded_stamp;
                                         last_failed_probe = None;
                                         tracing::info!(
-                                            index = %cli.index.display(),
+                                            index = %index_path.display(),
                                             lease_id = new_lease_id,
                                             draining_generations = draining.len(),
                                             "replaced following FUSE mount via MOVE_MOUNT_BENEATH"
@@ -487,11 +722,11 @@ fn run_mounted(
                         if sighup || last_failed_probe != probed_stamp {
                             eprintln!(
                                 "terrane-fuse: failed to load updated index {}: {err}",
-                                cli.index.display()
+                                index_path.display()
                             );
                             tracing::warn!(
                                 error = %err,
-                                index = %cli.index.display(),
+                                index = %index_path.display(),
                                 "failed to load updated structural index"
                             );
                             last_failed_probe = probed_stamp;
@@ -516,24 +751,48 @@ fn run_mounted(
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    install_signal_handlers();
+    if let Some(mountpoint) = cli.detach_mount.as_deref() {
+        return detach_mount_retrying_eintr(mountpoint)
+            .map_err(|err| format!("detach mountpoint {}: {err}", mountpoint.display()));
+    }
 
-    let (index, initial_stamp) = LoadedIndex::load_file_with_stamp(&cli.index, cli.require_verity)
-        .map_err(|err| format!("load structural index {}: {err}", cli.index.display()))?;
+    let index_path = cli
+        .index
+        .as_deref()
+        .ok_or_else(|| "--index is required unless --detach-mount is set".to_owned())?;
+    let cache_socket = cli
+        .cache_socket
+        .as_deref()
+        .ok_or_else(|| "--cache-socket is required unless --detach-mount is set".to_owned())?;
 
-    let cache = Arc::new(UnixCacheClient::new(cli.cache_socket.clone()));
+    install_signal_handlers()?;
+
+    let (index, initial_stamp) = LoadedIndex::load_file_with_stamp(index_path, cli.require_verity)
+        .map_err(|err| format!("load structural index {}: {err}", index_path.display()))?;
+
+    let cache = Arc::new(UnixCacheClient::new(cache_socket.to_path_buf()));
     let mode: ReaderMode = cli.mode.into();
 
     if let Some(raw_fd) = cli.fuse_fd {
-        run_inherited_fd(&cli, raw_fd, index, cache, mode)
+        run_inherited_fd(&cli, cache_socket, raw_fd, index, cache, mode)
     } else if let Some(mountpoint) = cli.mountpoint.as_ref() {
-        run_mounted(&cli, mountpoint, index, initial_stamp, cache, mode)
+        run_mounted(
+            &cli,
+            index_path,
+            cache_socket,
+            mountpoint,
+            index,
+            initial_stamp,
+            cache,
+            mode,
+        )
     } else {
         Err("either --fuse-fd or --mountpoint must be supplied when opening --dev-fuse".to_owned())
     }
 }
 
 fn main() -> ExitCode {
+    init_tracing(tracing::Level::INFO);
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,

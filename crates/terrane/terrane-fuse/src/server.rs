@@ -26,8 +26,9 @@ use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use aos_linux_fsverity::is_verity_enabled;
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -254,12 +255,44 @@ pub trait CacheClient: Send + Sync {
     ///
     /// Returns [`FuseError`] if the RPC fails.
     fn release_lease(&self, lease_id: u64) -> Result<(), FuseError>;
+
+    /// Renews an active `lease_id` for `ttl_secs` seconds without modifying its
+    /// pinned key set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FuseError`] if the RPC fails or renewal is unsupported.
+    fn renew_lease(&self, _lease_id: u64, _ttl_secs: u64) -> Result<LeaseRenewal, FuseError> {
+        Err(FuseError::Protocol {
+            detail: "renew_lease not supported by this CacheClient",
+        })
+    }
 }
+
+/// Default per-RPC socket read timeout on [`UnixCacheClient`] connections
+/// (`60` seconds) so a stalled `terrane-cached` cannot hang FUSE workers
+/// indefinitely.
+pub const DEFAULT_SOCKET_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default per-RPC socket write timeout on [`UnixCacheClient`] connections
+/// (`15` seconds).
+pub const DEFAULT_SOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum number of persistent `terrane-cached` Unix-domain connections kept
 /// open concurrently by [`UnixCacheClient`] so cold S3 `OpenSealed` RPCs never
 /// head-of-line block concurrent FUSE `OPEN`/`RELEASE` calls.
 const UNIX_CACHE_POOL_SIZE: usize = 8;
+
+/// Result of [`UnixCacheClient::acquire_leases_partitioned`]: one or more
+/// host-cache lease identifiers covering an arbitrarily large structural index.
+#[derive(Debug, Clone)]
+pub struct PartitionedLeases {
+    /// Non-empty list of acquired host-cache lease identifiers.
+    pub lease_ids: Vec<u64>,
+    /// Mapping from each content digest to the specific lease id that pins it.
+    /// Empty when all keys fit inside a single lease (`lease_ids.len() == 1`).
+    pub key_leases: BTreeMap<Digest, u64>,
+}
 
 /// Production Unix-domain-socket [`CacheClient`] speaking `terrane-host-ipc`
 /// CBOR + `SCM_RIGHTS` to `terrane-cached` over a bounded pool of persistent
@@ -273,6 +306,8 @@ const UNIX_CACHE_POOL_SIZE: usize = 8;
 #[derive(Debug, Clone)]
 pub struct UnixCacheClient {
     socket_path: PathBuf,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
     slots: Arc<Vec<Mutex<Option<UnixStream>>>>,
     handle_slots: Arc<Mutex<BTreeMap<u64, usize>>>,
     next_slot: Arc<AtomicUsize>,
@@ -280,15 +315,33 @@ pub struct UnixCacheClient {
 
 impl UnixCacheClient {
     /// Creates a new pooled persistent client targeting the `terrane-cached`
-    /// socket at `socket_path`.
+    /// socket at `socket_path` with default socket timeouts
+    /// ([`DEFAULT_SOCKET_READ_TIMEOUT`] / [`DEFAULT_SOCKET_WRITE_TIMEOUT`]).
     #[must_use]
     pub fn new(socket_path: PathBuf) -> Self {
+        Self::with_timeouts(
+            socket_path,
+            Some(DEFAULT_SOCKET_READ_TIMEOUT),
+            Some(DEFAULT_SOCKET_WRITE_TIMEOUT),
+        )
+    }
+
+    /// Creates a new pooled persistent client targeting `socket_path` with
+    /// explicit socket read and write timeouts.
+    #[must_use]
+    pub fn with_timeouts(
+        socket_path: PathBuf,
+        read_timeout: Option<Duration>,
+        write_timeout: Option<Duration>,
+    ) -> Self {
         let mut slots = Vec::with_capacity(UNIX_CACHE_POOL_SIZE);
         for _ in 0..UNIX_CACHE_POOL_SIZE {
             slots.push(Mutex::new(None));
         }
         Self {
             socket_path,
+            read_timeout,
+            write_timeout,
             slots: Arc::new(slots),
             handle_slots: Arc::new(Mutex::new(BTreeMap::new())),
             next_slot: Arc::new(AtomicUsize::new(0)),
@@ -296,9 +349,9 @@ impl UnixCacheClient {
     }
 
     fn connect_fresh(&self) -> Result<UnixStream, FuseError> {
-        loop {
+        let stream = loop {
             match UnixStream::connect(&self.socket_path) {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => break stream,
                 Err(source) if source.kind() == io::ErrorKind::Interrupted => continue,
                 Err(source) => {
                     return Err(FuseError::Io {
@@ -307,7 +360,20 @@ impl UnixCacheClient {
                     });
                 }
             }
-        }
+        };
+        stream
+            .set_read_timeout(self.read_timeout)
+            .map_err(|source| FuseError::Io {
+                op: "setsockopt(SO_RCVTIMEO terrane-cached)",
+                source,
+            })?;
+        stream
+            .set_write_timeout(self.write_timeout)
+            .map_err(|source| FuseError::Io {
+                op: "setsockopt(SO_SNDTIMEO terrane-cached)",
+                source,
+            })?;
+        Ok(stream)
     }
 
     fn is_interrupted(err: &IpcError) -> bool {
@@ -430,6 +496,61 @@ impl UnixCacheClient {
     /// Maximum number of content digests sent in one `AcquireLease` or
     /// `ExtendLease` frame (~573 KiB CBOR, safely under `MAX_IPC_FRAME = 1 MiB`).
     pub const LEASE_BATCH_KEYS: usize = 16_384;
+
+    /// Default per-lease key budget matching `terrane-cached`'s single-lease
+    /// limit (`1_048_576` keys, i.e. 524,288 regular files with both sealed and
+    /// content-ref digests). Larger trees are partitioned automatically across
+    /// multiple leases via [`Self::acquire_leases_partitioned`].
+    pub const DEFAULT_MAX_KEYS_PER_LEASE: usize = 1_048_576;
+
+    /// Acquires one or more host-cache leases covering all `keys` for
+    /// `ttl_secs`, partitioning across multiple leases whenever `keys.len()`
+    /// exceeds `max_keys_per_lease`.
+    ///
+    /// If acquiring any partition fails, every lease already acquired in this
+    /// call is released before returning the error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FuseError`] if any lease acquisition or extension RPC fails.
+    pub fn acquire_leases_partitioned(
+        &self,
+        keys: &[Digest],
+        ttl_secs: u64,
+        max_keys_per_lease: usize,
+    ) -> Result<PartitionedLeases, FuseError> {
+        let cap = max_keys_per_lease.max(1);
+        if keys.len() <= cap {
+            let lease_id = self.acquire_lease(keys, ttl_secs)?;
+            return Ok(PartitionedLeases {
+                lease_ids: vec![lease_id],
+                key_leases: BTreeMap::new(),
+            });
+        }
+
+        let mut lease_ids = Vec::with_capacity(keys.len().div_ceil(cap));
+        let mut key_leases = BTreeMap::new();
+        for partition in keys.chunks(cap) {
+            match self.acquire_lease(partition, ttl_secs) {
+                Ok(lease_id) => {
+                    lease_ids.push(lease_id);
+                    for &digest in partition {
+                        key_leases.insert(digest, lease_id);
+                    }
+                }
+                Err(err) => {
+                    for id in lease_ids {
+                        let _ = self.release_lease(id);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(PartitionedLeases {
+            lease_ids,
+            key_leases,
+        })
+    }
 
     /// Acquires a host-cache lease pinning `keys` for `ttl_secs` seconds,
     /// automatically paginating key sets larger than [`Self::LEASE_BATCH_KEYS`]
@@ -670,6 +791,10 @@ impl CacheClient for UnixCacheClient {
             }),
         }
     }
+
+    fn renew_lease(&self, lease_id: u64, ttl_secs: u64) -> Result<LeaseRenewal, FuseError> {
+        UnixCacheClient::renew_lease(self, lease_id, &[], Some(ttl_secs), false)
+    }
 }
 
 /// Runtime options for [`FuseServer`].
@@ -695,35 +820,58 @@ pub struct ServerConfig {
     pub for_writable_lower: bool,
 }
 
-/// RAII guard tracking ownership and at-most-once release of a host-cache lease.
+/// RAII guard tracking ownership and at-most-once release of one or more
+/// host-cache leases.
 ///
 /// Shared via `Arc<LeaseGuard<C>>` across a [`FuseServer`] and its in-flight
 /// `OpenSealed` RPCs. An externally supplied lease (`owns_lease == false`) is
-/// never released; an owned lease is released via [`CacheClient::release_lease`]
-/// at most once when the last reference drops (or on explicit [`Self::release`]).
+/// never released; owned leases (including multi-lease partitions for indexes
+/// exceeding `terrane-cached`'s single-lease key cap) are released via
+/// [`CacheClient::release_lease`] at most once when the last reference drops
+/// (or on explicit [`Self::release`]).
 pub struct LeaseGuard<C: CacheClient> {
     cache: Arc<C>,
-    lease_id: u64,
+    lease_ids: Vec<u64>,
+    key_leases: BTreeMap<Digest, u64>,
     owns_lease: bool,
     released: AtomicBool,
 }
 
 impl<C: CacheClient> LeaseGuard<C> {
-    /// Creates a lease guard with explicit ownership flag.
+    /// Creates a single-lease guard with explicit ownership flag.
     #[must_use]
     pub fn new(cache: Arc<C>, lease_id: u64, owns_lease: bool) -> Self {
         Self {
             cache,
-            lease_id,
+            lease_ids: vec![lease_id],
+            key_leases: BTreeMap::new(),
             owns_lease,
             released: AtomicBool::new(false),
         }
     }
 
-    /// Creates a guard owning `lease_id` (released once when dropped).
+    /// Creates a guard owning a single `lease_id` (released once when dropped).
     #[must_use]
     pub fn owned(cache: Arc<C>, lease_id: u64) -> Self {
         Self::new(cache, lease_id, true)
+    }
+
+    /// Creates a guard owning a partitioned set of leases covering a large
+    /// structural index (all released once when dropped).
+    #[must_use]
+    pub fn owned_partitioned(cache: Arc<C>, partitioned: PartitionedLeases) -> Self {
+        let lease_ids = if partitioned.lease_ids.is_empty() {
+            vec![0]
+        } else {
+            partitioned.lease_ids
+        };
+        Self {
+            cache,
+            lease_ids,
+            key_leases: partitioned.key_leases,
+            owns_lease: true,
+            released: AtomicBool::new(false),
+        }
     }
 
     /// Creates a guard borrowing an externally managed `lease_id` (never released).
@@ -732,31 +880,49 @@ impl<C: CacheClient> LeaseGuard<C> {
         Self::new(cache, lease_id, false)
     }
 
-    /// Returns the guarded host-cache lease id.
+    /// Returns the primary guarded host-cache lease id.
     #[must_use]
-    pub const fn lease_id(&self) -> u64 {
-        self.lease_id
+    pub fn lease_id(&self) -> u64 {
+        self.lease_ids[0]
     }
 
-    /// Returns whether this guard owns and will release the lease.
+    /// Returns every host-cache lease id managed by this guard.
+    #[must_use]
+    pub fn lease_ids(&self) -> &[u64] {
+        &self.lease_ids
+    }
+
+    /// Returns the specific host-cache lease id that pins `key`, falling back
+    /// to [`Self::lease_id`] for single-lease mounts.
+    #[must_use]
+    pub fn lease_for_key(&self, key: &Digest) -> u64 {
+        self.key_leases
+            .get(key)
+            .copied()
+            .unwrap_or(self.lease_ids[0])
+    }
+
+    /// Returns whether this guard owns and will release its leases.
     #[must_use]
     pub const fn owns_lease(&self) -> bool {
         self.owns_lease
     }
 
-    /// Releases the guarded lease at most once if owned.
+    /// Releases every guarded lease at most once if owned.
     pub fn release(&self) {
         if !self.owns_lease {
             return;
         }
-        if !self.released.swap(true, Ordering::AcqRel)
-            && let Err(err) = self.cache.release_lease(self.lease_id)
-        {
-            tracing::warn!(
-                error = %err,
-                lease_id = self.lease_id,
-                "ReleaseLease RPC failed"
-            );
+        if !self.released.swap(true, Ordering::AcqRel) {
+            for &lease_id in &self.lease_ids {
+                if let Err(err) = self.cache.release_lease(lease_id) {
+                    tracing::warn!(
+                        error = %err,
+                        lease_id,
+                        "ReleaseLease RPC failed"
+                    );
+                }
+            }
         }
     }
 }
@@ -764,6 +930,103 @@ impl<C: CacheClient> LeaseGuard<C> {
 impl<C: CacheClient> Drop for LeaseGuard<C> {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// Background renewal loop that periodically calls [`CacheClient::renew_lease`]
+/// on every owned lease before expiry and exits cleanly on [`Self::stop`] or
+/// drop.
+pub struct LeaseRenewer {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl LeaseRenewer {
+    /// Spawns a background renewal thread renewing every lease in `lease_ids`
+    /// for `ttl_secs` every `(ttl_secs / 3).max(1)` seconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FuseError::Io`] if spawning the renewal thread fails.
+    pub fn start<C: CacheClient + 'static>(
+        cache: Arc<C>,
+        lease_ids: Vec<u64>,
+        ttl_secs: u64,
+    ) -> Result<Self, FuseError> {
+        let interval = Duration::from_secs((ttl_secs / 3).max(1));
+        Self::start_with_interval(cache, lease_ids, ttl_secs, interval)
+    }
+
+    /// Spawns a background renewal thread using an explicit `interval`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FuseError::Io`] if spawning the renewal thread fails.
+    pub fn start_with_interval<C: CacheClient + 'static>(
+        cache: Arc<C>,
+        lease_ids: Vec<u64>,
+        ttl_secs: u64,
+        interval: Duration,
+    ) -> Result<Self, FuseError> {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_bg = Arc::clone(&stop);
+        let join = thread::Builder::new()
+            .name("terrane-fuse-lease-renew".to_owned())
+            .spawn(move || {
+                let (lock, cvar) = &*stop_bg;
+                loop {
+                    let Ok(guard) = lock.lock() else {
+                        break;
+                    };
+                    if *guard {
+                        break;
+                    }
+                    let Ok((guard, _)) = cvar.wait_timeout(guard, interval) else {
+                        break;
+                    };
+                    if *guard {
+                        break;
+                    }
+                    drop(guard);
+
+                    for &lease_id in &lease_ids {
+                        if let Err(err) = cache.renew_lease(lease_id, ttl_secs) {
+                            tracing::warn!(
+                                error = %err,
+                                lease_id,
+                                ttl_secs,
+                                "background RenewLease RPC failed"
+                            );
+                        }
+                    }
+                }
+            })
+            .map_err(|source| FuseError::Io {
+                op: "spawn(lease renewer)",
+                source,
+            })?;
+        Ok(Self {
+            stop,
+            join: Some(join),
+        })
+    }
+
+    /// Signals the background renewal thread to exit and waits for it to join.
+    pub fn stop(&mut self) {
+        let (lock, cvar) = &*self.stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for LeaseRenewer {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -806,6 +1069,60 @@ struct LiveState {
     negotiated_passthrough: bool,
 }
 
+/// Per-inode gate serializing `FUSE_DEV_IOC_BACKING_OPEN` and
+/// `FUSE_DEV_IOC_BACKING_CLOSE` transitions for a single inode without holding
+/// the global [`FuseServer::live`] mutex.
+///
+/// Lock ordering invariant: whenever both are needed, acquire an
+/// [`InodeBackingGuard`] **before** locking `FuseServer::live`, and release
+/// `FuseServer::live` around the kernel ioctl while continuing to hold the
+/// per-inode guard. Concurrent metadata operations (`LOOKUP`, `GETATTR`,
+/// `READDIR`) and opens on other inodes never stall behind passthrough ioctls.
+struct InodeBackingLocks {
+    busy: Mutex<BTreeSet<u64>>,
+    ready: Condvar,
+}
+
+impl InodeBackingLocks {
+    fn new() -> Self {
+        Self {
+            busy: Mutex::new(BTreeSet::new()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn lock_inode(&self, ino: u64) -> Option<InodeBackingGuard<'_>> {
+        let mut busy = self.busy.lock().ok()?;
+        while busy.contains(&ino) {
+            busy = self.ready.wait(busy).ok()?;
+        }
+        busy.insert(ino);
+        Some(InodeBackingGuard { locks: self, ino })
+    }
+}
+
+struct InodeBackingGuard<'a> {
+    locks: &'a InodeBackingLocks,
+    ino: u64,
+}
+
+impl Drop for InodeBackingGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut busy) = self.locks.busy.lock() {
+            busy.remove(&self.ino);
+            self.locks.ready.notify_all();
+        }
+    }
+}
+
+/// Cleanup items detached under `self.live` and finalized after dropping
+/// `self.live`.
+struct HandleReleaseCleanup {
+    backing_id_to_close: Option<u32>,
+    cache_handle_id: u64,
+    fd: Option<Arc<OwnedFd>>,
+}
+
 /// Dummy `FuseEnv` used only for metadata requests that never touch files.
 struct NoFileEnv;
 
@@ -830,6 +1147,7 @@ pub struct FuseServer<C: CacheClient> {
     config: ServerConfig,
     cache: Arc<C>,
     lease: Arc<LeaseGuard<C>>,
+    backing_locks: InodeBackingLocks,
     live: Mutex<LiveState>,
     shutdown: Arc<AtomicBool>,
     wakeup_fd: Arc<OwnedFd>,
@@ -882,6 +1200,7 @@ impl<C: CacheClient + 'static> FuseServer<C> {
             config,
             cache,
             lease,
+            backing_locks: InodeBackingLocks::new(),
             live: Mutex::new(LiveState {
                 fuse: FuseState::start(),
                 open_fds: BTreeMap::new(),
@@ -1110,18 +1429,31 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                 }
             }
             ReplyRollback::CloseFileHandle { ino, handle } => {
+                let Some(_ino_guard) = self.backing_locks.lock_inode(ino) else {
+                    return;
+                };
                 let cleanup = {
                     let Ok(mut guard) = self.live.lock() else {
                         return;
                     };
-                    self.release_handle_locked(fuse_fd, &mut guard, ino, handle)
+                    self.release_handle_locked(&mut guard, ino, handle)
                 };
-                if let Some((cache_handle_id, fd)) = cleanup {
-                    drop(fd);
-                    if let Err(err) = self.cache.close_handle(cache_handle_id) {
+                if let Some(cleanup) = cleanup {
+                    if let Some(id_u32) = cleanup.backing_id_to_close
+                        && let Err(err) = backing_close(fuse_fd, id_u32)
+                    {
                         tracing::warn!(
                             error = %err,
-                            cache_handle_id,
+                            backing_id = id_u32,
+                            "FUSE_DEV_IOC_BACKING_CLOSE failed during ENOENT rollback"
+                        );
+                    }
+                    drop(_ino_guard);
+                    drop(cleanup.fd);
+                    if let Err(err) = self.cache.close_handle(cleanup.cache_handle_id) {
+                        tracing::warn!(
+                            error = %err,
+                            cache_handle_id = cleanup.cache_handle_id,
                             "CloseHandle RPC failed during ENOENT rollback"
                         );
                     }
@@ -1370,38 +1702,53 @@ impl<C: CacheClient + 'static> FuseServer<C> {
         // Pin the RAII `LeaseGuard` across the blocking `OpenSealed` RPC so an
         // owned lease cannot be released while this request is still in flight.
         let lease_pin = Arc::clone(&self.lease);
-        let opened =
-            match self
-                .cache
-                .open_sealed_with_ref(lease_pin.lease_id(), &sealed_id, content_ref)
-            {
-                Ok(opened) => opened,
-                Err(err) => {
-                    eprintln!("terrane-fuse: OpenSealed RPC failed for {sealed_id}: {err}");
-                    tracing::warn!(error = %err, %sealed_id, "OpenSealed RPC failed");
-                    return (encode_errno(unique, Errno::Io), ReplyRollback::None);
-                }
-            };
+        let lease_id = lease_pin.lease_for_key(&sealed_id);
+        let opened = match self
+            .cache
+            .open_sealed_with_ref(lease_id, &sealed_id, content_ref)
+        {
+            Ok(opened) => opened,
+            Err(err) => {
+                eprintln!("terrane-fuse: OpenSealed RPC failed for {sealed_id}: {err}");
+                tracing::warn!(error = %err, %sealed_id, "OpenSealed RPC failed");
+                return (encode_errno(unique, Errno::Io), ReplyRollback::None);
+            }
+        };
 
         let OpenedSealed {
             cache_handle_id,
             fd,
         } = opened;
 
-        let (reply, rollback, redundant_open) = {
+        // Serialize per-inode passthrough transitions without holding `self.live`
+        // across `FUSE_DEV_IOC_BACKING_OPEN`, so concurrent metadata lookups
+        // and opens on other inodes never stall behind the ioctl.
+        let Some(_ino_guard) = self.backing_locks.lock_inode(ino) else {
+            drop(fd);
+            let _ = self.cache.close_handle(cache_handle_id);
+            return (encode_errno(unique, Errno::Io), ReplyRollback::None);
+        };
+
+        enum PassthroughDecision {
+            ReusedExisting(Reply, ReplyRollback),
+            NeedBackingOpen,
+            DirectCached,
+        }
+
+        let decision = {
             let mut guard = match self.live.lock() {
                 Ok(g) => g,
                 Err(_) => {
+                    drop(_ino_guard);
                     drop(fd);
                     let _ = self.cache.close_handle(cache_handle_id);
                     return (encode_errno(unique, Errno::Io), ReplyRollback::None);
                 }
             };
 
-            // Re-check destroyed state after blocking OpenSealed RPC so we
-            // never leak handles or passthrough backings into a torn-down mount.
             if guard.fuse.is_destroyed() {
                 drop(guard);
+                drop(_ino_guard);
                 drop(fd);
                 let _ = self.cache.close_handle(cache_handle_id);
                 return (encode_errno(unique, Errno::Io), ReplyRollback::None);
@@ -1420,34 +1767,105 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                     descriptor: existing.descriptor,
                     passthrough: true,
                 });
-                (
+                PassthroughDecision::ReusedExisting(
                     Reply::Opened {
                         handle,
                         backing: Some(backing_id),
                     },
                     ReplyRollback::CloseFileHandle { ino, handle },
-                    Some((cache_handle_id, fd)),
                 )
+            } else if guard.negotiated_passthrough && !guard.fuse.has_cached_opens(ino) {
+                PassthroughDecision::NeedBackingOpen
             } else {
-                let (use_passthrough, backing_id) =
-                    if guard.negotiated_passthrough && !guard.fuse.has_cached_opens(ino) {
-                        match backing_open(fuse_fd, fd.as_fd()) {
-                            Ok(kernel_id) => {
-                                let id_u64 = u64::from(kernel_id);
-                                guard.fuse.register_backing(ino, cache_handle_id, id_u64);
-                                (true, Some(id_u64))
-                            }
-                            Err(err) => {
-                                tracing::debug!(
-                                    error = %err,
-                                    ino,
-                                    "FUSE_DEV_IOC_BACKING_OPEN declined; serving via READ fallback"
-                                );
-                                (false, None)
-                            }
+                PassthroughDecision::DirectCached
+            }
+        };
+
+        let (reply, rollback, redundant_open) = match decision {
+            PassthroughDecision::ReusedExisting(reply, rb) => {
+                (reply, rb, Some((cache_handle_id, fd)))
+            }
+            PassthroughDecision::DirectCached => {
+                let mut guard = match self.live.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        drop(_ino_guard);
+                        drop(fd);
+                        let _ = self.cache.close_handle(cache_handle_id);
+                        return (encode_errno(unique, Errno::Io), ReplyRollback::None);
+                    }
+                };
+                if guard.fuse.is_destroyed() {
+                    drop(guard);
+                    drop(_ino_guard);
+                    drop(fd);
+                    let _ = self.cache.close_handle(cache_handle_id);
+                    return (encode_errno(unique, Errno::Io), ReplyRollback::None);
+                }
+                guard.open_fds.insert(cache_handle_id, Arc::new(fd));
+                let handle = guard.fuse.allocate(Handle::File {
+                    ino,
+                    descriptor: cache_handle_id,
+                    passthrough: false,
+                });
+                (
+                    Reply::Opened {
+                        handle,
+                        backing: None,
+                    },
+                    ReplyRollback::CloseFileHandle { ino, handle },
+                    None,
+                )
+            }
+            PassthroughDecision::NeedBackingOpen => {
+                // `self.live` is NOT held during `FUSE_DEV_IOC_BACKING_OPEN`.
+                let opened_kernel_id = match backing_open(fuse_fd, fd.as_fd()) {
+                    Ok(kernel_id) => Some(kernel_id),
+                    Err(err) => {
+                        tracing::debug!(
+                            error = %err,
+                            ino,
+                            "FUSE_DEV_IOC_BACKING_OPEN declined; serving via READ fallback"
+                        );
+                        None
+                    }
+                };
+
+                let mut guard = match self.live.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        if let Some(id_u32) = opened_kernel_id {
+                            let _ = backing_close(fuse_fd, id_u32);
+                        }
+                        drop(_ino_guard);
+                        drop(fd);
+                        let _ = self.cache.close_handle(cache_handle_id);
+                        return (encode_errno(unique, Errno::Io), ReplyRollback::None);
+                    }
+                };
+
+                if guard.fuse.is_destroyed() {
+                    drop(guard);
+                    if let Some(id_u32) = opened_kernel_id {
+                        let _ = backing_close(fuse_fd, id_u32);
+                    }
+                    drop(_ino_guard);
+                    drop(fd);
+                    let _ = self.cache.close_handle(cache_handle_id);
+                    return (encode_errno(unique, Errno::Io), ReplyRollback::None);
+                }
+
+                let (use_passthrough, backing_id, orphan_kernel_id) =
+                    if let Some(kernel_id) = opened_kernel_id {
+                        if !guard.fuse.has_cached_opens(ino) && guard.fuse.backing(ino).is_none() {
+                            let id_u64 = u64::from(kernel_id);
+                            guard.fuse.register_backing(ino, cache_handle_id, id_u64);
+                            (true, Some(id_u64), None)
+                        } else {
+                            (false, None, Some(kernel_id))
                         }
                     } else {
-                        (false, None)
+                        (false, None, None)
                     };
 
                 guard.open_fds.insert(cache_handle_id, Arc::new(fd));
@@ -1456,6 +1874,10 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                     descriptor: cache_handle_id,
                     passthrough: use_passthrough,
                 });
+                drop(guard);
+                if let Some(id_u32) = orphan_kernel_id {
+                    let _ = backing_close(fuse_fd, id_u32);
+                }
                 (
                     Reply::Opened {
                         handle,
@@ -1466,6 +1888,7 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                 )
             }
         };
+        drop(_ino_guard);
         if let Some((redundant_id, redundant_fd)) = redundant_open {
             drop(redundant_fd);
             let _ = self.cache.close_handle(redundant_id);
@@ -1528,17 +1951,18 @@ impl<C: CacheClient + 'static> FuseServer<C> {
             .unwrap_or_else(|| encode_errno(unique, Errno::Io))
     }
 
-    /// Releases a file handle under `self.live`, performing
-    /// `FUSE_DEV_IOC_BACKING_CLOSE` while the lock is held on `1 -> 0` so a
-    /// concurrent `FUSE_OPEN` on the same inode serializes behind it and never
-    /// hits kernel `-EBUSY`.
+    /// Releases a file handle under `self.live` and returns any passthrough
+    /// backing id + cache handle to finalize **after** dropping `self.live`.
+    ///
+    /// Callers MUST hold `self.backing_locks.lock_inode(ino)` across both this
+    /// helper and the subsequent `backing_close` ioctl so concurrent `FUSE_OPEN`
+    /// on the same inode serializes cleanly without stalling `self.live`.
     fn release_handle_locked(
         &self,
-        fuse_fd: BorrowedFd<'_>,
         guard: &mut LiveState,
         ino: u64,
         handle: u64,
-    ) -> Option<(u64, Option<Arc<OwnedFd>>)> {
+    ) -> Option<HandleReleaseCleanup> {
         match guard.fuse.handle(handle) {
             Some(Handle::File {
                 ino: owner,
@@ -1548,24 +1972,23 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                 guard.fuse.close(handle);
                 if passthrough {
                     if let Some(backing) = guard.fuse.release_backing(ino) {
-                        if let Ok(id_u32) = u32::try_from(backing.backing_id)
-                            && let Err(err) = backing_close(fuse_fd, id_u32)
-                        {
-                            tracing::warn!(
-                                error = %err,
-                                backing_id = id_u32,
-                                "FUSE_DEV_IOC_BACKING_CLOSE failed"
-                            );
-                        }
                         let fd = guard.open_fds.remove(&descriptor);
-                        Some((descriptor, fd))
+                        Some(HandleReleaseCleanup {
+                            backing_id_to_close: u32::try_from(backing.backing_id).ok(),
+                            cache_handle_id: descriptor,
+                            fd,
+                        })
                     } else {
                         // Backing still referenced by another open passthrough handle.
                         None
                     }
                 } else {
                     let fd = guard.open_fds.remove(&descriptor);
-                    Some((descriptor, fd))
+                    Some(HandleReleaseCleanup {
+                        backing_id_to_close: None,
+                        cache_handle_id: descriptor,
+                        fd,
+                    })
                 }
             }
             Some(Handle::EmptyFile { ino: owner }) if owner == ino => {
@@ -1576,9 +1999,9 @@ impl<C: CacheClient + 'static> FuseServer<C> {
         }
     }
 
-    /// Handles `FUSE_RELEASE`, serializing `FUSE_DEV_IOC_BACKING_CLOSE` under
-    /// the state lock (eliminating `-EBUSY` races with concurrent `OPEN`) and
-    /// releasing the lock before calling `CloseHandle` RPC.
+    /// Handles `FUSE_RELEASE`, executing both `FUSE_DEV_IOC_BACKING_CLOSE` and
+    /// `CloseHandle` RPC outside `self.live` while serializing per-inode
+    /// passthrough transitions via `self.backing_locks`.
     fn handle_release(
         &self,
         fuse_fd: BorrowedFd<'_>,
@@ -1586,6 +2009,9 @@ impl<C: CacheClient + 'static> FuseServer<C> {
         ino: u64,
         handle: u64,
     ) -> Vec<u8> {
+        let Some(_ino_guard) = self.backing_locks.lock_inode(ino) else {
+            return encode_errno(unique, Errno::Io);
+        };
         let cleanup = {
             let mut guard = match self.live.lock() {
                 Ok(g) => g,
@@ -1598,37 +2024,54 @@ impl<C: CacheClient + 'static> FuseServer<C> {
                 Some(Handle::File { ino: owner, .. } | Handle::EmptyFile { ino: owner })
                     if owner == ino =>
                 {
-                    self.release_handle_locked(fuse_fd, &mut guard, ino, handle)
+                    self.release_handle_locked(&mut guard, ino, handle)
                 }
                 _ => return encode_errno(unique, Errno::BadHandle),
             }
         };
 
-        // Mutex is NOT held during `CloseHandle` RPC.
-        if let Some((cache_handle_id, fd)) = cleanup {
-            drop(fd);
-            if let Err(err) = self.cache.close_handle(cache_handle_id) {
-                tracing::warn!(error = %err, cache_handle_id, "CloseHandle RPC failed");
+        // `self.live` is NOT held during `FUSE_DEV_IOC_BACKING_CLOSE` or `CloseHandle`.
+        if let Some(cleanup) = cleanup {
+            if let Some(id_u32) = cleanup.backing_id_to_close
+                && let Err(err) = backing_close(fuse_fd, id_u32)
+            {
+                tracing::warn!(
+                    error = %err,
+                    backing_id = id_u32,
+                    "FUSE_DEV_IOC_BACKING_CLOSE failed"
+                );
+            }
+            drop(_ino_guard);
+            drop(cleanup.fd);
+            if let Err(err) = self.cache.close_handle(cleanup.cache_handle_id) {
+                tracing::warn!(
+                    error = %err,
+                    cache_handle_id = cleanup.cache_handle_id,
+                    "CloseHandle RPC failed"
+                );
             }
         }
 
         encode_reply(unique, &Reply::Ok, false).unwrap_or_else(|| encode_errno(unique, Errno::Io))
     }
 
-    /// Drains all remaining open handles and passthrough backings, releasing
-    /// every unique `terrane-cached` descriptor idempotently.
+    /// Drains all remaining open handles and passthrough backings, executing
+    /// `FUSE_DEV_IOC_BACKING_CLOSE` and `CloseHandle` RPCs outside `self.live`.
     fn drain_open_handles(&self, fuse_fd: BorrowedFd<'_>) -> bool {
-        let Ok(mut guard) = self.live.lock() else {
-            return false;
+        let (drained, fds) = {
+            let Ok(mut guard) = self.live.lock() else {
+                return false;
+            };
+            let drained = guard.fuse.destroy();
+            let fds = std::mem::take(&mut guard.open_fds);
+            (drained, fds)
         };
-        let drained = guard.fuse.destroy();
+
         for (_, backing) in drained.backings {
             if let Ok(id_u32) = u32::try_from(backing.backing_id) {
                 let _ = backing_close(fuse_fd, id_u32);
             }
         }
-        let fds = std::mem::take(&mut guard.open_fds);
-        drop(guard);
         drop(fds);
 
         let mut closed_descriptors = BTreeSet::new();
@@ -1697,6 +2140,7 @@ mod tests {
         opened_calls: Mutex<Vec<(u64, Digest)>>,
         closed_handles: Mutex<Vec<u64>>,
         released_leases: Mutex<Vec<u64>>,
+        renewed_leases: Mutex<Vec<(u64, u64)>>,
     }
 
     impl CacheClient for MockCache {
@@ -1731,6 +2175,16 @@ mod tests {
                 g.push(lease_id);
             }
             Ok(())
+        }
+
+        fn renew_lease(&self, lease_id: u64, ttl_secs: u64) -> Result<LeaseRenewal, FuseError> {
+            if let Ok(mut g) = self.renewed_leases.lock() {
+                g.push((lease_id, ttl_secs));
+            }
+            Ok(LeaseRenewal {
+                key_count: 1,
+                expiry: ttl_secs,
+            })
         }
     }
 
@@ -1776,6 +2230,7 @@ mod tests {
             opened_calls: Mutex::new(Vec::new()),
             closed_handles: Mutex::new(Vec::new()),
             released_leases: Mutex::new(Vec::new()),
+            renewed_leases: Mutex::new(Vec::new()),
         });
         let lease = Arc::new(LeaseGuard::owned(Arc::clone(&cache), 77));
         let server = FuseServer::with_lease(
@@ -1885,6 +2340,7 @@ mod tests {
             opened_calls: Mutex::new(Vec::new()),
             closed_handles: Mutex::new(Vec::new()),
             released_leases: Mutex::new(Vec::new()),
+            renewed_leases: Mutex::new(Vec::new()),
         });
 
         let borrowed = Arc::new(LeaseGuard::borrowed(Arc::clone(&cache), 99));
@@ -1941,6 +2397,7 @@ mod tests {
             opened_calls: Mutex::new(Vec::new()),
             closed_handles: Mutex::new(Vec::new()),
             released_leases: Mutex::new(Vec::new()),
+            renewed_leases: Mutex::new(Vec::new()),
         };
         let server = Arc::new(FuseServer::new(
             loaded,
@@ -1983,6 +2440,178 @@ mod tests {
         assert_eq!(loaded.view().len(), 1);
         assert_eq!(stamp.len, bytes.len() as u64);
         assert_ne!(stamp.ino, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unix_cache_client_times_out_against_stalled_server() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let sock_path = tmp.path().join("stalled.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path)?;
+
+        let server_thread = thread::spawn(move || {
+            let Ok((_stream, _)) = listener.accept() else {
+                return;
+            };
+            // Hold the connection open silently without replying.
+            thread::sleep(Duration::from_millis(400));
+        });
+
+        let client = UnixCacheClient::with_timeouts(
+            sock_path,
+            Some(Duration::from_millis(80)),
+            Some(Duration::from_millis(80)),
+        );
+        let err = client.acquire_lease(&[Digest::new([1; 32])], 60);
+        assert!(
+            matches!(
+                err,
+                Err(FuseError::Ipc(IpcError::Io(ref io_err)))
+                    if matches!(
+                        io_err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    )
+            ),
+            "stalled server must trigger socket timeout, got {err:?}"
+        );
+        let _ = server_thread.join();
+        Ok(())
+    }
+
+    #[test]
+    fn partitioned_lease_guard_routes_keys_and_releases_all_leases()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let sealed_path = tmp.path().join("part.sealed");
+        fs::write(&sealed_path, b"ab")?;
+        let dummy_dev = File::open(&sealed_path)?;
+
+        let id_a = file_id(b"a-content");
+        let id_b = file_id(b"b-content");
+        let tree = Node::Dir(vec![
+            (
+                b"a".to_vec(),
+                Node::File {
+                    executable: false,
+                    size: 2,
+                    content: ContentRef::Inline(Digest::new([0x10; 32])),
+                },
+            ),
+            (
+                b"b".to_vec(),
+                Node::File {
+                    executable: false,
+                    size: 2,
+                    content: ContentRef::Inline(Digest::new([0x20; 32])),
+                },
+            ),
+        ]);
+        let idx = IndexBuilder::compile(&tree, |cref| match cref {
+            ContentRef::Inline(d) if *d == Digest::new([0x10; 32]) => id_a,
+            _ => id_b,
+        })?;
+        let loaded = LoadedIndex::from_bytes(idx)?;
+
+        let cache = Arc::new(MockCache {
+            file_path: sealed_path,
+            next_handle: AtomicUsize::new(0),
+            opened_calls: Mutex::new(Vec::new()),
+            closed_handles: Mutex::new(Vec::new()),
+            released_leases: Mutex::new(Vec::new()),
+            renewed_leases: Mutex::new(Vec::new()),
+        });
+
+        let mut key_leases = BTreeMap::new();
+        key_leases.insert(id_a, 11);
+        key_leases.insert(id_b, 22);
+        let lease = Arc::new(LeaseGuard::owned_partitioned(
+            Arc::clone(&cache),
+            PartitionedLeases {
+                lease_ids: vec![11, 22],
+                key_leases,
+            },
+        ));
+        assert_eq!(lease.lease_for_key(&id_a), 11);
+        assert_eq!(lease.lease_for_key(&id_b), 22);
+
+        let server = FuseServer::with_lease(
+            loaded,
+            ServerConfig {
+                mode: ReaderMode::Pinned,
+                lease_id: 11,
+                owns_lease: true,
+                passthrough: false,
+                workers: 1,
+                uid: 0,
+                gid: 0,
+                for_writable_lower: false,
+            },
+            Arc::clone(&cache),
+            lease,
+        )?;
+
+        for (unique_base, name) in [(10u64, b"a\0".as_slice()), (20u64, b"b\0".as_slice())] {
+            let lookup = make_in_frame(1, unique_base, 1, name);
+            let Some(reply) = server.handle_raw_frame(dummy_dev.as_fd(), &lookup) else {
+                panic!("missing lookup reply");
+            };
+            let ino = u64::from_le_bytes(reply[16..24].try_into()?);
+            let open = make_in_frame(14, unique_base + 1, ino, &[0u8; 8]);
+            let _ = server.handle_raw_frame(dummy_dev.as_fd(), &open);
+        }
+        drop(server);
+
+        let opened = cache
+            .opened_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(opened, vec![(11, id_a), (22, id_b)]);
+
+        let released = cache
+            .released_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert_eq!(released, vec![11, 22]);
+        Ok(())
+    }
+
+    #[test]
+    fn lease_renewer_renews_all_leases_and_stops_cleanly() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let sealed_path = tmp.path().join("renew.sealed");
+        fs::write(&sealed_path, b"x")?;
+
+        let cache = Arc::new(MockCache {
+            file_path: sealed_path,
+            next_handle: AtomicUsize::new(0),
+            opened_calls: Mutex::new(Vec::new()),
+            closed_handles: Mutex::new(Vec::new()),
+            released_leases: Mutex::new(Vec::new()),
+            renewed_leases: Mutex::new(Vec::new()),
+        });
+
+        let mut renewer = LeaseRenewer::start_with_interval(
+            Arc::clone(&cache),
+            vec![41, 42],
+            300,
+            Duration::from_millis(20),
+        )?;
+        thread::sleep(Duration::from_millis(90));
+        renewer.stop();
+
+        let renewals = cache
+            .renewed_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        assert!(
+            renewals.contains(&(41, 300)) && renewals.contains(&(42, 300)),
+            "expected both leases renewed, got {renewals:?}"
+        );
         Ok(())
     }
 }

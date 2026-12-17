@@ -7,9 +7,10 @@
 //!   (`file_setattr`, `quotactl`, `quotactl_fd`, `io_uring_*`, and `ioctl`
 //!   commands `FS_IOC_FSSETXATTR`, `FS_IOC_SETFLAGS`, `FS_IOC32_SETFLAGS`)
 //!   while permitting fs-verity ioctls.
-//! - [`terrane_seal_profile`], [`terrane_cached_profile`], and
-//!   [`terrane_compact_profile`] provide default-deny (`EPERM`) allowlists
-//!   tailored to `terrane-seal`, `terrane-cached`, and `terrane-compact`.
+//! - [`terrane_seal_profile`], [`terrane_cached_profile`],
+//!   [`terrane_compact_profile`], and [`terrane_fuse_profile`] provide
+//!   default-deny (`EPERM`) allowlists tailored to `terrane-seal`,
+//!   `terrane-cached`, `terrane-compact`, and `terrane-fuse`.
 //! - [`net_proxy_profile`] provides a hardened default-deny (`EPERM`) allowlist
 //!   for `aos-net-proxy` with argument-filtered `clone`, `socket`, `prctl`, and
 //!   `ioctl`, plus `ENOSYS` on `clone3` for glibc `pthread_create` fallback.
@@ -22,6 +23,10 @@ use crate::bpf::{
 
 // Unified Linux syscall numbers (>= 424) identical across x86_64 and aarch64
 // that may not yet be exposed by older `libc` crate releases.
+const SYS_MOVE_MOUNT: u32 = 429;
+const SYS_FSOPEN: u32 = 430;
+const SYS_FSCONFIG: u32 = 431;
+const SYS_FSMOUNT: u32 = 432;
 const SYS_CLONE3: u32 = 435;
 const SYS_CLOSE_RANGE: u32 = 436;
 const SYS_OPENAT2: u32 = 437;
@@ -29,6 +34,12 @@ const SYS_FACCESSAT2: u32 = 439;
 const SYS_EPOLL_PWAIT2: u32 = 441;
 const SYS_FUTEX_WAITV: u32 = 449;
 const SYS_FCHMODAT2: u32 = 452;
+
+/// Linux `<linux/fuse.h>` `FUSE_DEV_IOC_BACKING_OPEN` ioctl request code.
+pub const FUSE_DEV_IOC_BACKING_OPEN: u32 = 0x4010_E501;
+
+/// Linux `<linux/fuse.h>` `FUSE_DEV_IOC_BACKING_CLOSE` ioctl request code.
+pub const FUSE_DEV_IOC_BACKING_CLOSE: u32 = 0x4004_E502;
 
 // Linux `<linux/sched.h>` `clone(2)` flag constants (architecture-independent
 // across `x86_64` and `aarch64`). Defined explicitly so newer flags like
@@ -229,6 +240,64 @@ pub fn terrane_compact_profile() -> SeccompAllowlist {
             libc::SYS_socketpair as u32,
         ])
         .allow_ioctl_commands([libc::FIONBIO as u32, libc::FIOCLEX as u32])
+}
+
+/// Builds the default-deny (`EPERM`) seccomp allowlist for `terrane-fuse`.
+///
+/// Installed **after** the initial FUSE mount is established (and, in `pinned`
+/// mode, after capabilities such as `CAP_SYS_ADMIN` are dropped). Enforces
+/// networkless privilege isolation by restricting `socket(2)` strictly to
+/// `AF_UNIX` (for `terrane-cached` IPC and `sd_notify`), denies `bind`,
+/// `listen`, `accept`, `accept4`, `execve`, `fork`, `unshare`, and `setns`,
+/// allows only the FUSE passthrough, verity-check, and non-blocking `ioctl`
+/// commands (`FUSE_DEV_IOC_BACKING_OPEN`, `FUSE_DEV_IOC_BACKING_CLOSE`,
+/// `FS_IOC_GETFLAGS`, `FIONBIO`, `FIOCLEX`), and permits `umount2` for clean
+/// teardown.
+///
+/// When `allow_mount` is `true` (`following` mode), also permits the Linux
+/// mount API syscalls (`fsopen`, `fsconfig`, `fsmount`, `move_mount`, `mount`)
+/// required for atomic `MOVE_MOUNT_BENEATH` generation swaps.
+#[must_use]
+pub fn terrane_fuse_profile(allow_mount: bool) -> SeccompAllowlist {
+    let allowlist = hardened_runtime_allowlist()
+        .allow_syscall_arg_values(
+            libc::SYS_socket as u32,
+            SyscallArg::Arg0,
+            [libc::AF_UNIX as u32],
+        )
+        .allow_syscalls([
+            libc::SYS_connect as u32,
+            libc::SYS_sendto as u32,
+            libc::SYS_recvfrom as u32,
+            libc::SYS_sendmsg as u32,
+            libc::SYS_recvmsg as u32,
+            libc::SYS_getsockname as u32,
+            libc::SYS_getpeername as u32,
+            libc::SYS_getsockopt as u32,
+            libc::SYS_setsockopt as u32,
+            libc::SYS_shutdown as u32,
+            libc::SYS_socketpair as u32,
+            libc::SYS_umount2 as u32,
+        ])
+        .allow_ioctl_commands([
+            FUSE_DEV_IOC_BACKING_OPEN,
+            FUSE_DEV_IOC_BACKING_CLOSE,
+            FS_IOC_GETFLAGS,
+            libc::FIONBIO as u32,
+            libc::FIOCLEX as u32,
+        ]);
+
+    if allow_mount {
+        allowlist.allow_syscalls([
+            SYS_FSOPEN,
+            SYS_FSCONFIG,
+            SYS_FSMOUNT,
+            SYS_MOVE_MOUNT,
+            libc::SYS_mount as u32,
+        ])
+    } else {
+        allowlist
+    }
 }
 
 /// Builds the hardened default-deny (`EPERM`) seccomp allowlist for
@@ -1527,5 +1596,155 @@ mod tests {
             .compile()
             .unwrap_or_else(|err| panic!("compile net_proxy_profile: {err}"));
         run_in_forked_child(&program, verify_live_net_proxy_profile);
+    }
+
+    #[test]
+    fn terrane_fuse_profile_enforces_networkless_and_mount_mode_boundaries() {
+        let arch = current_audit_arch();
+        let eperm = seccomp_ret_errno(libc::EPERM as u16);
+
+        let pinned = terrane_fuse_profile(false)
+            .compile()
+            .unwrap_or_else(|err| panic!("compile pinned fuse profile: {err}"));
+        let following = terrane_fuse_profile(true)
+            .compile()
+            .unwrap_or_else(|err| panic!("compile following fuse profile: {err}"));
+
+        assert!(pinned.len() <= BPF_MAXINSNS);
+        assert!(following.len() <= BPF_MAXINSNS);
+
+        for (name, program) in [("fuse-pinned", &pinned), ("fuse-following", &following)] {
+            assert_all_quota_escapes_denied(program);
+            assert_hardened_clone_and_prctl(name, program);
+
+            // AF_UNIX is allowed; AF_INET/AF_INET6/AF_NETLINK are denied.
+            assert_eq!(
+                evaluate_bpf(
+                    program,
+                    arch,
+                    libc::SYS_socket as u32,
+                    [libc::AF_UNIX as u64, 0, 0, 0, 0, 0],
+                ),
+                SECCOMP_RET_ALLOW
+            );
+            for denied_domain in [libc::AF_INET, libc::AF_INET6, libc::AF_NETLINK] {
+                assert_eq!(
+                    evaluate_bpf(
+                        program,
+                        arch,
+                        libc::SYS_socket as u32,
+                        [denied_domain as u64, 0, 0, 0, 0, 0],
+                    ),
+                    eperm,
+                    "{name} must deny socket domain {denied_domain}"
+                );
+            }
+
+            // Passthrough ioctls and FS_IOC_GETFLAGS are allowed; verity-enable is denied.
+            for allowed_cmd in [
+                FUSE_DEV_IOC_BACKING_OPEN,
+                FUSE_DEV_IOC_BACKING_CLOSE,
+                FS_IOC_GETFLAGS,
+                libc::FIONBIO as u32,
+                libc::FIOCLEX as u32,
+            ] {
+                assert_eq!(
+                    evaluate_bpf(
+                        program,
+                        arch,
+                        libc::SYS_ioctl as u32,
+                        [0, u64::from(allowed_cmd), 0, 0, 0, 0],
+                    ),
+                    SECCOMP_RET_ALLOW
+                );
+            }
+            assert_eq!(
+                evaluate_bpf(
+                    program,
+                    arch,
+                    libc::SYS_ioctl as u32,
+                    [0, u64::from(FS_IOC_ENABLE_VERITY), 0, 0, 0, 0],
+                ),
+                eperm
+            );
+            assert_eq!(
+                evaluate_bpf(program, arch, libc::SYS_umount2 as u32, [0; 6]),
+                SECCOMP_RET_ALLOW
+            );
+            for denied_nr in [
+                libc::SYS_bind as u32,
+                libc::SYS_listen as u32,
+                libc::SYS_accept4 as u32,
+                libc::SYS_execve as u32,
+                libc::SYS_unshare as u32,
+                libc::SYS_setns as u32,
+            ] {
+                assert_eq!(
+                    evaluate_bpf(program, arch, denied_nr, [0; 6]),
+                    eperm,
+                    "{name} must deny syscall {denied_nr}"
+                );
+            }
+        }
+
+        // Mount API syscalls are denied in pinned mode and allowed in following mode.
+        for mount_nr in [
+            SYS_FSOPEN,
+            SYS_FSCONFIG,
+            SYS_FSMOUNT,
+            SYS_MOVE_MOUNT,
+            libc::SYS_mount as u32,
+        ] {
+            assert_eq!(
+                evaluate_bpf(&pinned, arch, mount_nr, [0; 6]),
+                eperm,
+                "pinned fuse profile must deny mount syscall {mount_nr}"
+            );
+            assert_eq!(
+                evaluate_bpf(&following, arch, mount_nr, [0; 6]),
+                SECCOMP_RET_ALLOW,
+                "following fuse profile must allow mount syscall {mount_nr}"
+            );
+        }
+    }
+
+    fn verify_live_fuse_pinned_profile(program: &SeccompProgram) -> i32 {
+        let rc = verify_live_quota_denials(program);
+        if rc != 0 {
+            return rc;
+        }
+
+        // AF_UNIX is allowed.
+        let unix_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+        if unix_fd < 0 {
+            return 7;
+        }
+        unsafe { libc::close(unix_fd) };
+
+        // AF_INET is denied with EPERM.
+        let inet_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        if inet_fd != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+            if inet_fd >= 0 {
+                unsafe { libc::close(inet_fd) };
+            }
+            return 8;
+        }
+
+        // `fsopen` is denied with EPERM in pinned mode.
+        let fs_rc =
+            unsafe { libc::syscall(libc::c_long::from(SYS_FSOPEN), c"fuse".as_ptr(), 0u32) };
+        if fs_rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+            return 9;
+        }
+
+        0
+    }
+
+    #[test]
+    fn live_kernel_enforces_terrane_fuse_pinned_profile_in_forked_child() {
+        let program = terrane_fuse_profile(false)
+            .compile()
+            .unwrap_or_else(|err| panic!("compile pinned fuse profile: {err}"));
+        run_in_forked_child(&program, verify_live_fuse_pinned_profile);
     }
 }

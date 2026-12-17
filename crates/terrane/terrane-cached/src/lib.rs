@@ -28,6 +28,7 @@
 pub mod chunk_store;
 pub mod daemon;
 pub mod error;
+pub mod evict;
 pub mod lease_store;
 pub mod sealer_client;
 pub mod server;
@@ -39,10 +40,11 @@ pub use daemon::{
     ManualHostClock, SealedInfo, TieredUpstreamFetcher, UpstreamFetcher,
 };
 pub use error::CacheDaemonError;
+pub use evict::{EvictionPlan, IndexedQueues};
 pub use sealer_client::SealerClient;
 pub use server::{
     MAX_CONCURRENT_CONNECTIONS, serve_connection, serve_connection_for_uids, serve_listener,
-    serve_listener_for_uids,
+    serve_listener_for_uids, serve_listener_for_uids_until,
 };
 pub use setup::{
     CacheDirOwnership, DomainCacheSetupConfig, prepare_cache_directory_layout,

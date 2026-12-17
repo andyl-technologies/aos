@@ -11,7 +11,9 @@ aos-linux-fsverity.workspace = true
 aos-linux-seccomp.workspace = true
 blake3.workspace = true
 clap.workspace = true
-rustix = { workspace = true, features = ["fs", "net", "process", "time"] }
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "pipe", "process", "time"] }
+terrane-config.workspace = true
 terrane-core.workspace = true
 terrane-host-ipc.workspace = true
 terrane-host-model.workspace = true

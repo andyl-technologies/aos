@@ -295,7 +295,13 @@ def process_features(unit, value):
         else:
             if entry.get("directory_mode") is not None:
                 raise ValueError("directory mode requires service-identity ownership")
-            unit.add("ReadOnlyPaths" if entry["access"] == "read-only" else "ReadWritePaths", quote(path))
+            directives = {
+                "read-only": "ReadOnlyPaths",
+                "read-write": "ReadWritePaths",
+                "inaccessible": "InaccessiblePaths",
+            }
+            prefix = "-" if entry.get("optional", False) else ""
+            unit.add(directives[entry["access"]], prefix + quote(path))
     if logging:
         directory_modes.setdefault("LogsDirectory", logging["directory_mode"])
     for key, directory_mode in directory_modes.items():

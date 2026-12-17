@@ -20,33 +20,36 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::{self, Write as _};
 use std::fs;
 use std::io;
+use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use aos_linux_seccomp::terrane_cached_profile;
 use async_trait::async_trait;
 use bytes::Bytes;
 use clap::Parser;
+use lru::LruCache;
 use rustix::fs::{CWD, Mode, OFlags, openat};
 use terrane_cached::{
     BoottimeClock, CacheDaemonError, CacheDirOwnership, DomainCacheSetupConfig, HostCacheConfig,
     HostCacheDaemon, HostClock, SealerClient, TieredUpstreamFetcher, UpstreamFetcher,
-    serve_listener_for_uids, setup_domain_cache_root,
+    serve_listener_for_uids_until, setup_domain_cache_root,
 };
 use terrane_cbor::decode as cbor_decode;
+use terrane_config::daemon_rt::{init_tracing, sd_notify, shutdown_signal};
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::{hex_decode, object_id, parse_digest};
 use terrane_format::domain::Domain;
 use terrane_host_model::system::DEFAULT_BLOCK_SIZE;
 use terrane_store::ed25519_dalek::SigningKey;
+use terrane_store::gcs::{GcsJsonConfig, GcsJsonStore};
+use terrane_store::s3::S3Credentials;
 use terrane_store::terrane_authz::{Token, decode_token_within_limits};
 use terrane_store::terrane_pack::verify::decode_and_verify_body;
 use terrane_store::terrane_pack::{
@@ -55,114 +58,26 @@ use terrane_store::terrane_pack::{
 use terrane_store::terrane_wire::ByteRange;
 use terrane_store::url::{Host, Url};
 use terrane_store::{
-    Clock, FsStore, HttpGatewayClient, OpenMode, OsNonceSource, S3Config, S3Store, SystemClock,
-    TypedStore, parse_gs_url,
+    FsStore, HttpGatewayClient, OpenMode, OsNonceSource, S3Config, S3Store, TypedStore,
+    parse_gs_url,
 };
 use terrane_tiers::{BlobTier, FsBlobTier, PackHomeStore, TierError, TieredReader};
 use tokio::net::UnixListener;
-use tokio::sync::RwLock;
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id, Record};
-use tracing::{Event, Metadata, Subscriber};
-
-/// Minimal zero-dependency structured stderr [`tracing::Subscriber`].
-struct StderrSubscriber {
-    next_span_id: AtomicU64,
-    clock: SystemClock,
-}
-
-impl StderrSubscriber {
-    fn install() {
-        let subscriber = Self {
-            next_span_id: AtomicU64::new(1),
-            clock: SystemClock::new(),
-        };
-        let _ = tracing::subscriber::set_global_default(subscriber);
-    }
-}
-
-struct FieldBuffer {
-    message: Option<String>,
-    fields: String,
-}
-
-impl FieldBuffer {
-    fn new() -> Self {
-        Self {
-            message: None,
-            fields: String::new(),
-        }
-    }
-}
-
-impl Visit for FieldBuffer {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if field.name() == "message" {
-            self.message = Some(format!("{value:?}"));
-        } else {
-            let _ = write!(self.fields, " {}={value:?}", field.name());
-        }
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message = Some(value.to_owned());
-        } else {
-            let _ = write!(self.fields, " {}={value:?}", field.name());
-        }
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        let _ = write!(self.fields, " {}={value}", field.name());
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        let _ = write!(self.fields, " {}={value}", field.name());
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        let _ = write!(self.fields, " {}={value}", field.name());
-    }
-}
-
-impl Subscriber for StderrSubscriber {
-    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _span: &Attributes<'_>) -> Id {
-        let id = self.next_span_id.fetch_add(1, Ordering::Relaxed).max(1);
-        Id::from_u64(id)
-    }
-
-    fn record(&self, _span: &Id, _values: &Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
-
-    fn event(&self, event: &Event<'_>) {
-        let meta = event.metadata();
-        let mut buf = FieldBuffer::new();
-        event.record(&mut buf);
-        let ts = self.clock.realtime_secs();
-        let msg = buf.message.as_deref().unwrap_or("");
-        eprintln!(
-            "ts={ts} level={} target={} msg={msg:?}{}",
-            meta.level(),
-            meta.target(),
-            buf.fields
-        );
-    }
-
-    fn enter(&self, _span: &Id) {}
-
-    fn exit(&self, _span: &Id) {}
-}
+use tokio::sync::{Mutex as TokioMutex, RwLock, watch};
 
 const READER_SOCKET_MODE: u32 = 0o660;
 
 /// Maximum compression/framing overhead above `max_decompressed(kind)` permitted
-/// for a pack index row before issuing a ranged `GET /packs/<id>` request.
-const MAX_FRAME_OVERHEAD: u64 = 4096;
+/// for a pack index row before issuing a ranged `GET /packs/<id>` request
+/// (matches `terrane-pack` zstd framing overhead).
+const MAX_FRAME_OVERHEAD: u64 = 65_536;
+
+/// Maximum number of `(Domain, Digest)` pack indexes cached in memory by
+/// [`GatewayUpstreamFetcher`].
+const MAX_GATEWAY_INDEX_CACHE_ENTRIES: usize = 1024;
+
+/// Minimum interval between opportunistic periodic pack-discovery refreshes.
+const PACK_DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -301,12 +216,17 @@ impl UpstreamFetcher for OfflineUpstream {
 /// fetched sibling indexes (`GET /v1/<domain>/packs/<id>.idx`), fetches exact
 /// object frames via ranged `GET /v1/<domain>/packs/<id>`, and verifies every
 /// decoded payload against `object_id(kind, bytes) == id`.
+/// Bounded LRU cache mapping `(domain, pack_id)` to a parsed sibling index.
+type PackIndexLru = LruCache<(Domain, Digest), Option<Arc<PackIndex>>>;
+
 struct GatewayUpstreamFetcher {
     client: HttpGatewayClient,
     domain: Domain,
     caches: Vec<Arc<dyn BlobTier>>,
-    pack_ids: Vec<Digest>,
-    index_cache: RwLock<BTreeMap<(Domain, Digest), Option<PackIndex>>>,
+    pack_ids: RwLock<Vec<Digest>>,
+    index_cache: TokioMutex<PackIndexLru>,
+    last_discovery_secs: TokioMutex<BTreeMap<Domain, u64>>,
+    clock: BoottimeClock,
     codec: HardenedZstdCodec,
 }
 
@@ -318,16 +238,37 @@ impl GatewayUpstreamFetcher {
         pack_ids: Vec<Digest>,
         preloaded_indexes: BTreeMap<Digest, PackIndex>,
     ) -> Self {
-        let mut cache = BTreeMap::new();
+        Self::with_index_cache_cap(
+            client,
+            domain,
+            caches,
+            pack_ids,
+            preloaded_indexes,
+            MAX_GATEWAY_INDEX_CACHE_ENTRIES,
+        )
+    }
+
+    fn with_index_cache_cap(
+        client: HttpGatewayClient,
+        domain: Domain,
+        caches: Vec<Arc<dyn BlobTier>>,
+        pack_ids: Vec<Digest>,
+        preloaded_indexes: BTreeMap<Digest, PackIndex>,
+        index_cache_cap: usize,
+    ) -> Self {
+        let cap = NonZeroUsize::new(index_cache_cap.max(1)).unwrap_or(NonZeroUsize::MIN);
+        let mut cache = LruCache::new(cap);
         for (pack_id, index) in preloaded_indexes {
-            cache.insert((domain.clone(), pack_id), Some(index));
+            cache.put((domain.clone(), pack_id), Some(Arc::new(index)));
         }
         Self {
             client,
             domain,
             caches,
-            pack_ids,
-            index_cache: RwLock::new(cache),
+            pack_ids: RwLock::new(pack_ids),
+            index_cache: TokioMutex::new(cache),
+            last_discovery_secs: TokioMutex::new(BTreeMap::new()),
+            clock: BoottimeClock,
             codec: HardenedZstdCodec::default(),
         }
     }
@@ -340,14 +281,60 @@ impl GatewayUpstreamFetcher {
         }
     }
 
+    /// Queries `GET /v1/<domain>/packs` on the upstream gateway and merges any
+    /// newly discovered pack digests into `self.pack_ids`.
+    async fn refresh_pack_discovery(&self, domain: &Domain, force: bool) -> bool {
+        let now_secs = self.clock.now_secs();
+        {
+            let last = self.last_discovery_secs.lock().await;
+            if !force
+                && let Some(&prev) = last.get(domain)
+                && now_secs.saturating_sub(prev) < PACK_DISCOVERY_REFRESH_INTERVAL.as_secs()
+            {
+                return false;
+            }
+        }
+
+        let discovered = match self.client.list_packs(domain).await {
+            Ok((packs, _store_now)) => packs,
+            Err(err) => {
+                tracing::debug!(error = %err, "dynamic gateway pack discovery failed");
+                return false;
+            }
+        };
+
+        {
+            let mut last = self.last_discovery_secs.lock().await;
+            last.insert(domain.clone(), self.clock.now_secs());
+        }
+
+        if discovered.is_empty() {
+            return false;
+        }
+
+        let mut ids = self.pack_ids.write().await;
+        let existing: BTreeSet<Digest> = ids.iter().copied().collect();
+        let mut added = false;
+        for pack_id in discovered {
+            if !existing.contains(&pack_id) {
+                ids.push(pack_id);
+                added = true;
+            }
+        }
+        added
+    }
+
     async fn get_or_fetch_index(
         &self,
         domain: &Domain,
         pack_id: Digest,
-    ) -> Result<Option<PackIndex>, CacheDaemonError> {
+    ) -> Result<Option<Arc<PackIndex>>, CacheDaemonError> {
         let cache_key = (domain.clone(), pack_id);
-        if let Some(existing) = self.index_cache.read().await.get(&cache_key).cloned() {
-            return Ok(existing);
+        {
+            let mut cache = self.index_cache.lock().await;
+            if let Some(existing) = cache.get(&cache_key) {
+                return Ok(existing.clone());
+            }
         }
 
         let fetched = self
@@ -356,7 +343,7 @@ impl GatewayUpstreamFetcher {
             .await
             .map_err(TierError::from)?;
         let Some((index, _store_now)) = fetched else {
-            self.index_cache.write().await.insert(cache_key, None);
+            self.index_cache.lock().await.put(cache_key, None);
             return Ok(None);
         };
         if index.pack != pack_id {
@@ -368,11 +355,92 @@ impl GatewayUpstreamFetcher {
             return Ok(None);
         }
 
+        let shared = Arc::new(index);
         self.index_cache
-            .write()
+            .lock()
             .await
-            .insert(cache_key, Some(index.clone()));
-        Ok(Some(index))
+            .put(cache_key, Some(Arc::clone(&shared)));
+        Ok(Some(shared))
+    }
+
+    async fn fetch_from_pack_list(
+        &self,
+        search_domain: &Domain,
+        pack_ids: &[Digest],
+        kind: Kind,
+        id: &Digest,
+        max_stored: u64,
+    ) -> Result<Option<Bytes>, CacheDaemonError> {
+        for &pack_id in pack_ids {
+            let Some(index) = self.get_or_fetch_index(search_domain, pack_id).await? else {
+                continue;
+            };
+            let Some(row) = index.lookup(kind, id) else {
+                continue;
+            };
+            if row.length > max_stored {
+                tracing::warn!(
+                    %pack_id,
+                    %id,
+                    row_length = row.length,
+                    max_stored,
+                    "pack index row length exceeds maximum permitted object size; skipping"
+                );
+                continue;
+            }
+            let Some(frame_len) = span(row.length) else {
+                continue;
+            };
+            let range = ByteRange {
+                offset: row.offset,
+                length: frame_len,
+            };
+            let Some((frame_bytes, _store_now)) = self
+                .client
+                .get_pack(search_domain, pack_id, Some(range))
+                .await
+                .map_err(TierError::from)?
+            else {
+                continue;
+            };
+            let Some(body) = extract_frame(&frame_bytes) else {
+                tracing::warn!(
+                    %pack_id,
+                    %id,
+                    "gateway returned malformed pack frame for ranged GET; skipping"
+                );
+                continue;
+            };
+            if body.kind != kind || body.id != *id {
+                tracing::warn!(
+                    %pack_id,
+                    %id,
+                    "gateway returned mismatched pack frame identity; skipping"
+                );
+                continue;
+            }
+            match decode_and_verify_body(&body, &self.codec) {
+                Ok(decoded) if object_id(kind, &decoded) == *id => {
+                    return Ok(Some(Bytes::from(decoded)));
+                }
+                Ok(_) => {
+                    tracing::warn!(
+                        %pack_id,
+                        %id,
+                        "gateway payload failed object_id verification; skipping"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %pack_id,
+                        %id,
+                        error = %err,
+                        "gateway pack frame failed decode/verify; skipping"
+                    );
+                }
+            }
+        }
+        Ok(None)
     }
 
     async fn fetch_from_gateway(
@@ -391,73 +459,36 @@ impl GatewayUpstreamFetcher {
                 continue;
             }
 
-            for &pack_id in &self.pack_ids {
-                let Some(index) = self.get_or_fetch_index(&search_domain, pack_id).await? else {
-                    continue;
-                };
-                let Some(row) = index.lookup(kind, id) else {
-                    continue;
-                };
-                if row.length > max_stored {
-                    tracing::warn!(
-                        %pack_id,
-                        %id,
-                        row_length = row.length,
-                        max_stored,
-                        "pack index row length exceeds maximum permitted object size; skipping"
-                    );
-                    continue;
-                }
-                let Some(frame_len) = span(row.length) else {
-                    continue;
-                };
-                let range = ByteRange {
-                    offset: row.offset,
-                    length: frame_len,
-                };
-                let Some((frame_bytes, _store_now)) = self
-                    .client
-                    .get_pack(&search_domain, pack_id, Some(range))
+            let known_packs: Vec<Digest> = self.pack_ids.read().await.clone();
+            if !known_packs.is_empty()
+                && let Some(bytes) = self
+                    .fetch_from_pack_list(&search_domain, &known_packs, kind, id, max_stored)
+                    .await?
+            {
+                return Ok(Some(bytes));
+            }
+
+            // Object exists according to `has`, but was not in currently known
+            // packs (or no static packs were configured): refresh pack list
+            // dynamically from `GET /v1/<domain>/packs` and retry newly discovered packs.
+            let known_set: BTreeSet<Digest> = known_packs.into_iter().collect();
+            if self
+                .refresh_pack_discovery(&search_domain, known_set.is_empty())
+                .await
+            {
+                let updated: Vec<Digest> = self
+                    .pack_ids
+                    .read()
                     .await
-                    .map_err(TierError::from)?
-                else {
-                    continue;
-                };
-                let Some(body) = extract_frame(&frame_bytes) else {
-                    tracing::warn!(
-                        %pack_id,
-                        %id,
-                        "gateway returned malformed pack frame for ranged GET; skipping"
-                    );
-                    continue;
-                };
-                if body.kind != kind || body.id != *id {
-                    tracing::warn!(
-                        %pack_id,
-                        %id,
-                        "gateway returned mismatched pack frame identity; skipping"
-                    );
-                    continue;
-                }
-                match decode_and_verify_body(&body, &self.codec) {
-                    Ok(decoded) if object_id(kind, &decoded) == *id => {
-                        return Ok(Some(Bytes::from(decoded)));
-                    }
-                    Ok(_) => {
-                        tracing::warn!(
-                            %pack_id,
-                            %id,
-                            "gateway payload failed object_id verification; skipping"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            %pack_id,
-                            %id,
-                            error = %err,
-                            "gateway pack frame failed decode/verify; skipping"
-                        );
-                    }
+                    .iter()
+                    .copied()
+                    .filter(|pid| !known_set.contains(pid))
+                    .collect();
+                if let Some(bytes) = self
+                    .fetch_from_pack_list(&search_domain, &updated, kind, id, max_stored)
+                    .await?
+                {
+                    return Ok(Some(bytes));
                 }
             }
         }
@@ -753,8 +784,10 @@ async fn build_upstream(cli: &Cli) -> Result<Arc<dyn UpstreamFetcher>, String> {
     };
 
     if let Some(fs_path) = store_url.strip_prefix("file://") {
-        let fs_store = FsStore::open(Path::new(fs_path))
-            .map_err(|err| format!("open FsStore at `{fs_path}`: {err}"))?;
+        // Open filesystem stores strictly read-only so systemd `ReadOnlyPaths`
+        // enforcement on the store directory never encounters write errors.
+        let fs_store = FsStore::open_read_only(Path::new(fs_path))
+            .map_err(|err| format!("open FsStore read-only at `{fs_path}`: {err}"))?;
         let typed = Arc::new(TypedStore::from_parts(fs_store, OpenMode::ReadOnly));
         let home = Arc::new(PackHomeStore::new(
             typed,
@@ -792,11 +825,43 @@ async fn build_upstream(cli: &Cli) -> Result<Arc<dyn UpstreamFetcher>, String> {
         let endpoint_url = cli
             .gcs_endpoint
             .clone()
+            .or_else(|| std::env::var("GCS_JSON_ENDPOINT").ok())
             .or_else(|| std::env::var("GCS_ENDPOINT_URL").ok())
             .filter(|val| !val.trim().is_empty());
-        let gcs_cfg =
-            S3Config::for_gcs(bucket, prefix, endpoint_url, None).map_err(|err| err.to_string())?;
-        let gcs_store = S3Store::from_config(gcs_cfg).await;
+
+        let hmac_creds = match (
+            non_empty_trimmed(std::env::var("GCS_ACCESS_KEY_ID").ok()),
+            non_empty_trimmed(std::env::var("GCS_SECRET_ACCESS_KEY").ok()),
+        ) {
+            (Some(access_key_id), Some(secret_access_key)) => Some(S3Credentials {
+                access_key_id,
+                secret_access_key,
+                session_token: non_empty_trimmed(std::env::var("GCS_SESSION_TOKEN").ok()),
+            }),
+            _ => None,
+        };
+
+        if let Some(creds) = hmac_creds {
+            let mut gcs_cfg = S3Config::for_gcs(bucket, prefix, endpoint_url, None)
+                .map_err(|err| err.to_string())?;
+            gcs_cfg.credentials = Some(creds);
+            let gcs_store = S3Store::from_config(gcs_cfg).await;
+            let typed = Arc::new(TypedStore::from_parts(gcs_store, OpenMode::ReadOnly));
+            let home = Arc::new(PackHomeStore::new(
+                typed,
+                domain,
+                Arc::new(OsNonceSource::new()),
+            ));
+            let reader = TieredReader::new(cache_tiers, home);
+            return Ok(Arc::new(TieredUpstreamFetcher::new(reader)));
+        }
+
+        let mut gcs_cfg = GcsJsonConfig::new(bucket, prefix);
+        if let Some(ep) = endpoint_url {
+            gcs_cfg = gcs_cfg.with_endpoint(ep);
+        }
+        let gcs_store = GcsJsonStore::with_default_auth(gcs_cfg)
+            .map_err(|err| format!("configure GCS JSON API store `{store_url}`: {err}"))?;
         let typed = Arc::new(TypedStore::from_parts(gcs_store, OpenMode::ReadOnly));
         let home = Arc::new(PackHomeStore::new(
             typed,
@@ -832,13 +897,6 @@ async fn build_upstream(cli: &Cli) -> Result<Arc<dyn UpstreamFetcher>, String> {
                 }
             }
             preloaded.extend(dir_indexes);
-        }
-
-        if pack_ids.is_empty() {
-            return Err(
-                "gateway --store URL requires at least one --pack-id or a non-empty --pack-index-dir"
-                    .to_owned(),
-            );
         }
 
         return Ok(Arc::new(GatewayUpstreamFetcher::new(
@@ -925,29 +983,6 @@ fn run_setup_root(cli: &Cli) -> Result<(), String> {
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sigterm) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            let _ = sigterm.recv().await;
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {}
-        () = terminate => {}
-    }
-}
-
 async fn execute(cli: Cli) -> Result<(), String> {
     if cli.setup_root {
         return run_setup_root(&cli);
@@ -1013,20 +1048,24 @@ async fn execute(cli: Cli) -> Result<(), String> {
         .install()
         .map_err(|err| format!("install terrane-cached seccomp profile: {err}"))?;
 
+    let _ = sd_notify("READY=1");
     tracing::info!(
         socket = %reader_socket.display(),
         "terrane-cached listening"
     );
 
-    let res = tokio::select! {
-        r = serve_listener_for_uids(listener, cli.reader_uids, daemon) => {
-            r.map_err(|err| format!("reader accept loop failed: {err}"))
-        }
-        () = shutdown_signal() => {
-            tracing::info!("terrane-cached received shutdown signal");
-            Ok(())
-        }
-    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!("terrane-cached received shutdown signal; draining active connections");
+        let _ = sd_notify("STOPPING=1");
+        let _ = shutdown_tx.send(true);
+    });
+
+    let res = serve_listener_for_uids_until(listener, cli.reader_uids, daemon, shutdown_rx)
+        .await
+        .map_err(|err| format!("reader accept loop failed: {err}"));
+    signal_task.abort();
 
     if let Err(err) = remove_stale_socket_if_socket(reader_socket) {
         tracing::warn!(
@@ -1040,7 +1079,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    StderrSubscriber::install();
+    init_tracing(tracing::Level::INFO);
     let cli = Cli::parse();
     match execute(cli).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -1642,7 +1681,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gateway_store_without_pack_ids_or_index_dir_fails_closed() {
+    async fn gateway_store_without_pack_ids_enables_dynamic_discovery() {
         let Ok(tmp) = TempDir::new() else {
             panic!("tempdir");
         };
@@ -1675,6 +1714,9 @@ mod tests {
             panic!("parse cli");
         };
         let res = build_upstream(&cli).await;
-        assert!(res.is_err());
+        assert!(
+            res.is_ok(),
+            "gateway store should allow dynamic pack discovery"
+        );
     }
 }

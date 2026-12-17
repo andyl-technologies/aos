@@ -14,8 +14,10 @@ async-trait.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 clap.workspace = true
+lru.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "time"] }
 terrane-cbor.workspace = true
+terrane-config.workspace = true
 terrane-core.workspace = true
 terrane-format.workspace = true
 terrane-host-ipc.workspace = true

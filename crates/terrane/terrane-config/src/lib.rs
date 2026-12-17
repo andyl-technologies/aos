@@ -40,8 +40,8 @@ pub mod values;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use daemon_rt::{
-    AdminServerHandle, TargetLogFilter, init_tracing, sd_notify, sd_notify_socket, shutdown_signal,
-    spawn_admin_server,
+    AdminServerHandle, SdNotifier, TargetLogFilter, init_tracing, sd_notify, sd_notify_socket,
+    shutdown_signal, spawn_admin_server,
 };
 pub use parse::{ConfigParseError, parse_config_json, parse_config_toml, unknown_config_key};
 pub use schema::{
