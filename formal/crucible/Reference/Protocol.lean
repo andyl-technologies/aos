@@ -1,14 +1,18 @@
 import Crucible.Core.Trace
+import Crucible.Workload.Guidance
+import Crucible.Workload.OracleV2
 import Reference.Json
 
 /-!
-# The `crucible.formal-oracle.v1` protocol (`serve` and `check-trace`)
+# The `crucible.formal-oracle.v2` protocol (`serve` and `check-trace`)
 
-Provides two live execution modes over `stdin`/`stdout`:
+Provides two live execution modes over `stdin`/`stdout`, with full backward
+compatibility for `crucible.formal-oracle.v1` clients:
 
 * `crucible-model serve [--framing ndjson|length-prefixed] MODEL`: stateful
   request/response oracle supporting `hello`, `reset`, `step`, `step_batch`,
-  and `query`.
+  `query`, and (`v2`) `checkpoint`, `restore`, `drop_checkpoint`, and
+  `score_choices`.
 * `crucible-model check-trace [--framing ndjson|length-prefixed] MODEL`:
   streams trace events (or `{"event", "expected_ok", "expected_reason?"}`
   records) from `stdin` and verifies every step against `MODEL`.
@@ -19,11 +23,16 @@ CLI `--framing` or in-band inside the `hello` handshake.
 -/
 
 open Lean
+open Crucible.Workload
+open Crucible.Workload.OracleV2
 
 namespace Reference.Protocol
 
-/-- Wire protocol identifier negotiated in `hello`. -/
-def protocolVersion : String := "crucible.formal-oracle.v1"
+/-- Default wire protocol identifier advertised in `hello` (`v2`). -/
+def protocolVersion : String := OracleV2.protocolVersionV2
+
+/-- Legacy wire protocol identifier negotiated down for `v1` clients. -/
+def protocolVersionV1 : String := OracleV2.protocolVersionV1
 
 /-- Known live `FormalTraceEvent` kinds carried on `TraceChannel.faultSignal`.
 Multiple concurrent oracles subscribe to `FAULT_SIGNAL` under
@@ -104,6 +113,14 @@ structure OracleSession where
   /-- Optional callback supplying top-level guidance fields for accepted
   `step_batch` responses. -/
   guidanceFields : Option (IO (List (String × Json))) := none
+  /-- Optional `v2` checkpoint capture callback returning `(stateDigestHex, stepCount)`. -/
+  checkpoint : Option (String → IO (Except String (String × Nat))) := none
+  /-- Optional `v2` checkpoint restore callback returning restored `stepCount`. -/
+  restore : Option (String → IO (Except String Nat)) := none
+  /-- Optional `v2` checkpoint release callback. -/
+  dropCheckpoint : Option (String → IO (Except String Unit)) := none
+  /-- Optional `v2` pure action-conditioned choice scorer. -/
+  scoreChoices : Option (List ChoiceCandidate → IO (Except String (List SuggestedChoice))) := none
 
 /-- Registration entry for one stateful model exposed over `serve`/`check-trace`. -/
 structure OracleModel where
@@ -221,11 +238,10 @@ private def handleRequest (model : OracleModel) (framing : Framing) (session : O
   match field String req "op" with
   | .error message => return (errorResponse message, framing)
   | .ok "hello" =>
-    let requestedProto := fieldOr String req "protocol" protocolVersion
-    if requestedProto != protocolVersion then
-      return (errorResponse s!"unsupported protocol '{requestedProto}', expected '{protocolVersion}'",
-        framing)
-    else
+    let requestedProto := fieldOpt String req "protocol"
+    match negotiateProtocol requestedProto with
+    | .error message => return (errorResponse message, framing)
+    | .ok negotiatedProto =>
       let requestedFraming :=
         match fieldOpt String req "framing" with
         | some name => some name
@@ -243,9 +259,18 @@ private def handleRequest (model : OracleModel) (framing : Framing) (session : O
         let oid := if model.oracleId.isEmpty then s!"crucible-model/{model.name}" else model.oracleId
         let odigest :=
           if model.oracleDigest.isEmpty then s!"crucible-model:v1:{model.name}" else model.oracleDigest
-        let resp := Json.mkObj
+        let supportsCheckpoints := session.checkpoint.isSome && session.restore.isSome
+        let supportsScoreChoices := session.scoreChoices.isSome
+        let ops : List String :=
+          match negotiatedProto with
+          | .v1 => ProtocolVersion.v1.advertisedOps
+          | .v2 =>
+            ["hello", "reset", "step", "step_batch", "query"] ++
+            (if supportsCheckpoints then ["checkpoint", "restore", "drop_checkpoint"] else []) ++
+            (if supportsScoreChoices then ["score_choices"] else [])
+        let baseFields : List (String × Json) :=
           [("ok", Json.bool true),
-           ("protocol", Json.str protocolVersion),
+           ("protocol", Json.str negotiatedProto.wireName),
            ("model", Json.str model.name),
            ("oracle_id", Json.str oid),
            ("oracle_digest", Json.str odigest),
@@ -254,8 +279,14 @@ private def handleRequest (model : OracleModel) (framing : Framing) (session : O
            ("required_channels", listJson channelReqJson model.requiredChannels),
            ("optional_channels", listJson channelReqJson model.optionalChannels),
            ("supports_guidance", Json.bool model.supportsGuidance),
-           ("ops", listJson Json.str ["hello", "reset", "step", "step_batch", "query"])]
-        return (resp, nextFraming)
+           ("ops", listJson Json.str ops)]
+        let v2Fields : List (String × Json) :=
+          match negotiatedProto with
+          | .v1 => []
+          | .v2 =>
+            [("supports_checkpoints", Json.bool supportsCheckpoints),
+             ("supports_score_choices", Json.bool supportsScoreChoices)]
+        return (Json.mkObj (baseFields ++ v2Fields), nextFraming)
   | .ok "reset" =>
     let cfg := (req.getObjVal? "config").toOption.getD req
     match ← session.reset cfg with
@@ -367,6 +398,74 @@ private def handleRequest (model : OracleModel) (framing : Framing) (session : O
              ("field", Json.str fieldName),
              ("value", val)]
           return (resp, framing)
+  | .ok "checkpoint" =>
+    match session.checkpoint with
+    | none =>
+      return (errorResponse s!"model '{model.name}' does not support checkpoints", framing)
+    | some fn =>
+      match field String req "checkpoint_id" with
+      | .error message => return (errorResponse message, framing)
+      | .ok cid =>
+        match ← fn cid with
+        | .error message => return (errorResponse message, framing)
+        | .ok (digest, count) =>
+          let resp := Json.mkObj
+            [("ok", Json.bool true),
+             ("checkpoint_id", Json.str cid),
+             ("state_digest", Json.str digest),
+             ("step_count", Json.num count)]
+          return (resp, framing)
+  | .ok "restore" =>
+    match session.restore with
+    | none =>
+      return (errorResponse s!"model '{model.name}' does not support checkpoints", framing)
+    | some fn =>
+      match field String req "checkpoint_id" with
+      | .error message => return (errorResponse message, framing)
+      | .ok cid =>
+        match ← fn cid with
+        | .error message => return (errorResponse message, framing)
+        | .ok count =>
+          let st ← session.stateJson
+          let resp := Json.mkObj
+            [("ok", Json.bool true),
+             ("checkpoint_id", Json.str cid),
+             ("step_count", Json.num count),
+             ("state", st)]
+          return (resp, framing)
+  | .ok "drop_checkpoint" =>
+    match session.dropCheckpoint with
+    | none =>
+      return (errorResponse s!"model '{model.name}' does not support checkpoints", framing)
+    | some fn =>
+      match field String req "checkpoint_id" with
+      | .error message => return (errorResponse message, framing)
+      | .ok cid =>
+        match ← fn cid with
+        | .error message => return (errorResponse message, framing)
+        | .ok () =>
+          let resp := Json.mkObj
+            [("ok", Json.bool true),
+             ("checkpoint_id", Json.str cid)]
+          return (resp, framing)
+  | .ok "score_choices" =>
+    match session.scoreChoices with
+    | none =>
+      return (errorResponse s!"model '{model.name}' does not support score_choices", framing)
+    | some fn =>
+      match field (List Json) req "choices" with
+      | .error message => return (errorResponse message, framing)
+      | .ok rawChoices =>
+        match rawChoices.mapM ChoiceCandidate.fromJson with
+        | .error message => return (errorResponse message, framing)
+        | .ok choices =>
+          match ← fn choices with
+          | .error message => return (errorResponse message, framing)
+          | .ok scored =>
+            let resp := Json.mkObj
+              [("ok", Json.bool true),
+               ("scores", listJson SuggestedChoice.toJson scored)]
+            return (resp, framing)
   | .ok other =>
     return (errorResponse s!"unknown oracle op '{other}'", framing)
 

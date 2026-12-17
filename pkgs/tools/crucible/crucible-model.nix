@@ -100,7 +100,7 @@ in
           component=formal-model
           component_license=Apache-2.0
           build_system=lake
-          oracle_protocol=crucible.formal-oracle.v1
+          oracle_protocol=crucible.formal-oracle.v2
           workload_sdk_dir=share/crucible/formal
           spatial_pacing_oracle=bin/spatial-pacing-oracle
           INFO

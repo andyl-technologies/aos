@@ -2,6 +2,7 @@ import Crucible.Workload.Env
 import Crucible.Workload.Guidance
 import Crucible.Workload.Main
 import Crucible.Workload.NetQueue
+import Crucible.Workload.OracleV2
 import Crucible.Workload.SpatialPacing
 import Crucible.Workload.Spec
 import Crucible.Workload.Storage

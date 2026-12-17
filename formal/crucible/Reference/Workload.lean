@@ -36,6 +36,7 @@ Provides:
 
 open Lean
 open Crucible.Workload
+open Crucible.Workload.OracleV2
 open Crucible.Workload.SpatialPacing
 open Crucible.Workload.Storage
 
@@ -289,15 +290,179 @@ def runGuidance (input : Json) : Except String Json := do
        ("replays", listJson id summaries)]
   | other => .error s!"unknown guidance vector mode '{other}'"
 
+/-! ## `"formal-oracle-v2"` vector command -/
+
+private def sessionVerdictJson : SessionStepVerdict → Json
+  | .accepted stepIdx snap? =>
+    Json.mkObj
+      ([("accepted", Json.bool true),
+        ("step_index", Json.num stepIdx)] ++
+       (match snap? with
+         | some snap => [("guidance", snap.toJson)]
+         | none => []))
+  | .rejected stepIdx v causal =>
+    Json.mkObj
+      [("accepted", Json.bool false),
+       ("step_index", Json.num stepIdx),
+       ("invariant", Json.str v.invariant),
+       ("reason", Json.str v.reason),
+       ("causal_event_seqs", listJson (fun (n : Nat) => Json.num n) causal)]
+
+/-- Dispatches one `"formal-oracle-v2"` vector case (`negotiate`,
+`prefix_loss_counterexample`, `checkpoint_restore_equiv`, `checkpoint_errors`,
+`score_choices_pure`, or `v2_obs_channels`). -/
+def runOracleV2 (input : Json) : Except String Json := do
+  let mode := fieldOr String input "mode" "checkpoint_restore_equiv"
+  match mode with
+  | "negotiate" =>
+    let requested := fieldOpt String input "protocol"
+    match negotiateProtocol requested with
+    | .ok proto =>
+      return Json.mkObj
+        [("mode", Json.str "negotiate"),
+         ("ok", Json.bool true),
+         ("protocol", Json.str proto.wireName),
+         ("ops", listJson Json.str proto.advertisedOps)]
+    | .error msg =>
+      return Json.mkObj
+        [("mode", Json.str "negotiate"),
+         ("ok", Json.bool false),
+         ("error", Json.str msg)]
+  | "prefix_loss_counterexample" =>
+    let initState ← SpatialPacing.initFromJson input
+    let pfx ← (items input "prefix").mapM WorldObs.fromJson
+    let delta ← (items input "delta").mapM WorldObs.fromJson
+    let fullSess0 := OracleSessionState.init initState
+    let (fullFinal, fullVerdicts) :=
+      fullSess0.stepBatch SpatialPacing.spec (some SpatialPacing.guidance) (pfx ++ delta)
+    let (suffixFinal, suffixVerdicts) :=
+      fullSess0.stepBatch SpatialPacing.spec (some SpatialPacing.guidance) delta
+    let fullRejected := fullVerdicts.any fun v => match v with | .rejected .. => true | _ => false
+    let suffixRejected := suffixVerdicts.any fun v => match v with | .rejected .. => true | _ => false
+    return Json.mkObj
+      [("mode", Json.str "prefix_loss_counterexample"),
+       ("full_rejected", Json.bool fullRejected),
+       ("suffix_only_rejected", Json.bool suffixRejected),
+       ("states_differ", Json.bool (fullFinal.active.state != suffixFinal.active.state)),
+       ("full_verdicts", listJson sessionVerdictJson fullVerdicts),
+       ("suffix_verdicts", listJson sessionVerdictJson suffixVerdicts)]
+  | "checkpoint_restore_equiv" =>
+    let initState ← SpatialPacing.initFromJson input
+    let pfx ← (items input "prefix").mapM WorldObs.fromJson
+    let branchA ← (items input "branch_a").mapM WorldObs.fromJson
+    let branchB ← (items input "branch_b").mapM WorldObs.fromJson
+    let cid := fieldOr String input "checkpoint_id" "anchor-0"
+    let sess0 := OracleSessionState.init initState
+    let (afterPfx, _) :=
+      sess0.stepBatch SpatialPacing.spec (some SpatialPacing.guidance) pfx
+    let sessCkpt ←
+      match afterPfx.checkpoint cid with
+      | .ok s => .ok s
+      | .error e => .error e.message
+    let ckptDigest := stateDigestHex (SpatialPacing.stateJson sessCkpt.active.state)
+    let (afterA, _) :=
+      sessCkpt.stepBatch SpatialPacing.spec (some SpatialPacing.guidance) branchA
+    let sessRestored ←
+      match afterA.restore cid with
+      | .ok s => .ok s
+      | .error e => .error e.message
+    let (afterB, verdictsB) :=
+      sessRestored.stepBatch SpatialPacing.spec (some SpatialPacing.guidance) branchB
+    let (coldFull, coldVerdicts) :=
+      sess0.stepBatch SpatialPacing.spec (some SpatialPacing.guidance) (pfx ++ branchB)
+    let coldBranchBVerdicts := coldVerdicts.drop pfx.length
+    return Json.mkObj
+      [("mode", Json.str "checkpoint_restore_equiv"),
+       ("checkpoint_id", Json.str cid),
+       ("checkpoint_digest", Json.str ckptDigest),
+       ("active_state_exact_match", Json.bool (afterB.active == coldFull.active)),
+       ("branch_b_verdicts_exact_match", Json.bool (verdictsB == coldBranchBVerdicts)),
+       ("restored_step_count", Json.num sessRestored.active.acceptedSteps),
+       ("final_state", SpatialPacing.stateJson afterB.active.state),
+       ("branch_b_verdicts", listJson sessionVerdictJson verdictsB)]
+  | "checkpoint_errors" =>
+    let maxCap := fieldOr Nat input "max_checkpoints" 1
+    let sess0 := OracleSessionState.init SpatialPacing.State.init .v2 maxCap
+    let emptyTag :=
+      match sess0.checkpoint "" with
+      | .error e => e.tag
+      | .ok _ => "unexpected_ok"
+    let sess1 ←
+      match sess0.checkpoint "cp-1" with
+      | .ok s => .ok s
+      | .error e => .error e.message
+    let dupTag :=
+      match sess1.checkpoint "cp-1" with
+      | .error e => e.tag
+      | .ok _ => "unexpected_ok"
+    let capTag :=
+      match sess1.checkpoint "cp-2" with
+      | .error e => e.tag
+      | .ok _ => "unexpected_ok"
+    let unknownRestoreTag :=
+      match sess1.restore "missing" with
+      | .error e => e.tag
+      | .ok _ => "unexpected_ok"
+    let unknownDropTag :=
+      match sess1.dropCheckpoint "missing" with
+      | .error e => e.tag
+      | .ok _ => "unexpected_ok"
+    let sessAfterDrop ←
+      match sess1.dropCheckpoint "cp-1" with
+      | .ok s => .ok s
+      | .error e => .error e.message
+    let restoreAfterDropTag :=
+      match sessAfterDrop.restore "cp-1" with
+      | .error e => e.tag
+      | .ok _ => "unexpected_ok"
+    return Json.mkObj
+      [("mode", Json.str "checkpoint_errors"),
+       ("empty_id", Json.str emptyTag),
+       ("duplicate_id", Json.str dupTag),
+       ("capacity_exceeded", Json.str capTag),
+       ("unknown_restore", Json.str unknownRestoreTag),
+       ("unknown_drop", Json.str unknownDropTag),
+       ("restore_after_drop", Json.str restoreAfterDropTag)]
+  | "score_choices_pure" =>
+    let initState ← SpatialPacing.initFromJson input
+    let pfx ← (items input "prefix").mapM WorldObs.fromJson
+    let choices ← (items input "choices").mapM ChoiceCandidate.fromJson
+    let (sessBefore, _) :=
+      (OracleSessionState.init initState).stepBatch
+        SpatialPacing.spec (some SpatialPacing.guidance) pfx
+    let digestBefore := stateDigestHex (SpatialPacing.stateJson sessBefore.active.state)
+    let (sessAfter, scores) := sessBefore.scoreChoices (some SpatialPacing.guidance) choices
+    let digestAfter := stateDigestHex (SpatialPacing.stateJson sessAfter.active.state)
+    return Json.mkObj
+      [("mode", Json.str "score_choices_pure"),
+       ("state_unchanged", Json.bool (sessAfter == sessBefore)),
+       ("digest_unchanged", Json.bool (digestAfter == digestBefore)),
+       ("scores", listJson SuggestedChoice.toJson scores)]
+  | "v2_obs_channels" =>
+    let obsList ← (items input "events").mapM WorldObs.fromJson
+    let encoded := obsList.map fun obs =>
+      Json.mkObj
+        [("kind", Json.str obs.kindName),
+         ("channel", Json.str obs.channel.name),
+         ("bit_index", Json.num obs.channel.bitIndex),
+         ("mask_bit", Json.num obs.channel.maskBit),
+         ("json", obs.toJson)]
+    return Json.mkObj
+      [("mode", Json.str "v2_obs_channels"),
+       ("count", Json.num obsList.length),
+       ("items", listJson id encoded)]
+  | other => .error s!"unknown formal-oracle-v2 vector mode '{other}'"
+
 /-- Vector commands exported by `Reference.Workload`. -/
 def commands : List Reference.Command :=
-  [("workload", run), ("guidance", runGuidance)]
+  [("workload", run), ("guidance", runGuidance), ("formal-oracle-v2", runOracleV2)]
 
 /-! ## Stateful `OracleModel` (`"spatial-pacing"`) for `crucible-model` -/
 
-private def querySpatialGuidance (st : SpatialPacing.State) (causal : List Nat)
-    (lastSnap? : Option GuidanceSnapshot) (fieldName : String) : Option Json :=
-  let snap := lastSnap?.getD (SpatialPacing.guidance.snapshotWithKind st "idle" causal)
+private def querySpatialGuidance (cur : SavedCheckpoint SpatialPacing.State) (fieldName : String) :
+    Option Json :=
+  let snap :=
+    cur.lastGuidance.getD (SpatialPacing.guidance.snapshotWithKind cur.state "idle" cur.causalHistory)
   match fieldName with
   | "adversarial_seeds" =>
     some (listJson AdversarialSeed.toJson SpatialPacing.guidance.adversarialSeeds)
@@ -310,7 +475,8 @@ private def querySpatialGuidance (st : SpatialPacing.State) (causal : List Nat)
   | _ => none
 
 /-- Stateful `"spatial-pacing"` oracle exposed by `crucible-model serve` and
-`crucible-model check-trace`, with full Lean-guided exploration support. -/
+`crucible-model check-trace`, with full Lean-guided exploration, `v2`
+checkpoint/restore, and pure action-conditioned `score_choices` support. -/
 def oracleModel : Reference.Protocol.OracleModel where
   name := SpatialPacing.spec.modelName
   oracleId := SpatialPacing.spec.oracleId
@@ -322,46 +488,36 @@ def oracleModel : Reference.Protocol.OracleModel where
     match SpatialPacing.initFromJson cfg with
     | .error msg => return .error msg
     | .ok initState =>
-      let ref ← IO.mkRef
-        (initState, (0 : Nat), (0 : Nat), ([] : List Nat), (none : Option GuidanceSnapshot))
+      let ref ← IO.mkRef (OracleSessionState.init initState)
       let stepDetailed := fun (evJson : Json) => do
         match WorldObs.fromJson evJson with
         | .error msg => return .error msg
         | .ok obs =>
-          let (st, acceptedSteps, inputSeq, causalHistory, lastSnap?) ← ref.get
-          let projected := SpatialPacing.spec.project obs
-          match SpatialPacing.spec.stepObs st obs with
-          | .ok nextSt =>
-            let isCausal := projected.any (SpatialPacing.guidance.causallyRelevant st)
-            let nextCausal :=
-              if isCausal then pushCausal causalHistory inputSeq else causalHistory
-            let transKind :=
-              match projected.getLast? with
-              | some act => SpatialPacing.guidance.transitionKind act
-              | none => obs.kindName
-            let snap := SpatialPacing.guidance.snapshotWithKind nextSt transKind nextCausal
-            ref.set (nextSt, acceptedSteps + 1, inputSeq + 1, nextCausal, some snap)
-            return .ok (true, none, snap.wireFields)
-          | .error refusal =>
-            let v := SpatialPacing.spec.describeRefusal refusal
-            let causal := causalHistory ++ [inputSeq]
-            ref.set (st, acceptedSteps, inputSeq + 1, causalHistory, lastSnap?)
+          let sess ← ref.get
+          let (nextSess, verdict) :=
+            sess.stepOne SpatialPacing.spec (some SpatialPacing.guidance) obs
+          ref.set nextSess
+          match verdict with
+          | .accepted _ snap? =>
+            return .ok (true, none, match snap? with | some snap => snap.wireFields | none => [])
+          | .rejected stepIdx v causal =>
             let extra : List (String × Json) :=
               [("machine", Json.str v.machine),
                ("invariant", Json.str v.invariant),
                ("failed_guard", Json.str v.failedGuard),
                ("causal_event_seqs", listJson (fun (n : Nat) => Json.num n) causal),
-               ("violation", Crucible.Workload.violationJson v acceptedSteps causal)]
+               ("violation", Crucible.Workload.violationJson v stepIdx causal)]
             return .ok (false, some v.reason, extra)
       return .ok
         { stepCount := do
-            let (_, count, _, _, _) ← ref.get
-            return count
+            let sess ← ref.get
+            return sess.active.acceptedSteps
           reset := fun rcfg => do
             match SpatialPacing.initFromJson rcfg with
             | .error msg => return .error msg
             | .ok nextInit =>
-              ref.set (nextInit, 0, 0, [], none)
+              let sess ← ref.get
+              ref.set (sess.reset nextInit)
               return .ok ()
           step := fun evJson => do
             match ← stepDetailed evJson with
@@ -369,14 +525,43 @@ def oracleModel : Reference.Protocol.OracleModel where
             | .ok (acc, reason?, _) => return .ok (acc, reason?)
           stepWithMeta := some stepDetailed
           stateJson := do
-            let (st, _, _, _, _) ← ref.get
-            return SpatialPacing.stateJson st
+            let sess ← ref.get
+            return SpatialPacing.stateJson sess.active.state
           queryField := some fun fieldName => do
-            let (st, _, _, causal, lastSnap?) ← ref.get
-            return querySpatialGuidance st causal lastSnap? fieldName
+            let sess ← ref.get
+            return querySpatialGuidance sess.active fieldName
           guidanceFields := some do
-            let (st, _, _, causal, lastSnap?) ← ref.get
-            let snap := lastSnap?.getD (SpatialPacing.guidance.snapshotWithKind st "idle" causal)
-            return snap.wireFields }
+            let sess ← ref.get
+            let snap :=
+              sess.active.lastGuidance.getD
+                (SpatialPacing.guidance.snapshotWithKind sess.active.state "idle"
+                  sess.active.causalHistory)
+            return snap.wireFields
+          checkpoint := some fun cid => do
+            let sess ← ref.get
+            match sess.checkpoint cid with
+            | .error err => return .error err.message
+            | .ok nextSess =>
+              ref.set nextSess
+              let digest := stateDigestHex (SpatialPacing.stateJson nextSess.active.state)
+              return .ok (digest, nextSess.active.acceptedSteps)
+          restore := some fun cid => do
+            let sess ← ref.get
+            match sess.restore cid with
+            | .error err => return .error err.message
+            | .ok nextSess =>
+              ref.set nextSess
+              return .ok nextSess.active.acceptedSteps
+          dropCheckpoint := some fun cid => do
+            let sess ← ref.get
+            match sess.dropCheckpoint cid with
+            | .error err => return .error err.message
+            | .ok nextSess =>
+              ref.set nextSess
+              return .ok ()
+          scoreChoices := some fun choices => do
+            let sess ← ref.get
+            let (_, scored) := sess.scoreChoices (some SpatialPacing.guidance) choices
+            return .ok scored }
 
 end Reference.Workload

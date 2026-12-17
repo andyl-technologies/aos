@@ -288,7 +288,7 @@ private def checkTypedId (field : String) (kind : ObjectKind) (schema : UInt32) 
 
 /-! ## `FormalOracleLineagePin` (`formal_guidance/wire.rs`) -/
 
-/-- Exact bit index (`0..=13`) matching `TraceChannel::bit_index` in `wire.rs`. -/
+/-- Exact bit index (`0..=16`) matching `TraceChannel::bit_index` in `wire.rs`. -/
 def traceChannelBitIndex : TraceChannel → UInt8
   | .barrier => 0
   | .lifecycle => 1
@@ -304,8 +304,11 @@ def traceChannelBitIndex : TraceChannel → UInt8
   | .triggers => 11
   | .guestMarkers => 12
   | .searchGraph => 13
+  | .guestSyscalls => 14
+  | .memorySafety => 15
+  | .netStream => 16
 
-/-- Parses a `TraceChannel` from its bit index `0..=13`. -/
+/-- Parses a `TraceChannel` from its bit index `0..=16`. -/
 def traceChannelFromBitIndex? : UInt8 → Option TraceChannel
   | 0 => some .barrier
   | 1 => some .lifecycle
@@ -321,6 +324,9 @@ def traceChannelFromBitIndex? : UInt8 → Option TraceChannel
   | 11 => some .triggers
   | 12 => some .guestMarkers
   | 13 => some .searchGraph
+  | 14 => some .guestSyscalls
+  | 15 => some .memorySafety
+  | 16 => some .netStream
   | _ => none
 
 /-- Reports whether a trace channel carries variable-length payload prefixes

@@ -2,67 +2,76 @@
 # Trace channels, trace profiles, and fail-closed coverage checks
 
 Crucible's formal trace verification and debugging surface organizes runtime
-observations into 14 typed channels (`TraceChannel`) grouped into 8 operator
-profiles (`TraceProfile`). Any oracle or verification pass declares the list of
-`ChannelRequirement`s it needs — both channel presence and minimum per-event
-payload capture cap — and `validateCoverage` fails closed when a `TraceConfig`
-omits a required channel or truncates payloads below the required cap.
+observations into 17 typed channels (`TraceChannel`, bits `0..=16` in
+`TraceChannelMask`) grouped into 8 operator profiles (`TraceProfile`). Any
+oracle or verification pass declares the list of `ChannelRequirement`s it needs
+— both channel presence and minimum per-event payload capture cap — and
+`validateCoverage` fails closed when a `TraceConfig` omits a required channel
+or truncates payloads below the required cap.
 
 ## Theorems
 
-* `TraceChannel.all_nodup`: all 14 trace channels are distinct.
+* `TraceChannel.all_nodup`: all 17 trace channels are distinct.
 * `TraceChannel.name_injective`: every channel has a unique wire name.
+* `TraceChannel.bitIndex_injective`: every channel has a unique bit index.
+* `TraceChannel.ofBitIndex?_bitIndex`: bit-index decoding is a left inverse.
 * `validateCoverage_rejects_missing_required`: missing any required channel
   causes `validateCoverage` to fail.
 * `validateCoverage_rejects_insufficient_payload_cap`: a payload cap strictly
   below any requirement's minimum causes `validateCoverage` to fail.
 * `validateCoverage_ok_iff`: `validateCoverage` succeeds iff every required
   channel is enabled and the payload cap satisfies every requirement.
-* `fullDebug_covers_all_channels`: the `fullDebug` profile enables all 14
+* `fullDebug_covers_all_channels`: the `fullDebug` profile enables all 17
   channels.
 -/
 
 namespace Crucible.Core.Trace
 
-/-- The 14 structured runtime trace channels of Crucible. -/
+/-- The 17 structured runtime trace channels of Crucible (bits `0..=16`). -/
 inductive TraceChannel where
-  /-- Whole-world activation barrier and rollback transitions. -/
+  /-- Whole-world activation barrier and rollback transitions (bit 0). -/
   | barrier
-  /-- Node and session lifecycle transitions. -/
+  /-- Node and session lifecycle transitions (bit 1). -/
   | lifecycle
-  /-- Hot-fork and exact checkpoint capture/restore events. -/
+  /-- Hot-fork and exact checkpoint capture/restore events (bit 2). -/
   | hotForkCkpt
-  /-- Bounded host RAM paging and eviction events. -/
+  /-- Bounded host RAM paging and eviction events (bit 3). -/
   | ramPaging
-  /-- Content-addressed storage and GC sweep events. -/
+  /-- Content-addressed storage and GC sweep events (bit 4). -/
   | storageGc
-  /-- Campaign coordinator, planner, and executor decisions. -/
+  /-- Campaign coordinator, planner, and executor decisions (bit 5). -/
   | campaign
-  /-- Shared-memory ring and record/replay transport events. -/
+  /-- Shared-memory ring and record/replay transport events (bit 6). -/
   | shmemRr
-  /-- Authoritative scheduler quantum and ceiling publications. -/
+  /-- Authoritative scheduler quantum and ceiling publications (bit 7). -/
   | scheduler
-  /-- Deterministic network frame routing and delivery events. -/
+  /-- Deterministic network frame routing and delivery events (bit 8). -/
   | netFrames
-  /-- Deterministic block and 9p disk I/O events. -/
+  /-- Deterministic block and 9p disk I/O events (bit 9). -/
   | diskIo
-  /-- Signal-driven fault bindings and injected fault effects. -/
+  /-- Signal-driven fault bindings and injected fault effects (bit 10). -/
   | faultSignal
-  /-- Trigger conditions and event-graph firings. -/
+  /-- Trigger conditions and event-graph firings (bit 11). -/
   | triggers
-  /-- Guest white-box doorbell markers. -/
+  /-- Guest white-box doorbell markers (bit 12). -/
   | guestMarkers
-  /-- Exploration search-graph frontier and branch events. -/
+  /-- Exploration search-graph frontier and branch events (bit 13). -/
   | searchGraph
-  deriving DecidableEq, Repr
+  /-- Structured guest syscall observation events (bit 14). -/
+  | guestSyscalls
+  /-- Guest/kernel memory-safety detector events (bit 15). -/
+  | memorySafety
+  /-- Host-side passive L4/L7 network stream-tap events (bit 16). -/
+  | netStream
+  deriving DecidableEq, Repr, BEq
 
 namespace TraceChannel
 
-/-- Complete ordered list of all 14 trace channels. -/
+/-- Complete ordered list of all 17 trace channels in ascending bit order. -/
 def all : List TraceChannel :=
   [.barrier, .lifecycle, .hotForkCkpt, .ramPaging, .storageGc, .campaign,
    .shmemRr, .scheduler, .netFrames, .diskIo, .faultSignal, .triggers,
-   .guestMarkers, .searchGraph]
+   .guestMarkers, .searchGraph, .guestSyscalls, .memorySafety, .netStream]
 
 /-- Canonical wire name for each channel. -/
 def name : TraceChannel → String
@@ -80,6 +89,9 @@ def name : TraceChannel → String
   | .triggers => "triggers"
   | .guestMarkers => "guest_markers"
   | .searchGraph => "search_graph"
+  | .guestSyscalls => "guest_syscalls"
+  | .memorySafety => "memory_safety"
+  | .netStream => "net_stream"
 
 /-- Parses a wire name into a `TraceChannel`. -/
 def ofName? : String → Option TraceChannel
@@ -97,9 +109,57 @@ def ofName? : String → Option TraceChannel
   | "triggers" => some .triggers
   | "guest_markers" => some .guestMarkers
   | "search_graph" => some .searchGraph
+  | "guest_syscalls" => some .guestSyscalls
+  | "memory_safety" => some .memorySafety
+  | "net_stream" => some .netStream
   | _ => none
 
-/-- All 14 channels appear in `TraceChannel.all`. -/
+/-- Stable bit index (`0..=16`) of each channel in `TraceChannelMask`. -/
+def bitIndex : TraceChannel → Nat
+  | .barrier => 0
+  | .lifecycle => 1
+  | .hotForkCkpt => 2
+  | .ramPaging => 3
+  | .storageGc => 4
+  | .campaign => 5
+  | .shmemRr => 6
+  | .scheduler => 7
+  | .netFrames => 8
+  | .diskIo => 9
+  | .faultSignal => 10
+  | .triggers => 11
+  | .guestMarkers => 12
+  | .searchGraph => 13
+  | .guestSyscalls => 14
+  | .memorySafety => 15
+  | .netStream => 16
+
+/-- Decodes a `TraceChannel` from its stable bit index (`0..=16`). -/
+def ofBitIndex? : Nat → Option TraceChannel
+  | 0 => some .barrier
+  | 1 => some .lifecycle
+  | 2 => some .hotForkCkpt
+  | 3 => some .ramPaging
+  | 4 => some .storageGc
+  | 5 => some .campaign
+  | 6 => some .shmemRr
+  | 7 => some .scheduler
+  | 8 => some .netFrames
+  | 9 => some .diskIo
+  | 10 => some .faultSignal
+  | 11 => some .triggers
+  | 12 => some .guestMarkers
+  | 13 => some .searchGraph
+  | 14 => some .guestSyscalls
+  | 15 => some .memorySafety
+  | 16 => some .netStream
+  | _ => none
+
+/-- Single-bit mask (`1 <<< bitIndex`) for a `TraceChannel`. -/
+def maskBit (ch : TraceChannel) : Nat :=
+  1 <<< ch.bitIndex
+
+/-- All 17 channels appear in `TraceChannel.all`. -/
 theorem mem_all (ch : TraceChannel) : ch ∈ all := by
   cases ch <;> simp [all]
 
@@ -107,14 +167,82 @@ theorem mem_all (ch : TraceChannel) : ch ∈ all := by
 theorem all_nodup : all.Nodup := by
   decide
 
-/-- There are exactly 14 trace channels. -/
-theorem all_length : all.length = 14 := rfl
+/-- There are exactly 17 trace channels. -/
+theorem all_length : all.length = 17 := rfl
 
 /-- Distinct channels have distinct wire names. -/
 theorem name_injective {a b : TraceChannel} (h : a.name = b.name) : a = b := by
   cases a <;> cases b <;> simp [name] at h <;> rfl
 
+/-- Parsing a channel's canonical wire name recovers the channel. -/
+theorem ofName?_name (ch : TraceChannel) : ofName? ch.name = some ch := by
+  cases ch <;> rfl
+
+/-- Distinct channels have distinct bit indices. -/
+theorem bitIndex_injective {a b : TraceChannel} (h : a.bitIndex = b.bitIndex) : a = b := by
+  cases a <;> cases b <;> simp [bitIndex] at h <;> rfl
+
+/-- Decoding a channel's bit index recovers the channel. -/
+theorem ofBitIndex?_bitIndex (ch : TraceChannel) : ofBitIndex? ch.bitIndex = some ch := by
+  cases ch <;> rfl
+
 end TraceChannel
+
+/-- Bitmask over the 17 `TraceChannel` bits (`0..=16`). -/
+structure TraceChannelMask where
+  /-- Raw unsigned bitmask with bits `0..=16` representing defined channels. -/
+  bits : Nat
+  deriving DecidableEq, Repr, BEq
+
+namespace TraceChannelMask
+
+/-- Empty channel mask (`0`). -/
+def empty : TraceChannelMask := ⟨0⟩
+
+/-- Mask enabling all 17 defined channels (`(1 <<< 17) - 1`). -/
+def all : TraceChannelMask := ⟨(1 <<< TraceChannel.all.length) - 1⟩
+
+/-- Single-channel bitmask for `guestSyscalls` (`1 <<< 14`). -/
+def guestSyscalls : TraceChannelMask := ⟨1 <<< 14⟩
+
+/-- Single-channel bitmask for `memorySafety` (`1 <<< 15`). -/
+def memorySafety : TraceChannelMask := ⟨1 <<< 15⟩
+
+/-- Single-channel bitmask for `netStream` (`1 <<< 16`). -/
+def netStream : TraceChannelMask := ⟨1 <<< 16⟩
+
+/-- Builds a singleton mask containing `ch`. -/
+def singleton (ch : TraceChannel) : TraceChannelMask :=
+  ⟨ch.maskBit⟩
+
+/-- Reports whether `ch` is set in `m`. -/
+def contains (m : TraceChannelMask) (ch : TraceChannel) : Bool :=
+  (m.bits &&& ch.maskBit) != 0
+
+/-- Returns `m` with `ch` enabled. -/
+def insert (m : TraceChannelMask) (ch : TraceChannel) : TraceChannelMask :=
+  ⟨m.bits ||| ch.maskBit⟩
+
+/-- Bitwise union of two channel masks. -/
+def union (a b : TraceChannelMask) : TraceChannelMask :=
+  ⟨a.bits ||| b.bits⟩
+
+/-- Builds a mask from a list of enabled channels. -/
+def ofList (chs : List TraceChannel) : TraceChannelMask :=
+  chs.foldl insert empty
+
+/-- Bits 14, 15, and 16 match the v2 trace channel constants. -/
+theorem v2_channel_bits :
+    TraceChannel.guestSyscalls.maskBit = 1 <<< 14 ∧
+      TraceChannel.memorySafety.maskBit = 1 <<< 15 ∧
+      TraceChannel.netStream.maskBit = 1 <<< 16 := by
+  decide
+
+/-- Every defined `TraceChannel` is enabled in `TraceChannelMask.all`. -/
+theorem all_contains (ch : TraceChannel) : all.contains ch = true := by
+  cases ch <;> decide
+
+end TraceChannelMask
 
 /-- Operator trace preset selecting a baseline channel set. -/
 inductive TraceProfile where
