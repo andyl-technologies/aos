@@ -40,7 +40,7 @@ use crate::client::writer::WriteSession;
 use crate::error::{Error, ErrorKind, Result};
 use crate::io::{BlobChunk, BlobReader};
 use crate::types::ids::{BlobId, ObjectDigest, ObjectKind};
-use crate::types::naming::{Domain, Namespace};
+use crate::types::naming::{Domain, Namespace, WriterId};
 use crate::types::provenance::{AdminCapability, RecallRequest, Selector, SignedEndorsement};
 
 /// Convenience alias for a read-only Terrane client handle.
@@ -302,6 +302,33 @@ impl<M: AccessMode> TerraneClient<M> {
             .read
             .catalog_scan_page(domain, namespace, prefix, after, limit, selector)
             .await
+    }
+
+    /// Reads an immutable WAL segment `(writer, seq)` directly from `domain`
+    /// on direct-store and hybrid transports, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] on gateway-only transports, or
+    /// another [`Error`] on underlying store failure.
+    pub async fn read_wal(
+        &self,
+        domain: &Domain,
+        writer: &WriterId,
+        seq: u64,
+    ) -> Result<Option<BlobChunk>> {
+        self.inner.read.read_wal(domain, writer, seq).await
+    }
+
+    /// Lists canonical L1 catalog manifest object keys for `domain` directly
+    /// from the backing store on direct-store and hybrid transports.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] on gateway-only transports, or
+    /// another [`Error`] on underlying store failure.
+    pub async fn list_catalog_manifests(&self, domain: &Domain) -> Result<Vec<String>> {
+        self.inner.read.list_catalog_manifests(domain).await
     }
 }
 
@@ -574,6 +601,28 @@ impl<M: AccessMode> DomainClient<M> {
         self.client
             .catalog_scan_page(&self.domain, namespace, prefix, after, limit, selector)
             .await
+    }
+
+    /// Reads an immutable WAL segment `(writer, seq)` directly from this domain
+    /// on direct-store and hybrid transports, returning `Ok(None)` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] on gateway-only transports, or
+    /// another [`Error`] on underlying store failure.
+    pub async fn read_wal(&self, writer: &WriterId, seq: u64) -> Result<Option<BlobChunk>> {
+        self.client.read_wal(&self.domain, writer, seq).await
+    }
+
+    /// Lists canonical L1 catalog manifest object keys in this domain directly
+    /// from the backing store on direct-store and hybrid transports.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] on gateway-only transports, or
+    /// another [`Error`] on underlying store failure.
+    pub async fn list_catalog_manifests(&self) -> Result<Vec<String>> {
+        self.client.list_catalog_manifests(&self.domain).await
     }
 }
 

@@ -29,14 +29,13 @@ use rustix::fs::{
 use rustix::io::Errno;
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::{hex_encode, object_id};
+use terrane_sdk::{
+    AccessMode, Domain as SdkDomain, DomainClient, Namespace, ObjectDigest, ObjectKind, ReadOnly,
+    ReadWrite, WalEntrySpec, WriterId,
+};
 use terrane_store::terrane_format::domain::Domain;
 use terrane_store::terrane_format::key_listing::ListPrefix;
-use terrane_store::terrane_format::keys::StoreKey;
 use terrane_store::terrane_format::wal_keys::WalKey;
-use terrane_store::terrane_pack::{
-    FRAME_HEADER_SIZE, HardenedZstdCodec, PackBody, PackBuilder, PackCodec, PackFlag, PackVerifier,
-    SEAL_AT, ZstdCodec, encode_index, index_of,
-};
 use terrane_store::{
     ByteBudgetLru, CatalogClient, CatalogClientConfig, CreateOutcome, DEFAULT_OBJECT_CACHE_BYTES,
     DemandPackReader, NonceSource, ObjectStore, OsNonceSource, StoreError, StreamingPackWriter,
@@ -598,12 +597,395 @@ impl BlobTier for FsBlobTier {
     }
 }
 
-/// In-memory staging buffer used when [`PackHomeStore::with_write_batch_bytes`]
-/// batches multiple [`HomeStore::put_object`] calls into multi-object packs.
+const fn kind_to_sdk(kind: Kind) -> ObjectKind {
+    match kind {
+        Kind::Chunk => ObjectKind::Chunk,
+        Kind::Manifest => ObjectKind::Manifest,
+        Kind::Node => ObjectKind::Node,
+        Kind::Commit => ObjectKind::Commit,
+        Kind::Pack => ObjectKind::Pack,
+        Kind::Token => ObjectKind::Token,
+    }
+}
+
+/// In-memory staging buffer used when write batching is enabled on
+/// [`SdkHomeStore`] or [`PackHomeStore`].
 #[derive(Default)]
 struct PendingPackBatch {
     entries: BTreeMap<(Kind, Digest), Bytes>,
     total_bytes: usize,
+}
+
+/// Production [`HomeStore`] adapter backed by `terrane-sdk`'s capability-safe
+/// [`DomainClient<M>`].
+///
+/// Works identically across Gateway, DirectStore (FS / S3 / GCS), and
+/// HybridZonal transports without duplicating pack sealing, catalog index
+/// loading, or verification logic:
+/// - Reads (`get_object`, `has`) delegate to [`DomainClient::get_object`] and
+///   [`DomainClient::has_objects`], automatically falling back from private
+///   domains to [`SdkDomain::public`] on miss.
+/// - [`SdkHomeStore<ReadOnly>`] rejects all mutating operations fail-closed
+///   with [`StoreError::ReadOnly`].
+/// - [`SdkHomeStore<ReadWrite>`] streams batched object writes through
+///   [`DomainClient::begin_write`] (`WriteSession`) and binds uploaded delta
+///   packs via [`DomainClient::publish_wal`] so objects are immediately
+///   resolvable on subsequent reads.
+#[derive(Clone)]
+pub struct SdkHomeStore<M: AccessMode = ReadWrite> {
+    client: DomainClient<M>,
+    publish_namespace: Option<Namespace>,
+    write_batch_bytes: usize,
+    pending: Arc<Mutex<PendingPackBatch>>,
+}
+
+impl<M: AccessMode> std::fmt::Debug for SdkHomeStore<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SdkHomeStore")
+            .field("domain", self.client.domain())
+            .field("read_write", &M::IS_READ_WRITE)
+            .field("write_batch_bytes", &self.write_batch_bytes)
+            .finish()
+    }
+}
+
+impl<M: AccessMode> SdkHomeStore<M> {
+    /// Creates an [`SdkHomeStore`] delegating home-store operations to `client`.
+    #[must_use]
+    pub fn new(client: DomainClient<M>) -> Self {
+        Self {
+            client,
+            publish_namespace: Namespace::parse("tiers").ok(),
+            write_batch_bytes: 0,
+            pending: Arc::new(Mutex::new(PendingPackBatch::default())),
+        }
+    }
+
+    /// Returns the disclosure [`SdkDomain`] targeted by this home store.
+    #[must_use]
+    pub const fn domain(&self) -> &SdkDomain {
+        self.client.domain()
+    }
+
+    /// Returns a shared reference to the underlying [`DomainClient<M>`].
+    #[must_use]
+    pub const fn client(&self) -> &DomainClient<M> {
+        &self.client
+    }
+
+    async fn get_object_via_sdk(
+        &self,
+        kind: Kind,
+        id: &Digest,
+    ) -> Result<Option<Bytes>, TierError> {
+        if let Ok(guard) = self.pending.lock()
+            && let Some(bytes) = guard.entries.get(&(kind, *id))
+        {
+            return Ok(Some(bytes.clone()));
+        }
+
+        let sdk_kind = kind_to_sdk(kind);
+        let sdk_id = ObjectDigest::from_bytes(*id.as_bytes());
+        if let Some(chunk) = self.client.get_object(sdk_kind, sdk_id).await? {
+            return Ok(Some(Bytes::from(chunk.into_vec())));
+        }
+
+        if !self.client.domain().is_public()
+            && let Some(chunk) = self
+                .client
+                .client()
+                .public()
+                .get_object(sdk_kind, sdk_id)
+                .await?
+        {
+            return Ok(Some(Bytes::from(chunk.into_vec())));
+        }
+
+        Ok(None)
+    }
+
+    async fn has_via_sdk(&self, items: &[(Kind, Digest)]) -> Result<Vec<bool>, TierError> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut results = vec![false; items.len()];
+        let mut remaining_indices = Vec::new();
+
+        {
+            let guard = self.pending.lock().ok();
+            for (idx, item) in items.iter().enumerate() {
+                if guard
+                    .as_ref()
+                    .is_some_and(|pending| pending.entries.contains_key(item))
+                {
+                    results[idx] = true;
+                } else {
+                    remaining_indices.push(idx);
+                }
+            }
+        }
+
+        if remaining_indices.is_empty() {
+            return Ok(results);
+        }
+
+        let query: Vec<(ObjectKind, ObjectDigest)> = remaining_indices
+            .iter()
+            .map(|&idx| {
+                let (kind, id) = items[idx];
+                (kind_to_sdk(kind), ObjectDigest::from_bytes(*id.as_bytes()))
+            })
+            .collect();
+
+        let primary_hits = self.client.has_objects(&query).await?;
+        let mut fallback_indices = Vec::new();
+        for (&orig_idx, hit) in remaining_indices.iter().zip(primary_hits) {
+            if hit {
+                results[orig_idx] = true;
+            } else {
+                fallback_indices.push(orig_idx);
+            }
+        }
+
+        if !fallback_indices.is_empty() && !self.client.domain().is_public() {
+            let fallback_query: Vec<(ObjectKind, ObjectDigest)> = fallback_indices
+                .iter()
+                .map(|&idx| {
+                    let (kind, id) = items[idx];
+                    (kind_to_sdk(kind), ObjectDigest::from_bytes(*id.as_bytes()))
+                })
+                .collect();
+            let public_hits = self
+                .client
+                .client()
+                .public()
+                .has_objects(&fallback_query)
+                .await?;
+            for (&orig_idx, hit) in fallback_indices.iter().zip(public_hits) {
+                if hit {
+                    results[orig_idx] = true;
+                }
+            }
+        }
+
+        Ok(results)
+    }
+
+    async fn read_wal_via_sdk(&self, writer: &[u8], seq: u64) -> Result<Option<Bytes>, TierError> {
+        let writer_str = std::str::from_utf8(writer).map_err(|err| TierError::HomeUnavailable {
+            message: format!("invalid UTF-8 WAL writer identifier: {err}"),
+        })?;
+        let writer_id = WriterId::parse(writer_str)?;
+        Ok(self
+            .client
+            .read_wal(&writer_id, seq)
+            .await?
+            .map(|chunk| Bytes::from(chunk.into_vec())))
+    }
+
+    async fn list_catalog_manifests_via_sdk(&self) -> Result<Vec<String>, TierError> {
+        Ok(self.client.list_catalog_manifests().await?)
+    }
+}
+
+impl SdkHomeStore<ReadWrite> {
+    /// Overrides the catalog [`Namespace`] used when publishing signed WAL
+    /// binding records for delta packs uploaded by [`HomeStore::put_object`] /
+    /// [`HomeStore::put_objects`]. Defaults to `"tiers"`.
+    #[must_use]
+    pub fn with_publish_namespace(mut self, namespace: Namespace) -> Self {
+        self.publish_namespace = Some(namespace);
+        self
+    }
+
+    /// Enables cross-call write batching on [`HomeStore::put_object`], buffering
+    /// objects until `batch_bytes` accumulate (or until [`Self::flush`] is
+    /// called) instead of opening a new `WriteSession` per call.
+    #[must_use]
+    pub const fn with_write_batch_bytes(mut self, batch_bytes: usize) -> Self {
+        self.write_batch_bytes = batch_bytes;
+        self
+    }
+
+    /// Seals and publishes all objects currently staged in the write batch
+    /// buffer through a single `terrane-sdk` [`terrane_sdk::WriteSession`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TierError`] if delta-pack upload or WAL publication fails.
+    pub async fn flush(&self) -> Result<(), TierError> {
+        let drained: Vec<(Kind, Digest, Bytes)> = {
+            let mut guard = self
+                .pending
+                .lock()
+                .map_err(|_| TierError::HomeUnavailable {
+                    message: "SDK write batch lock poisoned".to_owned(),
+                })?;
+            if guard.entries.is_empty() {
+                return Ok(());
+            }
+            guard.total_bytes = 0;
+            std::mem::take(&mut guard.entries)
+                .into_iter()
+                .map(|((kind, id), bytes)| (kind, id, bytes))
+                .collect()
+        };
+
+        if let Err(err) = self.write_sdk_batch(&drained).await {
+            if let Ok(mut guard) = self.pending.lock() {
+                for (kind, id, bytes) in drained {
+                    let len = bytes.len();
+                    if guard.entries.insert((kind, id), bytes).is_none() {
+                        guard.total_bytes = guard.total_bytes.saturating_add(len);
+                    }
+                }
+            }
+            return Err(err);
+        }
+
+        Ok(())
+    }
+
+    async fn write_sdk_batch(&self, blobs: &[(Kind, Digest, Bytes)]) -> Result<(), TierError> {
+        if blobs.is_empty() {
+            return Ok(());
+        }
+
+        for (kind, id, bytes) in blobs {
+            if object_id(*kind, bytes) != *id {
+                return Err(TierError::HomeUnavailable {
+                    message: format!("payload bytes do not match object digest {id}"),
+                });
+            }
+        }
+
+        let mut session = self.client.begin_write()?;
+        for (kind, _, bytes) in blobs {
+            let _ = session.put_object(kind_to_sdk(*kind), bytes).await?;
+        }
+        let delta = session.finish().await?;
+
+        if !delta.packs.is_empty()
+            && let Some(ref ns) = self.publish_namespace
+        {
+            let entries: Vec<WalEntrySpec> = delta
+                .packs
+                .iter()
+                .map(|pack| {
+                    WalEntrySpec::live(
+                        ns.clone(),
+                        pack.pack_id.to_string().into_bytes(),
+                        ObjectDigest::from_bytes(pack.pack_id.into_bytes()),
+                        Vec::new(),
+                    )
+                })
+                .collect();
+            let _ = self.client.publish_wal(&delta, &entries).await?;
+        }
+
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HomeStore for SdkHomeStore<ReadOnly> {
+    async fn get_object(&self, kind: Kind, id: &Digest) -> Result<Option<Bytes>, TierError> {
+        self.get_object_via_sdk(kind, id).await
+    }
+
+    async fn put_object(&self, _kind: Kind, _id: &Digest, _bytes: Bytes) -> Result<(), TierError> {
+        Err(TierError::Store(StoreError::ReadOnly))
+    }
+
+    async fn put_objects(&self, _items: &[(Kind, Digest, Bytes)]) -> Result<(), TierError> {
+        Err(TierError::Store(StoreError::ReadOnly))
+    }
+
+    async fn has(&self, items: &[(Kind, Digest)]) -> Result<Vec<bool>, TierError> {
+        self.has_via_sdk(items).await
+    }
+
+    async fn read_wal(&self, writer: &[u8], seq: u64) -> Result<Option<Bytes>, TierError> {
+        self.read_wal_via_sdk(writer, seq).await
+    }
+
+    async fn append_wal(
+        &self,
+        _writer: &[u8],
+        _seq: u64,
+        _segment: Bytes,
+    ) -> Result<CreateOutcome, TierError> {
+        Err(TierError::Store(StoreError::ReadOnly))
+    }
+
+    async fn list_catalog_manifests(&self) -> Result<Vec<String>, TierError> {
+        self.list_catalog_manifests_via_sdk().await
+    }
+}
+
+#[async_trait]
+impl HomeStore for SdkHomeStore<ReadWrite> {
+    async fn get_object(&self, kind: Kind, id: &Digest) -> Result<Option<Bytes>, TierError> {
+        self.get_object_via_sdk(kind, id).await
+    }
+
+    async fn put_object(&self, kind: Kind, id: &Digest, bytes: Bytes) -> Result<(), TierError> {
+        if object_id(kind, &bytes) != *id {
+            return Err(TierError::HomeUnavailable {
+                message: format!("payload bytes do not match object digest {id} for kind {kind:?}"),
+            });
+        }
+
+        if self.write_batch_bytes > 0 {
+            let should_flush = {
+                let mut guard = self
+                    .pending
+                    .lock()
+                    .map_err(|_| TierError::HomeUnavailable {
+                        message: "SDK write batch lock poisoned".to_owned(),
+                    })?;
+                let len = bytes.len();
+                if guard.entries.insert((kind, *id), bytes).is_none() {
+                    guard.total_bytes = guard.total_bytes.saturating_add(len);
+                }
+                guard.total_bytes >= self.write_batch_bytes
+            };
+            if should_flush {
+                self.flush().await?;
+            }
+            return Ok(());
+        }
+
+        self.write_sdk_batch(&[(kind, *id, bytes)]).await
+    }
+
+    async fn put_objects(&self, items: &[(Kind, Digest, Bytes)]) -> Result<(), TierError> {
+        self.write_sdk_batch(items).await
+    }
+
+    async fn has(&self, items: &[(Kind, Digest)]) -> Result<Vec<bool>, TierError> {
+        self.has_via_sdk(items).await
+    }
+
+    async fn read_wal(&self, writer: &[u8], seq: u64) -> Result<Option<Bytes>, TierError> {
+        self.read_wal_via_sdk(writer, seq).await
+    }
+
+    async fn append_wal(
+        &self,
+        _writer: &[u8],
+        _seq: u64,
+        _segment: Bytes,
+    ) -> Result<CreateOutcome, TierError> {
+        Err(TierError::HomeUnavailable {
+            message: "SdkHomeStore signs WAL segments via DomainClient::publish_wal; raw unsigned WAL appends are unsupported".to_owned(),
+        })
+    }
+
+    async fn list_catalog_manifests(&self) -> Result<Vec<String>, TierError> {
+        self.list_catalog_manifests_via_sdk().await
+    }
 }
 
 /// Production [`HomeStore`] adapter over a pack-backed [`TypedStore`].
@@ -613,16 +995,14 @@ struct PendingPackBatch {
 /// fallback) and [`DemandPackReader`] ranged pack reads — never downloading
 /// full `.pack` files into memory.
 ///
-/// Writes compress frames with `C` (default [`HardenedZstdCodec`]) and seal
-/// multi-object `Data` and `Metadata` packs at [`SEAL_AT`] (32 MiB) via
-/// [`StreamingPackWriter`] (when a WAL writer is configured) or direct
-/// `.pack` -> `.idx` publication.
+/// Writes delegate directly to [`StreamingPackWriter`] (sealing multi-object
+/// compressed `Data` and `Metadata` packs into `<domain>/wal/<writer>/packs/`
+/// when a WAL writer is configured, or `<domain>/packs/` otherwise).
 #[derive(Clone)]
-pub struct PackHomeStore<B, C = HardenedZstdCodec> {
+pub struct PackHomeStore<B> {
     store: Arc<TypedStore<B>>,
     domain: Domain,
     nonces: Arc<dyn NonceSource>,
-    codec: C,
     catalog: Arc<CatalogClient<dyn ObjectStore>>,
     reader: Arc<DemandPackReader<dyn ObjectStore>>,
     wal_writer: Option<Vec<u8>>,
@@ -630,7 +1010,7 @@ pub struct PackHomeStore<B, C = HardenedZstdCodec> {
     pending: Arc<Mutex<PendingPackBatch>>,
 }
 
-impl<B, C> std::fmt::Debug for PackHomeStore<B, C> {
+impl<B> std::fmt::Debug for PackHomeStore<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PackHomeStore")
             .field("domain", &self.domain)
@@ -640,23 +1020,10 @@ impl<B, C> std::fmt::Debug for PackHomeStore<B, C> {
     }
 }
 
-impl<B: ObjectStore + 'static> PackHomeStore<B, HardenedZstdCodec> {
-    /// Creates a production [`PackHomeStore`] using [`HardenedZstdCodec`].
+impl<B: ObjectStore + 'static> PackHomeStore<B> {
+    /// Creates a production [`PackHomeStore`] over `store` in `domain`.
     #[must_use]
     pub fn new(store: Arc<TypedStore<B>>, domain: Domain, nonces: Arc<dyn NonceSource>) -> Self {
-        Self::with_codec(store, domain, nonces, HardenedZstdCodec::default())
-    }
-}
-
-impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> PackHomeStore<B, C> {
-    /// Creates a [`PackHomeStore`] with an explicit [`ZstdCodec`] implementation.
-    #[must_use]
-    pub fn with_codec(
-        store: Arc<TypedStore<B>>,
-        domain: Domain,
-        nonces: Arc<dyn NonceSource>,
-        codec: C,
-    ) -> Self {
         let catalog = Arc::new(CatalogClient::new(
             store.as_object_store(),
             CatalogClientConfig::default(),
@@ -669,7 +1036,6 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> PackHomeStore<B, C> {
             store,
             domain,
             nonces,
-            codec,
             catalog,
             reader,
             wal_writer: None,
@@ -786,132 +1152,29 @@ impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> PackHomeStore<B, C> {
             }
         }
 
-        // When a WAL writer is configured, delegate directly to StreamingPackWriter
-        // so packs land under `<domain>/wal/<writer>/packs/` with Zstd compression
-        // and `SEAL_AT` multi-object sealing.
-        if let Some(ref writer_id) = self.wal_writer {
-            let mut writer = StreamingPackWriter::new(
+        let mut writer = match self.wal_writer {
+            Some(ref writer_id) => StreamingPackWriter::new(
                 self.store.as_object_store(),
                 Arc::clone(&self.nonces),
                 self.domain.clone(),
                 writer_id.clone(),
-            );
-            for (kind, _, bytes) in blobs {
-                writer.add_object(*kind, bytes).await?;
-            }
-            let _ = writer.finish().await?;
-            return Ok(());
-        }
-
-        // Otherwise seal compressed multi-object Data and Metadata packs at
-        // `SEAL_AT` into `<domain>/packs/` in crash-safe `.pack` -> `.idx` order.
-        let seal_at = usize::try_from(SEAL_AT).unwrap_or(32 * 1024 * 1024);
-        let mut seen: BTreeSet<(Kind, Digest)> = BTreeSet::new();
-        let mut data_lane: Vec<PackBody> = Vec::new();
-        let mut data_bytes: usize = 0;
-        let mut meta_lane: Vec<PackBody> = Vec::new();
-        let mut meta_bytes: usize = 0;
-
-        for (kind, id, bytes) in blobs {
-            if !seen.insert((*kind, *id)) {
-                continue;
-            }
-            let (codec, stored) = match self.codec.compress(bytes) {
-                Ok(compressed) if compressed.len() < bytes.len() => (PackCodec::Zstd, compressed),
-                _ => (PackCodec::Raw, bytes.to_vec()),
-            };
-            let approx_frame = FRAME_HEADER_SIZE.saturating_add(stored.len());
-            let body = PackBody {
-                kind: *kind,
-                id: *id,
-                codec,
-                stored,
-            };
-            match PackFlag::of_kind(*kind) {
-                PackFlag::Data => {
-                    data_lane.push(body);
-                    data_bytes = data_bytes.saturating_add(approx_frame);
-                    if data_bytes >= seal_at {
-                        self.seal_and_upload_main_pack(&mut data_lane).await?;
-                        data_bytes = 0;
-                    }
-                }
-                PackFlag::Metadata => {
-                    meta_lane.push(body);
-                    meta_bytes = meta_bytes.saturating_add(approx_frame);
-                    if meta_bytes >= seal_at {
-                        self.seal_and_upload_main_pack(&mut meta_lane).await?;
-                        meta_bytes = 0;
-                    }
-                }
-            }
-        }
-
-        if !data_lane.is_empty() {
-            self.seal_and_upload_main_pack(&mut data_lane).await?;
-        }
-        if !meta_lane.is_empty() {
-            self.seal_and_upload_main_pack(&mut meta_lane).await?;
-        }
-        Ok(())
-    }
-
-    async fn seal_and_upload_main_pack(&self, bodies: &mut Vec<PackBody>) -> Result<(), TierError> {
-        let taken = std::mem::take(bodies);
-        if taken.is_empty() {
-            return Ok(());
-        }
-        let mut builder = PackBuilder::new();
-        for body in taken {
-            builder
-                .add(body)
-                .map_err(|err| TierError::HomeUnavailable {
-                    message: format!("failed to add object to pack: {err}"),
-                })?;
-        }
-        let pack_bytes = builder.close().map_err(|err| TierError::HomeUnavailable {
-            message: format!("failed to close pack: {err}"),
-        })?;
-        let pack_id = object_id(Kind::Pack, &pack_bytes);
-        PackVerifier::verify(pack_id, &pack_bytes, &self.codec).map_err(|err| {
-            TierError::HomeUnavailable {
-                message: format!("newly built pack failed verification: {err}"),
-            }
-        })?;
-        let index = index_of(&pack_bytes).map_err(|err| TierError::HomeUnavailable {
-            message: format!("failed to build pack index: {err}"),
-        })?;
-        let index_bytes = encode_index(&index).map_err(|err| TierError::HomeUnavailable {
-            message: format!("failed to encode pack index: {err}"),
-        })?;
-        let nonce = self.nonces.next_nonce()?;
-
-        // Strict crash-safe publication order: `.pack` BEFORE `.idx`.
-        let pack_key = StoreKey::Pack {
-            domain: self.domain.clone(),
-            id: pack_id,
-            nonce,
+            ),
+            None => StreamingPackWriter::for_main_packs(
+                self.store.as_object_store(),
+                Arc::clone(&self.nonces),
+                self.domain.clone(),
+            ),
         };
-        let _ = self
-            .store
-            .create(&pack_key, Bytes::from(pack_bytes))
-            .await?;
-
-        let idx_key = StoreKey::Index {
-            domain: self.domain.clone(),
-            id: pack_id,
-            nonce,
-        };
-        let _ = self
-            .store
-            .create(&idx_key, Bytes::from(index_bytes))
-            .await?;
+        for (kind, _, bytes) in blobs {
+            writer.add_object(*kind, bytes).await?;
+        }
+        let _ = writer.finish().await?;
         Ok(())
     }
 }
 
 #[async_trait]
-impl<B: ObjectStore + 'static, C: ZstdCodec + Send + Sync> HomeStore for PackHomeStore<B, C> {
+impl<B: ObjectStore + 'static> HomeStore for PackHomeStore<B> {
     async fn get_object(&self, kind: Kind, id: &Digest) -> Result<Option<Bytes>, TierError> {
         if let Ok(guard) = self.pending.lock()
             && let Some(bytes) = guard.entries.get(&(kind, *id))
@@ -1497,6 +1760,7 @@ mod tests {
     #[tokio::test]
     async fn pack_home_store_bridges_tiered_stack_with_cross_domain_fallback_and_tombstone_exclusion()
      {
+        use terrane_store::terrane_format::keys::StoreKey;
         use terrane_store::terrane_format::records::Tombstone;
         use terrane_store::{CounterNonceSource, MemoryBucket};
 
@@ -1948,6 +2212,196 @@ mod tests {
         assert_eq!(
             home.get_object(Kind::Chunk, &id2).await.ok(),
             Some(Some(c2))
+        );
+    }
+
+    #[tokio::test]
+    async fn sdk_home_store_bridges_tiered_stack_with_read_only_and_cross_domain_fallback() {
+        use terrane_sdk::{
+            ClientBuilder, Credentials, DirectStoreSpec, FreshnessPolicy, SigningKey,
+            SnapshotTrust, TrustPolicy, WriteCapability,
+        };
+        use terrane_store::terrane_authz::{
+            Grant, Pattern, RootBlock, Verb, WRITER_ID_CLAIM_KEY, encode_token, issue_token_ed25519,
+        };
+        use terrane_store::terrane_format::keys::StoreKey;
+        use terrane_store::terrane_format::records::StoreRecord;
+        use terrane_store::{FsStore, ObjectStore as _};
+
+        let Ok(store_dir) = tempfile::tempdir() else {
+            panic!("store tempdir");
+        };
+        let Ok(cache_dir) = tempfile::tempdir() else {
+            panic!("cache tempdir");
+        };
+
+        // Initialize the FS store descriptor (`STORE`) so DirectStore connects cleanly.
+        let Ok(fs_store) = FsStore::open(store_dir.path()) else {
+            panic!("open FsStore");
+        };
+        let store_record = StoreRecord {
+            uuid: [0x11; 16],
+            catalog_id: Some([0x22; 16]),
+        };
+        let Ok(store_key) = StoreKey::Store.render() else {
+            panic!("render STORE key");
+        };
+        let Ok(store_bytes) = store_record.encode() else {
+            panic!("encode STORE record");
+        };
+        let Ok(_) = fs_store.create(&store_key, Bytes::from(store_bytes)).await else {
+            panic!("create STORE record");
+        };
+
+        // Mint issuer/holder keys and credentials granting read/write on public + private/team.
+        let issuer = SigningKey::from_bytes([0x41; 32]);
+        let holder = SigningKey::from_bytes([0x42; 32]);
+        let issuer_dalek = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]);
+        let Some(wildcard) = Pattern::parse_utf8("**") else {
+            panic!("parse wildcard pattern");
+        };
+        let Ok(writer_id) = WriterId::parse("tiers-writer-01") else {
+            panic!("parse writer_id");
+        };
+        let root_block = RootBlock {
+            subject: b"tiers-sdk-writer".to_vec(),
+            grants: vec![
+                Grant {
+                    domain: Domain::Public,
+                    pattern: wildcard.clone(),
+                    verbs: vec![Verb::Read, Verb::Commit, Verb::Admin],
+                },
+                Grant {
+                    domain: Domain::Private(b"team".to_vec()),
+                    pattern: wildcard,
+                    verbs: vec![Verb::Read, Verb::Commit, Verb::Admin],
+                },
+            ],
+            expiry: 2_500_000_000,
+            holder: holder.public_key().as_bytes().to_vec(),
+            claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), writer_id.as_bytes().to_vec())],
+        };
+        let Ok(token) = issue_token_ed25519(&issuer_dalek, root_block) else {
+            panic!("issue token");
+        };
+        let Ok(token_cbor) = encode_token(&token) else {
+            panic!("encode token");
+        };
+        let Ok(creds) = Credentials::from_cbor_token_and_key(&token_cbor, holder) else {
+            panic!("build credentials");
+        };
+        let Ok(write_cap) = WriteCapability::token_bound(creds, writer_id) else {
+            panic!("build write capability");
+        };
+        let trust = TrustPolicy::builder(
+            vec![issuer.public_key()],
+            SnapshotTrust::DaemonlessMonotonic {
+                snapshot_keys: vec![issuer.public_key()],
+            },
+            FreshnessPolicy::Monotonic { min_floor_seq: 0 },
+        )
+        .build()
+        .unwrap_or_else(|err| panic!("build trust policy: {err}"));
+
+        let rw_client = ClientBuilder::direct(DirectStoreSpec::fs(store_dir.path()), trust.clone())
+            .write_capability(write_cap)
+            .connect()
+            .await
+            .unwrap_or_else(|err| panic!("connect read-write SDK client: {err}"));
+        let ro_client = ClientBuilder::direct(DirectStoreSpec::fs(store_dir.path()), trust)
+            .connect_read_only()
+            .await
+            .unwrap_or_else(|err| panic!("connect read-only SDK client: {err}"));
+
+        let pub_rw = Arc::new(SdkHomeStore::new(rw_client.public()));
+        let Ok(team_domain) = SdkDomain::private("team") else {
+            panic!("parse team domain");
+        };
+        let team_ro = Arc::new(SdkHomeStore::new(ro_client.domain(team_domain)));
+
+        let mem_tier = Arc::new(MemoryBlobTier::new(true, true));
+        let Ok(fs_tier) = FsBlobTier::open(cache_dir.path(), true, true) else {
+            panic!("open FsBlobTier");
+        };
+        let caches: Vec<Arc<dyn BlobTier>> = vec![
+            Arc::clone(&mem_tier) as Arc<dyn BlobTier>,
+            Arc::new(fs_tier) as Arc<dyn BlobTier>,
+        ];
+
+        // 1. Write a batch through TieredWriter -> SdkHomeStore<ReadWrite>.
+        let writer = TieredWriter::new(caches.clone(), Arc::clone(&pub_rw));
+        let c1 = Bytes::from_static(b"sdk-tiered-chunk-one");
+        let c2 = Bytes::from_static(b"sdk-tiered-chunk-two");
+        let Ok(ids) = writer
+            .put_batch(&[(Kind::Chunk, c1.clone()), (Kind::Chunk, c2.clone())])
+            .await
+        else {
+            panic!("put_batch via SdkHomeStore");
+        };
+        assert_eq!(ids.len(), 2);
+
+        // 2. Corrupt L1 memory tier and read back through private SdkHomeStore<ReadOnly>
+        //    (verifies cross-domain public fallback + corruption repair).
+        mem_tier.seed(ids[0], Bytes::from_static(b"corrupted-memory-bytes"));
+        let reader = TieredReader::new(caches, Arc::clone(&team_ro));
+        assert_eq!(
+            reader
+                .has(&[(Kind::Chunk, ids[0]), (Kind::Manifest, ids[0])])
+                .await
+                .ok(),
+            Some(vec![true, false])
+        );
+        assert_eq!(
+            reader.get(Kind::Chunk, &ids[0]).await.ok(),
+            Some(Some(c1.clone()))
+        );
+        assert_eq!(mem_tier.inspect(&ids[0]), Some(c1));
+
+        // 3. Direct WAL read and catalog manifest listing through SdkHomeStore<ReadOnly>.
+        let pub_ro = Arc::new(SdkHomeStore::new(ro_client.public()));
+        assert!(
+            pub_ro
+                .read_wal(b"tiers-writer-01", 1)
+                .await
+                .ok()
+                .flatten()
+                .is_some(),
+            "published WAL segment 1 must be readable via SdkHomeStore::read_wal"
+        );
+        assert_eq!(pub_ro.list_catalog_manifests().await.ok(), Some(Vec::new()));
+
+        // 4. SdkHomeStore<ReadOnly> refuses all writes fail-closed.
+        let ro_writer = TieredWriter::new(Vec::new(), Arc::clone(&pub_ro));
+        assert!(matches!(
+            ro_writer
+                .put(Kind::Chunk, Bytes::from_static(b"nope"))
+                .await,
+            Err(TierError::Store(StoreError::ReadOnly))
+        ));
+
+        // 5. Cross-call write batching buffers until flush().
+        let buffered = SdkHomeStore::new(rw_client.public()).with_write_batch_bytes(1024 * 1024);
+        let c3 = Bytes::from_static(b"sdk-buffered-chunk");
+        let id3 = object_id(Kind::Chunk, &c3);
+        assert!(
+            buffered
+                .put_object(Kind::Chunk, &id3, c3.clone())
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            buffered.get_object(Kind::Chunk, &id3).await.ok(),
+            Some(Some(c3.clone()))
+        );
+        assert_eq!(
+            buffered.has(&[(Kind::Chunk, id3)]).await.ok(),
+            Some(vec![true])
+        );
+        assert_eq!(pub_ro.get_object(Kind::Chunk, &id3).await.ok(), Some(None));
+        assert!(buffered.flush().await.is_ok());
+        assert_eq!(
+            pub_ro.get_object(Kind::Chunk, &id3).await.ok(),
+            Some(Some(c3))
         );
     }
 }

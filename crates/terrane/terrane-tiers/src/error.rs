@@ -10,6 +10,10 @@ pub enum TierError {
     #[error(transparent)]
     Store(#[from] StoreError),
 
+    /// Underlying `terrane-sdk` client failure.
+    #[error(transparent)]
+    Sdk(#[from] terrane_sdk::Error),
+
     /// Filesystem I/O failure in a local cache tier.
     #[error("tier I/O error: {0}")]
     Io(#[from] std::io::Error),

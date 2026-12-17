@@ -279,13 +279,19 @@ pub trait ObjectExistsCheck: Send + Sync {
     }
 }
 
-/// Streaming delta-pack writer sealing `TRNPACK` + `.idx` pairs at [`SEAL_AT`]
-/// (32 MiB) into a writer's WAL inbox `<domain>/wal/<writer>/packs/`.
+enum PackDestination {
+    WalDelta { writer: Vec<u8> },
+    MainPacks,
+}
+
+/// Streaming pack writer sealing `TRNPACK` + `.idx` pairs at [`SEAL_AT`]
+/// (32 MiB) into either a writer's WAL inbox (`<domain>/wal/<writer>/packs/`)
+/// or main domain packs (`<domain>/packs/`).
 pub struct StreamingPackWriter<B: ?Sized> {
     store: Arc<B>,
     nonces: Arc<dyn NonceSource>,
     domain: Domain,
-    writer: Vec<u8>,
+    destination: PackDestination,
     seal_at: usize,
     codec: HardenedZstdCodec,
     dedup: Option<Arc<dyn ObjectExistsCheck>>,
@@ -309,7 +315,8 @@ impl<B: ?Sized> std::fmt::Debug for StreamingPackWriter<B> {
 }
 
 impl<B: ObjectStore + ?Sized> StreamingPackWriter<B> {
-    /// Creates a [`StreamingPackWriter`] sealing packs at [`SEAL_AT`] (32 MiB).
+    /// Creates a [`StreamingPackWriter`] sealing WAL delta packs at [`SEAL_AT`]
+    /// (32 MiB) into `<domain>/wal/<writer>/packs/`.
     #[must_use]
     pub fn new(
         store: Arc<B>,
@@ -317,11 +324,28 @@ impl<B: ObjectStore + ?Sized> StreamingPackWriter<B> {
         domain: Domain,
         writer: Vec<u8>,
     ) -> Self {
+        Self::with_destination(store, nonces, domain, PackDestination::WalDelta { writer })
+    }
+
+    /// Creates a [`StreamingPackWriter`] sealing main domain packs at
+    /// [`SEAL_AT`] (32 MiB) into `<domain>/packs/` in crash-safe `.pack` -> `.idx`
+    /// publication order.
+    #[must_use]
+    pub fn for_main_packs(store: Arc<B>, nonces: Arc<dyn NonceSource>, domain: Domain) -> Self {
+        Self::with_destination(store, nonces, domain, PackDestination::MainPacks)
+    }
+
+    fn with_destination(
+        store: Arc<B>,
+        nonces: Arc<dyn NonceSource>,
+        domain: Domain,
+        destination: PackDestination,
+    ) -> Self {
         Self {
             store,
             nonces,
             domain,
-            writer,
+            destination,
             seal_at: usize::try_from(SEAL_AT).unwrap_or(32 * 1024 * 1024),
             codec: HardenedZstdCodec::default(),
             dedup: None,
@@ -551,20 +575,38 @@ impl<B: ObjectStore + ?Sized> StreamingPackWriter<B> {
         })?;
 
         let nonce = self.nonces.next_nonce()?;
-        let pack_key = (WalKey::DeltaPack {
-            domain: self.domain.clone(),
-            writer: self.writer.clone(),
-            id: pack_id,
-            nonce,
-        })
-        .render()?;
-        let index_key = (WalKey::DeltaIndex {
-            domain: self.domain.clone(),
-            writer: self.writer.clone(),
-            id: pack_id,
-            nonce,
-        })
-        .render()?;
+        let (pack_key, index_key) = match &self.destination {
+            PackDestination::WalDelta { writer } => (
+                (WalKey::DeltaPack {
+                    domain: self.domain.clone(),
+                    writer: writer.clone(),
+                    id: pack_id,
+                    nonce,
+                })
+                .render()?,
+                (WalKey::DeltaIndex {
+                    domain: self.domain.clone(),
+                    writer: writer.clone(),
+                    id: pack_id,
+                    nonce,
+                })
+                .render()?,
+            ),
+            PackDestination::MainPacks => (
+                (StoreKey::Pack {
+                    domain: self.domain.clone(),
+                    id: pack_id,
+                    nonce,
+                })
+                .render()?,
+                (StoreKey::Index {
+                    domain: self.domain.clone(),
+                    id: pack_id,
+                    nonce,
+                })
+                .render()?,
+            ),
+        };
 
         let pack_len = pack_bytes.len() as u64;
         // Upload `.pack` BEFORE `.idx` (create-before-reference).

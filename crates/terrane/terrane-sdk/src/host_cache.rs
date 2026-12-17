@@ -118,7 +118,9 @@ pub struct HostCacheError {
 }
 
 impl HostCacheError {
-    pub(crate) fn remote(
+    /// Creates a structured error carrying a remote [`HostCacheErrorCode`].
+    #[must_use]
+    pub fn remote(
         operation: &'static str,
         code: HostCacheErrorCode,
         message: impl Into<String>,
@@ -131,7 +133,9 @@ impl HostCacheError {
         }
     }
 
-    pub(crate) fn io(operation: &'static str, err: io::Error) -> Self {
+    /// Creates a structured error wrapping an underlying OS [`io::Error`].
+    #[must_use]
+    pub fn io(operation: &'static str, err: io::Error) -> Self {
         let message = err.to_string();
         Self {
             operation,
@@ -300,6 +304,14 @@ pub struct LeaseAcquired {
     pub expiry: u64,
 }
 
+impl LeaseAcquired {
+    /// Constructs a [`LeaseAcquired`] receipt.
+    #[must_use]
+    pub const fn new(lease_id: u64, expiry: u64) -> Self {
+        Self { lease_id, expiry }
+    }
+}
+
 /// Receipt returned by a `RenewLease` RPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -310,6 +322,14 @@ pub struct LeaseRenewal {
     pub expiry: u64,
 }
 
+impl LeaseRenewal {
+    /// Constructs a [`LeaseRenewal`] receipt.
+    #[must_use]
+    pub const fn new(key_count: u64, expiry: u64) -> Self {
+        Self { key_count, expiry }
+    }
+}
+
 /// Raw sealed-file descriptor and daemon handle ID returned by `OpenSealed`.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -318,6 +338,14 @@ pub struct OpenedSealed {
     pub handle_id: u64,
     /// Read-only `SCM_RIGHTS` file descriptor of the sealed file.
     pub fd: OwnedFd,
+}
+
+impl OpenedSealed {
+    /// Constructs an [`OpenedSealed`] descriptor pair.
+    #[must_use]
+    pub const fn new(handle_id: u64, fd: OwnedFd) -> Self {
+        Self { handle_id, fd }
+    }
 }
 
 /// Mockable host-cache IPC interface covering all 8 `terrane-cached` verbs.
@@ -415,6 +443,66 @@ pub trait HostCacheOps: Send + Sync {
     ///
     /// Returns [`HostCacheError`] if the cache daemon is unreachable.
     fn probe(&self) -> Result<(), HostCacheError>;
+}
+
+impl<C: HostCacheOps + ?Sized> HostCacheOps for Arc<C> {
+    fn acquire_lease_raw(
+        &self,
+        keys: &[ObjectDigest],
+        ttl_secs: u64,
+        delegate_uid: Option<u32>,
+    ) -> Result<LeaseAcquired, HostCacheError> {
+        (**self).acquire_lease_raw(keys, ttl_secs, delegate_uid)
+    }
+
+    fn extend_lease(&self, lease_id: u64, keys: &[ObjectDigest]) -> Result<u64, HostCacheError> {
+        (**self).extend_lease(lease_id, keys)
+    }
+
+    fn renew_lease(
+        &self,
+        lease_id: u64,
+        keys: &[ObjectDigest],
+        ttl_secs: Option<u64>,
+        replace_keys: bool,
+    ) -> Result<LeaseRenewal, HostCacheError> {
+        (**self).renew_lease(lease_id, keys, ttl_secs, replace_keys)
+    }
+
+    fn release_lease(&self, lease_id: u64) -> Result<(), HostCacheError> {
+        (**self).release_lease(lease_id)
+    }
+
+    fn open_sealed_raw(
+        &self,
+        lease_id: u64,
+        file_id: FileId,
+        content_ref: Option<(BlobId, u64)>,
+    ) -> Result<OpenedSealed, HostCacheError> {
+        (**self).open_sealed_raw(lease_id, file_id, content_ref)
+    }
+
+    fn close_handle(&self, handle_id: u64) -> Result<(), HostCacheError> {
+        (**self).close_handle(handle_id)
+    }
+
+    fn read_range(
+        &self,
+        lease_id: u64,
+        blob_id: BlobId,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, HostCacheError> {
+        (**self).read_range(lease_id, blob_id, offset, len)
+    }
+
+    fn measure_verity(&self, lease_id: u64, file_id: FileId) -> Result<[u8; 32], HostCacheError> {
+        (**self).measure_verity(lease_id, file_id)
+    }
+
+    fn probe(&self) -> Result<(), HostCacheError> {
+        (**self).probe()
+    }
 }
 
 /// RAII guard for a sealed file opened via `OpenSealed`.
@@ -670,6 +758,26 @@ impl<C: HostCacheOps> LeaseGuard<C> {
             .renew_lease(primary, keys, ttl_secs, replace_keys)
     }
 
+    /// Returns `true` when this guard owns its leases and will release them on drop.
+    #[must_use]
+    pub const fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Stops any background renewer thread and releases every owned lease at most once.
+    pub fn release(&mut self) {
+        // Always stop and join the background renewer BEFORE releasing leases.
+        if let Some(mut renewer) = self.renewer.take() {
+            renewer.stop_and_join();
+        }
+        if self.armed {
+            self.armed = false;
+            for &lease_id in &self.lease_ids {
+                let _ = self.client.release_lease(lease_id);
+            }
+        }
+    }
+
     /// Stops any background renewer thread and disarms release-on-drop,
     /// returning the managed lease IDs for cross-process handoff.
     #[must_use]
@@ -714,15 +822,7 @@ impl<C: HostCacheOps> fmt::Debug for LeaseGuard<C> {
 
 impl<C: HostCacheOps> Drop for LeaseGuard<C> {
     fn drop(&mut self) {
-        // Always stop and join the background renewer BEFORE releasing leases.
-        if let Some(mut renewer) = self.renewer.take() {
-            renewer.stop_and_join();
-        }
-        if self.armed {
-            for &lease_id in &self.lease_ids {
-                let _ = self.client.release_lease(lease_id);
-            }
-        }
+        self.release();
     }
 }
 
