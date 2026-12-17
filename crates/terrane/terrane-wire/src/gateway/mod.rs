@@ -993,6 +993,18 @@ pub trait GatewayReader {
     fn max_scan_limit(&self) -> u64 {
         u64::MAX
     }
+
+    /// Returns the bounded forward clock-skew tolerance (in seconds) applied
+    /// when comparing a host's wall clock against an object-store-stamped
+    /// [`Timestamp::issued_at`] during `FreshnessMode::Strict` checks.
+    ///
+    /// Defaults to `0` so pure protocol conformance callers remain strictly
+    /// pinned to `ts.issued_at <= now`; runtime daemons (`terraned`,
+    /// `terrane-edge`) override this to
+    /// [`terrane_catalog::DEFAULT_MAX_CLOCK_SKEW_SECS`].
+    fn max_freshness_clock_skew_secs(&self) -> u64 {
+        0
+    }
 }
 
 /// Full read-write gateway configuration interface (`Terrane.Wire.Gateway.Config`).

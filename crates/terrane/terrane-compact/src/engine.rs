@@ -506,9 +506,12 @@ impl<B: ObjectStore> Compactor<B> {
 
         match existing {
             None => {
-                let (_, store_now) = self.read_store_record().await?;
+                let (fresh_store, store_now) = self.read_store_record().await?;
+                if fresh_store.uuid != store_record.uuid {
+                    return Err(CompactError::StoreUuidRotated);
+                }
                 let lease = takeover_lease(
-                    &store_record.uuid,
+                    &fresh_store.uuid,
                     None,
                     self.config.holder.as_bytes(),
                     store_now,
@@ -522,7 +525,7 @@ impl<B: ObjectStore> Compactor<B> {
                 let encoded = Bytes::from(lease.encode()?);
                 match self.store.backend().create(&lease_key, encoded).await? {
                     CreateOutcome::Created { etag, store_now } => Ok(ActiveCompactLease {
-                        store_record,
+                        store_record: fresh_store,
                         lease,
                         etag,
                         fencing_deadline_boottime: self.compute_fencing_deadline(boot_before),
@@ -581,8 +584,8 @@ impl<B: ObjectStore> Compactor<B> {
         &self,
         active: &mut ActiveCompactLease,
     ) -> Result<(), CompactError> {
-        let store_now = self.verify_store_uuid(active).await?;
         let boot_before = self.clock.boottime_secs();
+        let store_now = self.verify_store_uuid(active).await?;
         let Some(renewed) = renew_lease(
             &active.lease,
             &active.store_record.uuid,
@@ -612,6 +615,58 @@ impl<B: ObjectStore> Compactor<B> {
         }
     }
 
+    /// Atomically advances the active lease's fencing epoch strictly above
+    /// `min_epoch` (e.g., to step past an orphaned snapshot-less manifest slot)
+    /// while preserving lease ownership via CAS.
+    async fn advance_lease_epoch(
+        &self,
+        active: &mut ActiveCompactLease,
+        min_epoch: u64,
+    ) -> Result<(), CompactError> {
+        let boot_before = self.clock.boottime_secs();
+        let store_now = self.verify_store_uuid(active).await?;
+        if !active.lease.permits(
+            &active.store_record.uuid,
+            self.config.holder.as_bytes(),
+            active.lease.epoch,
+            store_now,
+        ) {
+            return Err(CompactError::LeaseFencingExpired);
+        }
+        let next_epoch = active
+            .lease
+            .epoch
+            .max(min_epoch)
+            .checked_add(1)
+            .ok_or(CompactError::LeaseLost)?;
+        let new_expires = store_now
+            .checked_add(self.config.lease_term_secs)
+            .ok_or(CompactError::LeaseLost)?
+            .max(active.lease.expires_at);
+        let advanced = CompactLease {
+            epoch: next_epoch,
+            expires_at: new_expires,
+            ..active.lease.clone()
+        };
+        let lease_key = self.lease_key()?;
+        let encoded = Bytes::from(advanced.encode()?);
+        match self
+            .store
+            .backend()
+            .swap(&lease_key, &active.etag, encoded)
+            .await?
+        {
+            SwapOutcome::Swapped { etag, store_now } => {
+                active.lease = advanced;
+                active.etag = etag;
+                active.store_now = store_now;
+                active.fencing_deadline_boottime = self.compute_fencing_deadline(boot_before);
+                Ok(())
+            }
+            SwapOutcome::Mismatch => Err(CompactError::LeaseLost),
+        }
+    }
+
     /// Runs a single compaction (or timestamp-refresh) tick, acquiring a fresh
     /// per-domain compaction lease first.
     ///
@@ -625,9 +680,9 @@ impl<B: ObjectStore> Compactor<B> {
     }
 
     async fn dry_run_lease(&self) -> Result<ActiveCompactLease, CompactError> {
+        let boot_before = self.clock.boottime_secs();
         let (store_record, store_now) = self.read_store_record().await?;
         let observed_max_epoch = self.observed_max_manifest_epoch().await?;
-        let boot_before = self.clock.boottime_secs();
         let lease = takeover_lease(
             &store_record.uuid,
             None,
@@ -676,7 +731,7 @@ impl<B: ObjectStore> Compactor<B> {
         };
 
         let result = self.execute_tick(&mut lease).await;
-        if result.is_ok() {
+        if result.is_ok() || matches!(result, Err(CompactError::ManifestVanished { .. })) {
             *held_lease = Some(lease);
         }
         result
@@ -713,12 +768,17 @@ impl<B: ObjectStore> Compactor<B> {
                 snapshot_slots.insert((epoch, seq));
             }
         }
+        let mut listed_manifest_slots: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut max_listed_manifest_epoch: u64 = 0;
         let manifest_keys: Vec<String> = manifest_entries
             .iter()
             .filter_map(|entry| {
-                if let Ok(CatalogKey::Manifest { domain, .. }) = CatalogKey::parse(&entry.key)
+                if let Ok(CatalogKey::Manifest { domain, epoch, seq }) =
+                    CatalogKey::parse(&entry.key)
                     && domain == self.config.domain
                 {
+                    listed_manifest_slots.insert((epoch, seq));
+                    max_listed_manifest_epoch = max_listed_manifest_epoch.max(epoch);
                     Some(entry.key.clone())
                 } else {
                     None
@@ -728,11 +788,12 @@ impl<B: ObjectStore> Compactor<B> {
         let manifest_futs: Vec<_> = manifest_keys
             .iter()
             .map(|key| async move {
-                let res = self.store.backend().get(key).await?.ok_or_else(|| {
-                    CompactError::CorruptCatalogState {
-                        detail: format!("listed manifest `{key}` vanished before load"),
-                    }
-                })?;
+                let res = self
+                    .store
+                    .backend()
+                    .get(key)
+                    .await?
+                    .ok_or_else(|| CompactError::ManifestVanished { key: key.clone() })?;
                 let m = Manifest::decode(&res.value)?;
                 Ok::<_, CompactError>((key.as_bytes().to_vec(), m))
             })
@@ -749,16 +810,36 @@ impl<B: ObjectStore> Compactor<B> {
             &keyed_manifests,
         );
         if !keyed_manifests.is_empty() && latest_manifest.is_none() {
-            return Err(CompactError::CorruptCatalogState {
-                detail: format!(
-                    "domain `{dom_str}` has {} manifest(s) but none could be resolved (equivocation or missing snapshots)",
-                    keyed_manifests.len()
-                ),
+            let has_snapshot_backed = keyed_manifests.iter().any(|(_, m)| {
+                m.catalog_id == catalog_id
+                    && m.domain == self.config.domain
+                    && m.is_well_formed()
+                    && snapshot_slots.contains(&(m.compactor_epoch, m.seq))
             });
+            if has_snapshot_backed {
+                return Err(CompactError::CorruptCatalogState {
+                    detail: format!(
+                        "domain `{dom_str}` has {} manifest(s) with snapshot(s) but none could be resolved (equivocation or broken chain)",
+                        keyed_manifests.len()
+                    ),
+                });
+            }
+            // All listed manifests lack a companion Snapshot (e.g., an earlier
+            // compactor crashed after writing `seq = 1` Manifest and before
+            // writing its Snapshot). Treat as no accepted manifest yet so a new
+            // epoch writes `(epoch + 1, seq = 1)` + Snapshot cleanly rather
+            // than permanently bricking the domain.
+            tracing::warn!(
+                domain = %dom_str,
+                orphan_manifests = keyed_manifests.len(),
+                "ignoring orphaned snapshot-less manifests and compacting fresh from seq = 1"
+            );
         }
 
-        // 2. Scan per-writer L0 WAL slots strictly after each writer's committed
-        //    watermark (`seq > wm.seq`), skipping already-compacted immutable WALs.
+        // 2. Scan per-writer L0 WAL slots starting at each writer's committed
+        //    watermark (`seq >= wm.seq`) so `scan_writer_slots` detects
+        //    watermark-boundary equivocation or corruption while skipping
+        //    strictly older already-compacted WALs (`seq < wm.seq`).
         let mut new_watermarks: BTreeMap<Vec<u8>, Watermark> = BTreeMap::new();
         if let Some(prev) = &latest_manifest {
             for (w, wm) in &prev.watermarks {
@@ -779,7 +860,7 @@ impl<B: ObjectStore> Compactor<B> {
                         seq,
                     } if domain == self.config.domain => {
                         let wm_seq = new_watermarks.get(&writer).map_or(0, |wm| wm.seq);
-                        if seq <= wm_seq {
+                        if seq < wm_seq {
                             continue;
                         }
                         pending_wal_specs.push((writer, seq, entry.modified, entry.key.clone()));
@@ -810,7 +891,9 @@ impl<B: ObjectStore> Compactor<B> {
                                     server_created_at: modified,
                                     segment: seg,
                                 };
-                                if self.validate_pulled_segment(cid, &ps) {
+                                if ps.segment.header.writer_id == writer
+                                    && self.validate_pulled_segment(cid, &ps)
+                                {
                                     Some(PulledSlot::Valid(Box::new(ps)))
                                 } else {
                                     Some(PulledSlot::Corrupt(seq))
@@ -863,39 +946,15 @@ impl<B: ObjectStore> Compactor<B> {
                     }
                 }
                 OverlayResult::GapDetected { .. } | OverlayResult::CorruptChain { .. } => {
-                    // Isolate faulty writer cleanly: fold only contiguous valid
-                    // prefix strictly before the gap/corrupt slot, and never
-                    // poison healthy writers.
-                    let mut prefix_wm = wm;
-                    let mut valid_by_seq: BTreeMap<u64, PulledSegment> = BTreeMap::new();
-                    for slot in slots {
-                        if let PulledSlot::Valid(ps) = slot
-                            && ps.segment.header.seq > wm.seq
-                        {
-                            valid_by_seq.insert(ps.segment.header.seq, *ps);
-                        }
-                    }
-                    let mut next_seq = wm.seq.saturating_add(1);
-                    while let Some(ps) = valid_by_seq.remove(&next_seq) {
-                        if ps.segment.header.prev_wal_hash != prefix_wm.wal_hash {
-                            break;
-                        }
-                        let Ok(sh) = segment_hash(&ps.segment) else {
-                            break;
-                        };
-                        for (pid, nonce) in &ps.segment.header.delta_packs {
-                            if let Ok(nonce_arr) = <[u8; NONCE_BYTES]>::try_from(nonce.as_slice()) {
-                                newly_compacted_deltas.push((writer.clone(), *pid, nonce_arr));
-                            }
-                        }
-                        new_attributed.extend(attribute_segment(&ps));
-                        prefix_wm = Watermark {
-                            seq: next_seq,
-                            wal_hash: sh,
-                        };
-                        report.wal_segments_folded += 1;
-                        next_seq = next_seq.saturating_add(1);
-                    }
+                    // Isolate faulty writer cleanly: fold only the unambiguous
+                    // contiguous valid prefix strictly before any gap, corrupt
+                    // slot, or equivocating duplicate seq, and never advance
+                    // past a compromised watermark boundary.
+                    let (prefix_entries, prefix_deltas, prefix_wm, folded) =
+                        fold_contiguous_valid_prefix(&writer, wm, &slots);
+                    new_attributed.extend(prefix_entries);
+                    newly_compacted_deltas.extend(prefix_deltas);
+                    report.wal_segments_folded += folded;
                     if prefix_wm.seq > wm.seq {
                         new_watermarks.insert(writer, prefix_wm);
                     }
@@ -1065,6 +1124,19 @@ impl<B: ObjectStore> Compactor<B> {
             Some(prev) => (prev.seq.saturating_add(1), prev.seq, manifest_hash(prev)?),
             None => (1, 0, GENESIS_HASH),
         };
+        if listed_manifest_slots.contains(&(lease.lease.epoch, next_seq)) {
+            if self.config.dry_run {
+                lease.lease.epoch = lease
+                    .lease
+                    .epoch
+                    .max(max_listed_manifest_epoch)
+                    .saturating_add(1);
+            } else {
+                self.advance_lease_epoch(lease, max_listed_manifest_epoch)
+                    .await?;
+            }
+            report.lease_epoch = lease.lease.epoch;
+        }
         let watermarks_vec: Vec<(Vec<u8>, Watermark)> = new_watermarks.into_iter().collect();
         let next_manifest = Manifest {
             catalog_id: catalog_id.clone(),
@@ -1798,6 +1870,101 @@ impl<B: ObjectStore> Compactor<B> {
     }
 }
 
+/// Folds only the unambiguous, contiguous valid WAL prefix strictly before any
+/// gap, corrupt slot, or equivocating duplicate sequence number.
+///
+/// Refuses to advance past `wm` if slot `wm.seq` itself is corrupt or
+/// equivocates against `wm.wal_hash`.
+type PrefixFoldResult = (
+    Vec<AttributedEntry>,
+    Vec<(Vec<u8>, Digest, [u8; NONCE_BYTES])>,
+    Watermark,
+    usize,
+);
+
+fn fold_contiguous_valid_prefix(
+    writer: &[u8],
+    wm: Watermark,
+    slots: &[PulledSlot],
+) -> PrefixFoldResult {
+    // Never advance past a compromised watermark boundary.
+    if wm.seq > 0 {
+        let watermark_compromised = slots.iter().any(|slot| match slot {
+            PulledSlot::Corrupt(seq) => *seq == wm.seq,
+            PulledSlot::Valid(ps) => {
+                ps.segment.header.writer_id == writer
+                    && ps.segment.header.seq == wm.seq
+                    && segment_hash(&ps.segment).ok() != Some(wm.wal_hash)
+            }
+        });
+        if watermark_compromised {
+            return (Vec::new(), Vec::new(), wm, 0);
+        }
+    }
+
+    let mut poisoned_seqs: BTreeSet<u64> = BTreeSet::new();
+    let mut valid_by_seq: BTreeMap<u64, (Digest, PulledSegment)> = BTreeMap::new();
+
+    for slot in slots {
+        match slot {
+            PulledSlot::Corrupt(seq) if *seq > wm.seq => {
+                poisoned_seqs.insert(*seq);
+            }
+            PulledSlot::Valid(ps)
+                if ps.segment.header.writer_id == writer && ps.segment.header.seq > wm.seq =>
+            {
+                let seq = ps.segment.header.seq;
+                let Ok(sh) = segment_hash(&ps.segment) else {
+                    poisoned_seqs.insert(seq);
+                    continue;
+                };
+                match valid_by_seq.get_mut(&seq) {
+                    None => {
+                        valid_by_seq.insert(seq, (sh, (**ps).clone()));
+                    }
+                    Some((existing_hash, existing_ps)) => {
+                        if *existing_hash != sh {
+                            // Equivocation: > 1 distinct valid segment at `seq`.
+                            poisoned_seqs.insert(seq);
+                        } else if ps.server_created_at < existing_ps.server_created_at {
+                            *existing_ps = (**ps).clone();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut entries = Vec::new();
+    let mut deltas = Vec::new();
+    let mut prefix_wm = wm;
+    let mut folded = 0usize;
+    let mut next_seq = wm.seq.saturating_add(1);
+
+    while !poisoned_seqs.contains(&next_seq)
+        && let Some((sh, ps)) = valid_by_seq.remove(&next_seq)
+    {
+        if ps.segment.header.prev_wal_hash != prefix_wm.wal_hash {
+            break;
+        }
+        for (pid, nonce) in &ps.segment.header.delta_packs {
+            if let Ok(nonce_arr) = <[u8; NONCE_BYTES]>::try_from(nonce.as_slice()) {
+                deltas.push((writer.to_vec(), *pid, nonce_arr));
+            }
+        }
+        entries.extend(attribute_segment(&ps));
+        prefix_wm = Watermark {
+            seq: next_seq,
+            wal_hash: sh,
+        };
+        folded += 1;
+        next_seq = next_seq.saturating_add(1);
+    }
+
+    (entries, deltas, prefix_wm, folded)
+}
+
 /// Sorts and merges overlapping or adjacent inclusive shard index ranges.
 fn coalesce_shard_runs(mut raw: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     raw.sort_unstable();
@@ -2236,6 +2403,549 @@ mod tests {
         assert_eq!(m2.tree_root, full_hc.root);
         assert_eq!(m2.hotcache_hash, full_hc_hash);
 
+        Ok(())
+    }
+
+    fn make_test_writer_token(
+        issuer_sk: &SigningKey,
+        writer_sk: &SigningKey,
+        writer_name: &[u8],
+    ) -> Result<terrane_authz::Token, Box<dyn std::error::Error>> {
+        let root = RootBlock {
+            subject: writer_name.to_vec(),
+            grants: vec![
+                Grant {
+                    domain: Domain::Public,
+                    pattern: Pattern {
+                        segments: vec![
+                            Segment::Literal(b"wal".to_vec()),
+                            Segment::Literal(writer_name.to_vec()),
+                        ],
+                        rest: false,
+                    },
+                    verbs: vec![Verb::Commit],
+                },
+                Grant {
+                    domain: Domain::Public,
+                    pattern: Pattern {
+                        segments: vec![Segment::Literal(b"catalog".to_vec())],
+                        rest: true,
+                    },
+                    verbs: vec![Verb::Commit],
+                },
+            ],
+            expiry: 50_000,
+            holder: writer_sk.verifying_key().to_bytes().to_vec(),
+            claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), writer_name.to_vec())],
+        };
+        Ok(issue_token_ed25519(issuer_sk, root)?)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_test_wal_segment(
+        catalog_id: &[u8],
+        writer_name: &[u8],
+        writer_sk: &SigningKey,
+        token: terrane_authz::Token,
+        seq: u64,
+        prev_hash: Digest,
+        key_name: &[u8],
+        attested_at: u64,
+    ) -> Result<WalSegment, Box<dyn std::error::Error>> {
+        let mut batch = MicroBatch::empty(16, 65_536, 16);
+        batch.stage_entry(
+            WalEntry {
+                ns: b"nix".to_vec(),
+                key: key_name.to_vec(),
+                content_id: Digest::new(*blake3::hash(key_name).as_bytes()),
+                metadata: b"m".to_vec(),
+                attested_at,
+                kind: EntryKind::Live,
+            },
+            &[],
+        );
+        Ok(batch.flush_segment(
+            &Ed25519StrictScheme,
+            catalog_id.to_vec(),
+            Domain::Public,
+            writer_name.to_vec(),
+            seq,
+            prev_hash,
+            0,
+            token,
+            &writer_sk.to_bytes(),
+            Vec::new(),
+        )?)
+    }
+
+    #[tokio::test]
+    async fn compactor_recovers_from_orphan_snapshotless_seq1_and_fails_closed_on_equivocation()
+    -> TestResult {
+        let bucket = MemoryBucket::with_clock(2_000, 0);
+        let nonces = CounterNonceSource::default();
+        let store_rec = StoreRecord::new([0xD1; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let issuer_sk = SigningKey::from_bytes(&[0x12; 32]);
+        let writer_sk = SigningKey::from_bytes(&[0x23; 32]);
+        let token = make_test_writer_token(&issuer_sk, &writer_sk, b"w1")?;
+        let seg1 = make_test_wal_segment(
+            &store_rec.catalog_id(),
+            b"w1",
+            &writer_sk,
+            token,
+            1,
+            GENESIS_HASH,
+            b"pkg-1",
+            2_000,
+        )?;
+        let seg_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"w1".to_vec(),
+            seq: 1,
+        })
+        .render()?;
+        let _ = bucket.create(&seg_key, Bytes::from(seg1.encode()?)).await?;
+
+        // Seed an orphaned snapshot-less Manifest at (epoch = 1, seq = 1),
+        // simulating a crash right between Manifest PUT and Snapshot PUT.
+        let (empty_hc, _) = build_hotcache_with_shards(&[], DEFAULT_BLOOM_BITS)?;
+        let empty_hc_hash = domain_hash(HOTCACHE_DOMAIN, &empty_hc.encode()?);
+        let orphan_m = Manifest {
+            catalog_id: store_rec.catalog_id().to_vec(),
+            domain: Domain::Public,
+            seq: 1,
+            prev_seq: 0,
+            prev_manifest_hash: GENESIS_HASH,
+            tree_root: empty_hc.root,
+            pack_dir_root: pack_dir_tree_root(&[])?,
+            watermarks: Vec::new(),
+            recall_root: RecallSet::empty().root(),
+            hotcache_hash: empty_hc_hash,
+            compactor_epoch: 1,
+            created_at: 2_000,
+        };
+        let orphan_key = (CatalogKey::Manifest {
+            domain: Domain::Public,
+            epoch: 1,
+            seq: 1,
+        })
+        .render()?;
+        let _ = bucket
+            .create(&orphan_key, Bytes::from(orphan_m.encode()?))
+            .await?;
+
+        let keys = CompactorKeys::new([0x34; 32], [0x45; 32])?;
+        let mut config = CompactorConfig::with_defaults("compactor-orphan", Domain::Public, keys);
+        config
+            .issuer_keys
+            .push(issuer_sk.verifying_key().to_bytes().to_vec());
+        let clock = Arc::new(ManualClock::new(10, 2_000));
+        let compactor = Compactor::open(bucket, "", &nonces, clock, config).await?;
+
+        // Recovery must succeed on epoch >= 2 instead of bricking with CorruptCatalogState.
+        let mut held = None;
+        let report = compactor.run_once_with_lease(&mut held).await?;
+        assert!(report.compacted);
+        assert_eq!(report.manifest_seq, 1);
+        assert!(report.lease_epoch >= 2);
+        assert_eq!(report.wal_segments_folded, 1);
+
+        // Now inject genuine equivocation among snapshot-backed manifests:
+        // place a valid snapshot-backed manifest under a mismatched key (epoch=99, seq=1).
+        let snap_key = (CatalogKey::Snapshot {
+            domain: Domain::Public,
+            epoch: report.lease_epoch,
+            seq: 1,
+        })
+        .render()?;
+        assert!(compactor.store().backend().get(&snap_key).await?.is_some());
+        let live_m_key = (CatalogKey::Manifest {
+            domain: Domain::Public,
+            epoch: report.lease_epoch,
+            seq: 1,
+        })
+        .render()?;
+        let live_m_bytes = compactor
+            .store()
+            .backend()
+            .get(&live_m_key)
+            .await?
+            .ok_or("missing live manifest")?
+            .value;
+        let bad_key = (CatalogKey::Manifest {
+            domain: Domain::Public,
+            epoch: 99,
+            seq: 1,
+        })
+        .render()?;
+        let _ = compactor
+            .store()
+            .backend()
+            .create(&bad_key, live_m_bytes)
+            .await?;
+
+        let err = compactor.run_once_with_lease(&mut held).await;
+        assert!(matches!(err, Err(CompactError::CorruptCatalogState { .. })));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compactor_detects_watermark_equivocation_at_wm_seq() -> TestResult {
+        let bucket = MemoryBucket::with_clock(2_000, 0);
+        let nonces = CounterNonceSource::default();
+        let store_rec = StoreRecord::new([0xD2; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let issuer_sk = SigningKey::from_bytes(&[0x13; 32]);
+        let writer_sk = SigningKey::from_bytes(&[0x24; 32]);
+        let token = make_test_writer_token(&issuer_sk, &writer_sk, b"w1")?;
+
+        let seg1 = make_test_wal_segment(
+            &store_rec.catalog_id(),
+            b"w1",
+            &writer_sk,
+            token.clone(),
+            1,
+            GENESIS_HASH,
+            b"pkg-1",
+            2_000,
+        )?;
+        let seg1_hash = segment_hash(&seg1)?;
+        let seg1_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"w1".to_vec(),
+            seq: 1,
+        })
+        .render()?;
+        let _ = bucket
+            .create(&seg1_key, Bytes::from(seg1.encode()?))
+            .await?;
+
+        let keys = CompactorKeys::new([0x35; 32], [0x46; 32])?;
+        let mut config = CompactorConfig::with_defaults("compactor-wm", Domain::Public, keys);
+        config
+            .issuer_keys
+            .push(issuer_sk.verifying_key().to_bytes().to_vec());
+        let clock = Arc::new(ManualClock::new(10, 2_000));
+        let compactor = Compactor::open(bucket, "", &nonces, clock.clone(), config).await?;
+
+        // Tick 1 establishes watermark wm = (seq=1, wal_hash=seg1_hash).
+        let mut held = None;
+        let r1 = compactor.run_once_with_lease(&mut held).await?;
+        assert!(r1.compacted);
+        assert_eq!(r1.wal_segments_folded, 1);
+
+        // Replace slot `seq=1` with a conflicting valid segment (equivocating
+        // against committed watermark) AND append valid `seq=2` chaining off
+        // the original `seg1_hash`.
+        let seg1_fork = make_test_wal_segment(
+            &store_rec.catalog_id(),
+            b"w1",
+            &writer_sk,
+            token.clone(),
+            1,
+            GENESIS_HASH,
+            b"pkg-1-fork",
+            2_000,
+        )?;
+        let _ = compactor.store().backend().delete(&seg1_key).await?;
+        let _ = compactor
+            .store()
+            .backend()
+            .create(&seg1_key, Bytes::from(seg1_fork.encode()?))
+            .await?;
+
+        let seg2 = make_test_wal_segment(
+            &store_rec.catalog_id(),
+            b"w1",
+            &writer_sk,
+            token,
+            2,
+            seg1_hash,
+            b"pkg-2",
+            2_010,
+        )?;
+        let seg2_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"w1".to_vec(),
+            seq: 2,
+        })
+        .render()?;
+        compactor.store().backend().advance(10);
+        clock.advance(10);
+        let _ = compactor
+            .store()
+            .backend()
+            .create(&seg2_key, Bytes::from(seg2.encode()?))
+            .await?;
+
+        // Tick 2 must detect equivocation at wm.seq == 1, quarantine `w1`, and
+        // refuse to fold `seq=2`.
+        let r2 = compactor.run_once_with_lease(&mut held).await?;
+        assert_eq!(r2.quarantined_writers, 1);
+        assert_eq!(r2.wal_segments_folded, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn fold_contiguous_valid_prefix_stops_before_corrupt_or_equivocating_seq() -> TestResult {
+        let catalog_id = [0xD3; 16];
+        let issuer_sk = SigningKey::from_bytes(&[0x14; 32]);
+        let writer_sk = SigningKey::from_bytes(&[0x25; 32]);
+        let token = make_test_writer_token(&issuer_sk, &writer_sk, b"w1")?;
+
+        let seg1 = make_test_wal_segment(
+            &catalog_id,
+            b"w1",
+            &writer_sk,
+            token.clone(),
+            1,
+            GENESIS_HASH,
+            b"k1",
+            2_000,
+        )?;
+        let h1 = segment_hash(&seg1)?;
+        let seg2a = make_test_wal_segment(
+            &catalog_id,
+            b"w1",
+            &writer_sk,
+            token.clone(),
+            2,
+            h1,
+            b"k2-a",
+            2_005,
+        )?;
+        let h2a = segment_hash(&seg2a)?;
+        let seg2b = make_test_wal_segment(
+            &catalog_id,
+            b"w1",
+            &writer_sk,
+            token.clone(),
+            2,
+            h1,
+            b"k2-b",
+            2_006,
+        )?;
+        let seg3 =
+            make_test_wal_segment(&catalog_id, b"w1", &writer_sk, token, 3, h2a, b"k3", 2_010)?;
+
+        let ps = |seg: WalSegment, seq: u64, ts: u64| PulledSegment {
+            segment: seg,
+            key_seq: seq,
+            server_created_at: ts,
+        };
+
+        // 1. Two distinct valid segments at seq=2 -> must stop strictly before seq=2.
+        let equiv_slots = vec![
+            PulledSlot::Valid(Box::new(ps(seg1.clone(), 1, 2_000))),
+            PulledSlot::Valid(Box::new(ps(seg2a.clone(), 2, 2_005))),
+            PulledSlot::Valid(Box::new(ps(seg2b, 2, 2_006))),
+            PulledSlot::Valid(Box::new(ps(seg3.clone(), 3, 2_010))),
+        ];
+        let (entries, _, tip, folded) =
+            fold_contiguous_valid_prefix(b"w1", Watermark::EMPTY, &equiv_slots);
+        assert_eq!(folded, 1);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(tip.seq, 1);
+
+        // 2. Co-located Corrupt(2) alongside Valid(2) -> must stop strictly before seq=2.
+        let colocated_corrupt = vec![
+            PulledSlot::Valid(Box::new(ps(seg1.clone(), 1, 2_000))),
+            PulledSlot::Valid(Box::new(ps(seg2a.clone(), 2, 2_005))),
+            PulledSlot::Corrupt(2),
+            PulledSlot::Valid(Box::new(ps(seg3, 3, 2_010))),
+        ];
+        let (_, _, tip2, folded2) =
+            fold_contiguous_valid_prefix(b"w1", Watermark::EMPTY, &colocated_corrupt);
+        assert_eq!(folded2, 1);
+        assert_eq!(tip2.seq, 1);
+
+        // 3. Compromised watermark boundary Corrupt(1) when wm.seq == 1 -> folds 0 segments.
+        let wm1 = Watermark {
+            seq: 1,
+            wal_hash: h1,
+        };
+        let bad_wm_slots = vec![
+            PulledSlot::Corrupt(1),
+            PulledSlot::Valid(Box::new(ps(seg2a.clone(), 2, 2_005))),
+        ];
+        let (_, _, tip3, folded3) = fold_contiguous_valid_prefix(b"w1", wm1, &bad_wm_slots);
+        assert_eq!(folded3, 0);
+        assert_eq!(tip3, wm1);
+
+        // 4. Identical duplicate valid segment at seq=1 keeps earlier server_created_at.
+        let dup_slots = vec![
+            PulledSlot::Valid(Box::new(ps(seg1.clone(), 1, 2_010))),
+            PulledSlot::Valid(Box::new(ps(seg1, 1, 2_000))),
+            PulledSlot::Corrupt(2),
+        ];
+        let (dup_entries, _, tip4, folded4) =
+            fold_contiguous_valid_prefix(b"w1", Watermark::EMPTY, &dup_slots);
+        assert_eq!(folded4, 1);
+        assert_eq!(tip4.seq, 1);
+        assert_eq!(dup_entries[0].server_created_at, 2_000);
+        Ok(())
+    }
+
+    /// Test wrapper around [`MemoryBucket`] that can vanish a manifest on its
+    /// first `GET` or advance a [`ManualClock`] during `GET STORE`.
+    struct FaultInjectingStore {
+        inner: MemoryBucket,
+        vanish_manifest_once: std::sync::atomic::AtomicBool,
+        clock_advance_on_store_get: Option<(Arc<ManualClock>, u64)>,
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for FaultInjectingStore {
+        async fn get(
+            &self,
+            key: &str,
+        ) -> Result<Option<terrane_store::GetResult>, terrane_store::StoreError> {
+            if key == "STORE"
+                && let Some((clock, delta)) = &self.clock_advance_on_store_get
+            {
+                clock.advance(*delta);
+            }
+            if key.contains("/manifests/")
+                && !key.ends_with("/_latest")
+                && self
+                    .vanish_manifest_once
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(None);
+            }
+            self.inner.get(key).await
+        }
+
+        async fn get_range(
+            &self,
+            key: &str,
+            offset: u64,
+            len: u64,
+        ) -> Result<Option<Bytes>, terrane_store::StoreError> {
+            self.inner.get_range(key, offset, len).await
+        }
+
+        async fn head(
+            &self,
+            key: &str,
+        ) -> Result<Option<terrane_store::HeadResult>, terrane_store::StoreError> {
+            self.inner.head(key).await
+        }
+
+        async fn create(
+            &self,
+            key: &str,
+            value: Bytes,
+        ) -> Result<CreateOutcome, terrane_store::StoreError> {
+            self.inner.create(key, value).await
+        }
+
+        async fn swap(
+            &self,
+            key: &str,
+            expected_etag: &str,
+            value: Bytes,
+        ) -> Result<SwapOutcome, terrane_store::StoreError> {
+            self.inner.swap(key, expected_etag, value).await
+        }
+
+        async fn delete(&self, key: &str) -> Result<u64, terrane_store::StoreError> {
+            self.inner.delete(key).await
+        }
+
+        async fn list_prefix(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<terrane_store::ListEntry>, terrane_store::StoreError> {
+            self.inner.list_prefix(prefix).await
+        }
+    }
+
+    #[tokio::test]
+    async fn vanished_manifest_returns_transient_error_and_renew_samples_boottime_pre_rpc()
+    -> TestResult {
+        let inner = MemoryBucket::with_clock(2_000, 0);
+        let store_rec = StoreRecord::new([0xD4; 16]);
+        let _ = inner
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let issuer_sk = SigningKey::from_bytes(&[0x15; 32]);
+        let writer_sk = SigningKey::from_bytes(&[0x26; 32]);
+        let token = make_test_writer_token(&issuer_sk, &writer_sk, b"w1")?;
+        let seg1 = make_test_wal_segment(
+            &store_rec.catalog_id(),
+            b"w1",
+            &writer_sk,
+            token,
+            1,
+            GENESIS_HASH,
+            b"pkg-1",
+            2_000,
+        )?;
+        let seg_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"w1".to_vec(),
+            seq: 1,
+        })
+        .render()?;
+        let _ = inner.create(&seg_key, Bytes::from(seg1.encode()?)).await?;
+
+        let clock = Arc::new(ManualClock::new(100, 2_000));
+        let wrapped = FaultInjectingStore {
+            inner,
+            vanish_manifest_once: std::sync::atomic::AtomicBool::new(false),
+            clock_advance_on_store_get: Some((Arc::clone(&clock), 20)),
+        };
+        let nonces = CounterNonceSource::default();
+        let keys = CompactorKeys::new([0x37; 32], [0x48; 32])?;
+        let mut config = CompactorConfig::with_defaults("compactor-fault", Domain::Public, keys);
+        config
+            .issuer_keys
+            .push(issuer_sk.verifying_key().to_bytes().to_vec());
+        config.lease_term_secs = 120;
+        config.lease_margin_secs = 30;
+
+        let clock_dyn: Arc<dyn Clock> = clock.clone();
+        let compactor = Compactor::open(wrapped, "", &nonces, clock_dyn, config).await?;
+
+        // Tick 1 succeeds and establishes manifest seq 1 + held lease.
+        let mut held = None;
+        let r1 = compactor.run_once_with_lease(&mut held).await?;
+        assert!(r1.compacted);
+        let mut active = held.take().ok_or("expected held lease")?;
+
+        // Renewing lease when GET STORE takes 20s must anchor fencing deadline
+        // strictly to `boot_before` (before GET STORE), NOT `boot_after`.
+        let boot_before_renew = clock.boottime_secs();
+        compactor.renew_active_lease(&mut active).await?;
+        assert_eq!(
+            active.fencing_deadline_boottime,
+            boot_before_renew + (120 - 30)
+        );
+        assert_eq!(clock.boottime_secs(), boot_before_renew + 20);
+
+        // Simulate concurrent GC removing a listed manifest before GET:
+        // must return transient `ManifestVanished` and retain `held_lease`.
+        compactor
+            .store()
+            .backend()
+            .vanish_manifest_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        held = Some(active);
+        let err = compactor.run_once_with_lease(&mut held).await;
+        assert!(matches!(err, Err(CompactError::ManifestVanished { .. })));
+        assert!(held.is_some());
+
+        // Immediate retry succeeds using the preserved lease.
+        let r2 = compactor.run_once_with_lease(&mut held).await?;
+        assert_eq!(r2.manifest_seq, 1);
         Ok(())
     }
 }

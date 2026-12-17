@@ -14,9 +14,9 @@ use terrane_authz::{
     verify_ed25519_strict,
 };
 use terrane_catalog::{
-    Endorsement, FreshnessMode, Hotcache, ListedWalObject, Manifest, QuorumPolicy, RecallEntry,
-    RecallSet, Record, Selector, Snapshot, Tier, Timestamp, composite_key, decode_shard,
-    lookup_records, resolve_latest_manifest_keyed,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, Endorsement, FreshnessMode, Hotcache, ListedWalObject, Manifest,
+    QuorumPolicy, RecallEntry, RecallSet, Record, Selector, Snapshot, Tier, Timestamp,
+    composite_key, decode_shard, lookup_records, resolve_latest_manifest_keyed,
 };
 use terrane_core::base::Digest;
 use terrane_core::ident::hex_encode;
@@ -1234,6 +1234,10 @@ impl GatewayReader for EdgeWireReader<'_> {
 
     fn global_recalls(&self) -> RecallSet {
         self.global_recalls.clone()
+    }
+
+    fn max_freshness_clock_skew_secs(&self) -> u64 {
+        DEFAULT_MAX_CLOCK_SKEW_SECS
     }
 }
 
