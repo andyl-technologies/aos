@@ -33,6 +33,7 @@ struct Storage {
     revoke_after_projection: Arc<Mutex<Option<(Arc<Database>, String)>>>,
     compositions: Arc<std::sync::atomic::AtomicUsize>,
     provide_managed_effect: bool,
+    execute_staging_cleanup: bool,
 }
 
 #[async_trait::async_trait]
@@ -207,6 +208,20 @@ impl SurfaceWriteProvider for Storage {
         }))
     }
 
+    async fn cleanup_oci_upload_chunk(
+        &self,
+        claim: &aos_hub_db::db::OciTerminalChunkCleanupClaim,
+    ) -> Result<bool> {
+        if !self.execute_staging_cleanup {
+            return Ok(false);
+        }
+        self.objects
+            .lock()
+            .unwrap()
+            .remove(&claim.chunk().staging_object_key);
+        Ok(true)
+    }
+
     async fn placement_writer(&self, _: &SurfacePlacementRecord) -> Result<Box<dyn SurfaceWrite>> {
         bail!("Native cannot stage manifest bodies")
     }
@@ -230,26 +245,45 @@ impl SurfaceWriteProvider for Storage {
 }
 
 async fn fixture() -> (RpcService, RegistryRecord, OciRepositoryRecord, Storage) {
-    fixture_with_database_and_effect(Arc::new(Database::open_in_memory().await.unwrap()), true)
-        .await
+    fixture_with_database_and_effect(
+        Arc::new(Database::open_in_memory().await.unwrap()),
+        true,
+        false,
+    )
+    .await
+}
+
+async fn fixture_with_staging_cleanup() -> (RpcService, RegistryRecord, OciRepositoryRecord, Storage)
+{
+    fixture_with_database_and_effect(
+        Arc::new(Database::open_in_memory().await.unwrap()),
+        true,
+        true,
+    )
+    .await
 }
 
 async fn fixture_without_managed_effect()
 -> (RpcService, RegistryRecord, OciRepositoryRecord, Storage) {
-    fixture_with_database_and_effect(Arc::new(Database::open_in_memory().await.unwrap()), false)
-        .await
+    fixture_with_database_and_effect(
+        Arc::new(Database::open_in_memory().await.unwrap()),
+        false,
+        false,
+    )
+    .await
 }
 
 #[cfg(feature = "postgres")]
 async fn fixture_with_database(
     db: Arc<Database>,
 ) -> (RpcService, RegistryRecord, OciRepositoryRecord, Storage) {
-    fixture_with_database_and_effect(db, true).await
+    fixture_with_database_and_effect(db, true, false).await
 }
 
 async fn fixture_with_database_and_effect(
     db: Arc<Database>,
     provide_managed_effect: bool,
+    execute_staging_cleanup: bool,
 ) -> (RpcService, RegistryRecord, OciRepositoryRecord, Storage) {
     let org_id = db.create_org("manifest", "Manifest").await.unwrap();
     let org = db.org_by_id(org_id).await.unwrap().unwrap();
@@ -357,6 +391,7 @@ async fn fixture_with_database_and_effect(
         revoke_after_projection: Arc::default(),
         compositions: Arc::default(),
         provide_managed_effect,
+        execute_staging_cleanup,
     };
     let service = RpcService::new(
         db.clone(),
@@ -1654,6 +1689,222 @@ async fn unexpected_managed_effect_is_refused_when_provider_returns_none() {
         0
     );
     assert!(storage.objects.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn hybrid_manifest_and_tagged_index_clean_up_staging_after_catalog_admission() {
+    let (service, registry, repository, storage) = fixture_with_staging_cleanup().await;
+
+    // 1. Push an ImageManifest when cleanup_oci_upload_chunk physically deletes staging.
+    let manifest_bytes = runnable_manifest(&service, &repository, &storage).await;
+    let manifest_digest = Sha256Digest::digest(&manifest_bytes);
+    let manifest_ref = ManifestReference::Digest(manifest_digest);
+    let mut manifest_preflight = preflight(&manifest_bytes);
+    manifest_preflight.media_type = MediaType::OciImageManifest;
+
+    let mut manifest_headers = index_headers(&storage);
+    manifest_headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/vnd.oci.image.manifest.v1+json"),
+    );
+
+    let preflight_response = service
+        .serve_hybrid_manifest(
+            &registry,
+            &repository,
+            storage.owner.clone(),
+            "hub.example.test",
+            manifest_ref.clone(),
+            manifest_headers.clone(),
+            None,
+            Body::from(serde_json::to_vec(&manifest_preflight).unwrap()),
+            "preflight",
+        )
+        .await;
+    assert_eq!(preflight_response.status(), StatusCode::OK);
+    let manifest_admission: HybridOciManifestAdmission = serde_json::from_slice(
+        &to_bytes(preflight_response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    storage.objects.lock().unwrap().insert(
+        manifest_admission.staging_object_key.clone(),
+        manifest_bytes.clone(),
+    );
+    let manifest_query = format!(
+        "{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={}",
+        manifest_admission.upload_id
+    );
+    let manifest_response = service
+        .serve_hybrid_manifest(
+            &registry,
+            &repository,
+            storage.owner.clone(),
+            "hub.example.test",
+            manifest_ref.clone(),
+            manifest_headers,
+            Some(&manifest_query),
+            Body::from("{}"),
+            "complete",
+        )
+        .await;
+    let manifest_status = manifest_response.status();
+    let manifest_body = to_bytes(manifest_response.into_body(), 65536)
+        .await
+        .unwrap();
+    assert_eq!(
+        manifest_status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&manifest_body)
+    );
+
+    let indexed_manifest = service
+        .db
+        .oci_manifest_for_repository(repository.id, &manifest_ref)
+        .await
+        .unwrap()
+        .expect("manifest should be indexed in the catalog");
+    assert_eq!(indexed_manifest.digest, manifest_digest);
+    {
+        let objects = storage.objects.lock().unwrap();
+        assert_eq!(
+            objects
+                .get(&aos_hub_db::db::oci_blob_object_key(manifest_digest))
+                .unwrap(),
+            &manifest_bytes
+        );
+        assert!(
+            !objects.contains_key(&manifest_admission.staging_object_key),
+            "staged manifest chunk should be deleted after catalog admission"
+        );
+    }
+    let manifest_upload = service
+        .db
+        .hybrid_oci_manifest_upload(&manifest_admission.upload_id, &storage.owner, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(manifest_upload.state, "complete");
+    assert_eq!(manifest_upload.cleanup_state, "complete");
+    assert!(manifest_upload.staging_placement_id.is_none());
+    assert!(
+        manifest_upload
+            .materialization_binding_write_revision
+            .is_none()
+    );
+
+    // 2. Push a tagged ImageIndex referencing that manifest under the same cleanup path.
+    let index = aos_oci_types::ImageIndex {
+        schema_version: 2,
+        media_type: Some(MediaType::OciImageIndex),
+        artifact_type: None,
+        manifests: vec![aos_oci_types::Descriptor {
+            media_type: MediaType::OciImageManifest,
+            digest: manifest_digest,
+            size: manifest_bytes.len() as u64,
+            urls: Vec::new(),
+            annotations: aos_oci_types::Annotations::new(),
+            data: None,
+            artifact_type: None,
+            platform: Some(aos_oci_types::Platform::linux_amd64()),
+        }],
+        subject: None,
+        annotations: aos_oci_types::Annotations::new(),
+    };
+    let index_bytes = aos_oci_types::to_canonical_json(&index).unwrap();
+    let index_digest = Sha256Digest::digest(&index_bytes);
+    let mut index_preflight = preflight(&index_bytes);
+    index_preflight.media_type = MediaType::OciImageIndex;
+    let tag_ref = ManifestReference::Tag(aos_oci_types::Tag::parse("v1").unwrap());
+
+    let index_preflight_response = service
+        .serve_hybrid_manifest(
+            &registry,
+            &repository,
+            storage.owner.clone(),
+            "hub.example.test",
+            tag_ref.clone(),
+            index_headers(&storage),
+            None,
+            Body::from(serde_json::to_vec(&index_preflight).unwrap()),
+            "preflight",
+        )
+        .await;
+    assert_eq!(index_preflight_response.status(), StatusCode::OK);
+    let index_admission: HybridOciManifestAdmission = serde_json::from_slice(
+        &to_bytes(index_preflight_response.into_body(), 4096)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    storage.objects.lock().unwrap().insert(
+        index_admission.staging_object_key.clone(),
+        index_bytes.clone(),
+    );
+    let index_query = format!(
+        "{HYBRID_OCI_MANIFEST_UPLOAD_QUERY}={}",
+        index_admission.upload_id
+    );
+    let index_response = service
+        .serve_hybrid_manifest(
+            &registry,
+            &repository,
+            storage.owner.clone(),
+            "hub.example.test",
+            tag_ref.clone(),
+            index_headers(&storage),
+            Some(&index_query),
+            Body::from("{}"),
+            "complete",
+        )
+        .await;
+    let index_status = index_response.status();
+    let index_body = to_bytes(index_response.into_body(), 65536).await.unwrap();
+    assert_eq!(
+        index_status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&index_body)
+    );
+
+    let indexed_tag = service
+        .db
+        .oci_manifest_for_repository(repository.id, &tag_ref)
+        .await
+        .unwrap()
+        .expect("tagged index should be indexed in the catalog");
+    assert_eq!(indexed_tag.digest, index_digest);
+    {
+        let objects = storage.objects.lock().unwrap();
+        assert_eq!(
+            objects
+                .get(&aos_hub_db::db::oci_blob_object_key(index_digest))
+                .unwrap(),
+            &index_bytes
+        );
+        assert!(
+            !objects.contains_key(&index_admission.staging_object_key),
+            "staged index chunk should be deleted after catalog admission"
+        );
+    }
+    let index_upload = service
+        .db
+        .hybrid_oci_manifest_upload(&index_admission.upload_id, &storage.owner, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(index_upload.state, "complete");
+    assert_eq!(index_upload.cleanup_state, "complete");
+    assert!(index_upload.staging_placement_id.is_none());
+    assert!(
+        index_upload
+            .materialization_binding_write_revision
+            .is_none()
+    );
 }
 
 #[cfg(feature = "postgres")]
