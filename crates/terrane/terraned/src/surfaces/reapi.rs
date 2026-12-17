@@ -10,7 +10,9 @@ use std::collections::BTreeSet;
 use std::io::Read as _;
 
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderName, Method, Response, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Full};
 use prost::Message as _;
 use serde_json::json;
 use terrane_authz::Verb;
@@ -43,9 +45,16 @@ use super::{
 /// Maximum aggregate batch size advertised in REAPI `CacheCapabilities` (64 MiB).
 const REAPI_MAX_BATCH_BYTES: i64 = 64 * 1024 * 1024;
 
+/// Maximum number of blob entries accepted in a single `BatchUpdateBlobs` RPC.
+const MAX_BATCH_UPDATE_ENTRIES: usize = 4096;
+
 /// Maximum cumulative response bytes allowed across all entries in a single
 /// `BatchReadBlobs` request (64 MiB), including duplicate digests.
 const MAX_BATCH_READ_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum payload chunk size per `google.bytestream.ReadResponse` message
+/// (2 MiB, staying comfortably below standard 4 MiB gRPC `max_recv_message_size`).
+const BYTESTREAM_READ_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 
 /// Standard gRPC `RESOURCE_EXHAUSTED` status code.
 const GRPC_RESOURCE_EXHAUSTED: i32 = 8;
@@ -95,7 +104,10 @@ enum ParsedReapiCall {
     BatchReadBlobs(BatchReadBlobsRequest),
     BatchUpdateBlobs(BatchUpdateBlobsRequest),
     GetActionResult(GetActionResultRequest),
-    UpdateActionResult(UpdateActionResultRequest),
+    UpdateActionResult {
+        req: Box<UpdateActionResultRequest>,
+        raw_action_result: Option<Vec<u8>>,
+    },
     ByteStreamRead {
         req: ReadRequest,
         digest: BlobDigest,
@@ -330,9 +342,10 @@ impl SurfaceRegistry {
                 self.handle_batch_update_blobs(req, &resolved)
             }
             ParsedReapiCall::GetActionResult(req) => self.handle_get_action_result(req, &resolved),
-            ParsedReapiCall::UpdateActionResult(req) => {
-                self.handle_update_action_result(req, &resolved)
-            }
+            ParsedReapiCall::UpdateActionResult {
+                req,
+                raw_action_result,
+            } => self.handle_update_action_result(*req, raw_action_result, &resolved),
             ParsedReapiCall::ByteStreamRead {
                 req,
                 digest,
@@ -393,12 +406,16 @@ impl SurfaceRegistry {
         None
     }
 
-    fn effective_reapi_policy(&self, target_domain: &Domain) -> SurfaceExposurePolicy {
+    pub(crate) fn effective_reapi_policy(&self, target_domain: &Domain) -> SurfaceExposurePolicy {
         let mut policy = self.reapi_policy.clone();
         policy.domain = target_domain.clone();
         // Unauthenticated public_read MUST ONLY apply to Domain::Public, never
         // to Domain::Private(_), regardless of the exposure's default domain.
         policy.public_read = self.reapi_policy.public_read && *target_domain == Domain::Public;
+        // Private domains always collapse auth/authz errors to NOT_FOUND so
+        // callers cannot probe tenant existence.
+        policy.hide_existence =
+            self.reapi_policy.hide_existence || matches!(target_domain, Domain::Private(_));
         policy
     }
 
@@ -510,10 +527,17 @@ impl SurfaceRegistry {
                         "invalid UpdateActionResultRequest",
                     )
                 })?;
+                let raw_action_result = extract_proto_length_delimited_field(frames[0], 3);
                 let resolved = self
                     .resolve_reapi_instance(&req.instance_name)
                     .ok_or_else(|| fail(None, GRPC_NOT_FOUND, "unknown instance_name"))?;
-                Ok((ParsedReapiCall::UpdateActionResult(req), resolved))
+                Ok((
+                    ParsedReapiCall::UpdateActionResult {
+                        req: Box::new(req),
+                        raw_action_result,
+                    },
+                    resolved,
+                ))
             }
             "/google.bytestream.ByteStream/Read" => {
                 let req = ReadRequest::decode(frames[0]).map_err(|_| {
@@ -823,8 +847,42 @@ impl SurfaceRegistry {
         let Some(alg) = digest_alg_from_proto(req.digest_function) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "unsupported digest_function");
         };
+        if req.requests.len() > MAX_BATCH_UPDATE_ENTRIES {
+            return grpc_error(
+                GRPC_RESOURCE_EXHAUSTED,
+                "BatchUpdateBlobs entry count exceeds limit",
+            );
+        }
         let max_pack = self.max_pack;
-        let max_pack_u64 = max_pack as u64;
+        let batch_budget = usize::try_from(REAPI_MAX_BATCH_BYTES)
+            .unwrap_or(usize::MAX)
+            .min(max_pack);
+        let batch_budget_u64 = batch_budget as u64;
+
+        // Enforce cumulative declared byte cap BEFORE reading or decompressing
+        // any blob in the batch.
+        let mut declared_total: u64 = 0;
+        for entry in &req.requests {
+            if let Some(d) = &entry.digest
+                && let Ok(size) = u64::try_from(d.size_bytes)
+            {
+                let Some(next_total) = declared_total.checked_add(size) else {
+                    return grpc_error(
+                        GRPC_RESOURCE_EXHAUSTED,
+                        "BatchUpdateBlobs cumulative size exceeds limit",
+                    );
+                };
+                if next_total > batch_budget_u64 {
+                    return grpc_error(
+                        GRPC_RESOURCE_EXHAUSTED,
+                        "BatchUpdateBlobs cumulative size exceeds limit",
+                    );
+                }
+                declared_total = next_total;
+            }
+        }
+
+        let mut cumulative_bytes: usize = 0;
         let mut responses = Vec::with_capacity(req.requests.len());
         for entry in req.requests {
             let proto_d = entry.digest.clone();
@@ -838,18 +896,24 @@ impl SurfaceRegistry {
                 });
                 continue;
             };
-            if blob_digest.size > max_pack_u64 {
-                responses.push(BatchUpdateBlobsResponseEntry {
-                    digest: proto_d,
-                    status: Some(ProtoStatus::error(
-                        GRPC_INVALID_ARGUMENT,
-                        "blob size exceeds maximum allowed payload",
-                    )),
-                });
-                continue;
+            let remaining_budget = batch_budget.saturating_sub(cumulative_bytes);
+            let remaining_budget_u64 = remaining_budget as u64;
+            if blob_digest.size > remaining_budget_u64 {
+                return grpc_error(
+                    GRPC_RESOURCE_EXHAUSTED,
+                    "BatchUpdateBlobs cumulative decompressed size exceeds limit",
+                );
             }
             let raw = match entry.compressor {
-                COMPRESSOR_IDENTITY => entry.data,
+                COMPRESSOR_IDENTITY => {
+                    if entry.data.len() > remaining_budget {
+                        return grpc_error(
+                            GRPC_RESOURCE_EXHAUSTED,
+                            "BatchUpdateBlobs cumulative size exceeds limit",
+                        );
+                    }
+                    entry.data
+                }
                 COMPRESSOR_ZSTD => {
                     let Ok(decoder) = zstd::stream::read::Decoder::new(entry.data.as_slice())
                     else {
@@ -862,12 +926,12 @@ impl SurfaceRegistry {
                         });
                         continue;
                     };
-                    let capped_size = blob_digest.size.min(max_pack_u64);
+                    let capped_size = blob_digest.size.min(remaining_budget_u64);
                     let limit = capped_size.saturating_add(1);
                     let mut out = Vec::new();
                     if decoder.take(limit).read_to_end(&mut out).is_err()
                         || out.len() as u64 != blob_digest.size
-                        || out.len() > max_pack
+                        || out.len() > remaining_budget
                     {
                         responses.push(BatchUpdateBlobsResponseEntry {
                             digest: proto_d,
@@ -891,6 +955,7 @@ impl SurfaceRegistry {
                     continue;
                 }
             };
+            cumulative_bytes = cumulative_bytes.saturating_add(raw.len());
             let write_result = {
                 let empty_state;
                 let state = match self.reapi_state_ref(resolved.domain_key.as_deref()) {
@@ -961,6 +1026,7 @@ impl SurfaceRegistry {
     fn handle_update_action_result(
         &mut self,
         req: UpdateActionResultRequest,
+        raw_action_result: Option<Vec<u8>>,
         resolved: &ResolvedReapiInstance,
     ) -> Response<Body> {
         let Some(alg) = digest_alg_from_proto(req.digest_function) else {
@@ -1000,7 +1066,10 @@ impl SurfaceRegistry {
             );
         }
 
-        let encoded_ar = action_result.encode_to_vec();
+        // Preserve the original verified wire bytes of `action_result` when
+        // available so symlinks, execution_metadata, node_properties, and any
+        // future REAPI extension fields round-trip losslessly.
+        let encoded_ar = raw_action_result.unwrap_or_else(|| action_result.encode_to_vec());
         let next_state = {
             let empty_state;
             let state = match self.reapi_state_ref(resolved.domain_key.as_deref()) {
@@ -1030,7 +1099,7 @@ impl SurfaceRegistry {
             }
         };
         *self.reapi_state_mut(resolved.domain_key.as_deref()) = next_state;
-        grpc_ok(&action_result)
+        grpc_ok_raw(&encoded_ar)
     }
 
     fn handle_bytestream_read(
@@ -1067,11 +1136,25 @@ impl SurfaceRegistry {
         let slice = if req.read_limit > 0 {
             let limit = usize::try_from(req.read_limit).unwrap_or(usize::MAX);
             let end = offset.saturating_add(limit).min(payload.len());
-            payload[offset..end].to_vec()
+            &payload[offset..end]
         } else {
-            payload[offset..].to_vec()
+            &payload[offset..]
         };
-        grpc_ok(&ReadResponse { data: slice })
+
+        // Split large payloads across sequential 5-byte-framed ReadResponse
+        // messages (<= 2 MiB each) so standard gRPC clients with a 4 MiB
+        // `max_recv_message_size` receive large blobs cleanly.
+        let mut framed = Vec::new();
+        if slice.is_empty() {
+            framed.extend_from_slice(&encode_grpc_frame(&ReadResponse { data: Vec::new() }));
+        } else {
+            for chunk in slice.chunks(BYTESTREAM_READ_CHUNK_SIZE) {
+                framed.extend_from_slice(&encode_grpc_frame(&ReadResponse {
+                    data: chunk.to_vec(),
+                }));
+            }
+        }
+        grpc_ok_framed(framed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1337,21 +1420,90 @@ pub fn decode_grpc_frames(mut body: &[u8]) -> Result<Vec<&[u8]>, &'static str> {
     Ok(frames)
 }
 
+/// Extracts the raw concatenated wire bytes of length-delimited protobuf field
+/// `target_tag` from a serialized message without stripping unknown nested
+/// fields.
+fn extract_proto_length_delimited_field(mut buf: &[u8], target_tag: u32) -> Option<Vec<u8>> {
+    fn read_varint(input: &mut &[u8]) -> Option<u64> {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        for _ in 0..10 {
+            let (&b, rest) = input.split_first()?;
+            *input = rest;
+            val |= u64::from(b & 0x7f).checked_shl(shift)?;
+            if (b & 0x80) == 0 {
+                return Some(val);
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    let mut out: Option<Vec<u8>> = None;
+    while !buf.is_empty() {
+        let key = read_varint(&mut buf)?;
+        let field_num = u32::try_from(key >> 3).ok()?;
+        let wire_type = key & 0x7;
+        match wire_type {
+            0 => {
+                let _ = read_varint(&mut buf)?;
+            }
+            1 => {
+                if buf.len() < 8 {
+                    return None;
+                }
+                buf = &buf[8..];
+            }
+            2 => {
+                let len = usize::try_from(read_varint(&mut buf)?).ok()?;
+                if buf.len() < len {
+                    return None;
+                }
+                let (slice, rest) = buf.split_at(len);
+                buf = rest;
+                if field_num == target_tag {
+                    out.get_or_insert_with(Vec::new).extend_from_slice(slice);
+                }
+            }
+            5 => {
+                if buf.len() < 4 {
+                    return None;
+                }
+                buf = &buf[4..];
+            }
+            _ => return None,
+        }
+    }
+    out
+}
+
 fn grpc_ok<M: prost::Message>(msg: &M) -> Response<Body> {
     grpc_ok_raw(&msg.encode_to_vec())
 }
 
 fn grpc_ok_raw(payload: &[u8]) -> Response<Body> {
-    let framed = encode_grpc_frame_raw(payload);
-    let mut resp = status_response(StatusCode::OK, "application/grpc", framed);
-    set_header(
-        &mut resp,
-        HeaderName::from_static("grpc-status"),
-        &GRPC_OK.to_string(),
-    );
-    resp
+    grpc_ok_framed(encode_grpc_frame_raw(payload))
 }
 
+/// Builds a gRPC-over-HTTP/2 `OK` response carrying `framed` 5-byte-prefixed
+/// DATA payload(s) and attaching `grpc-status: 0` strictly as HTTP/2 trailers
+/// (never in initial response headers).
+fn grpc_ok_framed(framed: Vec<u8>) -> Response<Body> {
+    let mut trailers = HeaderMap::new();
+    if let Ok(status_val) = HeaderValue::from_str(&GRPC_OK.to_string()) {
+        trailers.insert(HeaderName::from_static("grpc-status"), status_val);
+    }
+    let body = Full::new(Bytes::from(framed))
+        .with_trailers(async move { Some(Ok::<HeaderMap, std::convert::Infallible>(trailers)) });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/grpc")
+        .body(Body::new(body))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Builds a gRPC Trailers-Only error response (`grpc-status` and `grpc-message`
+/// in initial headers with an empty DATA body).
 pub(super) fn grpc_error(code: i32, message: &str) -> Response<Body> {
     let mut resp = status_response(StatusCode::OK, "application/grpc", Vec::new());
     set_header(
@@ -1489,15 +1641,50 @@ mod tests {
     use terrane_core::ident::{hex_encode, sha256_hash};
     use terrane_surfaces::reapi::digest_of;
     use terrane_surfaces::reapi_proto::{
-        ActionResult, DIGEST_FUNCTION_SHA256, Directory, DirectoryNode, FileNode, OutputDirectory,
-        OutputFile, Tree,
+        ActionResult, BatchUpdateBlobsRequestEntry, DIGEST_FUNCTION_SHA256, Directory,
+        DirectoryNode, ExecutedActionMetadata, FileNode, OutputDirectory, OutputFile,
+        OutputSymlink, ProtoTimestamp, Tree,
     };
 
     use super::*;
     use crate::surfaces::SurfaceRollback;
 
-    fn grpc_status_of(resp: &Response<Body>) -> Option<&str> {
-        resp.headers().get("grpc-status")?.to_str().ok()
+    /// Collects a gRPC HTTP/2 response and returns `(status_code, body_bytes)`,
+    /// asserting strict gRPC-over-HTTP/2 wire framing:
+    /// - Non-empty responses MUST NOT carry `grpc-status` in initial headers
+    ///   and MUST carry `grpc-status` in trailing HTTP/2 headers.
+    /// - Empty-body Trailers-Only responses MUST carry `grpc-status` in initial
+    ///   headers.
+    async fn grpc_status_and_body(resp: Response<Body>) -> (Option<String>, Bytes) {
+        let initial_status = resp
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let collected = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("collect grpc body: {e}"));
+        let trailer_status = collected
+            .trailers()
+            .and_then(|t| t.get("grpc-status"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let bytes = collected.to_bytes();
+        if !bytes.is_empty() {
+            assert_eq!(
+                initial_status, None,
+                "non-empty gRPC response must NOT set grpc-status in initial headers"
+            );
+            (trailer_status, bytes)
+        } else {
+            (initial_status.or(trailer_status), bytes)
+        }
+    }
+
+    async fn grpc_status_of(resp: Response<Body>) -> Option<String> {
+        grpc_status_and_body(resp).await.0
     }
 
     fn run_bytestream_write(
@@ -1529,8 +1716,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bytestream_read_negative_read_limit_returns_invalid_argument() {
+    #[tokio::test]
+    async fn bytestream_read_negative_read_limit_returns_invalid_argument() {
         let mut reg = SurfaceRegistry::new();
         let payload = b"hello bytestream".to_vec();
         let hash_hex = hex_encode(&sha256_hash(&payload));
@@ -1554,11 +1741,11 @@ mod tests {
             target_domain: Domain::Public,
         };
         let resp = reg.handle_bytestream_read(req, digest, false, &resolved);
-        assert_eq!(grpc_status_of(&resp), Some("3"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("3"));
     }
 
-    #[test]
-    fn bytestream_write_multiframe_malformed_later_frame_leaves_no_partial_state() {
+    #[tokio::test]
+    async fn bytestream_write_multiframe_malformed_later_frame_leaves_no_partial_state() {
         let mut reg = SurfaceRegistry::new();
         let full = b"abcdefghij";
         let hash_hex = hex_encode(&sha256_hash(full));
@@ -1580,7 +1767,7 @@ mod tests {
             1000,
             &mut restored,
         );
-        assert_eq!(grpc_status_of(&resp), Some("3"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("3"));
         assert!(
             !reg.reapi_uploads.contains_key(&resource),
             "malformed frame 1 must not leave partial session from frame 0"
@@ -1600,13 +1787,13 @@ mod tests {
             1000,
             &mut restored,
         );
-        assert_eq!(grpc_status_of(&resp), Some("3"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("3"));
         assert!(!reg.reapi_uploads.contains_key(&resource));
 
         // Case 3: commit frame 0 in a valid single-frame call, then send a 2-frame
         // continuation where frame 1 is invalid -> existing 5-byte session remains untouched.
         let resp = run_bytestream_write(&mut reg, &[frame0.as_slice()], 1000, &mut restored);
-        assert_eq!(grpc_status_of(&resp), Some("0"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
         assert_eq!(
             reg.reapi_uploads.get(&resource).map(|s| s.data.as_slice()),
             Some(b"abcde".as_slice())
@@ -1632,7 +1819,7 @@ mod tests {
             1001,
             &mut restored,
         );
-        assert_eq!(grpc_status_of(&resp), Some("3"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("3"));
         assert_eq!(
             reg.reapi_uploads.get(&resource).map(|s| s.data.as_slice()),
             Some(b"abcde".as_slice()),
@@ -1640,8 +1827,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn find_missing_blobs_on_unknown_private_domains_does_not_grow_map() {
+    #[tokio::test]
+    async fn find_missing_blobs_on_unknown_private_domains_does_not_grow_map() {
         let reg = SurfaceRegistry::new();
         let missing_d = ProtoDigest::from_blob(&digest_of(DigestAlg::Sha256, b"not-present"));
         let empty_d = ProtoDigest::from_blob(&reapi::empty_digest(DigestAlg::Sha256));
@@ -1657,7 +1844,7 @@ mod tests {
                 digest_function: DIGEST_FUNCTION_SHA256,
             };
             let resp = reg.handle_find_missing_blobs(req, &resolved);
-            assert_eq!(grpc_status_of(&resp), Some("0"));
+            assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
         }
 
         assert!(
@@ -1666,8 +1853,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn batch_read_blobs_caps_cumulative_response_bytes_including_duplicates() {
+    #[tokio::test]
+    async fn batch_read_blobs_caps_cumulative_response_bytes_including_duplicates() {
         let mut reg = SurfaceRegistry::new();
         let one_mib = vec![0xABu8; 1024 * 1024];
         let digest = digest_of(DigestAlg::Sha256, &one_mib);
@@ -1691,7 +1878,7 @@ mod tests {
         };
         let resp = reg.handle_batch_read_blobs(over_cap_req, &resolved);
         assert_eq!(
-            grpc_status_of(&resp),
+            grpc_status_of(resp).await.as_deref(),
             Some("8"),
             "duplicate digests exceeding MAX_BATCH_READ_RESPONSE_BYTES must return RESOURCE_EXHAUSTED"
         );
@@ -1707,7 +1894,7 @@ mod tests {
             digest_function: DIGEST_FUNCTION_SHA256,
         };
         let resp = reg.handle_batch_read_blobs(huge_req, &resolved);
-        assert_eq!(grpc_status_of(&resp), Some("8"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("8"));
 
         // Request within cap (2 MiB) succeeds.
         let ok_req = BatchReadBlobsRequest {
@@ -1717,11 +1904,11 @@ mod tests {
             digest_function: DIGEST_FUNCTION_SHA256,
         };
         let resp = reg.handle_batch_read_blobs(ok_req, &resolved);
-        assert_eq!(grpc_status_of(&resp), Some("0"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
     }
 
-    #[test]
-    fn update_action_result_rejects_missing_output_blobs_and_trees() {
+    #[tokio::test]
+    async fn update_action_result_rejects_missing_output_blobs_and_trees() {
         let mut reg = SurfaceRegistry::new();
         let resolved = ResolvedReapiInstance {
             domain_key: None,
@@ -1739,6 +1926,7 @@ mod tests {
                 digest: Some(ProtoDigest::from_blob(&file_d)),
                 is_executable: false,
                 contents: Vec::new(),
+                ..Default::default()
             }],
             output_directories: Vec::new(),
             exit_code: 0,
@@ -1746,6 +1934,7 @@ mod tests {
             stdout_digest: None,
             stderr_raw: Vec::new(),
             stderr_digest: None,
+            ..Default::default()
         };
         let resp = reg.handle_update_action_result(
             UpdateActionResultRequest {
@@ -1754,10 +1943,11 @@ mod tests {
                 action_result: Some(ar_missing_file.clone()),
                 digest_function: DIGEST_FUNCTION_SHA256,
             },
+            None,
             &resolved,
         );
         assert_eq!(
-            grpc_status_of(&resp),
+            grpc_status_of(resp).await.as_deref(),
             Some("9"),
             "UpdateActionResult with missing output_file blob must fail with FAILED_PRECONDITION"
         );
@@ -1773,7 +1963,7 @@ mod tests {
             },
             &resolved,
         );
-        assert_eq!(grpc_status_of(&gar_resp), Some("5"));
+        assert_eq!(grpc_status_of(gar_resp).await.as_deref(), Some("5"));
 
         // 2. Missing output_directory tree blob (and missing nested file inside Tree) -> FAILED_PRECONDITION (9).
         let nested_bytes = b"nested-dir-file".to_vec();
@@ -1784,9 +1974,11 @@ mod tests {
                     name: "nested.txt".to_owned(),
                     digest: Some(ProtoDigest::from_blob(&nested_d)),
                     is_executable: false,
+                    ..Default::default()
                 }],
                 directories: Vec::new(),
                 symlinks: Vec::new(),
+                ..Default::default()
             }),
             children: Vec::new(),
         };
@@ -1812,6 +2004,7 @@ mod tests {
             stdout_digest: None,
             stderr_raw: Vec::new(),
             stderr_digest: None,
+            ..Default::default()
         };
         let resp = reg.handle_update_action_result(
             UpdateActionResultRequest {
@@ -1820,10 +2013,11 @@ mod tests {
                 action_result: Some(ar_missing_nested.clone()),
                 digest_function: DIGEST_FUNCTION_SHA256,
             },
+            None,
             &resolved,
         );
         assert_eq!(
-            grpc_status_of(&resp),
+            grpc_status_of(resp).await.as_deref(),
             Some("9"),
             "UpdateActionResult with missing nested file in Tree must fail with FAILED_PRECONDITION"
         );
@@ -1839,9 +2033,10 @@ mod tests {
                 action_result: Some(ar_missing_file.clone()),
                 digest_function: DIGEST_FUNCTION_SHA256,
             },
+            None,
             &priv_resolved,
         );
-        assert_eq!(grpc_status_of(&resp), Some("9"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("9"));
         assert!(
             !reg.reapi_domain_states.contains_key("private/uninit"),
             "rejected UpdateActionResult must not allocate a domain state entry"
@@ -1861,9 +2056,10 @@ mod tests {
                 action_result: Some(ar_missing_file),
                 digest_function: DIGEST_FUNCTION_SHA256,
             },
+            None,
             &resolved,
         );
-        assert_eq!(grpc_status_of(&resp), Some("0"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
         let action_d2 = ProtoDigest::from_blob(&digest_of(DigestAlg::Sha256, b"action-tree-ok"));
         let resp = reg.handle_update_action_result(
@@ -1873,13 +2069,14 @@ mod tests {
                 action_result: Some(ar_missing_nested),
                 digest_function: DIGEST_FUNCTION_SHA256,
             },
+            None,
             &resolved,
         );
-        assert_eq!(grpc_status_of(&resp), Some("0"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
     }
 
-    #[test]
-    fn update_action_result_transitively_expands_nested_output_directories() {
+    #[tokio::test]
+    async fn update_action_result_transitively_expands_nested_output_directories() {
         let mut reg = SurfaceRegistry::new();
         let resolved = ResolvedReapiInstance {
             domain_key: None,
@@ -1896,9 +2093,11 @@ mod tests {
                 name: "leaf.txt".to_owned(),
                 digest: Some(ProtoDigest::from_blob(&leaf_file_d)),
                 is_executable: false,
+                ..Default::default()
             }],
             directories: Vec::new(),
             symlinks: Vec::new(),
+            ..Default::default()
         }
         .encode_to_vec();
         let leaf_dir_d = digest_of(DigestAlg::Sha256, &leaf_dir_bytes);
@@ -1910,6 +2109,7 @@ mod tests {
                 digest: Some(ProtoDigest::from_blob(&leaf_dir_d)),
             }],
             symlinks: Vec::new(),
+            ..Default::default()
         }
         .encode_to_vec();
         let sub_dir_d = digest_of(DigestAlg::Sha256, &sub_dir_bytes);
@@ -1929,6 +2129,7 @@ mod tests {
                 },
             ],
             symlinks: Vec::new(),
+            ..Default::default()
         }
         .encode_to_vec();
         let root_dir_d = digest_of(DigestAlg::Sha256, &root_dir_bytes);
@@ -1947,6 +2148,7 @@ mod tests {
             stdout_digest: None,
             stderr_raw: Vec::new(),
             stderr_digest: None,
+            ..Default::default()
         };
 
         // Upload root_dir only -> missing sub_dir -> FAILED_PRECONDITION (9).
@@ -1961,10 +2163,11 @@ mod tests {
                 action_result: Some(ar.clone()),
                 digest_function: DIGEST_FUNCTION_SHA256,
             },
+            None,
             &resolved,
         );
         assert_eq!(
-            grpc_status_of(&resp),
+            grpc_status_of(resp).await.as_deref(),
             Some("9"),
             "missing nested subdirectory Directory blob must return FAILED_PRECONDITION"
         );
@@ -1981,10 +2184,11 @@ mod tests {
                 action_result: Some(ar.clone()),
                 digest_function: DIGEST_FUNCTION_SHA256,
             },
+            None,
             &resolved,
         );
         assert_eq!(
-            grpc_status_of(&resp),
+            grpc_status_of(resp).await.as_deref(),
             Some("9"),
             "missing grandchild Directory blob must return FAILED_PRECONDITION"
         );
@@ -2001,10 +2205,11 @@ mod tests {
                 action_result: Some(ar.clone()),
                 digest_function: DIGEST_FUNCTION_SHA256,
             },
+            None,
             &resolved,
         );
         assert_eq!(
-            grpc_status_of(&resp),
+            grpc_status_of(resp).await.as_deref(),
             Some("9"),
             "missing deeply nested FileNode blob must return FAILED_PRECONDITION"
         );
@@ -2020,6 +2225,7 @@ mod tests {
                     digest: Some(ProtoDigest::from_blob(&sub_dir_d)),
                 }],
                 symlinks: Vec::new(),
+                ..Default::default()
             }),
             children: Vec::new(),
         }
@@ -2044,6 +2250,7 @@ mod tests {
             stdout_digest: None,
             stderr_raw: Vec::new(),
             stderr_digest: None,
+            ..Default::default()
         };
         let action_tree_d =
             ProtoDigest::from_blob(&digest_of(DigestAlg::Sha256, b"action-tree-indirect"));
@@ -2054,10 +2261,11 @@ mod tests {
                 action_result: Some(ar_tree_indirect.clone()),
                 digest_function: DIGEST_FUNCTION_SHA256,
             },
+            None,
             &resolved,
         );
         assert_eq!(
-            grpc_status_of(&resp),
+            grpc_status_of(resp).await.as_deref(),
             Some("9"),
             "Tree referencing CAS Directory with missing transitive leaf file must fail with FAILED_PRECONDITION"
         );
@@ -2075,9 +2283,10 @@ mod tests {
                 action_result: Some(ar),
                 digest_function: DIGEST_FUNCTION_SHA256,
             },
+            None,
             &resolved,
         );
-        assert_eq!(grpc_status_of(&resp), Some("0"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
 
         let gar_resp = reg.handle_get_action_result(
             GetActionResultRequest {
@@ -2090,7 +2299,7 @@ mod tests {
             },
             &resolved,
         );
-        assert_eq!(grpc_status_of(&gar_resp), Some("0"));
+        assert_eq!(grpc_status_of(gar_resp).await.as_deref(), Some("0"));
 
         let resp = reg.handle_update_action_result(
             UpdateActionResultRequest {
@@ -2099,9 +2308,177 @@ mod tests {
                 action_result: Some(ar_tree_indirect),
                 digest_function: DIGEST_FUNCTION_SHA256,
             },
+            None,
             &resolved,
         );
-        assert_eq!(grpc_status_of(&resp), Some("0"));
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("0"));
+    }
+
+    #[tokio::test]
+    async fn batch_update_blobs_enforces_cumulative_decompressed_cap_and_entry_limit() {
+        let mut reg = SurfaceRegistry::new();
+        reg.max_pack = 128 * 1024;
+        let resolved = ResolvedReapiInstance {
+            domain_key: None,
+            target_domain: Domain::Public,
+        };
+
+        // 3 zstd-compressed 64 KiB blobs = 192 KiB decompressed > 128 KiB cap.
+        let payload = vec![0x42u8; 64 * 1024];
+        let compressed = zstd::stream::encode_all(payload.as_slice(), 3)
+            .unwrap_or_else(|e| panic!("zstd encode: {e}"));
+        assert!(compressed.len() < 1024);
+        let d = ProtoDigest::from_blob(&digest_of(DigestAlg::Sha256, &payload));
+        let req = BatchUpdateBlobsRequest {
+            instance_name: String::new(),
+            requests: vec![
+                BatchUpdateBlobsRequestEntry {
+                    digest: Some(d.clone()),
+                    data: compressed.clone(),
+                    compressor: COMPRESSOR_ZSTD,
+                };
+                3
+            ],
+            digest_function: DIGEST_FUNCTION_SHA256,
+        };
+        let resp = reg.handle_batch_update_blobs(req, &resolved);
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("8"));
+
+        // Entry count cap (> MAX_BATCH_UPDATE_ENTRIES) -> RESOURCE_EXHAUSTED (8).
+        let empty_d = ProtoDigest::from_blob(&digest_of(DigestAlg::Sha256, b""));
+        let too_many = BatchUpdateBlobsRequest {
+            instance_name: String::new(),
+            requests: vec![
+                BatchUpdateBlobsRequestEntry {
+                    digest: Some(empty_d),
+                    data: Vec::new(),
+                    compressor: COMPRESSOR_IDENTITY,
+                };
+                MAX_BATCH_UPDATE_ENTRIES + 1
+            ],
+            digest_function: DIGEST_FUNCTION_SHA256,
+        };
+        let resp = reg.handle_batch_update_blobs(too_many, &resolved);
+        assert_eq!(grpc_status_of(resp).await.as_deref(), Some("8"));
+    }
+
+    #[tokio::test]
+    async fn update_action_result_preserves_symlinks_execution_metadata_and_unknown_fields() {
+        let mut reg = SurfaceRegistry::new();
+        let resolved = ResolvedReapiInstance {
+            domain_key: None,
+            target_domain: Domain::Public,
+        };
+
+        let ar = ActionResult {
+            output_files: Vec::new(),
+            output_directories: Vec::new(),
+            exit_code: 0,
+            stdout_raw: b"ok".to_vec(),
+            stdout_digest: None,
+            stderr_raw: Vec::new(),
+            stderr_digest: None,
+            execution_metadata: Some(ExecutedActionMetadata {
+                worker: "worker-1".to_owned(),
+                queued_timestamp: Some(ProtoTimestamp {
+                    seconds: 1_700_000_000,
+                    nanos: 123,
+                }),
+                ..Default::default()
+            }),
+            output_file_symlinks: vec![OutputSymlink {
+                path: "bin/legacy".to_owned(),
+                target: "../lib/tool".to_owned(),
+                node_properties: None,
+            }],
+            output_directory_symlinks: vec![OutputSymlink {
+                path: "dir_link".to_owned(),
+                target: "real_dir".to_owned(),
+                node_properties: None,
+            }],
+            output_symlinks: vec![OutputSymlink {
+                path: "bin/tool".to_owned(),
+                target: "../libexec/tool".to_owned(),
+                node_properties: None,
+            }],
+        };
+
+        // Append an unknown field (tag 99, wire type 2 length-delimited) to verify
+        // lossless raw wire preservation beyond known prost fields too.
+        let mut raw_ar = ar.encode_to_vec();
+        raw_ar.extend_from_slice(&[0x9a, 0x06, 0x04, b'e', b'x', b't', b'!']);
+
+        let action_d = ProtoDigest::from_blob(&digest_of(DigestAlg::Sha256, b"action-symlinks"));
+        let req = UpdateActionResultRequest {
+            instance_name: String::new(),
+            action_digest: Some(action_d.clone()),
+            action_result: Some(ar.clone()),
+            digest_function: DIGEST_FUNCTION_SHA256,
+        };
+        let resp = reg.handle_update_action_result(req, Some(raw_ar.clone()), &resolved);
+        let (status, body) = grpc_status_and_body(resp).await;
+        assert_eq!(status.as_deref(), Some("0"));
+        let frames = decode_grpc_frames(&body).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(frames, vec![raw_ar.as_slice()]);
+
+        let gar_resp = reg.handle_get_action_result(
+            GetActionResultRequest {
+                instance_name: String::new(),
+                action_digest: Some(action_d),
+                inline_stdout: false,
+                inline_stderr: false,
+                inline_output_files: Vec::new(),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+            &resolved,
+        );
+        let (gar_status, gar_body) = grpc_status_and_body(gar_resp).await;
+        assert_eq!(gar_status.as_deref(), Some("0"));
+        let gar_frames = decode_grpc_frames(&gar_body).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(gar_frames, vec![raw_ar.as_slice()]);
+
+        let decoded =
+            ActionResult::decode(gar_frames[0]).unwrap_or_else(|e| panic!("decode ar: {e}"));
+        assert_eq!(decoded, ar);
+    }
+
+    #[tokio::test]
+    async fn bytestream_read_chunks_large_blobs_and_sends_grpc_trailers() {
+        let mut reg = SurfaceRegistry::new();
+        let payload = vec![0x5Au8; 5 * 1024 * 1024 + 123];
+        let digest = digest_of(DigestAlg::Sha256, &payload);
+        let hash_hex = String::from_utf8(digest.hash.clone()).unwrap_or_default();
+        let Ok(next_state) = reapi::write_blob(&reg.reapi_state, &digest, &payload) else {
+            panic!("write 5 MiB blob");
+        };
+        reg.reapi_state = next_state;
+
+        let req = ReadRequest {
+            resource_name: format!("blobs/{hash_hex}/{}", payload.len()),
+            read_offset: 0,
+            read_limit: 0,
+        };
+        let resolved = ResolvedReapiInstance {
+            domain_key: None,
+            target_domain: Domain::Public,
+        };
+        let resp = reg.handle_bytestream_read(req, digest, false, &resolved);
+        let (status, body) = grpc_status_and_body(resp).await;
+        assert_eq!(status.as_deref(), Some("0"));
+
+        let frames = decode_grpc_frames(&body).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            frames.len(),
+            3,
+            "5 MiB + 123 B blob must be split into 3 sequential 2 MiB ReadResponse frames"
+        );
+        let mut reassembled = Vec::new();
+        for frame in frames {
+            let chunk = ReadResponse::decode(frame).unwrap_or_else(|e| panic!("{e}"));
+            assert!(chunk.data.len() <= BYTESTREAM_READ_CHUNK_SIZE);
+            reassembled.extend_from_slice(&chunk.data);
+        }
+        assert_eq!(reassembled, payload);
     }
 
     #[test]

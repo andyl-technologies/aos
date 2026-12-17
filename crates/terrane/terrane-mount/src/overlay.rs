@@ -76,6 +76,30 @@ pub enum Upper<D = Digest> {
     Special(Special),
 }
 
+impl<D> Drop for Upper<D> {
+    fn drop(&mut self) {
+        let Self::Dir { entries, .. } = self else {
+            return;
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let mut stack = vec![std::mem::take(entries)];
+        while let Some(dir_entries) = stack.pop() {
+            for (_, mut child) in dir_entries {
+                if let Self::Dir {
+                    entries: child_entries,
+                    ..
+                } = &mut child
+                    && !child_entries.is_empty()
+                {
+                    stack.push(std::mem::take(child_entries));
+                }
+            }
+        }
+    }
+}
+
 /// Entries of an upper directory in the order returned by `readdir`
 /// (`Terrane.Overlay.Layer`).
 pub type Layer<D = Digest> = Vec<(Vec<u8>, Upper<D>)>;
@@ -191,8 +215,14 @@ fn merged_entries<D: Clone>(
                     BTreeMap::new()
                 } else {
                     match frame.map.remove(name) {
-                        Some(Node::Dir(existing)) => existing.into_iter().collect(),
-                        _ => BTreeMap::new(),
+                        Some(mut existing_node) => {
+                            if let Node::Dir(existing) = &mut existing_node {
+                                std::mem::take(existing).into_iter().collect()
+                            } else {
+                                BTreeMap::new()
+                            }
+                        }
+                        None => BTreeMap::new(),
                     }
                 };
                 let child_name = name.clone();
@@ -322,6 +352,27 @@ enum MapNode<D> {
     Dir(BTreeMap<Vec<u8>, Self>),
 }
 
+impl<D> Drop for MapNode<D> {
+    fn drop(&mut self) {
+        let Self::Dir(map) = self else {
+            return;
+        };
+        if map.is_empty() {
+            return;
+        }
+        let mut stack = vec![std::mem::take(map)];
+        while let Some(dir_map) = stack.pop() {
+            for (_, mut child) in dir_map {
+                if let Self::Dir(child_map) = &mut child
+                    && !child_map.is_empty()
+                {
+                    stack.push(std::mem::take(child_map));
+                }
+            }
+        }
+    }
+}
+
 fn node_to_map<D>(root: Node<D>) -> MapNode<D> {
     enum Step<D> {
         Expand(Option<Vec<u8>>, Node<D>),
@@ -333,15 +384,17 @@ fn node_to_map<D>(root: Node<D>) -> MapNode<D> {
 
     while let Some(step) = stack.pop() {
         match step {
-            Step::Expand(key, Node::Dir(children)) => {
-                let count = children.len();
-                stack.push(Step::FinishDir(key, count));
-                for (child_name, child_node) in children.into_iter().rev() {
-                    stack.push(Step::Expand(Some(child_name), child_node));
+            Step::Expand(key, mut node) => {
+                if let Node::Dir(children) = &mut node {
+                    let drained = std::mem::take(children);
+                    let count = drained.len();
+                    stack.push(Step::FinishDir(key, count));
+                    for (child_name, child_node) in drained.into_iter().rev() {
+                        stack.push(Step::Expand(Some(child_name), child_node));
+                    }
+                } else {
+                    results.push((key, MapNode::Leaf(node)));
                 }
-            }
-            Step::Expand(key, leaf) => {
-                results.push((key, MapNode::Leaf(leaf)));
             }
             Step::FinishDir(key, count) => {
                 let split_at = results.len().saturating_sub(count);
@@ -374,16 +427,19 @@ fn map_to_node<D>(root: MapNode<D>) -> Node<D> {
 
     while let Some(step) = stack.pop() {
         match step {
-            Step::Expand(key, MapNode::Dir(map)) => {
-                let count = map.len();
-                stack.push(Step::FinishDir(key, count));
-                for (child_name, child_node) in map.into_iter().rev() {
-                    stack.push(Step::Expand(Some(child_name), child_node));
+            Step::Expand(key, mut node) => match &mut node {
+                MapNode::Dir(map) => {
+                    let drained = std::mem::take(map);
+                    let count = drained.len();
+                    stack.push(Step::FinishDir(key, count));
+                    for (child_name, child_node) in drained.into_iter().rev() {
+                        stack.push(Step::Expand(Some(child_name), child_node));
+                    }
                 }
-            }
-            Step::Expand(key, MapNode::Leaf(leaf)) => {
-                results.push((key, leaf));
-            }
+                MapNode::Leaf(leaf) => {
+                    results.push((key, std::mem::replace(leaf, Node::empty_dir())));
+                }
+            },
             Step::FinishDir(key, count) => {
                 let split_at = results.len().saturating_sub(count);
                 let mut entries = Vec::with_capacity(count);
@@ -436,15 +492,17 @@ pub fn apply_all<D: Clone>(
     edit_list: &[Edit<D>],
     entries: Vec<(Vec<u8>, Node<D>)>,
 ) -> Vec<(Vec<u8>, Node<D>)> {
-    let mut root_map = match node_to_map(Node::Dir(entries)) {
-        MapNode::Dir(map) => map,
+    let mut root_map_node = node_to_map(Node::Dir(entries));
+    let mut root_map = match &mut root_map_node {
+        MapNode::Dir(map) => std::mem::take(map),
         MapNode::Leaf(_) => BTreeMap::new(),
     };
     for edit in edit_list {
         apply_edit_in_place(&mut root_map, edit);
     }
-    match map_to_node(MapNode::Dir(root_map)) {
-        Node::Dir(out) => out,
+    let mut out_node = map_to_node(MapNode::Dir(root_map));
+    match &mut out_node {
+        Node::Dir(out) => std::mem::take(out),
         _ => Vec::new(),
     }
 }
@@ -562,5 +620,17 @@ mod tests {
             .unwrap_or_else(|e| panic!("unexpected unsupported nodes: {e:?}"));
         assert_eq!(merged_tree, committed_tree);
         assert!(unsupported(&upper_layer).is_empty());
+    }
+
+    #[test]
+    fn dropping_very_deep_upper_tree_does_not_overflow_stack() {
+        let mut node: Upper<u64> = Upper::Symlink(b"leaf".to_vec());
+        for _ in 0..20_000 {
+            node = Upper::Dir {
+                replaces: false,
+                entries: vec![(b"d".to_vec(), node)],
+            };
+        }
+        drop(node);
     }
 }

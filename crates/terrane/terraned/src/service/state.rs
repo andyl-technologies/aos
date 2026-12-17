@@ -285,9 +285,13 @@ pub struct TerranedState {
     pub gateway: GatewayState,
     /// Store-wide permanent recalls loaded from `provenance/recalls/`.
     pub global_recalls: RecallSet,
-    /// Authoritative backing object-store key and byte length for each known
-    /// main or WAL delta pack `(domain, pack_id) -> (store_key, total_bytes)`.
-    pub(super) pack_locations: BTreeMap<(Domain, Digest), (String, u64)>,
+    /// Authoritative backing object-store keys and byte lengths for each known
+    /// main or WAL delta pack `(domain, pack_id) -> { store_key -> total_bytes }`.
+    ///
+    /// Multiple store keys (distinct nonces or main vs WAL copies) can back the
+    /// same content-addressed pack digest simultaneously; keying per store key
+    /// ensures GC of one copy leaves surviving copies readable.
+    pub(super) pack_locations: BTreeMap<(Domain, Digest), BTreeMap<String, u64>>,
     /// Object dependency graph index.
     pub(super) index: ObjectIndex,
     /// Mounted protocol surfaces (Nix, REAPI, OCI, Actions).
@@ -304,6 +308,8 @@ pub struct TerranedState {
     pub(super) local_added_packs: BTreeMap<(Domain, Digest), u64>,
     /// Local WAL delta-pack uploads keyed by `(domain, writer, pack_id) -> epoch`.
     pub(super) local_added_wal_packs: BTreeMap<(Domain, Vec<u8>, Digest), u64>,
+    /// Local exact pack store keys written since the last refresh (`store_key -> epoch`).
+    pub(super) local_added_pack_keys: BTreeMap<String, u64>,
     /// Local WAL segments appended keyed by `(domain, writer, seq) -> epoch`.
     pub(super) local_added_wals: BTreeMap<(Domain, Vec<u8>, u64), u64>,
     /// Pre-verified L0 WAL segment validation cache avoiding repeated Ed25519
@@ -346,6 +352,27 @@ fn active_recalls_for_parts(
 }
 
 impl TerranedState {
+    /// Registers one backing store key and byte length for `(domain, id)`.
+    pub(super) fn insert_pack_location(
+        &mut self,
+        domain: Domain,
+        id: Digest,
+        store_key: String,
+        len: u64,
+    ) {
+        self.pack_locations
+            .entry((domain, id))
+            .or_default()
+            .insert(store_key, len);
+    }
+
+    /// Returns any currently live `(store_key, total_bytes)` backing `(domain, id)`.
+    pub(super) fn any_pack_location(&self, domain: &Domain, id: &Digest) -> Option<(String, u64)> {
+        self.pack_locations
+            .get(&(domain.clone(), *id))
+            .and_then(|keys| keys.iter().next().map(|(k, &len)| (k.clone(), len)))
+    }
+
     /// Returns the combined active recall set (global + domain + verified
     /// snapshot) for `domain`. Snapshot recalls are included only when the
     /// snapshot passes cryptographic `check_freshness` under `config.snapshot_keys`.
@@ -416,7 +443,7 @@ impl TerranedState {
                 selector,
                 freshness,
                 quota_bytes: exposure.quota_bytes,
-                hide_existence: false,
+                hide_existence: matches!(exposure.domain, Domain::Private(_)),
             };
             if let Some(surface_id) = maybe_id {
                 match surface_id {
@@ -541,6 +568,10 @@ impl GatewayReader for WireAdapter<'_> {
 
     fn policies(&self) -> &[QuorumPolicy] {
         &self.config.policies
+    }
+
+    fn closure_of(&self, record: &Record) -> Option<Digest> {
+        record_closure_of(record)
     }
 
     fn default_selector(&self) -> Selector {
@@ -716,6 +747,19 @@ fn record_to_basic_variant(rec: &Record) -> Variant {
     }
 }
 
+/// Extracts the root content-addressed object digest referenced by `record`
+/// (matching `terrane_surfaces::catalog_variant_objects`) for `Domains.Sound`
+/// publish closure checks and `EndorsementTarget::Closure` binding.
+fn record_closure_of(record: &Record) -> Option<Digest> {
+    if record.val.kind != EntryKind::Live {
+        return None;
+    }
+    let variant = record_to_basic_variant(record);
+    terrane_surfaces::catalog_variant_objects(&variant)
+        .into_iter()
+        .next()
+}
+
 /// Computes the effective live catalog records for `domain` under an optional
 /// per-exposure provenance [`Selector`] and [`FreshnessMode`], overlaying
 /// cryptographically validated L0 WAL segments onto L1 records, filtering
@@ -738,8 +782,21 @@ fn effective_live_records_from_parts(
     };
     let catalog_id = config.catalog_id();
 
-    // Enforce exposure freshness requirement when explicitly configured.
-    if let Some(freshness) = exposure_freshness {
+    let effective_selector = exposure_selector.unwrap_or(&config.default_selector);
+    let base_freshness = exposure_freshness.unwrap_or(effective_selector.freshness);
+    let effective_freshness = match (base_freshness, config.min_freshness) {
+        (FreshnessMode::Strict { max_age }, Some(floor)) => FreshnessMode::Strict {
+            max_age: max_age.min(floor),
+        },
+        (FreshnessMode::Monotonic, Some(floor)) => FreshnessMode::Strict { max_age: floor },
+        (mode, None) => mode,
+    };
+
+    // Enforce exposure / config freshness floor and verify any loaded L1
+    // Snapshot signature whenever `config.snapshot_keys` is configured.
+    let requires_freshness_check =
+        exposure_freshness.is_some() || matches!(effective_freshness, FreshnessMode::Strict { .. });
+    if requires_freshness_check {
         let fresh_ok = shelf.catalog.snapshot.as_ref().is_some_and(|snap| {
             check_freshness_with_skew(
                 &Ed25519StrictScheme,
@@ -747,7 +804,7 @@ fn effective_live_records_from_parts(
                 &config.ts_keys,
                 &catalog_id,
                 domain,
-                freshness,
+                effective_freshness,
                 0,
                 now,
                 DEFAULT_MAX_CLOCK_SKEW_SECS,
@@ -758,6 +815,23 @@ fn effective_live_records_from_parts(
         if !fresh_ok {
             return Vec::new();
         }
+    } else if !config.snapshot_keys.is_empty()
+        && let Some(snap) = shelf.catalog.snapshot.as_ref()
+        && !check_freshness_with_skew(
+            &Ed25519StrictScheme,
+            &config.snapshot_keys,
+            &config.ts_keys,
+            &catalog_id,
+            domain,
+            FreshnessMode::Monotonic,
+            0,
+            now,
+            DEFAULT_MAX_CLOCK_SKEW_SECS,
+            snap,
+            shelf.catalog.timestamp.as_ref(),
+        )
+    {
+        return Vec::new();
     }
 
     let stub_proof = Proof {
@@ -886,7 +960,7 @@ fn effective_live_records_from_parts(
                     &config.policies,
                     |_| Vec::new(),
                     &shelf.catalog.endorsements,
-                    |_| None,
+                    record_closure_of,
                     r,
                 )
             } else {
@@ -919,11 +993,11 @@ fn effective_live_records_from_parts(
             continue;
         }
 
-        let winner_rec: Option<&Record> = if let Some(sel) = exposure_selector {
+        let winner_rec: Option<&Record> = {
             let key_variants: Vec<Variant> = all_variants.iter().map(|(_, v)| v.clone()).collect();
-            let ordered = sort_tiers_desc(&sel.tiers);
+            let ordered = sort_tiers_desc(&effective_selector.tiers);
             select_from_tiers(
-                &sel.required_local,
+                &effective_selector.required_local,
                 &active_recalls,
                 &key_variants,
                 &ordered,
@@ -934,18 +1008,6 @@ fn effective_live_records_from_parts(
                     .find(|(r, _)| r.rkey.variant_id == chosen.variant_id)
                     .map(|(r, _)| *r)
             })
-        } else {
-            candidate_pairs
-                .iter()
-                .max_by(|(a, _), (b, _)| {
-                    a.val.attested_at.cmp(&b.val.attested_at).then_with(|| {
-                        b.rkey
-                            .variant_id
-                            .as_bytes()
-                            .cmp(a.rkey.variant_id.as_bytes())
-                    })
-                })
-                .map(|(r, _)| *r)
         };
 
         if let Some(winner) = winner_rec {

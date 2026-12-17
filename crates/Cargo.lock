@@ -8558,6 +8558,7 @@ dependencies = [
  "sha2 0.10.9",
  "terrane-authz",
  "terrane-catalog",
+ "terrane-cbor",
  "terrane-core",
  "terrane-format",
  "terrane-pack",

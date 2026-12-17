@@ -1696,9 +1696,11 @@ mod tests {
                     name: "b.txt".to_owned(),
                     digest: Some(ProtoDigest::from_blob(&file_b_d)),
                     is_executable: false,
+                    ..Default::default()
                 }],
                 directories: Vec::new(),
                 symlinks: Vec::new(),
+                ..Default::default()
             }),
             children: Vec::new(),
         };
@@ -1715,6 +1717,7 @@ mod tests {
                 digest: Some(ProtoDigest::from_blob(&file_a_d)),
                 is_executable: false,
                 contents: Vec::new(),
+                ..Default::default()
             }],
             output_directories: vec![OutputDirectory {
                 path: "out_dir".to_owned(),
@@ -1727,6 +1730,7 @@ mod tests {
             stdout_digest: None,
             stderr_raw: Vec::new(),
             stderr_digest: None,
+            ..Default::default()
         };
         let store = st.to_store();
         let outputs = extract_action_result_outputs(DigestAlg::Sha256, &ar, &store)

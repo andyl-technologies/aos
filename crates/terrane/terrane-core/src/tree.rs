@@ -26,6 +26,27 @@ pub enum Node<D = Digest> {
     Dir(Vec<(Vec<u8>, Node<D>)>),
 }
 
+impl<D> Drop for Node<D> {
+    fn drop(&mut self) {
+        let Self::Dir(entries) = self else {
+            return;
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let mut stack = vec![std::mem::take(entries)];
+        while let Some(dir_entries) = stack.pop() {
+            for (_, mut child) in dir_entries {
+                if let Self::Dir(child_entries) = &mut child
+                    && !child_entries.is_empty()
+                {
+                    stack.push(std::mem::take(child_entries));
+                }
+            }
+        }
+    }
+}
+
 impl<D> Node<D> {
     /// Returns an empty canonical directory node.
     #[must_use]
@@ -287,5 +308,14 @@ mod tests {
         };
         assert!(without_leaf.is_canonical());
         assert_eq!(without_leaf.lookup(&path), None);
+    }
+
+    #[test]
+    fn dropping_very_deep_node_tree_does_not_overflow_stack() {
+        let mut root = dummy_file(1);
+        for _ in 0..20_000 {
+            root = Node::Dir(vec![(b"d".to_vec(), root)]);
+        }
+        drop(root);
     }
 }

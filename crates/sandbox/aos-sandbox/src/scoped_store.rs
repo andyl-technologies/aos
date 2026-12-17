@@ -50,9 +50,9 @@ pub const SCOPED_STORE_LEASE_TTL_SECS: u64 = 86_400;
 ///
 /// - `"public"` prefers `<ipc_dir>/domains/public` when present and falls back
 ///   to `<ipc_dir>` for single-domain hosts.
-/// - `"private/<name>"` and `"private:<name>"` map strictly to
-///   `<ipc_dir>/domains/private-<name>` and **never** fall back to the public
-///   `cache.sock`.
+/// - `"private/<name>"` and `"private:<name>"` map strictly to a collision-free
+///   `<ipc_dir>/domains/private-<encoded>` slug (`-` escaped as `--`, `.`
+///   escaped as `-d`) and **never** fall back to the public `cache.sock`.
 ///
 /// # Errors
 ///
@@ -88,13 +88,28 @@ pub fn domain_cache_ipc_dir(ipc_dir: &Path, domain: &str) -> Result<PathBuf, Str
         return Err(format!("invalid private disclosure domain `{domain}`"));
     }
 
-    let slug = format!("private-{}", raw_name.replace('.', "-"));
-    Ok(ipc_dir.join("domains").join(slug))
+    // Prefix-free injective encoding over `[a-z0-9-.]` into `[a-z0-9-]`:
+    //   '-' -> "--"
+    //   '.' -> "-d"
+    // Every distinct private domain name maps to a distinct slug, so
+    // `private/a.b`, `private/a-b`, and `private/a-db` can never collide.
+    let mut encoded = String::with_capacity("private-".len() + raw_name.len());
+    encoded.push_str("private-");
+    for ch in raw_name.chars() {
+        match ch {
+            '-' => encoded.push_str("--"),
+            '.' => encoded.push_str("-d"),
+            other => encoded.push(other),
+        }
+    }
+    Ok(ipc_dir.join("domains").join(encoded))
 }
 
 fn binding_content_ref(binding: &NixBinding) -> ContentRef {
     NixBindingWalMeta::decode(&binding.variant.metadata)
-        .map_or(ContentRef::Inline(binding.nar_hash), |wm| wm.nar_content_ref)
+        .map_or(ContentRef::Inline(binding.nar_hash), |wm| {
+            wm.nar_content_ref
+        })
 }
 
 /// Projects a canonicalized Nix closure into a canonical virtual `/nix/store`
@@ -738,12 +753,24 @@ mod tests {
         );
         assert_eq!(
             domain_cache_ipc_dir(base, "private/team-a").unwrap_or_else(|e| panic!("{e}")),
-            PathBuf::from("/run/terrane/domains/private-team-a")
+            PathBuf::from("/run/terrane/domains/private-team--a")
         );
         assert_eq!(
             domain_cache_ipc_dir(base, "private:ops.prod").unwrap_or_else(|e| panic!("{e}")),
-            PathBuf::from("/run/terrane/domains/private-ops-prod")
+            PathBuf::from("/run/terrane/domains/private-ops-dprod")
         );
+        // Distinct private domains with `-` vs `.` must never collide!
+        let dot_dir = domain_cache_ipc_dir(base, "private/a.b").unwrap_or_else(|e| panic!("{e}"));
+        let dash_dir = domain_cache_ipc_dir(base, "private/a-b").unwrap_or_else(|e| panic!("{e}"));
+        let lit_d_dir =
+            domain_cache_ipc_dir(base, "private/a-db").unwrap_or_else(|e| panic!("{e}"));
+        let dash_dot = domain_cache_ipc_dir(base, "private/a-.b").unwrap_or_else(|e| panic!("{e}"));
+        let double_dash_d =
+            domain_cache_ipc_dir(base, "private/a--db").unwrap_or_else(|e| panic!("{e}"));
+        let unique: BTreeSet<PathBuf> = [dot_dir, dash_dir, lit_d_dir, dash_dot, double_dash_d]
+            .into_iter()
+            .collect();
+        assert_eq!(unique.len(), 5, "distinct private domains must not collide");
         assert!(domain_cache_ipc_dir(base, "private/..").is_err());
         assert!(domain_cache_ipc_dir(base, "private/public").is_err());
         assert!(domain_cache_ipc_dir(base, "tenant:foo").is_err());
