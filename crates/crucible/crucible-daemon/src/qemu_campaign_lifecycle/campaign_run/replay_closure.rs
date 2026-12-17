@@ -449,6 +449,217 @@ impl GuardedCampaignReplayClosure {
     }
 }
 
+/// Configures a [`crate::ProductionVmLifecycleConfig`] to replay an authenticated
+/// artifact schedule and optional campaign choice closure.
+///
+/// Installs promoted signal-fault and network-fault campaign branch plans from
+/// `closure`, app-random producer substitutions derived from `schedule`, and
+/// live World-network campaign branch choices not already present on `config`.
+///
+/// # Errors
+///
+/// Returns [`GuardedCampaignReplayClosureError`] when `closure` fails schedule
+/// validation, a signal-fault or network-fault selection cannot be reconstructed
+/// from its authenticated closure record, or an app-random branch references a
+/// missing or white-box-disabled node.
+pub fn configure_lifecycle_for_schedule_replay(
+    mut config: crate::ProductionVmLifecycleConfig,
+    scenario: &ScenarioDefForm,
+    schedule: &Schedule,
+    closure: Option<&GuardedCampaignReplayClosure>,
+) -> Result<crate::ProductionVmLifecycleConfig, GuardedCampaignReplayClosureError> {
+    if let Some(closure) = closure {
+        closure.validate_for_schedule(scenario, schedule)?;
+    }
+
+    let target = Configuration {
+        def: scenario.scenario_def(),
+        schedule: schedule.clone(),
+    };
+
+    if let Some(closure) = closure {
+        let mut signal_fault_branches = Vec::new();
+        let mut network_fault_branches = Vec::new();
+        let mut covered_signal_fault_overrides = BTreeSet::new();
+
+        for (index, decision) in schedule.decisions().iter().enumerate() {
+            let Some(record) = closure.selection_for_decision(index, schedule)? else {
+                continue;
+            };
+            let Decision::Selection(_) = decision else {
+                continue;
+            };
+            let selection = record.selection();
+            match selection.origin() {
+                SelectionOrigin::Default => {
+                    if matches!(
+                        record.opportunity().source(),
+                        ChoiceSource::Environment { adapter, .. }
+                            if adapter == crucible_engine::NETWORK_FAULT_CAMPAIGN_ADAPTER
+                    ) {
+                        let parent = Configuration {
+                            def: target.def.clone(),
+                            schedule: schedule.prefix(index)?,
+                        };
+                        let selectable = crucible_engine::NetworkFaultSelectable::from_records(
+                            scenario,
+                            &parent,
+                            record.declaration(),
+                            record.opportunity(),
+                            record.domain(),
+                        )
+                        .map_err(|_| {
+                            GuardedCampaignReplayClosureError::Invalid {
+                                reason: "network-fault default selection record is invalid",
+                            }
+                        })?;
+                        let branch = selectable.resolve_default(selection).map_err(|_| {
+                            GuardedCampaignReplayClosureError::Invalid {
+                                reason: "network-fault default branch failed to resolve",
+                            }
+                        })?;
+                        network_fault_branches.push(branch);
+                    }
+                }
+                SelectionOrigin::CampaignBranch { .. } => {
+                    let parent = Configuration {
+                        def: target.def.clone(),
+                        schedule: schedule.prefix(index)?,
+                    };
+                    if matches!(
+                        record.opportunity().source(),
+                        ChoiceSource::Environment { adapter, .. }
+                            if adapter == crucible_engine::SIGNAL_FAULT_CAMPAIGN_ADAPTER
+                    ) {
+                        let selectable = crucible_engine::SignalFaultSelectable::from_records(
+                            &parent,
+                            record.declaration(),
+                            record.opportunity(),
+                            record.domain(),
+                        )
+                        .map_err(|_| {
+                            GuardedCampaignReplayClosureError::Invalid {
+                                reason: "signal-fault branch selection record is invalid",
+                            }
+                        })?;
+                        let branch = selectable.resolve_branch(selection).map_err(|_| {
+                            GuardedCampaignReplayClosureError::Invalid {
+                                reason: "signal-fault branch failed to resolve",
+                            }
+                        })?;
+                        let end = index.checked_add(branch.decisions().len()).ok_or(
+                            GuardedCampaignReplayClosureError::Invalid {
+                                reason: "signal-fault branch schedule length overflowed",
+                            },
+                        )?;
+                        if end > schedule.len()
+                            || schedule.decisions()[index..end] != *branch.decisions()
+                        {
+                            return Err(GuardedCampaignReplayClosureError::Invalid {
+                                reason: "signal-fault branch decisions differ from schedule",
+                            });
+                        }
+                        if branch.decisions().len() == 2 {
+                            covered_signal_fault_overrides.insert(index + 1);
+                        }
+                        signal_fault_branches.push(branch);
+                    }
+                    if matches!(
+                        record.opportunity().source(),
+                        ChoiceSource::Environment { adapter, .. }
+                            if adapter == crucible_engine::NETWORK_FAULT_CAMPAIGN_ADAPTER
+                    ) {
+                        let selectable = crucible_engine::NetworkFaultSelectable::from_records(
+                            scenario,
+                            &parent,
+                            record.declaration(),
+                            record.opportunity(),
+                            record.domain(),
+                        )
+                        .map_err(|_| {
+                            GuardedCampaignReplayClosureError::Invalid {
+                                reason: "network-fault branch selection record is invalid",
+                            }
+                        })?;
+                        let branch = selectable.resolve_branch(selection).map_err(|_| {
+                            GuardedCampaignReplayClosureError::Invalid {
+                                reason: "network-fault branch failed to resolve",
+                            }
+                        })?;
+                        network_fault_branches.push(branch);
+                    }
+                }
+                SelectionOrigin::LockedReplay | SelectionOrigin::ModelSample(_) => {}
+            }
+        }
+
+        if schedule.decisions().iter().enumerate().any(|(index, decision)| {
+            matches!(decision, Decision::Override(override_decision) if override_decision.point.key.starts_with("signal-fault/"))
+                && !covered_signal_fault_overrides.contains(&index)
+        }) {
+            return Err(GuardedCampaignReplayClosureError::Invalid {
+                reason: "schedule contains an unbound signal-fault override",
+            });
+        }
+
+        if !signal_fault_branches.is_empty() || !network_fault_branches.is_empty() {
+            let plan = crucible_engine::SignalFaultCampaignReplayPlan::new(
+                target.clone(),
+                signal_fault_branches,
+            )
+            .map_err(|_| GuardedCampaignReplayClosureError::Invalid {
+                reason: "signal-fault campaign replay plan is invalid",
+            })?
+            .with_network_branches(network_fault_branches)
+            .map_err(|_| GuardedCampaignReplayClosureError::Invalid {
+                reason: "network-fault campaign replay plan is invalid",
+            })?;
+            config = config.with_signal_fault_campaign_replay(plan);
+        }
+    }
+
+    let (app_random_selections, app_random_plans) =
+        crate::qemu_campaign_lifecycle::app_random_branch_replay(&target).map_err(|_| {
+            GuardedCampaignReplayClosureError::Invalid {
+                reason: "app-random branch replay plan is invalid",
+            }
+        })?;
+    if app_random_plans.keys().any(|node| {
+        !scenario
+            .world()
+            .vm_nodes()
+            .iter()
+            .any(|vm| vm.id == *node && vm.white_box == crucible_engine::WhiteBoxPolicy::Enabled)
+    }) {
+        return Err(GuardedCampaignReplayClosureError::Invalid {
+            reason: "app-random branch plan names a missing or white-box-disabled VM",
+        });
+    }
+    if !app_random_selections.is_empty() || !app_random_plans.is_empty() {
+        config = config.with_app_random_branch_replay(app_random_selections, app_random_plans);
+    }
+
+    let mut additional_network_choices = Vec::new();
+    for decision in schedule.decisions() {
+        let Decision::Selection(selection_decision) = decision else {
+            continue;
+        };
+        let selection = selection_decision.selection()?;
+        if selection_decision.is_campaign_branch()
+            && crucible_engine::is_live_world_network_selection(&selection)
+            && !config.branch_network_choices().contains(selection_decision)
+            && !additional_network_choices.contains(selection_decision)
+        {
+            additional_network_choices.push(selection_decision.clone());
+        }
+    }
+    if !additional_network_choices.is_empty() {
+        config = config.append_branch_network_choices(additional_network_choices);
+    }
+
+    Ok(config)
+}
+
 /// Authenticates a remote resume envelope against its exact checkpoint source.
 ///
 /// # Errors

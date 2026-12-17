@@ -121,7 +121,7 @@ pub use oracle::{
 pub(crate) use replay_closure::GuardedCampaignReplaySelection;
 pub use replay_closure::{
     GuardedCampaignReplayClosure, GuardedCampaignReplayClosureError,
-    validate_remote_resume_replay_closure,
+    configure_lifecycle_for_schedule_replay, validate_remote_resume_replay_closure,
 };
 pub use request::{
     GuardedCampaignRunLimits, GuardedCampaignTimeoutEvidence, GuardedDefaultCampaignObservation,

@@ -1,6 +1,7 @@
 //! Debug target resolution and checkpoint-coordinate helpers.
 
 use super::*;
+use crate::{GuestAssertionKind, GuestAssertionMarker};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::model) struct DebugResolvedReverseStepTarget {
@@ -24,16 +25,325 @@ pub(in crate::model) struct DebugScopedNodeMaterial {
 }
 
 pub(in crate::model) struct DebugReverseContinueLeafOracle<'a, F> {
+    pub(in crate::model) prefix: &'a [SchedulerEventLogEntry],
     pub(in crate::model) entry: &'a SchedulerEventLogEntry,
     pub(in crate::model) leaf_oracle: &'a mut F,
 }
 
 impl<F> ConditionLeafOracle for DebugReverseContinueLeafOracle<'_, F>
 where
-    F: for<'leaf> FnMut(&SchedulerEventLogEntry, ConditionLeaf<'leaf>) -> bool,
+    F: for<'leaf> FnMut(
+        &[SchedulerEventLogEntry],
+        &SchedulerEventLogEntry,
+        ConditionLeaf<'leaf>,
+    ) -> bool,
 {
     fn leaf_is_true(&mut self, leaf: ConditionLeaf<'_>) -> bool {
-        (self.leaf_oracle)(self.entry, leaf)
+        (self.leaf_oracle)(self.prefix, self.entry, leaf)
+    }
+}
+
+pub(in crate::model) fn debug_reverse_continue_white_box_policies(
+    request: &DebugReverseContinueRequest,
+) -> BTreeMap<NodeId, WhiteBoxPolicy> {
+    if !request.white_box_policies.is_empty() {
+        return request.white_box_policies.clone();
+    }
+
+    // When a caller does not attach an explicit policy map, nodes that have
+    // already emitted white-box observations into the checked event log were
+    // admitted under an enabled white-box policy at runtime.
+    let mut inferred = BTreeMap::new();
+    for entry in &request.event_log {
+        if let SchedulerEventLogPayload::Observable(
+            ObservableEventPayload::GuestMarker { node, .. }
+            | ObservableEventPayload::GuestSemanticMarker { node, .. }
+            | ObservableEventPayload::CoverageMarker { node, .. }
+            | ObservableEventPayload::GuestAssertionMarker { node, .. },
+        ) = entry.payload()
+        {
+            inferred.insert(node.clone(), WhiteBoxPolicy::Enabled);
+        }
+    }
+    inferred
+}
+
+pub(in crate::model) fn debug_reverse_continue_default_leaf_matches(
+    prefix: &[SchedulerEventLogEntry],
+    entry: &SchedulerEventLogEntry,
+    leaf: ConditionLeaf<'_>,
+    white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+) -> bool {
+    match leaf {
+        ConditionLeaf::GuestMarker { marker } => {
+            entry_matches_marker(entry, &marker.name, &[], white_box_policies)
+        }
+        ConditionLeaf::Named { name, nodes } => {
+            if let Some(needle) = name.strip_prefix("console:") {
+                return entry_matches_console_text(prefix, entry, needle, nodes);
+            }
+            if let Some(marker_name) = name.strip_prefix("marker:") {
+                return entry_matches_marker(entry, marker_name, nodes, white_box_policies);
+            }
+            if let Some(assertion_spec) = name.strip_prefix("assertion:") {
+                return entry_matches_assertion(entry, assertion_spec, nodes);
+            }
+            if let Some(frame_spec) = name.strip_prefix("frame:") {
+                return entry_matches_frame(entry, frame_spec);
+            }
+            entry_matches_plain_named(entry, name, nodes, white_box_policies)
+        }
+    }
+}
+
+fn node_filter_matches(nodes: &[NodeId], node: &NodeId) -> bool {
+    nodes.is_empty() || nodes.iter().any(|candidate| candidate == node)
+}
+
+fn white_box_enabled_for_node(
+    white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+    node: &NodeId,
+) -> bool {
+    white_box_policies.get(node) == Some(&WhiteBoxPolicy::Enabled)
+}
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn entry_matches_console_text(
+    prefix: &[SchedulerEventLogEntry],
+    entry: &SchedulerEventLogEntry,
+    needle: &str,
+    nodes: &[NodeId],
+) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let SchedulerEventLogPayload::Observable(ObservableEventPayload::ConsoleOutput { node, bytes }) =
+        entry.payload()
+    else {
+        return false;
+    };
+    if !node_filter_matches(nodes, node) {
+        return false;
+    }
+    let needle_bytes = needle.as_bytes();
+    if bytes_contain(bytes, needle_bytes) {
+        return true;
+    }
+
+    // Also detect matches that finish in `entry` after starting in an earlier
+    // `ConsoleOutput` chunk from the same node.
+    let overlap = needle_bytes.len().saturating_sub(1);
+    if overlap == 0 || prefix.len() <= 1 {
+        return false;
+    }
+    let mut prior_tail = Vec::new();
+    for prior in prefix[..prefix.len() - 1].iter().rev() {
+        let SchedulerEventLogPayload::Observable(ObservableEventPayload::ConsoleOutput {
+            node: prior_node,
+            bytes: prior_bytes,
+        }) = prior.payload()
+        else {
+            continue;
+        };
+        if prior_node != node {
+            continue;
+        }
+        let needed = overlap.saturating_sub(prior_tail.len());
+        if needed == 0 {
+            break;
+        }
+        let take_from = prior_bytes.len().saturating_sub(needed);
+        prior_tail.splice(0..0, prior_bytes[take_from..].iter().copied());
+        if prior_tail.len() >= overlap {
+            break;
+        }
+    }
+    if prior_tail.is_empty() {
+        return false;
+    }
+    let mut combined = Vec::with_capacity(prior_tail.len().saturating_add(bytes.len()));
+    combined.extend_from_slice(&prior_tail);
+    combined.extend_from_slice(bytes);
+    bytes_contain(&combined, needle_bytes)
+}
+
+fn entry_matches_marker(
+    entry: &SchedulerEventLogEntry,
+    marker_name: &str,
+    nodes: &[NodeId],
+    white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+) -> bool {
+    match entry.payload() {
+        SchedulerEventLogPayload::Observable(ObservableEventPayload::GuestMarker {
+            node,
+            marker,
+            ..
+        })
+        | SchedulerEventLogPayload::Observable(ObservableEventPayload::CoverageMarker {
+            node,
+            marker,
+            ..
+        }) => {
+            marker.name == marker_name
+                && node_filter_matches(nodes, node)
+                && white_box_enabled_for_node(white_box_policies, node)
+        }
+        SchedulerEventLogPayload::Observable(ObservableEventPayload::GuestSemanticMarker {
+            node,
+            marker,
+            ..
+        }) => {
+            marker == marker_name
+                && node_filter_matches(nodes, node)
+                && white_box_enabled_for_node(white_box_policies, node)
+        }
+        _ => false,
+    }
+}
+
+fn guest_assertion_is_violated(marker: &GuestAssertionMarker) -> bool {
+    match marker.kind {
+        GuestAssertionKind::Always
+        | GuestAssertionKind::Sometimes
+        | GuestAssertionKind::Reachable => !marker.condition,
+        GuestAssertionKind::Unreachable => marker.condition,
+    }
+}
+
+fn assertion_spec_parts(spec: &str) -> (&str, Option<AssertionPhase>) {
+    if let Some(id) = spec.strip_suffix(":violated") {
+        return (id, Some(AssertionPhase::Violated));
+    }
+    if let Some(id) = spec.strip_suffix(":failed") {
+        return (id, Some(AssertionPhase::Violated));
+    }
+    if let Some(id) = spec.strip_suffix(":satisfied") {
+        return (id, Some(AssertionPhase::Satisfied));
+    }
+    (spec, None)
+}
+
+fn entry_matches_assertion(entry: &SchedulerEventLogEntry, spec: &str, nodes: &[NodeId]) -> bool {
+    if spec.is_empty() {
+        return false;
+    }
+    let (trimmed_id, required_phase) = assertion_spec_parts(spec);
+    match entry.payload() {
+        SchedulerEventLogPayload::Observable(ObservableEventPayload::AssertionStateChanged {
+            name,
+            state,
+        }) => {
+            if name.name == spec {
+                return true;
+            }
+            required_phase.is_some_and(|phase| name.name == trimmed_id && *state == phase)
+        }
+        SchedulerEventLogPayload::Observable(ObservableEventPayload::AssertionEvaluated {
+            name,
+            condition,
+            ..
+        }) => {
+            if name.name == spec {
+                return true;
+            }
+            required_phase.is_some_and(|phase| {
+                name.name == trimmed_id
+                    && match phase {
+                        AssertionPhase::Satisfied => *condition,
+                        AssertionPhase::Violated => !*condition,
+                    }
+            })
+        }
+        SchedulerEventLogPayload::Observable(ObservableEventPayload::GuestAssertionMarker {
+            node,
+            marker,
+            ..
+        }) => {
+            if !node_filter_matches(nodes, node) {
+                return false;
+            }
+            if marker.id.name == spec {
+                return true;
+            }
+            required_phase.is_some_and(|phase| {
+                marker.id.name == trimmed_id
+                    && match phase {
+                        AssertionPhase::Violated => guest_assertion_is_violated(marker),
+                        AssertionPhase::Satisfied => !guest_assertion_is_violated(marker),
+                    }
+            })
+        }
+        _ => false,
+    }
+}
+
+fn decode_hex_bytes(encoded: &str) -> Option<Vec<u8>> {
+    if encoded.is_empty() || !encoded.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(encoded.len() / 2);
+    for pair in encoded.as_bytes().as_chunks::<2>().0 {
+        let high = hex_nibble(pair[0])?;
+        let low = hex_nibble(pair[1])?;
+        bytes.push((high << 4) | low);
+    }
+    Some(bytes)
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn entry_matches_frame(entry: &SchedulerEventLogEntry, spec: &str) -> bool {
+    if spec.is_empty() {
+        return false;
+    }
+    let SchedulerEventLogPayload::Observable(ObservableEventPayload::NetworkDelivered {
+        payload,
+        ..
+    }) = entry.payload()
+    else {
+        return false;
+    };
+    if let Some(hex) = spec
+        .strip_prefix("0x")
+        .or_else(|| spec.strip_prefix("hex:"))
+    {
+        return decode_hex_bytes(hex).is_some_and(|needle| bytes_contain(payload, &needle));
+    }
+    if let Some(text) = spec.strip_prefix("text:") {
+        return bytes_contain(payload, text.as_bytes());
+    }
+    decode_hex_bytes(spec).is_some_and(|needle| bytes_contain(payload, &needle))
+        || bytes_contain(payload, spec.as_bytes())
+}
+
+fn entry_matches_plain_named(
+    entry: &SchedulerEventLogEntry,
+    name: &str,
+    nodes: &[NodeId],
+    white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+) -> bool {
+    if entry_matches_marker(entry, name, nodes, white_box_policies)
+        || entry_matches_assertion(entry, name, nodes)
+    {
+        return true;
+    }
+    match entry.payload() {
+        SchedulerEventLogPayload::TriggerFired(firing) => firing.event().name == name,
+        SchedulerEventLogPayload::Diagnostic(diagnostic) => diagnostic.name == name,
+        _ => false,
     }
 }
 

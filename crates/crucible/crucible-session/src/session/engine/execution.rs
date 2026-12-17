@@ -406,7 +406,17 @@ impl<L: QuantumLoop> Engine<L> {
                 EngineState::Running | EngineState::Paused { .. } => {
                     let attach = self.current_debug_attach("debug-reverse-continue")?;
                     let mut candidate_graph = self.graph.clone();
-                    let mut report = candidate_graph.debug_reverse_continue(&attach, request)?;
+                    let effective_request = if request.white_box_policies.is_empty()
+                        && !self.white_box_policies.is_empty()
+                    {
+                        request
+                            .clone()
+                            .with_white_box_policies(self.white_box_policies.clone())
+                    } else {
+                        request.clone()
+                    };
+                    let mut report =
+                        candidate_graph.debug_reverse_continue(&attach, &effective_request)?;
                     if let Some(matched) = report.matched.as_mut() {
                         let _refreshed = self.reposition_debug_runtime(
                             &attach,

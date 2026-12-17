@@ -65,10 +65,12 @@ pub(super) fn encode_debug_goto_request(
             icount.retired
         ),
         crucible_engine::DebugCoordinate::EventSequence(sequence) => format!("event:{sequence}"),
-        crucible_engine::DebugCoordinate::Configuration(_)
-        | crucible_engine::DebugCoordinate::Checkpoint(_) => {
+        crucible_engine::DebugCoordinate::Checkpoint(checkpoint) => {
+            format!("checkpoint:{}", checkpoint.to_hex())
+        }
+        crucible_engine::DebugCoordinate::Configuration(_) => {
             return Err(rpc_decode(
-                "unary remote goto accepts virtual-time, event-log, or node-icount coordinates",
+                "unary remote goto accepts virtual-time, event-log, checkpoint, or node-icount coordinates",
             ));
         }
     };

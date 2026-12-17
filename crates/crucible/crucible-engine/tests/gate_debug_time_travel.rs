@@ -305,6 +305,168 @@ fn debug_reverse_step_and_continue_are_realized_by_goto() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn debug_reverse_continue_resolves_console_marker_assertion_and_frame_leaves()
+-> Result<(), Box<dyn Error>> {
+    let world = single_node_world("reverse-continue-leaves")?;
+    let scenario = world.scenario_def();
+    let root = Configuration::genesis(scenario.clone());
+    let first = try_step(&root, override_decision("debug/rc", "first"))?;
+    let second = try_step(&first, override_decision("debug/rc", "second"))?;
+    let third = try_step(&second, override_decision("debug/rc", "third"))?;
+    let fourth = try_step(&third, override_decision("debug/rc", "fourth"))?;
+
+    let mut graph = TemporalGraph::empty().with_baked_genesis(&scenario, bake(&world)?)?;
+    graph.materialize_checkpoint(&first)?;
+    graph.materialize_checkpoint(&second)?;
+    graph.materialize_checkpoint(&third)?;
+    graph.materialize_checkpoint(&fourth)?;
+    let attach = graph.debug_attach(&attach_request(&fourth)?)?;
+
+    let log = vec![
+        crucible_engine::test_support::condition_observation_entry_for_test(
+            0,
+            &ObservableEvent::console_output(
+                VirtualTime { ticks: 1 },
+                node_id("guest-a"),
+                b"boot: ker".to_vec(),
+            ),
+        ),
+        crucible_engine::test_support::condition_observation_entry_for_test(
+            1,
+            &ObservableEvent::console_output(
+                VirtualTime { ticks: 2 },
+                node_id("guest-a"),
+                b"nel panic observed\n".to_vec(),
+            ),
+        ),
+        crucible_engine::test_support::condition_observation_entry_for_test(
+            2,
+            &ObservableEvent::guest_marker(
+                Icount { retired: 3 },
+                node_id("guest-a"),
+                crucible_engine::MarkerId::from_name("leader-elected"),
+            ),
+        ),
+        crucible_engine::test_support::condition_observation_entry_for_test(
+            3,
+            &ObservableEvent::network_delivered(
+                VirtualTime { ticks: 4 },
+                None,
+                b"\xde\xad\xbe\xefPING".to_vec(),
+            ),
+        ),
+        crucible_engine::test_support::condition_observation_entry_for_test(
+            4,
+            &ObservableEvent::assertion_state_changed(
+                VirtualTime { ticks: 5 },
+                crucible_engine::AssertionId::from_name("no-split-brain"),
+                crucible_engine::AssertionPhase::Violated,
+            ),
+        ),
+    ];
+
+    let base_request = |condition: Predicate| {
+        DebugReverseContinueRequest::new(fourth.clone(), condition, log.clone())
+            .with_event_coordinate(0, root.clone())
+            .with_event_coordinate(1, first.clone())
+            .with_event_coordinate(2, second.clone())
+            .with_event_coordinate(3, third.clone())
+            .with_event_coordinate(4, fourth.clone())
+            .with_current_event_sequence(4)
+    };
+
+    // Split-chunk console output ("ker" + "nel panic") matches at entry 1.
+    let console = graph.debug_reverse_continue(
+        &attach,
+        &base_request(Predicate::named("console:kernel panic")),
+    )?;
+    let console_match = console
+        .matched
+        .as_ref()
+        .expect("console: predicate must match across console output chunks");
+    assert_eq!(console_match.event_sequence, 1);
+    assert_eq!(console_match.target_configuration, first.id());
+
+    // Guest marker matches at entry 2.
+    let marker = graph.debug_reverse_continue(
+        &attach,
+        &base_request(Predicate::guest_marker(
+            crucible_engine::MarkerId::from_name("leader-elected"),
+        )),
+    )?;
+    let marker_match = marker
+        .matched
+        .as_ref()
+        .expect("marker predicate must match guest marker observation");
+    assert_eq!(marker_match.event_sequence, 2);
+    assert_eq!(marker_match.target_configuration, second.id());
+
+    // Explicit disabled white-box policy suppresses guest marker matching.
+    let disabled_marker = graph.debug_reverse_continue(
+        &attach,
+        &base_request(Predicate::guest_marker(
+            crucible_engine::MarkerId::from_name("leader-elected"),
+        ))
+        .with_white_box_policies(BTreeMap::from([(
+            node_id("guest-a"),
+            WhiteBoxPolicy::Disabled,
+        )])),
+    )?;
+    assert!(
+        disabled_marker.matched.is_none(),
+        "disabled white-box policy must suppress guest marker matches"
+    );
+
+    // Network frame match (both hex bytes and ASCII payload) matches at entry 3.
+    let frame_hex = graph.debug_reverse_continue(
+        &attach,
+        &base_request(Predicate::network_match(
+            None,
+            crucible_engine::FramePredicate::Contains(vec![0xde, 0xad, 0xbe, 0xef]),
+        )),
+    )?;
+    assert_eq!(
+        frame_hex.matched.as_ref().map(|m| m.event_sequence),
+        Some(3)
+    );
+    let frame_text =
+        graph.debug_reverse_continue(&attach, &base_request(Predicate::named("frame:PING")))?;
+    assert_eq!(
+        frame_text.matched.as_ref().map(|m| m.event_sequence),
+        Some(3)
+    );
+
+    // Assertion state change matches both plain id and `:violated` suffix at entry 4,
+    // and does not match `:satisfied`.
+    let assertion = graph.debug_reverse_continue(
+        &attach,
+        &base_request(Predicate::named("assertion:no-split-brain")),
+    )?;
+    assert_eq!(
+        assertion.matched.as_ref().map(|m| m.event_sequence),
+        Some(4)
+    );
+    let assertion_violated = graph.debug_reverse_continue(
+        &attach,
+        &base_request(Predicate::named("assertion:no-split-brain:violated")),
+    )?;
+    assert_eq!(
+        assertion_violated
+            .matched
+            .as_ref()
+            .map(|m| m.event_sequence),
+        Some(4)
+    );
+    let assertion_satisfied = graph.debug_reverse_continue(
+        &attach,
+        &base_request(Predicate::named("assertion:no-split-brain:satisfied")),
+    )?;
+    assert!(assertion_satisfied.matched.is_none());
+
+    Ok(())
+}
+
+#[test]
 fn debug_goto_replay_oracle_mismatch_carries_bisection_coordinate() -> Result<(), Box<dyn Error>> {
     let world = single_node_world("debug-goto-bisect")?;
     let scenario = world.scenario_def();

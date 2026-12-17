@@ -216,16 +216,28 @@ pub(crate) fn run_remote_debug_relay(
     let node = crucible_engine::NodeId {
         name: node.to_owned(),
     };
+    let initial_coordinate = match &plan.coordinate {
+        DebugPlanCoordinate::At(coord) => Some(coord.clone()),
+        DebugPlanCoordinate::AtEvent(sequence) => {
+            Some(crucible_engine::DebugCoordinate::event_sequence(*sequence))
+        }
+        DebugPlanCoordinate::AtCheckpoint(hash) => {
+            Some(crucible_engine::DebugCoordinate::checkpoint(*hash))
+        }
+        DebugPlanCoordinate::Current | DebugPlanCoordinate::AtFailure => None,
+    };
     match &plan.verb {
-        DebugInteractiveVerbPlan::AttachGdb => runtime.block_on(run_remote_debug_relay_async(
-            daemon,
-            &backend_plan,
-            session,
-            node,
-            gdb_listen,
-        )),
-        DebugInteractiveVerbPlan::Exec { argv } => {
-            runtime.block_on(run_remote_guest_channel(RemoteGuestChannelRequest {
+        DebugInteractiveVerbPlan::AttachGdb => runtime.block_on(async {
+            if let Some(coord) = initial_coordinate.as_ref() {
+                position_remote_debug_session(daemon, &backend_plan, session, &node, coord).await?;
+            }
+            run_remote_debug_relay_async(daemon, &backend_plan, session, node, gdb_listen).await
+        }),
+        DebugInteractiveVerbPlan::Exec { argv } => runtime.block_on(async {
+            if let Some(coord) = initial_coordinate.as_ref() {
+                position_remote_debug_session(daemon, &backend_plan, session, &node, coord).await?;
+            }
+            run_remote_guest_channel(RemoteGuestChannelRequest {
                 daemon,
                 backend_plan: &backend_plan,
                 session,
@@ -238,30 +250,40 @@ pub(crate) fn run_remote_debug_relay(
                 transcript_path: plan.record_transcript.as_deref(),
                 max_transcript_bytes: plan.max_transcript_bytes,
                 guest_idle_timeout: plan.guest_idle_timeout,
-            }))
-        }
+            })
+            .await
+        }),
         DebugInteractiveVerbPlan::Pty {
             argv,
             columns,
             rows,
-        } => runtime.block_on(run_remote_guest_channel(RemoteGuestChannelRequest {
-            daemon,
-            backend_plan: &backend_plan,
-            session,
-            node,
-            open: crucible_control_api::GuestIntrospectionMessage::Pty {
-                argv: argv.clone(),
-                columns: *columns,
-                rows: *rows,
-                record_transcript: plan.record_transcript.is_some(),
-            },
-            interactive: true,
-            transcript_path: plan.record_transcript.as_deref(),
-            max_transcript_bytes: plan.max_transcript_bytes,
-            guest_idle_timeout: plan.guest_idle_timeout,
-        })),
-        DebugInteractiveVerbPlan::Ssh => {
-            runtime.block_on(run_remote_guest_channel(RemoteGuestChannelRequest {
+        } => runtime.block_on(async {
+            if let Some(coord) = initial_coordinate.as_ref() {
+                position_remote_debug_session(daemon, &backend_plan, session, &node, coord).await?;
+            }
+            run_remote_guest_channel(RemoteGuestChannelRequest {
+                daemon,
+                backend_plan: &backend_plan,
+                session,
+                node,
+                open: crucible_control_api::GuestIntrospectionMessage::Pty {
+                    argv: argv.clone(),
+                    columns: *columns,
+                    rows: *rows,
+                    record_transcript: plan.record_transcript.is_some(),
+                },
+                interactive: true,
+                transcript_path: plan.record_transcript.as_deref(),
+                max_transcript_bytes: plan.max_transcript_bytes,
+                guest_idle_timeout: plan.guest_idle_timeout,
+            })
+            .await
+        }),
+        DebugInteractiveVerbPlan::Ssh => runtime.block_on(async {
+            if let Some(coord) = initial_coordinate.as_ref() {
+                position_remote_debug_session(daemon, &backend_plan, session, &node, coord).await?;
+            }
+            run_remote_guest_channel(RemoteGuestChannelRequest {
                 daemon,
                 backend_plan: &backend_plan,
                 session,
@@ -273,17 +295,58 @@ pub(crate) fn run_remote_debug_relay(
                 transcript_path: plan.record_transcript.as_deref(),
                 max_transcript_bytes: plan.max_transcript_bytes,
                 guest_idle_timeout: plan.guest_idle_timeout,
-            }))
-        }
-        DebugInteractiveVerbPlan::ForkDebug => {
-            runtime.block_on(run_remote_guest_fork(daemon, &backend_plan, session, node))
-        }
+            })
+            .await
+        }),
+        DebugInteractiveVerbPlan::ForkDebug => runtime.block_on(async {
+            if let Some(coord) = initial_coordinate.as_ref() {
+                position_remote_debug_session(daemon, &backend_plan, session, &node, coord).await?;
+            }
+            run_remote_guest_fork(daemon, &backend_plan, session, node).await
+        }),
         DebugInteractiveVerbPlan::Goto(_)
         | DebugInteractiveVerbPlan::ReverseStep { .. }
-        | DebugInteractiveVerbPlan::ReverseContinue { .. } => runtime.block_on(
-            run_remote_debug_reposition(daemon, &backend_plan, session, node, &plan.verb),
-        ),
+        | DebugInteractiveVerbPlan::ReverseContinue { .. } => {
+            runtime.block_on(run_remote_debug_reposition(
+                daemon,
+                &backend_plan,
+                session,
+                node,
+                initial_coordinate.as_ref(),
+                &plan.verb,
+            ))
+        }
     }
+}
+
+async fn position_remote_debug_session(
+    daemon: &str,
+    backend_plan: &BackendSelectionPlan,
+    session: SessionRef,
+    node: &crucible_engine::NodeId,
+    coordinate: &crucible_engine::DebugCoordinate,
+) -> Result<(), CliError> {
+    let client = remote_rpc_client(daemon, backend_plan)?;
+    let acquisition = crucible_control_client::DebugControllerAcquisition::new();
+    let lease = client
+        .acquire_debug_controller(session, &acquisition)
+        .await
+        .map_err(control_client_error)?;
+    let result = async {
+        client
+            .attach_debugger(session, &lease, node)
+            .await
+            .map_err(control_client_error)?;
+        client
+            .debug_goto(session, &lease, coordinate)
+            .await
+            .map_err(control_client_error)
+    }
+    .await;
+    let release = client.release_debug_controller(session, &lease).await;
+    let _landed = result?;
+    release.map_err(control_client_error)?;
+    Ok(())
 }
 
 async fn run_remote_debug_reposition(
@@ -291,6 +354,7 @@ async fn run_remote_debug_reposition(
     backend_plan: &BackendSelectionPlan,
     session: SessionRef,
     node: crucible_engine::NodeId,
+    initial_coordinate: Option<&crucible_engine::DebugCoordinate>,
     verb: &DebugInteractiveVerbPlan,
 ) -> Result<(), CliError> {
     let client = remote_rpc_client(daemon, backend_plan)?;
@@ -305,6 +369,12 @@ async fn run_remote_debug_reposition(
                 .attach_debugger(session, &lease, &node)
                 .await
                 .map_err(control_client_error)?;
+            if let Some(coord) = initial_coordinate {
+                let _ = client
+                    .debug_goto(session, &lease, coord)
+                    .await
+                    .map_err(control_client_error)?;
+            }
             match verb {
                 DebugInteractiveVerbPlan::Goto(target) => client
                     .debug_goto(session, &lease, target)

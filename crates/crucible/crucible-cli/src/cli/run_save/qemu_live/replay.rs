@@ -525,7 +525,7 @@ fn validate_campaign_replay_branch_base(
     Ok(())
 }
 
-fn replay_branch_base(
+pub(crate) fn replay_branch_base(
     scenario: &crucible_engine::ScenarioDef,
     schedule: &crucible_engine::Schedule,
     decisions: u64,
@@ -541,7 +541,7 @@ fn replay_branch_base(
     })
 }
 
-fn replay_indexed_network_choices(
+pub(crate) fn replay_indexed_network_choices(
     schedule: &crucible_engine::Schedule,
     indices: &[u64],
 ) -> Result<Vec<crucible_engine::SelectionDecision>, CliError> {

@@ -408,6 +408,8 @@ pub struct DebugReverseContinueRequest {
     pub event_coordinates: BTreeMap<u64, Configuration>,
     /// Inclusive upper bound for event-log entries considered current.
     pub current_event_sequence: Option<u64>,
+    /// Authoritative white-box policies for nodes observed in `event_log`.
+    pub white_box_policies: BTreeMap<NodeId, WhiteBoxPolicy>,
 }
 
 impl DebugReverseContinueRequest {
@@ -424,6 +426,7 @@ impl DebugReverseContinueRequest {
             event_log,
             event_coordinates: BTreeMap::new(),
             current_event_sequence: None,
+            white_box_policies: BTreeMap::new(),
         }
     }
 
@@ -438,6 +441,13 @@ impl DebugReverseContinueRequest {
     #[must_use]
     pub const fn with_current_event_sequence(mut self, sequence: u64) -> Self {
         self.current_event_sequence = Some(sequence);
+        self
+    }
+
+    /// Installs authoritative per-node white-box opt-in policies for marker evaluation.
+    #[must_use]
+    pub fn with_white_box_policies(mut self, policies: BTreeMap<NodeId, WhiteBoxPolicy>) -> Self {
+        self.white_box_policies = policies;
         self
     }
 

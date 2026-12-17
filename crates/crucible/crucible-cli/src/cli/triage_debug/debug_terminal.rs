@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// Parses a `crucible debug ... reverse-continue <CONDITION>` expression.
+///
+/// Supports human-readable event predicates (`console:<text>`, `marker:<name>`,
+/// `assertion:<id>`, `frame:<hex|text>`) alongside `quiescent`, `at:<ticks>`,
+/// and raw `hex:<compact-predicate>` binary payloads.
+///
+/// # Errors
+///
+/// Returns [`CliError::Usage`] when `value` is empty, uses an unrecognized
+/// prefix, or carries malformed integer or hexadecimal operands.
 pub(crate) fn parse_debug_reverse_condition(
     value: &str,
 ) -> Result<crucible_engine::Predicate, CliError> {
@@ -14,6 +24,37 @@ pub(crate) fn parse_debug_reverse_condition(
                 ticks: parse_u64_value("reverse-continue at", ticks)?,
             },
         ));
+    }
+    if let Some(text) = value.strip_prefix("console:") {
+        if text.is_empty() {
+            return Err(usage_error(
+                "reverse-continue console condition requires non-empty text",
+            ));
+        }
+        return Ok(crucible_engine::Predicate::named(format!("console:{text}")));
+    }
+    if let Some(marker) = value.strip_prefix("marker:") {
+        if marker.is_empty() {
+            return Err(usage_error(
+                "reverse-continue marker condition requires a non-empty marker name",
+            ));
+        }
+        return Ok(crucible_engine::Predicate::guest_marker(
+            crucible_engine::MarkerId::from_name(marker),
+        ));
+    }
+    if let Some(assertion) = value.strip_prefix("assertion:") {
+        if assertion.is_empty() {
+            return Err(usage_error(
+                "reverse-continue assertion condition requires a non-empty assertion id",
+            ));
+        }
+        return Ok(crucible_engine::Predicate::named(format!(
+            "assertion:{assertion}"
+        )));
+    }
+    if let Some(frame) = value.strip_prefix("frame:") {
+        return parse_debug_reverse_frame_condition(frame);
     }
     if let Some(encoded) = value.strip_prefix("hex:") {
         if !encoded.len().is_multiple_of(2) {
@@ -35,8 +76,81 @@ pub(crate) fn parse_debug_reverse_condition(
             .map_err(|error| usage_error(format!("invalid reverse-continue condition: {error}")));
     }
     Err(usage_error(
-        "reverse-continue condition must be `quiescent`, `at:<ticks>`, or `hex:<compact-predicate>`",
+        "reverse-continue condition must be `quiescent`, `at:<ticks>`, `console:<text>`, `marker:<name>`, `assertion:<id>`, `frame:<hex|text>`, or `hex:<compact-predicate>`",
     ))
+}
+
+fn parse_debug_reverse_frame_condition(spec: &str) -> Result<crucible_engine::Predicate, CliError> {
+    if spec.is_empty() {
+        return Err(usage_error(
+            "reverse-continue frame condition requires a non-empty hex or text payload",
+        ));
+    }
+    if let Some(hex) = spec
+        .strip_prefix("0x")
+        .or_else(|| spec.strip_prefix("hex:"))
+    {
+        let bytes = decode_case_insensitive_hex(hex, "reverse-continue frame hex condition")?;
+        return Ok(crucible_engine::Predicate::network_match(
+            None,
+            crucible_engine::FramePredicate::Contains(bytes),
+        ));
+    }
+    if let Some(text) = spec.strip_prefix("text:") {
+        if text.is_empty() {
+            return Err(usage_error(
+                "reverse-continue frame text condition requires non-empty text",
+            ));
+        }
+        return Ok(crucible_engine::Predicate::network_match(
+            None,
+            crucible_engine::FramePredicate::Contains(text.as_bytes().to_vec()),
+        ));
+    }
+    if spec.len().is_multiple_of(2) && spec.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let hex_bytes = decode_case_insensitive_hex(spec, "reverse-continue frame hex condition")?;
+        return Ok(crucible_engine::Predicate::any_of(vec![
+            crucible_engine::Predicate::network_match(
+                None,
+                crucible_engine::FramePredicate::Contains(hex_bytes),
+            ),
+            crucible_engine::Predicate::network_match(
+                None,
+                crucible_engine::FramePredicate::Contains(spec.as_bytes().to_vec()),
+            ),
+        ]));
+    }
+    Ok(crucible_engine::Predicate::network_match(
+        None,
+        crucible_engine::FramePredicate::Contains(spec.as_bytes().to_vec()),
+    ))
+}
+
+fn decode_case_insensitive_hex(encoded: &str, label: &str) -> Result<Vec<u8>, CliError> {
+    if encoded.is_empty() {
+        return Err(usage_error(format!("{label} requires at least one byte")));
+    }
+    if !encoded.len().is_multiple_of(2) {
+        return Err(usage_error(format!("{label} has an odd number of digits")));
+    }
+    let mut bytes = Vec::with_capacity(encoded.len() / 2);
+    for pair in encoded.as_bytes().as_chunks::<2>().0 {
+        let high = ascii_hex_nibble(pair[0])
+            .ok_or_else(|| usage_error(format!("{label} contains a non-hex digit")))?;
+        let low = ascii_hex_nibble(pair[1])
+            .ok_or_else(|| usage_error(format!("{label} contains a non-hex digit")))?;
+        bytes.push((high << 4) | low);
+    }
+    Ok(bytes)
+}
+
+const fn ascii_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 pub(crate) async fn run_remote_guest_fork(

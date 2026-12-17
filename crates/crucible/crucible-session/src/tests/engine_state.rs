@@ -764,6 +764,106 @@ async fn debug_time_travel_commands_reposition_without_scheduler_control_log() {
     assert!(reverse_continue.matched.is_none());
     assert!(!engine.debug_branch_required());
 
+    let log = vec![
+        crucible_engine::test_support::condition_observation_entry_for_test(
+            0,
+            &crucible_engine::ObservableEvent::console_output(
+                VirtualTime { ticks: 1 },
+                node_id("guest-a"),
+                b"boot: panic detected\n".to_vec(),
+            ),
+        ),
+        crucible_engine::test_support::condition_observation_entry_for_test(
+            1,
+            &crucible_engine::ObservableEvent::guest_marker(
+                crucible_engine::Icount { retired: 2 },
+                node_id("guest-a"),
+                crucible_engine::MarkerId::from_name("quorum-reached"),
+            ),
+        ),
+        crucible_engine::test_support::condition_observation_entry_for_test(
+            2,
+            &crucible_engine::ObservableEvent::assertion_state_changed(
+                VirtualTime { ticks: 3 },
+                crucible_engine::AssertionId::from_name("linearizable"),
+                crucible_engine::AssertionPhase::Violated,
+            ),
+        ),
+    ];
+    let matched_console = engine
+        .apply_reply(|reply| SessionCommand::DebugReverseContinue {
+            request: DebugReverseContinueRequest::new(
+                second.clone(),
+                Condition::named("console:panic detected"),
+                log.clone(),
+            )
+            .with_event_coordinate(0, root.clone())
+            .with_event_coordinate(1, first.clone())
+            .with_event_coordinate(2, second.clone())
+            .with_current_event_sequence(2),
+            reply,
+        })
+        .await;
+    assert_eq!(
+        matched_console.matched.as_ref().map(|m| m.event_sequence),
+        Some(0)
+    );
+    assert_eq!(engine.configuration().id(), root.id());
+
+    // Reposition back to `second` and test guest-marker + assertion resolution
+    // using the session engine's authoritative `white_box_policies`.
+    let _ = engine
+        .apply_reply(|reply| SessionCommand::DebugGoto {
+            request: DebugGotoRequest::at_configuration(root.clone(), second.clone()),
+            reply,
+        })
+        .await;
+    let matched_marker = engine
+        .apply_reply(|reply| SessionCommand::DebugReverseContinue {
+            request: DebugReverseContinueRequest::new(
+                second.clone(),
+                Condition::guest_marker(crucible_engine::MarkerId::from_name("quorum-reached")),
+                log.clone(),
+            )
+            .with_event_coordinate(0, root.clone())
+            .with_event_coordinate(1, first.clone())
+            .with_event_coordinate(2, second.clone())
+            .with_current_event_sequence(2),
+            reply,
+        })
+        .await;
+    assert_eq!(
+        matched_marker.matched.as_ref().map(|m| m.event_sequence),
+        Some(1)
+    );
+    assert_eq!(engine.configuration().id(), first.id());
+
+    let _ = engine
+        .apply_reply(|reply| SessionCommand::DebugGoto {
+            request: DebugGotoRequest::at_configuration(first.clone(), second.clone()),
+            reply,
+        })
+        .await;
+    let matched_assertion = engine
+        .apply_reply(|reply| SessionCommand::DebugReverseContinue {
+            request: DebugReverseContinueRequest::new(
+                second.clone(),
+                Condition::named("assertion:linearizable"),
+                log,
+            )
+            .with_event_coordinate(0, root.clone())
+            .with_event_coordinate(1, first.clone())
+            .with_event_coordinate(2, second.clone())
+            .with_current_event_sequence(2),
+            reply,
+        })
+        .await;
+    assert_eq!(
+        matched_assertion.matched.as_ref().map(|m| m.event_sequence),
+        Some(2)
+    );
+    assert_eq!(engine.configuration().id(), second.id());
+
     let goto = engine
         .apply_reply(|reply| SessionCommand::DebugGoto {
             request: DebugGotoRequest::at_configuration(second.clone(), first.clone()),
