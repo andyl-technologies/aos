@@ -38,6 +38,19 @@ Formal model of the campaign coordinator and exact integer exploration math in
   `permittedChildren` under fixed `ProgressiveWideningPolicy`.
 * `puct_deterministic`: `PuctScore.derive` is purely deterministic and
   produces identical scores on identical authenticated statistics.
+* `puct_novelty_monotone`: increasing `noveltyEvents` never decreases the
+  novelty bonus or total PUCT score under fixed policy and other statistics.
+* `puct_rarity_monotone`: increasing `rarityMass` never decreases the rarity
+  bonus or total PUCT score under fixed policy and other statistics.
+* `puct_novelty_single_event_matches_legacy`: when `noveltyEvents = 1`,
+  `noveltyCapMicros = noveltyBonusMicros`, and `rarityWeightMicros = 0`, the
+  upgraded scorer recovers exact legacy single-event behavior.
+* `collapseNoveltyToBool_loses_discrimination`: pre-fix counterexample showing
+  that collapsing `noveltyEvents` to a boolean ties 500 novel events with 1
+  novel event, whereas production `PuctScore.derive` strictly prefers 500.
+* `ignoreRarityWeight_loses_rare_edge_preference`: pre-fix counterexample
+  showing that ignoring `rarityMass` ties a rare edge with a common edge,
+  whereas production `PuctScore.derive` strictly prefers the rare edge.
 * `smc_bounds_valid`: `StatisticalRational.mkReduced` preserves strict positivity
   of the denominator, reduces by GCD, and preserves probability bounds `[0, 1]`
   under convex combination and multiplication.
@@ -222,20 +235,53 @@ theorem widening_monotone (policy : ProgressiveWideningPolicy)
 /-- Millionths per unit constant (`GUIDANCE_MICROS_PER_UNIT`). -/
 def GUIDANCE_MICROS_PER_UNIT : Nat := 1000000
 
-/-- Exact integer PUCT policy weights in millionths. -/
+/-- Inverse-frequency coverage rarity scale (`MAX_BRANCH_NOVELTY_OBSERVATIONS`). -/
+def RARITY_WEIGHT_SCALE : Nat := 65536
+
+/-- Signed 64-bit maximum represented as a natural number (`i64::MAX`). -/
+def I64_MAX_NAT : Nat := 9223372036854775807
+
+/-- Signed 64-bit minimum (`i64::MIN`). -/
+def I64_MIN_INT : Int := -9223372036854775808
+
+/-- Signed 64-bit maximum (`i64::MAX`). -/
+def I64_MAX_INT : Int := 9223372036854775807
+
+/-- Saturates a nonnegative micro-unit term at `i64::MAX`. -/
+def capPositive (v : Nat) : Nat := Nat.min v I64_MAX_NAT
+
+/-- Clamps a signed integer into the `[i64::MIN, i64::MAX]` range. -/
+def clampI64 (v : Int) : Int :=
+  if v < I64_MIN_INT then I64_MIN_INT
+  else if v > I64_MAX_INT then I64_MAX_INT
+  else v
+
+private theorem clampI64_mono {a b : Int} (hab : a ≤ b) : clampI64 a ≤ clampI64 b := by
+  unfold clampI64 I64_MIN_INT I64_MAX_INT
+  split <;> split <;> try split
+  all_goals omega
+
+/-- Exact integer PUCT policy weights and caps in millionths.
+Defaults (`noveltyCapMicros := noveltyBonusMicros`, `rarityWeightMicros := 0`,
+`rarityCapMicros := 0`) recover exact legacy single-event behavior. -/
 structure PuctPolicy where
-  explorationConstantMicros : Nat
+  explorationWeightMicros : Nat
   noveltyBonusMicros : Nat
   fairnessBonusMicros : Nat
+  noveltyCapMicros : Nat := noveltyBonusMicros
+  rarityWeightMicros : Nat := 0
+  rarityCapMicros : Nat := 0
   deriving DecidableEq, Repr
 
-/-- Owner-authenticated PUCT edge statistics. -/
+/-- Owner-authenticated PUCT edge statistics.
+Invariant: `edgeVisits == 0 → rewardSumMicros == 0 ∧ noveltyEvents == 0 ∧ rarityMass == 0`. -/
 structure PuctEdgeStatistics where
   parentVisits : Nat
   edgeVisits : Nat
   rewardSumMicros : Int
   priorMicros : Nat
-  novel : Bool
+  noveltyEvents : Nat
+  rarityMass : Nat := 0
   fairnessReserved : Bool
   deriving DecidableEq, Repr
 
@@ -244,39 +290,109 @@ structure PuctScore where
   meanRewardMicros : Int
   explorationBonusMicros : Nat
   noveltyBonusMicros : Nat
+  rarityBonusMicros : Nat
   fairnessBonusMicros : Nat
   totalMicros : Int
   deriving DecidableEq, Repr
 
+/-- Policy knobs for comparing production PUCT scoring against pre-fix behavior. -/
+structure PuctRules where
+  /-- Apply concave `sqrt` scaling to `noveltyEvents` instead of collapsing to a boolean. -/
+  countSensitiveNovelty : Bool := true
+  /-- Apply inverse-frequency `rarityMass` bonus instead of ignoring rarity. -/
+  applyRarityWeight : Bool := true
+  deriving DecidableEq, Repr
+
+/-- Pre-fix rule set that collapses `noveltyEvents` to a boolean (`noveltyEvents > 0`). -/
+def collapseNoveltyToBool : PuctRules := { countSensitiveNovelty := false }
+
+/-- Pre-fix rule set that ignores inverse-frequency `rarityMass`. -/
+def ignoreRarityWeight : PuctRules := { applyRarityWeight := false }
+
 /-- Integer square root `floor(sqrt n)` via `Nat.sqrt`. -/
 def isqrt (n : Nat) : Nat := Nat.sqrt n
 
-/-- Derives the exact fixed-point PUCT score for an authenticated edge.
+private theorem mul_self_le_mul_self {a b : Nat} (h : a ≤ b) : a * a ≤ b * b :=
+  Nat.mul_le_mul h h
+
+private theorem sqrt_mono {a b : Nat} (hab : a ≤ b) : Nat.sqrt a ≤ Nat.sqrt b :=
+  Nat.le_of_not_lt fun hlt => by
+    have hge : Nat.sqrt b + 1 ≤ Nat.sqrt a := hlt
+    have h1 : (Nat.sqrt b + 1) * (Nat.sqrt b + 1) ≤ Nat.sqrt a * Nat.sqrt a :=
+      mul_self_le_mul_self hge
+    have h2 : Nat.sqrt a * Nat.sqrt a ≤ a := Nat.sqrt_le a
+    have h3 : b < (Nat.sqrt b + 1) * (Nat.sqrt b + 1) := Nat.lt_succ_sqrt b
+    omega
+
+private theorem sqrt_eq_of_bounds {n m : Nat}
+    (hlo : m * m ≤ n) (hhi : n < (m + 1) * (m + 1)) : Nat.sqrt n = m := by
+  apply Nat.le_antisymm
+  · exact Nat.le_of_not_lt fun hlt => by
+      have hge : m + 1 ≤ Nat.sqrt n := hlt
+      have h1 : (m + 1) * (m + 1) ≤ Nat.sqrt n * Nat.sqrt n := mul_self_le_mul_self hge
+      have h2 : Nat.sqrt n * Nat.sqrt n ≤ n := Nat.sqrt_le n
+      omega
+  · exact Nat.le_of_not_lt fun hlt => by
+      have hge : Nat.sqrt n + 1 ≤ m := hlt
+      have h1 : (Nat.sqrt n + 1) * (Nat.sqrt n + 1) ≤ m * m := mul_self_le_mul_self hge
+      have h2 : n < (Nat.sqrt n + 1) * (Nat.sqrt n + 1) := Nat.lt_succ_sqrt n
+      omega
+
+private theorem nat_min_le_min_left (c : Nat) {a b : Nat} (h : a ≤ b) :
+    Nat.min c a ≤ Nat.min c b := by
+  simp only [Nat.min_def]
+  split <;> split <;> omega
+
+/-- Derives the exact fixed-point PUCT score parameterized by `rules`.
 Returns `none` when statistics violate consistency invariants (`edgeVisits > parentVisits`,
-`priorMicros > 1_000_000`, or `edgeVisits = 0 ∧ rewardSumMicros ≠ 0`). -/
-def PuctScore.derive (policy : PuctPolicy) (stats : PuctEdgeStatistics) : Option PuctScore :=
+`priorMicros > 1_000_000`, or `edgeVisits = 0` with nonzero reward, novelty, or rarity). -/
+def PuctScore.deriveWith (rules : PuctRules) (policy : PuctPolicy)
+    (stats : PuctEdgeStatistics) : Option PuctScore :=
   if stats.edgeVisits > stats.parentVisits ||
      stats.priorMicros > GUIDANCE_MICROS_PER_UNIT ||
-     (stats.edgeVisits == 0 && stats.rewardSumMicros != 0) then
+     (stats.edgeVisits == 0 &&
+       (stats.rewardSumMicros != 0 || stats.noveltyEvents != 0 || stats.rarityMass != 0)) then
     none
   else
+    let scale := GUIDANCE_MICROS_PER_UNIT
     let mean : Int :=
       if stats.edgeVisits == 0 then 0
-      else stats.rewardSumMicros / Int.ofNat stats.edgeVisits
-    let sqrtParent := isqrt stats.parentVisits
+      else clampI64 (stats.rewardSumMicros / Int.ofNat stats.edgeVisits)
+    let weightedPrior := (policy.explorationWeightMicros * stats.priorMicros) / scale
+    let sqrtParentMicros := isqrt (stats.parentVisits * scale * scale)
     let exploration :=
-      (policy.explorationConstantMicros * stats.priorMicros * sqrtParent) /
-        (GUIDANCE_MICROS_PER_UNIT * (stats.edgeVisits + 1))
-    let novelty := if stats.novel then policy.noveltyBonusMicros else 0
-    let fairness := if stats.fairnessReserved then policy.fairnessBonusMicros else 0
+      capPositive (((weightedPrior * sqrtParentMicros) / scale) / (stats.edgeVisits + 1))
+    let novelty :=
+      if rules.countSensitiveNovelty then
+        let sqrtNov := isqrt (stats.noveltyEvents * scale * scale)
+        Nat.min (capPositive policy.noveltyCapMicros) ((policy.noveltyBonusMicros * sqrtNov) / scale)
+      else if stats.noveltyEvents > 0 then
+        Nat.min (capPositive policy.noveltyCapMicros) (capPositive policy.noveltyBonusMicros)
+      else
+        0
+    let rarity :=
+      if rules.applyRarityWeight then
+        let meanRarityMicros :=
+          if stats.edgeVisits == 0 then 0
+          else (stats.rarityMass * scale) / (stats.edgeVisits * RARITY_WEIGHT_SCALE)
+        Nat.min (capPositive policy.rarityCapMicros)
+          ((policy.rarityWeightMicros * meanRarityMicros) / scale)
+      else
+        0
+    let fairness := if stats.fairnessReserved then capPositive policy.fairnessBonusMicros else 0
     let total : Int :=
-      mean + Int.ofNat exploration + Int.ofNat novelty + Int.ofNat fairness
+      clampI64 (mean + Int.ofNat exploration + Int.ofNat novelty + Int.ofNat rarity + Int.ofNat fairness)
     some
       { meanRewardMicros := mean
         explorationBonusMicros := exploration
         noveltyBonusMicros := novelty
+        rarityBonusMicros := rarity
         fairnessBonusMicros := fairness
         totalMicros := total }
+
+/-- Production exact fixed-point PUCT score derivation. -/
+def PuctScore.derive (policy : PuctPolicy) (stats : PuctEdgeStatistics) : Option PuctScore :=
+  PuctScore.deriveWith {} policy stats
 
 /-- `PuctScore.derive` is purely deterministic: equal policies and statistics
 always produce identical scores. -/
@@ -284,6 +400,251 @@ theorem puct_deterministic (p1 p2 : PuctPolicy) (s1 s2 : PuctEdgeStatistics)
     (hp : p1 = p2) (hs : s1 = s2) :
     PuctScore.derive p1 s1 = PuctScore.derive p2 s2 := by
   rw [hp, hs]
+
+/-- Production PUCT scoring is monotone in `noveltyEvents`: increasing the
+owner-authenticated novelty event count never decreases the novelty bonus or
+total score. -/
+theorem puct_novelty_monotone (policy : PuctPolicy) (stats : PuctEdgeStatistics)
+    (n1 n2 : Nat) (h12 : n1 ≤ n2)
+    (sc1 sc2 : PuctScore)
+    (h1 : PuctScore.derive policy { stats with noveltyEvents := n1 } = some sc1)
+    (h2 : PuctScore.derive policy { stats with noveltyEvents := n2 } = some sc2) :
+    sc1.noveltyBonusMicros ≤ sc2.noveltyBonusMicros ∧ sc1.totalMicros ≤ sc2.totalMicros := by
+  unfold PuctScore.derive PuctScore.deriveWith at h1 h2
+  split at h1
+  · simp at h1
+  · split at h2
+    · simp at h2
+    · simp only [Option.some.injEq] at h1 h2
+      rw [← h1, ← h2]
+      dsimp only [isqrt]
+      have hmul1 : n1 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT ≤
+          n2 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT :=
+        Nat.mul_le_mul_right _ (Nat.mul_le_mul_right _ h12)
+      have hsqrt : Nat.sqrt (n1 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT) ≤
+          Nat.sqrt (n2 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT) :=
+        sqrt_mono hmul1
+      have hdiv :
+          (policy.noveltyBonusMicros *
+            Nat.sqrt (n1 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT)) /
+              GUIDANCE_MICROS_PER_UNIT ≤
+          (policy.noveltyBonusMicros *
+            Nat.sqrt (n2 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT)) /
+              GUIDANCE_MICROS_PER_UNIT :=
+        Nat.div_le_div_right (Nat.mul_le_mul_left _ hsqrt)
+      have hnov := nat_min_le_min_left (capPositive policy.noveltyCapMicros) hdiv
+      refine ⟨hnov, ?_⟩
+      apply clampI64_mono
+      simp only [↓reduceIte]
+      exact Int.add_le_add_right
+        (Int.add_le_add_right (Int.add_le_add_left (Int.ofNat_le.mpr hnov) _) _) _
+
+/-- Production PUCT scoring is monotone in `rarityMass`: increasing the
+owner-authenticated inverse-frequency rarity mass never decreases the rarity
+bonus or total score. -/
+theorem puct_rarity_monotone (policy : PuctPolicy) (stats : PuctEdgeStatistics)
+    (r1 r2 : Nat) (h12 : r1 ≤ r2)
+    (sc1 sc2 : PuctScore)
+    (h1 : PuctScore.derive policy { stats with rarityMass := r1 } = some sc1)
+    (h2 : PuctScore.derive policy { stats with rarityMass := r2 } = some sc2) :
+    sc1.rarityBonusMicros ≤ sc2.rarityBonusMicros ∧ sc1.totalMicros ≤ sc2.totalMicros := by
+  unfold PuctScore.derive PuctScore.deriveWith at h1 h2
+  split at h1
+  · simp at h1
+  · split at h2
+    · simp at h2
+    · simp only [Option.some.injEq] at h1 h2
+      rw [← h1, ← h2]
+      dsimp only
+      have hmean :
+          (if stats.edgeVisits == 0 then 0
+           else (r1 * GUIDANCE_MICROS_PER_UNIT) / (stats.edgeVisits * RARITY_WEIGHT_SCALE)) ≤
+          (if stats.edgeVisits == 0 then 0
+           else (r2 * GUIDANCE_MICROS_PER_UNIT) / (stats.edgeVisits * RARITY_WEIGHT_SCALE)) := by
+        split
+        · exact Nat.le_refl 0
+        · exact Nat.div_le_div_right (Nat.mul_le_mul_right _ h12)
+      have hdiv :
+          (policy.rarityWeightMicros *
+            (if stats.edgeVisits == 0 then 0
+             else (r1 * GUIDANCE_MICROS_PER_UNIT) / (stats.edgeVisits * RARITY_WEIGHT_SCALE))) /
+              GUIDANCE_MICROS_PER_UNIT ≤
+          (policy.rarityWeightMicros *
+            (if stats.edgeVisits == 0 then 0
+             else (r2 * GUIDANCE_MICROS_PER_UNIT) / (stats.edgeVisits * RARITY_WEIGHT_SCALE))) /
+              GUIDANCE_MICROS_PER_UNIT :=
+        Nat.div_le_div_right (Nat.mul_le_mul_left _ hmean)
+      have hrar := nat_min_le_min_left (capPositive policy.rarityCapMicros) hdiv
+      refine ⟨hrar, ?_⟩
+      apply clampI64_mono
+      simp only [↓reduceIte]
+      exact Int.add_le_add_right (Int.add_le_add_left (Int.ofNat_le.mpr hrar) _) _
+
+/-- Legacy compatibility theorem: for a single novel event (`noveltyEvents = 1`)
+under legacy policy defaults (`noveltyCapMicros = noveltyBonusMicros` and
+`rarityWeightMicros = 0`), `PuctScore.derive` produces the exact legacy novelty
+bonus (`capPositive policy.noveltyBonusMicros`) and zero rarity bonus. -/
+theorem puct_novelty_single_event_matches_legacy (policy : PuctPolicy)
+    (stats : PuctEdgeStatistics)
+    (hcap : policy.noveltyCapMicros = policy.noveltyBonusMicros)
+    (hrar : policy.rarityWeightMicros = 0)
+    (hnov : stats.noveltyEvents = 1)
+    (sc : PuctScore)
+    (hderive : PuctScore.derive policy stats = some sc) :
+    sc.noveltyBonusMicros = capPositive policy.noveltyBonusMicros ∧
+      sc.rarityBonusMicros = 0 := by
+  unfold PuctScore.derive PuctScore.deriveWith at hderive
+  split at hderive
+  · simp at hderive
+  · simp only [Option.some.injEq] at hderive
+    rw [← hderive]
+    dsimp only [isqrt]
+    rw [hcap, hrar, hnov]
+    have hsqrt1 : Nat.sqrt (1 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT) =
+        GUIDANCE_MICROS_PER_UNIT :=
+      sqrt_eq_of_bounds (by decide) (by decide)
+    rw [hsqrt1]
+    have hdiv1 : (policy.noveltyBonusMicros * GUIDANCE_MICROS_PER_UNIT) /
+        GUIDANCE_MICROS_PER_UNIT = policy.noveltyBonusMicros :=
+      Nat.mul_div_cancel _ (by decide : 0 < GUIDANCE_MICROS_PER_UNIT)
+    rw [hdiv1]
+    constructor
+    · have hle : capPositive policy.noveltyBonusMicros ≤ policy.noveltyBonusMicros :=
+        Nat.min_le_left _ _
+      exact Nat.min_eq_left hle
+    · simp
+
+/-- Pre-fix negative counterexample: collapsing `noveltyEvents` to a boolean
+ties an edge with 500 novel coverage events against an edge with 1 novel event,
+whereas production `PuctScore.derive` strictly prefers the 500-event edge. -/
+theorem collapseNoveltyToBool_loses_discrimination :
+    ∃ (policy : PuctPolicy) (s1 s500 : PuctEdgeStatistics),
+      s1.noveltyEvents = 1 ∧
+      s500.noveltyEvents = 500 ∧
+      PuctScore.deriveWith collapseNoveltyToBool policy s1 =
+        PuctScore.deriveWith collapseNoveltyToBool policy s500 ∧
+      ∃ sc1 sc500,
+        PuctScore.derive policy s1 = some sc1 ∧
+        PuctScore.derive policy s500 = some sc500 ∧
+        sc1.totalMicros < sc500.totalMicros := by
+  let policy : PuctPolicy :=
+    { explorationWeightMicros := 1000000
+      noveltyBonusMicros := 250000
+      fairnessBonusMicros := 0
+      noveltyCapMicros := 4000000
+      rarityWeightMicros := 0
+      rarityCapMicros := 0 }
+  let s1 : PuctEdgeStatistics :=
+    { parentVisits := 4
+      edgeVisits := 1
+      rewardSumMicros := 0
+      priorMicros := 500000
+      noveltyEvents := 1
+      rarityMass := 0
+      fairnessReserved := false }
+  let s500 : PuctEdgeStatistics := { s1 with noveltyEvents := 500 }
+  have hsqrt4 : Nat.sqrt (4 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT) = 2000000 :=
+    sqrt_eq_of_bounds (by decide) (by decide)
+  have hsqrt1 : Nat.sqrt (1 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT) = 1000000 :=
+    sqrt_eq_of_bounds (by decide) (by decide)
+  have hsqrt500 :
+      Nat.sqrt (500 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT) = 22360679 :=
+    sqrt_eq_of_bounds (by decide) (by decide)
+  have htie :
+      PuctScore.deriveWith collapseNoveltyToBool policy s1 =
+        PuctScore.deriveWith collapseNoveltyToBool policy s500 := by
+    dsimp only [PuctScore.deriveWith, collapseNoveltyToBool, policy, s1, s500, isqrt]
+    rw [hsqrt4]
+    decide
+  have hd1 :
+      PuctScore.derive policy s1 =
+        some
+          { meanRewardMicros := 0
+            explorationBonusMicros := 500000
+            noveltyBonusMicros := 250000
+            rarityBonusMicros := 0
+            fairnessBonusMicros := 0
+            totalMicros := 750000 } := by
+    dsimp only [PuctScore.derive, PuctScore.deriveWith, policy, s1, isqrt]
+    rw [hsqrt4, hsqrt1]
+    decide
+  have hd500 :
+      PuctScore.derive policy s500 =
+        some
+          { meanRewardMicros := 0
+            explorationBonusMicros := 500000
+            noveltyBonusMicros := 4000000
+            rarityBonusMicros := 0
+            fairnessBonusMicros := 0
+            totalMicros := 4500000 } := by
+    dsimp only [PuctScore.derive, PuctScore.deriveWith, policy, s500, s1, isqrt]
+    rw [hsqrt4, hsqrt500]
+    decide
+  exact ⟨policy, s1, s500, rfl, rfl, htie, _, _, hd1, hd500, by decide⟩
+
+/-- Pre-fix negative counterexample: ignoring inverse-frequency `rarityMass`
+ties a rare edge against a common edge, whereas production `PuctScore.derive`
+strictly prefers the rare edge. -/
+theorem ignoreRarityWeight_loses_rare_edge_preference :
+    ∃ (policy : PuctPolicy) (sCommon sRare : PuctEdgeStatistics),
+      sCommon.rarityMass < sRare.rarityMass ∧
+      PuctScore.deriveWith ignoreRarityWeight policy sCommon =
+        PuctScore.deriveWith ignoreRarityWeight policy sRare ∧
+      ∃ scCommon scRare,
+        PuctScore.derive policy sCommon = some scCommon ∧
+        PuctScore.derive policy sRare = some scRare ∧
+        scCommon.totalMicros < scRare.totalMicros := by
+  let policy : PuctPolicy :=
+    { explorationWeightMicros := 1000000
+      noveltyBonusMicros := 250000
+      fairnessBonusMicros := 0
+      noveltyCapMicros := 1000000
+      rarityWeightMicros := 500000
+      rarityCapMicros := 2000000 }
+  let sCommon : PuctEdgeStatistics :=
+    { parentVisits := 4
+      edgeVisits := 1
+      rewardSumMicros := 0
+      priorMicros := 500000
+      noveltyEvents := 0
+      rarityMass := 65536
+      fairnessReserved := false }
+  let sRare : PuctEdgeStatistics := { sCommon with rarityMass := 655360 }
+  have hsqrt4 : Nat.sqrt (4 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT) = 2000000 :=
+    sqrt_eq_of_bounds (by decide) (by decide)
+  have hsqrt0 : Nat.sqrt (0 * GUIDANCE_MICROS_PER_UNIT * GUIDANCE_MICROS_PER_UNIT) = 0 :=
+    sqrt_eq_of_bounds (by decide) (by decide)
+  have htie :
+      PuctScore.deriveWith ignoreRarityWeight policy sCommon =
+        PuctScore.deriveWith ignoreRarityWeight policy sRare := by
+    dsimp only [PuctScore.deriveWith, ignoreRarityWeight, policy, sCommon, sRare, isqrt]
+    rw [hsqrt4, hsqrt0]
+    decide
+  have hdCommon :
+      PuctScore.derive policy sCommon =
+        some
+          { meanRewardMicros := 0
+            explorationBonusMicros := 500000
+            noveltyBonusMicros := 0
+            rarityBonusMicros := 500000
+            fairnessBonusMicros := 0
+            totalMicros := 1000000 } := by
+    dsimp only [PuctScore.derive, PuctScore.deriveWith, policy, sCommon, isqrt]
+    rw [hsqrt4, hsqrt0]
+    decide
+  have hdRare :
+      PuctScore.derive policy sRare =
+        some
+          { meanRewardMicros := 0
+            explorationBonusMicros := 500000
+            noveltyBonusMicros := 0
+            rarityBonusMicros := 2000000
+            fairnessBonusMicros := 0
+            totalMicros := 2500000 } := by
+    dsimp only [PuctScore.derive, PuctScore.deriveWith, policy, sRare, sCommon, isqrt]
+    rw [hsqrt4, hsqrt0]
+    decide
+  exact ⟨policy, sCommon, sRare, by decide, htie, _, _, hdCommon, hdRare, by decide⟩
 
 /-- Reduced nonnegative rational for exact SMC diagnostics (`statistics.rs`). -/
 structure StatisticalRational where

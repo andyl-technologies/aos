@@ -178,23 +178,41 @@ def run (input : Json) : Except String Json := do
     else
       .error "scale_den must be > 0"
   | "puct" =>
+    let explorationWeight :=
+      match fieldOpt Nat input "exploration_weight_micros" with
+      | some w => w
+      | none => nat input "exploration_constant_micros"
+    let noveltyBonus := nat input "novelty_bonus_micros"
+    let noveltyCap := fieldOr Nat input "novelty_cap_micros" noveltyBonus
     let policy : Crucible.Campaign.PuctPolicy :=
-      { explorationConstantMicros := nat input "exploration_constant_micros"
-        noveltyBonusMicros := nat input "novelty_bonus_micros"
-        fairnessBonusMicros := nat input "fairness_bonus_micros" }
+      { explorationWeightMicros := explorationWeight
+        noveltyBonusMicros := noveltyBonus
+        fairnessBonusMicros := nat input "fairness_bonus_micros"
+        noveltyCapMicros := noveltyCap
+        rarityWeightMicros := nat input "rarity_weight_micros"
+        rarityCapMicros := nat input "rarity_cap_micros" }
+    let noveltyEvents :=
+      match fieldOpt Nat input "novelty_events" with
+      | some n => n
+      | none => if flag input "novel" then 1 else 0
     let stats : Crucible.Campaign.PuctEdgeStatistics :=
       { parentVisits := nat input "parent_visits"
         edgeVisits := nat input "edge_visits"
         rewardSumMicros := fieldOr Int input "reward_sum_micros" 0
         priorMicros := nat input "prior_micros"
-        novel := flag input "novel"
+        noveltyEvents := noveltyEvents
+        rarityMass := nat input "rarity_mass"
         fairnessReserved := flag input "fairness_reserved" }
-    let score := Crucible.Campaign.PuctScore.derive policy stats
+    let puctRules : Crucible.Campaign.PuctRules :=
+      { countSensitiveNovelty := fieldOr Bool input "count_sensitive_novelty" true
+        applyRarityWeight := fieldOr Bool input "apply_rarity_weight" true }
+    let score := Crucible.Campaign.PuctScore.deriveWith puctRules policy stats
     let sJson (sc : Crucible.Campaign.PuctScore) : Json :=
       Json.mkObj
         [("mean_reward_micros", Json.num sc.meanRewardMicros),
          ("exploration_bonus_micros", Json.num sc.explorationBonusMicros),
          ("novelty_bonus_micros", Json.num sc.noveltyBonusMicros),
+         ("rarity_bonus_micros", Json.num sc.rarityBonusMicros),
          ("fairness_bonus_micros", Json.num sc.fairnessBonusMicros),
          ("total_micros", Json.num sc.totalMicros)]
     return Json.mkObj
