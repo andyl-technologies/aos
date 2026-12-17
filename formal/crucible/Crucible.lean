@@ -32,6 +32,7 @@ import Crucible.Device.NinepExec
 import Crucible.Engine.AutonomousWorld
 import Crucible.Engine.ClosedWorld
 import Crucible.Engine.FaultSignal.Binding2PC
+import Crucible.Engine.FaultSignal.BudgetsAndCoupledReset
 import Crucible.Engine.FaultSignal.Catalog
 import Crucible.Engine.FaultSignal.Evaluator
 import Crucible.Engine.FaultSignal.FutureOverrides
@@ -220,6 +221,13 @@ privilege and license boundaries.
   resolution carrying authoritative `ResolvedMappingOutput.hazard(p, fired)`
   across `BranchOutcome` overrides and `Fixed` bindings, with pre-fix
   double-draw counterexamples and positive soundness theorems.
+* `Crucible.Engine.FaultSignal.BudgetsAndCoupledReset` — per-binding and
+  plan-wide path fault budgets (`firesCommitted ≤ maxFiresPerPath`,
+  `totalFiresCommitted ≤ maxTotalFaultFiresPerPath`), `BranchBurst` consecutive
+  burst-window accounting preserved across checkpoint/restore, and atomic
+  coupled `PowerCycle + VolatileCacheLoss` (`durable_frontier_only_after_coupled_power_cycle`)
+  with pre-fix counterexamples for unbudgeted firing, dropped counters on
+  restore, and uncoupled dirty-cache survival.
 * `Crucible.Engine.FaultSignal.Binding2PC` — 2PC prepare/commit/rollback/poison
   state machine, `failed_prepare_zero_committed`, `poisoned_rejects_commit`,
   and `commitWithoutPrepare_leaks_partial_effect`.
