@@ -219,7 +219,7 @@ def project : WorldObs → List Action
       [.guestMarker o.virtualTimeTicks o.tag o.value]
   | .nodeLifecycle o =>
     [.nodeLifecycle o.virtualTimeTicks o.phase]
-  | .diskOp _ =>
+  | .diskOp _ | .guestSyscall _ | .memorySafety _ | .netStreamEvent _ =>
     []
 
 /-! ## Part 3: Guards, transitions, and `StepMachine` -/
@@ -739,6 +739,37 @@ def causallyRelevant (_s : State) : Action → Bool
   | .guestMarker _ tag _ =>
     !(tag == "heartbeat" || tag == "noop" || tag == "metrics" || tag == "log")
 
+/-- Action-conditioned deterministic choice scorer for `SpatialPacing` over
+`crucible.formal-oracle.v2` `score_choices`. Scores candidate decisions strictly
+from the current `State` using integer fixed-point priors (`0..=1_000_000`). -/
+def scoreChoice (s : State) (c : ChoiceCandidate) : SuggestedChoice :=
+  let nearBdpCliff :=
+    s.window.bdpBytes > 0 && s.window.inFlightBytes > 0 &&
+      (s.window.inFlightBytes * 4 >= s.window.bdpBytes * 3 ||
+        s.window.bdpBytes - s.window.inFlightBytes ≤ 256)
+  let priorityContention :=
+    !s.queue.highQueue.isEmpty && !s.queue.lowQueue.isEmpty
+  let beamHandoff := s.handover.beamEpoch > 0
+  let (priorMicros, reason) :=
+    if nearBdpCliff && (c.decisionKind == "fault_injection" || c.decisionKind == "rate_limit" ||
+        c.decisionKind == "bandwidth_drop") then
+      (950000, "near_bdp_cliff_fault_leverage")
+    else if priorityContention && (c.decisionKind == "priority_schedule" ||
+        c.decisionKind == "queue_reorder") then
+      (920000, "priority_contention_leverage")
+    else if beamHandoff && (c.decisionKind == "beam_handoff" ||
+        c.decisionKind == "packet_duplicate") then
+      (880000, "beam_handoff_continuity_leverage")
+    else if !s.activeFaults.isEmpty then
+      (700000, "active_fault_exploration")
+    else
+      (500000, "baseline_uniform_prior")
+  { decisionKind := c.decisionKind
+    bindingOrNode := c.bindingOrNode
+    candidateValue := c.candidateValue
+    priorMicros := priorMicros
+    reason := reason }
+
 /-- Proven `WorkloadGuidance` configuration paired with `SpatialPacing.spec`. -/
 def guidance : WorkloadGuidance State Action where
   abstractStateKey := abstractStateKey
@@ -747,6 +778,7 @@ def guidance : WorkloadGuidance State Action where
   forkInterest := forkInterest
   adversarialSeeds := adversarialSeeds
   causallyRelevant := causallyRelevant
+  scoreChoice := scoreChoice
 
 /-- Whenever `SpatialPacing.Inv s` holds, both `bdp_headroom` and
 `queue_headroom` (and every margin emitted by `guidance.invariantMargins s`)

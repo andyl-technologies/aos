@@ -19,6 +19,8 @@
 //! {"kind":"barrier_activated","world_id":"world/0","barrier_epoch":1,"node_count":1}
 //! ```
 
+pub mod stream_tap;
+
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -28,13 +30,69 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 pub use crucible_campaign::{
-    AbstractDedupMode, AdversarialSeed, ChannelRequirement, ForkInterest, FormalOracleLineagePin,
-    OracleGuidance, ParseTraceNameError, TraceChannel, TraceChannelMask,
+    AbstractDedupMode, AdversarialSeed, ChannelRequirement, ChoiceCandidate, ForkInterest,
+    FormalOracleLineagePin, OracleGuidance, ParseTraceNameError, SuggestedChoice, TraceChannel,
+    TraceChannelMask,
 };
 use serde::{Deserialize, Serialize};
+pub use stream_tap::{
+    DEFAULT_STREAM_TAP_MAX_DETAIL_BYTES, DEFAULT_STREAM_TAP_MAX_FLOWS,
+    DEFAULT_STREAM_TAP_MAX_OOO_SEGMENTS, DEFAULT_STREAM_TAP_MAX_REASSEMBLY_BYTES, FlowKey,
+    LengthPrefixConfig, LengthPrefixEndianness, PassiveStreamTap, StreamTapCheckpoint,
+    StreamTapConfig, StreamTapStats,
+};
 
-/// Stable schema identifier for JSON-encoded formal oracle traces.
+/// Stable legacy v1 schema identifier for JSON-encoded formal oracle traces.
 pub const FORMAL_ORACLE_SCHEMA_VERSION: &str = "crucible.formal-oracle.v1";
+
+/// Legacy v1 formal-oracle wire protocol identifier.
+pub const FORMAL_ORACLE_PROTOCOL_V1: &str = "crucible.formal-oracle.v1";
+
+/// Current v2 formal-oracle wire protocol identifier adding `checkpoint`,
+/// `restore`, `drop_checkpoint`, and `score_choices`.
+pub const FORMAL_ORACLE_PROTOCOL_V2: &str = "crucible.formal-oracle.v2";
+
+/// Negotiated formal-oracle wire protocol version.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OracleProtocolVersion {
+    /// Legacy `crucible.formal-oracle.v1` protocol (`hello`, `reset`, `step`,
+    /// `step_batch`, `query`).
+    V1,
+    /// Current `crucible.formal-oracle.v2` protocol adding O(1) persistent
+    /// checkpoints and pure action-conditioned choice scoring.
+    #[default]
+    V2,
+}
+
+impl OracleProtocolVersion {
+    /// Returns the canonical wire protocol identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1 => FORMAL_ORACLE_PROTOCOL_V1,
+            Self::V2 => FORMAL_ORACLE_PROTOCOL_V2,
+        }
+    }
+
+    /// Parses a wire protocol identifier string (`v1` or `v2`).
+    #[must_use]
+    pub fn parse_wire(raw: &str) -> Option<Self> {
+        match raw {
+            FORMAL_ORACLE_PROTOCOL_V1 => Some(Self::V1),
+            FORMAL_ORACLE_PROTOCOL_V2 => Some(Self::V2),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for OracleProtocolVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Default network frame payload prefix capture length for workload profiles.
 pub const DEFAULT_NET_PAYLOAD_PREFIX_BYTES: u32 = 256;
@@ -1099,6 +1157,93 @@ pub enum FormalTraceEvent {
         /// Lowercase hex content-hash identifier of the evaluated [`FaultOpportunity`](crate::model::FaultOpportunity).
         opportunity_id: String,
     },
+
+    /// One structured guest syscall invocation and return summary (`guest_syscalls`).
+    GuestSyscallObserved {
+        /// Simulation virtual time coordinate in ticks.
+        virtual_time_ticks: u64,
+        /// Logical node identifier where the syscall executed.
+        node_id: String,
+        /// Guest process identifier (PID).
+        #[serde(default)]
+        pid: u32,
+        /// Guest thread identifier (TID).
+        #[serde(default)]
+        tid: u32,
+        /// Architecture syscall number.
+        #[serde(default)]
+        syscall_nr: u32,
+        /// Canonical syscall name (for example `"write"`, `"fsync"`, `"connect"`).
+        syscall_name: String,
+        /// Signed return code (negative errno on failure).
+        #[serde(default)]
+        ret_code: i64,
+        /// Compact deterministic summary of key syscall arguments.
+        #[serde(default)]
+        arg_summary: String,
+    },
+
+    /// One guest or kernel memory-safety detector alert (`memory_safety`).
+    MemorySafetyObserved {
+        /// Simulation virtual time coordinate in ticks.
+        virtual_time_ticks: u64,
+        /// Logical node identifier reporting the alert.
+        node_id: String,
+        /// Detector subsystem (`"kasan"`, `"ubsan"`, `"lockdep"`, `"kcsan"`, `"page_fault"`, `"oom"`).
+        detector: String,
+        /// Violation category (`"use_after_free"`, `"slab_out_of_bounds"`, `"null_deref"`, etc.).
+        violation_kind: String,
+        /// Lowercase hex faulting address when available.
+        #[serde(default)]
+        address_hex: String,
+        /// Faulting memory access size in bytes (`0` if unavailable).
+        #[serde(default)]
+        access_size: u32,
+        /// `true` for a write access; `false` for read or unspecified.
+        #[serde(default)]
+        is_write: bool,
+        /// Short deterministic diagnostic summary.
+        #[serde(default)]
+        summary: String,
+    },
+
+    /// One host-side passive L4/L7 network stream-tap observation (`net_stream`).
+    NetStreamEventObserved {
+        /// Simulation virtual time coordinate in ticks.
+        virtual_time_ticks: u64,
+        /// Logical link identifier tapped by the host stream observer.
+        link_id: String,
+        /// Canonical source IP address string (IPv4 or IPv6).
+        src_ip: String,
+        /// Source TCP port number.
+        src_port: u16,
+        /// Canonical destination IP address string (IPv4 or IPv6).
+        dst_ip: String,
+        /// Destination TCP port number.
+        dst_port: u16,
+        /// Protocol layer label (`"tcp"`, `"http2"`, `"http1"`, `"pgwire"`, `"length_prefixed"`).
+        protocol: String,
+        /// Structured L4/L7 event label (`"syn"`, `"h2_frame"`, `"http1_request"`, `"pgwire_message"`, etc.).
+        event_kind: String,
+        /// Protocol stream identifier (for example HTTP/2 stream ID; `0` when unused).
+        #[serde(default)]
+        stream_id: u32,
+        /// TCP sequence number or monotonic L7 frame sequence.
+        #[serde(default)]
+        seq_num: u64,
+        /// Payload or frame length in bytes.
+        #[serde(default)]
+        length_bytes: u32,
+        /// Protocol flags bitfield (for example TCP flags or HTTP/2 frame flags).
+        #[serde(default)]
+        flags: u32,
+        /// Protocol status/error/frame-type code (HTTP status, HTTP/2 frame type/error, pgwire tag).
+        #[serde(default)]
+        status_or_code: u32,
+        /// Bounded deterministic summary detail string.
+        #[serde(default)]
+        detail: String,
+    },
 }
 
 impl FormalTraceEvent {
@@ -1157,6 +1302,9 @@ impl FormalTraceEvent {
                 TraceChannel::STORAGE_GC
             }
             Self::CampaignFactCommitted { .. } => TraceChannel::CAMPAIGN,
+            Self::GuestSyscallObserved { .. } => TraceChannel::GUEST_SYSCALLS,
+            Self::MemorySafetyObserved { .. } => TraceChannel::MEMORY_SAFETY,
+            Self::NetStreamEventObserved { .. } => TraceChannel::NET_STREAM,
         }
     }
 
@@ -1214,6 +1362,9 @@ impl FormalTraceEvent {
             Self::CpuFaultSliceTransition { .. } => "cpu_fault_slice_transition",
             Self::AcceleratorTransition { .. } => "accelerator_transition",
             Self::StorageOpportunityEvaluated { .. } => "storage_opportunity_evaluated",
+            Self::GuestSyscallObserved { .. } => "guest_syscall_observed",
+            Self::MemorySafetyObserved { .. } => "memory_safety_observed",
+            Self::NetStreamEventObserved { .. } => "net_stream_event_observed",
         }
     }
 }
@@ -1501,8 +1652,11 @@ mod tests {
     type TestResult = Result<(), Box<dyn Error>>;
 
     #[test]
-    fn all_14_channels_have_distinct_bits_and_parse_snake_and_kebab_names() -> TestResult {
-        assert_eq!(TraceChannel::ALL.len(), 14);
+    fn all_17_channels_have_distinct_bits_and_parse_snake_and_kebab_names() -> TestResult {
+        assert_eq!(TraceChannel::ALL.len(), 17);
+        assert_eq!(TraceChannel::GUEST_SYSCALLS.bit(), 1_u64 << 14);
+        assert_eq!(TraceChannel::MEMORY_SAFETY.bit(), 1_u64 << 15);
+        assert_eq!(TraceChannel::NET_STREAM.bit(), 1_u64 << 16);
 
         let mut union_bits = 0_u64;
         for (expected_bit, channel) in TraceChannel::ALL.into_iter().enumerate() {
@@ -1535,7 +1689,7 @@ mod tests {
         let empty = TraceChannelMask::EMPTY;
         assert!(empty.is_empty());
         assert_eq!(empty.bits(), 0);
-        assert_eq!(TraceChannelMask::from_bits(1_u64 << 14), None);
+        assert_eq!(TraceChannelMask::from_bits(1_u64 << 17), None);
         assert_eq!(
             TraceChannelMask::from_bits_truncate(u64::MAX),
             TraceChannelMask::ALL
@@ -2147,6 +2301,13 @@ mod tests {
                 recommended_anchor: true,
             },
             causally_relevant_seqs: vec![0, 2, 5],
+            suggested_choices: vec![SuggestedChoice {
+                decision_kind: String::from("fault_injection"),
+                binding_or_node: String::from("sat-ground-0"),
+                candidate_value: String::from("drop_50pct"),
+                prior_micros: 950_000,
+                reason: String::from("near_bdp_cliff_fault_leverage"),
+            }],
         };
         let encoded = serde_json::to_string(&guidance)?;
         let decoded: OracleGuidance = serde_json::from_str(&encoded)?;
@@ -2622,7 +2783,7 @@ mod tests {
 
     #[test]
     fn fault_engine_events_roundtrip_json_and_map_to_fault_signal_channel() -> TestResult {
-        assert_eq!(TraceChannel::ALL.len(), 14);
+        assert_eq!(TraceChannel::ALL.len(), 17);
 
         let cases: Vec<(FormalTraceEvent, &str)> = vec![
             (
@@ -2699,7 +2860,7 @@ mod tests {
 
     #[test]
     fn rr_machine_and_clock_model_events_roundtrip_json_and_respect_masks() -> TestResult {
-        assert_eq!(TraceChannel::ALL.len(), 14);
+        assert_eq!(TraceChannel::ALL.len(), 17);
 
         let cases: Vec<(FormalTraceEvent, TraceChannel, &str)> = vec![
             (
@@ -2786,8 +2947,8 @@ mod tests {
 
     #[test]
     fn cpu_fault_slice_transition_roundtrips_json_and_maps_to_fault_signal() -> TestResult {
-        assert_eq!(TraceChannel::ALL.len(), 14);
-        assert_eq!(TraceChannel::COUNT, 14);
+        assert_eq!(TraceChannel::ALL.len(), 17);
+        assert_eq!(TraceChannel::COUNT, 17);
 
         let cases: Vec<FormalTraceEvent> = vec![
             FormalTraceEvent::CpuFaultSliceTransition {
@@ -2864,8 +3025,8 @@ mod tests {
 
     #[test]
     fn accelerator_transition_roundtrips_json_and_maps_to_fault_signal() -> TestResult {
-        assert_eq!(TraceChannel::ALL.len(), 14);
-        assert_eq!(TraceChannel::COUNT, 14);
+        assert_eq!(TraceChannel::ALL.len(), 17);
+        assert_eq!(TraceChannel::COUNT, 17);
 
         let cases: Vec<FormalTraceEvent> = vec![
             FormalTraceEvent::AcceleratorTransition {
@@ -2983,6 +3144,90 @@ mod tests {
         assert_eq!(fault_sink.len(), 2);
         assert!(disk_sink.is_empty());
         assert_eq!(workload_storage_sink.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn v2_trace_events_roundtrip_and_route_to_bits_14_through_16() -> TestResult {
+        let events = vec![
+            (
+                FormalTraceEvent::GuestSyscallObserved {
+                    virtual_time_ticks: 400,
+                    node_id: String::from("node-0"),
+                    pid: 123,
+                    tid: 123,
+                    syscall_nr: 1,
+                    syscall_name: String::from("write"),
+                    ret_code: 64,
+                    arg_summary: String::from("fd=3,len=64"),
+                },
+                TraceChannel::GUEST_SYSCALLS,
+                "guest_syscall_observed",
+            ),
+            (
+                FormalTraceEvent::MemorySafetyObserved {
+                    virtual_time_ticks: 450,
+                    node_id: String::from("node-0"),
+                    detector: String::from("kasan"),
+                    violation_kind: String::from("use_after_free"),
+                    address_hex: String::from("0xffff888001234000"),
+                    access_size: 8,
+                    is_write: true,
+                    summary: String::from("slab-use-after-free"),
+                },
+                TraceChannel::MEMORY_SAFETY,
+                "memory_safety_observed",
+            ),
+            (
+                FormalTraceEvent::NetStreamEventObserved {
+                    virtual_time_ticks: 500,
+                    link_id: String::from("lan-0"),
+                    src_ip: String::from("10.0.0.1"),
+                    src_port: 49152,
+                    dst_ip: String::from("10.0.0.2"),
+                    dst_port: 8080,
+                    protocol: String::from("http2"),
+                    event_kind: String::from("h2_frame"),
+                    stream_id: 1,
+                    seq_num: 100,
+                    length_bytes: 32,
+                    flags: 4,
+                    status_or_code: 1,
+                    detail: String::from("HEADERS"),
+                },
+                TraceChannel::NET_STREAM,
+                "net_stream_event_observed",
+            ),
+        ];
+
+        for (event, expected_channel, expected_kind) in events {
+            assert_eq!(event.channel(), expected_channel);
+            assert_eq!(event.kind_name(), expected_kind);
+
+            let value = serde_json::to_value(&event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some(expected_kind)
+            );
+            let encoded = serde_json::to_string(&event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&encoded)?;
+            assert_eq!(decoded, event);
+        }
+
+        // Backward-compatibility check: v1 OracleGuidance JSON without
+        // `suggested_choices` deserializes cleanly with an empty list.
+        let v1_guidance_json = serde_json::json!({
+            "abstract_state_key": "beam=beam-0|link=up",
+            "transition_kind": "idle",
+            "margins": {"bdp_headroom": 4000},
+            "fork_interest": {"priority": 100, "tags": ["idle"], "recommended_anchor": false},
+            "causally_relevant_seqs": []
+        });
+        let parsed_v1: OracleGuidance = serde_json::from_value(v1_guidance_json)?;
+        assert!(parsed_v1.suggested_choices.is_empty());
+        let reencoded = serde_json::to_value(&parsed_v1)?;
+        assert!(reencoded.get("suggested_choices").is_none());
+
         Ok(())
     }
 }

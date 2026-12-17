@@ -1,19 +1,22 @@
 import Crucible.Core.Trace
 import Crucible.Workload.Env
 import Crucible.Workload.Guidance
+import Crucible.Workload.OracleV2
 import Crucible.Workload.Spec
 import Lean.Data.Json
 
 /-!
-# Drop-in `crucible.formal-oracle.v1` runtime (`Crucible.Workload.Main`)
+# Drop-in `crucible.formal-oracle.v2` runtime (`Crucible.Workload.Main`)
 
 Provides `Crucible.Workload.serveMain`, a reusable `IO UInt32` entry point that
-turns any proven `WorkloadSpec` into a standalone `crucible.formal-oracle.v1`
-binary supporting:
+turns any proven `WorkloadSpec` into a standalone `crucible.formal-oracle.v2`
+binary (with full backward-compatible downgrade to `crucible.formal-oracle.v1`)
+supporting:
 
 * `serve [--framing ndjson|length-prefixed|binary_v1] [MODEL]` — stateful
-  interactive oracle (`hello`, `reset`, `step`, `step_batch`, `query`) with
-  in-band framing negotiation.
+  interactive oracle (`hello`, `reset`, `step`, `step_batch`, `query`,
+  `checkpoint`, `restore`, `drop_checkpoint`, `score_choices`) with in-band
+  framing and protocol-version negotiation.
 * `check-trace [--framing ndjson|length-prefixed|binary_v1] [MODEL]` — streaming
   trace verifier accepting bare `WorldObs` events, `{"op": "reset"}` records,
   and explicit expectation wrappers `{"event", "expected_ok", "expected_reason?"}`.
@@ -28,11 +31,15 @@ namespace Crucible.Workload
 
 open Lean
 open Crucible.Core.Trace
+open Crucible.Workload.OracleV2
 
 /-! ## Wire protocol constants and framing -/
 
-/-- Wire protocol identifier negotiated in `hello`. -/
-def oracleProtocolVersion : String := "crucible.formal-oracle.v1"
+/-- Default wire protocol identifier advertised in `hello` (`v2`). -/
+def oracleProtocolVersion : String := OracleV2.protocolVersionV2
+
+/-- Legacy `v1` wire protocol identifier accepted for backward compatibility. -/
+def oracleProtocolVersionV1 : String := OracleV2.protocolVersionV1
 
 /-- Upper bound on a single length-prefixed frame (64 MiB). -/
 def maxOracleFrameBytes : Nat := 64 * 1024 * 1024
@@ -115,13 +122,6 @@ private def violationFields (v : Violation) (stepIndex : Nat) (causalSeqs : List
 private def errorResponse (message : String) : Json :=
   Json.mkObj [("ok", Json.bool false), ("error", Json.str message)]
 
-private def pushCausal (history : List Nat) (seq : Nat) : List Nat :=
-  let next := history ++ [seq]
-  if next.length > maxCausalHistory then
-    next.drop (next.length - maxCausalHistory)
-  else
-    next
-
 /-! ## Binary length-prefixed and NDJSON framing I/O -/
 
 private partial def readExact (stream : IO.FS.Stream) (n : Nat) : IO (Option ByteArray) := do
@@ -193,60 +193,29 @@ private def writeFrame (stream : IO.FS.Stream) (framing : OracleFraming) (msg : 
 
 /-! ## Session state and stepping -/
 
-private structure SessionState (σ : Type) where
-  state : σ
-  acceptedSteps : Nat := 0
-  inputSeq : Nat := 0
-  causalHistory : List Nat := []
-  lastGuidance : Option GuidanceSnapshot := none
-
 /-- Outcome of stepping one raw JSON observation through a `WorkloadSpec`. -/
 private inductive StepOutcome where
   | accepted (stepIndex : Nat) (guidance? : Option GuidanceSnapshot)
   | rejected (stepIndex : Nat) (violation : Violation) (causalSeqs : List Nat)
 
 private def stepOnce {σ ε ρ : Type} (spec : WorkloadSpec σ ε ρ)
-    (parseObs : Json → Except String WorldObs) (ref : IO.Ref (SessionState σ))
+    (parseObs : Json → Except String WorldObs) (ref : IO.Ref (OracleSessionState σ))
     (eventJson : Json)
     (guidance? : Option (WorkloadGuidance σ ε) := none) : IO (Except String StepOutcome) := do
   match parseObs eventJson with
   | .error msg => return .error msg
   | .ok obs =>
-    let cur ← ref.get
-    let seq := cur.inputSeq
-    let projected := spec.project obs
-    match spec.stepObs cur.state obs with
-    | .ok nextState =>
-      let isCausal :=
-        match guidance? with
-        | some g => projected.any (g.causallyRelevant cur.state)
-        | none => !projected.isEmpty
-      let nextCausal :=
-        if isCausal then pushCausal cur.causalHistory seq else cur.causalHistory
-      let nextSnap? : Option GuidanceSnapshot :=
-        guidance?.map fun g =>
-          let transKind :=
-            match projected.getLast? with
-            | some act => g.transitionKind act
-            | none => obs.kindName
-          g.snapshotWithKind nextState transKind nextCausal
-      ref.set
-        { state := nextState
-          acceptedSteps := cur.acceptedSteps + 1
-          inputSeq := seq + 1
-          causalHistory := nextCausal
-          lastGuidance := nextSnap? }
-      return .ok (.accepted cur.acceptedSteps nextSnap?)
-    | .error refusal =>
-      let v := spec.describeRefusal refusal
-      let causal := cur.causalHistory ++ [seq]
-      ref.set { cur with inputSeq := seq + 1 }
-      return .ok (.rejected cur.acceptedSteps v causal)
+    let sess ← ref.get
+    let (nextSess, verdict) := sess.stepOne spec guidance? obs
+    ref.set nextSess
+    match verdict with
+    | .accepted stepIdx snap? => return .ok (.accepted stepIdx snap?)
+    | .rejected stepIdx v causal => return .ok (.rejected stepIdx v causal)
 
 /-! ## `serve` protocol loop -/
 
 private def queryGuidanceField {σ ε : Type} (g : WorkloadGuidance σ ε)
-    (cur : SessionState σ) (fieldName : String) : Option Json :=
+    (cur : SavedCheckpoint σ) (fieldName : String) : Option Json :=
   let snap := cur.lastGuidance.getD (g.snapshotWithKind cur.state "idle" cur.causalHistory)
   match fieldName with
   | "adversarial_seeds" => some (listJson AdversarialSeed.toJson g.adversarialSeeds)
@@ -261,53 +230,57 @@ private def queryGuidanceField {σ ε : Type} (g : WorkloadGuidance σ ε)
 private def handleServeRequest {σ ε ρ : Type} (spec : WorkloadSpec σ ε ρ)
     (stateJson : σ → Json) (parseObs : Json → Except String WorldObs)
     (resetState : Json → Except String σ) (framing : OracleFraming)
-    (ref : IO.Ref (SessionState σ)) (req : Json)
+    (ref : IO.Ref (OracleSessionState σ)) (req : Json)
     (guidance? : Option (WorkloadGuidance σ ε) := none) : IO (Json × OracleFraming) := do
   match req.getObjValAs? String "op" with
   | .error message => return (errorResponse message, framing)
   | .ok "hello" =>
-    let requestedProto := fieldOr String req "protocol" oracleProtocolVersion
-    if requestedProto != oracleProtocolVersion then
-      return (errorResponse
-        s!"unsupported protocol '{requestedProto}', expected '{oracleProtocolVersion}'", framing)
-    let requestedFraming :=
-      match fieldOpt String req "framing" with
-      | some f => some f
-      | none => fieldOpt String req "encoding"
-    let nextFramingResult : Except String OracleFraming :=
-      match requestedFraming with
-      | none => .ok framing
-      | some f =>
-        match OracleFraming.parse? f with
-        | some parsed => .ok parsed
-        | none => .error s!"unsupported framing '{f}'"
-    match nextFramingResult with
+    let requestedProto := fieldOpt String req "protocol"
+    match negotiateProtocol requestedProto with
     | .error message => return (errorResponse message, framing)
-    | .ok nextFraming =>
-      let resp := Json.mkObj
-        [("ok", Json.bool true),
-         ("protocol", Json.str oracleProtocolVersion),
-         ("model", Json.str spec.modelName),
-         ("oracle_id", Json.str spec.oracleId),
-         ("oracle_digest", Json.str spec.oracleDigest),
-         ("encoding", Json.str nextFraming.encodingName),
-         ("framing", Json.str nextFraming.name),
-         ("required_channels", listJson channelReqJson spec.requiredChannels),
-         ("optional_channels", listJson channelReqJson spec.optionalChannels),
-         ("supports_guidance", Json.bool guidance?.isSome),
-         ("ops", listJson Json.str ["hello", "reset", "step", "step_batch", "query"])]
-      return (resp, nextFraming)
+    | .ok negotiatedProto =>
+      let requestedFraming :=
+        match fieldOpt String req "framing" with
+        | some f => some f
+        | none => fieldOpt String req "encoding"
+      let nextFramingResult : Except String OracleFraming :=
+        match requestedFraming with
+        | none => .ok framing
+        | some f =>
+          match OracleFraming.parse? f with
+          | some parsed => .ok parsed
+          | none => .error s!"unsupported framing '{f}'"
+      match nextFramingResult with
+      | .error message => return (errorResponse message, framing)
+      | .ok nextFraming =>
+        let sess ← ref.get
+        ref.set { sess with protocol := negotiatedProto }
+        let baseFields : List (String × Json) :=
+          [("ok", Json.bool true),
+           ("protocol", Json.str negotiatedProto.wireName),
+           ("model", Json.str spec.modelName),
+           ("oracle_id", Json.str spec.oracleId),
+           ("oracle_digest", Json.str spec.oracleDigest),
+           ("encoding", Json.str nextFraming.encodingName),
+           ("framing", Json.str nextFraming.name),
+           ("required_channels", listJson channelReqJson spec.requiredChannels),
+           ("optional_channels", listJson channelReqJson spec.optionalChannels),
+           ("supports_guidance", Json.bool guidance?.isSome),
+           ("ops", listJson Json.str negotiatedProto.advertisedOps)]
+        let v2Fields : List (String × Json) :=
+          match negotiatedProto with
+          | .v1 => []
+          | .v2 =>
+            [("supports_checkpoints", Json.bool true),
+             ("supports_score_choices", Json.bool true)]
+        return (Json.mkObj (baseFields ++ v2Fields), nextFraming)
   | .ok "reset" =>
     let cfg := (req.getObjVal? "config").toOption.getD req
     match resetState cfg with
     | .error message => return (errorResponse message, framing)
     | .ok initState =>
-      ref.set
-        { state := initState
-          acceptedSteps := 0
-          inputSeq := 0
-          causalHistory := []
-          lastGuidance := none }
+      let sess ← ref.get
+      ref.set (sess.reset initState)
       let resp := Json.mkObj
         [("ok", Json.bool true),
          ("step_count", Json.num 0),
@@ -325,14 +298,14 @@ private def handleServeRequest {σ ε ρ : Type} (spec : WorkloadSpec σ ε ρ)
           [("ok", Json.bool true),
            ("step_index", Json.num stepIdx)] ++
           (match snap? with | some snap => snap.wireFields | none => []) ++
-          [("state", stateJson cur.state)]
+          [("state", stateJson cur.active.state)]
         return (Json.mkObj fields, framing)
       | .ok (.rejected stepIdx v causal) =>
         let cur ← ref.get
         let fields :=
           [("ok", Json.bool false)] ++
           violationFields v stepIdx causal ++
-          [("state", stateJson cur.state)]
+          [("state", stateJson cur.active.state)]
         return (Json.mkObj fields, framing)
   | .ok "step_batch" =>
     match req.getObjValAs? (List Json) "events" with
@@ -382,7 +355,8 @@ private def handleServeRequest {σ ε ρ : Type} (spec : WorkloadSpec σ ε ρ)
           | some snap => snap.wireFields
           | none =>
             match guidance? with
-            | some g => (g.snapshotWithKind cur.state "idle" cur.causalHistory).wireFields
+            | some g =>
+              (g.snapshotWithKind cur.active.state "idle" cur.active.causalHistory).wireFields
             | none => []
         else
           []
@@ -391,28 +365,28 @@ private def handleServeRequest {σ ε ρ : Type} (spec : WorkloadSpec σ ε ρ)
          ("applied", Json.num applied),
          ("results", Json.arr results)] ++
         batchGuidanceFields ++
-        [("state", stateJson cur.state)]
+        [("state", stateJson cur.active.state)]
       return (Json.mkObj respFields, framing)
   | .ok "query" =>
     let cur ← ref.get
-    let st := stateJson cur.state
+    let st := stateJson cur.active.state
     match fieldOpt String req "field" with
     | none =>
       let resp := Json.mkObj
         [("ok", Json.bool true),
-         ("step_count", Json.num cur.acceptedSteps),
+         ("step_count", Json.num cur.active.acceptedSteps),
          ("state", st)]
       return (resp, framing)
     | some fieldName =>
       let guidanceVal? :=
         match guidance? with
-        | some g => queryGuidanceField g cur fieldName
+        | some g => queryGuidanceField g cur.active fieldName
         | none => none
       match guidanceVal? with
       | some val =>
         let resp := Json.mkObj
           [("ok", Json.bool true),
-           ("step_count", Json.num cur.acceptedSteps),
+           ("step_count", Json.num cur.active.acceptedSteps),
            ("field", Json.str fieldName),
            ("value", val)]
         return (resp, framing)
@@ -422,21 +396,79 @@ private def handleServeRequest {σ ε ρ : Type} (spec : WorkloadSpec σ ε ρ)
         | .ok val =>
           let resp := Json.mkObj
             [("ok", Json.bool true),
-             ("step_count", Json.num cur.acceptedSteps),
+             ("step_count", Json.num cur.active.acceptedSteps),
              ("field", Json.str fieldName),
              ("value", val)]
           return (resp, framing)
+  | .ok "checkpoint" =>
+    match req.getObjValAs? String "checkpoint_id" with
+    | .error message => return (errorResponse message, framing)
+    | .ok cid =>
+      let sess ← ref.get
+      match sess.checkpoint cid with
+      | .error err => return (errorResponse err.message, framing)
+      | .ok nextSess =>
+        ref.set nextSess
+        let digest := stateDigestHex (stateJson nextSess.active.state)
+        let resp := Json.mkObj
+          [("ok", Json.bool true),
+           ("checkpoint_id", Json.str cid),
+           ("state_digest", Json.str digest),
+           ("step_count", Json.num nextSess.active.acceptedSteps)]
+        return (resp, framing)
+  | .ok "restore" =>
+    match req.getObjValAs? String "checkpoint_id" with
+    | .error message => return (errorResponse message, framing)
+    | .ok cid =>
+      let sess ← ref.get
+      match sess.restore cid with
+      | .error err => return (errorResponse err.message, framing)
+      | .ok nextSess =>
+        ref.set nextSess
+        let resp := Json.mkObj
+          [("ok", Json.bool true),
+           ("checkpoint_id", Json.str cid),
+           ("step_count", Json.num nextSess.active.acceptedSteps),
+           ("state", stateJson nextSess.active.state)]
+        return (resp, framing)
+  | .ok "drop_checkpoint" =>
+    match req.getObjValAs? String "checkpoint_id" with
+    | .error message => return (errorResponse message, framing)
+    | .ok cid =>
+      let sess ← ref.get
+      match sess.dropCheckpoint cid with
+      | .error err => return (errorResponse err.message, framing)
+      | .ok nextSess =>
+        ref.set nextSess
+        let resp := Json.mkObj
+          [("ok", Json.bool true),
+           ("checkpoint_id", Json.str cid)]
+        return (resp, framing)
+  | .ok "score_choices" =>
+    match req.getObjValAs? (List Json) "choices" with
+    | .error message => return (errorResponse message, framing)
+    | .ok rawChoices =>
+      match rawChoices.mapM ChoiceCandidate.fromJson with
+      | .error message => return (errorResponse message, framing)
+      | .ok choices =>
+        let sess ← ref.get
+        let (_, scored) := sess.scoreChoices guidance? choices
+        let resp := Json.mkObj
+          [("ok", Json.bool true),
+           ("scores", listJson SuggestedChoice.toJson scored)]
+        return (resp, framing)
   | .ok other =>
     return (errorResponse s!"unknown oracle op '{other}'", framing)
 
-/-- Runs the interactive `crucible.formal-oracle.v1` server on `stdin`/`stdout`. -/
+/-- Runs the interactive `crucible.formal-oracle.v2` server (with `v1`
+backward-compatible negotiation) on `stdin`/`stdout`. -/
 def runServe {σ ε ρ : Type} (spec : WorkloadSpec σ ε ρ) (stateJson : σ → Json)
     (parseObs : Json → Except String WorldObs) (resetState : Json → Except String σ)
     (initialFraming : OracleFraming)
     (guidance? : Option (WorkloadGuidance σ ε) := none) : IO UInt32 := do
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
-  let ref ← IO.mkRef ({ state := spec.init } : SessionState σ)
+  let ref ← IO.mkRef (OracleSessionState.init spec.init)
   let mut framing := initialFraming
   while true do
     match ← readFrame stdin framing with
@@ -460,7 +492,7 @@ def runCheckTrace {σ ε ρ : Type} (spec : WorkloadSpec σ ε ρ) (stateJson : 
     (guidance? : Option (WorkloadGuidance σ ε) := none) : IO UInt32 := do
   let stdin ← IO.getStdin
   let stdout ← IO.getStdout
-  let ref ← IO.mkRef ({ state := spec.init } : SessionState σ)
+  let ref ← IO.mkRef (OracleSessionState.init spec.init)
   let mut checked : Nat := 0
   let mut failures : Array Json := #[]
   while true do
@@ -475,12 +507,8 @@ def runCheckTrace {σ ε ρ : Type} (spec : WorkloadSpec σ ε ρ) (stateJson : 
         let cfg := (record.getObjVal? "config").toOption.getD record
         match resetState cfg with
         | .ok initState =>
-          ref.set
-            { state := initState
-              acceptedSteps := 0
-              inputSeq := 0
-              causalHistory := []
-              lastGuidance := none }
+          let sess ← ref.get
+          ref.set (sess.reset initState)
         | .error message =>
           failures := failures.push <| Json.mkObj
             [("index", Json.num checked), ("error", Json.str message)]
@@ -528,7 +556,7 @@ def runCheckTrace {σ ε ρ : Type} (spec : WorkloadSpec σ ε ρ) (stateJson : 
      ("framing", Json.str framing.name),
      ("checked", Json.num checked),
      ("failures", Json.arr failures),
-     ("state", stateJson cur.state)]
+     ("state", stateJson cur.active.state)]
   stdout.putStr (summary.compress ++ "\n")
   stdout.flush
   return if failures.isEmpty then 0 else 1

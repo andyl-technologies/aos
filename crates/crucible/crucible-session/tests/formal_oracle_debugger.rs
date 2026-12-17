@@ -12,15 +12,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crucible_engine::{
-    ChoiceTag, Configuration, ContentHash, DebugCoordinate, DebugGdbEndpoint,
+    ChoiceCandidate, ChoiceTag, Configuration, ContentHash, DebugCoordinate, DebugGdbEndpoint,
     DebugReverseStepGrain, DebugReverseStepReport, DebugReverseStepRequest,
     DebugRuntimeRepositionReport, DebugRuntimeRepositionRequest, Decision, EventLog,
     EventLogOffset, FailureKind, FormalEventSink, FormalTraceCapabilityError, FormalTraceEvent,
     GdbAttachInfo, GdbListen, Icount, LeanWorkloadViolation, NodeId, NodeTemplate, OracleEncoding,
-    OracleHelloCapabilities, OverrideDecision, QuantumLoop, QuantumOutcome, QuantumRequest,
-    ReadyPoint, RuntimeState, SchedulerError, SchedulerEvaluationBoundaryKind, SchedulingPoint,
-    SignaturePolicy, TemporalGraph, TraceChannel, TraceConfig, TraceProfile, VirtualTime,
-    VmArchitecture, WhiteBoxPolicy, World, WorldNode, bake, try_step,
+    OracleHelloCapabilities, OracleProtocolVersion, OverrideDecision, QuantumLoop, QuantumOutcome,
+    QuantumRequest, ReadyPoint, RuntimeState, SchedulerError, SchedulerEvaluationBoundaryKind,
+    SchedulingPoint, SignaturePolicy, TemporalGraph, TraceChannel, TraceConfig, TraceProfile,
+    VirtualTime, VmArchitecture, WhiteBoxPolicy, World, WorldNode, bake, try_step,
 };
 use crucible_session::{
     CommandReply, Engine, EngineState, FormalOracleClient, FormalOracleError, FormalOracleHook,
@@ -1097,5 +1097,209 @@ async fn multi_oracle_fault_boundary_shared_channel_engine_conformance() -> Test
         "unexpected multi-oracle violation label: {}",
         violations[0]
     );
+    Ok(())
+}
+
+#[test]
+fn formal_oracle_v2_live_checkpoint_restore_score_choices_and_v1_fallback() -> TestResult {
+    let bash_bin = std::env::var_os("SHELL")
+        .filter(|shell| Path::new(shell).is_file())
+        .unwrap_or_else(|| std::ffi::OsString::from("bash"));
+
+    // 1. Automatic graceful fallback from v2 -> v1 against a legacy v1-only oracle.
+    let v1_script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"op":"hello"'*'"protocol":"crucible.formal-oracle.v2"'*)
+      printf '{"ok":false,"error":"unsupported protocol crucible.formal-oracle.v2, expected crucible.formal-oracle.v1"}\n'
+      ;;
+    *'"op":"hello"'*'"protocol":"crucible.formal-oracle.v1"'*)
+      printf '{"ok":true,"protocol":"crucible.formal-oracle.v1","model":"legacy-v1","oracle_id":"test/legacy-v1","oracle_digest":"test:v1:legacy","encoding":"ndjson","framing":"ndjson","required_channels":[],"optional_channels":[],"supports_guidance":false,"ops":["hello","reset","step","step_batch","query"]}\n'
+      ;;
+    *'"op":"query"'*)
+      printf '{"ok":true,"step_count":0,"state":{"legacy":true}}\n'
+      ;;
+    *)
+      printf '{"ok":false,"error":"unexpected op"}\n'
+      ;;
+  esac
+done
+"#;
+    let mut legacy_client = FormalOracleClient::spawn(
+        FormalOracleSpawnConfig::new(&bash_bin, ["-c", v1_script])
+            .with_io_timeout(Duration::from_secs(5)),
+    )?;
+    assert_eq!(legacy_client.protocol_version(), OracleProtocolVersion::V1);
+    assert!(!legacy_client.supports_checkpoints());
+    assert!(!legacy_client.supports_score_choices());
+    assert_eq!(legacy_client.query(None)?, json!({ "legacy": true }));
+    assert!(matches!(
+        legacy_client.checkpoint("cp-v1"),
+        Err(FormalOracleError::ProtocolMismatch { .. })
+    ));
+    assert!(matches!(
+        legacy_client.score_choices(&[]),
+        Err(FormalOracleError::ProtocolMismatch { .. })
+    ));
+    legacy_client.shutdown()?;
+
+    // 2. Live integration test against freshly built `crucible-model serve spatial-pacing`.
+    let Some(model_bin) = formal_bin_path("CRUCIBLE_MODEL", "crucible-model") else {
+        return Ok(());
+    };
+
+    let prefix = vec![
+        FormalTraceEvent::LinkStateChanged {
+            virtual_time_ticks: 10,
+            link_id: String::from("sat-ground-0"),
+            up: true,
+            bandwidth_bps: 1_000_000,
+            rtt_us: 4_000,
+            loss_ppm: 0,
+            beam_id: String::from("beam-a"),
+        },
+        FormalTraceEvent::NetFrameObserved {
+            virtual_time_ticks: 20,
+            src_node: String::from("sat-tx"),
+            dst_node: String::from("ground-rx"),
+            link_id: String::from("sat-ground-0"),
+            priority: 0,
+            seq: 1,
+            bytes: 400,
+            action: String::from("emit"),
+            payload_prefix_hex: String::new(),
+        },
+    ];
+    let branch_a = vec![
+        FormalTraceEvent::NetFrameObserved {
+            virtual_time_ticks: 25,
+            src_node: String::from("sat-tx"),
+            dst_node: String::from("ground-rx"),
+            link_id: String::from("sat-ground-0"),
+            priority: 0,
+            seq: 1,
+            bytes: 400,
+            action: String::from("deliver"),
+            payload_prefix_hex: String::new(),
+        },
+        FormalTraceEvent::NetFrameObserved {
+            virtual_time_ticks: 30,
+            src_node: String::from("sat-tx"),
+            dst_node: String::from("ground-rx"),
+            link_id: String::from("sat-ground-0"),
+            priority: 0,
+            seq: 2,
+            bytes: 256,
+            action: String::from("emit"),
+            payload_prefix_hex: String::new(),
+        },
+    ];
+    let branch_b = vec![FormalTraceEvent::NetFrameObserved {
+        virtual_time_ticks: 30,
+        src_node: String::from("sat-tx"),
+        dst_node: String::from("ground-rx"),
+        link_id: String::from("sat-ground-0"),
+        priority: 0,
+        seq: 3,
+        bytes: 256,
+        action: String::from("emit"),
+        payload_prefix_hex: String::new(),
+    }];
+
+    // Hot v2 session: prefix -> checkpoint -> score_choices -> branch A -> restore -> branch B.
+    let mut hot = FormalOracleClient::spawn(
+        FormalOracleSpawnConfig::new(&model_bin, ["serve", "spatial-pacing"])
+            .with_requested_encoding(OracleEncoding::BinaryV1)
+            .with_io_timeout(Duration::from_secs(10)),
+    )?;
+    assert_eq!(hot.protocol_version(), OracleProtocolVersion::V2);
+    assert!(hot.supports_checkpoints());
+    assert!(hot.supports_score_choices());
+
+    let pfx_verdict = hot.step_batch(1, &prefix)?;
+    assert!(pfx_verdict.is_accepted());
+
+    let receipt = hot.checkpoint("anchor-bdp-cliff")?;
+    assert_eq!(receipt.checkpoint_id, "anchor-bdp-cliff");
+    assert_eq!(receipt.step_count, 2);
+    assert_eq!(receipt.state_digest.len(), 64);
+
+    // Duplicate checkpoint ID fails closed.
+    assert!(matches!(
+        hot.checkpoint("anchor-bdp-cliff"),
+        Err(FormalOracleError::ProtocolMismatch { .. })
+    ));
+
+    // `score_choices` is pure and action-conditioned.
+    let state_before_score = hot.query(None)?;
+    let scores = hot.score_choices(&[
+        ChoiceCandidate {
+            decision_kind: String::from("fault_injection"),
+            binding_or_node: String::from("sat-ground-0"),
+            candidate_value: String::from("drop_50pct"),
+        },
+        ChoiceCandidate {
+            decision_kind: String::from("packet_duplicate"),
+            binding_or_node: String::from("sat-ground-0"),
+            candidate_value: String::from("dup_seq_1"),
+        },
+        ChoiceCandidate {
+            decision_kind: String::from("idle_probe"),
+            binding_or_node: String::from("sat-tx"),
+            candidate_value: String::from("noop"),
+        },
+    ])?;
+    let state_after_score = hot.query(None)?;
+    assert_eq!(state_after_score, state_before_score);
+    assert_eq!(scores.len(), 3);
+    assert_eq!(scores[0].prior_micros, 950_000);
+    assert_eq!(scores[1].prior_micros, 880_000);
+    assert_eq!(scores[2].prior_micros, 500_000);
+
+    // Branch A succeeds cleanly (delivers 400B, then emits 256B under 500B BDP).
+    let branch_a_verdict = hot.step_batch(2, &branch_a)?;
+    assert!(branch_a_verdict.is_accepted());
+
+    // Restore back to `anchor-bdp-cliff` and execute Branch B.
+    let restored = hot.restore("anchor-bdp-cliff")?;
+    assert_eq!(restored.step_count, 2);
+    assert_eq!(restored.state, state_before_score);
+
+    let hot_branch_b = hot.step_batch(2, &branch_b)?;
+    assert!(hot_branch_b.violation().is_some());
+
+    // Dropping the checkpoint makes subsequent restore fail closed.
+    hot.drop_checkpoint("anchor-bdp-cliff")?;
+    assert!(matches!(
+        hot.restore("anchor-bdp-cliff"),
+        Err(FormalOracleError::ProtocolMismatch { .. })
+    ));
+    hot.shutdown()?;
+
+    // Cold session: replay `prefix ++ branch_b` from genesis and assert exact equality!
+    let mut cold = FormalOracleClient::spawn(
+        FormalOracleSpawnConfig::new(&model_bin, ["serve", "spatial-pacing"])
+            .with_requested_encoding(OracleEncoding::BinaryV1)
+            .with_io_timeout(Duration::from_secs(10)),
+    )?;
+    let mut cold_events = prefix.clone();
+    cold_events.extend(branch_b.clone());
+    let cold_verdict = cold.step_batch(2, &cold_events)?;
+    assert_eq!(hot_branch_b, cold_verdict);
+    cold.shutdown()?;
+
+    // Explicit v1 negotiation against the v2 `crucible-model` server downgrades cleanly.
+    let mut v1_client = FormalOracleClient::spawn(
+        FormalOracleSpawnConfig::new(&model_bin, ["serve", "spatial-pacing"])
+            .with_preferred_protocol(OracleProtocolVersion::V1)
+            .with_io_timeout(Duration::from_secs(10)),
+    )?;
+    assert_eq!(v1_client.protocol_version(), OracleProtocolVersion::V1);
+    assert!(!v1_client.supports_checkpoints());
+    assert!(!v1_client.supports_score_choices());
+    let v1_verdict = v1_client.step_batch(2, &cold_events)?;
+    assert_eq!(v1_verdict, cold_verdict);
+    v1_client.shutdown()?;
+
     Ok(())
 }

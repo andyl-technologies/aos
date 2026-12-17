@@ -170,7 +170,34 @@ structure AdversarialSeed where
   events : List WorldObs
   deriving DecidableEq, Repr, BEq
 
-/-- Per-step guidance payload emitted over `crucible.formal-oracle.v1`. -/
+/-- One candidate controllable decision submitted to `score_choices` over
+`crucible.formal-oracle.v2`. -/
+structure ChoiceCandidate where
+  /-- Decision family (e.g. `"fault_injection"`, `"packet_drop"`, `"preemption"`). -/
+  decisionKind : String
+  /-- Target fault binding, link, or node identifier. -/
+  bindingOrNode : String
+  /-- Serialized candidate value or action label. -/
+  candidateValue : String
+  deriving DecidableEq, Repr, BEq
+
+/-- One action-conditioned suggested choice with a deterministic fixed-point
+prior in millionths (`0..=1_000_000`), emitted either inside
+`GuidanceSnapshot.suggestedChoices` or in response to `score_choices`. -/
+structure SuggestedChoice where
+  /-- Decision family matching `ChoiceCandidate.decisionKind`. -/
+  decisionKind : String
+  /-- Target fault binding, link, or node identifier. -/
+  bindingOrNode : String
+  /-- Serialized candidate value or action label. -/
+  candidateValue : String
+  /-- Deterministic fixed-point prior score in millionths (`1_000_000` == 1.0). -/
+  priorMicros : Nat
+  /-- Short machine-readable rationale for the assigned prior. -/
+  reason : String := ""
+  deriving DecidableEq, Repr, BEq
+
+/-- Per-step guidance payload emitted over `crucible.formal-oracle.v2` (and `v1`). -/
 structure GuidanceSnapshot where
   /-- Canonical abstract-state equivalence key for deduplication. -/
   abstractStateKey : String
@@ -182,7 +209,18 @@ structure GuidanceSnapshot where
   forkInterest : ForkInterest
   /-- Sequence indices of causally relevant predecessor observations. -/
   causallyRelevantSeqs : List Nat
+  /-- Optional action-conditioned suggested choices (`v2`; omitted on the wire when empty). -/
+  suggestedChoices : List SuggestedChoice := []
   deriving DecidableEq, Repr, BEq
+
+/-- Default uniform choice scorer returning a neutral `500_000` micros prior
+when a `WorkloadGuidance` does not supply custom action-conditioned scoring. -/
+def defaultScoreChoice {σ : Type} (_s : σ) (c : ChoiceCandidate) : SuggestedChoice :=
+  { decisionKind := c.decisionKind
+    bindingOrNode := c.bindingOrNode
+    candidateValue := c.candidateValue
+    priorMicros := 500000
+    reason := "default_uniform_prior" }
 
 /-- Pure deterministic guidance interface paired with a `WorkloadSpec`. -/
 structure WorkloadGuidance (σ ε : Type) where
@@ -198,6 +236,10 @@ structure WorkloadGuidance (σ ε : Type) where
   adversarialSeeds : List AdversarialSeed
   /-- Reports whether transition `ε` is causally relevant from state `σ`. -/
   causallyRelevant : σ → ε → Bool
+  /-- Optional state-conditioned suggested choices attached to `GuidanceSnapshot`. -/
+  suggestChoices : σ → List SuggestedChoice := fun _ => []
+  /-- Pure action-conditioned choice scorer used by `score_choices` (`v2`). -/
+  scoreChoice : σ → ChoiceCandidate → SuggestedChoice := defaultScoreChoice
 
 namespace WorkloadGuidance
 
@@ -212,6 +254,7 @@ def snapshot (g : WorkloadGuidance σ ε) (s : σ) (e : ε) (causalSeqs : List N
   margins := g.invariantMargins s
   forkInterest := g.forkInterest s
   causallyRelevantSeqs := causalSeqs
+  suggestedChoices := g.suggestChoices s
 
 /-- Computes a `GuidanceSnapshot` using an explicit transition kind tag (for
 example `"idle"` on initial query or an observation kind with empty projection). -/
@@ -222,6 +265,12 @@ def snapshotWithKind (g : WorkloadGuidance σ ε) (s : σ) (kind : String)
   margins := g.invariantMargins s
   forkInterest := g.forkInterest s
   causallyRelevantSeqs := causalSeqs
+  suggestedChoices := g.suggestChoices s
+
+/-- Scores a list of candidate choices purely from state `s` without mutating state. -/
+def scoreChoices (g : WorkloadGuidance σ ε) (s : σ) (choices : List ChoiceCandidate) :
+    List SuggestedChoice :=
+  choices.map (g.scoreChoice s)
 
 /-- Retains only transitions in `events` that `g.causallyRelevant s` marks
 causally relevant. -/
@@ -273,26 +322,82 @@ def toJson (seed : AdversarialSeed) : Json :=
 
 end AdversarialSeed
 
+namespace ChoiceCandidate
+
+private def getOrStr (j : Json) (key : String) (default : String := "") : String :=
+  ((j.getObjValAs? String key).toOption).getD default
+
+/-- Serializes a `ChoiceCandidate` into its canonical wire JSON object. -/
+def toJson (c : ChoiceCandidate) : Json :=
+  Json.mkObj
+    [("decision_kind", Json.str c.decisionKind),
+     ("binding_or_node", Json.str c.bindingOrNode),
+     ("candidate_value", Json.str c.candidateValue)]
+
+/-- Parses one `ChoiceCandidate` JSON object from a `score_choices` request. -/
+def fromJson (j : Json) : Except String ChoiceCandidate := do
+  let decisionKind ← j.getObjValAs? String "decision_kind"
+  let bindingOrNode := getOrStr j "binding_or_node"
+  let candidateValue ← j.getObjValAs? String "candidate_value"
+  return { decisionKind, bindingOrNode, candidateValue }
+
+end ChoiceCandidate
+
+namespace SuggestedChoice
+
+/-- Serializes a `SuggestedChoice` into its canonical wire JSON object. -/
+def toJson (sc : SuggestedChoice) : Json :=
+  Json.mkObj
+    [("decision_kind", Json.str sc.decisionKind),
+     ("binding_or_node", Json.str sc.bindingOrNode),
+     ("candidate_value", Json.str sc.candidateValue),
+     ("prior_micros", Json.num sc.priorMicros),
+     ("reason", Json.str sc.reason)]
+
+/-- Parses one `SuggestedChoice` JSON object. -/
+def fromJson (j : Json) : Except String SuggestedChoice := do
+  let decisionKind ← j.getObjValAs? String "decision_kind"
+  let bindingOrNode := ((j.getObjValAs? String "binding_or_node").toOption).getD ""
+  let candidateValue ← j.getObjValAs? String "candidate_value"
+  let priorMicros ← j.getObjValAs? Nat "prior_micros"
+  let reason := ((j.getObjValAs? String "reason").toOption).getD ""
+  return { decisionKind, bindingOrNode, candidateValue, priorMicros, reason }
+
+end SuggestedChoice
+
 namespace GuidanceSnapshot
 
-/-- Serializes a `GuidanceSnapshot` into the canonical `crucible.formal-oracle.v1`
-`"guidance"` JSON object. -/
+/-- Serializes a `GuidanceSnapshot` into the canonical `"guidance"` JSON object.
+Omits `"suggested_choices"` when empty so `crucible.formal-oracle.v1` responses
+remain byte-for-byte compatible. -/
 def toJson (snap : GuidanceSnapshot) : Json :=
-  Json.mkObj
+  let base : List (String × Json) :=
     [("abstract_state_key", Json.str snap.abstractStateKey),
      ("transition_kind", Json.str snap.transitionKind),
      ("margins", marginsToJson snap.margins),
      ("fork_interest", snap.forkInterest.toJson),
      ("causally_relevant_seqs", arrJson (fun (n : Nat) => Json.num n) snap.causallyRelevantSeqs)]
+  let extras : List (String × Json) :=
+    if snap.suggestedChoices.isEmpty then
+      []
+    else
+      [("suggested_choices", arrJson SuggestedChoice.toJson snap.suggestedChoices)]
+  Json.mkObj (base ++ extras)
 
 /-- Returns both the nested `"guidance"` object and the promoted top-level
 guidance fields attached to accepted `step` and `step_batch` responses. -/
 def wireFields (snap : GuidanceSnapshot) : List (String × Json) :=
-  [("abstract_state_key", Json.str snap.abstractStateKey),
-   ("margins", marginsToJson snap.margins),
-   ("fork_interest", snap.forkInterest.toJson),
-   ("causally_relevant_seqs", arrJson (fun (n : Nat) => Json.num n) snap.causallyRelevantSeqs),
-   ("guidance", snap.toJson)]
+  let base : List (String × Json) :=
+    [("abstract_state_key", Json.str snap.abstractStateKey),
+     ("margins", marginsToJson snap.margins),
+     ("fork_interest", snap.forkInterest.toJson),
+     ("causally_relevant_seqs", arrJson (fun (n : Nat) => Json.num n) snap.causallyRelevantSeqs)]
+  let suggested : List (String × Json) :=
+    if snap.suggestedChoices.isEmpty then
+      []
+    else
+      [("suggested_choices", arrJson SuggestedChoice.toJson snap.suggestedChoices)]
+  base ++ suggested ++ [("guidance", snap.toJson)]
 
 end GuidanceSnapshot
 

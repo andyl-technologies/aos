@@ -113,12 +113,17 @@ pub use example_corpus::{
     verify_partition_recovery_default_runs,
 };
 pub use formal_trace::{
-    AbstractDedupMode, AdversarialSeed, ChannelRequirement, DEFAULT_DISK_PAYLOAD_PREFIX_BYTES,
-    DEFAULT_NET_PAYLOAD_PREFIX_BYTES, FORMAL_ORACLE_SCHEMA_VERSION,
-    FULL_DEBUG_PAYLOAD_PREFIX_BYTES, ForkInterest, FormalEventSink, FormalOracleLineagePin,
-    FormalSinkSlot, FormalTraceCapabilityError, FormalTraceEvent, NoopFormalEventSink,
-    OracleEncoding, OracleGuidance, OracleHelloCapabilities, ParseTraceNameError, TraceChannel,
-    TraceChannelMask, TraceConfig, TraceProfile, VecFormalEventSink,
+    AbstractDedupMode, AdversarialSeed, ChannelRequirement, ChoiceCandidate,
+    DEFAULT_DISK_PAYLOAD_PREFIX_BYTES, DEFAULT_NET_PAYLOAD_PREFIX_BYTES,
+    DEFAULT_STREAM_TAP_MAX_DETAIL_BYTES, DEFAULT_STREAM_TAP_MAX_FLOWS,
+    DEFAULT_STREAM_TAP_MAX_OOO_SEGMENTS, DEFAULT_STREAM_TAP_MAX_REASSEMBLY_BYTES,
+    FORMAL_ORACLE_PROTOCOL_V1, FORMAL_ORACLE_PROTOCOL_V2, FORMAL_ORACLE_SCHEMA_VERSION,
+    FULL_DEBUG_PAYLOAD_PREFIX_BYTES, FlowKey, ForkInterest, FormalEventSink,
+    FormalOracleLineagePin, FormalSinkSlot, FormalTraceCapabilityError, FormalTraceEvent,
+    LengthPrefixConfig, LengthPrefixEndianness, NoopFormalEventSink, OracleEncoding,
+    OracleGuidance, OracleHelloCapabilities, OracleProtocolVersion, ParseTraceNameError,
+    PassiveStreamTap, StreamTapCheckpoint, StreamTapConfig, StreamTapStats, SuggestedChoice,
+    TraceChannel, TraceChannelMask, TraceConfig, TraceProfile, VecFormalEventSink,
 };
 pub use guest_tape::{
     CLOSED_WORLD_TAPE_SCHEMA, ClosedWorldRamMerkleDigest, ClosedWorldSignalInput,

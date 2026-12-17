@@ -82,7 +82,7 @@ def modelCommands : List String :=
    "cnp", "codecs-exec", "control", "control-lifecycle",
    "crypto-blake3", "crypto-sha256", "debug-gateway", "device-exec", "devices",
    "diff-campaign", "fault-adapters-abi", "fault-arena", "fault-engine",
-   "fault-signal", "future-overrides", "guidance", "instruction-boundary", "interrupt-model",
+   "fault-signal", "formal-oracle-v2", "future-overrides", "guidance", "instruction-boundary", "interrupt-model",
    "memory-fault-bus", "node-contract", "node-fault-codec", "order-key",
    "ram-merkle-exec", "ram-paging", "ram-tracker", "register-file", "rng-domain", "rng-exec",
    "rr-boundary", "rr-machine", "scheduler", "shmem", "signal-eval", "spsc-ring",
@@ -239,12 +239,13 @@ def crucibleEngine : Program where
      "Crucible.NodeContract", "Crucible.Protocol.FaultCommandAbi",
      "Crucible.Protocol.NodeFaultCodec", "Crucible.Ram.MerkleExec",
      "Crucible.Vm.ClockModel", "Crucible.Vm.RrMachine",
-     "Crucible.Workload.Env", "Crucible.Workload.Guidance"]
+     "Crucible.Workload.Env", "Crucible.Workload.Guidance", "Crucible.Workload.OracleV2"]
   vectors :=
     ["accelerator-exec", "autonomous-world", "campaign", "clock-model", "closed-world",
      "codecs-exec", "crypto-blake3",
      "crypto-sha256", "device-exec",
-     "devices", "diff-campaign", "fault-adapters-abi", "fault-signal", "future-overrides", "guidance",
+     "devices", "diff-campaign", "fault-adapters-abi", "fault-signal", "formal-oracle-v2",
+     "future-overrides", "guidance",
      "instruction-boundary", "interrupt-model", "memory-fault-bus", "node-contract",
      "node-fault-codec", "order-key", "ram-merkle-exec", "register-file", "rng-domain",
      "rng-exec", "rr-machine", "scheduler", "signal-eval", "state-root-diff-run",
@@ -307,9 +308,10 @@ def crucibleCli : Program where
   modules :=
     ["Crucible.Control", "Crucible.Core.Trace", "Crucible.Workload", "Crucible.Workload.Env",
      "Crucible.Workload.Guidance", "Crucible.Workload.Main",
-     "Crucible.Workload.NetQueue", "Crucible.Workload.SpatialPacing",
+     "Crucible.Workload.NetQueue", "Crucible.Workload.OracleV2",
+     "Crucible.Workload.SpatialPacing",
      "Crucible.Workload.Spec", "Crucible.Workload.Storage"]
-  vectors := ["control", "guidance", "trace-profile", "workload"]
+  vectors := ["control", "formal-oracle-v2", "guidance", "trace-profile", "workload"]
   denied :=
     [.linkGplQemu, .mutateCanonicalState, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]

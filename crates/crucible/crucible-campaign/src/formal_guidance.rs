@@ -12,9 +12,9 @@
 mod wire;
 
 pub use wire::{
-    AbstractDedupMode, AdversarialSeed, ChannelRequirement, ForkInterest,
+    AbstractDedupMode, AdversarialSeed, ChannelRequirement, ChoiceCandidate, ForkInterest,
     FormalOracleLineageMismatch, FormalOracleLineagePin, OracleGuidance, ParseTraceNameError,
-    TraceChannel, TraceChannelMask,
+    SuggestedChoice, TraceChannel, TraceChannelMask,
 };
 
 use std::cmp::{Ordering, Reverse};

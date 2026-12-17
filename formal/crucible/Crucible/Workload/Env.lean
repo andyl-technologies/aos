@@ -5,9 +5,9 @@ import Lean.Data.Json
 # Canonical workload world-observation types (`Crucible.Workload.Env`)
 
 Defines the pure observation vocabulary that Crucible streams to user workload
-oracles over `crucible.formal-oracle.v1`. Every variant carries an internally
-tagged `"kind"` discriminator matching `FormalTraceEvent` on the Rust engine
-side:
+oracles over `crucible.formal-oracle.v2` (and `crucible.formal-oracle.v1`).
+Every variant carries an internally tagged `"kind"` discriminator matching
+`FormalTraceEvent` on the Rust engine side:
 
 | Constructor | Wire `"kind"` tag | Owning `TraceChannel` |
 | --- | --- | --- |
@@ -17,6 +17,9 @@ side:
 | `WorldObs.nodeLifecycle` | `"node_lifecycle_observed"` | `lifecycle` |
 | `WorldObs.appliedFault` | `"applied_fault_observed"` | `fault_signal` |
 | `WorldObs.guestMarker` | `"guest_marker_observed"` | `guest_markers` |
+| `WorldObs.guestSyscall` | `"guest_syscall_observed"` | `guest_syscalls` |
+| `WorldObs.memorySafety` | `"memory_safety_observed"` | `memory_safety` |
+| `WorldObs.netStreamEvent` | `"net_stream_event_observed"` | `net_stream` |
 
 ## Wire format
 
@@ -27,13 +30,15 @@ side:
 {"kind":"node_lifecycle_observed","virtual_time_ticks":0,"node_id":"sat-tx","phase":"boot"}
 {"kind":"applied_fault_observed","virtual_time_ticks":1500,"fault_id":"rain-fade-1","target":"sat-ground-0","fault_kind":"loss","active":true}
 {"kind":"guest_marker_observed","virtual_time_ticks":100,"node_id":"sat-tx","tag":"boot_ready","value":1}
+{"kind":"guest_syscall_observed","virtual_time_ticks":400,"node_id":"node-0","pid":123,"tid":123,"syscall_nr":1,"syscall_name":"write","ret_code":64,"arg_summary":"fd=3,len=64"}
+{"kind":"memory_safety_observed","virtual_time_ticks":450,"node_id":"node-0","detector":"kasan","violation_kind":"use_after_free","address_hex":"0xffff888001234000","access_size":8,"is_write":true,"summary":"slab-use-after-free"}
+{"kind":"net_stream_event_observed","virtual_time_ticks":500,"link_id":"lan-0","src_ip":"10.0.0.1","src_port":49152,"dst_ip":"10.0.0.2","dst_port":8080,"protocol":"http2","event_kind":"h2_frame","stream_id":1,"seq_num":100,"length_bytes":32,"flags":4,"status_or_code":1,"detail":"HEADERS"}
 ```
 
 ## Theorems
 
-* `WorldObs.kindName_eq_iff_ctor`: distinct observation variants never share a
-  wire `"kind"` tag.
-* `WorldObs.channel_sound`: every observation maps to a valid `TraceChannel`.
+* `WorldObs.kindNames_nodup`: all nine wire `"kind"` tags are pairwise distinct.
+* `WorldObs.channel_mem_all`: every observation maps to a valid `TraceChannel`.
 -/
 
 namespace Crucible.Workload
@@ -135,6 +140,78 @@ structure GuestMarkerObs where
   value : Nat := 0
   deriving DecidableEq, Repr, BEq
 
+/-- One observed guest syscall invocation and return summary (`guest_syscalls`). -/
+structure GuestSyscallObs where
+  /-- Simulation virtual time coordinate in ticks. -/
+  virtualTimeTicks : Nat
+  /-- Logical node identifier where the syscall executed. -/
+  nodeId : String
+  /-- Guest process identifier (PID). -/
+  pid : Nat := 0
+  /-- Guest thread identifier (TID). -/
+  tid : Nat := 0
+  /-- Architecture syscall number. -/
+  syscallNr : Nat := 0
+  /-- Canonical syscall name (for example `"write"`, `"fsync"`, `"connect"`). -/
+  syscallName : String
+  /-- Signed return value (negative errno on failure). -/
+  retCode : Int := 0
+  /-- Compact deterministic summary of key arguments. -/
+  argSummary : String := ""
+  deriving DecidableEq, Repr, BEq
+
+/-- One observed guest or kernel memory-safety detector alert (`memory_safety`). -/
+structure MemorySafetyObs where
+  /-- Simulation virtual time coordinate in ticks. -/
+  virtualTimeTicks : Nat
+  /-- Logical node identifier reporting the alert. -/
+  nodeId : String
+  /-- Detector subsystem (`"kasan"`, `"ubsan"`, `"lockdep"`, `"kcsan"`, `"page_fault"`, `"oom"`). -/
+  detector : String
+  /-- Violation category (`"use_after_free"`, `"slab_out_of_bounds"`, `"null_deref"`, etc.). -/
+  violationKind : String
+  /-- Lowercase hex faulting address when available. -/
+  addressHex : String := ""
+  /-- Faulting memory access width in bytes (`0` if unavailable). -/
+  accessSize : Nat := 0
+  /-- `true` for a write access; `false` for read or unspecified. -/
+  isWrite : Bool := false
+  /-- Short deterministic diagnostic summary. -/
+  summary : String := ""
+  deriving DecidableEq, Repr, BEq
+
+/-- One host-side passive L4/L7 network stream-tap observation (`net_stream`). -/
+structure NetStreamEventObs where
+  /-- Simulation virtual time coordinate in ticks. -/
+  virtualTimeTicks : Nat
+  /-- Logical link identifier tapped by the host stream observer. -/
+  linkId : String
+  /-- Canonical source IP address string (IPv4 or IPv6). -/
+  srcIp : String
+  /-- Source TCP port number (`0..=65535`). -/
+  srcPort : Nat
+  /-- Canonical destination IP address string (IPv4 or IPv6). -/
+  dstIp : String
+  /-- Destination TCP port number (`0..=65535`). -/
+  dstPort : Nat
+  /-- Protocol layer label (`"tcp"`, `"http2"`, `"http1"`, `"pgwire"`, `"length_prefixed"`). -/
+  protocol : String
+  /-- Structured L4/L7 event label (`"syn"`, `"h2_frame"`, `"http1_request"`, `"pgwire_message"`, etc.). -/
+  eventKind : String
+  /-- Protocol stream identifier (e.g., HTTP/2 stream ID; `0` when unused). -/
+  streamId : Nat := 0
+  /-- TCP sequence number or monotonic frame/message sequence. -/
+  seqNum : Nat := 0
+  /-- Payload or frame length in bytes. -/
+  lengthBytes : Nat := 0
+  /-- Protocol flags bitfield (e.g., TCP flags or HTTP/2 frame flags). -/
+  flags : Nat := 0
+  /-- Protocol status/error/frame-type code (e.g., HTTP status, HTTP/2 frame type/error, pgwire tag byte). -/
+  statusOrCode : Nat := 0
+  /-- Bounded deterministic summary detail (method/path, frame name, pgwire tag, etc.). -/
+  detail : String := ""
+  deriving DecidableEq, Repr, BEq
+
 /-- Unified world observation sum type consumed by `WorkloadSpec.project`. -/
 inductive WorldObs where
   /-- Network frame emitted, delivered, dropped, or reordered. -/
@@ -149,6 +226,12 @@ inductive WorldObs where
   | appliedFault (obs : AppliedFaultObs)
   /-- Guest white-box semantic marker. -/
   | guestMarker (obs : GuestMarkerObs)
+  /-- Structured guest syscall observation (`guest_syscalls`). -/
+  | guestSyscall (obs : GuestSyscallObs)
+  /-- Guest/kernel memory-safety detector alert (`memory_safety`). -/
+  | memorySafety (obs : MemorySafetyObs)
+  /-- Host-side passive L4/L7 stream-tap observation (`net_stream`). -/
+  | netStreamEvent (obs : NetStreamEventObs)
   deriving DecidableEq, Repr, BEq
 
 namespace WorldObs
@@ -161,6 +244,9 @@ def kindName : WorldObs → String
   | .nodeLifecycle _ => "node_lifecycle_observed"
   | .appliedFault _ => "applied_fault_observed"
   | .guestMarker _ => "guest_marker_observed"
+  | .guestSyscall _ => "guest_syscall_observed"
+  | .memorySafety _ => "memory_safety_observed"
+  | .netStreamEvent _ => "net_stream_event_observed"
 
 /-- Owning `TraceChannel` for each `WorldObs` constructor. -/
 def channel : WorldObs → TraceChannel
@@ -170,6 +256,9 @@ def channel : WorldObs → TraceChannel
   | .nodeLifecycle _ => .lifecycle
   | .appliedFault _ => .faultSignal
   | .guestMarker _ => .guestMarkers
+  | .guestSyscall _ => .guestSyscalls
+  | .memorySafety _ => .memorySafety
+  | .netStreamEvent _ => .netStream
 
 /-- Virtual-time coordinate in ticks carried by any `WorldObs`. -/
 def virtualTimeTicks : WorldObs → Nat
@@ -179,18 +268,23 @@ def virtualTimeTicks : WorldObs → Nat
   | .nodeLifecycle o => o.virtualTimeTicks
   | .appliedFault o => o.virtualTimeTicks
   | .guestMarker o => o.virtualTimeTicks
+  | .guestSyscall o => o.virtualTimeTicks
+  | .memorySafety o => o.virtualTimeTicks
+  | .netStreamEvent o => o.virtualTimeTicks
 
 /-- Every `WorldObs` maps to a known `TraceChannel` in `TraceChannel.all`. -/
 theorem channel_mem_all (obs : WorldObs) : obs.channel ∈ TraceChannel.all :=
   TraceChannel.mem_all obs.channel
 
-/-- All six `WorldObs` wire `"kind"` tags are pairwise distinct. -/
+/-- All nine `WorldObs` wire `"kind"` tags are pairwise distinct. -/
 theorem kindNames_nodup :
     (["net_frame_observed", "link_state_changed", "disk_op_observed",
-      "node_lifecycle_observed", "applied_fault_observed", "guest_marker_observed"] : List String).Nodup := by
+      "node_lifecycle_observed", "applied_fault_observed", "guest_marker_observed",
+      "guest_syscall_observed", "memory_safety_observed",
+      "net_stream_event_observed"] : List String).Nodup := by
   decide
 
-/-! ## JSON wire codec (`crucible.formal-oracle.v1`) -/
+/-! ## JSON wire codec (`crucible.formal-oracle.v2` / `v1`) -/
 
 private def getOpt (τ : Type) [FromJson τ] (j : Json) (key : String) : Option τ :=
   (j.getObjValAs? τ key).toOption
@@ -198,7 +292,7 @@ private def getOpt (τ : Type) [FromJson τ] (j : Json) (key : String) : Option 
 private def getOr (τ : Type) [FromJson τ] (j : Json) (key : String) (default : τ) : τ :=
   (getOpt τ j key).getD default
 
-/-- Serializes a `WorldObs` into its canonical `crucible.formal-oracle.v1` JSON object. -/
+/-- Serializes a `WorldObs` into its canonical JSON object. -/
 def toJson : WorldObs → Json
   | .netFrame o =>
     Json.mkObj
@@ -252,9 +346,47 @@ def toJson : WorldObs → Json
        ("node_id", Json.str o.nodeId),
        ("tag", Json.str o.tag),
        ("value", Json.num o.value)]
+  | .guestSyscall o =>
+    Json.mkObj
+      [("kind", Json.str "guest_syscall_observed"),
+       ("virtual_time_ticks", Json.num o.virtualTimeTicks),
+       ("node_id", Json.str o.nodeId),
+       ("pid", Json.num o.pid),
+       ("tid", Json.num o.tid),
+       ("syscall_nr", Json.num o.syscallNr),
+       ("syscall_name", Json.str o.syscallName),
+       ("ret_code", Json.num (JsonNumber.fromInt o.retCode)),
+       ("arg_summary", Json.str o.argSummary)]
+  | .memorySafety o =>
+    Json.mkObj
+      [("kind", Json.str "memory_safety_observed"),
+       ("virtual_time_ticks", Json.num o.virtualTimeTicks),
+       ("node_id", Json.str o.nodeId),
+       ("detector", Json.str o.detector),
+       ("violation_kind", Json.str o.violationKind),
+       ("address_hex", Json.str o.addressHex),
+       ("access_size", Json.num o.accessSize),
+       ("is_write", Json.bool o.isWrite),
+       ("summary", Json.str o.summary)]
+  | .netStreamEvent o =>
+    Json.mkObj
+      [("kind", Json.str "net_stream_event_observed"),
+       ("virtual_time_ticks", Json.num o.virtualTimeTicks),
+       ("link_id", Json.str o.linkId),
+       ("src_ip", Json.str o.srcIp),
+       ("src_port", Json.num o.srcPort),
+       ("dst_ip", Json.str o.dstIp),
+       ("dst_port", Json.num o.dstPort),
+       ("protocol", Json.str o.protocol),
+       ("event_kind", Json.str o.eventKind),
+       ("stream_id", Json.num o.streamId),
+       ("seq_num", Json.num o.seqNum),
+       ("length_bytes", Json.num o.lengthBytes),
+       ("flags", Json.num o.flags),
+       ("status_or_code", Json.num o.statusOrCode),
+       ("detail", Json.str o.detail)]
 
-/-- Parses one internally-tagged `crucible.formal-oracle.v1` workload event JSON
-object into a `WorldObs`. -/
+/-- Parses one internally-tagged workload event JSON object into a `WorldObs`. -/
 def fromJson (j : Json) : Except String WorldObs := do
   let kind ← j.getObjValAs? String "kind"
   match kind with
@@ -310,6 +442,42 @@ def fromJson (j : Json) : Except String WorldObs := do
         nodeId := getOr String j "node_id" ""
         tag := getOr String j "tag" ""
         value := getOr Nat j "value" 0 }
+  | "guest_syscall_observed" =>
+    return .guestSyscall
+      { virtualTimeTicks := getOr Nat j "virtual_time_ticks" 0
+        nodeId := getOr String j "node_id" ""
+        pid := getOr Nat j "pid" 0
+        tid := getOr Nat j "tid" 0
+        syscallNr := getOr Nat j "syscall_nr" 0
+        syscallName := getOr String j "syscall_name" ""
+        retCode := getOr Int j "ret_code" 0
+        argSummary := getOr String j "arg_summary" "" }
+  | "memory_safety_observed" =>
+    return .memorySafety
+      { virtualTimeTicks := getOr Nat j "virtual_time_ticks" 0
+        nodeId := getOr String j "node_id" ""
+        detector := getOr String j "detector" ""
+        violationKind := getOr String j "violation_kind" ""
+        addressHex := getOr String j "address_hex" ""
+        accessSize := getOr Nat j "access_size" 0
+        isWrite := getOr Bool j "is_write" false
+        summary := getOr String j "summary" "" }
+  | "net_stream_event_observed" =>
+    return .netStreamEvent
+      { virtualTimeTicks := getOr Nat j "virtual_time_ticks" 0
+        linkId := getOr String j "link_id" ""
+        srcIp := getOr String j "src_ip" ""
+        srcPort := getOr Nat j "src_port" 0
+        dstIp := getOr String j "dst_ip" ""
+        dstPort := getOr Nat j "dst_port" 0
+        protocol := getOr String j "protocol" ""
+        eventKind := getOr String j "event_kind" ""
+        streamId := getOr Nat j "stream_id" 0
+        seqNum := getOr Nat j "seq_num" 0
+        lengthBytes := getOr Nat j "length_bytes" 0
+        flags := getOr Nat j "flags" 0
+        statusOrCode := getOr Nat j "status_or_code" 0
+        detail := getOr String j "detail" "" }
   | other =>
     .error s!"unknown workload observation kind '{other}'"
 

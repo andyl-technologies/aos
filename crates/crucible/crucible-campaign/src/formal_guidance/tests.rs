@@ -265,6 +265,7 @@ fn soft_dedup_never_prunes_while_hard_dedup_prunes_revisited_abstract_states() {
                 recommended_anchor: true,
             },
             causally_relevant_seqs: vec![1, 2],
+            suggested_choices: Vec::new(),
         }),
         prior_abstract_visits: 0,
         is_novel_semantic_transition: true,
@@ -284,6 +285,7 @@ fn soft_dedup_never_prunes_while_hard_dedup_prunes_revisited_abstract_states() {
                 recommended_anchor: true,
             },
             causally_relevant_seqs: vec![1, 2, 3],
+            suggested_choices: Vec::new(),
         }),
         prior_abstract_visits: 3,
         is_novel_semantic_transition: false,
@@ -384,6 +386,7 @@ fn guided_branch_ranking_is_bit_identical_across_1_worker_and_4_worker_orderings
                         recommended_anchor: idx == 5 || idx == 7,
                     },
                     causally_relevant_seqs: vec![0, idx],
+                    suggested_choices: Vec::new(),
                 }),
                 prior_abstract_visits: idx % 4,
                 is_novel_semantic_transition: idx % 2 == 1,
@@ -437,6 +440,7 @@ fn semantic_coverage_merges_with_coverage_projection_and_scores_anchors() {
             recommended_anchor: false,
         },
         causally_relevant_seqs: Vec::new(),
+        suggested_choices: Vec::new(),
     };
     let cliff = OracleGuidance {
         abstract_state_key: String::from(
@@ -453,6 +457,7 @@ fn semantic_coverage_merges_with_coverage_projection_and_scores_anchors() {
             recommended_anchor: true,
         },
         causally_relevant_seqs: vec![0, 2, 4],
+        suggested_choices: Vec::new(),
     };
 
     let obs1 = tracker.observe(&idle);
@@ -573,6 +578,7 @@ impl SpatialSearchNode {
                 recommended_anchor: priority >= 500,
             },
             causally_relevant_seqs: (0..self.depth as u64).collect(),
+            suggested_choices: Vec::new(),
         }
     }
 
@@ -822,6 +828,7 @@ fn hot_fork_anchor_score_ord_is_consistent_with_eq_for_capped_negative_margins()
             recommended_anchor: true,
         },
         causally_relevant_seqs: vec![1],
+        suggested_choices: Vec::new(),
     };
     let guidance_700 = OracleGuidance {
         margins: BTreeMap::from([(String::from("bdp_headroom"), -700_000)]),
@@ -1256,6 +1263,7 @@ fn formal_guided_puct_planner_preserves_unguided_bit_identity_and_reranks_with_s
             recommended_anchor: false,
         },
         causally_relevant_seqs: vec![0],
+        suggested_choices: Vec::new(),
     };
     let cliff_novel = OracleGuidance {
         abstract_state_key: String::from("beam=fade|inflight=critical"),
@@ -1267,6 +1275,7 @@ fn formal_guided_puct_planner_preserves_unguided_bit_identity_and_reranks_with_s
             recommended_anchor: true,
         },
         causally_relevant_seqs: vec![1, 2],
+        suggested_choices: Vec::new(),
     };
 
     // 3. Request-level helper ranks cliff candidate B ahead of higher-PUCT idle candidate A.
@@ -1368,6 +1377,7 @@ fn coverage_projection_with_semantic_coverage_feeds_branch_puct_novelty() {
             recommended_anchor: true,
         },
         causally_relevant_seqs: vec![1, 2],
+        suggested_choices: Vec::new(),
     };
     let obs = tracker.observe(&guidance);
     let merged = base_projection
@@ -1435,6 +1445,7 @@ fn formal_guided_puct_branch_point_inheritance_prioritizes_cliff_and_enforces_de
             recommended_anchor: false,
         },
         causally_relevant_seqs: vec![0],
+        suggested_choices: Vec::new(),
     };
     let cliff = OracleGuidance {
         abstract_state_key: String::from("beam=fade|inflight=critical"),
@@ -1446,6 +1457,7 @@ fn formal_guided_puct_branch_point_inheritance_prioritizes_cliff_and_enforces_de
             recommended_anchor: true,
         },
         causally_relevant_seqs: vec![1, 2],
+        suggested_choices: Vec::new(),
     };
 
     // Parent-observation branch-point guidance: first visit to idle (pos_a) vs
@@ -1524,6 +1536,7 @@ fn formal_guided_search_planner_basis_and_dedup_decisions_are_distinct_and_deter
             recommended_anchor: false,
         },
         causally_relevant_seqs: vec![0],
+        suggested_choices: Vec::new(),
     };
     let mut soft_search = crate::FormalGuidedSearchPlanner::new(
         crate::CanonicalSearchStrategy::BreadthFirst,
