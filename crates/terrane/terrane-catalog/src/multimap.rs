@@ -1486,6 +1486,13 @@ fn has_seq_equivocation(manifests: &[Manifest]) -> bool {
     false
 }
 
+fn watermarks_monotonic(prev: &Manifest, cand: &Manifest) -> bool {
+    prev.watermarks.iter().all(|(w, p_wm)| {
+        let c_wm = cand.watermark_of(w);
+        c_wm.seq > p_wm.seq || (c_wm.seq == p_wm.seq && c_wm.wal_hash == p_wm.wal_hash)
+    })
+}
+
 fn resolve_from_trusted(trusted: &[Manifest]) -> Option<Manifest> {
     if trusted.is_empty() {
         return None;
@@ -1503,11 +1510,43 @@ fn resolve_from_trusted(trusted: &[Manifest]) -> Option<Manifest> {
     top_sorted.sort_by_key(|m| m.seq);
     top_sorted.dedup_by(|a, b| a.seq == b.seq);
     let first_top = top_sorted.first()?;
-    let linked_pred = trusted.iter().find(|m| {
-        m.compactor_epoch < max_ep
-            && m.seq == first_top.prev_seq
-            && manifest_hash(m).ok() == Some(first_top.prev_manifest_hash)
-    });
+
+    let linked_pred = if first_top.prev_seq > 0 {
+        let preds: Vec<&Manifest> = trusted
+            .iter()
+            .filter(|m| m.compactor_epoch < max_ep && m.seq == first_top.prev_seq)
+            .collect();
+        if preds.is_empty() {
+            // Historical predecessor at `prev_seq` was already GC'd.
+            None
+        } else if let Some(exact) = preds
+            .iter()
+            .copied()
+            .find(|m| manifest_hash(m).ok() == Some(first_top.prev_manifest_hash))
+        {
+            Some(exact)
+        } else {
+            // Trusted lower-epoch manifest(s) exist at `first_top.prev_seq`,
+            // yet none matches `first_top.prev_manifest_hash`. Fail closed on
+            // any watermark/wal_hash regression against those predecessors and
+            // on an unconfirmed sole handoff (`top_sorted.len() == 1`) so a
+            // corrupted or forged `prev_manifest_hash` cannot bypass
+            // `accept_manifest`. When `max_ep` has already progressed past
+            // `first_top` (`top_sorted.len() >= 2`) and all lower-epoch
+            // manifests at `prev_seq` remain watermark-monotonic with
+            // `first_top`, tolerate a delayed zombie landing on a GC-vacated
+            // slot (`resolveLatest_ignores_lower_epoch_zombie_any_seq`).
+            let monotonic_with_all = preds
+                .iter()
+                .all(|pred| watermarks_monotonic(pred, first_top));
+            if top_sorted.len() == 1 || !monotonic_with_all {
+                return None;
+            }
+            None
+        }
+    } else {
+        None
+    };
 
     let mut prev = linked_pred.cloned();
     for m in &top_sorted {

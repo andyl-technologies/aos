@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::body::Bytes;
 use terrane_authz::{Envelope, Proof, TokenBundle, WireScheme, verify_ed25519_strict};
 use terrane_catalog::{
-    Budget, EntryKind, FreshnessMode, GENESIS_HASH, OverlayResult, PulledSlot, QuorumPolicy,
-    RecallSet, Record, RouterEnv, ScopedLabel, Selector, TrustScope, Variant, check_freshness,
-    is_recalled, merge_records, normalize_records, record_of_attributed, scan_writer_slots,
-    segment_hash, select_from_tiers, sort_tiers_desc, tombstone_supersedes, validate_segment,
-    variant_of_record,
+    Budget, DEFAULT_MAX_CLOCK_SKEW_SECS, EntryKind, FreshnessMode, GENESIS_HASH, OverlayResult,
+    PulledSlot, QuorumPolicy, RecallSet, Record, RouterEnv, ScopedLabel, Selector, TrustScope,
+    Variant, check_freshness, check_freshness_with_skew, is_recalled, merge_records,
+    normalize_records, record_of_attributed, scan_writer_slots, segment_hash, select_from_tiers,
+    sort_tiers_desc, tombstone_supersedes, validate_segment, variant_of_record,
 };
 use terrane_config::{
     Exposure, Rev, SurfaceKind, parse_freshness, parse_selector_spec, parse_view,
@@ -558,6 +558,10 @@ impl GatewayReader for WireAdapter<'_> {
     fn max_scan_limit(&self) -> u64 {
         u64::try_from(self.config.max_scan_limit).unwrap_or(u64::MAX)
     }
+
+    fn max_freshness_clock_skew_secs(&self) -> u64 {
+        DEFAULT_MAX_CLOCK_SKEW_SECS
+    }
 }
 
 impl GatewayConfig for WireAdapter<'_> {
@@ -737,7 +741,7 @@ fn effective_live_records_from_parts(
     // Enforce exposure freshness requirement when explicitly configured.
     if let Some(freshness) = exposure_freshness {
         let fresh_ok = shelf.catalog.snapshot.as_ref().is_some_and(|snap| {
-            check_freshness(
+            check_freshness_with_skew(
                 &Ed25519StrictScheme,
                 &config.snapshot_keys,
                 &config.ts_keys,
@@ -746,6 +750,7 @@ fn effective_live_records_from_parts(
                 freshness,
                 0,
                 now,
+                DEFAULT_MAX_CLOCK_SKEW_SECS,
                 snap,
                 shelf.catalog.timestamp.as_ref(),
             )

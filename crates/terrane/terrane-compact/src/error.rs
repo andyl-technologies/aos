@@ -71,6 +71,14 @@ pub enum CompactError {
         seq: u64,
     },
 
+    /// A listed historical L1 manifest vanished before it could be loaded
+    /// (for example, reclaimed concurrently by `terrane-gc`); callers may retry.
+    #[error("listed L1 manifest `{key}` vanished before load")]
+    ManifestVanished {
+        /// Canonical store key of the vanished manifest.
+        key: String,
+    },
+
     /// Existing L1 catalog state failed cryptographic or structural
     /// verification (e.g. manifest equivocation, missing hotcache/shard, or
     /// digest mismatch); compaction aborts fail-closed.

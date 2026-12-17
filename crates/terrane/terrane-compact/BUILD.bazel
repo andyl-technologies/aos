@@ -63,6 +63,7 @@ rust_binary(
 rust_test(
     name = "terrane_compact_test",
     crate = ":terrane_compact",
+    proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = aos_crates_deps([
         "tempfile",
     ]),

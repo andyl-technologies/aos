@@ -27,12 +27,17 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_credential_types::Credentials;
 use aws_sdk_s3::Client;
-use aws_sdk_s3::config::interceptors::BeforeDeserializationInterceptorContextRef;
+use aws_sdk_s3::config::interceptors::{
+    BeforeDeserializationInterceptorContextRef, BeforeTransmitInterceptorContextRef,
+};
+use aws_sdk_s3::config::retry::RetryConfig;
+use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::config::{
     Intercept, Region, RequestChecksumCalculation, ResponseChecksumValidation, RuntimeComponents,
 };
@@ -50,6 +55,18 @@ pub const GCS_XML_ENDPOINT: &str = "https://storage.googleapis.com";
 
 /// Default region string used for Google Cloud Storage XML API requests.
 pub const GCS_DEFAULT_REGION: &str = "auto";
+
+/// Default TCP/TLS connection timeout configured on [`S3Store::from_config`].
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default socket read timeout configured on [`S3Store::from_config`].
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default per-attempt timeout configured on [`S3Store::from_config`].
+pub const DEFAULT_OPERATION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Default end-to-end operation timeout configured on [`S3Store::from_config`].
+pub const DEFAULT_OPERATION_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Configuration for constructing an [`S3Store`] against AWS S3, Google Cloud
 /// Storage (`gs://`), Cloudflare R2, MinIO, or another S3-compatible endpoint.
@@ -337,7 +354,8 @@ impl S3Store {
     }
 
     /// Builds an [`S3Store`] from [`S3Config`] using `BehaviorVersion::latest()`,
-    /// with `WhenRequired` checksum settings for GCS XML API compatibility.
+    /// explicit network/operation timeouts, and `WhenRequired` checksum settings
+    /// for GCS XML API compatibility.
     pub async fn from_config(config: S3Config) -> Self {
         let mut loader = aws_config::defaults(BehaviorVersion::latest())
             .region(Region::new(config.region.clone()));
@@ -351,7 +369,14 @@ impl S3Store {
             ));
         }
         let shared = loader.load().await;
+        let timeout_config = TimeoutConfig::builder()
+            .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+            .read_timeout(DEFAULT_READ_TIMEOUT)
+            .operation_attempt_timeout(DEFAULT_OPERATION_ATTEMPT_TIMEOUT)
+            .operation_timeout(DEFAULT_OPERATION_TIMEOUT)
+            .build();
         let mut builder = aws_sdk_s3::config::Builder::from(&shared)
+            .timeout_config(timeout_config)
             .force_path_style(config.force_path_style)
             .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
             .response_checksum_validation(ResponseChecksumValidation::WhenRequired);
@@ -410,6 +435,17 @@ impl ResponseCapture {
         Self::default()
     }
 
+    /// Clears captured headers prior to an HTTP attempt so stale headers from a
+    /// failed attempt never leak into a retry.
+    fn reset(&self) {
+        if let Ok(mut guard) = self.observed_date.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.observed_generation.lock() {
+            *guard = None;
+        }
+    }
+
     fn record_date(&self, raw_header: &str) {
         let parsed = parse_http_date(raw_header).ok_or_else(|| raw_header.to_owned());
         if let Ok(mut guard) = self.observed_date.lock() {
@@ -463,12 +499,23 @@ impl Intercept for ResponseCaptureInterceptor {
         "TerraneS3ResponseCapture"
     }
 
+    fn read_before_transmit(
+        &self,
+        _context: &BeforeTransmitInterceptorContextRef<'_>,
+        _runtime_components: &RuntimeComponents,
+        _cfg: &mut aws_sdk_s3::config::ConfigBag,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
+        self.capture.reset();
+        Ok(())
+    }
+
     fn read_before_deserialization(
         &self,
         context: &BeforeDeserializationInterceptorContextRef<'_>,
         _runtime_components: &RuntimeComponents,
         _cfg: &mut aws_sdk_s3::config::ConfigBag,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync + 'static>> {
+        self.capture.reset();
         let headers = context.response().headers();
         if let Some(date_hdr) = headers.get("date") {
             self.capture.record_date(date_hdr);
@@ -583,7 +630,9 @@ impl ObjectStore for S3Store {
         let modified = output
             .last_modified()
             .and_then(|dt| u64::try_from(dt.secs()).ok())
-            .unwrap_or(store_now);
+            .ok_or_else(|| StoreError::InvalidResponse {
+                message: format!("S3 `GetObject` response for `{key}` missing valid Last-Modified"),
+            })?;
         let etag = self.resolve_tag(&capture, output.e_tag(), "GetObject")?;
         let collected = output.body.collect().await.map_err(|err| StoreError::S3 {
             operation: "GetObject(body)",
@@ -665,7 +714,11 @@ impl ObjectStore for S3Store {
         let modified = output
             .last_modified()
             .and_then(|dt| u64::try_from(dt.secs()).ok())
-            .unwrap_or(store_now);
+            .ok_or_else(|| StoreError::InvalidResponse {
+                message: format!(
+                    "S3 `HeadObject` response for `{key}` missing valid Last-Modified"
+                ),
+            })?;
         let size = output
             .content_length()
             .and_then(|len| u64::try_from(len).ok())
@@ -684,6 +737,10 @@ impl ObjectStore for S3Store {
     async fn create(&self, key: &str, value: Bytes) -> Result<CreateOutcome, StoreError> {
         let capture = ResponseCapture::new();
         let full_key = self.full_key(key);
+        // Disable automatic SDK retries on conditional PutObject so a
+        // post-commit transport/5xx error is never silently retried into a
+        // false 412/409 `CreateOutcome::Taken`.
+        let no_retry = aws_sdk_s3::Config::builder().retry_config(RetryConfig::disabled());
         let result = if self.gcs_interop {
             self.client
                 .put_object()
@@ -691,6 +748,7 @@ impl ObjectStore for S3Store {
                 .key(&full_key)
                 .body(ByteStream::from(value))
                 .customize()
+                .config_override(no_retry)
                 .mutate_request(|req| {
                     req.headers_mut().insert("x-goog-if-generation-match", "0");
                 })
@@ -707,6 +765,7 @@ impl ObjectStore for S3Store {
                 .if_none_match("*")
                 .body(ByteStream::from(value))
                 .customize()
+                .config_override(no_retry)
                 .interceptor(ResponseCaptureInterceptor {
                     capture: capture.clone(),
                 })
@@ -733,6 +792,10 @@ impl ObjectStore for S3Store {
     ) -> Result<SwapOutcome, StoreError> {
         let capture = ResponseCapture::new();
         let full_key = self.full_key(key);
+        // Disable automatic SDK retries on conditional PutObject so a
+        // post-commit transport/5xx error is never silently retried into a
+        // false 412/409 `SwapOutcome::Mismatch`.
+        let no_retry = aws_sdk_s3::Config::builder().retry_config(RetryConfig::disabled());
         let result = if self.gcs_interop {
             let expected_gen = expected_etag.trim();
             // In GCS XML API, `x-goog-if-generation-match: 0` (or any variant
@@ -753,6 +816,7 @@ impl ObjectStore for S3Store {
                 .key(&full_key)
                 .body(ByteStream::from(value))
                 .customize()
+                .config_override(no_retry)
                 .mutate_request(move |req| {
                     req.headers_mut()
                         .insert("x-goog-if-generation-match", expected_gen_owned.clone());
@@ -770,6 +834,7 @@ impl ObjectStore for S3Store {
                 .if_match(expected_etag)
                 .body(ByteStream::from(value))
                 .customize()
+                .config_override(no_retry)
                 .interceptor(ResponseCaptureInterceptor {
                     capture: capture.clone(),
                 })
@@ -946,6 +1011,13 @@ mod tests {
         good.record_generation(Some(" 1750000001000001 "));
         assert_eq!(good.require_store_now().ok(), Some(100));
         assert_eq!(good.generation().as_deref(), Some("1750000001000001"));
+
+        good.reset();
+        assert!(matches!(
+            good.require_store_now(),
+            Err(StoreError::InvalidResponse { .. })
+        ));
+        assert_eq!(good.generation(), None);
     }
 
     #[test]
