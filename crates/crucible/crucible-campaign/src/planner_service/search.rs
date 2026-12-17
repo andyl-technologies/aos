@@ -34,7 +34,7 @@ pub enum CanonicalSearchStrategy {
     BreadthFirst,
     /// Selects the deepest prospective child first.
     DepthFirst,
-    /// Selects by the seeded depth score under an exact 32-byte seed.
+    /// Selects by the seeded depth-and-path score under an exact 32-byte seed.
     Priority {
         /// Exact strategy-local seed used by the priority score.
         seed: [u8; 32],
@@ -55,18 +55,21 @@ impl CanonicalSearchStrategy {
         }
     }
 
-    fn compare_depth(self, left_depth: u64, right_depth: u64) -> Ordering {
+    fn compare_order(
+        self,
+        left: &CarriedSearchCandidate,
+        right: &CarriedSearchCandidate,
+    ) -> Ordering {
         match self {
-            Self::BreadthFirst => left_depth.cmp(&right_depth),
-            Self::DepthFirst => right_depth.cmp(&left_depth),
-            Self::Priority { seed } => {
-                priority_score(seed, left_depth).cmp(&priority_score(seed, right_depth))
-            }
+            Self::BreadthFirst => left.depth.cmp(&right.depth),
+            Self::DepthFirst => right.depth.cmp(&left.depth),
+            Self::Priority { seed } => priority_score(seed, left.depth, left.path)
+                .cmp(&priority_score(seed, right.depth, right.path)),
         }
     }
 
     fn compare(self, left: &CarriedSearchCandidate, right: &CarriedSearchCandidate) -> Ordering {
-        self.compare_depth(left.depth, right.depth)
+        self.compare_order(left, right)
             .then_with(|| left.path.cmp(&right.path))
     }
 }
@@ -512,10 +515,11 @@ impl Canonical for CarriedSearchCandidate {
     }
 }
 
-fn priority_score(seed: [u8; 32], depth: u64) -> u64 {
+fn priority_score(seed: [u8; 32], depth: u64, path: crate::BranchPathId) -> u64 {
     let hash = fold_fnv_bytes(FNV_OFFSET_BASIS, PRIORITY_SCORE_DOMAIN);
     let hash = fold_fnv_bytes(hash, &seed);
-    fold_fnv_bytes(hash, &depth.to_le_bytes())
+    let hash = fold_fnv_bytes(hash, &depth.to_le_bytes());
+    fold_fnv_bytes(hash, &path.content_id().digest())
 }
 
 fn fold_fnv_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -594,10 +598,11 @@ impl FormalGuidedSearchPlannerBasis {
 /// soft/hard abstract-state deduplication.
 ///
 /// Candidates are ordered first by the configured [`CanonicalSearchStrategy`]
-/// depth order, then by descending [`GuidedBranchRanker`] priority
-/// (`total_score_micros`, `anchor_score`), and finally by canonical
-/// [`crate::BranchPathId`]. Under [`crate::AbstractDedupMode::Hard`], pruned
-/// candidates are skipped from frontier selection.
+/// order (depth for BFS/DFS, seeded depth-and-path score for Priority), then
+/// by descending [`GuidedBranchRanker`] priority (`total_score_micros`,
+/// `anchor_score`), and finally by canonical [`crate::BranchPathId`]. Under
+/// [`crate::AbstractDedupMode::Hard`], pruned candidates are skipped from
+/// frontier selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormalGuidedSearchPlanner {
     strategy: CanonicalSearchStrategy,
@@ -860,7 +865,7 @@ impl PurePlannerEngine for FormalGuidedSearchPlanner {
                 None => true,
                 Some((cur_ranked, cur_carried)) => self
                     .strategy
-                    .compare_depth(carried.depth, cur_carried.depth)
+                    .compare_order(carried, cur_carried)
                     .then_with(|| {
                         cur_ranked
                             .total_score_micros
@@ -1048,13 +1053,71 @@ mod tests {
     }
 
     #[test]
-    fn seeded_priority_score_matches_the_frozen_fnv_contract() {
-        let seed = [0_u8; 32];
+    fn seeded_priority_score_depends_on_seed_depth_and_path() {
+        let seed_a = [0_u8; 32];
+        let left = candidate(b"sibling-left", 2);
+        let right = candidate(b"sibling-right", 2);
+        let deeper_left = candidate(b"sibling-left", 3);
 
-        assert_eq!(priority_score(seed, 1), 0xe226_78ea_f3c6_e89d);
-        assert_eq!(priority_score(seed, 2), 0x0121_3ff3_feb6_32be);
-        assert_eq!(priority_score(seed, 3), 0x201c_06fd_09a5_7cdf);
-        assert_eq!(priority_score(seed, 10), 0x094b_07ab_a73b_e1b6);
+        // Deterministic score for identical inputs.
+        assert_eq!(
+            priority_score(seed_a, left.depth, left.path),
+            priority_score(seed_a, left.depth, left.path)
+        );
+        // Same depth with distinct sibling paths must not collide on depth alone.
+        assert_ne!(
+            priority_score(seed_a, left.depth, left.path),
+            priority_score(seed_a, right.depth, right.path),
+        );
+        // Same path at different depths produces distinct scores.
+        assert_ne!(
+            priority_score(seed_a, left.depth, left.path),
+            priority_score(seed_a, deeper_left.depth, deeper_left.path),
+        );
+
+        // Different seeds must be able to reverse the ordering of same-depth siblings.
+        let mut saw_left_first = false;
+        let mut saw_right_first = false;
+        for byte in 0_u8..=255 {
+            let strategy = CanonicalSearchStrategy::Priority { seed: [byte; 32] };
+            match strategy.compare(&left, &right) {
+                Ordering::Less => saw_left_first = true,
+                Ordering::Greater => saw_right_first = true,
+                Ordering::Equal => {}
+            }
+            if saw_left_first && saw_right_first {
+                break;
+            }
+        }
+        assert!(
+            saw_left_first && saw_right_first,
+            "priority strategy must randomize same-depth sibling order by seed"
+        );
+    }
+
+    #[test]
+    fn priority_planner_randomizes_same_depth_siblings_across_seeds() {
+        let mut selected_first = false;
+        let mut selected_second = false;
+        for byte in 0_u8..=255 {
+            let selection = selected_across_pages_at_depths(
+                CanonicalSearchStrategy::Priority { seed: [byte; 32] },
+                2,
+                2,
+            );
+            if selection.selected == selection.first {
+                selected_first = true;
+            } else if selection.selected == selection.second {
+                selected_second = true;
+            }
+            if selected_first && selected_second {
+                break;
+            }
+        }
+        assert!(
+            selected_first && selected_second,
+            "paged priority planner must select different same-depth siblings across seeds"
+        );
     }
 
     #[test]
@@ -1065,17 +1128,35 @@ mod tests {
         let depth = selected_across_pages(CanonicalSearchStrategy::DepthFirst);
         assert_eq!(depth.selected, depth.second);
 
-        let priority = selected_across_pages(CanonicalSearchStrategy::Priority { seed: [0; 32] });
-        assert_eq!(priority.selected, priority.second);
+        let seed = [0; 32];
+        let priority = selected_across_pages(CanonicalSearchStrategy::Priority { seed });
+        let expected = if priority_score(seed, 1, priority.first_path)
+            <= priority_score(seed, 3, priority.second_path)
+        {
+            priority.first
+        } else {
+            priority.second
+        };
+        assert_eq!(priority.selected, expected);
     }
 
     struct SearchSelection {
         first: PlanningScanPosition,
         second: PlanningScanPosition,
+        first_path: crate::BranchPathId,
+        second_path: crate::BranchPathId,
         selected: PlanningScanPosition,
     }
 
     fn selected_across_pages(strategy: CanonicalSearchStrategy) -> SearchSelection {
+        selected_across_pages_at_depths(strategy, 1, 3)
+    }
+
+    fn selected_across_pages_at_depths(
+        strategy: CanonicalSearchStrategy,
+        first_depth: u64,
+        second_depth: u64,
+    ) -> SearchSelection {
         let basis = CanonicalSearchPlanner::basis(strategy).expect("search basis");
         let policy = search_policy();
         let view = search_view();
@@ -1100,7 +1181,7 @@ mod tests {
             branches[1].id().expect("second request id"),
         );
 
-        let first_request = search_page_request(
+        let (first_request, first_path) = search_page_request(
             basis.engine(),
             basis.artifact(),
             basis.initial_state(),
@@ -1110,7 +1191,7 @@ mod tests {
             false,
             &branches[0],
             &domain,
-            1,
+            first_depth,
         );
         let mut planner = CanonicalSearchPlanner::new(strategy);
         let first_output = planner
@@ -1127,7 +1208,7 @@ mod tests {
         let restarted_state =
             codec::decode::<PlannerState>(&codec::encode(first_output.proposal().next_state()))
                 .expect("reopen search planner state");
-        let final_request = search_page_request(
+        let (final_request, second_path) = search_page_request(
             basis.engine(),
             basis.artifact(),
             &restarted_state,
@@ -1137,7 +1218,7 @@ mod tests {
             true,
             &branches[1],
             &domain,
-            3,
+            second_depth,
         );
         let final_output = CanonicalSearchPlanner::new(strategy)
             .plan(&final_request)
@@ -1150,6 +1231,8 @@ mod tests {
         SearchSelection {
             first: first_position,
             second: second_position,
+            first_path,
+            second_path,
             selected: *selected,
         }
     }
@@ -1167,7 +1250,7 @@ mod tests {
         branch: &BranchRequest,
         domain: &ChoiceDomain,
         depth: u64,
-    ) -> PlannerRequest {
+    ) -> (PlannerRequest, crate::BranchPathId) {
         let position = PlanningScanPosition::new(
             branch.branch_point(),
             branch.id().expect("branch request id"),
@@ -1227,6 +1310,7 @@ mod tests {
         let mut child_segments = parent_segments;
         child_segments.push(crate::BranchPathSegment::new(branch.branch_point(), edge));
         let path = crate::BranchPath::new(child_segments).expect("child path");
+        let path_id = path.id().expect("child path id");
         let search = PlannerSearchCandidate::new(
             view.id().expect("view id"),
             policy.id().expect("policy id"),
@@ -1237,7 +1321,7 @@ mod tests {
             offer.ordinal(),
             edge,
             parent_path.id().expect("parent path id"),
-            path.id().expect("child path id"),
+            path_id,
             depth,
         )
         .expect("search candidate");
@@ -1281,7 +1365,7 @@ mod tests {
             )
             .expect("search envelope"),
         ];
-        PlannerRequest::new(
+        let request = PlannerRequest::new(
             crate::CampaignSnapshotId::from_content_id(ContentId::for_bytes(
                 crucible_store::content_store::ObjectKind::CampaignSnapshot,
                 3,
@@ -1296,7 +1380,8 @@ mod tests {
             view,
             CampaignPlanningBundle::new(objects).expect("search bundle"),
         )
-        .expect("search planner request")
+        .expect("search planner request");
+        (request, path_id)
     }
 
     fn search_branch_request(label: &[u8], domain: crate::ChoiceDomainId) -> BranchRequest {

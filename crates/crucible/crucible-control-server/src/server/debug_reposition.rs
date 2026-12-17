@@ -327,6 +327,15 @@ fn parse_debug_coordinate(value: &str) -> Result<crucible_engine::DebugCoordinat
             .map(crucible_engine::DebugCoordinate::event_sequence)
             .map_err(|error| format!("invalid event-log coordinate: {error}"));
     }
+    if let Some(checkpoint) = value.strip_prefix("checkpoint:") {
+        let bytes = parse_hex_bytes(checkpoint)?;
+        let digest: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| String::from("checkpoint coordinate must be 32 hex-encoded bytes"))?;
+        return Ok(crucible_engine::DebugCoordinate::checkpoint(
+            crucible_engine::ContentHash { bytes: digest },
+        ));
+    }
     Err(format!("unsupported debug coordinate `{value}`"))
 }
 
@@ -495,6 +504,18 @@ mod tests {
         assert_eq!(
             coordinate,
             crucible_engine::DebugCoordinate::event_sequence(19)
+        );
+
+        let hash = crucible_engine::ContentHash::from_bytes(b"checkpoint-wire-test");
+        let checkpoint = format!(
+            "crucible.rpc/debug-goto-request\nsession-id=7\nepoch=3\nseed={TEST_SEED}\ngeneration=9\nholder={TEST_HOLDER}\ncoordinate=checkpoint:{}\n",
+            hash.to_hex()
+        );
+        let (_, _, _, coordinate) = parse_debug_goto_request(checkpoint.as_bytes())
+            .expect("checkpoint coordinate must parse");
+        assert_eq!(
+            coordinate,
+            crucible_engine::DebugCoordinate::checkpoint(hash)
         );
     }
 

@@ -772,6 +772,42 @@ impl ProductionVmLifecycleConfig {
         self
     }
 
+    /// Returns the configured resolved-effect replay trace, when present.
+    #[must_use]
+    pub const fn fault_replay(&self) -> Option<&ResolvedEffectTrace> {
+        self.fault_replay.as_ref()
+    }
+
+    /// Returns whether bounded host scheduler preemption is configured.
+    #[must_use]
+    pub const fn has_bounded_scheduler_preemption(&self) -> bool {
+        self.bounded_scheduler_preemption.is_some()
+    }
+
+    /// Returns the configured live World-network branch choices.
+    #[must_use]
+    pub fn branch_network_choices(&self) -> &[crucible_engine::SelectionDecision] {
+        &self.branch_network_choices
+    }
+
+    /// Returns the configured promoted signal-fault campaign replay plan, if any.
+    #[must_use]
+    pub const fn signal_fault_campaign_replay(&self) -> Option<&SignalFaultCampaignReplayPlan> {
+        self.signal_fault_replay.as_ref()
+    }
+
+    /// Returns the number of configured app-random branch replay selections.
+    #[must_use]
+    pub fn app_random_branch_selection_count(&self) -> usize {
+        self.app_random_branch_selections.len()
+    }
+
+    /// Returns the total number of configured branch replay boundaries (primary plus continuations).
+    #[must_use]
+    pub fn branch_replay_count(&self) -> usize {
+        usize::from(self.branch.is_some()) + self.continuation_branches.len()
+    }
+
     /// Returns a conservative bound for driving through the configured budget.
     ///
     /// The scheduler budget is already a count of authoritative quanta. The

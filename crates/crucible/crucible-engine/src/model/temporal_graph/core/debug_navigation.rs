@@ -92,9 +92,12 @@ impl TemporalGraph {
                 configuration,
             )?
         };
-        if configuration.is_genesis() {
-            self.cache_baked_genesis(&configuration.def, genesis.clone())?;
-        } else {
+        self.cache_baked_genesis(&configuration.def, genesis.clone())?;
+        if !configuration.is_genesis() {
+            for prefix_len in 1..configuration.schedule.len() {
+                let prefix = debug_configuration_prefix(configuration, prefix_len)?;
+                self.record_configuration(prefix);
+            }
             let checkpoint = materialized_checkpoint_for_runtime(configuration, runtime.clone())?;
             self.cache_snapshot(configuration, checkpoint)?;
         }
@@ -577,8 +580,11 @@ impl TemporalGraph {
 
     /// Scans backward to the latest event-log coordinate where `condition` holds.
     ///
-    /// Named and guest-marker leaves are false by default; callers that need a
-    /// host-side leaf resolver should use
+    /// Resolves `Named` and `GuestMarker` leaves against each checked event-log
+    /// entry (matching `console:<text>`, `marker:<name>`, `assertion:<id>`,
+    /// `frame:<hex|text>`, and plain marker/assertion/trigger/diagnostic names)
+    /// while also evaluating all built-in [`Condition`] variants. Callers that
+    /// need a custom host-side leaf resolver should use
     /// [`Self::debug_reverse_continue_with_leaf_oracle`].
     ///
     /// # Errors
@@ -591,7 +597,20 @@ impl TemporalGraph {
         attach: &DebugAttachReport,
         request: &DebugReverseContinueRequest,
     ) -> Result<DebugReverseContinueReport, EngineError> {
-        self.debug_reverse_continue_with_leaf_oracle(attach, request, |_entry, _leaf| false)
+        let white_box_policies = debug_reverse_continue_white_box_policies(request);
+        self.debug_reverse_continue_inner(
+            attach,
+            request,
+            &white_box_policies,
+            |prefix, entry, leaf| {
+                debug_reverse_continue_default_leaf_matches(
+                    prefix,
+                    entry,
+                    leaf,
+                    &white_box_policies,
+                )
+            },
+        )
     }
 
     /// Scans backward with a caller-supplied host-side leaf resolver.
@@ -615,12 +634,36 @@ impl TemporalGraph {
     where
         F: for<'leaf> FnMut(&SchedulerEventLogEntry, ConditionLeaf<'leaf>) -> bool,
     {
+        let white_box_policies = debug_reverse_continue_white_box_policies(request);
+        self.debug_reverse_continue_inner(
+            attach,
+            request,
+            &white_box_policies,
+            |_prefix, entry, leaf| leaf_oracle(entry, leaf),
+        )
+    }
+
+    fn debug_reverse_continue_inner<F>(
+        &mut self,
+        attach: &DebugAttachReport,
+        request: &DebugReverseContinueRequest,
+        white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
+        mut leaf_oracle: F,
+    ) -> Result<DebugReverseContinueReport, EngineError>
+    where
+        F: for<'leaf> FnMut(
+            &[SchedulerEventLogEntry],
+            &SchedulerEventLogEntry,
+            ConditionLeaf<'leaf>,
+        ) -> bool,
+    {
         for index in (0..request.event_log.len()).rev() {
             let entry = &request.event_log[index];
             if entry.sequence() > request.current_event_sequence_limit() {
                 continue;
             }
-            let prefix_entries = request.event_log[..=index].to_vec();
+            let prefix_slice = &request.event_log[..=index];
+            let prefix_entries = prefix_slice.to_vec();
             let prefix = crate::trigger::ConditionEventLogPrefix::from_scheduler_event_log_entries(
                 prefix_entries,
             )
@@ -629,10 +672,12 @@ impl TemporalGraph {
                 reason: format!("{error:?}"),
             })?;
             let oracle = DebugReverseContinueLeafOracle {
+                prefix: prefix_slice,
                 entry,
                 leaf_oracle: &mut leaf_oracle,
             };
-            let mut pass = ConditionEvaluationPass::from_log_prefix(prefix, oracle);
+            let mut pass = ConditionEvaluationPass::from_log_prefix(prefix, oracle)
+                .with_white_box_policies(white_box_policies.clone());
             if pass.evaluate_assertion_condition(&request.condition) {
                 let target = request
                     .event_coordinates

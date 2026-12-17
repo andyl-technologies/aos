@@ -143,6 +143,69 @@ pub(super) fn cli_debug_reverse_condition_parser_accepts_documented_forms() {
             .unwrap_or_else(|error| panic!("at condition must parse: {error}")),
         crucible_engine::Predicate::at(crucible_engine::VirtualTime { ticks: 42 })
     );
+    assert_eq!(
+        parse_debug_reverse_condition("console:kernel panic")
+            .unwrap_or_else(|error| panic!("console condition must parse: {error}")),
+        crucible_engine::Predicate::named("console:kernel panic")
+    );
+    assert_eq!(
+        parse_debug_reverse_condition("marker:leader-elected")
+            .unwrap_or_else(|error| panic!("marker condition must parse: {error}")),
+        crucible_engine::Predicate::guest_marker(crucible_engine::MarkerId::from_name(
+            "leader-elected"
+        ))
+    );
+    assert_eq!(
+        parse_debug_reverse_condition("assertion:no-split-brain")
+            .unwrap_or_else(|error| panic!("assertion condition must parse: {error}")),
+        crucible_engine::Predicate::named("assertion:no-split-brain")
+    );
+    assert_eq!(
+        parse_debug_reverse_condition("frame:0xDEADBEEF")
+            .unwrap_or_else(|error| panic!("hex frame condition must parse: {error}")),
+        crucible_engine::Predicate::network_match(
+            None,
+            ::crucible_engine::FramePredicate::Contains(vec![0xde, 0xad, 0xbe, 0xef]),
+        )
+    );
+    assert_eq!(
+        parse_debug_reverse_condition("frame:hex:cafe")
+            .unwrap_or_else(|error| panic!("explicit hex frame condition must parse: {error}")),
+        crucible_engine::Predicate::network_match(
+            None,
+            ::crucible_engine::FramePredicate::Contains(vec![0xca, 0xfe]),
+        )
+    );
+    assert_eq!(
+        parse_debug_reverse_condition("frame:text:deadbeef")
+            .unwrap_or_else(|error| panic!("explicit text frame condition must parse: {error}")),
+        crucible_engine::Predicate::network_match(
+            None,
+            ::crucible_engine::FramePredicate::Contains(b"deadbeef".to_vec()),
+        )
+    );
+    assert_eq!(
+        parse_debug_reverse_condition("frame:PING")
+            .unwrap_or_else(|error| panic!("text frame condition must parse: {error}")),
+        crucible_engine::Predicate::network_match(
+            None,
+            ::crucible_engine::FramePredicate::Contains(b"PING".to_vec()),
+        )
+    );
+    assert_eq!(
+        parse_debug_reverse_condition("frame:deadbeef")
+            .unwrap_or_else(|error| panic!("unprefixed hex frame condition must parse: {error}")),
+        crucible_engine::Predicate::any_of(vec![
+            crucible_engine::Predicate::network_match(
+                None,
+                ::crucible_engine::FramePredicate::Contains(vec![0xde, 0xad, 0xbe, 0xef]),
+            ),
+            crucible_engine::Predicate::network_match(
+                None,
+                ::crucible_engine::FramePredicate::Contains(b"deadbeef".to_vec()),
+            ),
+        ])
+    );
     let predicate = crucible_engine::Predicate::quiescent();
     let encoded = predicate
         .to_compact_binary()
@@ -154,7 +217,22 @@ pub(super) fn cli_debug_reverse_condition_parser_accepts_documented_forms() {
             .unwrap_or_else(|error| panic!("compact condition must parse: {error}")),
         predicate
     );
-    assert!(parse_debug_reverse_condition("unknown").is_err());
+    for invalid in [
+        "unknown",
+        "console:",
+        "marker:",
+        "assertion:",
+        "frame:",
+        "frame:0x",
+        "frame:0x123",
+        "frame:hex:zz",
+        "frame:text:",
+    ] {
+        assert!(
+            parse_debug_reverse_condition(invalid).is_err(),
+            "invalid reverse-continue condition `{invalid}` must fail"
+        );
+    }
 }
 
 #[test]

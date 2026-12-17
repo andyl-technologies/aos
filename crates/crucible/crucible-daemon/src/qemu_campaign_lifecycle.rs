@@ -234,7 +234,8 @@ pub use campaign_run::{
     GuardedDefaultCampaignResumeProof, GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError,
     GuardedDefaultCampaignRunRequest, GuardedDefaultCampaignSavepoint,
     GuardedDefaultCampaignSupervisorError, GuardedDefaultCampaignWatchFrame,
-    run_guarded_default_campaign, validate_remote_resume_replay_closure,
+    configure_lifecycle_for_schedule_replay, run_guarded_default_campaign,
+    validate_remote_resume_replay_closure,
 };
 
 #[cfg(test)]
