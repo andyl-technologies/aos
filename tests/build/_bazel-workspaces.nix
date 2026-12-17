@@ -279,6 +279,7 @@ in {
       "crates/crucible/crucible-sqlite-heap"
       "crates/crucible/crucible-store"
       "crates/crucible/crucible-store-s3"
+      "crates/crucible/crucible-symbolize"
       "crates/crucible/crucible-test-support"
       "crates/linux/aos-linux-project-quota"
       "crates/modules/aos-module-format"

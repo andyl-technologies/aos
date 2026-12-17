@@ -65,6 +65,7 @@ members = [
     "crucible/crucible-sqlite-heap",
     "crucible/crucible-store",
     "crucible/crucible-store-s3",
+    "crucible/crucible-symbolize",
     "crucible/crucible-test-support",
 
     "hub/aos-hub-api",
@@ -304,6 +305,13 @@ bzip2-rs = "0.1"
 tempfile = "3"
 libc = "0.2"
 
+# Host-side ELF/DWARF symbolization and offline unwinding (pure-Rust, MIT OR Apache-2.0)
+object = { version = "0.36", default-features = false, features = ["read", "elf", "std"] }
+gimli = { version = "0.31", default-features = false, features = ["read", "std"] }
+addr2line = { version = "0.24", default-features = false, features = ["std", "rustc-demangle", "cpp_demangle"] }
+rustc-demangle = "0.1"
+cpp_demangle = "0.4"
+
 # ConnectRPC
 connectrpc = { version = "0.9.1", features = ["server", "client", "client-tls", "axum"] }
 buffa = "0.9.2"
@@ -333,6 +341,7 @@ aos-linux-fsverity = { path = "linux/aos-linux-fsverity" }
 aos-linux-project-quota = { path = "linux/aos-linux-project-quota" }
 aos-linux-seccomp = { path = "linux/aos-linux-seccomp" }
 crucible-store-s3 = { path = "crucible/crucible-store-s3" }
+crucible-symbolize = { path = "crucible/crucible-symbolize" }
 crucible-campaign = { path = "crucible/crucible-campaign" }
 aos-archive = { path = "core/aos-archive" }
 aos-core = { path = "core/aos-core" }
