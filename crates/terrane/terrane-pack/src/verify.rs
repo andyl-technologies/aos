@@ -300,10 +300,14 @@ impl ZstdCodec for HardenedZstdCodec {
         use zstd::stream::raw::{Decoder, InBuffer, Operation, OutBuffer};
         use zstd::zstd_safe::DParameter;
 
+        // Cap speculative upfront allocation from untrusted Frame_Content_Size
+        // headers so a tiny truncated frame declaring 16 MiB cannot trigger a
+        // 16 MiB allocation before any bytes are actually decompressed.
+        const MAX_SPECULATIVE_DECOMPRESS_CAP: usize = 64 * 1024;
         let fcs = Self::inspect_frame_header(input, max_size)?;
         let initial_cap = fcs
             .and_then(|s| usize::try_from(s).ok())
-            .map_or(0, |s| s.min(max_size));
+            .map_or(0, |s| s.min(max_size).min(MAX_SPECULATIVE_DECOMPRESS_CAP));
 
         ZSTD_DECODER.with(|dec_cell| {
             ZSTD_SCRATCH.with(|scratch_cell| {
@@ -861,6 +865,31 @@ mod tests {
         assert_eq!(
             tight.verify_pack_with_index(pack_id, &pack_bytes, b"", &codec),
             Err(PackRefusal::WrongBody)
+        );
+    }
+
+    #[test]
+    fn hardened_zstd_rejects_truncated_large_fcs_frame_without_overallocating() {
+        let codec = HardenedZstdCodec::default();
+        // 10-byte truncated frame declaring WindowLog = 23 (8 MiB) and 4-byte
+        // Frame_Content_Size = 16 MiB, with no compressed block data.
+        let mut truncated = vec![
+            0x28,
+            0xB5,
+            0x2F,
+            0xFD,    // RFC 8878 magic
+            0x80,    // FHD: fcs_flag = 2 (4-byte FCS), single_segment = 0, did = 0
+            13 << 3, // Window_Descriptor: windowLog = 23 (8 MiB)
+        ];
+        truncated.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+
+        let result = codec.decompress_bounded(&truncated, 32 * 1024 * 1024);
+        assert!(
+            matches!(
+                result,
+                Err(ZstdError::TruncatedFrame | ZstdError::Codec { .. })
+            ),
+            "truncated frame with huge FCS must fail cleanly: {result:?}"
         );
     }
 }

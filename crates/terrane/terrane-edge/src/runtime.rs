@@ -14,14 +14,16 @@ use terrane_authz::{
     verify_ed25519_strict,
 };
 use terrane_catalog::{
-    DEFAULT_MAX_CLOCK_SKEW_SECS, Endorsement, FreshnessMode, Hotcache, ListedWalObject, Manifest,
-    QuorumPolicy, RecallEntry, RecallSet, Record, Selector, Snapshot, Tier, Timestamp,
+    DEFAULT_MAX_CLOCK_SKEW_SECS, Endorsement, EntryKind, FreshnessMode, Hotcache, ListedWalObject,
+    Manifest, QuorumPolicy, RecallEntry, RecallSet, Record, Selector, Snapshot, Tier, Timestamp,
     composite_key, decode_shard, lookup_records, resolve_latest_manifest_keyed,
 };
-use terrane_core::base::Digest;
+use terrane_cbor::decode as cbor_decode;
+use terrane_core::base::{ContentRef, Digest};
 use terrane_core::ident::hex_encode;
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, StoreKey};
+use terrane_format::node::content_from_cbor;
 use terrane_format::records::StoreRecord;
 use terrane_format::wal_keys::WalKey;
 use terrane_pack::decode_index;
@@ -568,7 +570,12 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             return render_response(&GatewayResponse::absent(), cache_control);
         }
 
-        if selector_malformed {
+        if selector_malformed
+            && matches!(
+                route,
+                Route::CatalogGet { .. } | Route::CatalogScan { .. } | Route::CatalogManifest(_)
+            )
+        {
             return render_response(
                 &GatewayResponse {
                     outcome: Outcome::Invalid,
@@ -1168,6 +1175,10 @@ impl GatewayReader for EdgeWireReader<'_> {
         Vec::new()
     }
 
+    fn closure_of(&self, record: &Record) -> Option<Digest> {
+        edge_record_closure_of(record)
+    }
+
     fn sign_url(&self, key: &StoreKey, _expires: u64) -> Vec<u8> {
         let rendered_key = match key.render() {
             Ok(rendered) => rendered,
@@ -1238,6 +1249,59 @@ impl GatewayReader for EdgeWireReader<'_> {
 
     fn max_freshness_clock_skew_secs(&self) -> u64 {
         DEFAULT_MAX_CLOCK_SKEW_SECS
+    }
+}
+
+const fn content_ref_digest(cref: &ContentRef) -> Digest {
+    match cref {
+        ContentRef::Inline(d) | ContentRef::Chunked(d) => *d,
+    }
+}
+
+/// Extracts the primary `TRNPACK` root object digest referenced by `record`,
+/// matching `terrane_surfaces::catalog_variant_objects` while remaining
+/// WebAssembly-clean without native codec dependencies.
+fn edge_record_closure_of(record: &Record) -> Option<Digest> {
+    if record.val.kind != EntryKind::Live {
+        return None;
+    }
+    match record.rkey.ns.as_slice() {
+        b"access" => None,
+        b"refs" | b"jobs" => Some(record.val.content_id),
+        b"nix" => {
+            let val = cbor_decode(&record.val.metadata).ok()?;
+            let items = val.as_array()?;
+            if items.len() != 3 || items[2].as_bytes()?.len() != 32 {
+                return None;
+            }
+            let payload_ref = content_from_cbor(&items[0]).ok()?;
+            let _nar_ref = content_from_cbor(&items[1]).ok()?;
+            Some(content_ref_digest(&payload_ref))
+        }
+        b"reapi-cas" | b"reapi-ac" | b"actions" => {
+            let val = cbor_decode(&record.val.metadata).ok()?;
+            let items = val.as_array()?;
+            if items.len() != 1 {
+                return None;
+            }
+            let cref = content_from_cbor(&items[0]).ok()?;
+            Some(content_ref_digest(&cref))
+        }
+        b"oci" => {
+            let val = cbor_decode(&record.val.metadata).ok()?;
+            let items = val.as_array()?;
+            if record.rkey.key.starts_with(b"b/") && items.len() == 2 {
+                let _size = items[0].as_uint()?;
+                let cref = content_from_cbor(&items[1]).ok()?;
+                Some(content_ref_digest(&cref))
+            } else if record.rkey.key.starts_with(b"m/") && items.len() == 5 {
+                let cref = content_from_cbor(&items[4]).ok()?;
+                Some(content_ref_digest(&cref))
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 

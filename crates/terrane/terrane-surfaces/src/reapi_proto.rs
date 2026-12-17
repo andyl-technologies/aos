@@ -160,6 +160,72 @@ pub struct SemVer {
     pub prerelease: String,
 }
 
+/// `google.protobuf.Timestamp`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ProtoTimestamp {
+    /// Seconds of UTC time since Unix epoch.
+    #[prost(int64, tag = "1")]
+    pub seconds: i64,
+    /// Non-negative fractions of a second at nanosecond resolution.
+    #[prost(int32, tag = "2")]
+    pub nanos: i32,
+}
+
+/// `google.protobuf.Duration`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ProtoDuration {
+    /// Signed seconds of the span of time.
+    #[prost(int64, tag = "1")]
+    pub seconds: i64,
+    /// Signed fractions of a second at nanosecond resolution.
+    #[prost(int32, tag = "2")]
+    pub nanos: i32,
+}
+
+/// `google.protobuf.UInt32Value`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ProtoUInt32Value {
+    /// Wrapped unsigned 32-bit integer value.
+    #[prost(uint32, tag = "1")]
+    pub value: u32,
+}
+
+/// `google.protobuf.Any`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ProtoAny {
+    /// URL/resource name uniquely identifying the type of the serialized message.
+    #[prost(string, tag = "1")]
+    pub type_url: String,
+    /// Valid serialized protocol buffer bytes of the specified type.
+    #[prost(bytes = "vec", tag = "2")]
+    pub value: Vec<u8>,
+}
+
+/// `build.bazel.remote.execution.v2.NodeProperty`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct NodeProperty {
+    /// Property name.
+    #[prost(string, tag = "1")]
+    pub name: String,
+    /// Property value.
+    #[prost(string, tag = "2")]
+    pub value: String,
+}
+
+/// `build.bazel.remote.execution.v2.NodeProperties`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct NodeProperties {
+    /// Additional key-value properties attached to a node.
+    #[prost(message, repeated, tag = "1")]
+    pub properties: Vec<NodeProperty>,
+    /// File modification timestamp.
+    #[prost(message, optional, tag = "2")]
+    pub mtime: Option<ProtoTimestamp>,
+    /// Unix file mode bits.
+    #[prost(message, optional, tag = "3")]
+    pub unix_mode: Option<ProtoUInt32Value>,
+}
+
 /// `build.bazel.remote.execution.v2.OutputFile`.
 #[derive(Clone, PartialEq, Eq, Message)]
 pub struct OutputFile {
@@ -175,6 +241,64 @@ pub struct OutputFile {
     /// Optional inlined file bytes.
     #[prost(bytes = "vec", tag = "5")]
     pub contents: Vec<u8>,
+    /// Optional extended node properties.
+    #[prost(message, optional, tag = "7")]
+    pub node_properties: Option<NodeProperties>,
+}
+
+/// `build.bazel.remote.execution.v2.OutputSymlink`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct OutputSymlink {
+    /// Output symlink path relative to the action working directory.
+    #[prost(string, tag = "1")]
+    pub path: String,
+    /// Symlink target path.
+    #[prost(string, tag = "2")]
+    pub target: String,
+    /// Optional extended node properties.
+    #[prost(message, optional, tag = "4")]
+    pub node_properties: Option<NodeProperties>,
+}
+
+/// `build.bazel.remote.execution.v2.ExecutedActionMetadata`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ExecutedActionMetadata {
+    /// Name of the worker that executed the action.
+    #[prost(string, tag = "1")]
+    pub worker: String,
+    /// When the action was added to the execution queue.
+    #[prost(message, optional, tag = "2")]
+    pub queued_timestamp: Option<ProtoTimestamp>,
+    /// When the worker received the action.
+    #[prost(message, optional, tag = "3")]
+    pub worker_start_timestamp: Option<ProtoTimestamp>,
+    /// When the worker completed the action.
+    #[prost(message, optional, tag = "4")]
+    pub worker_completed_timestamp: Option<ProtoTimestamp>,
+    /// When the worker began fetching action inputs.
+    #[prost(message, optional, tag = "5")]
+    pub input_fetch_start_timestamp: Option<ProtoTimestamp>,
+    /// When the worker finished fetching action inputs.
+    #[prost(message, optional, tag = "6")]
+    pub input_fetch_completed_timestamp: Option<ProtoTimestamp>,
+    /// When the worker began executing the action command.
+    #[prost(message, optional, tag = "7")]
+    pub execution_start_timestamp: Option<ProtoTimestamp>,
+    /// When the worker finished executing the action command.
+    #[prost(message, optional, tag = "8")]
+    pub execution_completed_timestamp: Option<ProtoTimestamp>,
+    /// When the worker began uploading action outputs.
+    #[prost(message, optional, tag = "9")]
+    pub output_upload_start_timestamp: Option<ProtoTimestamp>,
+    /// When the worker finished uploading action outputs.
+    #[prost(message, optional, tag = "10")]
+    pub output_upload_completed_timestamp: Option<ProtoTimestamp>,
+    /// Optional implementation-specific auxiliary metadata payloads.
+    #[prost(message, repeated, tag = "11")]
+    pub auxiliary_metadata: Vec<ProtoAny>,
+    /// Optional virtual execution duration reported by the worker.
+    #[prost(message, optional, tag = "12")]
+    pub virtual_execution_duration: Option<ProtoDuration>,
 }
 
 /// `build.bazel.remote.execution.v2.OutputDirectory`.
@@ -218,6 +342,18 @@ pub struct ActionResult {
     /// Optional CAS digest of standard error.
     #[prost(message, optional, tag = "8")]
     pub stderr_digest: Option<ProtoDigest>,
+    /// Optional execution timing and worker metadata.
+    #[prost(message, optional, tag = "9")]
+    pub execution_metadata: Option<ExecutedActionMetadata>,
+    /// Deprecated file symlinks (REAPI v2.0 compatibility, tag 10).
+    #[prost(message, repeated, tag = "10")]
+    pub output_file_symlinks: Vec<OutputSymlink>,
+    /// Deprecated directory symlinks (REAPI v2.0 compatibility, tag 11).
+    #[prost(message, repeated, tag = "11")]
+    pub output_directory_symlinks: Vec<OutputSymlink>,
+    /// Output symlinks (REAPI v2.1+, tag 12).
+    #[prost(message, repeated, tag = "12")]
+    pub output_symlinks: Vec<OutputSymlink>,
 }
 
 /// `build.bazel.remote.execution.v2.FileNode`.
@@ -232,6 +368,9 @@ pub struct FileNode {
     /// Whether the file is executable.
     #[prost(bool, tag = "4")]
     pub is_executable: bool,
+    /// Optional extended node properties.
+    #[prost(message, optional, tag = "6")]
+    pub node_properties: Option<NodeProperties>,
 }
 
 /// `build.bazel.remote.execution.v2.DirectoryNode`.
@@ -254,6 +393,9 @@ pub struct SymlinkNode {
     /// Symlink target path.
     #[prost(string, tag = "2")]
     pub target: String,
+    /// Optional extended node properties.
+    #[prost(message, optional, tag = "4")]
+    pub node_properties: Option<NodeProperties>,
 }
 
 /// `build.bazel.remote.execution.v2.Directory`.
@@ -268,6 +410,9 @@ pub struct Directory {
     /// Symlinks directly contained in this directory.
     #[prost(message, repeated, tag = "3")]
     pub symlinks: Vec<SymlinkNode>,
+    /// Optional extended node properties.
+    #[prost(message, optional, tag = "5")]
+    pub node_properties: Option<NodeProperties>,
 }
 
 /// `build.bazel.remote.execution.v2.Tree`.

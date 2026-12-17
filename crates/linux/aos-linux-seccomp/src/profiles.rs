@@ -45,7 +45,7 @@ const CLONE_NEWPID: u32 = 0x2000_0000;
 const CLONE_NEWNET: u32 = 0x4000_0000;
 
 // Reject every namespace-creation flag and `CLONE_UNTRACED` on `clone(2)`.
-const NET_PROXY_CLONE_FORBIDDEN_FLAGS: u32 = CLONE_NEWNS
+const CLONE_FORBIDDEN_FLAGS: u32 = CLONE_NEWNS
     | CLONE_NEWUTS
     | CLONE_NEWIPC
     | CLONE_NEWUSER
@@ -93,9 +93,11 @@ pub fn terrane_quota_escape_denylist() -> SeccompDenylist {
 ///
 /// Permits local filesystem operations, already-bound Unix-socket server IPC
 /// (`accept`/`accept4`, `sendmsg`/`recvmsg` without `socket`, `bind`, `listen`,
-/// or outbound `connect`), memory/threading/signal runtime calls, and only the
-/// fs-verity and socket non-blocking `ioctl` commands (`FS_IOC_ENABLE_VERITY`,
-/// `FS_IOC_MEASURE_VERITY`, `FS_IOC_GETFLAGS`, `FIONBIO`, `FIOCLEX`).
+/// or outbound `connect`), hardened thread-only `clone` (`clone3 -> ENOSYS`),
+/// `prctl` restricted to `PR_SET_NAME`/`PR_GET_NAME`, memory/signal runtime
+/// calls, and only the fs-verity and socket non-blocking `ioctl` commands
+/// (`FS_IOC_ENABLE_VERITY`, `FS_IOC_MEASURE_VERITY`, `FS_IOC_GETFLAGS`,
+/// `FIONBIO`, `FIOCLEX`).
 ///
 /// `terrane-seal` binds and listens on its Unix-domain socket before installing
 /// this filter, so excluding `socket`, `bind`, and `listen` prevents a
@@ -103,7 +105,7 @@ pub fn terrane_quota_escape_denylist() -> SeccompDenylist {
 /// datagrams via `sendmsg` to arbitrary destinations.
 #[must_use]
 pub fn terrane_seal_profile() -> SeccompAllowlist {
-    let allowlist = base_runtime_allowlist()
+    let allowlist = hardened_runtime_allowlist()
         .allow_syscalls([
             // Already-bound Unix-socket server IPC (`terrane-seal` binds and
             // listens before installing seccomp, so `socket`, `bind`, `listen`,
@@ -134,19 +136,30 @@ pub fn terrane_seal_profile() -> SeccompAllowlist {
 
 /// Builds the default-deny (`EPERM`) seccomp allowlist for `terrane-cached`.
 ///
-/// Permits local cache filesystem operations, Unix-socket and network client
-/// IPC (`connect`, `sendto`, `recvfrom`), memory/threading/signal runtime
-/// calls, and read-only verity plus socket non-blocking `ioctl` commands
-/// (`FS_IOC_MEASURE_VERITY`, `FS_IOC_GETFLAGS`, `FIONBIO`, `FIOCLEX`).
+/// Installed **after** `terrane-cached` has bound and listened on its Unix
+/// reader socket, so `bind` and `listen` are excluded from the runtime
+/// allowlist. Restricts `socket(2)` domains to `AF_UNIX`, `AF_INET`, and
+/// `AF_INET6`, enforces thread-only `clone` (`clone3 -> ENOSYS`), restricts
+/// `prctl` to `PR_SET_NAME`/`PR_GET_NAME`, and permits read-only verity plus
+/// socket non-blocking `ioctl` commands (`FS_IOC_MEASURE_VERITY`,
+/// `FS_IOC_GETFLAGS`, `FIONBIO`, `FIOCLEX`).
 #[must_use]
 pub fn terrane_cached_profile() -> SeccompAllowlist {
-    let allowlist = base_runtime_allowlist()
-        .allow_syscalls([
-            // Unix-socket IPC, glibc DNS resolution (`sendmmsg`/`recvmmsg`),
-            // and outbound HTTP/TLS chunk fetch.
+    let allowlist = hardened_runtime_allowlist()
+        .allow_syscall_arg_values(
             libc::SYS_socket as u32,
-            libc::SYS_bind as u32,
-            libc::SYS_listen as u32,
+            SyscallArg::Arg0,
+            [
+                libc::AF_UNIX as u32,
+                libc::AF_INET as u32,
+                libc::AF_INET6 as u32,
+            ],
+        )
+        .allow_syscalls([
+            // Already-bound Unix-socket server accept, glibc DNS resolution
+            // (`sendmmsg`/`recvmmsg`), and outbound HTTP/TLS chunk fetch.
+            // `bind` and `listen` are excluded because `terrane-cached` binds
+            // its listener before installing seccomp.
             libc::SYS_accept4 as u32,
             libc::SYS_connect as u32,
             libc::SYS_sendto as u32,
@@ -178,19 +191,29 @@ pub fn terrane_cached_profile() -> SeccompAllowlist {
 /// Builds the default-deny (`EPERM`) seccomp allowlist for `terrane-compact`.
 ///
 /// Permits local filesystem store access, outbound network client calls
-/// (S3/R2/GCS object-store clients and glibc DNS resolution), and Tokio
-/// runtime syscalls while intentionally denying server socket syscalls
+/// (`socket` restricted to `AF_UNIX`/`AF_INET`/`AF_INET6` for S3/R2/GCS
+/// object-store clients and glibc DNS resolution), hardened thread-only `clone`
+/// (`clone3 -> ENOSYS`), `prctl` restricted to `PR_SET_NAME`/`PR_GET_NAME`, and
+/// Tokio runtime syscalls while intentionally denying server socket syscalls
 /// (`bind`, `listen`, `accept`, `accept4`), process/namespace primitives
 /// (`execve`, `fork`, `vfork`, `unshare`, `setns`), project-quota escapes,
 /// and all `FS_IOC_*_VERITY` ioctls (allowing only `FIONBIO` and `FIOCLEX`).
 #[must_use]
 pub fn terrane_compact_profile() -> SeccompAllowlist {
-    base_runtime_allowlist()
+    hardened_runtime_allowlist()
+        .allow_syscall_arg_values(
+            libc::SYS_socket as u32,
+            SyscallArg::Arg0,
+            [
+                libc::AF_UNIX as u32,
+                libc::AF_INET as u32,
+                libc::AF_INET6 as u32,
+            ],
+        )
         .allow_syscalls([
             // Outbound client sockets only: `terrane-compact` never binds or
             // accepts inbound connections (`bind`, `listen`, `accept`, and
             // `accept4` remain excluded).
-            libc::SYS_socket as u32,
             libc::SYS_connect as u32,
             libc::SYS_sendto as u32,
             libc::SYS_recvfrom as u32,
@@ -215,7 +238,7 @@ pub fn terrane_compact_profile() -> SeccompAllowlist {
 /// and `admin.sock` listeners and loaded host CA certificates, so `bind` and
 /// `listen` are omitted from the runtime allowlist.
 ///
-/// Hardening beyond the base runtime profile:
+/// Hardening beyond the core runtime profile:
 /// - `SYS_clone3` returns `ENOSYS` so glibc `pthread_create` falls back to
 ///   `SYS_clone` without allowing uninspectable pointer-argument `clone3`
 ///   process/namespace creation.
@@ -233,17 +256,7 @@ pub fn terrane_compact_profile() -> SeccompAllowlist {
 /// `SCM_RIGHTS` FD handoff), and DNS `sendmmsg`/`recvmmsg`.
 #[must_use]
 pub fn net_proxy_profile() -> SeccompAllowlist {
-    core_runtime_allowlist()
-        // Return ENOSYS for `clone3` so glibc `pthread_create` falls back to
-        // `SYS_clone`, whose scalar `flags` argument (`args[0]`) is inspectable
-        // by classic BPF.
-        .deny_syscall_with_errno(SYS_CLONE3, libc::ENOSYS as u16)
-        .allow_syscall_arg_mask(
-            libc::SYS_clone as u32,
-            SyscallArg::Arg0,
-            CLONE_THREAD,
-            NET_PROXY_CLONE_FORBIDDEN_FLAGS,
-        )
+    hardened_runtime_allowlist()
         .allow_syscall_arg_values(
             libc::SYS_socket as u32,
             SyscallArg::Arg0,
@@ -252,11 +265,6 @@ pub fn net_proxy_profile() -> SeccompAllowlist {
                 libc::AF_INET as u32,
                 libc::AF_INET6 as u32,
             ],
-        )
-        .allow_syscall_arg_values(
-            libc::SYS_prctl as u32,
-            SyscallArg::Arg0,
-            [libc::PR_SET_NAME as u32, libc::PR_GET_NAME as u32],
         )
         .allow_syscalls([
             libc::SYS_accept4 as u32,
@@ -277,14 +285,25 @@ pub fn net_proxy_profile() -> SeccompAllowlist {
         .allow_ioctl_commands([libc::FIONBIO as u32, libc::FIOCLEX as u32])
 }
 
-/// Shared runtime allowlist for profiles that permit unconditional `clone`,
-/// `clone3`, and `prctl` (`terrane-seal` and `terrane-cached`).
-fn base_runtime_allowlist() -> SeccompAllowlist {
-    core_runtime_allowlist().allow_syscalls([
-        libc::SYS_clone as u32,
-        SYS_CLONE3,
-        libc::SYS_prctl as u32,
-    ])
+/// Shared hardened runtime allowlist with thread-only `clone`, `clone3 -> ENOSYS`,
+/// and `prctl` restricted to thread naming (`PR_SET_NAME`/`PR_GET_NAME`).
+fn hardened_runtime_allowlist() -> SeccompAllowlist {
+    core_runtime_allowlist()
+        // Return ENOSYS for `clone3` so glibc `pthread_create` falls back to
+        // `SYS_clone`, whose scalar `flags` argument (`args[0]`) is inspectable
+        // by classic BPF.
+        .deny_syscall_with_errno(SYS_CLONE3, libc::ENOSYS as u16)
+        .allow_syscall_arg_mask(
+            libc::SYS_clone as u32,
+            SyscallArg::Arg0,
+            CLONE_THREAD,
+            CLONE_FORBIDDEN_FLAGS,
+        )
+        .allow_syscall_arg_values(
+            libc::SYS_prctl as u32,
+            SyscallArg::Arg0,
+            [libc::PR_SET_NAME as u32, libc::PR_GET_NAME as u32],
+        )
 }
 
 /// Core runtime allowlist excluding `clone`, `clone3`, `socket`, and `prctl` so
@@ -554,6 +573,19 @@ mod tests {
             .unwrap_or_else(|err| panic!("compile cached profile: {err}"));
         assert!(cached.len() <= BPF_MAXINSNS);
         assert_all_quota_escapes_denied(&cached);
+        for denied_nr in [
+            libc::SYS_bind as u32,
+            libc::SYS_listen as u32,
+            libc::SYS_unshare as u32,
+            libc::SYS_setns as u32,
+            libc::SYS_execve as u32,
+        ] {
+            assert_eq!(
+                evaluate_bpf(&cached, arch, denied_nr, [0; 6]),
+                eperm,
+                "cached profile must deny syscall {denied_nr}"
+            );
+        }
         for required_nr in [
             libc::SYS_connect as u32,
             libc::SYS_prlimit64 as u32,
@@ -568,6 +600,33 @@ mod tests {
                 SECCOMP_RET_ALLOW,
                 "cached profile must allow syscall {required_nr}"
             );
+        }
+        for allowed_domain in [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6] {
+            assert_eq!(
+                evaluate_bpf(
+                    &cached,
+                    arch,
+                    libc::SYS_socket as u32,
+                    [allowed_domain as u64, 0, 0, 0, 0, 0],
+                ),
+                SECCOMP_RET_ALLOW,
+                "cached profile must allow socket domain {allowed_domain}"
+            );
+        }
+        for denied_domain in [0u64, libc::AF_NETLINK as u64, libc::AF_PACKET as u64] {
+            assert_eq!(
+                evaluate_bpf(
+                    &cached,
+                    arch,
+                    libc::SYS_socket as u32,
+                    [denied_domain, 0, 0, 0, 0, 0],
+                ),
+                eperm,
+                "cached profile must deny socket domain {denied_domain}"
+            );
+        }
+        for (name, program) in [("seal", &seal), ("cached", &cached)] {
+            assert_hardened_clone_and_prctl(name, program);
         }
         assert_eq!(
             evaluate_bpf(
@@ -860,7 +919,6 @@ mod tests {
         }
 
         for allowed_nr in [
-            libc::SYS_socket as u32,
             libc::SYS_connect as u32,
             libc::SYS_sendto as u32,
             libc::SYS_recvfrom as u32,
@@ -881,6 +939,31 @@ mod tests {
                 "compact profile must allow client syscall {allowed_nr}"
             );
         }
+        for allowed_domain in [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6] {
+            assert_eq!(
+                evaluate_bpf(
+                    &compact,
+                    arch,
+                    libc::SYS_socket as u32,
+                    [allowed_domain as u64, 0, 0, 0, 0, 0],
+                ),
+                SECCOMP_RET_ALLOW,
+                "compact profile must allow socket domain {allowed_domain}"
+            );
+        }
+        for denied_domain in [0u64, libc::AF_NETLINK as u64, libc::AF_PACKET as u64] {
+            assert_eq!(
+                evaluate_bpf(
+                    &compact,
+                    arch,
+                    libc::SYS_socket as u32,
+                    [denied_domain, 0, 0, 0, 0, 0],
+                ),
+                eperm,
+                "compact profile must deny socket domain {denied_domain}"
+            );
+        }
+        assert_hardened_clone_and_prctl("compact", &compact);
 
         for denied_cmd in [FS_IOC_ENABLE_VERITY, FS_IOC_MEASURE_VERITY, FS_IOC_GETFLAGS] {
             assert_eq!(
@@ -980,8 +1063,93 @@ mod tests {
         run_in_forked_child(&program, verify_live_compact_allowlist);
     }
 
+    fn assert_hardened_clone_and_prctl(name: &str, program: &SeccompProgram) {
+        let arch = current_audit_arch();
+        let eperm = seccomp_ret_errno(libc::EPERM as u16);
+        let enosys = seccomp_ret_errno(libc::ENOSYS as u16);
+
+        assert_eq!(
+            evaluate_bpf(program, arch, SYS_CLONE3, [0; 6]),
+            enosys,
+            "{name} profile must return ENOSYS for SYS_clone3"
+        );
+        let pthread_clone_flags = (libc::CLONE_VM
+            | libc::CLONE_FS
+            | libc::CLONE_FILES
+            | libc::CLONE_SYSVSEM
+            | libc::CLONE_SIGHAND
+            | libc::CLONE_THREAD
+            | libc::CLONE_SETTLS
+            | libc::CLONE_PARENT_SETTID
+            | libc::CLONE_CHILD_CLEARTID) as u32;
+        assert_eq!(
+            evaluate_bpf(
+                program,
+                arch,
+                libc::SYS_clone as u32,
+                [u64::from(pthread_clone_flags), 0, 0, 0, 0, 0],
+            ),
+            SECCOMP_RET_ALLOW,
+            "{name} profile must allow thread-only clone"
+        );
+        assert_eq!(
+            evaluate_bpf(
+                program,
+                arch,
+                libc::SYS_clone as u32,
+                [libc::SIGCHLD as u64, 0, 0, 0, 0, 0],
+            ),
+            eperm,
+            "{name} profile must deny fork-equivalent clone"
+        );
+        assert_eq!(
+            evaluate_bpf(
+                program,
+                arch,
+                libc::SYS_clone as u32,
+                [
+                    u64::from(pthread_clone_flags | CLONE_NEWUSER),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0
+                ],
+            ),
+            eperm,
+            "{name} profile must deny CLONE_NEWUSER even with CLONE_THREAD"
+        );
+        for opt in [libc::PR_SET_NAME, libc::PR_GET_NAME] {
+            assert_eq!(
+                evaluate_bpf(
+                    program,
+                    arch,
+                    libc::SYS_prctl as u32,
+                    [opt as u64, 0, 0, 0, 0, 0]
+                ),
+                SECCOMP_RET_ALLOW,
+                "{name} profile must allow prctl({opt})"
+            );
+        }
+        assert_eq!(
+            evaluate_bpf(
+                program,
+                arch,
+                libc::SYS_prctl as u32,
+                [libc::PR_SET_DUMPABLE as u64, 1, 0, 0, 0, 0],
+            ),
+            eperm,
+            "{name} profile must deny non-naming prctl options"
+        );
+    }
+
     #[test]
     fn live_kernel_tsync_confines_existing_threads_and_allows_pthread_create() {
+        let seal = terrane_seal_profile()
+            .compile()
+            .unwrap_or_else(|err| panic!("compile terrane seal allowlist: {err}"));
+        run_in_forked_child(&seal, verify_live_multithreaded_tsync);
+
         let program = terrane_cached_profile()
             .compile()
             .unwrap_or_else(|err| panic!("compile terrane cached allowlist: {err}"));

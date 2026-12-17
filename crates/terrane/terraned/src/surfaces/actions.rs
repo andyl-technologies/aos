@@ -1,7 +1,7 @@
 //! GitHub Actions Cache v1/v2 surface adapter (Twirp JSON/Protobuf, Azure
 //! BlockBlob XML uploads, and legacy v1 lookup) for `terraned`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Response, StatusCode, header};
@@ -10,11 +10,13 @@ use serde::Deserialize;
 use serde_json::json;
 use terrane_authz::Verb;
 use terrane_catalog::GENESIS_HASH;
+use terrane_core::base::Digest;
+use terrane_core::ident::hex_encode;
 use terrane_surfaces::actions;
 
 use super::auth::{
-    SurfaceAuthContext, auth_error_http, check_auth, parse_query_params, set_header,
-    status_response,
+    AuthCheckError, SurfaceAuthContext, auth_error_http_for_policy, check_auth, parse_query_params,
+    set_header, status_response,
 };
 use super::{
     ActionsDownloadEntry, ActionsUploadSession, MAX_UPLOAD_SESSIONS_PER_SURFACE, SurfaceId,
@@ -37,7 +39,7 @@ impl SurfaceRegistry {
         body: &[u8],
         auth: &mut SurfaceAuthContext<'_>,
         writer_out: &mut Option<SurfaceWriter>,
-        restored_upload_out: &mut Option<(u64, ActionsUploadSession)>,
+        restored_upload_out: &mut Option<(String, ActionsUploadSession)>,
     ) -> Response<Body> {
         self.prune_expired(auth.now);
 
@@ -61,7 +63,7 @@ impl SurfaceRegistry {
             auth,
             writer_out,
         ) {
-            return auth_error_http(err);
+            return auth_error_http_for_policy(err, &self.actions_policy);
         }
 
         if !matches!(
@@ -76,16 +78,24 @@ impl SurfaceRegistry {
             return status_response(StatusCode::NOT_FOUND, "application/json", Vec::new());
         }
 
+        let writer_token_id = writer_out.as_ref().map_or(GENESIS_HASH, |w| w.token_id);
+
         if raw_path == "/_apis/artifactcache/cache" {
-            return self.handle_actions_legacy_lookup(method, raw_query, auth.now);
+            return self.handle_actions_legacy_lookup(method, raw_query, auth.now, auth.nonce);
         }
 
-        if let Some(id_str) = raw_path.strip_prefix("/_terrane/actions-download/") {
-            return self.handle_actions_download(method, id_str);
+        if let Some(token_str) = raw_path.strip_prefix("/_terrane/actions-download/") {
+            return self.handle_actions_download(method, token_str);
         }
 
-        if let Some(id_str) = raw_path.strip_prefix("/_terrane/actions-upload/") {
-            return self.handle_actions_block_upload(method, id_str, raw_query, body);
+        if let Some(token_str) = raw_path.strip_prefix("/_terrane/actions-upload/") {
+            return self.handle_actions_block_upload(
+                method,
+                token_str,
+                raw_query,
+                body,
+                writer_token_id,
+            );
         }
 
         if *method != Method::POST {
@@ -102,10 +112,9 @@ impl SurfaceRegistry {
 
         match raw_path {
             "/twirp/github.actions.results.api.v1.CacheService/CreateCacheEntry" => {
-                self.handle_twirp_create(is_proto, body, auth.now)
+                self.handle_twirp_create(is_proto, body, auth.now, auth.nonce, writer_token_id)
             }
             "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload" => {
-                let writer_token_id = writer_out.as_ref().map_or(GENESIS_HASH, |w| w.token_id);
                 let origin_claims: Vec<(Vec<u8>, Vec<u8>)> = writer_out
                     .as_ref()
                     .map_or_else(Vec::new, |w| w.origin_claims.clone());
@@ -119,7 +128,7 @@ impl SurfaceRegistry {
                 )
             }
             "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL" => {
-                self.handle_twirp_get_download_url(is_proto, body, auth.now)
+                self.handle_twirp_get_download_url(is_proto, body, auth.now, auth.nonce)
             }
             _ => twirp_error(
                 StatusCode::NOT_FOUND,
@@ -134,6 +143,7 @@ impl SurfaceRegistry {
         method: &Method,
         raw_query: &str,
         now: u64,
+        nonce: [u8; 16],
     ) -> Response<Body> {
         if *method != Method::GET {
             return status_response(
@@ -159,15 +169,16 @@ impl SurfaceRegistry {
             actions::match_key(&self.actions_state, version_bytes, first_key, restore_keys);
         match matched {
             Some(matched_key) => {
-                let dl_id = self.allocate_actions_download(
+                let dl_token = self.allocate_actions_download(
                     version_bytes.to_vec(),
                     matched_key.clone(),
                     now,
+                    nonce,
                 );
                 let payload = json!({
                     "cacheKey": String::from_utf8_lossy(&matched_key),
                     "version": version,
-                    "archiveLocation": format!("/_terrane/actions-download/{dl_id}"),
+                    "archiveLocation": format!("/_terrane/actions-download/{dl_token}"),
                 });
                 let bytes = serde_json::to_vec(&payload).unwrap_or_default();
                 status_response(StatusCode::OK, "application/json", bytes)
@@ -176,7 +187,7 @@ impl SurfaceRegistry {
         }
     }
 
-    fn handle_actions_download(&self, method: &Method, id_str: &str) -> Response<Body> {
+    fn handle_actions_download(&self, method: &Method, token_str: &str) -> Response<Body> {
         if *method != Method::GET && *method != Method::HEAD {
             return status_response(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -184,10 +195,7 @@ impl SurfaceRegistry {
                 Vec::new(),
             );
         }
-        let Ok(id) = id_str.parse::<u64>() else {
-            return status_response(StatusCode::NOT_FOUND, "application/json", Vec::new());
-        };
-        let Some(entry) = self.actions_downloads.get(&id) else {
+        let Some(entry) = self.actions_downloads.get(token_str) else {
             return status_response(StatusCode::NOT_FOUND, "application/json", Vec::new());
         };
         match actions::live_entry(&self.actions_state, &entry.version, &entry.norm_key) {
@@ -209,9 +217,10 @@ impl SurfaceRegistry {
     fn handle_actions_block_upload(
         &mut self,
         method: &Method,
-        id_str: &str,
+        token_str: &str,
         raw_query: &str,
         body: &[u8],
+        writer_token_id: Digest,
     ) -> Response<Body> {
         if *method != Method::PUT {
             return status_response(
@@ -220,14 +229,15 @@ impl SurfaceRegistry {
                 Vec::new(),
             );
         }
-        let Ok(id) = id_str.parse::<u64>() else {
-            return status_response(StatusCode::NOT_FOUND, "application/json", Vec::new());
-        };
         let params = parse_query_params(raw_query);
         let max_pack = self.max_pack;
-        let Some(session) = self.actions_uploads.get_mut(&id) else {
+        let policy = self.actions_policy.clone();
+        let Some(session) = self.actions_uploads.get_mut(token_str) else {
             return status_response(StatusCode::NOT_FOUND, "application/json", Vec::new());
         };
+        if session.writer_token_id != writer_token_id {
+            return auth_error_http_for_policy(AuthCheckError::Forbidden, &policy);
+        }
         match params.get("comp").map(String::as_str) {
             Some("block") => {
                 let Some(block_id_raw) = params.get("blockid") else {
@@ -255,13 +265,46 @@ impl SurfaceRegistry {
                 if !session.staged_order.iter().any(|b| b == &block_id) {
                     session.staged_order.push(block_id.clone());
                 }
-                session.upload = session.upload.clone().stage_block(block_id, body.to_vec());
+                session.upload.stage_block_in_place(block_id, body.to_vec());
                 status_response(StatusCode::CREATED, "application/xml", Vec::new())
             }
             Some("blocklist") => {
                 let Some(list) = parse_azure_block_list_xml(body) else {
                     return status_response(StatusCode::BAD_REQUEST, "application/xml", Vec::new());
                 };
+                let mut seen: BTreeSet<&[u8]> = BTreeSet::new();
+                let mut assembled_size: usize = 0;
+                for block_id in &list {
+                    if !seen.insert(block_id.as_slice()) {
+                        return status_response(
+                            StatusCode::BAD_REQUEST,
+                            "application/xml",
+                            Vec::new(),
+                        );
+                    }
+                    let Some(&block_len) = session.block_sizes.get(block_id) else {
+                        return status_response(
+                            StatusCode::BAD_REQUEST,
+                            "application/xml",
+                            Vec::new(),
+                        );
+                    };
+                    let Some(next) = assembled_size.checked_add(block_len) else {
+                        return status_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "application/xml",
+                            Vec::new(),
+                        );
+                    };
+                    if next > max_pack {
+                        return status_response(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "application/xml",
+                            Vec::new(),
+                        );
+                    }
+                    assembled_size = next;
+                }
                 session.block_list = Some(list);
                 status_response(StatusCode::CREATED, "application/xml", Vec::new())
             }
@@ -282,10 +325,9 @@ impl SurfaceRegistry {
                 }
                 session.staged_bytes = next_total;
                 session.block_sizes.insert(block_id.clone(), body.len());
-                session.upload = session
+                session
                     .upload
-                    .clone()
-                    .stage_block(block_id.clone(), body.to_vec());
+                    .stage_block_in_place(block_id.clone(), body.to_vec());
                 session.block_list = Some(vec![block_id]);
                 status_response(StatusCode::CREATED, "application/xml", Vec::new())
             }
@@ -293,7 +335,14 @@ impl SurfaceRegistry {
         }
     }
 
-    fn handle_twirp_create(&mut self, is_proto: bool, body: &[u8], now: u64) -> Response<Body> {
+    fn handle_twirp_create(
+        &mut self,
+        is_proto: bool,
+        body: &[u8],
+        now: u64,
+        nonce: [u8; 16],
+        writer_token_id: Digest,
+    ) -> Response<Body> {
         let (key, version) = if is_proto {
             let Ok(req) = TwirpCreateCacheEntryRequest::decode(body) else {
                 return twirp_error(
@@ -312,8 +361,11 @@ impl SurfaceRegistry {
         match actions::reserve(&self.actions_state, version.as_bytes(), key.as_bytes()) {
             Ok(upload) => {
                 let norm_key = actions::normalize_key(key.as_bytes());
+                // Only prune prior in-flight reservations belonging to the SAME
+                // writer so a second writer cannot evict another writer's upload.
                 self.actions_uploads.retain(|_, s| {
-                    !(s.upload.version == version.as_bytes()
+                    !(s.writer_token_id == writer_token_id
+                        && s.upload.version == version.as_bytes()
                         && actions::normalize_key(&s.upload.key) == norm_key)
                 });
                 if self.actions_uploads.len() >= MAX_UPLOAD_SESSIONS_PER_SURFACE {
@@ -323,12 +375,15 @@ impl SurfaceRegistry {
                         "too many active upload sessions",
                     );
                 }
-                let id = self.next_actions_id;
+                let entry_id = self.next_actions_id;
                 self.next_actions_id = self.next_actions_id.saturating_add(1);
+                let upload_token = hex_encode(&nonce);
                 self.actions_uploads.insert(
-                    id,
+                    upload_token.clone(),
                     ActionsUploadSession {
                         upload,
+                        entry_id,
+                        writer_token_id,
                         block_list: None,
                         staged_order: Vec::new(),
                         block_sizes: BTreeMap::new(),
@@ -336,7 +391,7 @@ impl SurfaceRegistry {
                         created_at: now,
                     },
                 );
-                let signed_upload_url = format!("/_terrane/actions-upload/{id}");
+                let signed_upload_url = format!("/_terrane/actions-upload/{upload_token}");
                 if is_proto {
                     let msg = TwirpCreateCacheEntryResponse {
                         ok: true,
@@ -381,9 +436,9 @@ impl SurfaceRegistry {
         is_proto: bool,
         body: &[u8],
         now: u64,
-        writer_token_id: terrane_core::base::Digest,
+        writer_token_id: Digest,
         origin_claims: &[(Vec<u8>, Vec<u8>)],
-        restored_upload_out: &mut Option<(u64, ActionsUploadSession)>,
+        restored_upload_out: &mut Option<(String, ActionsUploadSession)>,
     ) -> Response<Body> {
         let (key, version, size_bytes) = if is_proto {
             let Ok(req) = TwirpFinalizeCacheEntryRequest::decode(body) else {
@@ -401,35 +456,41 @@ impl SurfaceRegistry {
             (req.key, req.version, req.size_bytes)
         };
         let norm_key = actions::normalize_key(key.as_bytes());
-        let found_id = self
+        let found_token = self
             .actions_uploads
             .iter()
             .find(|(_, s)| {
-                s.upload.version == version.as_bytes()
+                s.writer_token_id == writer_token_id
+                    && s.upload.version == version.as_bytes()
                     && actions::normalize_key(&s.upload.key) == norm_key
             })
-            .map(|(&id, _)| id);
-        let Some(upload_id) = found_id else {
+            .map(|(tok, _)| tok.clone());
+        let Some(upload_token) = found_token else {
             return twirp_error(StatusCode::NOT_FOUND, "not_found", "upload not found");
         };
-        let Some(session) = self.actions_uploads.get(&upload_id) else {
+        let Some(session) = self.actions_uploads.get(&upload_token) else {
             return twirp_error(StatusCode::NOT_FOUND, "not_found", "upload not found");
         };
+        let entry_id = session.entry_id;
         let block_list = session
             .block_list
             .clone()
             .unwrap_or_else(|| session.staged_order.clone());
         let op = match size_bytes {
-            Some(expected) if expected > 0 => session
+            Some(expected) if expected > 0 => session.upload.commit_blocks_sized_bounded(
+                &block_list,
+                expected as u64,
+                self.max_pack,
+            ),
+            _ => session
                 .upload
-                .commit_blocks_sized(&block_list, expected as u64),
-            _ => session.upload.commit_blocks(&block_list),
+                .commit_blocks_bounded(&block_list, self.max_pack),
         };
         let Some(commit_op) = op else {
             return twirp_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_argument",
-                "missing staged blocks or size mismatch",
+                "missing staged blocks, duplicate block IDs, or size limit exceeded",
             );
         };
         match actions::apply(
@@ -441,19 +502,19 @@ impl SurfaceRegistry {
         ) {
             Ok(next_state) => {
                 self.actions_state = next_state;
-                if let Some(removed) = self.actions_uploads.remove(&upload_id) {
-                    *restored_upload_out = Some((upload_id, removed));
+                if let Some(removed) = self.actions_uploads.remove(&upload_token) {
+                    *restored_upload_out = Some((upload_token, removed));
                 }
                 if is_proto {
                     let msg = TwirpFinalizeCacheEntryResponse {
                         ok: true,
-                        entry_id: i64::try_from(upload_id).unwrap_or(i64::MAX),
+                        entry_id: i64::try_from(entry_id).unwrap_or(i64::MAX),
                     };
                     status_response(StatusCode::OK, "application/protobuf", msg.encode_to_vec())
                 } else {
                     let bytes = serde_json::to_vec(&json!({
                         "ok": true,
-                        "entry_id": upload_id,
+                        "entry_id": entry_id,
                     }))
                     .unwrap_or_default();
                     status_response(StatusCode::OK, "application/json", bytes)
@@ -475,6 +536,7 @@ impl SurfaceRegistry {
         is_proto: bool,
         body: &[u8],
         now: u64,
+        nonce: [u8; 16],
     ) -> Response<Body> {
         let (key, restore_keys, version) = if is_proto {
             let Ok(req) = TwirpGetDownloadUrlRequest::decode(body) else {
@@ -502,13 +564,14 @@ impl SurfaceRegistry {
         );
         match matched {
             Some(matched_key) => {
-                let dl_id = self.allocate_actions_download(
+                let dl_token = self.allocate_actions_download(
                     version_bytes.to_vec(),
                     matched_key.clone(),
                     now,
+                    nonce,
                 );
                 let matched_str = String::from_utf8_lossy(&matched_key).into_owned();
-                let signed_download_url = format!("/_terrane/actions-download/{dl_id}");
+                let signed_download_url = format!("/_terrane/actions-download/{dl_token}");
                 if is_proto {
                     let msg = TwirpGetDownloadUrlResponse {
                         ok: true,
@@ -547,31 +610,38 @@ impl SurfaceRegistry {
         }
     }
 
-    fn allocate_actions_download(&mut self, version: Vec<u8>, norm_key: Vec<u8>, now: u64) -> u64 {
+    fn allocate_actions_download(
+        &mut self,
+        version: Vec<u8>,
+        norm_key: Vec<u8>,
+        now: u64,
+        nonce: [u8; 16],
+    ) -> String {
         while self.actions_downloads.len() >= MAX_ACTIONS_DOWNLOADS {
-            let oldest_id = self
+            let oldest_tok = self
                 .actions_downloads
                 .iter()
-                .min_by_key(|(id, entry)| (entry.created_at, **id))
-                .map(|(&id, _)| id);
-            match oldest_id {
-                Some(evict_id) => {
-                    self.actions_downloads.remove(&evict_id);
+                .min_by(|(tok_a, entry_a), (tok_b, entry_b)| {
+                    (entry_a.created_at, tok_a.as_str()).cmp(&(entry_b.created_at, tok_b.as_str()))
+                })
+                .map(|(tok, _)| tok.clone());
+            match oldest_tok {
+                Some(evict_tok) => {
+                    self.actions_downloads.remove(&evict_tok);
                 }
                 None => break,
             }
         }
-        let id = self.next_actions_id;
-        self.next_actions_id = self.next_actions_id.saturating_add(1);
+        let token = hex_encode(&nonce);
         self.actions_downloads.insert(
-            id,
+            token.clone(),
             ActionsDownloadEntry {
                 version,
                 norm_key,
                 created_at: now,
             },
         );
-        id
+        token
     }
 }
 
