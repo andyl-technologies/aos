@@ -22,7 +22,6 @@
   prettyName ? "${osRelease.name} ${osRelease.version} (AOS Sandbox)",
   description ? "Read-only merged-usr root tree with guest systemd PID 1 and native AOS abilities for local sandboxes",
 }: let
-  buildPackages = pkgs.buildPackages;
   uniqueByPath = lib.uniqueBy (value: builtins.unsafeDiscardStringContext (builtins.toString value));
 
   basePackageRoots = [
@@ -60,20 +59,33 @@
   startupExecutable = builtins.unsafeDiscardStringContext "${pkgs.aos-package-runtime}/bin/aos-package-runtime";
   systemdExecutable = builtins.unsafeDiscardStringContext "${pkgs.systemd}/lib/systemd/systemd";
 
-  sandboxInitConfiguration = buildPackages.writeTextFile {
-    name = "${name}-native-init-configuration";
-    text = ''
-      {lib, ...}: {
-        aos.initSystem.container = true;
-        aos.initSystem.containerStartupExecutable = "${startupExecutable}";
-        aos.journald.storage = lib.mkDefault "volatile";
-        aos.journald.maxUseBytes = lib.mkDefault 16777216;
-        aos.abilities.initSystem.operations.install.effects.default.input = {
-          executable = lib.mkDefault "${systemdExecutable}";
-          arguments = lib.mkDefault [];
-        };
-      }
-    '';
+  # Retain an immutable replay module via `builtins.toFile` (avoiding IFD under
+  # `--option allow-import-from-derivation false`) and evaluate the matching
+  # in-memory module directly so read-only `nix-instantiate --eval` never needs
+  # the file materialized in `/nix/store` beforehand.
+  sandboxInitConfiguration = builtins.toFile "${name}-native-init-configuration" ''
+    {lib, ...}: {
+      aos.initSystem.container = true;
+      aos.initSystem.containerStartupExecutable = "${startupExecutable}";
+      aos.journald.storage = lib.mkDefault "volatile";
+      aos.journald.maxUseBytes = lib.mkDefault 16777216;
+      aos.abilities.initSystem.operations.install.effects.default.input = {
+        executable = lib.mkDefault "${systemdExecutable}";
+        arguments = lib.mkDefault [];
+      };
+    }
+  '';
+
+  sandboxInitModule = {lib, ...}: {
+    _file = sandboxInitConfiguration;
+    aos.initSystem.container = true;
+    aos.initSystem.containerStartupExecutable = startupExecutable;
+    aos.journald.storage = lib.mkDefault "volatile";
+    aos.journald.maxUseBytes = lib.mkDefault 16777216;
+    aos.abilities.initSystem.operations.install.effects.default.input = {
+      executable = lib.mkDefault systemdExecutable;
+      arguments = lib.mkDefault [];
+    };
   };
 
   normalizeModule = index: mod:
@@ -82,17 +94,15 @@
     else if builtins.isAttrs mod && mod ? outPath
     then builtins.toString mod
     else
-      builtins.toString (buildPackages.writeTextFile {
-        name = "${name}-module-${toString index}.nix";
-        text =
-          if builtins.isFunction mod
-          then throw "mkSandboxBase: `modules` entries must be store paths, file paths, or `.nix` text strings (got a Nix function at index ${toString index})"
-          else builtins.toString mod;
-      });
+      builtins.toFile "${name}-module-${toString index}.nix" (
+        if builtins.isFunction mod
+        then throw "mkSandboxBase: `modules` entries must be store paths, file paths, or `.nix` text strings (got a Nix function at index ${toString index})"
+        else builtins.toString mod
+      );
 
-  configuration =
-    [(builtins.toString sandboxInitConfiguration)]
-    ++ lib.imap normalizeModule modules;
+  normalizedModules = lib.imap normalizeModule modules;
+  configuration = [sandboxInitConfiguration] ++ normalizedModules;
+  evaluatedConfiguration = [sandboxInitModule] ++ normalizedModules;
 in
   ociTools.mkContainerRoot {
     inherit
@@ -101,6 +111,7 @@ in
       packageRoots
       packageModules
       configuration
+      evaluatedConfiguration
       osRelease
       prettyName
       description

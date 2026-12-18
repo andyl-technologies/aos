@@ -45,19 +45,18 @@
   retainedHostPolicyJsonLiteral =
     builtins.replaceStrings ["\${"] ["\\\${"] (builtins.toJSON (builtins.toJSON retainedHostPolicyData));
 
-  terraneHostPolicy = pkgs.buildPackages.writeTextFile {
-    name = "aos-terrane-host-policy.nix";
-    text = ''
-      {...}: {
-        aos.terrane = builtins.fromJSON ${retainedHostPolicyJsonLiteral};
-      }
-    '';
-  };
+  # Materialize with `builtins.toFile` so host-stage evaluation can import this
+  # module without triggering IFD under `--option allow-import-from-derivation false`.
+  terraneHostPolicy = builtins.toFile "aos-terrane-host-policy.nix" ''
+    {...}: {
+      aos.terrane = builtins.fromJSON ${retainedHostPolicyJsonLiteral};
+    }
+  '';
 in {
   imports = lib.optionals (!terraneModuleLoaded) [../../pkgs/tools/_terrane/options.nix];
 
   config = lib.mkIf cfg.enable {
-    aos.activation.stages.host.configuration = [(builtins.toString terraneHostPolicy)];
+    aos.activation.stages.host.configuration = [terraneHostPolicy];
 
     environment.systemPackages = [pkgs.terrane pkgs.composefs];
   };

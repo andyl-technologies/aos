@@ -10,6 +10,7 @@
   packages,
   packageArtifacts ? lib.packageModules.payloads packages,
   configuration ? [],
+  evaluatedConfiguration ? configuration,
   operatorModules ? [],
   runtimeConfiguration ? [],
   scope ? ["profile" "/var/lib/profiles/per-user/root"],
@@ -43,7 +44,7 @@
   evaluatedDeployment = lib.evalPackageModules {
     inherit osRelease scope packageArtifacts packages;
     enforceOsRequirements = true;
-    operatorModules = operatorModules ++ configuration;
+    operatorModules = operatorModules ++ evaluatedConfiguration;
     runtimeModules = runtimeConfiguration;
     evaluationInput = preparedInput;
     evaluationInputs = [lib.packageModuleLibrary preparedInput];
