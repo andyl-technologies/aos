@@ -26,7 +26,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::{format_digest, hex_decode, hex_encode, object_id, parse_digest};
 use terrane_format::domain::Domain;
-use terrane_store::http::HttpGatewayClient;
 use thiserror::Error;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -56,15 +55,6 @@ impl PackCacheError {
     pub fn corrupt(message: impl Into<String>) -> Self {
         Self {
             kind: PackCacheErrorKind::Corrupt,
-            message: message.into(),
-        }
-    }
-
-    /// Constructs a [`PackCacheError`] categorized as [`PackCacheErrorKind::Unavailable`].
-    #[must_use]
-    pub fn unavailable(message: impl Into<String>) -> Self {
-        Self {
-            kind: PackCacheErrorKind::Unavailable,
             message: message.into(),
         }
     }
@@ -350,58 +340,6 @@ impl GatewayPackCache {
         }
 
         Ok(ids)
-    }
-
-    /// Loads every known pack for `domain` from local disk, fetching any
-    /// missing pack over `client` via `get_pack`, verifying its BLAKE3 pack
-    /// digest, and caching verified bytes locally.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PackCacheError`] with [`PackCacheErrorKind::Unavailable`] on
-    /// gateway transport failure or [`PackCacheErrorKind::Corrupt`] if a
-    /// fetched pack fails digest verification or `domain` is invalid.
-    pub async fn load_or_fetch_packs(
-        &self,
-        client: &HttpGatewayClient,
-        domain: &Domain,
-    ) -> Result<Vec<(Digest, Vec<u8>)>, PackCacheError> {
-        let dom_str = domain
-            .render()
-            .map_err(|err| PackCacheError::corrupt(err.to_string()))?;
-        let domain_dir = self.root.join(dom_str);
-        let ids = self.known_pack_ids(domain)?;
-
-        let mut packs = Vec::with_capacity(ids.len());
-        for pack_id in ids {
-            let pack_path = domain_dir.join(format!("{}.pack", hex_encode(pack_id.as_bytes())));
-            if let Ok(cached) = fs::read(&pack_path)
-                && object_id(Kind::Pack, &cached) == pack_id
-            {
-                packs.push((pack_id, cached));
-                continue;
-            }
-
-            if let Some((fetched, _store_now)) = client
-                .get_pack(domain, pack_id, None)
-                .await
-                .map_err(|err| PackCacheError::unavailable(err.to_string()))?
-            {
-                let actual = object_id(Kind::Pack, &fetched);
-                if actual != pack_id {
-                    return Err(PackCacheError::corrupt(format!(
-                        "gateway pack {} digest mismatch (computed {})",
-                        format_digest(&pack_id),
-                        format_digest(&actual)
-                    )));
-                }
-                let bytes = fetched.to_vec();
-                self.record_pack(domain, pack_id, &bytes);
-                packs.push((pack_id, bytes));
-            }
-        }
-
-        Ok(packs)
     }
 }
 

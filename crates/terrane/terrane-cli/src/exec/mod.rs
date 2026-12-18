@@ -25,15 +25,16 @@ mod history_cmds;
 mod keys;
 mod mount;
 mod ops_cmds;
+pub(super) mod pack_cache;
 mod repo_cmds;
 mod store;
 
+pub use pack_cache::GatewayPackCache;
+use pack_cache::{PackCacheError, PackCacheErrorKind};
 pub use store::{DEFAULT_LOADER_CACHE_BYTES, DirectObjectLoader, StreamingPackBatcher};
 use terrane_catalog::{FreshnessMode, Selector, Tier};
 use terrane_core::refs::RefName;
 use terrane_format::domain::Domain;
-pub use terrane_jobs::pack_cache::GatewayPackCache;
-use terrane_jobs::pack_cache::{PackCacheError, PackCacheErrorKind};
 
 pub use self::mount::{writable_mount_state_dir, writable_mount_state_path};
 use crate::parser::{

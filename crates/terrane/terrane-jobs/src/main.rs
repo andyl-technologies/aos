@@ -9,15 +9,16 @@
 use std::process::ExitCode;
 
 use serde_json::json;
-use terrane_config::{Failure, parse_commit, parse_domain, parse_number, parse_ref};
-use terrane_core::base::{Digest, valid_utf8_name};
-use terrane_core::ident::{format_digest, hex_encode};
-use terrane_core::refs::RefName;
-use terrane_format::domain::Domain;
-use terrane_jobs::MAX_JOB_NAME_BYTES;
 use terrane_jobs::runner::{
     JobCredentials, RunnerError, ShardRunRequest, fold_job_with_options, run_shard,
 };
+use terrane_jobs::{CommitId, Domain, MAX_JOB_NAME_BYTES, RefName, valid_utf8_name};
+
+const EXIT_USAGE: u8 = 2;
+const EXIT_CONFLICT: u8 = 4;
+const EXIT_NOT_FOUND: u8 = 5;
+const EXIT_UNAVAILABLE: u8 = 6;
+const EXIT_CORRUPT: u8 = 7;
 
 enum RunnerMode {
     Shard {
@@ -37,11 +38,28 @@ struct RunnerArgs {
     token_path: Option<String>,
     key_file: Option<String>,
     job: String,
-    base_commit: Digest,
+    base_commit: CommitId,
     total_shards: usize,
     mode: RunnerMode,
     json_output: bool,
     allow_insecure_http: bool,
+}
+
+fn parse_unsigned_number(raw: &str) -> Option<usize> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<usize>().ok()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
 }
 
 fn wants_help(args: &[String]) -> bool {
@@ -54,11 +72,11 @@ fn wants_help(args: &[String]) -> bool {
 
 fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
     let mut store_url: Option<String> = None;
-    let mut domain = Domain::Public;
+    let mut domain = Domain::public();
     let mut token_path: Option<String> = None;
     let mut key_file: Option<String> = None;
     let mut job: Option<String> = None;
-    let mut base: Option<Digest> = None;
+    let mut base: Option<CommitId> = None;
     let mut total_shards: Option<usize> = None;
     let mut shard: Option<usize> = None;
     let mut resume_cursor: Option<usize> = None;
@@ -97,7 +115,7 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
         match flag {
             "--store" => store_url = Some(value.to_owned()),
             "--domain" => {
-                domain = parse_domain(value).ok_or_else(|| format!("invalid domain: {value}"))?;
+                domain = Domain::parse(value).map_err(|_| format!("invalid domain: {value}"))?;
             }
             "--token" => token_path = Some(value.to_owned()),
             "--key-file" => key_file = Some(value.to_owned()),
@@ -108,32 +126,28 @@ fn parse_args(args: &[String]) -> Result<RunnerArgs, String> {
                 job = Some(value.to_owned());
             }
             "--base" => {
-                let Some(digest) = parse_commit(value) else {
-                    return Err(format!("invalid base commit digest: {value}"));
-                };
-                base = Some(digest);
+                let commit = CommitId::parse(value)
+                    .map_err(|_| format!("invalid base commit digest: {value}"))?;
+                base = Some(commit);
             }
             "--shards" => {
-                let n = parse_number(value)
-                    .and_then(|v| usize::try_from(v).ok())
+                let n = parse_unsigned_number(value)
                     .filter(|&v| v > 0)
                     .ok_or_else(|| format!("invalid shard count: {value}"))?;
                 total_shards = Some(n);
             }
             "--shard" => {
-                let s = parse_number(value)
-                    .and_then(|v| usize::try_from(v).ok())
+                let s = parse_unsigned_number(value)
                     .ok_or_else(|| format!("invalid shard index: {value}"))?;
                 shard = Some(s);
             }
             "--cursor" => {
-                let c = parse_number(value)
-                    .and_then(|v| usize::try_from(v).ok())
+                let c = parse_unsigned_number(value)
                     .ok_or_else(|| format!("invalid resume cursor: {value}"))?;
                 resume_cursor = Some(c);
             }
             "--into" => {
-                let parsed = parse_ref(value).ok_or_else(|| format!("invalid ref: {value}"))?;
+                let parsed = RefName::parse(value).map_err(|_| format!("invalid ref: {value}"))?;
                 into_ref = Some(parsed);
             }
             "--key" => keys.push(value.to_owned()),
@@ -202,11 +216,11 @@ fn take_flag_value<'a>(args: &'a [String], idx: &mut usize) -> Option<(&'a str, 
 
 fn map_runner_error(err: RunnerError) -> (u8, String) {
     let code = match &err {
-        RunnerError::Usage(_) => Failure::Usage.status(),
-        RunnerError::Unavailable(_) => Failure::Unavailable.status(),
-        RunnerError::NotFound(_) => Failure::NotFound.status(),
-        RunnerError::Conflict(_) => Failure::Conflict.status(),
-        RunnerError::Corrupt(_) => Failure::Corrupt.status(),
+        RunnerError::Usage(_) => EXIT_USAGE,
+        RunnerError::Unavailable(_) => EXIT_UNAVAILABLE,
+        RunnerError::NotFound(_) => EXIT_NOT_FOUND,
+        RunnerError::Conflict(_) => EXIT_CONFLICT,
+        RunnerError::Corrupt(_) => EXIT_CORRUPT,
         RunnerError::WorkerFailed { .. } => 1,
     };
     (code, err.to_string())
@@ -220,18 +234,16 @@ async fn run(args: &[String]) -> Result<(), (u8, String)> {
         return Ok(());
     }
 
-    let parsed = parse_args(args).map_err(|msg| (Failure::Usage.status(), msg))?;
+    let parsed = parse_args(args).map_err(|msg| (EXIT_USAGE, msg))?;
     let creds = JobCredentials::load(parsed.token_path.as_deref(), parsed.key_file.as_deref())
         .map_err(map_runner_error)?;
 
     match parsed.mode {
         RunnerMode::Fold { into_ref } => {
-            let store_url = parsed.store_url.as_deref().ok_or_else(|| {
-                (
-                    Failure::Usage.status(),
-                    "--fold requires --store".to_owned(),
-                )
-            })?;
+            let store_url = parsed
+                .store_url
+                .as_deref()
+                .ok_or_else(|| (EXIT_USAGE, "--fold requires --store".to_owned()))?;
             let out = fold_job_with_options(
                 store_url,
                 &parsed.domain,
@@ -250,18 +262,15 @@ async fn run(args: &[String]) -> Result<(), (u8, String)> {
                     "{}",
                     json!({
                         "job": out.job,
-                        "into": out.into_ref.render(),
+                        "into": out.into_ref.as_str(),
                         "totalShards": out.total_shards,
-                        "commit": format_digest(&out.commit_id),
+                        "commit": out.commit_id.to_string(),
                     })
                 );
             } else {
                 println!(
                     "folded job={} shards={} into={} commit={}",
-                    out.job,
-                    out.total_shards,
-                    out.into_ref.render(),
-                    format_digest(&out.commit_id)
+                    out.job, out.total_shards, out.into_ref, out.commit_id
                 );
             }
             Ok(())
@@ -295,13 +304,13 @@ async fn run(args: &[String]) -> Result<(), (u8, String)> {
                     "{}",
                     json!({
                         "job": out.job,
-                        "baseCommit": format_digest(&out.base_commit),
+                        "baseCommit": out.base_commit.to_string(),
                         "shard": out.shard,
                         "totalShards": out.total_shards,
                         "cursor": out.cursor,
                         "processed": out.processed,
                         "cursorCborHex": hex_encode(&out.cursor_cbor),
-                        "commit": out.commit_id.as_ref().map(format_digest),
+                        "commit": out.commit_id.map(|c| c.to_string()),
                     })
                 );
             } else {
@@ -310,7 +319,7 @@ async fn run(args: &[String]) -> Result<(), (u8, String)> {
                     out.job,
                     out.shard,
                     out.total_shards,
-                    format_digest(&out.base_commit),
+                    out.base_commit,
                     out.cursor,
                     out.shard_len
                 );

@@ -36,6 +36,7 @@ use terrane_core::chunker::ChunkerProfile;
 use terrane_core::content::{CborManifestCodec, ManifestCodec as _};
 #[cfg(feature = "gateway")]
 use terrane_core::ident::{hex_encode, object_id};
+use terrane_core::refs::{RefOp, encode_ref_op};
 use terrane_format::commit::{
     Ed25519StrictScheme, SignatureScheme as _, StoredCommit, commit_id, encode_commit, sign_commit,
 };
@@ -64,7 +65,7 @@ use crate::error::{Error, ErrorKind, Result, RetryAdvice};
 use crate::io::{BlobChunk, BlobReader, ChunkStream};
 use crate::types::crypto::Credentials;
 use crate::types::ids::{BlobId, CatalogId, CommitId, ObjectDigest, ObjectKind, PackId, TreeId};
-use crate::types::naming::{Domain, Namespace, WriterId};
+use crate::types::naming::{Domain, Namespace, RefName, WriterId};
 use crate::types::provenance::{
     AdminCapability, RecallRequest, ScopedLabel, Selector, SignedEndorsement, WriteCapability,
 };
@@ -230,6 +231,38 @@ impl WalEntrySpec {
     pub const fn with_attested_at(mut self, unix_secs: u64) -> Self {
         self.attested_at = Some(unix_secs);
         self
+    }
+
+    /// Constructs a canonical `ns = "refs"` WAL entry advancing `ref_name` to
+    /// `commit_id` with ancestry `parents`.
+    ///
+    /// Useful when atomically combining a ref advance with custom namespace
+    /// entries (for example, `ns = "jobs"` shard checkpoints) inside a single
+    /// [`crate::DomainClient::publish_wal`] call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Internal`] if encoding the canonical ref operation fails.
+    pub fn ref_advance(
+        ref_name: &RefName,
+        commit_id: CommitId,
+        parents: &[CommitId],
+    ) -> Result<Self> {
+        let op = RefOp::Advance {
+            commit_id: commit_id.to_core(),
+            parents: parents.iter().copied().map(CommitId::to_core).collect(),
+        };
+        let meta = encode_ref_op(&op).map_err(|err| {
+            Error::new(ErrorKind::Internal, format!("encode ref advance op: {err}"))
+                .with_operation("ref_advance")
+        })?;
+        let refs_ns = Namespace::parse("refs")?;
+        Ok(Self::live(
+            refs_ns,
+            ref_name.as_str().as_bytes().to_vec(),
+            ObjectDigest::from_bytes(commit_id.into_bytes()),
+            meta,
+        ))
     }
 
     pub(crate) fn to_catalog_entry(&self, default_now: u64) -> Result<WalEntry> {
@@ -420,6 +453,12 @@ pub(crate) enum WriteSessionBackend {
 #[async_trait]
 pub(crate) trait WriteTransport: Send + Sync {
     fn begin_write(&self, domain: &Domain) -> Result<(WriterId, WriteSessionBackend)>;
+
+    fn begin_write_as(
+        &self,
+        domain: &Domain,
+        writer_id: WriterId,
+    ) -> Result<(WriterId, WriteSessionBackend)>;
 
     async fn publish_wal(
         &self,
@@ -1032,12 +1071,12 @@ impl DirectWriteTransport {
             max_wal_publish_retries,
         }
     }
-}
 
-#[async_trait]
-impl WriteTransport for DirectWriteTransport {
-    fn begin_write(&self, domain: &Domain) -> Result<(WriterId, WriteSessionBackend)> {
-        let writer_id = self.write_cap.select_writer();
+    fn begin_write_for_writer(
+        &self,
+        domain: &Domain,
+        writer_id: WriterId,
+    ) -> Result<(WriterId, WriteSessionBackend)> {
         let fmt_dom = domain.to_format();
         let dedup = Arc::new(DirectDedupCheck {
             catalog: Arc::clone(&self.catalog),
@@ -1052,6 +1091,29 @@ impl WriteTransport for DirectWriteTransport {
         .with_dedup(dedup)
         .with_seal_at(self.seal_at);
         Ok((writer_id, WriteSessionBackend::Direct { writer }))
+    }
+}
+
+#[async_trait]
+impl WriteTransport for DirectWriteTransport {
+    fn begin_write(&self, domain: &Domain) -> Result<(WriterId, WriteSessionBackend)> {
+        let writer_id = self.write_cap.select_writer();
+        self.begin_write_for_writer(domain, writer_id)
+    }
+
+    fn begin_write_as(
+        &self,
+        domain: &Domain,
+        writer_id: WriterId,
+    ) -> Result<(WriterId, WriteSessionBackend)> {
+        if !self.write_cap.writer_ids().contains(&writer_id) {
+            return Err(Error::invalid_config(format!(
+                "writer_id `{writer_id}` is not authorized by this client's WriteCapability"
+            ))
+            .with_operation("begin_write_as")
+            .with_subject(writer_id.to_string()));
+        }
+        self.begin_write_for_writer(domain, writer_id)
     }
 
     async fn publish_wal(
@@ -2138,6 +2200,45 @@ impl GatewayWriteTransport {
 impl WriteTransport for Arc<GatewayWriteTransport> {
     fn begin_write(&self, _domain: &Domain) -> Result<(WriterId, WriteSessionBackend)> {
         let writer_id = self.select_writer()?;
+        Ok((
+            writer_id,
+            WriteSessionBackend::Gateway {
+                transport: Arc::clone(self),
+                seal_at: self.seal_at,
+                seen: std::collections::BTreeSet::new(),
+                data_bodies: Vec::new(),
+                data_bytes: 0,
+                meta_bodies: Vec::new(),
+                meta_bytes: 0,
+                uploaded: Vec::new(),
+                codec: HardenedZstdCodec::default(),
+            },
+        ))
+    }
+
+    fn begin_write_as(
+        &self,
+        _domain: &Domain,
+        writer_id: WriterId,
+    ) -> Result<(WriterId, WriteSessionBackend)> {
+        if let Some(ref cap) = self.write_cap
+            && !cap.writer_ids().contains(&writer_id)
+        {
+            return Err(Error::invalid_config(format!(
+                "writer_id `{writer_id}` is not authorized by this client's WriteCapability"
+            ))
+            .with_operation("begin_write_as")
+            .with_subject(writer_id.to_string()));
+        }
+        if let Some(bound) = self.credentials.writer_id()
+            && bound != writer_id
+        {
+            return Err(Error::invalid_config(format!(
+                "writer_id `{writer_id}` conflicts with token-bound writer_id `{bound}`"
+            ))
+            .with_operation("begin_write_as")
+            .with_subject(writer_id.to_string()));
+        }
         Ok((
             writer_id,
             WriteSessionBackend::Gateway {

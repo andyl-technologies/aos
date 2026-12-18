@@ -7,25 +7,14 @@ publish = false
 description = "Sharded resumable tree-job planner, canonical CBOR cursor codec, fold-back engine, and terrane-job runner"
 
 [dependencies]
-bytes.workspace = true
-ed25519-dalek.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-terrane-authz.workspace = true
-terrane-catalog.workspace = true
 terrane-cbor.workspace = true
-terrane-config.workspace = true
-terrane-core.workspace = true
-terrane-format.workspace = true
-terrane-pack = { path = "../terrane-pack" }
-terrane-store.workspace = true
+terrane-sdk = { workspace = true, features = ["full"] }
 thiserror.workspace = true
 tokio.workspace = true
-url.workspace = true
-zeroize.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -411,6 +411,7 @@ pub struct TrustPolicy {
     freshness: FreshnessPolicy,
     catalog_id: Option<CatalogId>,
     quorum_policies: Vec<QuorumPolicy>,
+    allow_unverified_local_dev: bool,
 }
 
 /// Builder for constructing a validated [`TrustPolicy`].
@@ -470,6 +471,121 @@ impl TrustPolicy {
     pub fn quorum_policies(&self) -> &[QuorumPolicy] {
         &self.quorum_policies
     }
+
+    /// Constructs an explicit local-development [`TrustPolicy`] when no
+    /// external issuer, snapshot, or timestamp trust keys are configured.
+    ///
+    /// Still enforces `STORE` descriptor presence, WAL segment self-signature
+    /// and Merkle root checks, BLAKE3 content verification, canonical Prolly
+    /// validation, and fail-closed recall decoding, while relaxing trusted
+    /// issuer/snapshot/timestamp key pins for local daemonless stores.
+    #[must_use]
+    pub const fn unverified_local_dev() -> Self {
+        Self {
+            issuer_keys: Vec::new(),
+            snapshot_trust: SnapshotTrust::DaemonlessMonotonic {
+                snapshot_keys: Vec::new(),
+            },
+            freshness: FreshnessPolicy::monotonic(0),
+            catalog_id: None,
+            quorum_policies: Vec::new(),
+            allow_unverified_local_dev: true,
+        }
+    }
+
+    /// Loads a strict [`TrustPolicy`] from optional environment trust-root
+    /// variables (`TERRANE_ISSUER_KEYS`, `TERRANE_SNAPSHOT_KEYS`, and
+    /// `TERRANE_TS_KEYS`, each comma-separated 64-character lowercase hex
+    /// Ed25519 public keys).
+    ///
+    /// Returns `Ok(None)` when none of those variables are set or non-empty.
+    /// Whenever `TERRANE_ISSUER_KEYS` is configured, issuer verification is
+    /// strictly enforced (`require_trusted_issuers = true`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] if any key is malformed or weak,
+    /// if `TERRANE_SNAPSHOT_KEYS` or `TERRANE_TS_KEYS` is set without
+    /// `TERRANE_ISSUER_KEYS`, or if `TERRANE_TS_KEYS` is set without
+    /// `TERRANE_SNAPSHOT_KEYS`.
+    pub fn from_env() -> Result<Option<Self>> {
+        Self::from_env_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Loads a [`TrustPolicy`] from environment trust-root variables via
+    /// [`Self::from_env`], falling back to [`Self::unverified_local_dev`] only
+    /// when no trust-root environment variables are configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] if any configured environment key
+    /// variable is malformed or inconsistent.
+    pub fn from_env_or_local_dev() -> Result<Self> {
+        Ok(Self::from_env()?.unwrap_or_else(Self::unverified_local_dev))
+    }
+
+    pub(crate) fn from_env_lookup<F>(lookup: F) -> Result<Option<Self>>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let issuer_keys = parse_env_public_keys("TERRANE_ISSUER_KEYS", &lookup)?;
+        let snapshot_keys = parse_env_public_keys("TERRANE_SNAPSHOT_KEYS", &lookup)?;
+        let timestamp_keys = parse_env_public_keys("TERRANE_TS_KEYS", &lookup)?;
+
+        if issuer_keys.is_empty() && snapshot_keys.is_empty() && timestamp_keys.is_empty() {
+            return Ok(None);
+        }
+        if issuer_keys.is_empty() {
+            return Err(Error::invalid_config(
+                "TERRANE_ISSUER_KEYS must be set when TERRANE_SNAPSHOT_KEYS or TERRANE_TS_KEYS is configured",
+            ));
+        }
+        if !timestamp_keys.is_empty() && snapshot_keys.is_empty() {
+            return Err(Error::invalid_config(
+                "TERRANE_SNAPSHOT_KEYS must be set when TERRANE_TS_KEYS is configured",
+            ));
+        }
+
+        let snapshot_trust = if !timestamp_keys.is_empty() {
+            SnapshotTrust::Signed {
+                snapshot_keys,
+                timestamp_keys,
+            }
+        } else {
+            SnapshotTrust::DaemonlessMonotonic { snapshot_keys }
+        };
+
+        Ok(Some(Self {
+            issuer_keys,
+            snapshot_trust,
+            freshness: FreshnessPolicy::monotonic(0),
+            catalog_id: None,
+            quorum_policies: Vec::new(),
+            allow_unverified_local_dev: false,
+        }))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) const fn is_unverified_local_dev(&self) -> bool {
+        self.allow_unverified_local_dev
+    }
+}
+
+fn parse_env_public_keys<F>(var_name: &str, lookup: &F) -> Result<Vec<PublicKey>>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = lookup(var_name) else {
+        return Ok(Vec::new());
+    };
+    let mut keys = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let pk = PublicKey::parse(item).map_err(|err| {
+            Error::invalid_config(format!("invalid Ed25519 public key in {var_name}: {err}"))
+        })?;
+        keys.push(pk);
+    }
+    Ok(keys)
 }
 
 impl TrustPolicyBuilder {
@@ -541,6 +657,7 @@ impl TrustPolicyBuilder {
             freshness: self.freshness,
             catalog_id: self.catalog_id,
             quorum_policies: self.quorum_policies,
+            allow_unverified_local_dev: false,
         })
     }
 }
@@ -1444,5 +1561,57 @@ mod tests {
         let sel = Selector::default_monotonic();
         assert_eq!(sel.tiers().len(), 1);
         assert!(!sel.tiers()[0].allows_fallback_on_recall());
+    }
+
+    #[test]
+    fn trust_policy_from_env_lookup_enforces_keys_and_combinations() {
+        let pk1 = SigningKey::from_bytes([0x11; 32]).public_key();
+        let pk2 = SigningKey::from_bytes([0x22; 32]).public_key();
+        let pk3 = SigningKey::from_bytes([0x33; 32]).public_key();
+
+        // Unset env returns None.
+        assert_eq!(TrustPolicy::from_env_lookup(|_| None).ok(), Some(None));
+
+        // Snapshot key without issuer key fails closed.
+        let missing_issuer = TrustPolicy::from_env_lookup(|k| {
+            (k == "TERRANE_SNAPSHOT_KEYS").then(|| pk2.to_string())
+        });
+        assert!(missing_issuer.is_err());
+
+        // TS key without snapshot key fails closed.
+        let missing_snap = TrustPolicy::from_env_lookup(|k| match k {
+            "TERRANE_ISSUER_KEYS" => Some(pk1.to_string()),
+            "TERRANE_TS_KEYS" => Some(pk3.to_string()),
+            _ => None,
+        });
+        assert!(missing_snap.is_err());
+
+        // Issuer-only policy is strict on issuers and daemonless on snapshots.
+        let Ok(Some(issuer_only)) =
+            TrustPolicy::from_env_lookup(|k| (k == "TERRANE_ISSUER_KEYS").then(|| pk1.to_string()))
+        else {
+            panic!("expected issuer-only trust policy");
+        };
+        assert!(!issuer_only.is_unverified_local_dev());
+        assert_eq!(issuer_only.issuer_keys(), &[pk1]);
+
+        // Full issuer + snapshot + timestamp keys build SnapshotTrust::Signed.
+        let Ok(Some(signed)) = TrustPolicy::from_env_lookup(|k| match k {
+            "TERRANE_ISSUER_KEYS" => Some(pk1.to_string()),
+            "TERRANE_SNAPSHOT_KEYS" => Some(pk2.to_string()),
+            "TERRANE_TS_KEYS" => Some(pk3.to_string()),
+            _ => None,
+        }) else {
+            panic!("expected signed trust policy");
+        };
+        assert!(!signed.is_unverified_local_dev());
+        assert!(matches!(
+            signed.snapshot_trust(),
+            SnapshotTrust::Signed { .. }
+        ));
+
+        // Local dev opt-in is explicitly flagged.
+        let local = TrustPolicy::unverified_local_dev();
+        assert!(local.is_unverified_local_dev());
     }
 }

@@ -40,7 +40,8 @@ use terrane_checkout::{
     CheckoutError, execute_checkout_streaming, ingest_root, scan_directory_streaming,
 };
 use terrane_core::algebra::{
-    Change as CoreChange, MergePolicy as CoreMergePolicy, diff as diff_trees, merge as merge_trees,
+    Change as CoreChange, MergePolicy as CoreMergePolicy, diff as diff_trees,
+    merge as core_merge_trees,
 };
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::chunker::ChunkerProfile;
@@ -356,6 +357,44 @@ impl MergePolicy {
             Self::Theirs => CoreMergePolicy::Theirs,
         }
     }
+}
+
+/// Performs a pure three-way structural merge of `ours` and `theirs` against
+/// common ancestor `base` under `policy`.
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::Conflict`] listing conflicting relative paths when
+/// `policy` is [`MergePolicy::Fail`] and concurrent modifications collide.
+pub fn merge_trees(
+    policy: MergePolicy,
+    base: &TreeNode,
+    ours: &TreeNode,
+    theirs: &TreeNode,
+) -> Result<TreeNode> {
+    let merged = terrane_core::algebra::merge(
+        policy.to_core(),
+        &base.to_core(),
+        &ours.to_core(),
+        &theirs.to_core(),
+    )
+    .map_err(|paths| {
+        let rendered: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                p.iter()
+                    .map(|seg| String::from_utf8_lossy(seg))
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect();
+        Error::new(
+            ErrorKind::Conflict,
+            format!("merge conflicts at: {}", rendered.join(", ")),
+        )
+        .with_operation("merge_trees")
+    })?;
+    Ok(TreeNode::from_core(merged))
 }
 
 /// Policy options governing [`DomainClient::checkout_tree`].
@@ -2130,7 +2169,7 @@ impl DomainClient<ReadWrite> {
             }
         };
 
-        let merged_core = merge_trees(policy.to_core(), &base_tree, &ours_tree, &theirs_tree)
+        let merged_core = core_merge_trees(policy.to_core(), &base_tree, &ours_tree, &theirs_tree)
             .map_err(|paths| {
                 let rendered: Vec<String> = paths
                     .iter()
