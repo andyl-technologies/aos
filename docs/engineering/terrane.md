@@ -48,13 +48,43 @@ layers:
 | 7. Linux kernel primitives | Platform assumptions in `Host.*`, `Fuse`, `Mount`, `Realize` | `aos-linux-fsverity`, `aos-linux-project-quota`, `aos-linux-seccomp` | Narrow wrappers for `FS_IOC_ENABLE_VERITY` / `FS_IOC_MEASURE_VERITY`, ext4 `FS_IOC_FSSETXATTR` / `quotactl` project quotas, and `TSYNC` seccomp-bpf allowlists (`terrane_seal_profile`, `terrane_cached_profile`, `terrane_compact_profile`) |
 | 8. Host cache, sealing & FUSE/composefs | `Host.*`, `Surface`, `Overlay`, `Mount`, `Fuse.*`, `Composefs`, `Realize` | `terrane-host-model`, `terrane-host-ipc`, `terrane-seal`, `terrane-cached`, `terrane-mount`, `terrane-fuse` | Privilege-separated sealed host cache with verity digest verification, `SCM_RIGHTS` + `SO_PEERCRED` IPC, FUSE 7.40 passthrough server, and composefs/overlayfs writable mounts |
 | 9. Protocol surfaces | `Nar`, `Nix.*`, `Cache.*` | `terrane-nar`, `terrane-cache-core`, `terrane-surfaces` | Unified WAL + L1 multimap Nix binary cache (NAR/narinfo), REAPI v2 CAS/AC, OCI Distribution v1.1 registry, and GitHub Actions Cache v2 with `ContentRef` emission and compaction-driven retention |
-| 10. Config, procedures, jobs & daemons | `Config`, `Cli`, `Procedure`, `Checkout`, `Jobs`, `Programs` | `terrane-config`, `terrane-procedure`, `terrane-checkout`, `terrane-jobs`, `terraned`, `terrane-cli`, `terrane-conformance` | Strict TOML/JSON config validation, 17-effect CLI procedures, descriptor-relative checkout, WAL-backed sharded tree jobs (`ns = "jobs"`), Axum HTTP/2 gateway, 29-command CLI, and 100% conformance replay |
+| 10. Public SDK, config, procedures, jobs & daemons | `Config`, `Cli`, `Procedure`, `Checkout`, `Jobs`, `Programs` | `terrane-sdk`, `terrane-config`, `terrane-procedure`, `terrane-checkout`, `terrane-jobs`, `terraned`, `terrane-cli`, `terrane-conformance`, `terrane-bench` | Capability-safe public Rust SDK, strict TOML/JSON config validation, 17-effect CLI procedures, descriptor-relative checkout, WAL-backed sharded tree jobs (`ns = "jobs"`), Axum HTTP/2 gateway, 29-command CLI, 100% conformance replay, and benchmark regression gates |
 
-All 31 Terrane crates under `crates/terrane/` use deterministic `BTreeMap` /
+All 32 Terrane crates under `crates/terrane/` use deterministic `BTreeMap` /
 `BTreeSet` collections, forbid `.unwrap()` and `.expect()` in production code,
 and enforce `#![forbid(unsafe_code)]` everywhere except narrow kernel-API
 wrappers in `terrane-mount`, `terrane-fuse`, `terrane-seal`, and the three
 `crates/linux/aos-linux-*` crates.
+
+### Public Rust SDK (`terrane-sdk`) and Bazel visibility lockdown
+
+`crates/terrane/terrane-sdk` is the **sole public Rust library boundary** for
+Terrane — shared by external applications and first-party AOS crates
+(`aos-sandbox`, `aos-build-broker`, `terrane-cli`, `terrane-jobs`,
+`terrane-tiers`, and `terrane-fuse`'s host-cache client):
+
+- **Compile-time capability handles**: `TerraneClient<M: AccessMode>` and
+  `DomainClient<M: AccessMode>` (with aliases `ReadOnlyClient`, `Client`,
+  `ReadOnlyDomainClient`, `ReadWriteDomainClient`) keep all mutating operations
+  off read-only handles and issue zero write probes on `ReadOnlyClient`.
+- **Fail-closed security contracts**: `TrustPolicy` has no `Default`,
+  `Credentials` wraps Ed25519 token bundles and offline monotonic attenuation
+  without exposing raw token issuance, and direct-store `WriteCapability`
+  restricts bucket routes to `OpenMode::CreateOnly` (never `ReadWrite` or
+  `CreateSwap`).
+- **Orthogonal features, custom caches, and test support**: Cargo features map
+  to six Bazel targets (`:terrane_sdk_types`, network-less
+  `:terrane_sdk_host_cache`, `:terrane_sdk`, `:terrane_sdk_local`,
+  `:terrane_sdk_full`, and `testonly` `:terrane_sdk_test_support`). `CustomCache`
+  (`GenericCacheMeta` v1 / `TRNCACHE1`) provides custom user namespaces with
+  priority retention and protection refs; `TestStore`, `FaultInjector`, and
+  `TestHostCache` provide deterministic in-memory test doubles.
+- **Visibility lockdown & automated audits**: `crates/terrane/BUILD.bazel`
+  restricts all internal crates to `//crates/terrane:terrane_internal`,
+  `compactor_only`, or `gc_only`, and `terrane-conformance:capability_audit`
+  fails closed on non-Terrane boundary leaks, privileged SDK dependencies,
+  `terrane-fuse` network/async leaks, Bazel visibility regressions, or public
+  re-export of internal Terrane types.
 
 ### Formal model and conformance gate
 
@@ -377,7 +407,7 @@ and enforces retention (`retention` TTL and `quotaBytes`) during
 | Check attribute | Scope |
 | --- | --- |
 | `checks.formal.terrane` | Builds `formal/terrane/`, checks every Lean 4 proof with `-Werror`, runs `TerraneAudit`, and replays all 876 vectors in `terrane-model` |
-| `checks.build.bazel.terrane` | Runs all 56 Bazel test targets across the 31 Terrane crates and 3 `aos-linux-*` crates — including `terrane-conformance` (`876/876` vectors, `completeness_gate`, `daemon_conformance`, `capability_audit`), `terrane-bench:regression_gates` (`TrackingAllocator`), and `//crates/terrane:package` |
+| `checks.build.bazel.terrane` | Runs all 62 Bazel test targets across the 32 Terrane crates and 3 `aos-linux-*` crates — including `terrane-sdk` (unit, public-API, feature, clippy, doc, and doctest targets), `terrane-conformance` (`876/876` vectors, `completeness_gate`, `daemon_conformance`, `capability_audit`), `terrane-bench:regression_gates` (`TrackingAllocator`), and `//crates/terrane:package` |
 | `checks.build.kernel-config` | Verifies `CONFIG_FS_VERITY=y` and `CONFIG_FUSE_PASSTHROUGH=y` in the AOS kernel |
 | `checks.vm.terrane-kernel-primitives` | Headless Firecracker KVM VM qualifying ext4 `verity,project,quota` + `prjquota`, `terrane-cached` eviction past `> 512` items (`> 256` pinned), `terrane-seal` `> 8` idle connections + `SyncRecoverPage`, `terrane-fuse` passthrough + lease renewal past `2 * --lease-ttl`, `> 256 MiB` streaming commit/checkout, and composefs/overlayfs `verity=require` |
 | `checks.vm.terrane-end-to-end-services` | Headless Firecracker KVM VM qualifying live TLS HTTP/2 `terraned`, trailing `HEADERS` gRPC `grpc-status`, all 4 surfaces across restart, `> 64 MiB` packs + `130 MiB` object, `terrane-compact`/`endorse`/`promote`/`recall`, `terrane-job` resume/fold, `quotaBytes`/`idle_ttl` GC reclamation, and `pkgs.terrane-edge-dist` in `pkgs.nodejs` |

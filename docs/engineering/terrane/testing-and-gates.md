@@ -2,9 +2,10 @@
 
 Terrane pairs a machine-checked Lean 4 formal specification with a fail-closed
 876-vector Rust conformance gate, daemon-level conformance replay, an automated
-capability-isolation audit, `TrackingAllocator` benchmark regression gates, a
-56-target Bazel unit and integration suite, kernel configuration assertions,
-and 10 live KVM VM qualification suites.
+capability-isolation and SDK-boundary audit, deterministic SDK test doubles
+(`TestStore`, `FaultInjector`, `TestHostCache`), `TrackingAllocator` benchmark
+regression gates, a 62-target Bazel unit and integration suite, kernel
+configuration assertions, and 10 live KVM VM qualification suites.
 
 ## Qualification gates
 
@@ -14,7 +15,7 @@ run hermetically from source without host tools or network access:
 | Gate (`nix-build -A ...`) | Flake check (`checks.x86_64-linux.*`) | Scope & pass criterion |
 | --- | --- | --- |
 | `checks.formal.terrane` | `formal-terrane` | Offline `lake build` (`-DwarningAsError=true`, `autoImplicit=false`, zero `sorry`) across all **91** `formal/terrane/Terrane/*.lean` modules (**38** domain tags), `TerraneAudit` axiom audit (only `propext`, `Classical.choice`, `Quot.sound`), and full `terrane-model` replay of all **876** vector pairs (`jq -S` exact match + zero orphans + exact `programs/table` module/command match). |
-| `checks.build.bazel.terrane-tests` | `build-bazel-terrane-tests` | Runs all **56** Bazel test targets: all 3 `crates/linux/aos-linux-*` suites (including live kernel `TSYNC` seccomp tests), all 40 unit, integration, and benchmark regression targets across the 31 `crates/terrane/*` crates (`cli_e2e_test`, `unix_ipc`, `s3_live`, `gateway_http_test`, daemon `*_bin_test`, `terrane-bench:regression_gates`), and all 13 `terrane-conformance` targets (`completeness_gate`, `daemon_conformance`, `capability_audit`, plus 9 vector suites and unit tests). |
+| `checks.build.bazel.terrane-tests` | `build-bazel-terrane-tests` | Runs all **62** Bazel test targets: all 3 `crates/linux/aos-linux-*` suites (including live kernel `TSYNC` seccomp tests), all 6 `terrane-sdk` unit/integration/clippy/doc/doctest targets (`terrane_sdk_test`, `sdk_public_api_test`, `sdk_pr3_features_test`, `terrane_sdk_clippy`, `terrane_sdk_doc`, `terrane_sdk_doc_test`), all 40 unit, integration, and benchmark regression targets across the remaining 30 `crates/terrane/*` crates (`cli_e2e_test`, `unix_ipc`, `s3_live`, `gateway_http_test`, daemon `*_bin_test`, `terrane-bench:regression_gates`), and all 13 `terrane-conformance` targets (`completeness_gate`, `daemon_conformance`, `capability_audit`, plus 9 vector suites and unit tests). |
 | `checks.build.bazel.terrane` | `build-bazel-terrane` | Runs `terrane-tests`, builds `//crates/terrane:package` (`-c opt`), and executes binary `--help` + exit-2 CLI probes. |
 | `checks.build.kernel-config` | `build-kernel-config` | Verifies `CONFIG_FS_VERITY=y` and `CONFIG_FUSE_PASSTHROUGH=y` in `${pkgs.linux}/boot/config-*` (`tests/build/kernel-config.nix`). |
 | `checks.vm.terrane-kernel-primitives` | *(via `nix-build -A`)* | Firecracker KVM VM (`tests/vm/terrane-kernel-primitives.nix`): ext4 `-O verity,project,quota` + `-o prjquota`, `terrane-cached --setup-root` & `EDQUOT`/`ENOSPC` as UID `422`, `terrane-seal` + `terrane-cached` under `TSYNC` seccomp (`Seccomp: 2`), `terrane-cached` eviction past `> 512` items with `> 256` pinned, `terrane-fuse --passthrough` (`--mode following` + `SIGHUP` `MOVE_MOUNT_BENEATH` + lease renewal past `2 * --lease-ttl`), `terrane-seal` `> 8` idle connections + `SyncRecoverPage`, `> 256 MiB` (`260 MiB`) streaming commit/checkout with bounded RSS, and `mkcomposefs` + EROFS + overlayfs `verity=require`. |
@@ -90,11 +91,63 @@ against `//formal/terrane:all_vectors`:
 | `catalog_vectors` | `wal`, `multimap`, `provenance`, `catalog` | 4 |
 | `completeness_gate` | Asserts exact 65/65 `modelCommands` coverage (0 duplicates, 0 missing, 0 unknown), every program's `.vectors` subset, 66 vector directories, and exact pairing of all **876** `*.input.json` / `*.expected.json` files (**875** model vectors + `programs/table`). | Gate |
 | `daemon_conformance` | Replays formal vectors directly through live daemon types (`TerranedService`, `Compactor`, `Collector` over `MemoryBucket` and `FsStore`, `EdgeRuntime`, `IndexedQueues`, and `HostCacheDaemon`). | Daemon |
-| `capability_audit` | Audits `formal/terrane/Terrane/Programs.lean` against `modules/services/terrane.nix` and `terrane-cli` with fail-closed negative-control self-tests proving least-privilege isolation cannot drift. | Audit |
+| `capability_audit` | Audits `formal/terrane/Terrane/Programs.lean` against `modules/services/terrane.nix`, `terrane-cli`, `terrane-fuse`, `terrane-sdk`, every `crates/terrane/*/BUILD.bazel`, and non-Terrane crate manifests with fail-closed negative-control self-tests proving role isolation, Bazel visibility lockdown, and the `terrane-sdk` public boundary cannot drift. | Audit |
 | `terrane_conformance_test` | Harness and fixture loader unit tests. | Unit |
 
 Any new formal model command or vector pair added under `formal/terrane/`
 causes `completeness_gate` to fail closed until replayed by a Rust test suite.
+
+### Automated capability-isolation and SDK-boundary audit (`capability_audit`)
+
+`crates/terrane/terrane-conformance/tests/capability_audit.rs` runs both under
+Cargo (`cargo test -p terrane-conformance --test capability_audit`) and inside
+Bazel (`//crates/terrane/terrane-conformance:capability_audit`) and enforces
+twelve fail-closed invariants — each paired with synthetic negative-control
+self-tests:
+
+- **Formal/systemd role isolation**: cross-checks `Programs.lean` against
+  `table.expected.json` and `modules/services/terrane.nix` (`one_compactor_signing_keys`,
+  distinct bucket-mode `EnvironmentFile` per role, read-only `localStorePath`
+  on `terrane-cached`, `InaccessiblePaths` on `${localStorePath}/gc`,
+  network-less `terrane-seal`/`terrane-fuse`, distinct UIDs `420..425`, and no
+  `terrane-compact` dependency in `terrane-cli`).
+- **Non-Terrane boundary**: scans non-Terrane `Cargo.toml` and `BUILD.bazel`
+  files under `crates/` and rejects any non-`testonly` production dependency
+  on any `terrane-*` crate (or `terraned`) other than `terrane-sdk` (and
+  rejects `terrane_sdk_test_support` in production targets).
+- **`terrane-sdk` privileged-dependency denylist**: verifies `terrane-sdk`
+  never depends on `terrane-compact`, `terrane-gc`, `terrane-host-model`,
+  `terrane-seal`, `terrane-cached`, `terrane-fuse`, or `terraned`.
+- **`terrane-fuse` isolation**: verifies `terrane-fuse` depends strictly on
+  `terrane_sdk_host_cache` (`default-features = false`, features limited to
+  `host-cache` and `index`) and never pulls `tokio`, `reqwest`,
+  `terrane-store`, `terrane-authz`, or `terrane_sdk_full`.
+- **Bazel visibility lockdown**: scans all internal `crates/terrane/*/BUILD.bazel`
+  packages (excluding `terrane-sdk/BUILD.bazel`) and asserts `default_visibility`
+  and every internal `rust_library` never use `//visibility:public`, enforcing
+  `compactor_only` on `terrane-compact`, `gc_only` on `terrane-gc`, and
+  `terrane_internal` on all other internal crates.
+- **`terrane-sdk` public API safety**: scans `crates/terrane/terrane-sdk/src/`
+  to forbid `pub use terrane_*`, public re-exports of `issue_token_ed25519`,
+  and any use of `FencedLease`, `OpenMode::ReadWrite`, `OpenMode::CreateSwap`,
+  or `TypedStore::from_parts`.
+
+## Deterministic SDK test support (`terrane-sdk`)
+
+Consumers of `terrane-sdk` test against real Terrane semantics without a live
+daemon or cloud bucket using the `test-support` feature
+(`//crates/terrane/terrane-sdk:terrane_sdk_test_support`, marked
+`testonly = True`):
+
+- **`TestStore`**: deterministic in-memory store with `ReadOnlyClient` (zero
+  write probes), `Client`, and `TestStore::issue_token` for attenuated test
+  credentials.
+- **`FaultInjector`**: rule-based deterministic transport and store failure
+  injection (transient 5xx, CAS conflicts, integrity errors) for testing retry
+  and fail-closed behavior.
+- **`TestHostCache`** (with `host-cache`): in-process Unix-domain socket server
+  implementing the `terrane-cached` IPC protocol with per-verb counters and
+  error injection.
 
 ## Benchmark regression gates (`terrane-bench`)
 
