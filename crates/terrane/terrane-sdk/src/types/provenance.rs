@@ -349,6 +349,30 @@ impl FreshnessPolicy {
         Self::Monotonic { min_floor_seq }
     }
 
+    /// Parses a CLI freshness specification (`"monotonic"` or `"strict:<positive-seconds>"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `raw` does not match `"monotonic"`
+    /// or `"strict:<positive-u64>"`.
+    pub fn parse(raw: &str) -> Result<Self> {
+        if raw == "monotonic" {
+            return Ok(Self::monotonic(0));
+        }
+        if let Some(secs_str) = raw.strip_prefix("strict:")
+            && !secs_str.is_empty()
+            && secs_str.bytes().all(|b| b.is_ascii_digit())
+            && (secs_str.len() == 1 || !secs_str.starts_with('0'))
+            && let Ok(secs) = secs_str.parse::<u64>()
+            && let Some(nz) = NonZeroU64::new(secs)
+        {
+            return Ok(Self::strict(nz));
+        }
+        Err(Error::invalid_input(format!(
+            "invalid freshness policy `{raw}`: expected `monotonic` or `strict:<positive-seconds>`"
+        )))
+    }
+
     /// Validates that clock skew stays within `0..=30` seconds.
     ///
     /// # Errors
@@ -853,6 +877,95 @@ impl Selector {
         self.freshness
     }
 
+    /// Parses a structured CLI `--selector SPEC` string into a validated
+    /// [`Selector`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `raw` violates the selector
+    /// specification grammar or contains non-UTF-8 tier/label names.
+    #[cfg(any(
+        feature = "gateway",
+        feature = "direct-fs",
+        feature = "direct-s3",
+        feature = "direct-gcs",
+        feature = "test-support",
+    ))]
+    pub fn parse_spec(raw: &str) -> Result<Self> {
+        let parsed = terrane_config::parse_selector_spec(raw)
+            .ok_or_else(|| Error::invalid_input(format!("invalid selector spec `{raw}`")))?;
+        let freshness = match parsed.freshness {
+            CatalogFreshnessMode::Monotonic => FreshnessPolicy::monotonic(parsed.local_floor_seq),
+            CatalogFreshnessMode::Strict { max_age } => {
+                let nz = NonZeroU64::new(max_age).ok_or_else(|| {
+                    Error::invalid_input("strict freshness max_age must be positive")
+                })?;
+                FreshnessPolicy::Strict {
+                    max_age: nz,
+                    max_clock_skew_secs: DEFAULT_MAX_CLOCK_SKEW_SECS,
+                    min_floor_seq: parsed.local_floor_seq,
+                }
+            }
+        };
+
+        let mut tiers = Vec::with_capacity(parsed.tiers.len());
+        for t in &parsed.tiers {
+            let name = std::str::from_utf8(&t.name)
+                .map_err(|_| Error::invalid_input("selector tier name must be valid UTF-8"))?;
+            let mut tier = Tier::new(name)?
+                .priority(t.priority)
+                .allow_fallback_on_miss(t.allow_fallback_on_miss)
+                .allow_fallback_on_recall(t.allow_fallback_on_recall);
+            for lbl in &t.required_labels {
+                tier = tier.require_label(ScopedLabel::from_catalog(lbl)?);
+            }
+            tiers.push(tier);
+        }
+
+        let mut required_local = Vec::with_capacity(parsed.required_local.len());
+        for lbl in &parsed.required_local {
+            required_local.push(ScopedLabel::from_catalog(lbl)?);
+        }
+
+        let mut builder = Self::builder(freshness);
+        for tier in tiers {
+            builder = builder.tier(tier);
+        }
+        builder.required_local = required_local;
+        builder.build()
+    }
+
+    /// Returns a copy of this selector with its freshness mode updated to
+    /// `freshness`, preserving any existing rollback floor when `freshness`
+    /// carries `min_floor_seq == 0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] if `freshness` fails validation.
+    pub fn with_freshness(mut self, freshness: FreshnessPolicy) -> Result<Self> {
+        freshness.validate()?;
+        let floor = if freshness.min_floor_seq() > 0 {
+            freshness.min_floor_seq()
+        } else {
+            self.freshness.min_floor_seq()
+        };
+        self.freshness = match freshness {
+            FreshnessPolicy::Monotonic { .. } => FreshnessPolicy::Monotonic {
+                min_floor_seq: floor,
+            },
+            FreshnessPolicy::Strict {
+                max_age,
+                max_clock_skew_secs,
+                ..
+            } => FreshnessPolicy::Strict {
+                max_age,
+                max_clock_skew_secs,
+                min_floor_seq: floor,
+            },
+        };
+        Ok(self)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn to_catalog(&self) -> CatalogSelector {
         CatalogSelector {
@@ -1059,6 +1172,21 @@ impl SignedEndorsement {
         self.endorser
     }
 
+    /// Computes the canonical content-addressed endorsement identifier
+    /// (`BLAKE3(canonical_cbor)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Internal`] if canonical CBOR encoding fails.
+    pub fn id(&self) -> Result<ObjectDigest> {
+        let bytes = self.inner.encode().map_err(|err| {
+            Error::new(ErrorKind::Internal, format!("encode endorsement: {err}"))
+                .with_operation("endorsement_id")
+                .with_source(err)
+        })?;
+        Ok(ObjectDigest::from_bytes(*blake3::hash(&bytes).as_bytes()))
+    }
+
     #[allow(dead_code)]
     pub(crate) fn as_catalog(&self) -> &CatalogEndorsement {
         &self.inner
@@ -1108,6 +1236,7 @@ pub struct RecallRequest {
     /// Optional explicit Unix timestamp when the recall occurred (defaults to
     /// the observed store clock when `None`).
     pub recalled_at: Option<u64>,
+    root_block: Option<terrane_authz::RootBlock>,
 }
 
 impl RecallRequest {
@@ -1118,6 +1247,7 @@ impl RecallRequest {
             target,
             reason: reason.into(),
             recalled_at: None,
+            root_block: None,
         }
     }
 
@@ -1126,6 +1256,61 @@ impl RecallRequest {
     pub const fn recalled_at(mut self, unix_secs: u64) -> Self {
         self.recalled_at = Some(unix_secs);
         self
+    }
+
+    /// Attaches the issuer-signed root capability token CBOR for a
+    /// [`RecallTarget::TokenId`] recall so gateways can verify the revoked
+    /// token's authentic `token_expiry`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `token_cbor` is not a valid
+    /// capability token or if its ID / expiry disagrees with a
+    /// [`RecallTarget::TokenId`] target.
+    pub fn with_root_token_cbor(mut self, token_cbor: &[u8]) -> Result<Self> {
+        let token = terrane_authz::token::decode_token(token_cbor).map_err(|err| {
+            Error::invalid_input(format!("invalid root token CBOR: {err}")).with_source(err)
+        })?;
+        let computed_id = token.id().map_err(|err| {
+            Error::invalid_input(format!("compute root token id: {err}")).with_source(err)
+        })?;
+        if let RecallTarget::TokenId { id, token_expiry } = self.target {
+            if ObjectDigest::from_core(computed_id) != id {
+                return Err(Error::invalid_input(format!(
+                    "root token ID {} does not match recall target {id}",
+                    ObjectDigest::from_core(computed_id)
+                )));
+            }
+            if token.root.expiry != token_expiry {
+                return Err(Error::invalid_input(format!(
+                    "root token expiry {} does not match recall target expiry {token_expiry}",
+                    token.root.expiry
+                )));
+            }
+        }
+        self.root_block = Some(token.root);
+        Ok(self)
+    }
+
+    /// Computes the canonical content-addressed recall identifier
+    /// (`BLAKE3(canonical_cbor)`) using `self.recalled_at.unwrap_or(fallback_now)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Internal`] if canonical CBOR encoding fails.
+    pub fn id(&self, fallback_now: u64) -> Result<ObjectDigest> {
+        let entry = self.to_catalog_entry(fallback_now);
+        let bytes = entry.encode().map_err(|err| {
+            Error::new(ErrorKind::Internal, format!("encode recall: {err}"))
+                .with_operation("recall_id")
+                .with_source(err)
+        })?;
+        Ok(ObjectDigest::from_bytes(*blake3::hash(&bytes).as_bytes()))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn root_block(&self) -> Option<&terrane_authz::RootBlock> {
+        self.root_block.as_ref()
     }
 
     #[allow(dead_code)]

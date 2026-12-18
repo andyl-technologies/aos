@@ -13,7 +13,6 @@ use terrane_authz::token::pattern_valid;
 use terrane_authz::{
     MAX_CLAIMS, MAX_GRANTS_PER_BLOCK, MAX_PATTERN_SEGMENTS, Pattern, Verb, provenance_key_valid,
 };
-use terrane_catalog::Selector;
 pub use terrane_config::{
     Failure, MAX_SELECTOR_SPEC_BYTES, Rev, StoreUrl, View, parse_commit, parse_domain,
     parse_freshness, parse_number, parse_ref, parse_rev, parse_selector_spec, parse_store_url,
@@ -21,6 +20,7 @@ pub use terrane_config::{
 };
 use terrane_core::algebra::MergePolicy;
 use terrane_core::base::{Digest, valid_utf8, valid_utf8_name};
+use terrane_sdk::Selector;
 
 /// Parses a `blake3:<64 lowercase hex>` digest (`Terrane.Cli.digest?`).
 #[must_use]
@@ -78,7 +78,7 @@ pub fn parse_grant(raw: &str) -> Option<(Pattern, Vec<Verb>)> {
 /// (`Terrane.Cli.selector?`).
 #[must_use]
 pub fn parse_selector(raw: &str) -> Option<Selector> {
-    parse_selector_spec(raw)
+    Selector::parse_spec(raw).ok()
 }
 
 /// Parses a `KEY=VALUE` claim (`token issue --claim` or `endorse --label`)

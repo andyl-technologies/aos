@@ -21,7 +21,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -85,24 +84,30 @@ pub const DEFAULT_OBJECT_CACHE_BYTES: usize = 32 * 1024 * 1024;
 const LIST_PAGE_SIZE: usize = 512;
 
 /// Bounded byte-budgeted LRU cache evicting least-recently-used entries
-/// whenever inserting a new entry would exceed `max_bytes`.
+/// whenever inserting a new entry would exceed `max_bytes` or `max_entries`.
+///
+/// Uses a lazily grown [`LruCache::unbounded`] table rather than eagerly
+/// pre-allocating `max_entries` hash buckets so short-lived clients (such as
+/// one-shot CLI invocations) pay `O(resident)` memory instead of reserving
+/// megabytes of empty buckets up front.
 #[derive(Debug)]
 pub struct ByteBudgetLru<K: Eq + Hash, V> {
     inner: LruCache<K, (V, usize)>,
     current_bytes: usize,
     max_bytes: usize,
+    max_entries: usize,
 }
 
 impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
     /// Creates an empty byte-budgeted LRU cache capped at `max_bytes`.
     #[must_use]
     pub fn new(max_bytes: usize) -> Self {
-        let cap =
-            NonZeroUsize::new((max_bytes / 64).clamp(16, 65_536)).unwrap_or(NonZeroUsize::MIN);
+        let max_entries = (max_bytes / 64).clamp(16, 65_536);
         Self {
-            inner: LruCache::new(cap),
+            inner: LruCache::unbounded(),
             current_bytes: 0,
             max_bytes,
+            max_entries,
         }
     }
 
@@ -127,7 +132,9 @@ impl<K: Eq + Hash, V> ByteBudgetLru<K, V> {
         if let Some((_, old_cost)) = self.inner.pop(&key) {
             self.current_bytes = self.current_bytes.saturating_sub(old_cost);
         }
-        while self.current_bytes.saturating_add(cost) > self.max_bytes {
+        while self.current_bytes.saturating_add(cost) > self.max_bytes
+            || self.inner.len() >= self.max_entries
+        {
             let Some((_, (_, evicted_cost))) = self.inner.pop_lru() else {
                 break;
             };

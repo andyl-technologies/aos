@@ -591,10 +591,11 @@ in
                   --json >/dev/null
 
               # Verify terraned refuses HTTP DELETE on store packs and leaves pack files intact.
-              pack_file=$(find /var/lib/terrane/store/objects/d_public/d_packs -name '*.pack.obj' | head -n 1)
+              pack_file=$(find /var/lib/terrane/store/objects/d_public -name '*.pack.obj' | head -n 1)
               test -f "$pack_file"
               pack_name=$(basename "$pack_file" .pack.obj)
               pack_id="''${pack_name#f_}"
+              pack_id="''${pack_id%%-*}"
               del_code=$(curl -sS --cacert "$ca" -X DELETE -o /dev/null -w '%{http_code}' "https://127.0.0.1:8443/v1/public/packs/$pack_id")
               test "$del_code" = "404" -o "$del_code" = "405"
               test -f "$pack_file"

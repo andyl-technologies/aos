@@ -28,7 +28,6 @@ BENCH_DEPS = [
     "//crates/terrane/terrane-catalog:terrane_catalog",
     "//crates/terrane/terrane-cbor:terrane_cbor",
     "//crates/terrane/terrane-checkout:terrane_checkout",
-    "//crates/terrane/terrane-cli:terrane_cli",
     "//crates/terrane/terrane-compact:terrane_compact",
     "//crates/terrane/terrane-config:terrane_config",
     "//crates/terrane/terrane-core:terrane_core",

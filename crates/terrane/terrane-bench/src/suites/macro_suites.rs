@@ -51,20 +51,21 @@ use terrane_catalog::wal::{
     EntryKind, GENESIS_HASH, SegmentHeader, WalEntry, WalSegment, Watermark, merkle_root,
     segment_hash, segment_preimage,
 };
-use terrane_checkout::{ingest_root, scan_directory};
-use terrane_cli::{DirectObjectLoader, StreamingPackBatcher};
+use terrane_checkout::{execute_checkout_streaming, ingest_root, scan_directory};
 use terrane_compact::{Compactor, CompactorConfig, CompactorKeys};
 use terrane_core::base::{ContentRef, Digest, Kind};
-use terrane_core::content::Manifest as FileManifest;
+use terrane_core::content::{CborManifestCodec, Manifest as FileManifest, ManifestCodec as _};
 use terrane_core::ident::{file_id, format_digest, object_id};
 use terrane_core::tree::Node;
 use terrane_edge::sigv4::SigV4Config;
 use terrane_edge::{EdgeHttpRequest, EdgeRuntime, EdgeRuntimeConfig};
-use terrane_format::commit::{Ed25519StrictScheme, StoredCommit, encode_commit, sign_commit};
+use terrane_format::commit::{
+    Ed25519StrictScheme, StoredCommit, decode_commit, encode_commit, sign_commit,
+};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, NONCE_BYTES, StoreKey};
 use terrane_format::manifest::{encode_manifest, store_file};
-use terrane_format::node::{StoredEntry, StoredNode, encode_node};
+use terrane_format::node::{StoredEntry, StoredNode, decode_node, encode_node};
 use terrane_format::records::StoreRecord;
 use terrane_format::tree_id::{root_id, written_nodes};
 use terrane_format::wal_keys::WalKey;
@@ -75,12 +76,13 @@ use terrane_gc::{CatalogTiming, Collector, GcConfig};
 use terrane_index::{IndexBuilder, IndexView};
 use terrane_mount::mount::ROOT_INO;
 use terrane_mount::surface::ReaderMode;
-use terrane_pack::{
-    PackBody, PackBuilder, PackCodec, PackScanner, encode_index, index_for, index_of,
-};
+use terrane_pack::{PackBody, PackBuilder, PackScanner, encode_index, index_for, index_of};
 use terrane_seal::{Sealer, serve_listener_until};
+use terrane_store::writer::StreamingPackWriter;
 use terrane_store::{
-    CounterNonceSource, FsStore, ManualClock, MemoryBucket, ObjectStore, OpenMode, TypedStore,
+    CatalogClient, CatalogClientConfig, CounterNonceSource, DEFAULT_OBJECT_CACHE_BYTES,
+    DemandPackReader, FsStore, ManualClock, MemoryBucket, ObjectStore, OpenMode,
+    ResolvedDomainCatalog, TypedStore,
 };
 use terrane_wire::route::{Method as WireMethod, Route, cut_target};
 use terraned::{DynStore, TerranedConfig, TerranedService, build_router};
@@ -2413,21 +2415,21 @@ async fn run_cli_demand(
                 let c = CountingStore::new(bucket.clone());
                 let s: Arc<dyn ObjectStore> = Arc::new(c.clone());
                 async move {
-                    let mut loader = DirectObjectLoader::open(s, &Domain::Public)
+                    let catalog = Arc::new(CatalogClient::new(s, CatalogClientConfig::default()));
+                    let state = catalog
+                        .resolve_domain(&Domain::Public)
                         .await
-                        .map_err(|e| fixture_err(BENCH, e.message))?;
-                    let commit = loader
-                        .load_commit(&commit_id)
+                        .map_err(|e| fixture_err(BENCH, e))?;
+                    let reader =
+                        DemandPackReader::new(Arc::clone(&catalog), DEFAULT_OBJECT_CACHE_BYTES);
+                    let commit_raw = reader
+                        .get_object_in_state(&state, Kind::Commit, commit_id)
                         .await
-                        .map_err(|e| fixture_err(BENCH, e.message))?;
-                    let tree = loader
-                        .load_tree(&commit.tree)
-                        .await
-                        .map_err(|e| fixture_err(BENCH, e.message))?;
-                    let bytes = loader
-                        .read_file_content(&target_cref)
-                        .await
-                        .map_err(|e| fixture_err(BENCH, e.message))?;
+                        .map_err(|e| fixture_err(BENCH, e))?
+                        .ok_or_else(|| fixture_err(BENCH, "commit missing"))?;
+                    let commit = decode_commit(&commit_raw).map_err(|e| fixture_err(BENCH, e))?;
+                    let tree = load_tree_demand(BENCH, &reader, &state, commit.tree).await?;
+                    let bytes = read_content_demand(BENCH, &reader, &state, target_cref).await?;
                     black_box((tree, bytes.len()));
                     Ok(c.snapshot())
                 }
@@ -2608,6 +2610,89 @@ async fn run_host_cache_seal_pipeline(
     Ok(())
 }
 
+fn load_tree_demand<'a>(
+    bench: &'static str,
+    reader: &'a DemandPackReader<dyn ObjectStore>,
+    state: &'a ResolvedDomainCatalog,
+    root_id: Digest,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Node, BenchError>> + Send + 'a>> {
+    Box::pin(async move {
+        let mut entries = Vec::new();
+        let mut stack = vec![root_id];
+        while let Some(node_id) = stack.pop() {
+            let raw = reader
+                .get_object_in_state(state, Kind::Node, node_id)
+                .await
+                .map_err(|e| fixture_err(bench, e))?
+                .ok_or_else(|| fixture_err(bench, "missing tree node"))?;
+            match decode_node(&raw).map_err(|e| fixture_err(bench, e))? {
+                StoredNode::Leaf(items) => {
+                    for (name, entry) in items {
+                        let node = match entry {
+                            StoredEntry::File {
+                                executable,
+                                size,
+                                content,
+                            } => Node::File {
+                                content,
+                                size,
+                                executable,
+                            },
+                            StoredEntry::Symlink(target) => Node::Symlink(target),
+                            StoredEntry::Dir(child_id) => {
+                                load_tree_demand(bench, reader, state, child_id).await?
+                            }
+                        };
+                        entries.push((name, node));
+                    }
+                }
+                StoredNode::Inner { children, .. } => {
+                    for child in children.into_iter().rev() {
+                        stack.push(child.id);
+                    }
+                }
+            }
+        }
+        Ok(Node::Dir(entries))
+    })
+}
+
+async fn read_content_demand(
+    bench: &'static str,
+    reader: &DemandPackReader<dyn ObjectStore>,
+    state: &ResolvedDomainCatalog,
+    content_ref: ContentRef,
+) -> Result<Vec<u8>, BenchError> {
+    match content_ref {
+        ContentRef::Inline(id) => reader
+            .get_object_in_state(state, Kind::Chunk, id)
+            .await
+            .map_err(|e| fixture_err(bench, e))?
+            .map(|b| b.to_vec())
+            .ok_or_else(|| fixture_err(bench, "missing inline chunk")),
+        ContentRef::Chunked(manifest_id) => {
+            let raw = reader
+                .get_object_in_state(state, Kind::Manifest, manifest_id)
+                .await
+                .map_err(|e| fixture_err(bench, e))?
+                .ok_or_else(|| fixture_err(bench, "missing manifest"))?;
+            let manifest = CborManifestCodec
+                .decode(&raw)
+                .map_err(|e| fixture_err(bench, e))?;
+            let mut out = Vec::with_capacity(usize::try_from(manifest.size).unwrap_or(0));
+            for (chunk_id, _) in manifest.chunks {
+                let chunk = reader
+                    .get_object_in_state(state, Kind::Chunk, chunk_id)
+                    .await
+                    .map_err(|e| fixture_err(bench, e))?
+                    .ok_or_else(|| fixture_err(bench, "missing chunk"))?;
+                out.extend_from_slice(&chunk);
+            }
+            Ok(out)
+        }
+    }
+}
+
 async fn run_cli_ingest_checkout_stream(
     quick: bool,
     filter: Option<&str>,
@@ -2642,92 +2727,70 @@ async fn run_cli_ingest_checkout_stream(
                 let store_arc: Arc<dyn ObjectStore> = Arc::new(counting.clone());
 
                 // 1. Streaming `PackFlag`-separated, `SEAL_AT`-bounded ingest.
-                let mut batcher = StreamingPackBatcher::with_seal_at(1024 * 1024);
-                let mut sealed_packs: Vec<Vec<u8>> = Vec::new();
+                let mut pending_objs = Vec::new();
                 let found = scan_directory(&src_path, |bytes| {
                     let (cref, objs) = store_file(bytes)
                         .map_err(|err| terrane_checkout::CheckoutError::Content(err.to_string()))?;
-                    for obj in objs {
-                        if let Some(pack_bytes) = batcher
-                            .push(PackBody {
-                                kind: obj.kind,
-                                id: obj.id,
-                                codec: PackCodec::Raw,
-                                stored: obj.body,
-                            })
-                            .map_err(|err| terrane_checkout::CheckoutError::Content(err.message))?
-                        {
-                            sealed_packs.push(pack_bytes);
-                        }
-                    }
+                    pending_objs.extend(objs);
                     Ok(cref)
                 })
                 .map_err(|e| fixture_err(BENCH, e))?;
 
                 let tree = ingest_root(&found).map_err(|_| fixture_err(BENCH, "ingest_root"))?;
                 let tree_id = root_id(&tree).map_err(|e| fixture_err(BENCH, e))?;
+                let mut writer = StreamingPackWriter::for_main_packs(
+                    Arc::clone(&store_arc),
+                    Arc::new(CounterNonceSource::new([0u8; 8], 1)),
+                    Domain::Public,
+                )
+                .with_seal_at(1024 * 1024);
+                for obj in pending_objs {
+                    writer
+                        .add_object(obj.kind, &obj.body)
+                        .await
+                        .map_err(|e| fixture_err(BENCH, e))?;
+                }
                 for obj in written_nodes(&tree).map_err(|e| fixture_err(BENCH, e))? {
-                    if let Some(pack_bytes) = batcher
-                        .push(PackBody {
-                            kind: obj.kind,
-                            id: obj.id,
-                            codec: PackCodec::Raw,
-                            stored: obj.body,
-                        })
-                        .map_err(|e| fixture_err(BENCH, e.message))?
-                    {
-                        sealed_packs.push(pack_bytes);
-                    }
-                }
-                sealed_packs.extend(
-                    batcher
-                        .finish()
-                        .map_err(|e| fixture_err(BENCH, e.message))?,
-                );
-
-                for (pidx, pack_bytes) in sealed_packs.into_iter().enumerate() {
-                    let pack_id = object_id(Kind::Pack, &pack_bytes);
-                    let index = index_of(&pack_bytes).map_err(|e| fixture_err(BENCH, e))?;
-                    let idx_bytes = encode_index(&index).map_err(|e| fixture_err(BENCH, e))?;
-                    let mut nonce = [0u8; NONCE_BYTES];
-                    nonce[0..8].copy_from_slice(&(pidx as u64 + 1).to_le_bytes());
-                    let pkey = StoreKey::Pack {
-                        domain: Domain::Public,
-                        id: pack_id,
-                        nonce,
-                    }
-                    .render()
-                    .map_err(|e| fixture_err(BENCH, e))?;
-                    let ikey = StoreKey::Index {
-                        domain: Domain::Public,
-                        id: pack_id,
-                        nonce,
-                    }
-                    .render()
-                    .map_err(|e| fixture_err(BENCH, e))?;
-                    let _ = store_arc
-                        .create(&pkey, Bytes::from(pack_bytes))
-                        .await
-                        .map_err(|e| fixture_err(BENCH, e))?;
-                    let _ = store_arc
-                        .create(&ikey, Bytes::from(idx_bytes))
+                    writer
+                        .add_object(obj.kind, &obj.body)
                         .await
                         .map_err(|e| fixture_err(BENCH, e))?;
                 }
+                let _ = writer.finish().await.map_err(|e| fixture_err(BENCH, e))?;
 
                 // 2. Demand-driven chunk-by-chunk streaming checkout.
                 let dst_dir = tempfile::tempdir()?;
-                let mut loader = DirectObjectLoader::open(store_arc, &Domain::Public)
-                    .await
-                    .map_err(|e| fixture_err(BENCH, e.message))?;
-                let loaded_tree = loader
-                    .load_tree(&tree_id)
-                    .await
-                    .map_err(|e| fixture_err(BENCH, e.message))?;
-                let ops = loader
-                    .checkout_tree_streaming(dst_dir.path(), &loaded_tree)
-                    .await
-                    .map_err(|e| fixture_err(BENCH, e.message))?;
+                let catalog = Arc::new(CatalogClient::new(
+                    Arc::clone(&store_arc),
+                    CatalogClientConfig::default(),
+                ));
+                let state = Arc::new(
+                    catalog
+                        .resolve_domain(&Domain::Public)
+                        .await
+                        .map_err(|e| fixture_err(BENCH, e))?,
+                );
+                let reader = Arc::new(DemandPackReader::new(
+                    Arc::clone(&catalog),
+                    DEFAULT_OBJECT_CACHE_BYTES,
+                ));
+                let loaded_tree = load_tree_demand(BENCH, &reader, &state, tree_id).await?;
+                let dst_path = dst_dir.path().to_path_buf();
+                let handle = tokio::runtime::Handle::current();
+                let ops = tokio::task::spawn_blocking(move || {
+                    use std::io::Write as _;
+                    execute_checkout_streaming(&dst_path, &loaded_tree, |cref, file| {
+                        let bytes = handle
+                            .block_on(read_content_demand(BENCH, &reader, &state, *cref))
+                            .map_err(|e| terrane_checkout::CheckoutError::Content(e.to_string()))?;
+                        file.write_all(&bytes)
+                            .map_err(|e| terrane_checkout::CheckoutError::Content(e.to_string()))?;
+                        Ok(bytes.len() as u64)
+                    })
+                })
+                .await
+                .map_err(|e| fixture_err(BENCH, e))?
+                .map_err(|e| fixture_err(BENCH, e))?;
                 black_box(ops.len());
                 Ok(counting.snapshot())
             }
