@@ -112,6 +112,11 @@ impl TerraneClient<ReadWrite> {
 }
 
 impl<M: AccessMode> TerraneClient<M> {
+    #[allow(dead_code)]
+    pub(crate) fn read_transport(&self) -> &Arc<dyn ReadTransport> {
+        &self.inner.read
+    }
+
     /// Returns a handle scoped to `domain`, inheriting this client's
     /// compile-time [`AccessMode`].
     #[must_use]
@@ -301,7 +306,7 @@ impl<M: AccessMode> TerraneClient<M> {
 }
 
 impl TerraneClient<ReadWrite> {
-    fn write_transport(&self, op: &'static str) -> Result<&Arc<dyn WriteTransport>> {
+    pub(crate) fn write_transport(&self, op: &'static str) -> Result<&Arc<dyn WriteTransport>> {
         self.inner.write.as_ref().ok_or_else(|| {
             Error::new(
                 ErrorKind::ReadOnly,
@@ -318,8 +323,14 @@ impl TerraneClient<ReadWrite> {
     ///
     /// Returns [`Error`] if writer identity selection or session initialization fails.
     pub fn begin_write(&self, domain: &Domain) -> Result<WriteSession> {
-        let (writer_id, backend) = self.write_transport("begin_write")?.begin_write(domain)?;
-        Ok(WriteSession::new(domain.clone(), writer_id, backend))
+        let wt = self.write_transport("begin_write")?;
+        let (writer_id, backend) = wt.begin_write(domain)?;
+        Ok(WriteSession::new(
+            domain.clone(),
+            writer_id,
+            backend,
+            Arc::clone(wt),
+        ))
     }
 
     /// Appends a signed sequential WAL segment binding `entries` and the

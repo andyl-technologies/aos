@@ -359,6 +359,7 @@ in rec {
       "//crates/terrane/terrane-nar:terrane_nar_test"
       "//crates/terrane/terrane-pack:terrane_pack_test"
       "//crates/terrane/terrane-procedure:terrane_procedure_test"
+      "//crates/terrane/terrane-sdk:sdk_pr3_features_test"
       "//crates/terrane/terrane-sdk:sdk_public_api_test"
       "//crates/terrane/terrane-sdk:terrane_sdk_clippy"
       "//crates/terrane/terrane-sdk:terrane_sdk_doc"

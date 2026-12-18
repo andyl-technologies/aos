@@ -391,6 +391,32 @@ mod syscalls {
             Ok(())
         }
     }
+
+    pub(super) fn spawn_in_new_session(
+        cmd: &mut std::process::Command,
+    ) -> io::Result<std::process::Child> {
+        use std::os::unix::process::CommandExt as _;
+
+        // SAFETY: The `pre_exec` closure invokes only the async-signal-safe
+        // POSIX `setsid(2)` syscall before `execve` and performs no allocations
+        // or locking.
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+        cmd.spawn()
+    }
+}
+
+/// Spawns `cmd` detached into its own Unix session (`setsid(2)`).
+///
+/// # Errors
+///
+/// Returns any underlying `fork`/`exec` I/O error from [`Command::spawn`].
+pub fn spawn_in_new_session(cmd: &mut Command) -> io::Result<std::process::Child> {
+    syscalls::spawn_in_new_session(cmd)
 }
 
 fn cstring_from_bytes(bytes: &[u8], label: &str) -> Result<CString, MountError> {

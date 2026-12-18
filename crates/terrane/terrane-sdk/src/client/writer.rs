@@ -2,6 +2,7 @@
 //! delta-pack uploads and HTTP Gateway WAL pack uploads.
 
 use std::fmt;
+use std::sync::Arc;
 
 #[cfg(feature = "gateway")]
 use terrane_core::base::{ContentRef, Digest, Kind};
@@ -17,7 +18,9 @@ use tokio::io::AsyncRead;
 #[cfg(feature = "gateway")]
 use tokio::io::AsyncReadExt as _;
 
-use crate::client::transport::{BlobReceipt, SealedDelta, UploadedPackRef, WriteSessionBackend};
+use crate::client::transport::{
+    BlobReceipt, SealedDelta, UploadedPackRef, WriteSessionBackend, WriteTransport,
+};
 #[cfg(feature = "gateway")]
 use crate::error::ErrorKind;
 use crate::error::{Error, Result};
@@ -39,19 +42,27 @@ pub struct WriteSession {
     domain: Domain,
     writer_id: WriterId,
     backend: WriteSessionBackend,
+    write_transport: Arc<dyn WriteTransport>,
 }
 
 impl WriteSession {
-    pub(crate) const fn new(
+    pub(crate) fn new(
         domain: Domain,
         writer_id: WriterId,
         backend: WriteSessionBackend,
+        write_transport: Arc<dyn WriteTransport>,
     ) -> Self {
         Self {
             domain,
             writer_id,
             backend,
+            write_transport,
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn write_transport(&self) -> &Arc<dyn WriteTransport> {
+        &self.write_transport
     }
 
     /// Returns the disclosure domain targeted by this write session.
