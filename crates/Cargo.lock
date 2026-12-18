@@ -8817,6 +8817,7 @@ dependencies = [
 name = "terrane-sdk"
 version = "0.1.0"
 dependencies = [
+ "aos-linux-fsverity",
  "async-trait",
  "blake3",
  "bytes",
@@ -8829,11 +8830,17 @@ dependencies = [
  "terrane-authz",
  "terrane-catalog",
  "terrane-cbor",
+ "terrane-checkout",
  "terrane-config",
  "terrane-core",
  "terrane-format",
+ "terrane-host-ipc",
+ "terrane-index",
+ "terrane-mount",
+ "terrane-nar",
  "terrane-pack",
  "terrane-store",
+ "terrane-surfaces",
  "terrane-wire",
  "tokio",
  "tokio-util",
