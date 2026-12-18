@@ -434,6 +434,7 @@
     inherit
       pkgs
       lib
+      aosWorkspaceVendor
       addBuilderOverrides
       defaultWorkspaceSources
       aosBazelWorkspace

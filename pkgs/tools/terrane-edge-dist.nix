@@ -139,6 +139,10 @@ in
     sharedBuildCache = false;
     buildDeps = [buildWasmBindgen buildNodejs];
 
+    passthru.evidenceSources =
+      wasmPackage.passthru.evidenceSources
+      ++ [./terrane-edge-dist.nix];
+
     phases = [
       {
         name = "bindgen";

@@ -21,6 +21,7 @@
   },
   prettyName ? "${osRelease.name} ${osRelease.version} (AOS Sandbox)",
   description ? "Read-only merged-usr root tree with guest systemd PID 1 and native AOS abilities for local sandboxes",
+  evidenceSources ? [],
 }: let
   uniqueByPath = lib.uniqueBy (value: builtins.unsafeDiscardStringContext (builtins.toString value));
 
@@ -119,6 +120,12 @@ in
     pname = name;
     loadNixDb = false;
     setupOnly = true;
+    evidenceSources =
+      [
+        ./mk-sandbox-base.nix
+        sandboxInitConfiguration
+      ]
+      ++ evidenceSources;
     explicitFacade = [
       {
         name = "bash";
