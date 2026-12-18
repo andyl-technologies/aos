@@ -21,10 +21,10 @@ use ed25519_dalek::{SigningKey as DalekSigningKey, VerifyingKey};
 use terrane_authz::pattern::Pattern;
 use terrane_authz::token::{
     TokenBundle as AuthzTokenBundle, attenuate_token_ed25519, decode_token, encode_token,
-    parse_authorization_header,
+    issue_token_ed25519, parse_authorization_header,
 };
 use terrane_authz::{
-    Block, Caveat, Grant, Token, Verb, WRITER_ID_CLAIM_KEY, well_formed, within_limits,
+    Block, Caveat, Grant, RootBlock, Token, Verb, WRITER_ID_CLAIM_KEY, well_formed, within_limits,
 };
 use terrane_core::ident::{hex_decode, hex_encode};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -805,6 +805,53 @@ impl Credentials {
     ))]
     pub fn load_bundle_file(path: impl AsRef<std::path::Path>) -> Result<Self> {
         TokenBundle::load_file(path)?.into_credentials()
+    }
+
+    /// Constructs self-signed direct-store WAL [`Credentials`] for `domain` and
+    /// `writer_id` using `signing_key` as both issuer and holder.
+    ///
+    /// Intended for local `--key-file` or ephemeral direct-store execution when
+    /// no external capability token bundle was supplied. Gateways and verified
+    /// direct stores only accept WAL segments signed with these credentials if
+    /// `signing_key.public_key()` is explicitly trusted in
+    /// [`crate::TrustPolicy::issuer_keys`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::Internal`] if signing or validating the self-issued
+    /// token fails.
+    pub fn self_signed_for_direct(
+        signing_key: SigningKey,
+        domain: &Domain,
+        writer_id: &WriterId,
+    ) -> Result<Self> {
+        let all_pat = Pattern::parse(b"**").ok_or_else(|| {
+            Error::new(
+                ErrorKind::Internal,
+                "static wildcard pattern failed to parse",
+            )
+            .with_operation("credentials_self_signed")
+        })?;
+        let root = RootBlock {
+            subject: writer_id.as_bytes().to_vec(),
+            grants: vec![Grant {
+                domain: domain.to_format(),
+                pattern: all_pat,
+                verbs: vec![Verb::Read, Verb::Fork, Verb::Commit, Verb::Tag, Verb::Admin],
+            }],
+            expiry: u64::MAX - 1,
+            holder: signing_key.public_key().as_bytes().to_vec(),
+            claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), writer_id.as_bytes().to_vec())],
+        };
+        let token = issue_token_ed25519(signing_key.as_dalek(), root).map_err(|err| {
+            Error::new(
+                ErrorKind::Internal,
+                format!("issue self-signed direct WAL token: {err}"),
+            )
+            .with_operation("credentials_self_signed")
+            .with_source(err)
+        })?;
+        Self::from_token_and_key_internal(token, signing_key)
     }
 
     /// Monotonically attenuates these credentials into a narrower [`Credentials`]

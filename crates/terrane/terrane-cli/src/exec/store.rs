@@ -45,7 +45,6 @@ use terrane_format::records::StoreRecord;
 use terrane_format::tree_id::{root_id, written_nodes};
 use terrane_format::tree_load::tree_load;
 use terrane_format::wal_keys::WalKey;
-use terrane_jobs::pack_cache::GatewayPackCache;
 use terrane_jobs::runner::JobCredentials;
 use terrane_pack::verify::decode_and_verify_body;
 use terrane_pack::{
@@ -67,6 +66,7 @@ use terrane_wire::body::ManifestSummary;
 use terrane_wire::gateway::{Effect, StoreOperation};
 use url::Url;
 
+use super::pack_cache::GatewayPackCache;
 use super::{CliError, MAX_TREE_DEPTH, default_permissive_selector, render_path_bytes};
 use crate::parser::{Failure, Invocation, Rev, StoreUrl, View, parse_store_url};
 use crate::token_bundle::read_token_bundle;
@@ -128,11 +128,14 @@ impl AuthCreds {
         })
     }
 
-    pub(super) fn as_job_credentials(&self) -> JobCredentials {
-        JobCredentials {
-            token: self.token.clone(),
-            token_id: self.token_id,
-            signing_seed: self.signing_seed,
+    pub(super) fn as_job_credentials(&self) -> Result<JobCredentials, CliError> {
+        if let Some(ref tok) = self.token {
+            let token_cbor = terrane_authz::encode_token(tok)
+                .map_err(|err| CliError::new(Failure::Corrupt, format!("encode token: {err}")))?;
+            JobCredentials::from_token_cbor_and_seed(&token_cbor, self.signing_seed)
+                .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))
+        } else {
+            Ok(JobCredentials::from_signing_seed(self.signing_seed))
         }
     }
 

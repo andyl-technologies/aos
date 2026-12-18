@@ -3,10 +3,8 @@
 //!
 //! # Module map
 //!
-//! - [`pack_cache`]: shared local disk cache for verified HTTP gateway packs
-//!   and atomic file writes (`GatewayPackCache`, `atomic_write_bytes`).
 //! - [`credentials`]: mode-`0600` `O_NOFOLLOW` token bundle and seed key
-//!   loading (`JobCredentials`).
+//!   loading (`JobCredentials`) backed by `terrane-sdk`.
 //! - [`runner`]: store-backed resumable shard execution (`run_shard`),
 //!   fold-back merging (`fold_job`), and job status inspection.
 //!
@@ -25,21 +23,30 @@
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
-use terrane_authz::TokenSignatureScheme;
-use terrane_catalog::{
-    EntryKind, RecallSet, RouterEnv, ScopedLabel, Selector, Snapshot, Tier, Timestamp, Variant,
-    active_tier_tombstones, check_freshness, classify_empty_tier, effective_recalls,
-    freshness_policy_allowed, is_recalled, select_tiered, sort_tiers_desc, variant_better,
-};
 use terrane_cbor::{CborError, CborValue, decode as cbor_decode, encode as cbor_encode};
-use terrane_core::base::{Digest, valid_utf8_name};
-use terrane_format::commit::SignatureScheme;
+pub use terrane_sdk::{CommitId, Domain, RefName, TrustPolicy};
 use thiserror::Error;
 
 pub mod credentials;
-pub mod pack_cache;
 pub mod runner;
 mod store;
+
+/// Maximum byte length of a single valid Terrane protocol name component.
+const MAX_PROTOCOL_NAME_BYTES: usize = 255;
+
+/// Returns whether `name` is a valid Terrane protocol-level UTF-8 name
+/// component (non-empty, at most 255 bytes, valid UTF-8, not `.` or `..`, and
+/// free of `/`, NUL, and ASCII control characters).
+#[must_use]
+pub fn valid_utf8_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_PROTOCOL_NAME_BYTES
+        && name != b"."
+        && name != b".."
+        && !name.contains(&b'/')
+        && std::str::from_utf8(name).is_ok()
+        && name.iter().all(|&b| b >= 0x20 && b != 0x7F)
+}
 
 /// Error returned when encoding, decoding, or stepping a tree job.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -47,10 +54,6 @@ pub enum JobError {
     /// Underlying canonical CBOR codec error.
     #[error("CBOR error: {0}")]
     Cbor(#[from] CborError),
-
-    /// Underlying gateway pack cache error.
-    #[error("pack cache error: {0}")]
-    PackCache(#[from] pack_cache::PackCacheError),
 
     /// Cursor record failed layout or well-formedness validation.
     #[error("invalid cursor record: {0}")]
@@ -278,7 +281,7 @@ pub struct CursorRecord {
     /// Total number of shards in the job (`0 < total_shards`).
     pub total_shards: u64,
     /// Pinned 32-byte base commit digest whose tree fixes the shard partition.
-    pub base_commit: Digest,
+    pub base_commit: CommitId,
     /// Number of keys in this shard fully processed so far.
     pub cursor: u64,
 }
@@ -346,7 +349,7 @@ pub fn decode_cursor(bytes: &[u8]) -> Result<CursorRecord, JobError> {
     let commit_bytes = items[3]
         .as_bytes()
         .ok_or(JobError::InvalidCursor("baseCommit must be CBOR bytes"))?;
-    let base_commit = Digest::try_from(commit_bytes)
+    let base_commit = CommitId::from_slice(commit_bytes)
         .map_err(|_| JobError::InvalidCursor("baseCommit must be 32 bytes"))?;
     let cursor = items[4]
         .as_uint()
@@ -374,7 +377,7 @@ pub struct PinnedJob<K> {
     /// Job name bytes.
     pub job: Vec<u8>,
     /// Pinned base commit digest.
-    pub base_commit: Digest,
+    pub base_commit: CommitId,
     /// Total number of shards (`> 0`).
     pub total_shards: usize,
     /// Strictly ascending key snapshot read from `base_commit`.
@@ -415,130 +418,6 @@ impl<K: Clone> PinnedJob<K> {
     }
 }
 
-fn pick_max_cursor(records: &[CursorRecord]) -> Option<CursorRecord> {
-    let mut best: Option<&CursorRecord> = None;
-    for r in records.iter().rev() {
-        best = match best {
-            None => Some(r),
-            Some(cur) if cur.cursor < r.cursor => Some(r),
-            Some(cur) => Some(cur),
-        };
-    }
-    best.cloned()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_shard_cursor_in_tier<'a>(
-    recalls: &RecallSet,
-    required_local: &[ScopedLabel],
-    tier: &Tier,
-    key_variants: &'a [Variant],
-    job: &[u8],
-    shard: u64,
-    expected_base_commit: Digest,
-    expected_total_shards: u64,
-    max_cursor: u64,
-) -> (Vec<&'a Variant>, Vec<CursorRecord>) {
-    let tier_all: Vec<&Variant> = key_variants
-        .iter()
-        .filter(|v| v.satisfies_tier(required_local, tier))
-        .collect();
-    let tier_tombs = active_tier_tombstones(required_local, recalls, tier, key_variants);
-    let mut records = Vec::new();
-    for v in &tier_all {
-        if !is_recalled(recalls, v)
-            && v.kind == EntryKind::Live
-            && !tier_tombs.iter().any(|tomb| variant_better(tomb, v))
-            && let Ok(r) = decode_cursor(&v.metadata)
-            && r.job == job
-            && r.shard == shard
-            && r.base_commit == expected_base_commit
-            && r.total_shards == expected_total_shards
-            && r.cursor <= max_cursor
-        {
-            records.push(r);
-        }
-    }
-    (tier_all, records)
-}
-
-/// Authoritative tier-scoped shard cursor resolution over `ns = "jobs"`
-/// (`Terrane.Jobs.resolveShardCursor`).
-///
-/// Enforces freshness against `env`/`snap`/`ts`, merges `snap.recalls` with
-/// uncompacted `extra_recalls`, evaluates tiers strictly in descending priority
-/// order (honoring `allow_fallback_on_miss`, `allow_fallback_on_recall`, and
-/// tombstone deletion barriers), and validates `(job, shard, expected_base_commit,
-/// expected_total_shards, cursor <= max_cursor)`.
-#[must_use]
-#[allow(clippy::too_many_arguments)]
-pub fn resolve_shard_cursor<S: SignatureScheme, A: TokenSignatureScheme>(
-    env: &RouterEnv<'_, S, A>,
-    snap: &Snapshot,
-    ts: Option<&Timestamp>,
-    sel: &Selector,
-    variants: &[Variant],
-    job: &[u8],
-    shard: u64,
-    expected_base_commit: Digest,
-    expected_total_shards: u64,
-    max_cursor: u64,
-    extra_recalls: &RecallSet,
-) -> Option<CursorRecord> {
-    if !freshness_policy_allowed(env.min_freshness, sel.freshness) {
-        return None;
-    }
-    if !check_freshness(
-        env.sig_scheme,
-        env.snapshot_keys,
-        env.ts_keys,
-        env.catalog_id,
-        &env.domain,
-        sel.freshness,
-        sel.local_floor_seq,
-        env.now,
-        snap,
-        ts,
-    ) {
-        return None;
-    }
-
-    let target_key = job_key(job, shard);
-    let key_variants: Vec<Variant> = variants
-        .iter()
-        .filter(|v| v.ns == JOBS_NAMESPACE && v.key == target_key)
-        .cloned()
-        .collect();
-    let recalls = effective_recalls(snap, extra_recalls);
-    let tiers = sort_tiers_desc(&sel.tiers);
-
-    select_tiered(
-        |tier| {
-            let (tier_all, records) = resolve_shard_cursor_in_tier(
-                &recalls,
-                &sel.required_local,
-                tier,
-                &key_variants,
-                job,
-                shard,
-                expected_base_commit,
-                expected_total_shards,
-                max_cursor,
-            );
-            match pick_max_cursor(&records) {
-                Some(win) => terrane_catalog::TierOutcome::Selected(win),
-                None => {
-                    let tier_tombs =
-                        active_tier_tombstones(&sel.required_local, &recalls, tier, &key_variants);
-                    let had_recalled = tier_all.iter().any(|v| is_recalled(&recalls, v));
-                    classify_empty_tier(!tier_tombs.is_empty(), had_recalled)
-                }
-            }
-        },
-        &tiers,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -551,7 +430,7 @@ mod tests {
             job: b"reindex".to_vec(),
             shard: 2,
             total_shards: 8,
-            base_commit: Digest::from([0xAB; 32]),
+            base_commit: CommitId::from_bytes([0xAB; 32]),
             cursor: 42,
         };
         let Ok(encoded) = encode_cursor(&record) else {
@@ -572,7 +451,7 @@ mod tests {
         let keys: Vec<String> = (0..6).map(|i| format!("k{i}")).collect();
         let job = PinnedJob {
             job: b"transform".to_vec(),
-            base_commit: Digest::from([0x22; 32]),
+            base_commit: CommitId::from_bytes([0x22; 32]),
             total_shards: 2,
             keys: keys.clone(),
         };

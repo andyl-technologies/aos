@@ -8747,23 +8747,12 @@ dependencies = [
 name = "terrane-jobs"
 version = "0.1.0"
 dependencies = [
- "async-trait",
- "bytes",
- "ed25519-dalek",
  "serde_json",
  "tempfile",
- "terrane-authz",
- "terrane-catalog",
  "terrane-cbor",
- "terrane-config",
- "terrane-core",
- "terrane-format",
- "terrane-pack",
- "terrane-store",
+ "terrane-sdk",
  "thiserror 2.0.18",
  "tokio",
- "url",
- "zeroize",
 ]
 
 [[package]]

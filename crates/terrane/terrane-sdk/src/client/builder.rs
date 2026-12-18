@@ -22,12 +22,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use terrane_config::{StoreUrl, parse_store_url};
 use terrane_core::ident::hex_encode;
+use terrane_format::records::StoreRecord;
 use terrane_pack::SEAL_AT;
 #[cfg(feature = "gateway")]
 use terrane_store::HttpGatewayClient;
 use terrane_store::{
-    CatalogClient, CatalogClientConfig, Clock, DEFAULT_HOTCACHE_SHARD_CACHE_BYTES,
+    CatalogClient, CatalogClientConfig, Clock, CreateOutcome, DEFAULT_HOTCACHE_SHARD_CACHE_BYTES,
     DEFAULT_INDEX_CACHE_BYTES, DEFAULT_OBJECT_CACHE_BYTES, DEFAULT_PACK_DIR_SHARD_CACHE_BYTES,
     DEFAULT_PACK_RANGE_CACHE_BYTES, MAX_WAL_PUBLISH_RETRIES, NonceSource, ObjectStore, OpenMode,
     OsNonceSource, PROBE_PAYLOAD_A, PROBE_PAYLOAD_B, Route, ScopedStore, SystemClock, TypedStore,
@@ -37,12 +39,14 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::client::handle::{Client, ReadOnlyClient, TerraneClient};
 use crate::client::transport::{
-    DirectReadTransport, DirectWriteTransport, ReadConsistency, ReadTransport, WriteTransport,
+    DirectReadTransport, DirectWriteTransport, ReadConsistency, ReadTransport, StoreInfo,
+    WriteTransport,
 };
 #[cfg(feature = "gateway")]
 use crate::client::transport::{GatewayReadTransport, GatewayWriteTransport, HybridReadTransport};
 use crate::error::{Error, ErrorKind, Result};
 use crate::types::crypto::Credentials;
+use crate::types::ids::CatalogId;
 use crate::types::naming::EndpointUrl;
 use crate::types::provenance::{
     QuorumPolicy, Selector, SnapshotTrust, Tier, TrustPolicy, WriteCapability,
@@ -455,6 +459,64 @@ impl DirectStoreSpec {
         Self::Gcs(config)
     }
 
+    /// Initializes the store's immutable `STORE` descriptor if absent, or reads
+    /// and returns the existing descriptor's [`StoreInfo`] when already
+    /// initialized.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if opening the backend, generating entropy, writing
+    /// the descriptor, or decoding an existing `STORE` record fails.
+    pub async fn init_store(&self) -> Result<StoreInfo> {
+        let (backend, _clock, nonces) = self.open_backend(false).await?;
+        let uuid = nonces
+            .next_nonce()
+            .map_err(|err| Error::from_store_error("init_store", Some("STORE".to_owned()), err))?;
+        let rec = StoreRecord::new(uuid);
+        let encoded = rec.encode().map_err(|err| {
+            Error::new(ErrorKind::Internal, format!("encode STORE record: {err}"))
+                .with_operation("init_store")
+                .with_source(err)
+        })?;
+
+        match backend
+            .create("STORE", Bytes::from(encoded))
+            .await
+            .map_err(|err| Error::from_store_error("init_store", Some("STORE".to_owned()), err))?
+        {
+            CreateOutcome::Created { store_now, .. } => Ok(StoreInfo {
+                store_uuid: rec.uuid,
+                catalog_id: CatalogId::from_bytes(rec.catalog_id()),
+                store_now,
+            }),
+            CreateOutcome::Taken => {
+                let got = backend
+                    .get("STORE")
+                    .await
+                    .map_err(|err| {
+                        Error::from_store_error("init_store", Some("STORE".to_owned()), err)
+                    })?
+                    .ok_or_else(|| {
+                        Error::new(ErrorKind::NotFound, "STORE descriptor disappeared")
+                            .with_operation("init_store")
+                    })?;
+                let existing = StoreRecord::decode(&got.value).map_err(|err| {
+                    Error::new(
+                        ErrorKind::IntegrityViolation,
+                        format!("invalid STORE record: {err}"),
+                    )
+                    .with_operation("init_store")
+                    .with_source(err)
+                })?;
+                Ok(StoreInfo {
+                    store_uuid: existing.uuid,
+                    catalog_id: CatalogId::from_bytes(existing.catalog_id()),
+                    store_now: got.store_now,
+                })
+            }
+        }
+    }
+
     async fn open_backend(
         &self,
         read_only: bool,
@@ -658,6 +720,152 @@ impl ClientBuilder {
             write_gateway,
             credentials,
         })
+    }
+
+    /// Parses a Terrane store URL (`file://`, `s3://`, `gs://`, `https://`, or
+    /// `http://`) and reads standard cloud/cache environment variables
+    /// (`AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL`,
+    /// `GCS_ENDPOINT_URL`, `GCS_REGION`, `GCS_ACCESS_KEY_ID`,
+    /// `GCS_SECRET_ACCESS_KEY`, `GCS_SESSION_TOKEN`, `GCS_OAUTH_TOKEN`,
+    /// `TERRANE_PACK_CACHE`, `XDG_CACHE_HOME`, `HOME`) to construct a
+    /// [`ClientBuilder`].
+    ///
+    /// For `http://` endpoints on non-loopback hosts, `allow_insecure_http`
+    /// must be `true`; otherwise construction fails closed with
+    /// [`ErrorKind::InvalidConfig`]. Gateway URLs require `credentials` to be
+    /// `Some`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] if `store_url` is malformed, uses
+    /// an unsupported scheme or disabled backend feature, violates the
+    /// plaintext-HTTP policy, or lacks required gateway credentials.
+    pub fn from_store_url_and_env(
+        store_url: &str,
+        credentials: Option<Credentials>,
+        trust: TrustPolicy,
+        allow_insecure_http: bool,
+    ) -> Result<Self> {
+        let _ = (&credentials, &trust, allow_insecure_http);
+        if let Some(parsed) = parse_store_url(store_url) {
+            match parsed {
+                StoreUrl::File(path) => {
+                    #[cfg(feature = "direct-fs")]
+                    {
+                        return Ok(Self::direct(DirectStoreSpec::fs(path), trust));
+                    }
+                    #[cfg(not(feature = "direct-fs"))]
+                    {
+                        let _ = path;
+                        return Err(Error::invalid_config(
+                            "file:// store URL requires the `direct-fs` feature in terrane-sdk",
+                        ));
+                    }
+                }
+                StoreUrl::S3 { bucket, prefix } => {
+                    #[cfg(feature = "direct-s3")]
+                    {
+                        let region = non_empty_env("AWS_REGION")
+                            .or_else(|| non_empty_env("AWS_DEFAULT_REGION"))
+                            .unwrap_or_else(|| "us-east-1".to_owned());
+                        let mut cfg = S3StoreConfig::new(bucket, region)?.with_prefix(prefix);
+                        if let Some(raw_ep) = non_empty_env("AWS_ENDPOINT_URL") {
+                            let ep = parse_endpoint_with_policy(&raw_ep, allow_insecure_http)?;
+                            cfg = cfg.with_endpoint_url(ep).with_force_path_style(true);
+                        }
+                        return Ok(Self::direct(DirectStoreSpec::s3(cfg), trust));
+                    }
+                    #[cfg(not(feature = "direct-s3"))]
+                    {
+                        let _ = (bucket, prefix);
+                        return Err(Error::invalid_config(
+                            "s3:// store URL requires the `direct-s3` feature in terrane-sdk",
+                        ));
+                    }
+                }
+                StoreUrl::Gs { bucket, prefix } => {
+                    #[cfg(feature = "direct-s3")]
+                    if let (Some(access), Some(secret)) = (
+                        non_empty_env("GCS_ACCESS_KEY_ID"),
+                        non_empty_env("GCS_SECRET_ACCESS_KEY"),
+                    ) {
+                        let region =
+                            non_empty_env("GCS_REGION").unwrap_or_else(|| "auto".to_owned());
+                        let raw_ep = non_empty_env("GCS_ENDPOINT_URL")
+                            .unwrap_or_else(|| "https://storage.googleapis.com".to_owned());
+                        let ep = parse_endpoint_with_policy(&raw_ep, allow_insecure_http)?;
+                        let creds = S3StaticCredentials::new(
+                            access,
+                            secret,
+                            non_empty_env("GCS_SESSION_TOKEN"),
+                        )?;
+                        let cfg = S3StoreConfig::new(bucket, region)?
+                            .with_prefix(prefix)
+                            .with_endpoint_url(ep)
+                            .with_force_path_style(true)
+                            .with_gcs_interop(true)
+                            .with_credentials(creds);
+                        return Ok(Self::direct(DirectStoreSpec::s3(cfg), trust));
+                    }
+
+                    #[cfg(feature = "direct-gcs")]
+                    {
+                        let mut cfg = GcsStoreConfig::new(bucket)?.with_prefix(prefix);
+                        if let Some(raw_ep) = non_empty_env("GCS_ENDPOINT_URL") {
+                            let ep = parse_endpoint_with_policy(&raw_ep, allow_insecure_http)?;
+                            cfg = cfg.with_endpoint_url(ep);
+                        }
+                        if let Some(token) = non_empty_env("GCS_OAUTH_TOKEN") {
+                            cfg = cfg
+                                .with_auth(GcsAuth::StaticBearerToken(GcsBearerToken::new(token)?));
+                        }
+                        return Ok(Self::direct(DirectStoreSpec::gcs(cfg), trust));
+                    }
+                    #[cfg(not(feature = "direct-gcs"))]
+                    {
+                        let _ = (bucket, prefix);
+                        return Err(Error::invalid_config(
+                            "gs:// store URL requires the `direct-gcs` (or `direct-s3` with HMAC keys) feature in terrane-sdk",
+                        ));
+                    }
+                }
+                StoreUrl::Gateway(_) => {
+                    return Self::gateway_from_raw_url(store_url, credentials, allow_insecure_http);
+                }
+            }
+        }
+        if store_url.starts_with("http://") {
+            return Self::gateway_from_raw_url(store_url, credentials, allow_insecure_http);
+        }
+        Err(Error::invalid_config(format!(
+            "invalid store URL `{store_url}`"
+        )))
+    }
+
+    fn gateway_from_raw_url(
+        raw_url: &str,
+        credentials: Option<Credentials>,
+        allow_insecure_http: bool,
+    ) -> Result<Self> {
+        #[cfg(feature = "gateway")]
+        {
+            let endpoint = parse_endpoint_with_policy(raw_url, allow_insecure_http)?;
+            let creds = credentials.ok_or_else(|| {
+                Error::invalid_config("gateway store URL requires capability token credentials")
+            })?;
+            let mut builder = Self::gateway(endpoint, creds);
+            if let Some(cache_dir) = resolve_env_pack_cache_dir() {
+                builder = builder.gateway_pack_cache_dir(cache_dir);
+            }
+            Ok(builder)
+        }
+        #[cfg(not(feature = "gateway"))]
+        {
+            let _ = (raw_url, credentials, allow_insecure_http);
+            Err(Error::invalid_config(
+                "HTTP(S) gateway store URL requires the `gateway` feature in terrane-sdk",
+            ))
+        }
     }
 
     /// Configures an allowlist of trusted home gateway base URLs accepted on
@@ -1013,12 +1221,45 @@ pub(crate) fn build_catalog_config(
         index_cache_bytes: budgets.pack_indexes,
         pack_range_cache_bytes: budgets.pack_ranges,
         require_store_record: true,
-        require_trusted_issuers: true,
+        require_trusted_issuers: !trust.is_unverified_local_dev(),
         require_signed_snapshots,
         require_signed_timestamps,
         max_freshness_clock_skew_secs: trust.freshness().max_clock_skew_secs(),
         load_endorsements: true,
     }
+}
+
+#[cfg(any(feature = "gateway", feature = "direct-s3", feature = "direct-gcs"))]
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+#[cfg(any(feature = "gateway", feature = "direct-s3", feature = "direct-gcs"))]
+fn parse_endpoint_with_policy(raw: &str, allow_insecure_http: bool) -> Result<EndpointUrl> {
+    if allow_insecure_http {
+        EndpointUrl::parse_insecure_http_for_dev(raw)
+    } else {
+        EndpointUrl::parse(raw)
+    }
+}
+
+#[cfg(feature = "gateway")]
+fn resolve_env_pack_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env("TERRANE_PACK_CACHE") {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(xdg) = non_empty_env("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(xdg).join("terrane").join("gateway-packs"));
+    }
+    if let Some(home) = non_empty_env("HOME") {
+        return Some(
+            PathBuf::from(home)
+                .join(".cache")
+                .join("terrane")
+                .join("gateway-packs"),
+        );
+    }
+    None
 }
 
 pub(crate) fn default_selector_for_trust(

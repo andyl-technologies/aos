@@ -360,6 +360,25 @@ impl TerraneClient<ReadWrite> {
         ))
     }
 
+    /// Starts a new streaming [`WriteSession`] targeting an explicit [`WriterId`]
+    /// authorized by this client's credentials or [`crate::WriteCapability`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] if `writer_id` is not authorized by
+    /// the client's write capability or conflicts with a token-bound `writer_id`
+    /// claim, or another [`Error`] if session initialization fails.
+    pub fn begin_write_as(&self, domain: &Domain, writer_id: WriterId) -> Result<WriteSession> {
+        let wt = self.write_transport("begin_write_as")?;
+        let (writer_id, backend) = wt.begin_write_as(domain, writer_id)?;
+        Ok(WriteSession::new(
+            domain.clone(),
+            writer_id,
+            backend,
+            Arc::clone(wt),
+        ))
+    }
+
     /// Appends a signed sequential WAL segment binding `entries` and the
     /// uploaded delta packs in `delta`.
     ///
@@ -634,6 +653,18 @@ impl DomainClient<ReadWrite> {
     /// Returns [`Error`] if writer setup fails.
     pub fn begin_write(&self) -> Result<WriteSession> {
         self.client.begin_write(&self.domain)
+    }
+
+    /// Starts a new streaming [`WriteSession`] in this domain targeting an
+    /// explicit authorized [`WriterId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidConfig`] if `writer_id` is not authorized by
+    /// this client's write capability or token claims, or another [`Error`] if
+    /// session initialization fails.
+    pub fn begin_write_as(&self, writer_id: WriterId) -> Result<WriteSession> {
+        self.client.begin_write_as(&self.domain, writer_id)
     }
 
     /// Publishes a signed WAL segment referencing `delta` and `entries` into this domain.
