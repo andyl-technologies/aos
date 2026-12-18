@@ -7,7 +7,7 @@
 //! flakiness while failing closed if a change regresses:
 //!
 //! 1. **Bounded `O(LRU)` heap growth** (`ShardedReplayCache`, `IndexedQueues`
-//!    S3-FIFO steady-state churn, and `DirectObjectLoader` `O(target)` demand
+//!    S3-FIFO steady-state churn, and `DemandPackReader` `O(target)` demand
 //!    checkout vs `O(store)`).
 //! 2. **`O(N log N)` 50,000-entry compaction retention/pack-dir & 1,000-manifest
 //!    GC scaling** (bounded per-entry / per-manifest heap and shared-shard I/O
@@ -35,16 +35,20 @@ use terrane_bench::suites::scale::{
 };
 use terrane_bench::suites::surfaces::verify_all_four_surfaces_roundtrip;
 use terrane_cached::IndexedQueues;
-use terrane_cli::DirectObjectLoader;
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::ident::object_id;
-use terrane_format::commit::{Ed25519StrictScheme, StoredCommit, encode_commit, sign_commit};
+use terrane_format::commit::{
+    Ed25519StrictScheme, StoredCommit, decode_commit, encode_commit, sign_commit,
+};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{NONCE_BYTES, StoreKey};
-use terrane_format::node::{StoredEntry, StoredNode, encode_node};
+use terrane_format::node::{StoredEntry, StoredNode, decode_node, encode_node};
 use terrane_format::records::StoreRecord;
 use terrane_pack::{PackBody, PackBuilder, encode_index, index_of};
-use terrane_store::{MemoryBucket, ObjectStore};
+use terrane_store::{
+    CatalogClient, CatalogClientConfig, DEFAULT_OBJECT_CACHE_BYTES, DemandPackReader, MemoryBucket,
+    ObjectStore,
+};
 use tokio::sync::Mutex;
 
 #[global_allocator]
@@ -133,7 +137,7 @@ async fn gate_bounded_lru_heap_growth_and_demand_checkout() {
         "IndexedQueues arena churn grew live heap by {queue_live_growth} B (limit 512 KiB)"
     );
 
-    // 3. `DirectObjectLoader` demand checkout of one 16 KiB file from a 12 MiB
+    // 3. `DemandPackReader` demand checkout of one 16 KiB file from a 12 MiB
     //    store MUST transfer and allocate `O(target)` rather than `O(store)`.
     let bucket = MemoryBucket::with_clock(1_700_000_000, 0);
     let store_rec = StoreRecord::new([0xA7; 16]);
@@ -270,25 +274,36 @@ async fn gate_bounded_lru_heap_growth_and_demand_checkout() {
     let live_before_demand = ALLOCATOR.live_bytes();
     ALLOCATOR.reset_window();
     counting.reset_counters();
-    let mut loader = DirectObjectLoader::open(dyn_store, &Domain::Public)
+    let catalog = Arc::new(CatalogClient::new(
+        dyn_store,
+        CatalogClientConfig::default(),
+    ));
+    let state = catalog
+        .resolve_domain(&Domain::Public)
         .await
-        .unwrap_or_else(|e| panic!("open loader: {}", e.message));
-    let commit = loader
-        .load_commit(&commit_id)
+        .unwrap_or_else(|e| panic!("resolve domain: {e}"));
+    let reader = DemandPackReader::new(Arc::clone(&catalog), DEFAULT_OBJECT_CACHE_BYTES);
+    let commit_raw = reader
+        .get_object_in_state(&state, Kind::Commit, commit_id)
         .await
-        .unwrap_or_else(|e| panic!("load commit: {}", e.message));
-    let _tree = loader
-        .load_tree(&commit.tree)
+        .unwrap_or_else(|e| panic!("load commit: {e}"))
+        .unwrap_or_else(|| panic!("commit missing"));
+    let commit = decode_commit(&commit_raw).unwrap_or_else(|e| panic!("decode commit: {e}"));
+    let tree_raw = reader
+        .get_object_in_state(&state, Kind::Node, commit.tree)
         .await
-        .unwrap_or_else(|e| panic!("load tree: {}", e.message));
-    let fetched = loader
-        .read_file_content(&ContentRef::Inline(target_chunk_id))
+        .unwrap_or_else(|e| panic!("load tree: {e}"))
+        .unwrap_or_else(|| panic!("tree missing"));
+    let _tree = decode_node(&tree_raw).unwrap_or_else(|e| panic!("decode tree: {e}"));
+    let fetched = reader
+        .get_object_in_state(&state, Kind::Chunk, target_chunk_id)
         .await
-        .unwrap_or_else(|e| panic!("load file: {}", e.message));
+        .unwrap_or_else(|e| panic!("load file: {e}"))
+        .unwrap_or_else(|| panic!("chunk missing"));
     let demand_snap = ALLOCATOR.snapshot_window();
     let demand_io = counting.snapshot();
 
-    assert_eq!(fetched, target_payload);
+    assert_eq!(fetched.as_ref(), target_payload.as_slice());
     let total_transferred = demand_io.get_bytes + demand_io.get_range_bytes;
     assert!(
         total_transferred <= 1024 * 1024,

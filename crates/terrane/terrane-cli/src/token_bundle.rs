@@ -14,7 +14,6 @@ use std::fmt;
 use std::path::Path;
 
 use terrane_authz::{Token, TokenBundle as WireTokenBundle};
-use terrane_cbor::CborError;
 use terrane_config::secret::{SecretError, load_secret_file, write_secret_file_atomic};
 use thiserror::Error;
 use zeroize::Zeroize;
@@ -28,10 +27,6 @@ pub const TOKEN_BUNDLE_MODE: u32 = 0o600;
 /// Error returned while encoding, decoding, reading, or writing a token bundle.
 #[derive(Debug, Error)]
 pub enum BundleError {
-    /// Canonical CBOR encoding or decoding failed.
-    #[error("CBOR error: {0}")]
-    Cbor(#[from] CborError),
-
     /// Inner Terrane capability token failed validation or encoding.
     #[error("token error: {0}")]
     Token(#[from] terrane_authz::AuthzError),
