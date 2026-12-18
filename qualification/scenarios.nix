@@ -75,7 +75,6 @@
     else null;
 
   nativeAbilityScenarioIds = [
-    "ability-crucible-baseline"
     "ability-native-adapter-matrix"
     "ability-native-recovery"
   ];
@@ -218,10 +217,6 @@
   nativeOperationSpec = nativeOperationRegistration.nativeOperationSpec;
 
   nativeAbilityScenarios = lib.optionalAttrs (hostPlatform.system == "x86_64-linux") {
-    ability-crucible-baseline = mkNativeAbilityScenario {
-      scenarioId = "ability-crucible-baseline";
-      source = ../tests/fleet/ability-crucible-baseline.nix;
-    };
     ability-native-adapter-matrix = testing.mkQualificationAbilityScenario {
       name = "aos-qualification-ability-native-adapter-matrix";
       identity = qualificationExecutorIdentity;

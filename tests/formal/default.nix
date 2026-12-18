@@ -4,12 +4,8 @@
 ##! proof is one), and runs the model's axiom audit. Each model's executable
 ##! then replays its conformance vectors, which the implementation of each
 ##! part must reproduce. See `docs/engineering/sandbox/formal-model.md`,
-##! `docs/engineering/hub/formal-model.md`, `docs/engineering/crucible/formal-model.md`,
-##! and `formal/terrane/Terrane.lean`.
-{
-  pkgs,
-  crucibleConformance ? null,
-}: let
+##! `docs/engineering/hub/formal-model.md`, and `formal/terrane/Terrane.lean`.
+{pkgs}: let
   # Lake's build directory is local state, never model source.
   modelSource = name:
     builtins.path {
@@ -47,46 +43,30 @@
         }
       ];
     };
-in
-  {
-    sandbox = mkModelCheck {
-      name = "sandbox";
-      library = "Sandbox";
-      # One directory per command holds an input and an expected file per case.
-      replayMode = "directory";
-      executable = "sandbox-model";
-    };
+in {
+  sandbox = mkModelCheck {
+    name = "sandbox";
+    library = "Sandbox";
+    # One directory per command holds an input and an expected file per case.
+    replayMode = "directory";
+    executable = "sandbox-model";
+  };
 
-    hub = mkModelCheck {
-      name = "hub";
-      library = "Hub";
-      # One file per command holds its cases. The executable replays them all
-      # and fails on a differing answer, a file with no command, or a command
-      # with no file.
-      replayMode = "hub";
-      executable = "hub-model";
-    };
+  hub = mkModelCheck {
+    name = "hub";
+    library = "Hub";
+    # One file per command holds its cases. The executable replays them all
+    # and fails on a differing answer, a file with no command, or a command
+    # with no file.
+    replayMode = "hub";
+    executable = "hub-model";
+  };
 
-    terrane = mkModelCheck {
-      name = "terrane";
-      library = "Terrane";
-      # One directory per command holds an input and an expected file per case.
-      replayMode = "directory";
-      executable = "terrane-model";
-    };
-
-    crucible = mkModelCheck {
-      name = "crucible";
-      library = "Crucible";
-      # One file per command holds its cases. The executable replays them all
-      # in a single process and fails on a differing answer, a file with no
-      # command, or a command with no file.
-      replayMode = "hub";
-      executable = "crucible-model";
-    };
-  }
-  // (
-    if crucibleConformance != null
-    then {crucible-conformance = crucibleConformance;}
-    else {}
-  )
+  terrane = mkModelCheck {
+    name = "terrane";
+    library = "Terrane";
+    # One directory per command holds an input and an expected file per case.
+    replayMode = "directory";
+    executable = "terrane-model";
+  };
+}
