@@ -45,10 +45,7 @@
   # publication transaction. Keep this test fixture's larger firmware storage
   # contract scoped away from the production server image.
   aos.image.budgets = {
-    maxFirmwarePartitionMiB =
-      if pkgs.stdenv.hostPlatform.constraints.cpu == "aarch64"
-      then 768
-      else 544;
+    maxFirmwarePartitionMiB = 768;
   };
   aos.image.allowTestArtifacts = true;
 

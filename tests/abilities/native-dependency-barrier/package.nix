@@ -15,7 +15,7 @@ mkDerivation {
       script = ''
         mkdir -p "$out/bin"
         printf '#!${python3}/bin/python3\n' > "$out/bin/native-dependency-barrier"
-        cat native-dependency-barrier.py >> "$out/bin/native-dependency-barrier"
+        cat "$src/native-dependency-barrier.py" >> "$out/bin/native-dependency-barrier"
         chmod 0555 "$out/bin/native-dependency-barrier"
       '';
     }
