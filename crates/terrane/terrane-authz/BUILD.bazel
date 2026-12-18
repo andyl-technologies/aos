@@ -4,7 +4,7 @@ load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//crates/terrane:terrane_internal"])
 
 PACKAGE = aos_rust_package(
     name = "terrane-authz",
@@ -52,4 +52,12 @@ aos_rust_doc(
 aos_rust_doc_test(
     name = "terrane_authz_doc_test",
     crate = ":terrane_authz",
+)
+
+filegroup(
+    name = "manifests",
+    srcs = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
 )

@@ -5,7 +5,7 @@ load("//tools/bazel/rules:package.bzl", "aos_package")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc", "aos_rust_doc_test")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//crates/terrane:terrane_internal"])
 
 PACKAGE = aos_rust_package(
     name = "terrane-edge",
@@ -75,6 +75,7 @@ aos_package(
         ":terrane_edge_wasm": "terrane_edge.wasm",
     },
     target_compatible_with = ["@platforms//cpu:wasm32"],
+    visibility = ["//visibility:public"],
 )
 
 rust_test(
@@ -98,4 +99,12 @@ aos_rust_doc(
 aos_rust_doc_test(
     name = "terrane_edge_doc_test",
     crate = ":terrane_edge",
+)
+
+filegroup(
+    name = "manifests",
+    srcs = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
 )

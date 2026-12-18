@@ -29,3 +29,11 @@ rust_test(
     name = "aos_sandbox_core_test",
     crate = ":aos_sandbox_core",
 )
+
+filegroup(
+    name = "manifests",
+    srcs = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
+)

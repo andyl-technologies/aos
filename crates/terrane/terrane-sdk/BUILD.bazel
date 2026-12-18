@@ -287,3 +287,16 @@ aos_rust_doc_test(
     name = "terrane_sdk_doc_test",
     crate = ":terrane_sdk_full",
 )
+
+filegroup(
+    name = "manifests",
+    srcs = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
+)
+
+filegroup(
+    name = "sdk_sources",
+    srcs = glob(["src/**/*.rs"]),
+)

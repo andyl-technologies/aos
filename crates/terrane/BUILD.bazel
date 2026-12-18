@@ -2,6 +2,32 @@ load("//tools/bazel/rules:package.bzl", "aos_package")
 
 package(default_visibility = ["//visibility:public"])
 
+package_group(
+    name = "terrane_internal",
+    packages = [
+        "//crates/terrane/...",
+    ],
+)
+
+package_group(
+    name = "compactor_only",
+    packages = [
+        "//crates/terrane/terrane-bench/...",
+        "//crates/terrane/terrane-compact/...",
+        "//crates/terrane/terrane-conformance/...",
+    ],
+)
+
+package_group(
+    name = "gc_only",
+    packages = [
+        "//crates/terrane/terrane-bench/...",
+        "//crates/terrane/terrane-cli/...",
+        "//crates/terrane/terrane-conformance/...",
+        "//crates/terrane/terrane-gc/...",
+    ],
+)
+
 aos_package(
     name = "package",
     artifacts = {

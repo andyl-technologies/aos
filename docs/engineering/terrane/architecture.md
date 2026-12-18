@@ -8,10 +8,11 @@ collection are coordinated solely through atomic conditional create
 (`If-None-Match: *` / `ifGenerationMatch=0`) and conditional swap
 (`If-Match` / `ifGenerationMatch=<gen>`).
 
-This page maps the nine programs, their trust boundaries, the demand-driven
-streaming pipeline, storage backends, stock client surfaces, and host-cache
-isolation. See [crate-structure.md](crate-structure.md) for the 31-crate
-dependency graph and [glossary.md](glossary.md) for terminology.
+This page maps the nine programs, their trust boundaries, the public
+`terrane-sdk` library boundary, the demand-driven streaming pipeline, storage
+backends, stock client surfaces, and host-cache isolation. See
+[crate-structure.md](crate-structure.md) for the 32-crate dependency graph and
+[glossary.md](glossary.md) for terminology.
 
 ## Nine-program privilege split (`Terrane.Programs`)
 
@@ -35,6 +36,65 @@ continuously audited against
 | `terrane-compact` | `terrane-compact` (`425:425`) | `CreateSwap` | `terrane_compact_profile()` (`TSYNC`), `Type=notify`, `MemoryMax`, role `0400` `EnvironmentFile` | Non-deleting L0->L1 compactor (`compactor_never_deletes`), online sparse-pack repacker, and sole reader (`0400`) of Snapshot and Timestamp signing seeds (`one_compactor_signing_keys`) |
 | `terrane-job` | Caller | Direct or Gateway | — | Runs sharded tree jobs, writes `ns = "jobs"` WAL `CursorRecord`s, folds shards |
 | `terrane-edge` | Cloudflare Worker | Read-only R2 (`get_object`, `list_prefix`) | WASM sandbox | Stateless 6-route zero-trust Hotcache reader; returns `421` to home gateway for everything else |
+
+## Public Rust SDK boundary (`terrane-sdk`)
+
+[`crates/terrane/terrane-sdk`](../../../crates/terrane/terrane-sdk/Cargo.toml)
+is the **sole public Rust library boundary** into Terrane — used both by
+external applications and by first-party AOS crates (`aos-sandbox`,
+`aos-build-broker`, `terrane-cli` user commands, `terrane-jobs`,
+`terrane-tiers`, and `terrane-fuse`'s host-cache client). All internal
+protocol, format, HTTP, IPC, and cloud-SDK types remain hidden behind opaque
+wrappers; internal `crates/terrane/*` crates are private implementation
+details.
+
+- **Capability-generic client handles**: `TerraneClient<M: AccessMode>` and
+  `DomainClient<M: AccessMode>` parameterize read vs. write authority with a
+  sealed `AccessMode` marker (`ReadOnly` / `ReadWrite`), exposed through
+  ergonomic aliases `ReadOnlyClient`, `Client` (`TerraneClient<ReadWrite>`),
+  `ReadOnlyDomainClient`, and `ReadWriteDomainClient`. Mutating methods exist
+  strictly on `ReadWrite` handles so attempting a write on `ReadOnlyClient`
+  fails at compile time, and connecting a `ReadOnlyClient` opens direct stores
+  in `OpenMode::ReadOnly` with zero write probes.
+- **Fail-closed trust, credentials, and write capabilities**: `TrustPolicy`
+  deliberately omits `Default` and requires explicit issuer/snapshot/timestamp
+  trust roots (or an explicit `TrustPolicy::unverified_local_dev()` opt-in).
+  `Credentials` encapsulates mode-`0600` Ed25519 token bundles and offline
+  monotonic attenuation without ever exposing raw token minting. Direct-store
+  mutations require a `WriteCapability` that opens bucket routes strictly in
+  `OpenMode::CreateOnly` on `<domain>/wal/<writer>/` and provenance prefixes —
+  never `OpenMode::ReadWrite` (delete) or `OpenMode::CreateSwap` (compactor).
+- **Orthogonal Cargo features and Bazel targets**: callers pay only for the
+  capabilities they link. Cargo features (`auth`, `serde`, `gateway`,
+  `direct-fs`, `direct-s3`, `direct-gcs`, `direct-all`, `host-cache`, `index`,
+  `trees`, `mount`, `surfaces`, `archive`, `test-support`, `full`) map to six
+  Bazel targets in `crates/terrane/terrane-sdk/BUILD.bazel`:
+  - `:terrane_sdk_types` (`auth`, `serde`) — transport-free validated types
+  - `:terrane_sdk_host_cache` (`host-cache`, `index`) — strictly network-less,
+    Tokio-less, auth-less Unix-socket IPC client and structural index reader
+    linked by `terrane-fuse`
+  - `:terrane_sdk` (`auth`, `gateway`, `serde`) — default HTTP gateway client
+  - `:terrane_sdk_local` (`gateway`, `direct-fs`, `trees`, `host-cache`,
+    `index`, `mount`, `surfaces`, `archive`, `serde`) — local + gateway stack
+    linked by `aos-sandbox` and `aos-build-broker`
+  - `:terrane_sdk_full` (`full`) — all transports including S3 and GCS
+  - `:terrane_sdk_test_support` (`testonly = True`) — deterministic in-memory
+    `TestStore`, `FaultInjector`, and `TestHostCache` test doubles
+- **Custom user cache namespaces (`TRNCACHE1`)**: `CustomCache` (under feature
+  `surfaces`) encodes custom application cache metadata with `GenericCacheMeta`
+  v1 (`TRNCACHE1`), supporting eviction priority strata, bounded user metadata,
+  and `verify_refs_exist` cross-entry protection references traced uniformly by
+  `terrane-compact` retention and `terrane-gc`.
+- **Bazel visibility lockdown and automated audit**:
+  [`crates/terrane/BUILD.bazel`](../../../crates/terrane/BUILD.bazel) defines
+  three package groups (`//crates/terrane:terrane_internal`,
+  `//crates/terrane:compactor_only`, and `//crates/terrane:gc_only`). Every
+  internal `crates/terrane/*/BUILD.bazel` crate is locked to its narrowest
+  package group — only `terrane-sdk` keeps `//visibility:public` as a library
+  target — and `terrane-conformance:capability_audit` fails closed if any
+  non-Terrane crate bypasses `terrane-sdk`, if `terrane-sdk` pulls a privileged
+  daemon crate or leaks internal symbols, if `terrane-fuse` pulls network or
+  async dependencies, or if any internal Bazel package re-widens visibility.
 
 ## Storage backends and streaming `ObjectStore`
 
@@ -64,7 +124,8 @@ at half-window, and verifying `STORE` UUID before destructive phases.
 ## Demand-driven catalog and streaming pack pipeline
 
 Every Terrane reader and writer (`terraned`, `terrane-cli`, `terrane-jobs`,
-`terrane-tiers`, and `aos-sandbox`) runs on four bounded-memory abstractions in
+`terrane-tiers`, and — strictly via `terrane-sdk` — `aos-sandbox` and
+`aos-build-broker`) runs on four bounded-memory abstractions in
 `terrane-store` rather than eagerly hydrating whole stores or buffering large
 artifacts in RAM:
 

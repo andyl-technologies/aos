@@ -404,6 +404,7 @@ in {
       "crates/linux/aos-linux-fsverity"
       "crates/linux/aos-linux-project-quota"
       "crates/linux/aos-linux-seccomp"
+      "crates/sandbox"
       "crates/terrane"
     ];
     extraFiles = [
