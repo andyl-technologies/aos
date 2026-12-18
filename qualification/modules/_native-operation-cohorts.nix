@@ -23,47 +23,49 @@
   canonicalRequired = builtins.sort (left: right: builtins.lessThan (operationKey left) (operationKey right)) requiredOperations;
   required = keys canonicalRequired;
   selected = lib.unique (lib.concatMap (cohort: keys cohort.qualification.matrixSpec.required_operations) cohorts);
-  registered = map (cohort: let
-    qualification = cohort.qualification;
-    specification = qualification.matrixSpec;
-    evaluation = qualification.selectedEvaluation;
-    adoption = qualification.adoptionEvaluation;
-    companions = qualification.candidateRuntimeCompanions;
-  in
-    assert qualification ? adoptionEvaluation;
-    assert specification.schema == "aos.qualification.native-operation-matrix-spec";
-    assert specification.required_operations != [];
-    assert specification.surface.adapters != [];
-    assert fullPolicySurface specification.surface;
-    assert specification.cells == normalizedPolicy.cellsFor specification.surface;
-    assert qualification.qualifiedCells != [];
-    assert builtins.sort builtins.lessThan qualification.qualifiedCells
-    == builtins.sort builtins.lessThan specification.applicability.applicable_cell_ids;
-    assert builtins.length qualification.qualifiedCells == builtins.length (lib.unique qualification.qualifiedCells);
-    assert builtins.attrNames evaluation == ["locator" "role" "scenario_sources"];
-    assert builtins.elem evaluation.role ["candidate-baseline" "scenario"];
-    assert evaluation.role != "candidate-baseline" || evaluation.scenario_sources == [];
-    assert builtins.attrNames adoption == ["locator" "role" "scenario_sources"];
-    assert builtins.elem adoption.role ["candidate-baseline" "scenario"];
-    assert adoption.role != "candidate-baseline" || adoption.scenario_sources == [];
-    assert companions == map (locator: {evaluation = locator;}) (lib.unique [evaluation.locator adoption.locator]); {
-      id = cohort.name;
-      requiredInputs = qualification.requiredInputs or [];
-      execution =
-        qualification.execution
-        or {
-          bootInput = "candidate-image";
-          fixtureRole = null;
-          recordsGuestKernel = true;
-        };
-      report = {kind = "matrix";};
-      matrixSpec = specification;
-      selectedEvaluation = evaluation;
-      adoptionEvaluation = adoption;
-      inherit (qualification) qualifiedCells candidateRuntimeCompanions extraClosures setupBody;
-      inherit (cohort) testScript;
-    })
-  cohorts;
+  registered = builtins.sort (left: right: builtins.lessThan left.id right.id) (
+    map (cohort: let
+      qualification = cohort.qualification;
+      specification = qualification.matrixSpec;
+      evaluation = qualification.selectedEvaluation;
+      adoption = qualification.adoptionEvaluation;
+      companions = qualification.candidateRuntimeCompanions;
+    in
+      assert qualification ? adoptionEvaluation;
+      assert specification.schema == "aos.qualification.native-operation-matrix-spec";
+      assert specification.required_operations != [];
+      assert specification.surface.adapters != [];
+      assert fullPolicySurface specification.surface;
+      assert specification.cells == normalizedPolicy.cellsFor specification.surface;
+      assert qualification.qualifiedCells != [];
+      assert builtins.sort builtins.lessThan qualification.qualifiedCells
+      == builtins.sort builtins.lessThan specification.applicability.applicable_cell_ids;
+      assert builtins.length qualification.qualifiedCells == builtins.length (lib.unique qualification.qualifiedCells);
+      assert builtins.attrNames evaluation == ["locator" "role" "scenario_sources"];
+      assert builtins.elem evaluation.role ["candidate-baseline" "scenario"];
+      assert evaluation.role != "candidate-baseline" || evaluation.scenario_sources == [];
+      assert builtins.attrNames adoption == ["locator" "role" "scenario_sources"];
+      assert builtins.elem adoption.role ["candidate-baseline" "scenario"];
+      assert adoption.role != "candidate-baseline" || adoption.scenario_sources == [];
+      assert companions == map (locator: {evaluation = locator;}) (lib.unique [evaluation.locator adoption.locator]); {
+        id = cohort.name;
+        requiredInputs = qualification.requiredInputs or [];
+        execution =
+          qualification.execution
+          or {
+            bootInput = "candidate-image";
+            fixtureRole = null;
+            recordsGuestKernel = true;
+          };
+        report = {kind = "matrix";};
+        matrixSpec = specification;
+        selectedEvaluation = evaluation;
+        adoptionEvaluation = adoption;
+        inherit (qualification) qualifiedCells candidateRuntimeCompanions extraClosures setupBody;
+        inherit (cohort) testScript;
+      })
+    cohorts
+  );
 in
   assert required != [];
   assert cohorts != [];
