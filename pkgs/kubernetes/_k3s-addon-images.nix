@@ -79,7 +79,9 @@
       inherit name maxClosureMiB;
       pkgs = buildPackages;
       roots = imageRoots;
-      maxDevelopmentPayloadMiB = 1;
+      # Single-output runtime closures (bash -> ncurses, iptables -> libpcap)
+      # include ~2-3 MiB of headers and static archives.
+      maxDevelopmentPayloadMiB = 4;
     };
     deploymentArtifact = ociTools.mkDeploymentArtifact {
       pkgs = {inherit buildPackages runCommand writeTextFile;};

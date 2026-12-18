@@ -116,13 +116,16 @@
         {
           aos.system.version = "9999.0.0-image-rollback";
 
-          # This qualification image deliberately carries the guest agent and
-          # binutils-backed recovery inspection used by the A/B rollout harness.
-          # Structured-ability callers also name the Python interpreter for
-          # their in-guest boundary observer. Keep those exact roots explicit
-          # while inheriting the measured full-host image limits.
+          # This qualification image deliberately carries the guest agent,
+          # initrd fallback control, and binutils-backed recovery inspection
+          # used by the A/B rollout harness. Structured-ability callers also
+          # name the Python interpreter for their in-guest boundary observer.
+          # Keep those exact roots explicit and reserve download headroom for
+          # the added fixture payload and signed recovery UKI.
           aos.image.allowTestArtifacts = true;
           aos.image.testArtifactRoots = [pkgs.binutils] ++ extraTestArtifactRoots;
+          aos.image.budgets.maxDownloadMiB =
+            lib.mkIf (pkgs.stdenv.hostPlatform.constraints.cpu == "x86_64") 896;
 
           # The fleet machine module bakes deterministic interface naming into the
           # initial UKI. Preserve that test-machine ABI in the independently built
@@ -239,6 +242,8 @@
       rolloutPolicy.module
       bootFaultModule
       {
+        aos.image.budgets.maxDownloadMiB =
+          lib.mkIf (pkgs.stdenv.hostPlatform.constraints.cpu == "x86_64") 896;
         environment.systemPackages = testPackages;
         aos.packages.aos-test-agent = {
           package = pkgs.aos-test-agent;
