@@ -8676,7 +8676,6 @@ dependencies = [
 name = "terrane-fuse"
 version = "0.1.0"
 dependencies = [
- "aos-linux-fsverity",
  "aos-linux-seccomp",
  "clap",
  "libc",
@@ -8684,10 +8683,9 @@ dependencies = [
  "tempfile",
  "terrane-config",
  "terrane-core",
- "terrane-host-ipc",
- "terrane-host-model",
  "terrane-index",
  "terrane-mount",
+ "terrane-sdk",
  "terrane-wire",
  "thiserror 2.0.18",
  "tracing",
@@ -8931,10 +8929,12 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "ed25519-dalek",
  "hex",
  "rustix",
  "tempfile",
  "terrane-core",
+ "terrane-sdk",
  "terrane-store",
  "thiserror 2.0.18",
  "tokio",

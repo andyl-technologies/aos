@@ -12,12 +12,14 @@ bytes.workspace = true
 hex.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 terrane-core.workspace = true
+terrane-sdk = { workspace = true, features = ["full"] }
 terrane-store = { path = "../terrane-store" }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
 tempfile.workspace = true
 
 [lints]

@@ -751,6 +751,25 @@ impl ReadTransport for FaultingReadTransport {
     async fn load_recall_set(&self, domain: &Domain) -> Result<terrane_catalog::recall::RecallSet> {
         self.inner.load_recall_set(domain).await
     }
+
+    async fn read_wal(
+        &self,
+        domain: &Domain,
+        writer: &WriterId,
+        seq: u64,
+    ) -> Result<Option<BlobChunk>> {
+        if let Some(fault) = self.faults.take(FaultTarget::CatalogRead) {
+            return Err(fault.into_error("read_wal"));
+        }
+        self.inner.read_wal(domain, writer, seq).await
+    }
+
+    async fn list_catalog_manifests(&self, domain: &Domain) -> Result<Vec<String>> {
+        if let Some(fault) = self.faults.take(FaultTarget::CatalogRead) {
+            return Err(fault.into_error("list_catalog_manifests"));
+        }
+        self.inner.list_catalog_manifests(domain).await
+    }
 }
 
 struct FaultingWriteTransport {

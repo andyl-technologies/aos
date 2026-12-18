@@ -5,12 +5,13 @@
 //! networking, authorization tokens, object stores, nor sealers. Every metadata
 //! reply is answered directly from a validated structural index, and non-empty
 //! file descriptors are obtained from `terrane-cached` over Unix-domain-socket
-//! CBOR IPC (`terrane-host-ipc`) under the mount's lease.
+//! IPC via `terrane-sdk`'s network-less `host-cache` and `index` modules under
+//! the mount's lease.
 //!
 //! # Module map
 //!
 //! - [`error`]: [`FuseError`] for index loading, protocol framing, passthrough
-//!   ioctls, and IPC errors.
+//!   ioctls, and host-cache IPC errors.
 //! - [`state`]: pure FUSE request state machine matching `Terrane.Fuse.step`
 //!   (per-inode `nlookup`, per-inode refcounted passthrough [`Backing`],
 //!   [`Handle::EmptyFile`], `FUSE_DESTROY`, and `READDIRPLUS` sentinel rules).
@@ -18,9 +19,9 @@
 //!   `libfuse` C dependency).
 //! - [`passthrough`]: narrow `FUSE_DEV_IOC_BACKING_OPEN` /
 //!   `FUSE_DEV_IOC_BACKING_CLOSE` ioctl wrappers.
-//! - [`server`]: safe fs-verity/owned-buffer index loader, `terrane-host-ipc`
-//!   cache client, and multi-threaded `/dev/fuse` worker server releasing the
-//!   connection lock around every blocking IPC RPC.
+//! - [`server`]: multi-threaded `/dev/fuse` worker server backed by
+//!   `terrane_sdk::index::LoadedIndex` and `terrane_sdk::host_cache::HostCacheOps`,
+//!   releasing the connection lock around every blocking IPC RPC.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]

@@ -164,8 +164,8 @@ pub use client::{S3StaticCredentials, S3StoreConfig};
 pub use error::{Error, ErrorKind, Result, RetryAdvice};
 #[cfg(feature = "host-cache")]
 pub use host_cache::{
-    HostCacheClient, HostCacheError, HostCacheErrorCode, HostCacheOps, LeaseGuard,
-    LeaseRenewerConfig, SealedHandle,
+    HostCacheClient, HostCacheError, HostCacheErrorCode, HostCacheOps, LeaseAcquired, LeaseGuard,
+    LeaseRenewal, LeaseRenewerConfig, OpenedSealed, SealedHandle,
 };
 #[cfg(feature = "index")]
 pub use index::{
