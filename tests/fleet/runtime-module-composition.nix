@@ -4,7 +4,6 @@
   mkSystem,
   pkgs,
   qualificationImage ? false,
-  forwardObserverToCrucible ? false,
   extraRuntimeModules ? [],
   extraHostModule ? "",
   additionalClosures ? [],
@@ -13,7 +12,6 @@
   advisoryReport = import ./_runtime-advisory-report.nix {inherit pkgs;};
   observer = import ./_ability-execution-observer.nix {
     inherit lib pkgs;
-    forwardToCrucible = forwardObserverToCrucible;
   };
   extraSource = builtins.toFile "runtime-module-extra-policy.nix" ''
     { lib, ... }: {

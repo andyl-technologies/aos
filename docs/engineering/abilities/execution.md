@@ -184,8 +184,8 @@ The controller exposes durable boundaries to an optional observer
 (`aos_activation::activation::Boundary`): `IntentDurable`,
 `DispatchStarted`, `DispatchReturned`, `OutcomeDurable`, `ObservationStarted`,
 and `ObservationReturned`. Production execution without an observer needs no
-Crucible closure; `aos-activation-crucible` and
-`modules/profiles/ability-crucible.nix` provide the optional instrumentation.
+observer service closure; `pkgs/tests/_aos-ability-boundary-observer/` provides
+the test-only boundary observer harness.
 
 `DispatchStarted` precedes the adapter call and does not prove that the handler
 ran. When observation is configured as required, observer failure stops progress.

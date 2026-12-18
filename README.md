@@ -27,8 +27,6 @@ Check the [support-status matrix](docs/users/aos/support-status.md) before plann
   console, HTTP API, and the registry and cache protocols used by `apr`, `apm`,
   Git, and Nix. It is also the planned distribution point for AOS system
   images.
-- **[Crucible](docs/users/crucible/)** provides deterministic state-space
-  exploration and debugging for unmodified QEMU guests.
 - **[Terrane](docs/users/terrane/)** is a content-addressed object store with
   branchable filesystem trees, FUSE and composefs mounts, and opt-in
   Nix/REAPI/OCI/Actions cache surfaces.
@@ -44,8 +42,6 @@ Check the [support-status matrix](docs/users/aos/support-status.md) before plann
   AOS qualification and destination orchestration use `aos maintain release`.
 - [Registry operator documentation](docs/users/registry/) covers hosting,
   signing, publishing, staged rollouts, and incident response.
-- [Crucible documentation](docs/users/crucible/) covers deterministic
-  exploration, reproduction, debugging, and CI.
 - [Terrane documentation](docs/users/terrane/) covers branchable trees,
   capability tokens and provenance, host caching and mounts, daemon operations,
   artifact-cache surfaces, sharded jobs, and the Cloudflare edge worker.
@@ -56,7 +52,7 @@ Check the [support-status matrix](docs/users/aos/support-status.md) before plann
   package security, image production, repository development, and tests.
 - [Engineering documentation](docs/engineering/README.md) explains how each
   component is implemented and why, including build, boot, packages,
-  registries, Hub, releases, Crucible, and Terrane.
+  registries, Hub, releases, and Terrane.
 
 ## Contributing
 
@@ -69,8 +65,7 @@ may open pull requests. Before changing packages, images, or build tooling,
 read:
 
 - the [contribution requirements](CONTRIBUTING.md), which cover contributor
-  authorization, the DCO sign-off, and the license-boundary checks that apply
-  before a change is merged;
+  authorization and licensing requirements that apply before a change is merged;
 - the [development builds guide](docs/engineering/build/development-builds.md)
   for the development shell, `aos-dev`, and the build caches; and
 - the [maintainer guide](docs/maintainers/) for source builds, checks, and
@@ -87,7 +82,7 @@ external-signing workflow, durable kernel updates, and complete runtime
 
 Original AOS code is generally licensed under the
 [Apache License 2.0](LICENSE). The repository and its distributions also contain
-separately licensed components, including QEMU and its Crucible integration.
+separately licensed third-party and upstream components.
 GitHub's Apache-2.0 label describes that default; it does not describe every
 component in this multi-license repository. The
 [licensing guide](docs/legal/README.md) points to the authoritative component

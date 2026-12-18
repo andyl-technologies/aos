@@ -31,7 +31,7 @@ The sections [Build the source tree](#build-the-source-tree),
 | [Review package security](package-security.md) | Review build isolation, declared privileges, service confinement, and host effects |
 | [Dependency advisory gate](dependency-advisories.md) | Refresh the advisory snapshot and record dispositions for `checks.advisories` |
 | [Native Hub vulnerability scanning](grype-scanning.md) | Build Grype/Syft, refresh the pinned vulnerability database, and inspect OCI delivery scan coverage |
-| [Licensing](../legal/README.md) | Find the license that applies to a component and the Crucible/QEMU boundary rules |
+| [Licensing](../legal/README.md) | Find the license that applies to a component and the distribution requirements |
 
 ## Maintain packages
 
@@ -79,13 +79,6 @@ Application packages have a separate
 
 Registry producers and release automation outside the hosted registries should
 continue with the [registry operator documentation](../users/registry/).
-
-## Qualify Crucible
-
-| Page | Use it to |
-| --- | --- |
-| [Crucible live QEMU verification scope](../engineering/crucible/testing-and-gates.md#live-qemu-verification-scope) | Tell component tests apart from live QEMU evidence |
-| [Crucible campaign performance baseline](../engineering/crucible/campaigns/performance-and-validation.md#pinning-the-performance-baseline) | Collect and pin the reference baseline for `gate:campaign-performance` |
 
 ## Qualify Terrane
 
@@ -212,7 +205,7 @@ the evaluation checks.
 | --- | --- |
 | [`stdenv/`](../../stdenv/) and [`pkgs/`](../../pkgs/) | Bootstrap chain, toolchain, and package graph |
 | [`lib/`](../../lib/), [`modules/`](../../modules/), and [`systems/`](../../systems/) | Module framework and image variants |
-| [`crates/`](../../crates/) | AOS tools, registry services, Crucible, and Terrane |
+| [`crates/`](../../crates/) | AOS tools, registry services, and Terrane |
 | [`tests/`](../../tests/) | Evaluation, build, VM, fleet, and integration coverage |
 
 ## Runtime ability infrastructure

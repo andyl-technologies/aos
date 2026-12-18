@@ -99,7 +99,7 @@ pub struct BenchmarkReport {
 }
 
 // Benchmark harness wall-clock timing is intentionally isolated here and never
-// enters deterministic Crucible state paths.
+// enters deterministic state paths.
 #[allow(clippy::disallowed_methods)]
 fn time_sync<F, T>(f: F) -> (Duration, T)
 where

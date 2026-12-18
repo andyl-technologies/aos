@@ -24,8 +24,8 @@ under `packages.x86_64-linux` plus a native `qualification-executor` alias.
   companion (`smokeTest` recipe probe) with frozen artifact bindings. Covers
   only `package-function`, never whole-system activation or recovery.
 - **Native ability gates:** `ability-native-activation`,
-  `ability-native-kubernetes`, `ability-native-recovery`,
-  `ability-crucible-baseline`, and `ability-native-adapter-matrix` are
+  `ability-native-kubernetes`, `ability-native-recovery`, and
+  `ability-native-adapter-matrix` are
   release-scoped over the complete finalized artifact set (`aos.qualification.native-operation-spec`
   and per-cohort `native-operation-matrix-spec`, including interruption,
   cancellation, rejection, and teardown cases). Every dispatched attempt binds

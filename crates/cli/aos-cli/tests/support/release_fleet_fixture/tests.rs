@@ -271,11 +271,11 @@ fn production_candidate_phases_select_the_fleet_cases() -> Result<()> {
         ids
     };
 
-    // Staging retains five native obligations, delivery, four package
+    // Staging retains four native obligations, delivery, four package
     // cells, and four Linux disk/container claims. The native matrix and
     // disk update claims bind the frozen predecessor bundle.
     let staging = cases(QualificationPhase::Staging)?;
-    assert_eq!(staging.len(), 14);
+    assert_eq!(staging.len(), 13);
     let native_requirements: Vec<_> = requirements(&staging)
         .into_iter()
         .filter(|id| id.starts_with("ability-"))
@@ -283,7 +283,6 @@ fn production_candidate_phases_select_the_fleet_cases() -> Result<()> {
     assert_eq!(
         native_requirements,
         [
-            "ability-crucible-baseline",
             "ability-native-activation",
             "ability-native-adapter-matrix",
             "ability-native-kubernetes",

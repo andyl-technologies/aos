@@ -242,60 +242,6 @@ in {
     ];
   };
 
-  crucibleWorkspace = pkgs.mkAosBazelWorkspace {
-    root = ../..;
-    sourceDirectories = [
-      "formal/crucible/vectors"
-      "tools/bazel/toolchains"
-      "tools/bazel/rules"
-      "tests/crucible/fixtures"
-      "crates/activation/aos-activation"
-      "crates/activation/aos-activation-crucible"
-      "crates/artifacts/aos-artifact-evidence"
-      "crates/core/aos-core"
-      "crates/core/aos-crypto"
-      "crates/core/aos-fs"
-      "crates/core/aos-http"
-      "crates/core/aos-proc"
-      "crates/crucible/crucible-campaign"
-      "crates/crucible/crucible-cli"
-      "crates/crucible/crucible-control-api"
-      "crates/crucible/crucible-control-client"
-      "crates/crucible/crucible-control-server"
-      "crates/crucible/crucible-daemon"
-      "crates/crucible/crucible-determinism"
-      "crates/crucible/crucible-device"
-      "crates/crucible/crucible-engine"
-      "crates/crucible/crucible-guest"
-      "crates/crucible/crucible-node-format"
-      "crates/crucible/crucible-node-transport"
-      "crates/crucible/crucible-qemu-debug-gateway"
-      "crates/crucible/crucible-qemu-host"
-      "crates/crucible/crucible-qemu-plugin"
-      "crates/crucible/crucible-qemu-protocol"
-      "crates/crucible/crucible-qemu-shmem"
-      "crates/crucible/crucible-ram"
-      "crates/crucible/crucible-session"
-      "crates/crucible/crucible-sqlite-heap"
-      "crates/crucible/crucible-store"
-      "crates/crucible/crucible-store-s3"
-      "crates/crucible/crucible-symbolize"
-      "crates/crucible/crucible-test-support"
-      "crates/linux/aos-linux-project-quota"
-      "crates/modules/aos-module-format"
-    ];
-    analysisTargets = [
-      "//crates/activation/aos-activation-crucible:package"
-      "//crates/crucible/crucible-cli:package"
-      "//crates/crucible/crucible-guest:package"
-      "//crates/crucible/crucible-qemu-debug-gateway:package"
-      "//crates/crucible/crucible-qemu-plugin:package"
-      "//crates/crucible/crucible-qemu-protocol:license_check"
-      "//crates/crucible/crucible-qemu-shmem:license_check"
-      "//crates/crucible/crucible-store:crucible_store"
-    ];
-  };
-
   devParityWorkspace = pkgs.mkAosBazelWorkspace {
     root = ../..;
     sourceDirectories = [
@@ -325,8 +271,6 @@ in {
       "crates/core/aos-fs"
       "crates/core/aos-http"
       "crates/core/aos-proc"
-      "crates/crucible/crucible-qemu-protocol"
-      "crates/crucible/crucible-test-support"
       "crates/hub/aos-hub-api"
       "crates/hub/aos-hub-client"
       "crates/linux/aos-linux-project-quota"
@@ -371,8 +315,6 @@ in {
       "//crates/core/aos-crypto:aos_crypto_doc"
       "//crates/core/aos-proc:aos_proc_clippy"
       "//crates/core/aos-proc:aos_proc_doc"
-      "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol_clippy"
-      "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol_doc"
       "//crates/packages/aos-build-api:aos_build_api_clippy"
       "//crates/packages/aos-build-api:aos_build_api_doc"
       "//crates/packages/aos-nix-cache:aos_nix_cache_doc"

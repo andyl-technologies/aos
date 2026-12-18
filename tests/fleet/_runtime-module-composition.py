@@ -18,8 +18,6 @@ RECOVERY_FINDINGS = {}
 NATIVE_IDENTITY_FIELDS = ("transaction", "effect", "revision", "action", "journal_sequence")
 
 
-# Bound to `runtime` because tests/fleet/ability-crucible-baseline.nix appends
-# assertions that call `read_json(...)` directly.
 def read_json(path):
     return guest_read_json(runtime, path, coreutils=COREUTILS)
 

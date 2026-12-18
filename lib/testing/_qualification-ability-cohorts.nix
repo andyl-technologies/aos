@@ -175,7 +175,6 @@
   ))}";
 
   validated = assert builtins.elem scenarioId [
-    "ability-crucible-baseline"
     "ability-native-activation"
     "ability-native-adapter-matrix"
     "ability-native-recovery"

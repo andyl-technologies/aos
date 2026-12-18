@@ -76,13 +76,12 @@ class BusAndSocketsTests(NativeHandlerTestCase):
                 service(), service=name, activation_owner="manager", auto_start=False,
             )
             for key, name in {
-                "ability-crucible.adapter": "aos-ability-crucible",
                 "boundary-observer.controller": "aos-ability-boundary-controller",
             }.items()
         }
         expected_links = {
             f"multi-user.target.wants/{name}.service": f"../{name}.service"
-            for name in ["aos-ability-crucible", "aos-ability-boundary-controller"]
+            for name in ["aos-ability-boundary-controller"]
         }
 
         with tempfile.TemporaryDirectory() as root:

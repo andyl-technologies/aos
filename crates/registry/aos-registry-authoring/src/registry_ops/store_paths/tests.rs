@@ -61,14 +61,14 @@ fn publish_platform_preserves_native_fallback_for_legacy_outputs() {
 #[test]
 fn raw_internal_component_publication_is_rejected() {
     let tmp = TempDir::new().unwrap();
-    let qemu = tmp
+    let component = tmp
         .path()
-        .join("0000000000000000000000000000000a-qemu-crucible");
-    write_internal_release_policy(&qemu, "build-1");
+        .join("0000000000000000000000000000000a-internal-component");
+    write_internal_release_policy(&component, "build-1");
 
     let error = validate_store_path_release_policy_in_closure(
-        &release_policy_info(&qemu, vec![]),
-        &[qemu.to_string_lossy().into_owned()],
+        &release_policy_info(&component, vec![]),
+        &[component.to_string_lossy().into_owned()],
     )
     .unwrap_err();
     let rendered = format!("{error:#}");
@@ -79,17 +79,19 @@ fn raw_internal_component_publication_is_rejected() {
 fn unmarked_wrapper_around_internal_component_is_rejected() {
     let tmp = TempDir::new().unwrap();
     let wrapper = tmp.path().join("0000000000000000000000000000000a-wrapper");
-    let qemu = tmp.path().join("0000000000000000000000000000000b-qemu");
+    let component = tmp
+        .path()
+        .join("0000000000000000000000000000000b-component");
     fs::create_dir_all(&wrapper).unwrap();
-    write_internal_release_policy(&qemu, "build-1");
+    write_internal_release_policy(&component, "build-1");
     let error = validate_store_path_release_policy_in_closure(
         &release_policy_info(
             &wrapper,
-            vec![extract_hash(qemu.to_str().unwrap()).to_owned()],
+            vec![extract_hash(component.to_str().unwrap()).to_owned()],
         ),
         &[
             wrapper.to_string_lossy().into_owned(),
-            qemu.to_string_lossy().into_owned(),
+            component.to_string_lossy().into_owned(),
         ],
     )
     .unwrap_err();
@@ -101,18 +103,20 @@ fn plugin_shaped_wrapper_around_internal_component_is_rejected() {
     let tmp = TempDir::new().unwrap();
     let plugin = tmp
         .path()
-        .join("0000000000000000000000000000000a-crucible-qemu-plugin");
-    let qemu = tmp.path().join("0000000000000000000000000000000b-qemu");
+        .join("0000000000000000000000000000000a-component-plugin");
+    let component = tmp
+        .path()
+        .join("0000000000000000000000000000000b-component");
     fs::create_dir_all(&plugin).unwrap();
-    write_internal_release_policy(&qemu, "build-1");
+    write_internal_release_policy(&component, "build-1");
     let error = validate_store_path_release_policy_in_closure(
         &release_policy_info(
             &plugin,
-            vec![extract_hash(qemu.to_str().unwrap()).to_owned()],
+            vec![extract_hash(component.to_str().unwrap()).to_owned()],
         ),
         &[
             plugin.to_string_lossy().into_owned(),
-            qemu.to_string_lossy().into_owned(),
+            component.to_string_lossy().into_owned(),
         ],
     )
     .unwrap_err();
@@ -122,26 +126,28 @@ fn plugin_shaped_wrapper_around_internal_component_is_rejected() {
 #[test]
 fn complete_aggregate_publication_retains_matching_source() {
     let tmp = TempDir::new().unwrap();
-    let suite = tmp.path().join("0000000000000000000000000000000a-crucible");
-    let qemu = tmp
+    let suite = tmp
         .path()
-        .join("0000000000000000000000000000000b-qemu-crucible");
+        .join("0000000000000000000000000000000a-aggregate-suite");
+    let component = tmp
+        .path()
+        .join("0000000000000000000000000000000b-internal-component");
     let source = tmp
         .path()
-        .join("0000000000000000000000000000000c-qemu-crucible-source");
+        .join("0000000000000000000000000000000c-corresponding-source");
     fs::create_dir_all(suite.join("nix-support")).unwrap();
-    write_internal_release_policy(&qemu, "build-1");
+    write_internal_release_policy(&component, "build-1");
     fs::create_dir_all(source.join("nix-support")).unwrap();
     fs::write(
-        source.join("nix-support/qemu-crucible-source-build-info"),
-        "qemu_build_id=build-1\n",
+        source.join("nix-support/aos-corresponding-source-info"),
+        "build_id=build-1\n",
     )
     .unwrap();
     fs::write(
         suite.join(RELEASE_POLICY_RELATIVE_PATH),
         format!(
             "policy_version=1\nartifact_role=aggregate-release-root\nstandalone_release=true\npair_count=1\npair_1_component_path={}\npair_1_corresponding_source_path={}\npair_1_identity=build-1\n",
-            qemu.display(),
+            component.display(),
             source.display()
         ),
     )
@@ -149,7 +155,7 @@ fn complete_aggregate_publication_retains_matching_source() {
     let paired = release_policy_info(
         &suite,
         vec![
-            extract_hash(qemu.to_str().unwrap()).to_string(),
+            extract_hash(component.to_str().unwrap()).to_string(),
             extract_hash(source.to_str().unwrap()).to_string(),
         ],
     );
@@ -157,7 +163,7 @@ fn complete_aggregate_publication_retains_matching_source() {
         &paired,
         &[
             suite.to_string_lossy().into_owned(),
-            qemu.to_string_lossy().into_owned(),
+            component.to_string_lossy().into_owned(),
             source.to_string_lossy().into_owned(),
         ],
     )

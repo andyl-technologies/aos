@@ -2,7 +2,6 @@
 {
   pkgs,
   workspaces,
-  crucible-guest-package,
   crossAarch64Pkgs ? null,
 }: let
   inherit
@@ -84,7 +83,6 @@ in rec {
         [
           pkgs.binutils
           pkgs.python3
-          crucible-guest-package
           nix-store-provider-package
           ebpf-lsm-package
           ebpf-net-package
@@ -94,7 +92,6 @@ in rec {
       ''
         READELF=${pkgs.lib.escapeShellArg "${pkgs.binutils}/bin/readelf"}
         PYTHON3=${pkgs.lib.escapeShellArg "${pkgs.python3}/bin/python3"}
-        CRUCIBLE_GUEST_PKG=${pkgs.lib.escapeShellArg "${crucible-guest-package}"}
         NIX_STORE_PROVIDER_PKG=${pkgs.lib.escapeShellArg "${nix-store-provider-package}"}
         EBPF_LSM_PKG=${pkgs.lib.escapeShellArg "${ebpf-lsm-package}"}
         EBPF_NET_PKG=${pkgs.lib.escapeShellArg "${ebpf-net-package}"}
@@ -125,8 +122,6 @@ in rec {
       "//crates/cli/aos-cli:aos_cli_doc"
       "//crates/core/aos-core:aos_core_clippy"
       "//crates/core/aos-core:aos_core_doc"
-      "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol_clippy"
-      "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol_doc"
       "//crates/packages/aos-build-api:aos_build_api_clippy"
       "//crates/packages/aos-build-api:aos_build_api_doc"
       "//crates/packages/aos-nix-cache:aos_nix_cache_doc"
@@ -143,7 +138,6 @@ in rec {
       "//crates/cli/aos-cli:aos_cli_doc_test"
       "//crates/cli/aos-cli:cli_separation_test"
       "//crates/core/aos-core:aos_core_doc_test"
-      "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol_doc_test"
       "//crates/packages/aos-build-api:aos_build_api_doc_test"
       "//crates/packages/aos-build-api:decode_limits_test"
       "//crates/packages/aos-nix-cache:aos_nix_cache_doc_test"

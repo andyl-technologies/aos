@@ -3,8 +3,7 @@
   lib,
   pkgs,
   external ? false,
-  forwardToCrucible ? false,
-  crucibleSocket ? "/run/aos/ability-crucible/controller.sock",
+  forwardSocketPath ? null,
 }: let
   package = pkgs.aos-ability-boundary-observer;
   settings = import ../../pkgs/tests/_aos-ability-boundary-observer/settings.nix;
@@ -15,10 +14,7 @@
       if external
       then "external-test-mount"
       else "managed-service";
-    forwardSocketPath =
-      if forwardToCrucible
-      then crucibleSocket
-      else null;
+    inherit forwardSocketPath;
   };
   asNix = value: "builtins.fromJSON ${builtins.toJSON (builtins.toJSON value)}";
   source = builtins.toFile "aos-execution-observer-policy.nix" ''

@@ -222,7 +222,6 @@
         AOS_PACKAGE_RUNTIME=/run/aos/aos-package-runtime
       '';
       "configuration_provider.env" = "";
-      "crucible_plugin.env" = "";
       "hub_worker.env" = "";
       "nftables.env" = "";
       "zfs.env" = "";
@@ -404,7 +403,7 @@
   };
   mkAosBazelCheck = arguments: mkAosBazelBuild (arguments // {command = "test";});
   defaultWorkspaceSources = {
-    sourceDirectories = ["api/proto" "crates" "formal/terrane/vectors" "tests/crucible/fixtures" "tools/bazel"];
+    sourceDirectories = ["api/proto" "crates" "formal/terrane/vectors" "tools/bazel"];
     extraFiles = [
       "formal/terrane/BUILD.bazel"
       "pkgs/security/BUILD.bazel"

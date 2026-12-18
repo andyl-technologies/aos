@@ -69,12 +69,9 @@ network-isolated Nix sandboxes and in direct host development builds.
   install directly from an existing `mkAosBazelBuild` when `build` is supplied):
   the `aos` / `apm` / `apr` CLIs, `accache`, `aos-reapi-local`, native
   activation and runtime providers (including static ELF providers and CO-RE
-  eBPF programs), Hub services (`aos-hub`, `aos-hub-dialect-tests`, and the
-  `wasm32` `aos-hub-console-dist` / `aos-hub-worker-dist` asset pipelines), and
-  the Crucible components (`crucible-controller`, `crucible-debug-gateway`,
-  `crucible-qemu-plugin`, `crucible-guest`, `crucible-fleet-store`, and
-  `aos-ability-crucible`) while enforcing the Apache/GPL process and closure
-  boundary. Darwin cross-compilation fallbacks (`aos`, `aos-hub`) and
+  eBPF programs), and Hub services (`aos-hub`, `aos-hub-dialect-tests`, and the
+  `wasm32` `aos-hub-console-dist` / `aos-hub-worker-dist` asset pipelines).
+  Darwin cross-compilation fallbacks (`aos`, `aos-hub`) and
   third-party Rust packages continue to use `mkCargoPackage` /
   `mkAosCargoPackage` (see [rust-builds.md](rust-builds.md)).
 - `tools/bazel/metadata/export_rust_project.py`, `tools/bazel/launcher.py`
@@ -145,9 +142,7 @@ bindings, CLI crate tests, and `aos`/`apm`/`apr` packaging (`cli-and-native`),
 activation providers and the standalone `accache` workspace
 (`activation-and-accache`), Hub backend/UI crates, `aos-hub-native` packaging,
 and offline `wasm32-unknown-unknown` compilation for Hub/registry web targets
-(`hub-and-web`), Crucible crates, packaged binaries/plugin, negative
-license-boundary checks, and full workspace `BUILD.bazel` completeness
-(`crucible`), `aarch64-linux` cross-compilation, static ELF binaries, and
+(`hub-and-web`), `aarch64-linux` cross-compilation, static ELF binaries, and
 eBPF CO-RE object/loader builds (`cross-static-ebpf`), Clippy, rustdoc,
 doctests, `tests/` integration tests, and `rust-project.json` export
 (`dev-parity`), local REAPI v2 Unix-socket remote cache and execution via
