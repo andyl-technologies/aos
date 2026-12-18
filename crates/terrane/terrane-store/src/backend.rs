@@ -522,4 +522,128 @@ impl<B: ObjectStore> TypedStore<B> {
             .list_prefix_page(prefix, cursor, max_keys)
             .await
     }
+
+    /// Returns a shared `Arc<dyn ObjectStore>` view backed by `self` that
+    /// enforces this store's [`OpenMode`], probe-key prohibition, and
+    /// [`terrane_format::keys::KeyClass`] discipline.
+    ///
+    /// Lets callers holding `Arc<TypedStore<B>>` construct
+    /// [`crate::client::CatalogClient`], [`crate::client::DemandPackReader`],
+    /// [`crate::writer::StreamingPackWriter`], and
+    /// [`crate::writer::WalPublisher`] directly over `dyn ObjectStore` without
+    /// introducing a bespoke adapter wrapper or colliding with `TypedStore`'s
+    /// typed `&StoreKey` methods.
+    #[must_use]
+    pub fn as_object_store(self: &Arc<Self>) -> Arc<dyn ObjectStore>
+    where
+        B: 'static,
+    {
+        Arc::new(TypedObjectStoreView(Arc::clone(self)))
+    }
+
+    fn authorize_raw(&self, key: &str, op: StoreOp) -> Result<(), StoreError> {
+        if key.starts_with("PROBE/") || key.contains("/PROBE/") {
+            return Err(StoreError::ProbeKeyForbidden);
+        }
+        if let Ok(parsed) = StoreKey::parse(key) {
+            let class = parsed.key_class().ok_or(StoreError::ProbeKeyForbidden)?;
+            if !key_class_permits(class, op) {
+                return Err(StoreError::KeyClassViolation {
+                    key: key.to_owned(),
+                    class,
+                    operation: op.as_str(),
+                });
+            }
+        }
+        if !self.mode.allows(op) {
+            return Err(StoreError::ReadOnly);
+        }
+        Ok(())
+    }
+}
+
+struct TypedObjectStoreView<B>(Arc<TypedStore<B>>);
+
+#[async_trait]
+impl<B: ObjectStore> ObjectStore for TypedObjectStoreView<B> {
+    async fn get(&self, key: &str) -> Result<Option<GetResult>, StoreError> {
+        self.0.authorize_raw(key, StoreOp::Get)?;
+        self.0.backend.get(key).await
+    }
+
+    async fn get_stream(&self, key: &str) -> Result<Option<(HeadResult, ByteStream)>, StoreError> {
+        self.0.authorize_raw(key, StoreOp::Get)?;
+        self.0.backend.get_stream(key).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        self.0.authorize_raw(key, StoreOp::Get)?;
+        self.0.backend.get_range(key, offset, len).await
+    }
+
+    async fn get_range_stream(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<ByteStream>, StoreError> {
+        self.0.authorize_raw(key, StoreOp::Get)?;
+        self.0.backend.get_range_stream(key, offset, len).await
+    }
+
+    async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
+        self.0.authorize_raw(key, StoreOp::Get)?;
+        self.0.backend.head(key).await
+    }
+
+    async fn create(&self, key: &str, value: Bytes) -> Result<CreateOutcome, StoreError> {
+        self.0.authorize_raw(key, StoreOp::Create)?;
+        self.0.backend.create(key, value).await
+    }
+
+    async fn create_stream(
+        &self,
+        key: &str,
+        content_len: u64,
+        body: ByteStream,
+    ) -> Result<CreateOutcome, StoreError> {
+        self.0.authorize_raw(key, StoreOp::Create)?;
+        self.0.backend.create_stream(key, content_len, body).await
+    }
+
+    async fn swap(
+        &self,
+        key: &str,
+        expected_etag: &str,
+        value: Bytes,
+    ) -> Result<SwapOutcome, StoreError> {
+        self.0.authorize_raw(key, StoreOp::Swap)?;
+        self.0.backend.swap(key, expected_etag, value).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<u64, StoreError> {
+        self.0.authorize_raw(key, StoreOp::Delete)?;
+        self.0.backend.delete(key).await
+    }
+
+    async fn list_prefix(&self, prefix: &str) -> Result<Vec<ListEntry>, StoreError> {
+        self.0.backend.list_prefix(prefix).await
+    }
+
+    async fn list_prefix_page(
+        &self,
+        prefix: &str,
+        cursor: Option<&str>,
+        max_keys: usize,
+    ) -> Result<ListPage, StoreError> {
+        self.0
+            .backend
+            .list_prefix_page(prefix, cursor, max_keys)
+            .await
+    }
 }
