@@ -7,12 +7,16 @@
 //! `terrane-sdk`'s public API.
 
 #[cfg(feature = "gateway")]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "gateway")]
-use std::path::PathBuf;
+use std::io::{Read as _, Seek as _, SeekFrom};
+#[cfg(feature = "gateway")]
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "gateway")]
 use std::sync::Mutex;
+#[cfg(feature = "gateway")]
+use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "gateway")]
 use std::time::Duration;
 
@@ -35,7 +39,7 @@ use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::chunker::ChunkerProfile;
 use terrane_core::content::{CborManifestCodec, ManifestCodec as _};
 #[cfg(feature = "gateway")]
-use terrane_core::ident::{hex_encode, object_id};
+use terrane_core::ident::{format_digest, hex_decode, hex_encode, object_id, parse_digest};
 use terrane_core::refs::{RefOp, encode_ref_op};
 use terrane_format::commit::{
     Ed25519StrictScheme, SignatureScheme as _, StoredCommit, commit_id, encode_commit, sign_commit,
@@ -1304,6 +1308,113 @@ impl WriteTransport for DirectWriteTransport {
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "gateway")]
+static DISK_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "gateway")]
+fn disk_cache_atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let seq = DISK_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let leaf = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("terrane");
+    let tmp_path = parent.join(format!(".{leaf}.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp_path, bytes) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "gateway")]
+fn parse_cached_pack_digest(raw: &str) -> Option<Digest> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(d) = parse_digest(trimmed) {
+        return Some(d);
+    }
+    if trimmed.len() == 64
+        && let Ok(bytes) = hex_decode(trimmed)
+    {
+        return Digest::try_from(bytes.as_slice()).ok();
+    }
+    None
+}
+
+#[cfg(feature = "gateway")]
+fn domain_pack_cache_dir(root: &Path, domain: &Domain) -> PathBuf {
+    root.join(domain.to_string())
+}
+
+#[cfg(feature = "gateway")]
+fn record_disk_cached_pack(
+    root: &Path,
+    domain: &Domain,
+    pack_id: Digest,
+    pack_bytes: &[u8],
+    idx: &PackIndex,
+) {
+    let domain_dir = domain_pack_cache_dir(root, domain);
+    if std::fs::create_dir_all(&domain_dir).is_err() {
+        return;
+    }
+
+    let hex_id = hex_encode(pack_id.as_bytes());
+    let pack_path = domain_dir.join(format!("{hex_id}.pack"));
+    let already_valid =
+        std::fs::read(&pack_path).is_ok_and(|b| object_id(Kind::Pack, &b) == pack_id);
+    if !already_valid {
+        let _ = disk_cache_atomic_write(&pack_path, pack_bytes);
+    }
+
+    if let Ok(encoded_idx) = terrane_pack::encode_index(idx) {
+        let idx_path = domain_dir.join(format!("{hex_id}.idx"));
+        let _ = disk_cache_atomic_write(&idx_path, &encoded_idx);
+    }
+
+    let lock_path = domain_dir.join(".index.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok();
+    if let Some(ref lf) = lock_file {
+        let _ = lf.lock();
+    }
+
+    let index_path = domain_dir.join("index.txt");
+    let mut ids = BTreeSet::new();
+    if let Ok(existing) = std::fs::read_to_string(&index_path) {
+        for line in existing.lines() {
+            if let Some(d) = parse_cached_pack_digest(line) {
+                ids.insert(d);
+            }
+        }
+    }
+    if ids.insert(pack_id) {
+        let mut rendered = String::new();
+        for id in &ids {
+            rendered.push_str(&format_digest(id));
+            rendered.push('\n');
+        }
+        let _ = disk_cache_atomic_write(&index_path, rendered.as_bytes());
+    }
+
+    if let Some(lf) = lock_file {
+        let _ = lf.unlock();
+    }
+}
+
+#[cfg(feature = "gateway")]
 pub(crate) struct GatewayReadTransport {
     http: HttpGatewayClient,
     default_selector: Option<Selector>,
@@ -1311,6 +1422,7 @@ pub(crate) struct GatewayReadTransport {
     pack_indexes: Mutex<ByteBudgetLru<(Domain, Digest), PackIndex>>,
     decoded_objects: Mutex<ByteBudgetLru<(Domain, Kind, Digest), Bytes>>,
     local_pack_cache_dir: Option<PathBuf>,
+    extra_pack_ids: Vec<Digest>,
     codec: HardenedZstdCodec,
 }
 
@@ -1322,6 +1434,7 @@ impl GatewayReadTransport {
         index_cache_bytes: usize,
         decoded_object_cache_bytes: usize,
         local_pack_cache_dir: Option<PathBuf>,
+        extra_pack_ids: Vec<PackId>,
     ) -> Self {
         Self {
             http,
@@ -1330,6 +1443,7 @@ impl GatewayReadTransport {
             pack_indexes: Mutex::new(ByteBudgetLru::new(index_cache_bytes)),
             decoded_objects: Mutex::new(ByteBudgetLru::new(decoded_object_cache_bytes)),
             local_pack_cache_dir,
+            extra_pack_ids: extra_pack_ids.into_iter().map(PackId::to_core).collect(),
             codec: HardenedZstdCodec::default(),
         }
     }
@@ -1340,32 +1454,84 @@ impl GatewayReadTransport {
             .map(Selector::to_catalog)
     }
 
+    fn known_disk_pack_ids(&self, domain: &Domain) -> BTreeSet<Digest> {
+        let mut ids: BTreeSet<Digest> = self.extra_pack_ids.iter().copied().collect();
+        let Some(ref root) = self.local_pack_cache_dir else {
+            return ids;
+        };
+        let domain_dir = domain_pack_cache_dir(root, domain);
+        if let Ok(contents) = std::fs::read_to_string(domain_dir.join("index.txt")) {
+            for line in contents.lines() {
+                if let Some(d) = parse_cached_pack_digest(line) {
+                    ids.insert(d);
+                }
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&domain_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str()
+                    && let Some(hex_stem) = name.strip_suffix(".pack")
+                    && let Some(d) = parse_cached_pack_digest(hex_stem)
+                {
+                    ids.insert(d);
+                }
+            }
+        }
+        ids
+    }
+
     fn read_disk_cached_index(&self, domain: &Domain, pack_id: Digest) -> Option<PackIndex> {
         let dir = self.local_pack_cache_dir.as_ref()?;
-        let dom_tag = domain.to_string().replace('/', "_");
-        let path = dir.join(format!("{dom_tag}-{}.idx", hex_encode(pack_id.as_bytes())));
-        let bytes = std::fs::read(path).ok()?;
-        let idx = decode_index(&bytes).ok()?;
-        if idx.pack == pack_id { Some(idx) } else { None }
+        let hex_id = hex_encode(pack_id.as_bytes());
+        let domain_dir = domain_pack_cache_dir(dir, domain);
+        let idx_path = domain_dir.join(format!("{hex_id}.idx"));
+        if let Ok(bytes) = std::fs::read(&idx_path)
+            && let Ok(idx) = decode_index(&bytes)
+            && idx.pack == pack_id
+        {
+            return Some(idx);
+        }
+
+        // Fall back to indexing an already-cached verified `.pack` file on disk.
+        let pack_path = domain_dir.join(format!("{hex_id}.pack"));
+        if let Ok(pack_bytes) = std::fs::read(&pack_path)
+            && object_id(Kind::Pack, &pack_bytes) == pack_id
+            && let Ok(idx) = index_of(&pack_bytes)
+        {
+            self.write_disk_cached_index(domain, pack_id, &idx);
+            return Some(idx);
+        }
+        None
     }
 
     fn write_disk_cached_index(&self, domain: &Domain, pack_id: Digest, idx: &PackIndex) {
         let Some(ref dir) = self.local_pack_cache_dir else {
             return;
         };
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
         let Ok(encoded) = terrane_pack::encode_index(idx) else {
             return;
         };
-        let dom_tag = domain.to_string().replace('/', "_");
-        let leaf = format!("{dom_tag}-{}.idx", hex_encode(pack_id.as_bytes()));
-        let tmp = dir.join(format!(".{leaf}.{}.tmp", std::process::id()));
-        let dst = dir.join(leaf);
-        if std::fs::write(&tmp, &encoded).is_ok() {
-            let _ = std::fs::rename(&tmp, &dst);
-        }
+        let domain_dir = domain_pack_cache_dir(dir, domain);
+        let dst = domain_dir.join(format!("{}.idx", hex_encode(pack_id.as_bytes())));
+        let _ = disk_cache_atomic_write(&dst, &encoded);
+    }
+
+    fn read_disk_cached_pack_frame(
+        &self,
+        domain: &Domain,
+        pack_id: Digest,
+        offset: u64,
+        frame_len: u64,
+    ) -> Option<Bytes> {
+        let dir = self.local_pack_cache_dir.as_ref()?;
+        let len_usize = usize::try_from(frame_len).ok()?;
+        let pack_path = domain_pack_cache_dir(dir, domain)
+            .join(format!("{}.pack", hex_encode(pack_id.as_bytes())));
+        let mut file = std::fs::File::open(pack_path).ok()?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut buf = vec![0u8; len_usize];
+        file.read_exact(&mut buf).ok()?;
+        Some(Bytes::from(buf))
     }
 
     async fn fetch_index(&self, domain: &Domain, pack_id: Digest) -> Result<Option<PackIndex>> {
@@ -1385,7 +1551,7 @@ impl GatewayReadTransport {
         }
 
         let fmt_dom = domain.to_format();
-        let Some((idx, _)) = self
+        if let Some((idx, _)) = self
             .http
             .get_index(&fmt_dom, pack_id)
             .await
@@ -1396,11 +1562,53 @@ impl GatewayReadTransport {
                     err,
                 )
             })?
+        {
+            self.write_disk_cached_index(domain, pack_id, &idx);
+            let cost = idx.rows.len().saturating_mul(56).max(64);
+            if let Ok(mut guard) = self.pack_indexes.lock() {
+                guard.insert(cache_key, idx.clone(), cost);
+            }
+            return Ok(Some(idx));
+        }
+
+        // Gateway does not serve `.idx` for this pack; fall back to fetching
+        // the full pack, verifying its BLAKE3 pack digest, and caching it on
+        // disk so subsequent frame reads require zero network round-trips.
+        let Some((pack_bytes, _)) =
+            self.http
+                .get_pack(&fmt_dom, pack_id, None)
+                .await
+                .map_err(|err| {
+                    Error::from_store_error(
+                        "get_object",
+                        Some(ObjectDigest::from_core(pack_id).to_string()),
+                        err,
+                    )
+                })?
         else {
             return Ok(None);
         };
 
-        self.write_disk_cached_index(domain, pack_id, &idx);
+        if object_id(Kind::Pack, &pack_bytes) != pack_id {
+            return Err(Error::new(
+                ErrorKind::IntegrityViolation,
+                format!(
+                    "fetched gateway pack {} failed digest verification",
+                    PackId::from_core(pack_id)
+                ),
+            )
+            .with_operation("get_object"));
+        }
+        let idx = index_of(&pack_bytes).map_err(|err| {
+            Error::new(
+                ErrorKind::IntegrityViolation,
+                format!("invalid TRNPACK received from gateway: {err}"),
+            )
+            .with_operation("get_object")
+        })?;
+        if let Some(ref root) = self.local_pack_cache_dir {
+            record_disk_cached_pack(root, domain, pack_id, &pack_bytes, &idx);
+        }
         let cost = idx.rows.len().saturating_mul(56).max(64);
         if let Ok(mut guard) = self.pack_indexes.lock() {
             guard.insert(cache_key, idx.clone(), cost);
@@ -1414,17 +1622,20 @@ impl GatewayReadTransport {
         kind: Kind,
         id: Digest,
     ) -> Result<Option<(Digest, u64, u64, PackCodec)>> {
-        // 1. Check cached pack list for this domain.
+        // 1. Check in-memory cached pack list + local disk cache / configured known pack IDs.
         let cached_packs = self
             .pack_lists
             .lock()
             .ok()
             .and_then(|g| g.get(domain).cloned())
             .unwrap_or_default();
+        let disk_packs = self.known_disk_pack_ids(domain);
 
-        let mut checked = std::collections::BTreeSet::new();
-        for pack_id in cached_packs {
-            checked.insert(pack_id);
+        let mut checked = BTreeSet::new();
+        for pack_id in cached_packs.into_iter().chain(disk_packs) {
+            if !checked.insert(pack_id) {
+                continue;
+            }
             if let Some(idx) = self.fetch_index(domain, pack_id).await?
                 && let Some(row) = idx.lookup(kind, &id)
             {
@@ -1432,12 +1643,18 @@ impl GatewayReadTransport {
             }
         }
 
-        // 2. Refresh pack list from gateway on miss.
+        // 2. Refresh pack list from gateway on miss (tolerating 404 on minimal gateways).
         let fmt_dom = domain.to_format();
-        let (fresh_packs, _) =
-            self.http.list_packs(&fmt_dom).await.map_err(|err| {
-                Error::from_store_error("get_object", Some(domain.to_string()), err)
-            })?;
+        let fresh_packs = match self.http.list_packs(&fmt_dom).await {
+            Ok((packs, _)) => packs,
+            Err(err) => {
+                let mapped = Error::from_store_error("get_object", Some(domain.to_string()), err);
+                if mapped.is_not_found() {
+                    return Ok(None);
+                }
+                return Err(mapped);
+            }
+        };
         if let Ok(mut guard) = self.pack_lists.lock() {
             guard.insert(domain.clone(), fresh_packs.clone());
         }
@@ -1456,56 +1673,14 @@ impl GatewayReadTransport {
         Ok(None)
     }
 
-    pub(crate) async fn get_object_raw(
+    fn decode_and_verify_frame(
         &self,
-        domain: &Domain,
+        frame_bytes: &[u8],
         kind: Kind,
         id: Digest,
-    ) -> Result<Option<Bytes>> {
-        let cache_key = (domain.clone(), kind, id);
-        if let Ok(mut guard) = self.decoded_objects.lock()
-            && let Some(cached) = guard.get_cloned(&cache_key)
-        {
-            return Ok(Some(cached));
-        }
-
-        let Some((pack_id, offset, length, expected_codec)) =
-            self.locate_in_gateway(domain, kind, id).await?
-        else {
-            return Ok(None);
-        };
-
-        let frame_len = length
-            .checked_add(FRAME_HEADER_SIZE as u64)
-            .ok_or_else(|| {
-                Error::new(ErrorKind::IntegrityViolation, "pack frame length overflow")
-                    .with_operation("get_object")
-            })?;
-
-        let fmt_dom = domain.to_format();
-        let Some((frame_bytes, _)) = self
-            .http
-            .get_pack(
-                &fmt_dom,
-                pack_id,
-                Some(ByteRange {
-                    offset,
-                    length: frame_len,
-                }),
-            )
-            .await
-            .map_err(|err| {
-                Error::from_store_error(
-                    "get_object",
-                    Some(ObjectDigest::from_core(id).to_string()),
-                    err,
-                )
-            })?
-        else {
-            return Ok(None);
-        };
-
-        let frame = extract_frame(&frame_bytes).ok_or_else(|| {
+        expected_codec: PackCodec,
+    ) -> Result<Bytes> {
+        let frame = extract_frame(frame_bytes).ok_or_else(|| {
             Error::new(
                 ErrorKind::IntegrityViolation,
                 "invalid TRNPACK frame received from gateway",
@@ -1557,7 +1732,71 @@ impl GatewayReadTransport {
             )
             .with_operation("get_object"));
         }
+        Ok(decoded)
+    }
 
+    pub(crate) async fn get_object_raw(
+        &self,
+        domain: &Domain,
+        kind: Kind,
+        id: Digest,
+    ) -> Result<Option<Bytes>> {
+        let cache_key = (domain.clone(), kind, id);
+        if let Ok(mut guard) = self.decoded_objects.lock()
+            && let Some(cached) = guard.get_cloned(&cache_key)
+        {
+            return Ok(Some(cached));
+        }
+
+        let Some((pack_id, offset, length, expected_codec)) =
+            self.locate_in_gateway(domain, kind, id).await?
+        else {
+            return Ok(None);
+        };
+
+        let frame_len = length
+            .checked_add(FRAME_HEADER_SIZE as u64)
+            .ok_or_else(|| {
+                Error::new(ErrorKind::IntegrityViolation, "pack frame length overflow")
+                    .with_operation("get_object")
+            })?;
+
+        // Serve directly from a verified local `.pack` file when cached on disk.
+        if let Some(local_frame) =
+            self.read_disk_cached_pack_frame(domain, pack_id, offset, frame_len)
+            && let Ok(decoded) =
+                self.decode_and_verify_frame(&local_frame, kind, id, expected_codec)
+        {
+            if let Ok(mut guard) = self.decoded_objects.lock() {
+                guard.insert(cache_key, decoded.clone(), decoded.len());
+            }
+            return Ok(Some(decoded));
+        }
+
+        let fmt_dom = domain.to_format();
+        let Some((frame_bytes, _)) = self
+            .http
+            .get_pack(
+                &fmt_dom,
+                pack_id,
+                Some(ByteRange {
+                    offset,
+                    length: frame_len,
+                }),
+            )
+            .await
+            .map_err(|err| {
+                Error::from_store_error(
+                    "get_object",
+                    Some(ObjectDigest::from_core(id).to_string()),
+                    err,
+                )
+            })?
+        else {
+            return Ok(None);
+        };
+
+        let decoded = self.decode_and_verify_frame(&frame_bytes, kind, id, expected_codec)?;
         if let Ok(mut guard) = self.decoded_objects.lock() {
             guard.insert(cache_key, decoded.clone(), decoded.len());
         }
@@ -2041,6 +2280,7 @@ pub(crate) struct GatewayWriteTransport {
     catalog_id: OnceCell<[u8; 16]>,
     seal_at: usize,
     max_wal_publish_retries: usize,
+    local_pack_cache_dir: Option<PathBuf>,
 }
 
 #[cfg(feature = "gateway")]
@@ -2059,6 +2299,7 @@ impl GatewayWriteTransport {
         max_retries: usize,
         seal_at: usize,
         max_wal_publish_retries: usize,
+        local_pack_cache_dir: Option<PathBuf>,
     ) -> Self {
         Self {
             http,
@@ -2074,6 +2315,7 @@ impl GatewayWriteTransport {
             catalog_id: OnceCell::new(),
             seal_at,
             max_wal_publish_retries,
+            local_pack_cache_dir,
         }
     }
 
@@ -2167,6 +2409,9 @@ impl GatewayWriteTransport {
                     )
                 })? {
                 WalPackPutOutcome::Stored { nonce, .. } => {
+                    if let Some(ref root) = self.local_pack_cache_dir {
+                        record_disk_cached_pack(root, domain, pack_id, &body, &idx);
+                    }
                     return Ok(UploadedPackRef {
                         pack_id: PackId::from_core(pack_id),
                         nonce,
@@ -2421,7 +2666,7 @@ impl WriteTransport for Arc<GatewayWriteTransport> {
         let http = self.http_for_admin(admin)?;
         let entry = recall.to_catalog_entry(self.clock.realtime_secs());
         let fmt_dom = domain.to_format();
-        http.recall(&fmt_dom, &entry, None)
+        http.recall(&fmt_dom, &entry, recall.root_block())
             .await
             .map_err(|err| Error::from_store_error("recall", Some(domain.to_string()), err))
     }
@@ -2429,7 +2674,7 @@ impl WriteTransport for Arc<GatewayWriteTransport> {
     async fn recall_global(&self, admin: &AdminCapability, recall: &RecallRequest) -> Result<u64> {
         let http = self.http_for_admin(admin)?;
         let entry = recall.to_catalog_entry(self.clock.realtime_secs());
-        http.global_recall(&entry, None)
+        http.global_recall(&entry, recall.root_block())
             .await
             .map_err(|err| Error::from_store_error("recall_global", None, err))
     }

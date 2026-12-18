@@ -1,7 +1,7 @@
-//! Replication, token lifecycle, L0->L1 compaction, unified catalog garbage
-//! collection, and sharded job command implementations for `terrane`: `push`,
-//! `pull`, `token issue`, `token attenuate`, `token show`, `compact`, `gc`,
-//! `job run`, and `job status`.
+//! Replication, offline token lifecycle, L0->L1 compaction delegation, unified
+//! catalog garbage collection, and sharded job command implementations for
+//! `terrane`: `push`, `pull`, `token issue`, `token attenuate`, `token show`,
+//! `compact`, `gc`, `job run`, and `job status`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -14,26 +14,23 @@ use terrane_authz::{
     Block, Caveat, Grant, RootBlock, Verb, attenuate_token_ed25519, issue_token_ed25519,
 };
 use terrane_config::parse_config_toml;
-use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::{format_digest, hex_decode, hex_encode};
-use terrane_core::refs::{RefName, RefOp, RefSpace};
 use terrane_gc::runner::{Collector, GcConfig};
 use terrane_jobs::runner::{RunnerError, ShardRunRequest, inspect_job_status, run_shard};
-use terrane_jobs::{CommitId as JobCommitId, Domain as JobDomain};
-use terrane_pack::{PackBody, PackCodec};
+use terrane_sdk::RefName;
 use terrane_store::backend::TypedStore;
-use terrane_store::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
+use terrane_store::clock::{NonceSource, OsNonceSource, SystemClock};
 use tokio::process::Command as TokioCommand;
 
-use super::keys::{HolderKeyInput, read_holder_key, read_key_seed};
-use super::pack_cache::GatewayPackCache;
-use super::store::{
-    AuthCreds, StoreHandle, check_closure_recalls, make_ref_wal_entry, resolve_rev_commit,
+use super::admin::{ensure_direct_url, open_direct_admin_store};
+use super::client::{
+    CliAuth, ExecOptions, convert_rev, map_sdk_error, open_read_only_client, open_read_write_client,
 };
+use super::keys::{HolderKeyInput, read_holder_key, read_key_seed};
 use super::{CliError, require_store_raw, selected_domain, selected_selector};
 use crate::parser::{
-    Failure, Invocation, parse_claim, parse_grant, parse_number, parse_pattern, parse_provenance,
-    parse_ref, parse_rev,
+    Failure, Invocation, parse_claim, parse_domain, parse_grant, parse_number, parse_pattern,
+    parse_provenance, parse_rev,
 };
 use crate::token_bundle::{TokenBundle, read_token_bundle, write_token_bundle};
 
@@ -43,189 +40,79 @@ async fn sync_stores(
     dst_url: &str,
     ref_args: &[String],
     verb: &str,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
 ) -> Result<String, CliError> {
     let domain = selected_domain(inv)?;
     let selector = selected_selector(inv)?;
-    let creds = AuthCreds::from_invocation(inv)?;
-    let src = StoreHandle::open(src_url, &creds, pack_cache).await?;
-    let dst = StoreHandle::open(dst_url, &creds, pack_cache).await?;
-
-    let mut src_loader = src.open_loader(&domain).await?;
-    let refs_to_sync: Vec<(RefName, Digest)> = if ref_args.is_empty() {
-        src.list_refs(&domain, selector.as_ref()).await?
-    } else {
-        let mut selected = Vec::with_capacity(ref_args.len());
-        for raw in ref_args {
-            let name = parse_ref(raw)
-                .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid ref: {raw}")))?;
-            let cid = src
-                .resolve_ref_with_loader(&domain, &name, &mut src_loader, selector.as_ref())
-                .await?
-                .ok_or_else(|| {
-                    CliError::new(
-                        Failure::NotFound,
-                        format!("ref {} not found on source", name.render()),
-                    )
-                })?;
-            selected.push((name, cid));
-        }
-        selected
-    };
-
-    let src_recalls = src.load_recalls(&domain).await?;
-    let dst_recalls = dst.load_recalls(&domain).await?;
-    let mut dst_loader = dst.open_loader(&domain).await?;
-
-    let mut transfer_objects: BTreeMap<Digest, (Kind, Vec<u8>)> = BTreeMap::new();
-    let mut pending_updates: Vec<(RefName, Digest, Vec<Digest>)> = Vec::new();
-
-    for (name, src_cid) in refs_to_sync {
-        let dst_heads = dst
-            .resolve_ref_heads_with_loader(&domain, &name, &mut dst_loader, selector.as_ref())
-            .await?;
-        if dst_heads.contains(&src_cid) {
-            continue;
-        }
-
-        // Enforce tag immutability before copying any objects.
-        if name.space() == RefSpace::Tags && !dst_heads.is_empty() {
-            return Err(CliError::new(
-                Failure::Conflict,
-                format!(
-                    "cannot {verb} immutable tag {}: destination points to {}",
-                    name.render(),
-                    format_digest(&dst_heads[0])
-                ),
-            ));
-        }
-
-        // Scope transfer strictly to the transitive object closure reachable
-        // from `src_cid`.
-        let closure = src_loader.collect_commit_closure(src_cid).await?;
-
-        // Enforce fast-forward ancestry for non-tag refs that already exist on
-        // the destination store.
-        if name.space() != RefSpace::Tags {
-            for dst_head in &dst_heads {
-                let is_ancestor = closure
-                    .get(dst_head)
-                    .is_some_and(|(kind, _)| *kind == Kind::Commit);
-                if !is_ancestor {
-                    return Err(CliError::new(
-                        Failure::Conflict,
-                        format!(
-                            "non-fast-forward {verb} on {}: destination head {} is not an ancestor of {}",
-                            name.render(),
-                            format_digest(dst_head),
-                            format_digest(&src_cid)
-                        ),
-                    ));
-                }
-            }
-        }
-
-        // Enforce active recall filtering (ContentDigest, UnsignedPayload, and
-        // commit TokenId) across both source and destination domains.
-        check_closure_recalls(verb, &src_cid, &closure, &[&src_recalls, &dst_recalls])?;
-
-        for (id, entry) in closure {
-            transfer_objects.entry(id).or_insert(entry);
-        }
-        let parents = if name.space() == RefSpace::Tags {
-            Vec::new()
-        } else {
-            dst_heads
-        };
-        pending_updates.push((name, src_cid, parents));
+    let mut refs = Vec::with_capacity(ref_args.len());
+    for raw in ref_args {
+        let name = RefName::parse(raw)
+            .map_err(|_| CliError::new(Failure::Usage, format!("invalid ref: {raw}")))?;
+        refs.push(name);
     }
 
-    let bodies: Vec<PackBody> = transfer_objects
-        .into_iter()
-        .map(|(id, (kind, raw))| PackBody {
-            kind,
-            id,
-            codec: PackCodec::Raw,
-            stored: raw,
-        })
-        .collect();
-    let (delta_packs, packs_transferred) = dst.write_delta_packs(&domain, &creds, bodies).await?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let src_client = open_read_only_client(src_url, &auth, selector.clone(), options).await?;
+    let (dst_client, _) = open_read_write_client(
+        dst_url,
+        &auth,
+        &domain,
+        std::slice::from_ref(&domain),
+        selector.clone(),
+        options,
+    )
+    .await?;
 
-    let now = SystemClock.realtime_secs();
-    let refs_updated = pending_updates.len();
-    if !pending_updates.is_empty() {
-        let mut wal_entries = Vec::with_capacity(pending_updates.len());
-        for (name, src_cid, parents) in pending_updates {
-            wal_entries.push(make_ref_wal_entry(
-                &name,
-                RefOp::Advance {
-                    commit_id: src_cid,
-                    parents,
-                },
-                now,
-            )?);
-        }
-        let _ = dst
-            .append_catalog_wal_with_packs(&domain, &creds, wal_entries, &delta_packs)
-            .await?;
-    }
+    let src_dom = src_client.domain(domain.clone());
+    let dst_dom = dst_client.domain(domain);
+    let receipt = src_dom
+        .sync_to(&dst_dom, &refs, selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?;
 
     if inv.has_flag("json") {
         Ok(json!({
             "action": verb,
-            "packsTransferred": packs_transferred,
-            "refsUpdated": refs_updated,
+            "packsTransferred": receipt.packs_uploaded,
+            "refsUpdated": receipt.refs_updated,
         })
         .to_string())
     } else {
         Ok(format!(
-            "{verb} complete: {packs_transferred} packs transferred, {refs_updated} refs updated"
+            "{verb} complete: {} packs transferred, {} refs updated",
+            receipt.packs_uploaded, receipt.refs_updated
         ))
     }
 }
 
-pub(super) async fn cmd_push(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_push(inv: &Invocation, options: &ExecOptions) -> Result<String, CliError> {
     let local_url = require_store_raw(inv)?;
     let remote_url = inv
         .args
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing remote store URL"))?;
-    sync_stores(
-        inv,
-        local_url,
-        remote_url,
-        &inv.args[1..],
-        "push",
-        pack_cache,
-    )
-    .await
+    sync_stores(inv, local_url, remote_url, &inv.args[1..], "push", options).await
 }
 
-pub(super) async fn cmd_pull(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_pull(inv: &Invocation, options: &ExecOptions) -> Result<String, CliError> {
     let local_url = require_store_raw(inv)?;
     let remote_url = inv
         .args
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing remote store URL"))?;
-    sync_stores(
-        inv,
-        remote_url,
-        local_url,
-        &inv.args[1..],
-        "pull",
-        pack_cache,
-    )
-    .await
+    sync_stores(inv, remote_url, local_url, &inv.args[1..], "pull", options).await
+}
+
+fn selected_format_domain(inv: &Invocation) -> Result<terrane_format::domain::Domain, CliError> {
+    match inv.flag_value("domain") {
+        None => Ok(terrane_format::domain::Domain::Public),
+        Some(raw) => parse_domain(raw)
+            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid domain: {raw}"))),
+    }
 }
 
 pub(super) fn cmd_token_issue(inv: &Invocation) -> Result<String, CliError> {
-    let domain = selected_domain(inv)?;
+    let domain = selected_format_domain(inv)?;
     let subject = inv
         .flag_value("subject")
         .ok_or_else(|| CliError::new(Failure::Usage, "missing required flag --subject"))?;
@@ -323,7 +210,7 @@ pub(super) fn cmd_token_issue(inv: &Invocation) -> Result<String, CliError> {
 }
 
 pub(super) fn cmd_token_attenuate(inv: &Invocation) -> Result<String, CliError> {
-    let domain = selected_domain(inv)?;
+    let domain = selected_format_domain(inv)?;
     let input_path = inv
         .args
         .first()
@@ -595,10 +482,7 @@ fn parse_env_issuer_key_hexes(required: bool) -> Result<Vec<String>, CliError> {
 /// Delegates L0->L1 compaction to the dedicated `terrane-compact` authority
 /// binary so the normal `terrane` client executable never loads Snapshot or
 /// Timestamp signing keys (`one_compactor_signing_keys` boundary).
-pub(super) async fn cmd_compact(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_compact(inv: &Invocation) -> Result<String, CliError> {
     let config_path = inv.flag_value("config").map(str::to_owned).or_else(|| {
         std::env::var("TERRANE_CONFIG")
             .ok()
@@ -608,9 +492,7 @@ pub(super) async fn cmd_compact(
     let raw_url = match inv.flag_value("store") {
         Some(_) => {
             let url = require_store_raw(inv)?;
-            let creds = AuthCreds::from_invocation(inv)?;
-            let handle = StoreHandle::open(url, &creds, pack_cache).await?;
-            let _ = handle.require_direct("compact")?;
+            let _ = ensure_direct_url(url, "compact")?;
             Some(url.to_owned())
         }
         None if config_path.is_some() => None,
@@ -623,9 +505,7 @@ pub(super) async fn cmd_compact(
     };
 
     let domain = selected_domain(inv)?;
-    let dom_str = domain
-        .render()
-        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let dom_str = domain.to_string();
 
     let mut cmd = TokioCommand::new(find_terrane_compact_bin());
     cmd.arg("--once");
@@ -710,10 +590,7 @@ fn parse_u64_override(inv: &Invocation, flag: &str) -> Result<Option<u64>, CliEr
     Ok(Some(val))
 }
 
-pub(super) async fn cmd_gc(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_gc(inv: &Invocation) -> Result<String, CliError> {
     let config_path = inv.flag_value("config").map(str::to_owned).or_else(|| {
         std::env::var("TERRANE_CONFIG")
             .ok()
@@ -746,9 +623,7 @@ pub(super) async fn cmd_gc(
             })?,
     };
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let handle = StoreHandle::open(&raw_url, &creds, pack_cache).await?;
-    let raw_store = handle.require_direct("gc")?;
+    let raw_store = open_direct_admin_store(&raw_url, "gc").await?;
     let nonces = Arc::new(OsNonceSource);
     let typed = TypedStore::open(raw_store, nonces.as_ref())
         .await
@@ -858,7 +733,7 @@ fn map_job_error(err: RunnerError) -> CliError {
 
 pub(super) async fn cmd_job_run(
     inv: &Invocation,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
@@ -871,9 +746,9 @@ pub(super) async fn cmd_job_run(
         .args
         .get(1)
         .ok_or_else(|| CliError::new(Failure::Usage, "missing target rev argument"))?;
-    let target_rev = parse_rev(target_raw).ok_or_else(|| {
+    let target_rev = convert_rev(&parse_rev(target_raw).ok_or_else(|| {
         CliError::new(Failure::Usage, format!("invalid target rev: {target_raw}"))
-    })?;
+    })?)?;
     let total_shards = match inv.flag_value("shards") {
         Some(raw) => parse_number(raw)
             .and_then(|v| usize::try_from(v).ok())
@@ -888,23 +763,21 @@ pub(super) async fn cmd_job_run(
         None => 0,
     };
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let base_commit = resolve_rev_commit(&store, &domain, &target_rev, selector.as_ref()).await?;
-    let job_domain = JobDomain::parse(
-        &domain
-            .render()
-            .map_err(|err| CliError::new(Failure::Usage, err.to_string()))?,
-    )
-    .map_err(|err| CliError::new(Failure::Usage, err.to_string()))?;
-    let job_creds = creds.as_job_credentials()?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let client = open_read_only_client(raw_url, &auth, selector.clone(), options).await?;
+    let base_commit = client
+        .domain(domain.clone())
+        .resolve_rev(&target_rev, selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?;
+    let job_creds = auth.as_job_credentials()?;
 
     let outcome = run_shard(
         ShardRunRequest {
             store_url: Some(raw_url.to_owned()),
-            domain: job_domain,
+            domain,
             job: job_name.clone(),
-            base_commit: JobCommitId::from_bytes(*base_commit.as_bytes()),
+            base_commit,
             total_shards,
             shard,
             resume_cursor: None,
@@ -944,16 +817,10 @@ pub(super) async fn cmd_job_status(inv: &Invocation) -> Result<String, CliError>
         .args
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing job name argument"))?;
-    let creds = AuthCreds::from_invocation(inv)?;
-    let job_domain = JobDomain::parse(
-        &domain
-            .render()
-            .map_err(|err| CliError::new(Failure::Usage, err.to_string()))?,
-    )
-    .map_err(|err| CliError::new(Failure::Usage, err.to_string()))?;
-    let job_creds = creds.as_job_credentials()?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let job_creds = auth.as_job_credentials()?;
 
-    let rows = inspect_job_status(raw_url, &job_domain, job_name, &job_creds)
+    let rows = inspect_job_status(raw_url, &domain, job_name, &job_creds)
         .await
         .map_err(map_job_error)?;
 

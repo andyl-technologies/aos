@@ -14,10 +14,29 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use terrane_config::secret::{SecretError, SecretSeed};
 use terrane_core::ident::hex_decode;
+use terrane_sdk::{ErrorKind, SigningKey as SdkSigningKey, SigningKeyFile};
 use zeroize::Zeroize;
 
 use super::CliError;
 use crate::parser::Failure;
+
+/// Loads an Ed25519 [`SdkSigningKey`] via [`SigningKeyFile::load`] for
+/// SDK-backed signing operations (such as `terrane endorse`).
+pub(super) fn read_signing_key(path: &str) -> Result<SdkSigningKey, CliError> {
+    SigningKeyFile::load(path).map_err(|err| match err.kind() {
+        ErrorKind::InvalidInput => CliError::new(
+            Failure::Corrupt,
+            format!(
+                "key file {path} must contain 32 raw bytes or 64 lowercase hex characters \
+                 (optionally prefixed with `ed25519-seed:`, `seed:`, or `priv:`)"
+            ),
+        ),
+        ErrorKind::NotFound => {
+            CliError::new(Failure::NotFound, format!("cannot read key {path}: {err}"))
+        }
+        _ => CliError::new(Failure::Usage, format!("cannot read key {path}: {err}")),
+    })
+}
 
 /// Reads an Ed25519 signing seed from `path`, enforcing `O_NOFOLLOW | O_CLOEXEC`,
 /// regular file type, and mode `0600` (`(mode & 0o077) == 0`), accepting 32 raw

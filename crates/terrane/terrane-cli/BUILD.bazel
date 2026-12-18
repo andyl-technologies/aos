@@ -21,30 +21,21 @@ LIB_SRCS = glob(
 
 CLI_DEPS = [
     "//crates/terrane/terrane-authz:terrane_authz",
-    "//crates/terrane/terrane-catalog:terrane_catalog",
-    "//crates/terrane/terrane-cbor:terrane_cbor",
-    "//crates/terrane/terrane-checkout:terrane_checkout",
     "//crates/terrane/terrane-config:terrane_config",
     "//crates/terrane/terrane-core:terrane_core",
     "//crates/terrane/terrane-format:terrane_format",
-    "//crates/terrane/terrane-fuse:terrane_fuse",
     "//crates/terrane/terrane-gc:terrane_gc",
-    "//crates/terrane/terrane-index:terrane_index",
     "//crates/terrane/terrane-jobs:terrane_jobs",
     "//crates/terrane/terrane-mount:terrane_mount",
-    "//crates/terrane/terrane-pack:terrane_pack",
-    "//crates/terrane/terrane-procedure:terrane_procedure",
+    "//crates/terrane/terrane-sdk:terrane_sdk_full",
     "//crates/terrane/terrane-store:terrane_store",
-    "//crates/terrane/terrane-wire:terrane_wire",
 ] + aos_crates_deps([
-    "blake3",
     "bytes",
     "ed25519-dalek",
     "rustix",
     "serde_json",
     "thiserror",
     "tokio",
-    "url",
     "zeroize",
 ])
 
@@ -55,7 +46,6 @@ rust_library(
     crate_root = "src/lib.rs",
     lint_config = "//tools/bazel/rules:workspace_lints",
     package = PACKAGE,
-    proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = CLI_DEPS,
 )
 
@@ -65,7 +55,6 @@ rust_binary(
     crate_root = "src/main.rs",
     lint_config = "//tools/bazel/rules:workspace_lints",
     package = PACKAGE,
-    proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = [
         ":terrane_cli",
     ] + CLI_DEPS,
@@ -74,7 +63,6 @@ rust_binary(
 rust_test(
     name = "terrane_cli_test",
     crate = ":terrane_cli",
-    proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = aos_crates_deps([
         "tempfile",
     ]),
@@ -91,9 +79,12 @@ rust_test(
         "TERRANE_BIN": "$(rootpath :terrane)",
         "TERRANE_COMPACT_BIN": "$(rootpath //crates/terrane/terrane-compact:terrane-compact)",
     },
-    proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = [
         ":terrane_cli",
+        "//crates/terrane/terrane-catalog:terrane_catalog",
+        "//crates/terrane/terrane-cbor:terrane_cbor",
+        "//crates/terrane/terrane-pack:terrane_pack",
+        "//crates/terrane/terrane-wire:terrane_wire",
     ] + CLI_DEPS + aos_crates_deps([
         "tempfile",
     ]),
