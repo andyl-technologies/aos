@@ -34,69 +34,9 @@ use aos_sandbox_core::spec::{
     InitMode, Limits, MAX_ENV, MAX_ROOTS, Network, Spec, valid_env_name, valid_env_value,
 };
 use serde::{Deserialize, Serialize};
-use terrane_surfaces::reapi::BlobDigest;
+use terrane_sdk::surfaces::reapi::ReapiDigest;
 use thiserror::Error;
 use tokio::sync::{RwLock, Semaphore};
-
-/// Serde adapter serializing [`BlobDigest`] as `{ alg, hash, size }` with a
-/// 64-character lowercase hexadecimal `hash`.
-mod blob_digest_serde {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-    use terrane_surfaces::reapi::{BlobDigest, DigestAlg};
-
-    #[derive(Serialize, Deserialize)]
-    struct Repr {
-        alg: String,
-        hash: String,
-        size: u64,
-    }
-
-    pub(super) fn serialize<S>(digest: &BlobDigest, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let hash = std::str::from_utf8(&digest.hash)
-            .map(str::to_owned)
-            .unwrap_or_else(|_| hex::encode(&digest.hash));
-        Repr {
-            alg: digest.alg.as_str().to_string(),
-            hash,
-            size: digest.size,
-        }
-        .serialize(serializer)
-    }
-
-    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<BlobDigest, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let repr = Repr::deserialize(deserializer)?;
-        let alg = match repr.alg.as_str() {
-            "sha256" => DigestAlg::Sha256,
-            "blake3" => DigestAlg::Blake3,
-            other => {
-                return Err(de::Error::custom(format!(
-                    "unsupported REAPI digest algorithm `{other}`"
-                )));
-            }
-        };
-        if repr.hash.len() != 64
-            || !repr
-                .hash
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(de::Error::custom(
-                "REAPI digest hash must be 64 lowercase hexadecimal characters",
-            ));
-        }
-        Ok(BlobDigest {
-            alg,
-            hash: repr.hash.into_bytes(),
-            size: repr.size,
-        })
-    }
-}
 
 use crate::drv::{
     DEFAULT_BUILD_CPU_PERCENT, DEFAULT_BUILD_DISK_BYTES, DEFAULT_BUILD_MEMORY_BYTES,
@@ -140,8 +80,7 @@ pub struct ClosureManifest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReapiAction {
     /// Content-addressed digest of the REAPI `Action` proto.
-    #[serde(with = "blob_digest_serde")]
-    pub action_digest: BlobDigest,
+    pub action_digest: ReapiDigest,
     /// Command argv executed inside the ephemeral worker.
     pub command_argv: Vec<String>,
     /// Action environment variables.
@@ -190,8 +129,7 @@ pub struct OperationRecord {
     /// Unique operation name (e.g. `"operations/1"`).
     pub name: String,
     /// Digest of the associated action.
-    #[serde(with = "blob_digest_serde")]
-    pub action_digest: BlobDigest,
+    pub action_digest: ReapiDigest,
     /// Current execution state.
     pub state: OperationState,
 }
@@ -368,8 +306,7 @@ pub fn try_plan_action_spec(
         )));
     }
 
-    let hash_text = String::from_utf8_lossy(&action.action_digest.hash);
-    let short_hash: String = hash_text.chars().take(12).collect();
+    let short_hash: String = action.action_digest.hash().chars().take(12).collect();
     let name = sanitize_sandbox_name(&short_hash, "reapi");
 
     let mut env = Vec::new();
@@ -439,8 +376,7 @@ pub fn plan_action_spec(
     base: &str,
     domain: &str,
 ) -> Spec {
-    let hash_text = String::from_utf8_lossy(&action.action_digest.hash);
-    let short_hash: String = hash_text.chars().take(12).collect();
+    let short_hash: String = action.action_digest.hash().chars().take(12).collect();
     let name = sanitize_sandbox_name(&short_hash, "reapi");
 
     let mut env = Vec::new();
@@ -531,7 +467,7 @@ fn operation_record_weight(rec: &OperationRecord) -> usize {
     };
     rec.name
         .len()
-        .saturating_add(rec.action_digest.hash.len())
+        .saturating_add(rec.action_digest.hash().len())
         .saturating_add(state_bytes)
 }
 
@@ -544,7 +480,7 @@ pub const DEFAULT_MAX_REAPI_ACTIVE_BUILDS: usize = 4;
 pub struct ReapiExecutionBroker {
     scope: Arc<RwLock<BuildScope>>,
     base_image: String,
-    action_cache: RwLock<BoundedMap<(String, BlobDigest), ReapiActionResult>>,
+    action_cache: RwLock<BoundedMap<(String, ReapiDigest), ReapiActionResult>>,
     operations: RwLock<BoundedMap<String, OperationRecord>>,
     next_op_id: AtomicU64,
     build_semaphore: Arc<Semaphore>,
@@ -599,7 +535,7 @@ impl ReapiExecutionBroker {
     pub async fn get_cached_result(
         &self,
         domain: &str,
-        action_digest: &BlobDigest,
+        action_digest: &ReapiDigest,
     ) -> Option<ReapiActionResult> {
         self.action_cache
             .read()
@@ -757,8 +693,8 @@ mod tests {
 
     use aos_sandbox_core::nesting::child_host_authority_free;
     use sha2::{Digest as _, Sha256};
-    use terrane_nar::base32;
-    use terrane_surfaces::reapi::{DigestAlg, digest_of};
+    use terrane_sdk::surfaces::nix::encode_nix_base32;
+    use terrane_sdk::surfaces::reapi::ReapiDigestAlg;
 
     use super::*;
     use crate::scope::SessionStoreEntry;
@@ -797,7 +733,7 @@ mod tests {
     fn make_entry(path: &str, domain: &str, seed: &[u8]) -> (SessionStoreEntry, String) {
         let sha: [u8; 32] = Sha256::digest(seed).into();
         let b3: [u8; 32] = *blake3::hash(seed).as_bytes();
-        let nar_hash_str = format!("sha256:{}", base32::encode_string(&sha));
+        let nar_hash_str = format!("sha256:{}", encode_nix_base32(&sha));
         (
             SessionStoreEntry {
                 store_path: path.to_string(),
@@ -847,7 +783,7 @@ mod tests {
         })
         .unwrap();
 
-        let digest = digest_of(DigestAlg::Sha256, b"action-1");
+        let digest = ReapiDigest::of_bytes(ReapiDigestAlg::Sha256, b"action-1");
         let action = ReapiAction {
             action_digest: digest.clone(),
             command_argv: vec!["cc".to_string(), "-c".to_string(), "main.c".to_string()],
@@ -897,7 +833,7 @@ mod tests {
         })
         .unwrap();
         let bad_action = ReapiAction {
-            action_digest: digest_of(DigestAlg::Sha256, b"action-forged-1"),
+            action_digest: ReapiDigest::of_bytes(ReapiDigestAlg::Sha256, b"action-forged-1"),
             command_argv: vec!["true".to_string()],
             env: BTreeMap::new(),
             input_files: BTreeMap::from([("closure.json".to_string(), forged_missing)]),
@@ -917,7 +853,7 @@ mod tests {
         })
         .unwrap();
         let bad_action2 = ReapiAction {
-            action_digest: digest_of(DigestAlg::Sha256, b"action-forged-2"),
+            action_digest: ReapiDigest::of_bytes(ReapiDigestAlg::Sha256, b"action-forged-2"),
             command_argv: vec!["true".to_string()],
             env: BTreeMap::new(),
             input_files: BTreeMap::from([("sub/closure.json".to_string(), forged_hash)]),
@@ -930,7 +866,8 @@ mod tests {
 
         // Operations API tracks completed and failed executions, AND a private
         // sandbox with empty/public-only closure MUST stay tainted to `scope.domain` (M8).
-        let empty_digest = digest_of(DigestAlg::Sha256, b"op-private-empty-action");
+        let empty_digest =
+            ReapiDigest::of_bytes(ReapiDigestAlg::Sha256, b"op-private-empty-action");
         let empty_action = ReapiAction {
             action_digest: empty_digest.clone(),
             command_argv: vec!["true".to_string()],

@@ -21,14 +21,15 @@ use tokio::time::timeout;
 use crate::scope::BoundedMap;
 
 use super::proto::{
-    BatchReadBlobsRequest, BatchReadBlobsResponse, BatchUpdateBlobsRequest,
-    BatchUpdateBlobsResponse, COMPRESSOR_IDENTITY, DIGEST_FUNCTION_SHA256, FindMissingBlobsRequest,
-    FindMissingBlobsResponse, GRPC_NOT_FOUND, GRPC_OK, GetActionResultRequest,
-    GetCapabilitiesRequest, MAX_GRPC_BODY_BYTES, ProtoDigest, RawUpdateActionResultRequest,
-    ReadRequest, ReadResponse, ServerCapabilities, WriteRequest, WriteResponse, decode_grpc_frames,
-    encode_grpc_frame, encode_raw_grpc_frame,
+    ActionCacheUpdateCapabilities, BatchReadBlobsRequest, BatchReadBlobsResponse,
+    BatchUpdateBlobsRequest, BatchUpdateBlobsRequestEntry, BatchUpdateBlobsResponse,
+    BatchUpdateBlobsResponseEntry, COMPRESSOR_IDENTITY, CacheCapabilities, DIGEST_FUNCTION_SHA256,
+    FindMissingBlobsRequest, FindMissingBlobsResponse, GRPC_NOT_FOUND, GRPC_OK,
+    GetActionResultRequest, GetCapabilitiesRequest, MAX_GRPC_BODY_BYTES, ProtoDigest,
+    RawUpdateActionResultRequest, ReadRequest, ReadResponse, SYMLINK_ABSOLUTE_PATH_ALLOWED, SemVer,
+    ServerCapabilities, WriteRequest, WriteResponse, decode_grpc_frames, encode_grpc_frame,
+    encode_raw_grpc_frame,
 };
-use terrane_surfaces::reapi_proto::{BatchUpdateBlobsRequestEntry, BatchUpdateBlobsResponseEntry};
 
 /// Default maximum total blob bytes retained in [`MemoryReapiUpstream`] (`128 MiB`).
 pub const DEFAULT_MEMORY_CAS_MAX_BYTES: usize = 128 * 1024 * 1024;
@@ -209,13 +210,30 @@ impl ReapiUpstreamClient for MemoryReapiUpstream {
         _instance_name: &'a str,
     ) -> UpstreamFuture<'a, Result<ServerCapabilities, ReapiUpstreamError>> {
         Box::pin(async move {
-            let caps = terrane_surfaces::reapi::Capabilities {
-                instance_name: Vec::new(),
-                digest_functions: vec![terrane_surfaces::reapi::DigestAlg::Sha256],
-                supported_compressors: vec![terrane_surfaces::reapi::Compressor::Identity],
-                action_cache_update_enabled: true,
-            };
-            Ok(ServerCapabilities::from_domain(&caps, 64 * 1024 * 1024))
+            Ok(ServerCapabilities {
+                cache_capabilities: Some(CacheCapabilities {
+                    digest_functions: vec![DIGEST_FUNCTION_SHA256],
+                    action_cache_update_capabilities: Some(ActionCacheUpdateCapabilities {
+                        update_enabled: true,
+                    }),
+                    max_batch_total_size_bytes: 64 * 1024 * 1024,
+                    symlink_absolute_path_strategy: SYMLINK_ABSOLUTE_PATH_ALLOWED,
+                    supported_compressors: vec![COMPRESSOR_IDENTITY],
+                    supported_batch_update_compressors: vec![COMPRESSOR_IDENTITY],
+                }),
+                low_api_version: Some(SemVer {
+                    major: 2,
+                    minor: 0,
+                    patch: 0,
+                    prerelease: String::new(),
+                }),
+                high_api_version: Some(SemVer {
+                    major: 2,
+                    minor: 3,
+                    patch: 0,
+                    prerelease: String::new(),
+                }),
+            })
         })
     }
 

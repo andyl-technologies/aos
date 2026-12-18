@@ -30,28 +30,12 @@ use aos_sandbox_core::layout::{Item, STATE_ROOT, sandbox_dir};
 use aos_sandbox_core::spec::valid_store_path;
 use aos_sandbox_core::wire::MAX_FRAME;
 use bytes::Bytes;
-use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use terrane_authz::{Grant, Pattern, RootBlock, Verb, WRITER_ID_CLAIM_KEY, issue_token_ed25519};
-use terrane_catalog::multimap::{Manifest, resolve_latest_manifest_keyed};
-use terrane_catalog::wal::{
-    EntryKind, GENESIS_HASH, SegmentHeader, WalEntry, WalSegment, Watermark, merkle_root,
-    segment_hash, segment_preimage,
-};
-use terrane_core::base::{ContentRef, Digest, Kind};
-use terrane_core::ident::object_id;
-use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme as _};
-use terrane_format::domain::Domain;
-use terrane_format::keys::{CatalogKey, NONCE_BYTES, StoreKey};
-use terrane_format::manifest::store_file;
-use terrane_format::records::StoreRecord;
-use terrane_format::wal_keys::WalKey;
-use terrane_nar::Lit;
-use terrane_pack::{HardenedZstdCodec, PackBody, PackVerifier, SEAL_AT, close_pack, encode_index};
-use terrane_store::{CreateOutcome, FsStore, ObjectStore as _};
-use terrane_surfaces::nix::{
-    NIX_NAMESPACE, NixBinding, NixBindingPayload, NixBindingWalMeta, nix_binding_metadata_digest,
+use terrane_sdk::surfaces::nix::{NarNode, NixBindingSpec};
+use terrane_sdk::{
+    ClientBuilder, Credentials, DirectStoreSpec, Domain, FreshnessPolicy, SigningKeyFile,
+    SnapshotTrust, TrustPolicy, WriteCapability, WriterId,
 };
 
 use crate::drv::{Derivation, WorkerLimits, extract_store_path_root, valid_output_name};
@@ -309,7 +293,7 @@ impl HostBrokerStorePublisher {
         bytes: &[u8],
         refs: &[String],
     ) -> Result<(), String> {
-        let tree = Lit::File {
+        let tree = NarNode::File {
             executable: false,
             contents: bytes.to_vec(),
         };
@@ -318,7 +302,7 @@ impl HostBrokerStorePublisher {
         self.publish_verified_output(domain, store_path, &tree, expected_nar_sha256, refs)
     }
 
-    /// Materializes a verified in-memory [`Lit`] output tree directly into
+    /// Materializes a verified in-memory [`NarNode`] output tree directly into
     /// `.broker-store/<domain-slug>/<name>` with read-only permissions
     /// (`0o444`/`0o555`) using unique atomic staging paths and propagates it
     /// into the parent sandbox's `/nix/store` stage.
@@ -334,7 +318,7 @@ impl HostBrokerStorePublisher {
         &self,
         domain: &str,
         store_path: &str,
-        tree: &Lit,
+        tree: &NarNode,
         expected_nar_sha256: [u8; 32],
         refs: &[String],
     ) -> Result<(), String> {
@@ -718,11 +702,11 @@ impl HostBrokerStorePublisher {
     }
 }
 
-fn lit_payload_bytes(tree: &Lit) -> u64 {
+fn lit_payload_bytes(tree: &NarNode) -> u64 {
     match tree {
-        Lit::File { contents, .. } => contents.len() as u64,
-        Lit::Symlink(target) => target.len() as u64,
-        Lit::Dir(entries) => entries.iter().fold(0u64, |acc, (_, child)| {
+        NarNode::File { contents, .. } => contents.len() as u64,
+        NarNode::Symlink { target } => target.len() as u64,
+        NarNode::Dir { entries } => entries.iter().fold(0u64, |acc, (_, child)| {
             acc.saturating_add(lit_payload_bytes(child))
         }),
     }
@@ -784,7 +768,7 @@ impl StorePublisher for HostBrokerStorePublisher {
         &self,
         domain: &str,
         store_path: &str,
-        tree: &Lit,
+        tree: &NarNode,
         expected_nar_sha256: [u8; 32],
         refs: &[String],
     ) -> Result<(), String> {
@@ -877,9 +861,9 @@ pub type CatalogPublishFuture<'a> = Pin<Box<dyn Future<Output = Result<(), Strin
 /// Pluggable, mockable host-side Terrane provenance publisher for verified
 /// [`PromotedOutput`]s emitted by [`SandboxDaemonBuildExecutor`].
 ///
-/// Implementations persist canonical [`terrane_catalog::wal::WalEntry`] records
-/// and verified NAR blobs into Terrane's domain-partitioned WAL / REAPI CAS
-/// without requiring any guest credentials or host `nix-daemon`.
+/// Implementations persist canonical `ns = "nix"` WAL records and verified NAR
+/// blobs into Terrane's domain-partitioned WAL / REAPI CAS without requiring
+/// any guest credentials or host `nix-daemon`.
 pub trait TerraneCatalogPublisher: Send + Sync {
     /// Publishes a host-verified [`PromotedOutput`] into its disclosure domain.
     fn publish_promoted<'a>(&'a self, promoted: &'a PromotedOutput) -> CatalogPublishFuture<'a>;
@@ -923,23 +907,19 @@ impl TerraneCatalogPublisher for NoopCatalogPublisher {
 
 /// Writer identifier used by `aos-build-broker` when emitting native L0 WAL
 /// segments and `TRNPACK` delta packs.
-pub const BROKER_WAL_WRITER: &[u8] = b"aos-build-broker";
+pub const BROKER_WAL_WRITER: &str = "aos-build-broker";
 
 /// Persistent Ed25519 signing-key filename stored inside a broker WAL root
 /// (`0600`).
 const BROKER_SIGNER_KEY_FILE: &str = ".broker-signer.key";
 
-/// Maximum retry attempts when appending a WAL segment races with another
-/// concurrent broker writing to the same `(domain, writer, seq)` slot.
-const MAX_WAL_APPEND_RETRIES: usize = 8;
-
 /// Production [`TerraneCatalogPublisher`] that emits canonical signed
-/// `ns = "nix"` [`WalSegment`]s and `TRNPACK` delta packs into a local Terrane
-/// [`FsStore`] (`wal_dir`) and/or uploads the verified NAR payload to
-/// `terraned`'s domain-partitioned REAPI v2 CAS for L2 cache hits.
+/// `ns = "nix"` WAL segments and `TRNPACK` delta packs into a local Terrane
+/// store (`wal_dir`) via [`terrane_sdk`] and/or uploads the verified NAR
+/// payload to `terraned`'s domain-partitioned REAPI v2 CAS for L2 cache hits.
 #[derive(Clone)]
 pub struct TerraneWalCatalogPublisher {
-    /// Optional host Terrane [`FsStore`] root receiving signed `ns = "nix"` WAL
+    /// Optional host Terrane store root receiving signed `ns = "nix"` WAL
     /// segments (`<domain>/wal/aos-build-broker/<seq20>.wal`) and `TRNPACK`
     /// delta packs (`<domain>/wal/aos-build-broker/packs/...`).
     pub wal_dir: Option<PathBuf>,
@@ -973,7 +953,7 @@ impl TerraneWalCatalogPublisher {
             root,
             &promoted.domain,
             &promoted.nix_binding,
-            &promoted.wal_entry,
+            promoted.attested_at,
             &promoted.nar_bytes,
         )
         .await
@@ -982,165 +962,55 @@ impl TerraneWalCatalogPublisher {
     async fn publish_to_wal_store_parts(
         root: &Path,
         domain_str: &str,
-        nix_binding: &NixBinding,
-        wal_entry: &WalEntry,
+        nix_binding: &NixBindingSpec,
+        attested_at: u64,
         nar_bytes: &[u8],
     ) -> Result<(), String> {
-        let domain = parse_terrane_domain(domain_str)?;
-        let signing_key = load_or_create_broker_signing_key(root)?;
-        let signer_pub = signing_key.verifying_key().to_bytes().to_vec();
-
-        let store = FsStore::open(root)
-            .map_err(|e| format!("open Terrane WAL FsStore {}: {e}", root.display()))?;
-        let catalog_id = ensure_store_catalog_id(&store).await?;
-
-        // Chunk the verified NAR and canonical `NixBindingPayload` into raw
-        // `TRNPACK` data (`Kind::Chunk`) and metadata (`Kind::Manifest`) bodies.
-        let mut seen_objects = BTreeSet::new();
-        let mut chunk_bodies = Vec::new();
-        let mut meta_bodies = Vec::new();
-
-        let nar_ref = store_blob_into_bodies(
-            nar_bytes,
-            &mut seen_objects,
-            &mut chunk_bodies,
-            &mut meta_bodies,
-        )?;
-        let payload = NixBindingPayload {
-            store_path: nix_binding.store_path.clone(),
-            narinfo: nix_binding.narinfo.clone(),
-            refs: nix_binding.refs.clone(),
-            nar_content_ref: nar_ref,
-        };
-        let payload_bytes = payload
-            .encode()
-            .map_err(|e| format!("encode NixBindingPayload CBOR: {e}"))?;
-        let payload_ref = store_blob_into_bodies(
-            &payload_bytes,
-            &mut seen_objects,
-            &mut chunk_bodies,
-            &mut meta_bodies,
-        )?;
-
-        // Crash-safe publication order: write immutable delta packs + sibling
-        // `.idx` files first, then commit the signed `WalSegment`.
-        let codec = HardenedZstdCodec::default();
-        let mut delta_packs = Vec::new();
-        write_wal_delta_packs_async(
-            &store,
-            &domain,
-            BROKER_WAL_WRITER,
-            chunk_bodies,
-            &codec,
-            &mut delta_packs,
-        )
-        .await?;
-        write_wal_delta_packs_async(
-            &store,
-            &domain,
-            BROKER_WAL_WRITER,
-            meta_bodies,
-            &codec,
-            &mut delta_packs,
-        )
-        .await?;
-
-        let meta_digest = nix_binding_metadata_digest(
-            &nix_binding.store_path,
-            &nix_binding.narinfo,
-            &nix_binding.refs,
-        );
-        let wal_meta = NixBindingWalMeta {
-            payload_content_ref: payload_ref,
-            nar_content_ref: nar_ref,
-            metadata_digest: meta_digest,
-        }
-        .encode()
-        .map_err(|e| format!("encode NixBindingWalMeta CBOR: {e}"))?;
-
-        let entries = vec![WalEntry {
-            ns: NIX_NAMESPACE.to_vec(),
-            key: nix_binding.store_path.hash.clone(),
-            content_id: wal_entry.content_id,
-            metadata: wal_meta,
-            attested_at: wal_entry.attested_at,
-            kind: EntryKind::Live,
-        }];
-        let entries_root =
-            merkle_root(&entries).map_err(|e| format!("compute WAL entries merkle root: {e}"))?;
-
-        let all_pat = Pattern::parse(b"**").ok_or_else(|| "parse wildcard pattern".to_string())?;
-        #[allow(clippy::disallowed_methods)]
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let token = issue_token_ed25519(
-            &signing_key,
-            RootBlock {
-                subject: BROKER_WAL_WRITER.to_vec(),
-                grants: vec![Grant {
-                    domain: domain.clone(),
-                    pattern: all_pat,
-                    verbs: vec![Verb::Read, Verb::Fork, Verb::Commit, Verb::Tag, Verb::Admin],
-                }],
-                expiry: now_secs.max(wal_entry.attested_at).saturating_add(3600),
-                holder: signer_pub.clone(),
-                claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), BROKER_WAL_WRITER.to_vec())],
+        fs::create_dir_all(root).map_err(|e| format!("mkdir WAL store {}: {e}", root.display()))?;
+        let domain = Domain::parse(domain_str).map_err(|e| e.to_string())?;
+        let signing_key = SigningKeyFile::load_or_create(root.join(BROKER_SIGNER_KEY_FILE))
+            .map_err(|e| format!("load/create broker WAL signer key: {e}"))?;
+        let writer_id = WriterId::parse(BROKER_WAL_WRITER)
+            .map_err(|e| format!("parse broker WAL writer ID: {e}"))?;
+        let creds = Credentials::self_signed_for_direct(signing_key.clone(), &domain, &writer_id)
+            .map_err(|e| format!("issue broker WAL token: {e}"))?;
+        let write_cap = WriteCapability::token_bound(creds, writer_id)
+            .map_err(|e| format!("construct broker write capability: {e}"))?;
+        let pk = signing_key.public_key();
+        let trust = TrustPolicy::builder(
+            vec![pk],
+            SnapshotTrust::DaemonlessMonotonic {
+                snapshot_keys: vec![pk],
             },
+            FreshnessPolicy::monotonic(0),
         )
-        .map_err(|e| format!("issue broker WAL token: {e}"))?;
+        .build()
+        .map_err(|e| format!("construct broker WAL trust policy: {e}"))?;
 
-        for _ in 0..MAX_WAL_APPEND_RETRIES {
-            let (next_seq, prev_hash, base_l1_epoch) =
-                read_wal_head_async(&store, &domain, &catalog_id, BROKER_WAL_WRITER).await?;
+        let spec = DirectStoreSpec::fs(root.to_path_buf());
+        let _ = spec
+            .init_store()
+            .await
+            .map_err(|e| format!("initialize Terrane WAL store {}: {e}", root.display()))?;
+        let client = ClientBuilder::direct(spec, trust)
+            .write_capability(write_cap)
+            .connect()
+            .await
+            .map_err(|e| format!("connect Terrane WAL store {}: {e}", root.display()))?;
 
-            let mut seg = WalSegment {
-                header: SegmentHeader {
-                    catalog_id: catalog_id.clone(),
-                    domain: domain.clone(),
-                    writer_id: BROKER_WAL_WRITER.to_vec(),
-                    seq: next_seq,
-                    prev_wal_hash: prev_hash,
-                    base_l1_epoch,
-                    delta_packs: delta_packs.clone(),
-                    token: token.clone(),
-                    segment_merkle_root: entries_root,
-                    filter_summary: Vec::new(),
-                    signer: signer_pub.clone(),
-                    signature: Vec::new(),
-                },
-                entries: entries.clone(),
-            };
-            let seg_pre = segment_preimage(&seg.header)
-                .map_err(|e| format!("build WAL header preimage: {e}"))?;
-            seg.header.signature = Ed25519StrictScheme
-                .sign(&signing_key.to_bytes(), &seg_pre)
-                .map_err(|e| format!("sign WAL segment: {e}"))?;
-            let seg_bytes = seg
-                .encode()
-                .map_err(|e| format!("encode WAL segment: {e}"))?;
-
-            let wal_key = WalKey::Segment {
-                domain: domain.clone(),
-                writer: BROKER_WAL_WRITER.to_vec(),
-                seq: next_seq,
-            }
-            .render()
-            .map_err(|e| format!("render WAL segment key: {e}"))?;
-
-            match store
-                .create(&wal_key, Bytes::from(seg_bytes))
-                .await
-                .map_err(|e| format!("create WAL segment `{wal_key}`: {e}"))?
-            {
-                CreateOutcome::Created { .. } => return Ok(()),
-                CreateOutcome::Taken => continue,
-            }
-        }
-
-        Err(format!(
-            "exceeded {MAX_WAL_APPEND_RETRIES} WAL append retries for domain `{domain_str}`"
-        ))
+        let _ = client
+            .domain(domain)
+            .nix()
+            .put_binding_with_attested_at(
+                &nix_binding.store_path,
+                nar_bytes,
+                &nix_binding.narinfo,
+                &nix_binding.refs,
+                Some(attested_at),
+            )
+            .await
+            .map_err(|e| format!("publish Nix WAL binding to Terrane: {e}"))?;
+        Ok(())
     }
 }
 
@@ -1231,8 +1101,8 @@ impl TerraneCatalogPublisher for TerraneWalCatalogPublisher {
                 .await
                 .map_err(|e| format!("join WAL NAR read task: {e}"))??;
 
-                let (nix_binding, wal_entry) = build_catalog_binding_from_nar(streamed, &nar_bytes)
-                    .map_err(|e| {
+                let nix_binding =
+                    build_catalog_binding_from_nar(streamed, &nar_bytes).map_err(|e| {
                         format!(
                             "build Terrane WAL binding for `{}`: {e}",
                             streamed.store_path
@@ -1243,7 +1113,7 @@ impl TerraneCatalogPublisher for TerraneWalCatalogPublisher {
                     root,
                     &streamed.domain,
                     &nix_binding,
-                    &wal_entry,
+                    streamed.attested_at,
                     &nar_bytes,
                 )
                 .await?;
@@ -1309,7 +1179,7 @@ fn load_promoted_from_streamed(
             streamed.store_path
         ));
     }
-    let (nix_binding, wal_entry) = build_catalog_binding_from_nar(streamed, &nar_bytes)
+    let nix_binding = build_catalog_binding_from_nar(streamed, &nar_bytes)
         .map_err(|e| format!("build Terrane binding for `{}`: {e}", streamed.store_path))?;
 
     Ok(PromotedOutput {
@@ -1322,7 +1192,7 @@ fn load_promoted_from_streamed(
         nar_size: streamed.nar_size,
         references: streamed.references.clone(),
         nix_binding,
-        wal_entry,
+        attested_at: streamed.attested_at,
     })
 }
 
@@ -1504,347 +1374,6 @@ fn stream_verified_nar_to_temp_file(
     file.seek(SeekFrom::Start(0))
         .map_err(|e| format!("rewind canonical NAR temp file: {e}"))?;
     Ok(file)
-}
-
-fn parse_terrane_domain(domain: &str) -> Result<Domain, String> {
-    if domain == "public" {
-        return Ok(Domain::Public);
-    }
-    if let Some(rest) = domain.strip_prefix("private/") {
-        return Domain::private_from_str(rest).map_err(|e| format!("invalid private domain: {e}"));
-    }
-    Err(format!(
-        "invalid Terrane disclosure domain `{domain}` (expected `public` or `private/<name>`)"
-    ))
-}
-
-fn fill_os_random(buf: &mut [u8]) -> Result<(), String> {
-    let mut urandom = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
-    urandom
-        .read_exact(buf)
-        .map_err(|e| format!("read /dev/urandom: {e}"))
-}
-
-fn random_nonce() -> Result<[u8; NONCE_BYTES], String> {
-    let mut nonce = [0u8; NONCE_BYTES];
-    fill_os_random(&mut nonce)?;
-    Ok(nonce)
-}
-
-fn load_or_create_broker_signing_key(wal_dir: &Path) -> Result<SigningKey, String> {
-    fs::create_dir_all(wal_dir)
-        .map_err(|e| format!("mkdir WAL store {}: {e}", wal_dir.display()))?;
-    let key_path = wal_dir.join(BROKER_SIGNER_KEY_FILE);
-    match fs::read(&key_path) {
-        Ok(raw) => {
-            let seed: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
-                format!(
-                    "corrupt broker WAL signer key {} (expected 32 bytes, got {})",
-                    key_path.display(),
-                    raw.len()
-                )
-            })?;
-            return Ok(SigningKey::from_bytes(&seed));
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(format!(
-                "read broker WAL signer key {}: {err}",
-                key_path.display()
-            ));
-        }
-    }
-
-    let mut seed = [0u8; 32];
-    fill_os_random(&mut seed)?;
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&key_path)
-    {
-        Ok(mut file) => {
-            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-            file.write_all(&seed)
-                .map_err(|e| format!("write broker WAL signer key {}: {e}", key_path.display()))?;
-            file.sync_all()
-                .map_err(|e| format!("sync broker WAL signer key {}: {e}", key_path.display()))?;
-            Ok(SigningKey::from_bytes(&seed))
-        }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let raw = fs::read(&key_path).map_err(|e| {
-                format!("re-read broker WAL signer key {}: {e}", key_path.display())
-            })?;
-            let existing: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
-                format!(
-                    "corrupt broker WAL signer key {} (expected 32 bytes, got {})",
-                    key_path.display(),
-                    raw.len()
-                )
-            })?;
-            Ok(SigningKey::from_bytes(&existing))
-        }
-        Err(err) => Err(format!(
-            "create broker WAL signer key {}: {err}",
-            key_path.display()
-        )),
-    }
-}
-
-async fn ensure_store_catalog_id(store: &FsStore) -> Result<Vec<u8>, String> {
-    let store_key = StoreKey::Store
-        .render()
-        .map_err(|e| format!("render STORE key: {e}"))?;
-    if let Some(got) = store
-        .get(&store_key)
-        .await
-        .map_err(|e| format!("read STORE record: {e}"))?
-    {
-        let rec =
-            StoreRecord::decode(&got.value).map_err(|e| format!("decode STORE record: {e}"))?;
-        return Ok(rec.catalog_id().to_vec());
-    }
-
-    let fresh = StoreRecord::new(random_nonce()?);
-    let encoded = fresh
-        .encode()
-        .map_err(|e| format!("encode STORE record: {e}"))?;
-    match store
-        .create(&store_key, Bytes::from(encoded))
-        .await
-        .map_err(|e| format!("create STORE record: {e}"))?
-    {
-        CreateOutcome::Created { .. } => Ok(fresh.catalog_id().to_vec()),
-        CreateOutcome::Taken => {
-            let got = store
-                .get(&store_key)
-                .await
-                .map_err(|e| format!("re-read STORE record after race: {e}"))?
-                .ok_or_else(|| "STORE record missing after CreateOutcome::Taken".to_string())?;
-            let rec =
-                StoreRecord::decode(&got.value).map_err(|e| format!("decode STORE record: {e}"))?;
-            Ok(rec.catalog_id().to_vec())
-        }
-    }
-}
-
-async fn load_latest_manifest_async(
-    store: &FsStore,
-    domain: &Domain,
-    catalog_id: &[u8],
-) -> Result<Option<Manifest>, String> {
-    let dom_str = domain.render().map_err(|e| format!("render domain: {e}"))?;
-    let snap_prefix = format!("{dom_str}/provenance/snapshots/");
-    let snap_entries = store
-        .list_prefix(&snap_prefix)
-        .await
-        .map_err(|e| format!("list snapshots `{snap_prefix}`: {e}"))?;
-    let mut snapshot_slots: BTreeSet<(u64, u64)> = BTreeSet::new();
-    for entry in snap_entries {
-        if let Ok(CatalogKey::Snapshot {
-            domain: snap_dom,
-            epoch,
-            seq,
-        }) = CatalogKey::parse(&entry.key)
-            && &snap_dom == domain
-        {
-            snapshot_slots.insert((epoch, seq));
-        }
-    }
-
-    let manifest_prefix = format!("{dom_str}/manifests/");
-    let manifest_entries = store
-        .list_prefix(&manifest_prefix)
-        .await
-        .map_err(|e| format!("list manifests `{manifest_prefix}`: {e}"))?;
-    let mut keyed: Vec<(Vec<u8>, Manifest)> = Vec::new();
-    for entry in manifest_entries {
-        if matches!(
-            CatalogKey::parse(&entry.key),
-            Ok(CatalogKey::Manifest { .. })
-        ) && let Some(got) = store
-            .get(&entry.key)
-            .await
-            .map_err(|e| format!("read manifest `{}`: {e}", entry.key))?
-            && let Ok(m) = Manifest::decode(&got.value)
-        {
-            keyed.push((entry.key.into_bytes(), m));
-        }
-    }
-    Ok(resolve_latest_manifest_keyed(
-        catalog_id,
-        domain,
-        |m| snapshot_slots.contains(&(m.compactor_epoch, m.seq)),
-        None,
-        &keyed,
-    ))
-}
-
-async fn read_wal_head_async(
-    store: &FsStore,
-    domain: &Domain,
-    catalog_id: &[u8],
-    writer_id: &[u8],
-) -> Result<(u64, Digest, u64), String> {
-    let dom_str = domain.render().map_err(|e| format!("render domain: {e}"))?;
-    let writer_str =
-        std::str::from_utf8(writer_id).map_err(|e| format!("invalid writer UTF-8: {e}"))?;
-    let prefix = format!("{dom_str}/wal/{writer_str}/");
-    let entries = store
-        .list_prefix(&prefix)
-        .await
-        .map_err(|e| format!("list WAL `{prefix}`: {e}"))?;
-    let mut highest: Option<(u64, String)> = None;
-    for entry in entries {
-        if let Ok(WalKey::Segment { writer, seq, .. }) = WalKey::parse(&entry.key)
-            && writer.as_slice() == writer_id
-            && highest.as_ref().is_none_or(|(best, _)| seq > *best)
-        {
-            highest = Some((seq, entry.key));
-        }
-    }
-
-    let latest_manifest = load_latest_manifest_async(store, domain, catalog_id).await?;
-    let base_l1_epoch = latest_manifest.as_ref().map_or(0, |m| m.seq);
-    let wm = latest_manifest
-        .as_ref()
-        .map_or(Watermark::EMPTY, |m| m.watermark_of(writer_id));
-
-    if let Some((seq, key)) = highest
-        && seq >= wm.seq
-    {
-        let Some(got) = store
-            .get(&key)
-            .await
-            .map_err(|e| format!("read WAL segment `{key}`: {e}"))?
-        else {
-            return Err(format!("WAL segment `{key}` disappeared"));
-        };
-        let seg = WalSegment::decode(&got.value)
-            .map_err(|e| format!("decode WAL segment `{key}`: {e}"))?;
-        let prev_hash = segment_hash(&seg).map_err(|e| format!("hash WAL segment `{key}`: {e}"))?;
-        return Ok((seq.saturating_add(1), prev_hash, base_l1_epoch));
-    }
-    if wm.seq > 0 {
-        return Ok((wm.seq.saturating_add(1), wm.wal_hash, base_l1_epoch));
-    }
-    Ok((1, GENESIS_HASH, base_l1_epoch))
-}
-
-fn store_blob_into_bodies(
-    raw: &[u8],
-    seen_objects: &mut BTreeSet<Digest>,
-    chunk_bodies: &mut Vec<PackBody>,
-    meta_bodies: &mut Vec<PackBody>,
-) -> Result<ContentRef, String> {
-    let (cref, objects) = store_file(raw).map_err(|e| format!("chunk Terrane payload: {e}"))?;
-    for obj in objects {
-        if !seen_objects.insert(obj.id) {
-            continue;
-        }
-        match obj.kind {
-            Kind::Chunk => chunk_bodies.push(PackBody::store_raw(Kind::Chunk, obj.body)),
-            Kind::Manifest => meta_bodies.push(PackBody::store_raw(Kind::Manifest, obj.body)),
-            other => {
-                return Err(format!("unexpected content object kind {other:?}"));
-            }
-        }
-    }
-    Ok(cref)
-}
-
-async fn write_wal_delta_packs_async(
-    store: &FsStore,
-    domain: &Domain,
-    writer: &[u8],
-    bodies: Vec<PackBody>,
-    codec: &HardenedZstdCodec,
-    delta_packs_out: &mut Vec<(Digest, Vec<u8>)>,
-) -> Result<(), String> {
-    if bodies.is_empty() {
-        return Ok(());
-    }
-
-    let mut batch: Vec<PackBody> = Vec::new();
-    let mut batch_bytes: u64 = 0;
-
-    for body in bodies {
-        let len = body.stored.len() as u64;
-        if !batch.is_empty() && batch_bytes.saturating_add(len) >= SEAL_AT {
-            let sealed = std::mem::take(&mut batch);
-            batch_bytes = 0;
-            write_single_wal_delta_pack_async(
-                store,
-                domain,
-                writer,
-                sealed,
-                codec,
-                delta_packs_out,
-            )
-            .await?;
-        }
-        batch_bytes = batch_bytes.saturating_add(len);
-        batch.push(body);
-    }
-
-    if !batch.is_empty() {
-        write_single_wal_delta_pack_async(store, domain, writer, batch, codec, delta_packs_out)
-            .await?;
-    }
-    Ok(())
-}
-
-async fn write_single_wal_delta_pack_async(
-    store: &FsStore,
-    domain: &Domain,
-    writer: &[u8],
-    bodies: Vec<PackBody>,
-    codec: &HardenedZstdCodec,
-    delta_packs_out: &mut Vec<(Digest, Vec<u8>)>,
-) -> Result<(), String> {
-    let pack_bytes =
-        close_pack(bodies).ok_or_else(|| "failed to close WAL delta pack".to_string())?;
-    let pack_id = object_id(Kind::Pack, &pack_bytes);
-    let pack_index = PackVerifier::verify(pack_id, &pack_bytes, codec)
-        .map_err(|e| format!("self-verify WAL delta pack: {e:?}"))?;
-    let idx_bytes =
-        encode_index(&pack_index).map_err(|e| format!("encode WAL delta pack index: {e:?}"))?;
-    let nonce = random_nonce()?;
-
-    let pack_key = WalKey::DeltaPack {
-        domain: domain.clone(),
-        writer: writer.to_vec(),
-        id: pack_id,
-        nonce,
-    }
-    .render()
-    .map_err(|e| format!("render WAL delta pack key: {e}"))?;
-    let idx_key = WalKey::DeltaIndex {
-        domain: domain.clone(),
-        writer: writer.to_vec(),
-        id: pack_id,
-        nonce,
-    }
-    .render()
-    .map_err(|e| format!("render WAL delta index key: {e}"))?;
-
-    match store
-        .create(&pack_key, Bytes::from(pack_bytes))
-        .await
-        .map_err(|e| format!("create WAL delta pack `{pack_key}`: {e}"))?
-    {
-        CreateOutcome::Created { .. } | CreateOutcome::Taken => {}
-    }
-    match store
-        .create(&idx_key, Bytes::from(idx_bytes))
-        .await
-        .map_err(|e| format!("create WAL delta index `{idx_key}`: {e}"))?
-    {
-        CreateOutcome::Created { .. } | CreateOutcome::Taken => {}
-    }
-
-    delta_packs_out.push((pack_id, nonce.to_vec()));
-    Ok(())
 }
 
 /// Planned writable `/nix/store/<hash>-<name>` output location backed by
@@ -2123,7 +1652,7 @@ pub fn prepare_nix_builder_env_and_files(
                     .map(|info| {
                         let nar_hash = format!(
                             "sha256:{}",
-                            terrane_nar::base32::encode_string(&info.nar_hash_sha256)
+                            terrane_sdk::surfaces::nix::encode_nix_base32(&info.nar_hash_sha256)
                         );
                         json!({
                             "path": info.store_path,
@@ -2160,7 +1689,7 @@ pub fn prepare_nix_builder_env_and_files(
                 }
                 if let Some(attr_val) = env.remove(attr_name) {
                     let digest = Sha256::digest(attr_name.as_bytes());
-                    let hash_slug = terrane_nar::base32::encode_string(&digest);
+                    let hash_slug = terrane_sdk::surfaces::nix::encode_nix_base32(&digest);
                     let short = &hash_slug[..hash_slug.len().min(32)];
                     let rel_name = format!(".attr-{short}");
                     write_build_file(&rel_name, attr_val.as_bytes())?;
@@ -3009,13 +2538,13 @@ fn verify_existing_entry_nar_hash(
     Ok(())
 }
 
-/// Materializes an already-verified in-memory [`Lit`] tree directly to `dst`
+/// Materializes an already-verified in-memory [`NarNode`] tree directly to `dst`
 /// with strict create-new (`O_EXCL`) files (`0o444`/`0o555`), validated
 /// symlinks, and read-only directories (`0o555`) without ever re-reading
 /// guest-writable `/work` from disk.
-fn materialize_lit_readonly(tree: &Lit, dst: &Path) -> Result<(), String> {
+fn materialize_lit_readonly(tree: &NarNode, dst: &Path) -> Result<(), String> {
     match tree {
-        Lit::File {
+        NarNode::File {
             executable,
             contents,
         } => {
@@ -3033,7 +2562,7 @@ fn materialize_lit_readonly(tree: &Lit, dst: &Path) -> Result<(), String> {
                 .map_err(|e| format!("chmod {}: {e}", dst.display()))?;
             Ok(())
         }
-        Lit::Symlink(target) => {
+        NarNode::Symlink { target } => {
             if target.is_empty() || target.contains(&0) {
                 return Err(format!("invalid symlink target at {}", dst.display()));
             }
@@ -3041,7 +2570,7 @@ fn materialize_lit_readonly(tree: &Lit, dst: &Path) -> Result<(), String> {
                 .map_err(|e| format!("symlink {}: {e}", dst.display()))?;
             Ok(())
         }
-        Lit::Dir(entries) => {
+        NarNode::Dir { entries } => {
             DirBuilder::new()
                 .mode(0o700)
                 .create(dst)
@@ -3122,63 +2651,13 @@ pub fn default_broker_store_dir() -> PathBuf {
 mod tests {
     use std::sync::Mutex;
 
+    use terrane_sdk::ObjectDigest;
+
     use super::*;
     use crate::drv::{Derivation, DrvOutput, plan_ephemeral_build_spec};
     use crate::promote::promote_output;
     use crate::reapi_grpc::proto::ProtoDigest;
     use crate::reapi_grpc::upstream::MemoryReapiUpstream;
-    use terrane_format::manifest::read_file;
-    use terrane_pack::{PackScanner, decode_index};
-
-    async fn load_objects_from_delta_packs(
-        store: &FsStore,
-        domain: &Domain,
-        writer: &[u8],
-        delta_packs: &[(Digest, Vec<u8>)],
-    ) -> BTreeMap<Digest, Vec<u8>> {
-        let codec = HardenedZstdCodec::default();
-        let mut objects = BTreeMap::new();
-        for (pack_id, nonce_vec) in delta_packs {
-            let nonce: [u8; NONCE_BYTES] = nonce_vec.as_slice().try_into().unwrap();
-            let pack_key = WalKey::DeltaPack {
-                domain: domain.clone(),
-                writer: writer.to_vec(),
-                id: *pack_id,
-                nonce,
-            }
-            .render()
-            .unwrap();
-            let idx_key = WalKey::DeltaIndex {
-                domain: domain.clone(),
-                writer: writer.to_vec(),
-                id: *pack_id,
-                nonce,
-            }
-            .render()
-            .unwrap();
-
-            let pack_got = store
-                .get(&pack_key)
-                .await
-                .unwrap()
-                .expect("delta pack must exist in FsStore");
-            let idx_got = store
-                .get(&idx_key)
-                .await
-                .unwrap()
-                .expect("delta pack .idx must exist in FsStore");
-
-            let verified_idx = PackVerifier::verify(*pack_id, &pack_got.value, &codec).unwrap();
-            let decoded_idx = decode_index(&idx_got.value).unwrap();
-            assert_eq!(verified_idx, decoded_idx);
-
-            for body in PackScanner::scan(&pack_got.value).unwrap() {
-                assert_eq!(object_id(body.kind, &body.stored), body.id);
-                objects.insert(body.id, body.stored);
-            }
-        }
-        objects
-    }
 
     #[tokio::test]
     async fn terrane_wal_catalog_publisher_emits_signed_nix_wal_segments_and_delta_packs() {
@@ -3192,8 +2671,14 @@ mod tests {
         let mut allowed_refs = BTreeSet::new();
         allowed_refs.insert(dep_path.to_string());
         let mut ref_nar_hashes = BTreeMap::new();
-        let dep_digest = Digest::new([0x42; 32]);
+        let dep_digest = ObjectDigest::from_bytes([0x42; 32]);
         ref_nar_hashes.insert(dep_path.to_string(), dep_digest);
+
+        #[allow(clippy::disallowed_methods)]
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
 
         let promoted = promote_output(PromoteRequest {
             output_dir: &out_dir,
@@ -3204,12 +2689,12 @@ mod tests {
             allowed_refs: &allowed_refs,
             ref_nar_hashes: &ref_nar_hashes,
             fod_hash: None,
-            attested_at: 1_750_000_000,
+            attested_at: now_secs,
             max_bytes: DEFAULT_MAX_PROMOTE_BYTES,
         })
         .unwrap();
 
-        assert_eq!(promoted.wal_entry.attested_at, 1_750_000_000);
+        assert_eq!(promoted.attested_at, now_secs);
         assert_eq!(promoted.nix_binding.refs.len(), 1);
         assert_eq!(promoted.nix_binding.refs[0].1, dep_digest);
 
@@ -3221,86 +2706,49 @@ mod tests {
         );
         publisher.publish_promoted(&promoted).await.unwrap();
 
-        // 1. Verify persistent `0600` Ed25519 signer key and `STORE` record.
+        // 1. Verify persistent `0600` Ed25519 signer key and `STORE` descriptor via `terrane-sdk`.
         let key_path = wal_dir.join(BROKER_SIGNER_KEY_FILE);
         assert_eq!(fs::metadata(&key_path).unwrap().mode() & 0o777, 0o600);
-        let raw_seed = fs::read(&key_path).unwrap();
-        assert_eq!(raw_seed.len(), 32);
-        let expected_signer = SigningKey::from_bytes(raw_seed.as_slice().try_into().unwrap())
-            .verifying_key()
-            .to_bytes()
-            .to_vec();
+        let loaded_key = SigningKeyFile::load(&key_path).unwrap();
+        let pk = loaded_key.public_key();
+        let trust = TrustPolicy::builder(
+            vec![pk],
+            SnapshotTrust::DaemonlessMonotonic {
+                snapshot_keys: vec![pk],
+            },
+            FreshnessPolicy::monotonic(0),
+        )
+        .build()
+        .unwrap();
 
-        let store = FsStore::open(&wal_dir).unwrap();
-        let store_rec_bytes = store
-            .get(&StoreKey::Store.render().unwrap())
+        let reader = ClientBuilder::direct(DirectStoreSpec::fs(wal_dir.clone()), trust.clone())
+            .connect_read_only()
+            .await
+            .unwrap();
+        let _store_info = reader.store_info().await.unwrap();
+
+        // 2. Verify signed WAL segment #1 and `ns = "nix"` realization under `private/acme`.
+        let domain = Domain::private("acme").unwrap();
+        let writer_id = WriterId::parse(BROKER_WAL_WRITER).unwrap();
+        let dom_client = reader.domain(domain.clone());
+        assert!(dom_client.read_wal(&writer_id, 1).await.unwrap().is_some());
+
+        let rec1 = dom_client
+            .nix()
+            .get_binding(promoted.nix_binding.store_path.hash(), None)
             .await
             .unwrap()
-            .expect("STORE record must exist");
-        let store_rec = StoreRecord::decode(&store_rec_bytes.value).unwrap();
-
-        // 2. Verify signed `WalSegment` #1 under `private/acme/wal/aos-build-broker/`.
-        let domain = Domain::private_from_str("acme").unwrap();
-        let seg1_key = WalKey::Segment {
-            domain: domain.clone(),
-            writer: BROKER_WAL_WRITER.to_vec(),
-            seq: 1,
-        }
-        .render()
-        .unwrap();
-        let seg1_got = store
-            .get(&seg1_key)
-            .await
-            .unwrap()
-            .expect("WAL segment 1 must exist");
-        let seg1 = WalSegment::decode(&seg1_got.value).unwrap();
-        assert_eq!(seg1.header.catalog_id, store_rec.catalog_id());
-        assert_eq!(seg1.header.domain, domain);
-        assert_eq!(seg1.header.writer_id, BROKER_WAL_WRITER);
-        assert_eq!(seg1.header.seq, 1);
-        assert_eq!(seg1.header.prev_wal_hash, GENESIS_HASH);
-        assert_eq!(seg1.header.signer, expected_signer);
-        assert_eq!(
-            merkle_root(&seg1.entries).unwrap(),
-            seg1.header.segment_merkle_root
-        );
-        let pre1 = segment_preimage(&seg1.header).unwrap();
-        assert!(Ed25519StrictScheme.verify(&seg1.header.signer, &pre1, &seg1.header.signature));
-        assert_eq!(seg1.entries.len(), 1);
-        let entry1 = &seg1.entries[0];
-        assert_eq!(entry1.ns, NIX_NAMESPACE);
-        assert_eq!(entry1.key, promoted.nix_binding.store_path.hash);
-        assert_eq!(entry1.kind, EntryKind::Live);
-        assert_eq!(entry1.attested_at, 1_750_000_000);
-        assert_eq!(entry1.content_id, promoted.wal_entry.content_id);
-
-        // 3. Verify delta pack + `.idx` decode back to exact `NixBindingPayload` and NAR bytes.
-        assert!(!seg1.header.delta_packs.is_empty());
-        let objects1 = load_objects_from_delta_packs(
-            &store,
-            &domain,
-            BROKER_WAL_WRITER,
-            &seg1.header.delta_packs,
-        )
-        .await;
-        let wal_meta1 = NixBindingWalMeta::decode(&entry1.metadata).unwrap();
-        let payload_bytes1 = read_file(
-            |id| objects1.get(id).cloned(),
-            &wal_meta1.payload_content_ref,
-        )
-        .unwrap();
-        let payload1 = NixBindingPayload::decode(&payload_bytes1).unwrap();
-        assert_eq!(payload1.store_path, promoted.nix_binding.store_path);
-        assert_eq!(payload1.narinfo, promoted.nix_binding.narinfo);
-        assert_eq!(payload1.refs, promoted.nix_binding.refs);
-        assert_eq!(payload1.nar_content_ref, wal_meta1.nar_content_ref);
-        let decoded_nar1 =
-            read_file(|id| objects1.get(id).cloned(), &payload1.nar_content_ref).unwrap();
+            .expect("nix binding 1 must resolve via verified catalog");
+        let spec1 = rec1.load_spec().await.unwrap();
+        assert_eq!(spec1.store_path, promoted.nix_binding.store_path);
+        assert_eq!(spec1.narinfo, promoted.nix_binding.narinfo);
+        assert_eq!(spec1.refs, promoted.nix_binding.refs);
+        let nar1_reader = rec1.open_nar().await.unwrap();
+        let decoded_nar1 = nar1_reader.read_bytes(1024 * 1024).await.unwrap();
         assert_eq!(decoded_nar1, promoted.nar_bytes);
 
-        // 4. Publish a second, multi-chunk (>300 KiB) output to verify WAL chaining
-        //    (`seq = 2`, `prev_wal_hash == segment_hash(seg1)`), key reuse, and
-        //    data + metadata manifest delta packs.
+        // 3. Publish a second, multi-chunk (>300 KiB) output to verify WAL chaining
+        //    (`seq = 2`), key reuse, and multi-chunk NAR streaming round-trip.
         let out_dir2 = dir.path().join("out2");
         fs::create_dir_all(&out_dir2).unwrap();
         let large_bytes: Vec<u8> = (0..(320 * 1024))
@@ -3317,49 +2765,27 @@ mod tests {
             allowed_refs: &BTreeSet::new(),
             ref_nar_hashes: &BTreeMap::new(),
             fod_hash: None,
-            attested_at: 1_750_000_005,
+            attested_at: now_secs.saturating_add(5),
             max_bytes: DEFAULT_MAX_PROMOTE_BYTES,
         })
         .unwrap();
         publisher.publish_promoted(&promoted2).await.unwrap();
 
-        let seg2_key = WalKey::Segment {
-            domain: domain.clone(),
-            writer: BROKER_WAL_WRITER.to_vec(),
-            seq: 2,
-        }
-        .render()
-        .unwrap();
-        let seg2 = WalSegment::decode(&store.get(&seg2_key).await.unwrap().unwrap().value).unwrap();
-        assert_eq!(seg2.header.seq, 2);
-        assert_eq!(seg2.header.prev_wal_hash, segment_hash(&seg1).unwrap());
-        assert_eq!(seg2.header.signer, expected_signer);
-        assert_eq!(
-            merkle_root(&seg2.entries).unwrap(),
-            seg2.header.segment_merkle_root
-        );
-        let pre2 = segment_preimage(&seg2.header).unwrap();
-        assert!(Ed25519StrictScheme.verify(&seg2.header.signer, &pre2, &seg2.header.signature));
-        // Multi-chunk NAR requires both a data delta pack (`Kind::Chunk`) and a
-        // metadata delta pack (`Kind::Manifest`).
-        assert_eq!(seg2.header.delta_packs.len(), 2);
-        let objects2 = load_objects_from_delta_packs(
-            &store,
-            &domain,
-            BROKER_WAL_WRITER,
-            &seg2.header.delta_packs,
-        )
-        .await;
-        let wal_meta2 = NixBindingWalMeta::decode(&seg2.entries[0].metadata).unwrap();
-        assert!(matches!(wal_meta2.nar_content_ref, ContentRef::Chunked(_)));
-        let payload_bytes2 = read_file(
-            |id| objects2.get(id).cloned(),
-            &wal_meta2.payload_content_ref,
-        )
-        .unwrap();
-        let payload2 = NixBindingPayload::decode(&payload_bytes2).unwrap();
-        let decoded_nar2 =
-            read_file(|id| objects2.get(id).cloned(), &payload2.nar_content_ref).unwrap();
+        let reader2 = ClientBuilder::direct(DirectStoreSpec::fs(wal_dir), trust)
+            .connect_read_only()
+            .await
+            .unwrap();
+        let dom_client2 = reader2.domain(domain);
+        assert!(dom_client2.read_wal(&writer_id, 2).await.unwrap().is_some());
+        let rec2 = dom_client2
+            .nix()
+            .get_binding(promoted2.nix_binding.store_path.hash(), None)
+            .await
+            .unwrap()
+            .expect("nix binding 2 must resolve via verified catalog");
+        assert!(rec2.nar_blob_id().is_chunked());
+        let nar2_reader = rec2.open_nar().await.unwrap();
+        let decoded_nar2 = nar2_reader.read_bytes(1024 * 1024).await.unwrap();
         assert_eq!(decoded_nar2, promoted2.nar_bytes);
 
         // 5. Verify NAR blob is stored strictly in "private/acme" REAPI CAS (not "public"),
@@ -3403,28 +2829,37 @@ mod tests {
         let dep_1 = "/nix/store/11111111111111111111111111111111-dep-1".to_string();
         let dep_2 = "/nix/store/22222222222222222222222222222222-dep-2".to_string();
 
-        let tree = Lit::Dir(vec![
-            (
-                b"bin".to_vec(),
-                Lit::Dir(vec![
-                    (
-                        b"run".to_vec(),
-                        Lit::File {
-                            executable: true,
-                            contents: b"#!/bin/sh\necho ok\n".to_vec(),
-                        },
-                    ),
-                    (b"run-link".to_vec(), Lit::Symlink(b"run".to_vec())),
-                ]),
-            ),
-            (
-                b"data.txt".to_vec(),
-                Lit::File {
-                    executable: false,
-                    contents: b"hello".to_vec(),
-                },
-            ),
-        ]);
+        let tree = NarNode::Dir {
+            entries: vec![
+                (
+                    b"bin".to_vec(),
+                    NarNode::Dir {
+                        entries: vec![
+                            (
+                                b"run".to_vec(),
+                                NarNode::File {
+                                    executable: true,
+                                    contents: b"#!/bin/sh\necho ok\n".to_vec(),
+                                },
+                            ),
+                            (
+                                b"run-link".to_vec(),
+                                NarNode::Symlink {
+                                    target: b"run".to_vec(),
+                                },
+                            ),
+                        ],
+                    },
+                ),
+                (
+                    b"data.txt".to_vec(),
+                    NarNode::File {
+                        executable: false,
+                        contents: b"hello".to_vec(),
+                    },
+                ),
+            ],
+        };
         let nar = serialize_canonical_nar(&tree).unwrap();
         let nar_sha: [u8; 32] = Sha256::digest(&nar).into();
 
@@ -3469,7 +2904,7 @@ mod tests {
         assert_eq!(refs_content.trim(), dep_1);
 
         // Publishing DIFFERENT content under the same store path in the same domain MUST fail closed!
-        let evil_tree = Lit::File {
+        let evil_tree = NarNode::File {
             executable: false,
             contents: b"poisoned".to_vec(),
         };
@@ -3792,10 +3227,12 @@ mod tests {
 
         // Also verify `publish_file_from_fd` streams cleanly without full buffering.
         let streamed_payload = b"streamed-file-contents";
-        let streamed_nar = terrane_nar::encode(&terrane_nar::Lit::File {
+        let streamed_nar = NarNode::File {
             executable: true,
             contents: streamed_payload.to_vec(),
-        });
+        }
+        .encode()
+        .unwrap();
         let streamed_nar_sha256: [u8; 32] = Sha256::digest(&streamed_nar).into();
         let mut tmp_file = tempfile::tempfile().unwrap();
         tmp_file.write_all(streamed_payload).unwrap();
@@ -4334,16 +3771,29 @@ mod tests {
                 entry.store_path
             );
         }
-        let wal_store = FsStore::open(&wal_dir).unwrap();
-        let seg3_key = WalKey::Segment {
-            domain: Domain::Public,
-            writer: BROKER_WAL_WRITER.to_vec(),
-            seq: 3,
-        }
-        .render()
+        let loaded_key = SigningKeyFile::load(wal_dir.join(BROKER_SIGNER_KEY_FILE)).unwrap();
+        let pk = loaded_key.public_key();
+        let trust = TrustPolicy::builder(
+            vec![pk],
+            SnapshotTrust::DaemonlessMonotonic {
+                snapshot_keys: vec![pk],
+            },
+            FreshnessPolicy::monotonic(0),
+        )
+        .build()
         .unwrap();
+        let reader = ClientBuilder::direct(DirectStoreSpec::fs(wal_dir.clone()), trust)
+            .connect_read_only()
+            .await
+            .unwrap();
+        let writer_id = WriterId::parse(BROKER_WAL_WRITER).unwrap();
         assert!(
-            wal_store.get(&seg3_key).await.unwrap().is_some(),
+            reader
+                .domain(Domain::public())
+                .read_wal(&writer_id, 3)
+                .await
+                .unwrap()
+                .is_some(),
             "streaming promotion must emit signed WAL segments for all 3 outputs"
         );
 

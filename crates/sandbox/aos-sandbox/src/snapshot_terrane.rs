@@ -1156,7 +1156,7 @@ mod tests {
 
         let key_path = root.join("signer.key");
         let signing_key = crate::terrane_bridge::load_or_create_signing_key_at(&key_path).unwrap();
-        let issuer_hex = terrane_core::ident::hex_encode(&signing_key.verifying_key().to_bytes());
+        let issuer_hex = signing_key.public_key().to_string();
 
         let store_url = format!("file://{}", store_dir.display());
         let published = crate::terrane_bridge::publish_dir_to_terrane_with_key(
