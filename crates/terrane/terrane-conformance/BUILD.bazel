@@ -10,7 +10,7 @@ load(
     "aos_rust_integration_test",
 )
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//crates/terrane:terrane_internal"])
 
 PACKAGE = aos_rust_package(
     name = "terrane-conformance",
@@ -115,15 +115,57 @@ aos_rust_integration_test(
     deps = DAEMON_CONFORMANCE_DEPS,
 )
 
+CAPABILITY_AUDIT_DATA = [
+    "//crates/linux/aos-linux-fsverity:manifests",
+    "//crates/linux/aos-linux-project-quota:manifests",
+    "//crates/linux/aos-linux-seccomp:manifests",
+    "//crates/sandbox/aos-build-broker:manifests",
+    "//crates/sandbox/aos-net-proxy:manifests",
+    "//crates/sandbox/aos-sandbox:manifests",
+    "//crates/sandbox/aos-sandbox-core:manifests",
+    "//crates/sandbox/aos-sbx-init:manifests",
+    "//crates/terrane/terrane-authz:manifests",
+    "//crates/terrane/terrane-bench:manifests",
+    "//crates/terrane/terrane-cache-core:manifests",
+    "//crates/terrane/terrane-cached:manifests",
+    "//crates/terrane/terrane-catalog:manifests",
+    "//crates/terrane/terrane-cbor:manifests",
+    "//crates/terrane/terrane-checkout:manifests",
+    "//crates/terrane/terrane-cli:manifests",
+    "//crates/terrane/terrane-compact:manifests",
+    "//crates/terrane/terrane-config:manifests",
+    "//crates/terrane/terrane-conformance:manifests",
+    "//crates/terrane/terrane-core:manifests",
+    "//crates/terrane/terrane-edge:manifests",
+    "//crates/terrane/terrane-format:manifests",
+    "//crates/terrane/terrane-fuse:manifests",
+    "//crates/terrane/terrane-gc:manifests",
+    "//crates/terrane/terrane-host-ipc:manifests",
+    "//crates/terrane/terrane-host-model:manifests",
+    "//crates/terrane/terrane-index:manifests",
+    "//crates/terrane/terrane-jobs:manifests",
+    "//crates/terrane/terrane-mount:manifests",
+    "//crates/terrane/terrane-nar:manifests",
+    "//crates/terrane/terrane-pack:manifests",
+    "//crates/terrane/terrane-procedure:manifests",
+    "//crates/terrane/terrane-sdk:manifests",
+    "//crates/terrane/terrane-sdk:sdk_sources",
+    "//crates/terrane/terrane-seal:manifests",
+    "//crates/terrane/terrane-store:manifests",
+    "//crates/terrane/terrane-surfaces:manifests",
+    "//crates/terrane/terrane-tiers:manifests",
+    "//crates/terrane/terrane-trust:manifests",
+    "//crates/terrane/terrane-wire:manifests",
+    "//crates/terrane/terraned:manifests",
+    "//formal/terrane:all_vectors",
+    "//formal/terrane:programs_lean",
+    "//pkgs/tools/_terrane:terrane_module_nix",
+]
+
 aos_rust_integration_test(
     name = "capability_audit",
     srcs = ["tests/capability_audit.rs"],
-    data = [
-        "//crates/terrane/terrane-cli:manifests",
-        "//formal/terrane:all_vectors",
-        "//formal/terrane:programs_lean",
-        "//pkgs/tools/_terrane:terrane_module_nix",
-    ],
+    data = CAPABILITY_AUDIT_DATA,
     env = {
         "TERRANE_REPO_ROOT": ".",
         "TERRANE_VECTORS_DIR": "formal/terrane/vectors",
@@ -144,4 +186,12 @@ aos_rust_doc(
 aos_rust_doc_test(
     name = "terrane_conformance_doc_test",
     crate = ":terrane_conformance",
+)
+
+filegroup(
+    name = "manifests",
+    srcs = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
 )

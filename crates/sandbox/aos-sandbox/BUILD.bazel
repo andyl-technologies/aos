@@ -71,3 +71,11 @@ rust_test(
     crate = ":aos_sandbox",
     deps = ["@aos_crates//:tempfile"],
 )
+
+filegroup(
+    name = "manifests",
+    srcs = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
+)

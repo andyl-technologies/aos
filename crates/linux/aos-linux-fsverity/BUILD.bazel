@@ -46,3 +46,11 @@ aos_rust_doc_test(
     name = "aos_linux_fsverity_doc_test",
     crate = ":aos_linux_fsverity",
 )
+
+filegroup(
+    name = "manifests",
+    srcs = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
+)

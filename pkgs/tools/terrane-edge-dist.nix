@@ -32,6 +32,7 @@
       "crates/terrane/terrane-wire"
       "tools/bazel"
     ];
+    extraFiles = ["crates/terrane/BUILD.bazel"];
     toolchains = buildPackages.aosBazelWorkspace.toolchains;
     repositories = buildPackages.aosBazelRepositories;
   };

@@ -37,3 +37,11 @@ rust_binary(
     package = PACKAGE,
     deps = [":aos_sbx_init"] + DEPS,
 )
+
+filegroup(
+    name = "manifests",
+    srcs = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
+)

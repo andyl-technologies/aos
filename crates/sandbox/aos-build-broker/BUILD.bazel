@@ -70,3 +70,11 @@ rust_test(
     crate = ":aos_build_broker",
     deps = ["@aos_crates//:tempfile"],
 )
+
+filegroup(
+    name = "manifests",
+    srcs = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
+)

@@ -10,7 +10,7 @@ load(
     "aos_rust_integration_test",
 )
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//crates/terrane:terrane_internal"])
 
 PACKAGE = aos_rust_package(
     name = "terrane-host-ipc",
@@ -71,4 +71,12 @@ aos_rust_doc(
 aos_rust_doc_test(
     name = "terrane_host_ipc_doc_test",
     crate = ":terrane_host_ipc",
+)
+
+filegroup(
+    name = "manifests",
+    srcs = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
 )
