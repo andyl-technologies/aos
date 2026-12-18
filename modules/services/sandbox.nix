@@ -189,19 +189,18 @@
   retainedHostPolicyJsonLiteral =
     builtins.replaceStrings ["\${"] ["\\\${"] (builtins.toJSON (builtins.toJSON retainedHostPolicyData));
 
-  sandboxHostPolicy = pkgs.buildPackages.writeTextFile {
-    name = "aos-sandbox-host-policy.nix";
-    text = ''
-      {...}: {
-        aos.sandbox = builtins.fromJSON ${retainedHostPolicyJsonLiteral};
-      }
-    '';
-  };
+  # Materialize with `builtins.toFile` so host-stage evaluation can import this
+  # module without triggering IFD under `--option allow-import-from-derivation false`.
+  sandboxHostPolicy = builtins.toFile "aos-sandbox-host-policy.nix" ''
+    {...}: {
+      aos.sandbox = builtins.fromJSON ${retainedHostPolicyJsonLiteral};
+    }
+  '';
 in {
   imports = lib.optionals (!sandboxModuleLoaded) [../../pkgs/tools/_aos-sandbox/options.nix];
 
   config = lib.mkIf cfg.enable {
-    aos.activation.stages.host.configuration = [(builtins.toString sandboxHostPolicy)];
+    aos.activation.stages.host.configuration = [sandboxHostPolicy];
     aos.activation.stages.host.supplementalInputs = map (drv: "${drv}") baseDrvsWithContext;
 
     environment.systemPackages =

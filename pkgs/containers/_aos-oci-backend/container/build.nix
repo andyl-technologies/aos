@@ -41,23 +41,32 @@
     lib.uniqueBy (value:
       builtins.unsafeDiscardStringContext (builtins.toString value));
   # The runtime is an admitted baked root. Keep its location in this replay
-  # module without forcing the executable build merely to evaluate the module.
+  # module without forcing the executable build merely to evaluate the module,
+  # retain it via `builtins.toFile` (avoiding IFD), and evaluate the matching
+  # in-memory module directly so read-only evaluation never imports from store.
   startupExecutable = builtins.unsafeDiscardStringContext "${pkgs.aos-package-runtime}/bin/aos-package-runtime";
   shellExecutable = builtins.unsafeDiscardStringContext "${pkgs.bash}/bin/bash";
-  shellInitConfiguration = buildPkgs.writeTextFile {
-    name = "aos-container-shell-init-configuration";
-    text = ''
-      {lib, ...}: {
-        aos.initSystem.container = true;
-        aos.initSystem.containerStartupExecutable = "${startupExecutable}";
-        aos.abilities.initSystem.operations.install.effects.default.input = {
-          executable = lib.mkDefault "${shellExecutable}";
-          arguments = lib.mkDefault [];
-        };
-      }
-    '';
+  shellInitConfiguration = builtins.toFile "aos-container-shell-init-configuration" ''
+    {lib, ...}: {
+      aos.initSystem.container = true;
+      aos.initSystem.containerStartupExecutable = "${startupExecutable}";
+      aos.abilities.initSystem.operations.install.effects.default.input = {
+        executable = lib.mkDefault "${shellExecutable}";
+        arguments = lib.mkDefault [];
+      };
+    }
+  '';
+  shellInitModule = {lib, ...}: {
+    _file = shellInitConfiguration;
+    aos.initSystem.container = true;
+    aos.initSystem.containerStartupExecutable = startupExecutable;
+    aos.abilities.initSystem.operations.install.effects.default.input = {
+      executable = lib.mkDefault shellExecutable;
+      arguments = lib.mkDefault [];
+    };
   };
-  imageConfiguration = configuration ++ lib.optional container.filesystem.shell (builtins.toString shellInitConfiguration);
+  imageConfiguration = configuration ++ lib.optional container.filesystem.shell shellInitConfiguration;
+  evaluatedImageConfiguration = configuration ++ lib.optional container.filesystem.shell shellInitModule;
 
   deploymentLayer = {
     name = "native-deployment";
@@ -240,6 +249,7 @@
   deploymentEval = import ../eval-deployment.nix {
     inherit lib pkgs operatorModules runtimeConfiguration evaluationInput;
     configuration = imageConfiguration;
+    evaluatedConfiguration = evaluatedImageConfiguration;
     osRelease = hostOsRelease;
     packages = container.packageModules;
     packageArtifacts = lib.packageModules.payloads container.packageRoots;

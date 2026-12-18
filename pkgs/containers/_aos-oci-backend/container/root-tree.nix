@@ -21,6 +21,7 @@ in
     packageRoots,
     packageModules,
     configuration ? [],
+    evaluatedConfiguration ? configuration,
     operatorModules ? [],
     osRelease ? {
       name = "aos";
@@ -48,6 +49,7 @@ in
         pkgs
         packageArtifacts
         configuration
+        evaluatedConfiguration
         operatorModules
         osRelease
         scope
