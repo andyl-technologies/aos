@@ -2365,9 +2365,11 @@ in
           };
 
       meta = {
+        # Shared catalog text must agree across every published target platform;
+        # stock `qemu` includes Linux user-mode emulation on Linux hosts.
         description =
-          if enableLinuxUser
-          then "QEMU headless system emulators and Linux process emulation"
+          if pname == "qemu"
+          then "QEMU headless system emulators (with Linux process emulation on Linux)"
           else "QEMU headless system emulators";
         homepage = "https://www.qemu.org";
         license = ["GPL-2.0-only" "GPL-2.0-or-later" "MIT"];

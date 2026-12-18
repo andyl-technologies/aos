@@ -10,4 +10,5 @@ mkSandboxBase {
   name = "aos-sandbox-base";
   version = "0.4.0";
   description = "Read-only merged-usr root tree with guest systemd PID 1 and in-sandbox nix-daemon for AOS local sandboxes";
+  evidenceSources = [./aos-sandbox-base.nix];
 }
