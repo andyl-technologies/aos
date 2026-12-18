@@ -13,7 +13,7 @@
 }: let
   target = stdenv.hostPlatform.config;
   build = stdenv.buildPlatform.config;
-  sources = import ../../stdenv/linux-cross/sources.nix;
+  sources = import ../../stdenv/linux-cross/sources.nix {system = stdenv.buildPlatform.system;};
   crossCompiler = stdenv.gcc;
   version = crossCompiler.version or (throw "linux-hosted-gcc: cross compiler has no version attribute");
   crossTools = stdenv.cc;
