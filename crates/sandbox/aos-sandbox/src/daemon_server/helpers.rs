@@ -197,7 +197,7 @@ fn find_valid_scoped_index(candidates: &[PathBuf]) -> Option<PathBuf> {
         let Ok(bytes) = fs::read(candidate) else {
             continue;
         };
-        if terrane_index::IndexView::validate_mount(&bytes).is_ok() {
+        if terrane_sdk::index::IndexView::validate_mount(&bytes).is_ok() {
             return Some(candidate.clone());
         }
     }
@@ -346,7 +346,7 @@ mod tests {
     use aos_sandbox_core::host_policy::{HostPolicy, TerranePolicy};
     use aos_sandbox_core::nesting::NestingSpec;
     use aos_sandbox_core::spec::{InitMode, Limits, Network, Spec};
-    use terrane_core::base::ContentRef;
+    use terrane_sdk::{BlobId, FileId};
 
     use super::build_store_sync_job;
     use crate::daemon_server::DaemonConfig;
@@ -458,12 +458,12 @@ mod tests {
 
         // 2. Valid compiled `.trnindex` in Terrane domain indices is wired into `scopedIndex`.
         let compiled =
-            compile_scoped_store_index(&BTreeMap::new(), &BTreeMap::new(), |cref| match cref {
-                ContentRef::Inline(d) | ContentRef::Chunked(d) => *d,
+            compile_scoped_store_index(&BTreeMap::new(), &BTreeMap::new(), |blob: BlobId| {
+                FileId::from_bytes(*blob.digest().as_bytes())
             })
             .unwrap();
         let domain_idx = terrane_store.join("indices/public.trnindex");
-        fs::write(&domain_idx, &compiled.index_bytes).unwrap();
+        fs::write(&domain_idx, compiled.index.as_bytes()).unwrap();
         let job_valid = build_store_sync_job(&config, &policy, &sbx);
         assert_eq!(job_valid["storeMode"], "scoped-fuse");
         assert_eq!(

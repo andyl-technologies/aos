@@ -20,6 +20,14 @@ use std::num::{NonZeroU64, NonZeroUsize};
     feature = "direct-gcs",
     feature = "test-support",
 ))]
+use std::path::Path;
+#[cfg(any(
+    feature = "gateway",
+    feature = "direct-fs",
+    feature = "direct-s3",
+    feature = "direct-gcs",
+    feature = "test-support",
+))]
 use std::sync::Arc;
 
 use terrane_catalog::provenance::{
@@ -35,6 +43,14 @@ use terrane_core::base::{valid_utf8, valid_utf8_name};
 use terrane_format::commit::Ed25519StrictScheme;
 
 use crate::error::{Error, ErrorKind, Result};
+#[cfg(any(
+    feature = "gateway",
+    feature = "direct-fs",
+    feature = "direct-s3",
+    feature = "direct-gcs",
+    feature = "test-support",
+))]
+use crate::types::crypto::SigningKeyFile;
 use crate::types::crypto::{Credentials, PublicKey, SigningKey};
 use crate::types::ids::{CatalogId, ObjectDigest};
 #[cfg(any(
@@ -548,6 +564,46 @@ impl TrustPolicy {
         Ok(Self::from_env()?.unwrap_or_else(Self::unverified_local_dev))
     }
 
+    /// Optionally loads an Ed25519 signing key from `path` via
+    /// [`SigningKeyFile::load`] and adds its public key to this policy's
+    /// trusted token-issuer keys.
+    ///
+    /// If `path` does not exist ([`ErrorKind::NotFound`]), `self` is returned
+    /// unchanged. Any other I/O, permission, symlink, or format error fails
+    /// closed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if `path` exists but fails [`SigningKeyFile::load`]
+    /// security or format checks.
+    #[cfg(any(
+        feature = "gateway",
+        feature = "direct-fs",
+        feature = "direct-s3",
+        feature = "direct-gcs",
+        feature = "test-support",
+    ))]
+    pub fn with_optional_key_file(mut self, path: impl AsRef<Path>) -> Result<Self> {
+        match SigningKeyFile::load(path) {
+            Ok(key) => {
+                let pk = key.public_key();
+                if !self.issuer_keys.contains(&pk) {
+                    self.issuer_keys.push(pk);
+                }
+                if let SnapshotTrust::DaemonlessMonotonic {
+                    ref mut snapshot_keys,
+                } = self.snapshot_trust
+                    && !snapshot_keys.contains(&pk)
+                {
+                    snapshot_keys.push(pk);
+                }
+                Ok(self)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(self),
+            Err(err) => Err(err),
+        }
+    }
+
     pub(crate) fn from_env_lookup<F>(lookup: F) -> Result<Option<Self>>
     where
         F: Fn(&str) -> Option<String>,
@@ -626,6 +682,48 @@ impl TrustPolicyBuilder {
     pub fn add_quorum_policy(mut self, policy: QuorumPolicy) -> Self {
         self.quorum_policies.push(policy);
         self
+    }
+
+    /// Optionally loads an Ed25519 signing key from `path` via
+    /// [`SigningKeyFile::load`] and adds its public key to this builder's
+    /// trusted token-issuer keys (and snapshot keys when using
+    /// [`SnapshotTrust::DaemonlessMonotonic`]).
+    ///
+    /// If `path` does not exist ([`ErrorKind::NotFound`]), `self` is returned
+    /// unchanged so [`Self::build`] still fails closed when no other issuer
+    /// keys were configured. Any permission, symlink, or format error fails
+    /// closed immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if `path` exists but fails [`SigningKeyFile::load`]
+    /// security or format checks.
+    #[cfg(any(
+        feature = "gateway",
+        feature = "direct-fs",
+        feature = "direct-s3",
+        feature = "direct-gcs",
+        feature = "test-support",
+    ))]
+    pub fn with_optional_key_file(mut self, path: impl AsRef<Path>) -> Result<Self> {
+        match SigningKeyFile::load(path) {
+            Ok(key) => {
+                let pk = key.public_key();
+                if !self.issuer_keys.contains(&pk) {
+                    self.issuer_keys.push(pk);
+                }
+                if let SnapshotTrust::DaemonlessMonotonic {
+                    ref mut snapshot_keys,
+                } = self.snapshot_trust
+                    && !snapshot_keys.contains(&pk)
+                {
+                    snapshot_keys.push(pk);
+                }
+                Ok(self)
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(self),
+            Err(err) => Err(err),
+        }
     }
 
     /// Validates all trust roots and builds a [`TrustPolicy`].
@@ -1798,5 +1896,54 @@ mod tests {
         // Local dev opt-in is explicitly flagged.
         let local = TrustPolicy::unverified_local_dev();
         assert!(local.is_unverified_local_dev());
+    }
+
+    #[cfg(any(
+        feature = "gateway",
+        feature = "direct-fs",
+        feature = "direct-s3",
+        feature = "direct-gcs",
+        feature = "test-support",
+    ))]
+    #[test]
+    fn trust_policy_with_optional_key_file_adds_existing_and_ignores_missing() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+        let missing = tmp.path().join("does-not-exist.key");
+        let pk1 = SigningKey::from_bytes([0x41; 32]).public_key();
+
+        let base = TrustPolicy::builder(
+            vec![pk1],
+            SnapshotTrust::DaemonlessMonotonic {
+                snapshot_keys: vec![pk1],
+            },
+            FreshnessPolicy::monotonic(0),
+        )
+        .with_optional_key_file(&missing)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(base.issuer_keys(), &[pk1]);
+
+        // Missing key file with no other issuers still fails closed on build().
+        let empty = TrustPolicy::builder(
+            Vec::new(),
+            SnapshotTrust::DaemonlessMonotonic {
+                snapshot_keys: Vec::new(),
+            },
+            FreshnessPolicy::monotonic(0),
+        )
+        .with_optional_key_file(&missing)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .build();
+        assert!(empty.is_err());
+
+        // Existing valid 0600 key file is loaded and trusted.
+        let key_path = tmp.path().join("signer.key");
+        let created = SigningKeyFile::load_or_create(&key_path).unwrap_or_else(|e| panic!("{e}"));
+        let with_key = base
+            .with_optional_key_file(&key_path)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(with_key.issuer_keys().contains(&pk1));
+        assert!(with_key.issuer_keys().contains(&created.public_key()));
     }
 }

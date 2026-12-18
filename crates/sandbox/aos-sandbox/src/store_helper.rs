@@ -421,9 +421,10 @@ fn try_sync_scoped_fuse_store(
         let Ok(index_bytes) = fs::read(idx_path) else {
             return Ok(None);
         };
-        let Ok(view) = terrane_index::IndexView::validate_mount(&index_bytes) else {
+        let Ok(index) = terrane_sdk::index::LoadedIndex::from_bytes(index_bytes) else {
             return Ok(None);
         };
+        let view = index.view();
         // Verify every required closure entry exists at the root of the precompiled index.
         let mut closure_paths = Vec::with_capacity(target.len());
         for path in target {
@@ -437,19 +438,17 @@ fn try_sync_scoped_fuse_store(
         }
         closure_paths.sort();
         closure_paths.dedup();
+        let lease_keys = index.collect_lease_keys();
         crate::scoped_store::CompiledScopedStore {
-            index_bytes,
-            lease_keys: Vec::new(),
+            index,
+            lease_keys,
             closure_paths,
         }
     } else if target.is_empty() {
         let Ok(compiled) = crate::scoped_store::compile_scoped_store_index(
             &BTreeMap::new(),
             &BTreeMap::new(),
-            |cref| match cref {
-                terrane_core::base::ContentRef::Inline(d)
-                | terrane_core::base::ContentRef::Chunked(d) => *d,
-            },
+            |blob: terrane_sdk::BlobId| terrane_sdk::FileId::from_bytes(*blob.digest().as_bytes()),
         ) else {
             return Ok(None);
         };

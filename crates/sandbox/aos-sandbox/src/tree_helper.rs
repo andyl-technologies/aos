@@ -32,11 +32,12 @@ use aos_sandbox_core::layout::{Item, RUN_ROOT, sandbox_dir, view};
 use aos_sandbox_core::text::valid_name;
 use aos_sandbox_core::tree::{Copied, Node, export_node, seed_mode, valid_entry};
 use serde_json::Value;
-use terrane_core::tree::Node as TerraneNode;
+use terrane_sdk::TreeNode;
+use terrane_sdk::archive::SeedPack;
 
 use crate::rootfs::{parse_helper_args, read_stdin_json};
 use crate::sys::{create_idmap_userns, lookup_user, mount_idmapped_bind};
-use crate::terrane_bridge::{DecodedSeedPack, read_seed_pack};
+use crate::terrane_bridge::read_seed_pack;
 
 const MAX_SYMLINK_BYTES: usize = 64 * 1024;
 const MAX_TREE_DEPTH: usize = 128;
@@ -117,7 +118,7 @@ pub fn unpack_seed_pack_into_dir(
     let decoded = read_seed_pack(reader)?;
     fs::create_dir_all(dest_dir)?;
     let root_fd = open_dir_nofollow(dest_dir)?;
-    unpack_terrane_dir(&decoded, &decoded.tree, &root_fd, user, group, 0)
+    unpack_terrane_dir(&decoded, decoded.tree(), &root_fd, user, group, 0)
 }
 
 /// Exports `src_root/<subpath>` into a freshly built immutable sanitized directory `dst_dir`.
@@ -341,8 +342,8 @@ fn make_tree_writable(root: &Path) {
 }
 
 fn unpack_terrane_dir(
-    pack: &DecodedSeedPack,
-    node: &TerraneNode,
+    pack: &SeedPack,
+    node: &TreeNode,
     dir_fd: &OwnedFd,
     user: u32,
     group: u32,
@@ -355,15 +356,15 @@ fn unpack_terrane_dir(
         ));
     }
 
-    let TerraneNode::Dir(entries) = node else {
+    let TreeNode::Dir { entries } = node else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "expected Terrane directory node",
         ));
     };
 
-    for (raw_name, child) in entries {
-        let name = std::str::from_utf8(raw_name)
+    for entry in entries {
+        let name = std::str::from_utf8(&entry.name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 seed entry name"))?;
         if !valid_entry(name) {
             return Err(io::Error::new(
@@ -374,8 +375,8 @@ fn unpack_terrane_dir(
         let c_name = CString::new(name)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in entry name"))?;
 
-        match child {
-            TerraneNode::Dir(_) => {
+        match &entry.node {
+            TreeNode::Dir { .. } => {
                 // SAFETY: Creating a child directory strictly inside `dir_fd`.
                 if unsafe { libc::mkdirat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0o755) } != 0 {
                     return Err(io::Error::last_os_error());
@@ -383,14 +384,16 @@ fn unpack_terrane_dir(
                 let child_fd = openat_dir_nofollow(dir_fd, name)?;
                 // SAFETY: Setting ownership on freshly created child directory FD.
                 let _ = unsafe { libc::fchown(child_fd.as_raw_fd(), user, group) };
-                unpack_terrane_dir(pack, child, &child_fd, user, group, depth + 1)?;
+                unpack_terrane_dir(pack, &entry.node, &child_fd, user, group, depth + 1)?;
             }
-            TerraneNode::File {
+            TreeNode::File {
                 executable,
-                content,
+                blob_id,
                 ..
             } => {
-                let bytes = pack.read_content(content)?;
+                let bytes = pack
+                    .read_content(*blob_id)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
                 let mode = seed_mode(*executable);
                 // SAFETY: Creating a regular file strictly inside `dir_fd` with `O_CREAT | O_EXCL | O_NOFOLLOW`.
                 let fd = unsafe {
@@ -419,8 +422,8 @@ fn unpack_terrane_dir(
                     let _ = libc::fchown(file.as_raw_fd(), user, group);
                 }
             }
-            TerraneNode::Symlink(target_bytes) => {
-                let c_target = CString::new(target_bytes.as_slice()).map_err(|_| {
+            TreeNode::Symlink { target } => {
+                let c_target = CString::new(target.as_slice()).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "NUL in symlink target")
                 })?;
                 // SAFETY: Creating symlink strictly inside `dir_fd` and chowning without following.
@@ -437,6 +440,12 @@ fn unpack_terrane_dir(
                         libc::AT_SYMLINK_NOFOLLOW,
                     );
                 }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported Terrane tree node kind",
+                ));
             }
         }
     }

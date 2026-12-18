@@ -39,8 +39,8 @@ use aos_net_proxy::{
 use aos_sandbox_core::net_proxy::offline_network;
 use aos_sandbox_core::spec::{Network, Spec, valid_store_path};
 use sha2::{Digest as _, Sha256, Sha512};
-use terrane_nar::{Lit, base32};
-use terrane_pack::{HardenedZstdCodec, ZstdCodec as _};
+use terrane_sdk::ObjectDigest;
+use terrane_sdk::surfaces::nix::{NarNode, decompress_nar_zstd_bounded, encode_nix_base32};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::UnixListener;
@@ -320,7 +320,7 @@ pub fn make_nix_store_path(kind_prefix: &str, sha256_hex: &str, name: &str) -> S
     let fingerprint = format!("{kind_prefix}:sha256:{sha256_hex}:/nix/store:{name}");
     let digest: [u8; 32] = Sha256::digest(fingerprint.as_bytes()).into();
     let compressed = compress_nix_hash(&digest);
-    let hash_part = base32::encode_string(&compressed);
+    let hash_part = encode_nix_base32(&compressed);
     format!("/nix/store/{hash_part}-{name}")
 }
 
@@ -860,7 +860,7 @@ pub struct BuildExecutionRequest {
     /// Terrane provenance selector tier label (e.g. `"ci-main"` or `"dev"`).
     pub selector_tier: String,
     /// Content-pinned SHA-256 NAR digests for in-scope store references.
-    pub ref_nar_hashes: BTreeMap<String, terrane_core::base::Digest>,
+    pub ref_nar_hashes: BTreeMap<String, ObjectDigest>,
     /// Scoped path metadata for in-scope store entries (used for
     /// `exportReferencesGraph` and `allowedRequisites` / `disallowedRequisites`).
     pub scope_path_info: BTreeMap<String, ScopedPathInfo>,
@@ -992,11 +992,11 @@ pub trait StorePublisher: Send + Sync {
         self.publish_file(domain, store_path, &buf, refs)
     }
 
-    /// Materializes a verified recursive NAR [`Lit`] tree (`Lit::File`,
-    /// `Lit::Symlink`, or `Lit::Dir`) into `.broker-store/<domain-slug>/<name>`
+    /// Materializes a verified recursive NAR [`NarNode`] tree (`NarNode::File`,
+    /// `NarNode::Symlink`, or `NarNode::Dir`) into `.broker-store/<domain-slug>/<name>`
     /// and propagates it read-only into `parent_store_stage`.
     ///
-    /// Default implementation publishes `Lit::File` entries via
+    /// Default implementation publishes `NarNode::File` entries via
     /// [`Self::publish_file`] and accepts directory/symlink trees as a no-op
     /// for lightweight test publishers; production disk-backed publishers
     /// override this to materialize full trees read-only.
@@ -1007,11 +1007,11 @@ pub trait StorePublisher: Send + Sync {
         &self,
         domain: &str,
         store_path: &str,
-        tree: &Lit,
+        tree: &NarNode,
         _expected_nar_sha256: [u8; 32],
         refs: &[String],
     ) -> Result<(), String> {
-        if let Lit::File { contents, .. } = tree {
+        if let NarNode::File { contents, .. } = tree {
             self.publish_file(domain, store_path, contents, refs)
         } else {
             Ok(())
@@ -1052,7 +1052,7 @@ pub struct FetchedSubstitution {
     /// Parsed `.narinfo` metadata for this store path.
     pub info: SubstitutablePathInfo,
     /// Verified canonical NAR tree.
-    pub tree: Lit,
+    pub tree: NarNode,
     /// Verified SHA-256 digest of the canonical uncompressed NAR bytes.
     pub nar_hash_sha256: [u8; 32],
     /// BLAKE3 digest of the canonical uncompressed NAR bytes.
@@ -1389,8 +1389,7 @@ fn verify_and_decode_substituted_nar(
             }
             raw_bytes.to_vec()
         }
-        "zstd" => HardenedZstdCodec::default()
-            .decompress_bounded(raw_bytes, max_usize)
+        "zstd" => decompress_nar_zstd_bounded(raw_bytes, max_usize)
             .map_err(|e| format!("decompress zstd NAR for `{}`: {e}", parsed.info.store_path))?,
         other => {
             return Err(format!(
@@ -1419,7 +1418,7 @@ fn verify_and_decode_substituted_nar(
         ));
     }
 
-    let tree = terrane_nar::parse(&nar_bytes).ok_or_else(|| {
+    let tree = NarNode::parse(&nar_bytes).ok_or_else(|| {
         format!(
             "substituted payload for `{}` is not a valid canonical NAR",
             parsed.info.store_path
@@ -2346,10 +2345,14 @@ async fn handle_nar_from_path<S: AsyncRead + AsyncWrite + Unpin>(
     if nar_bytes_opt.is_none()
         && let Some(aterm) = state.drv_store.read().await.get(&path).cloned()
     {
-        nar_bytes_opt = Some(terrane_nar::encode(&Lit::File {
-            executable: false,
-            contents: aterm.into_bytes(),
-        }));
+        nar_bytes_opt = Some(
+            NarNode::File {
+                executable: false,
+                contents: aterm.into_bytes(),
+            }
+            .encode()
+            .map_err(|err| NixWireError::Build(format!("encode NAR: {err}")))?,
+        );
     }
 
     // 3. Strictly ONLY for paths verified to belong to `scope.closure_paths`,
@@ -2537,7 +2540,7 @@ fn substitute_store_path_inner<'a>(
 
             if let Some(publisher) = &state.publisher {
                 let pub_res = match &fetched.tree {
-                    Lit::File {
+                    NarNode::File {
                         executable: false,
                         contents,
                     } => publisher.publish_file(&domain, path, contents, &fetched.info.references),
@@ -2719,16 +2722,18 @@ async fn handle_add_text_to_store<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(());
     }
 
-    let nar_bytes = terrane_nar::encode(&Lit::File {
+    let nar_bytes = NarNode::File {
         executable: false,
         contents: text.clone(),
-    });
+    }
+    .encode()
+    .map_err(|err| NixWireError::Build(format!("encode NAR: {err}")))?;
     let nar_hash_sha256: [u8; 32] = Sha256::digest(&nar_bytes).into();
     let content_digest: [u8; 32] = *blake3::hash(&nar_bytes).as_bytes();
     let nar_size = u64::try_from(nar_bytes.len()).unwrap_or(u64::MAX);
     let ca = Some(format!(
         "text:sha256:{}",
-        base32::encode_string(&Sha256::digest(&text))
+        encode_nix_base32(&Sha256::digest(&text))
     ));
 
     if suffix.ends_with(".drv")
@@ -2805,28 +2810,32 @@ async fn handle_add_to_store<S: AsyncRead + AsyncWrite + Unpin>(
     //   encoding a file, symlink, or directory tree.
     let (store_path, nar_bytes, ca, parsed_tree, raw_file_bytes) = if cam_str == "text:sha256" {
         let path = make_text_store_path(&name, &payload_bytes, &refs);
-        let tree = Lit::File {
+        let tree = NarNode::File {
             executable: false,
             contents: payload_bytes.clone(),
         };
-        let nar = terrane_nar::encode(&tree);
+        let nar = tree
+            .encode()
+            .map_err(|err| NixWireError::Build(format!("encode NAR: {err}")))?;
         let ca_val = format!(
             "text:sha256:{}",
-            base32::encode_string(&Sha256::digest(&payload_bytes))
+            encode_nix_base32(&Sha256::digest(&payload_bytes))
         );
         (path, nar, Some(ca_val), tree, Some(payload_bytes))
     } else if cam_str == "fixed:sha256" {
-        let tree = Lit::File {
+        let tree = NarNode::File {
             executable: false,
             contents: payload_bytes.clone(),
         };
-        let nar = terrane_nar::encode(&tree);
+        let nar = tree
+            .encode()
+            .map_err(|err| NixWireError::Build(format!("encode NAR: {err}")))?;
         let flat_sha = Sha256::digest(&payload_bytes);
         let path = make_fixed_flat_store_path(&name, &payload_bytes);
-        let ca_val = format!("fixed:sha256:{}", base32::encode_string(&flat_sha));
+        let ca_val = format!("fixed:sha256:{}", encode_nix_base32(&flat_sha));
         (path, nar, Some(ca_val), tree, Some(payload_bytes))
     } else if cam_str == "fixed:r:sha256" {
-        let Some(parsed_nar) = terrane_nar::parse(&payload_bytes) else {
+        let Some(parsed_nar) = NarNode::parse(&payload_bytes) else {
             write_stderr_error(stream, "AddToStore payload is not a valid canonical NAR").await?;
             return Ok(());
         };
@@ -2842,9 +2851,9 @@ async fn handle_add_to_store<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(());
         }
         let nar_hash_sha256: [u8; 32] = Sha256::digest(&payload_bytes).into();
-        let ca_val = format!("fixed:r:sha256:{}", base32::encode_string(&nar_hash_sha256));
+        let ca_val = format!("fixed:r:sha256:{}", encode_nix_base32(&nar_hash_sha256));
         let file_bytes = match &parsed_nar {
-            Lit::File { contents, .. } => Some(contents.clone()),
+            NarNode::File { contents, .. } => Some(contents.clone()),
             _ => None,
         };
         (path, payload_bytes, Some(ca_val), parsed_nar, file_bytes)
@@ -2878,7 +2887,7 @@ async fn handle_add_to_store<S: AsyncRead + AsyncWrite + Unpin>(
 
     if let Some(publisher) = &state.publisher {
         let pub_res = match &parsed_tree {
-            Lit::File {
+            NarNode::File {
                 executable: false,
                 contents,
             } => publisher.publish_file(&scope_domain, &store_path, contents, &refs),
@@ -3785,10 +3794,7 @@ async fn execute_scoped_derivation_body(
         let mut infos = BTreeMap::new();
         for path in scope.all_visible_paths() {
             if let Some(info) = scope.query_path_info(&path) {
-                hashes.insert(
-                    path.clone(),
-                    terrane_core::base::Digest::new(info.nar_hash_sha256),
-                );
+                hashes.insert(path.clone(), ObjectDigest::from_bytes(info.nar_hash_sha256));
                 infos.insert(path, info);
             }
         }
@@ -4213,10 +4219,7 @@ async fn execute_builtin_fetchurl(
         let mut infos = BTreeMap::new();
         for path in scope.all_visible_paths() {
             if let Some(info) = scope.query_path_info(&path) {
-                hashes.insert(
-                    path.clone(),
-                    terrane_core::base::Digest::new(info.nar_hash_sha256),
-                );
+                hashes.insert(path.clone(), ObjectDigest::from_bytes(info.nar_hash_sha256));
                 infos.insert(path, info);
             }
         }
@@ -5219,10 +5222,12 @@ mod tests {
 
                 let mut built_outputs = BTreeMap::new();
                 for (name, out) in &req.drv.outputs {
-                    let nar = terrane_nar::encode(&Lit::File {
+                    let nar = NarNode::File {
                         executable: false,
                         contents: format!("built-{}", out.path).into_bytes(),
-                    });
+                    }
+                    .encode()
+                    .unwrap();
                     built_outputs.insert(
                         name.clone(),
                         SessionStoreEntry {
@@ -5389,10 +5394,12 @@ mod tests {
 
         // AddToStore works with broker-computed content-addressed store path;
         // AddToStoreNar MUST be rejected so guests cannot inject arbitrary paths (C3).
-        let nar = terrane_nar::encode(&Lit::File {
+        let nar = NarNode::File {
             executable: false,
             contents: b"small-source".to_vec(),
-        });
+        }
+        .encode()
+        .unwrap();
         let (src_path, src_info) = client.add_to_store("small-src", &nar, &[]).await.unwrap();
         assert!(client.is_valid_path(&src_path).await.unwrap());
         assert_eq!(src_info.nar_size, nar.len() as u64);
@@ -5474,10 +5481,12 @@ mod tests {
             exec.clone(),
         ));
 
-        let cached_nar = terrane_nar::encode(&Lit::File {
+        let cached_nar = NarNode::File {
             executable: false,
             contents: b"pre-built-bytes".to_vec(),
-        });
+        }
+        .encode()
+        .unwrap();
         state
             .insert_catalog_entry(SessionStoreEntry {
                 store_path: out_path.clone(),
@@ -6193,10 +6202,12 @@ mod tests {
 
             let streamed =
                 stream_hash_single_file_nar(&mut tmp, payload.len() as u64, executable).unwrap();
-            let canonical_nar = terrane_nar::encode(&Lit::File {
+            let canonical_nar = NarNode::File {
                 executable,
                 contents: payload.to_vec(),
-            });
+            }
+            .encode()
+            .unwrap();
             let expected_nar_sha256: [u8; 32] = Sha256::digest(&canonical_nar).into();
             let expected_nar_blake3: [u8; 32] = *blake3::hash(&canonical_nar).as_bytes();
 
@@ -6216,10 +6227,12 @@ mod tests {
         std::io::Write::write_all(&mut tmp, &large).unwrap();
         std::io::Seek::seek(&mut tmp, std::io::SeekFrom::Start(0)).unwrap();
         let streamed = stream_hash_single_file_nar(&mut tmp, large.len() as u64, false).unwrap();
-        let canonical_nar = terrane_nar::encode(&Lit::File {
+        let canonical_nar = NarNode::File {
             executable: false,
             contents: large,
-        });
+        }
+        .encode()
+        .unwrap();
         assert_eq!(streamed.nar_size, canonical_nar.len() as u64);
         assert_eq!(
             streamed.nar_sha256,
@@ -6260,32 +6273,41 @@ mod tests {
         let stream = UnixStream::connect(&sock_path).await.unwrap();
         let mut client = NixWireClient::handshake(stream).await.unwrap();
 
-        // 1. Recursive Lit::Dir + Lit::File + in-tree Lit::Symlink succeeds under `fixed:r:sha256`
+        // 1. Recursive NarNode::Dir + NarNode::File + in-tree NarNode::Symlink succeeds under `fixed:r:sha256`
         //    and materializes the complete directory tree in `.broker-store/public/`.
         //    Directory entries must be in canonical byte-lexicographic order (`README` < `bin`, `alias` < `tool`).
-        let tree = Lit::Dir(vec![
-            (
-                b"README".to_vec(),
-                Lit::File {
-                    executable: false,
-                    contents: b"recursive upload".to_vec(),
-                },
-            ),
-            (
-                b"bin".to_vec(),
-                Lit::Dir(vec![
-                    (b"alias".to_vec(), Lit::Symlink(b"tool".to_vec())),
-                    (
-                        b"tool".to_vec(),
-                        Lit::File {
-                            executable: true,
-                            contents: b"#!/bin/sh\necho hi\n".to_vec(),
-                        },
-                    ),
-                ]),
-            ),
-        ]);
-        let nar = terrane_nar::encode(&tree);
+        let tree = NarNode::Dir {
+            entries: vec![
+                (
+                    b"README".to_vec(),
+                    NarNode::File {
+                        executable: false,
+                        contents: b"recursive upload".to_vec(),
+                    },
+                ),
+                (
+                    b"bin".to_vec(),
+                    NarNode::Dir {
+                        entries: vec![
+                            (
+                                b"alias".to_vec(),
+                                NarNode::Symlink {
+                                    target: b"tool".to_vec(),
+                                },
+                            ),
+                            (
+                                b"tool".to_vec(),
+                                NarNode::File {
+                                    executable: true,
+                                    contents: b"#!/bin/sh\necho hi\n".to_vec(),
+                                },
+                            ),
+                        ],
+                    },
+                ),
+            ],
+        };
+        let nar = tree.encode().unwrap();
         let (store_path, _info) = client
             .add_to_store_with_cam("my-tree", "fixed:r:sha256", &nar, &[])
             .await
@@ -6315,11 +6337,15 @@ mod tests {
         // 3. Escaping symlink inside recursive AddToStore NAR is rejected fail-closed.
         let stream2 = UnixStream::connect(&sock_path).await.unwrap();
         let mut client2 = NixWireClient::handshake(stream2).await.unwrap();
-        let escape_tree = Lit::Dir(vec![(
-            b"bad".to_vec(),
-            Lit::Symlink(b"../../etc/passwd".to_vec()),
-        )]);
-        let escape_nar = terrane_nar::encode(&escape_tree);
+        let escape_tree = NarNode::Dir {
+            entries: vec![(
+                b"bad".to_vec(),
+                NarNode::Symlink {
+                    target: b"../../etc/passwd".to_vec(),
+                },
+            )],
+        };
+        let escape_nar = escape_tree.encode().unwrap();
         let bad_sym = client2
             .add_to_store_with_cam("escape-tree", "fixed:r:sha256", &escape_nar, &[])
             .await;
@@ -6627,10 +6653,12 @@ mod tests {
         assert_eq!(referrers, vec![app_path.to_string()]);
 
         // 3. NarFromPath (opcode 38).
-        let expected_nar = terrane_nar::encode(&Lit::File {
+        let expected_nar = NarNode::File {
             executable: false,
             contents: b"dep-contents".to_vec(),
-        });
+        }
+        .encode()
+        .unwrap();
         let nar_bytes = client
             .nar_from_path(dep_path, expected_nar.len())
             .await
@@ -6706,10 +6734,12 @@ mod tests {
         assert_eq!(wire_flat_path, expected_flat);
 
         // 2. `fixed:r:sha256` includes sorted, deduplicated `refs` in `source:<ref1>:<ref2>`.
-        let nar = terrane_nar::encode(&Lit::File {
+        let nar = NarNode::File {
             executable: false,
             contents: format!("uses {ref_a} and {ref_b}\n").into_bytes(),
-        });
+        }
+        .encode()
+        .unwrap();
         let nar_hex = hex::encode(Sha256::digest(&nar));
         let expected_with_refs =
             make_nix_store_path(&format!("source:{ref_a}:{ref_b}"), &nar_hex, "pkg");
@@ -6816,10 +6846,12 @@ mod tests {
         // Dependency path (uncompressed NAR) + dependent path (zstd NAR) + corrupt path.
         let dep_hash = "11111111111111111111111111111111";
         let dep_path = format!("/nix/store/{dep_hash}-sub-dep");
-        let dep_nar = terrane_nar::encode(&Lit::File {
+        let dep_nar = NarNode::File {
             executable: false,
             contents: b"dep-from-http-cache\n".to_vec(),
-        });
+        }
+        .encode()
+        .unwrap();
         let dep_sha = hex::encode(Sha256::digest(&dep_nar));
         let dep_narinfo = format!(
             "StorePath: {dep_path}\n\
@@ -6836,12 +6868,16 @@ mod tests {
 
         let app_hash = "22222222222222222222222222222222";
         let app_path = format!("/nix/store/{app_hash}-sub-app");
-        let app_tree = Lit::Dir(vec![(
-            b"link-to-dep".to_vec(),
-            Lit::Symlink(dep_path.as_bytes().to_vec()),
-        )]);
-        let app_nar = terrane_nar::encode(&app_tree);
-        let app_zst = HardenedZstdCodec::default().compress(&app_nar).unwrap();
+        let app_tree = NarNode::Dir {
+            entries: vec![(
+                b"link-to-dep".to_vec(),
+                NarNode::Symlink {
+                    target: dep_path.as_bytes().to_vec(),
+                },
+            )],
+        };
+        let app_nar = app_tree.encode().unwrap();
+        let app_zst = terrane_sdk::surfaces::nix::compress_nar_zstd(&app_nar).unwrap();
         let app_file_sha = hex::encode(Sha256::digest(&app_zst));
         let app_nar_sha = hex::encode(Sha256::digest(&app_nar));
         let app_narinfo = format!(

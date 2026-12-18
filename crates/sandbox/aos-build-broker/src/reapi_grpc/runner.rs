@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
-use terrane_nar::Lit;
+use terrane_sdk::surfaces::nix::NarNode;
 
 use crate::promote::{DEFAULT_MAX_PROMOTE_BYTES, scan_output_tree_under_anchor};
 use crate::reapi_exec::{
@@ -230,14 +230,14 @@ fn validate_safe_rel_path(rel: &str) -> Result<(), ReapiExecError> {
     Ok(())
 }
 
-fn collect_lit_files(lit: &Lit, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+fn collect_lit_files(lit: &NarNode, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) {
     match lit {
-        Lit::File { contents, .. } => {
+        NarNode::File { contents, .. } => {
             if !prefix.is_empty() {
                 out.insert(prefix.to_string(), contents.clone());
             }
         }
-        Lit::Dir(entries) => {
+        NarNode::Dir { entries } => {
             for (name_bytes, child) in entries {
                 if let Ok(name) = std::str::from_utf8(name_bytes) {
                     let next = if prefix.is_empty() {
@@ -249,7 +249,7 @@ fn collect_lit_files(lit: &Lit, prefix: &str, out: &mut BTreeMap<String, Vec<u8>
                 }
             }
         }
-        Lit::Symlink(_) => {}
+        NarNode::Symlink { .. } => {}
     }
 }
 
@@ -259,7 +259,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
 
-    use terrane_surfaces::reapi::{DigestAlg, digest_of};
+    use terrane_sdk::surfaces::reapi::{ReapiDigest, ReapiDigestAlg};
 
     use super::*;
     use crate::reapi_exec::{ReapiAction, plan_action_spec};
@@ -324,7 +324,7 @@ mod tests {
         });
         let runner = SandboxDaemonActionRunner::new(transport);
         let action = ReapiAction {
-            action_digest: digest_of(DigestAlg::Sha256, b"reapi-stop-test"),
+            action_digest: ReapiDigest::of_bytes(ReapiDigestAlg::Sha256, b"reapi-stop-test"),
             command_argv: vec!["/bin/true".to_string()],
             env: BTreeMap::new(),
             input_files: BTreeMap::from([("in.txt".to_string(), b"input".to_vec())]),
