@@ -2000,6 +2000,24 @@ impl DomainClient<ReadWrite> {
         from: &Rev,
         selector: Option<&Selector>,
     ) -> Result<CommitId> {
+        let (cid, _) = self.fork_ref_receipt(new_ref, from, selector).await?;
+        Ok(cid)
+    }
+
+    /// Creates a new `heads/` branch `new_ref` pointing at `from`, returning
+    /// both the resolved [`CommitId`] and the [`WalPublishReceipt`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `new_ref` is not under `heads/`,
+    /// [`ErrorKind::Conflict`] if `new_ref` already exists, [`ErrorKind::NotFound`]
+    /// if `from` does not exist, or another [`Error`] on WAL failure.
+    pub async fn fork_ref_receipt(
+        &self,
+        new_ref: &RefName,
+        from: &Rev,
+        selector: Option<&Selector>,
+    ) -> Result<(CommitId, WalPublishReceipt)> {
         if !new_ref.is_head() {
             return Err(Error::invalid_input(format!(
                 "fork target `{new_ref}` must live under `heads/`"
@@ -2018,10 +2036,10 @@ impl DomainClient<ReadWrite> {
 
         let cid = self.resolve_rev(from, selector).await?;
         let delta = self.begin_write()?.finish().await?;
-        let _ = self
+        let receipt = self
             .publish_ref_advance(&delta, new_ref, cid, Vec::new())
             .await?;
-        Ok(cid)
+        Ok((cid, receipt))
     }
 
     /// Creates an immutable `tags/` reference `tag` pointing at `target`.
@@ -2037,6 +2055,24 @@ impl DomainClient<ReadWrite> {
         target: &Rev,
         selector: Option<&Selector>,
     ) -> Result<CommitId> {
+        let (cid, _) = self.tag_ref_receipt(tag, target, selector).await?;
+        Ok(cid)
+    }
+
+    /// Creates an immutable `tags/` reference `tag` pointing at `target`,
+    /// returning both the resolved [`CommitId`] and the [`WalPublishReceipt`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if `tag` is not under `tags/`,
+    /// [`ErrorKind::Conflict`] if `tag` already exists, [`ErrorKind::NotFound`]
+    /// if `target` does not exist, or another [`Error`] on WAL failure.
+    pub async fn tag_ref_receipt(
+        &self,
+        tag: &RefName,
+        target: &Rev,
+        selector: Option<&Selector>,
+    ) -> Result<(CommitId, WalPublishReceipt)> {
         if !tag.is_tag() {
             return Err(Error::invalid_input(format!(
                 "tag target `{tag}` must live under `tags/`"
@@ -2055,10 +2091,10 @@ impl DomainClient<ReadWrite> {
 
         let cid = self.resolve_rev(target, selector).await?;
         let delta = self.begin_write()?.finish().await?;
-        let _ = self
+        let receipt = self
             .publish_ref_advance(&delta, tag, cid, Vec::new())
             .await?;
-        Ok(cid)
+        Ok((cid, receipt))
     }
 
     /// Deletes a live non-tag reference by publishing a superseding

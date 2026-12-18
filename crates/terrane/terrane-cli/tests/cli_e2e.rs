@@ -13,11 +13,14 @@ use ed25519_dalek::SigningKey;
 use rustix::fs::{CWD, FileType, Mode, XattrFlags, mknodat, setxattr};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use terrane_cli::exec::{GatewayPackCache, execute_with_pack_cache, writable_mount_state_path};
-use terrane_cli::{COMMANDS, Failure, Invocation, execute, parse, read_token_bundle};
+use terrane_cli::exec::writable_mount_state_path;
+use terrane_cli::{
+    COMMANDS, ExecOptions, Failure, Invocation, execute, execute_with_options, parse,
+    read_token_bundle,
+};
 use terrane_core::base::Digest;
 use terrane_core::ident::hex_encode;
-use terrane_format::domain::Domain;
+use terrane_sdk::PackId;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -1137,6 +1140,7 @@ async fn writable_overlay_commit_merges_upper_and_refuses_special_nodes()
 
 use terrane_catalog::wal::{GENESIS_HASH, WalSegment, segment_hash};
 use terrane_format::records::StoreRecord;
+use terrane_wire::body::{decode_has_request, encode_has_response, encode_wal_pack_put_response};
 use terrane_wire::{CatalogVariantRow, encode_catalog_variants, encode_wal_head};
 
 struct MockGatewayState {
@@ -1222,6 +1226,16 @@ async fn spawn_mock_gateway() -> Result<(String, Arc<MockGatewayState>), Box<dyn
                     );
                     let _ = stream.write_all(head.as_bytes()).await;
                     let _ = stream.write_all(&st.store_bytes).await;
+                } else if target == "/v1/public/has" && method == "POST" {
+                    let requested = decode_has_request(&body).unwrap_or_default();
+                    let bits = vec![false; requested.len()];
+                    let resp_body = encode_has_response(&bits).unwrap_or_default();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&resp_body).await;
                 } else if let Some(pack_id) = target.strip_prefix("/v1/public/packs/") {
                     match method.as_str() {
                         "PUT" => {
@@ -1258,50 +1272,71 @@ async fn spawn_mock_gateway() -> Result<(String, Arc<MockGatewayState>), Box<dyn
                         }
                         _ => {}
                     }
-                } else if let Some(writer) = target.strip_prefix("/v1/public/wal/") {
-                    match method.as_str() {
-                        "GET" => {
-                            let (next_seq, prev_hash) = st
-                                .wal_heads
-                                .lock()
-                                .ok()
-                                .and_then(|map| map.get(writer).copied())
-                                .unwrap_or((1, GENESIS_HASH));
-                            let payload = encode_wal_head(next_seq, prev_hash).unwrap_or_default();
-                            let head = format!(
-                                "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                payload.len()
-                            );
-                            let _ = stream.write_all(head.as_bytes()).await;
-                            let _ = stream.write_all(&payload).await;
+                } else if let Some(wal_rest) = target.strip_prefix("/v1/public/wal/") {
+                    if let Some((_writer, pack_id)) = wal_rest.split_once("/packs/")
+                        && method == "PUT"
+                    {
+                        if let Ok(mut map) = st.packs.lock() {
+                            map.insert(pack_id.to_owned(), body);
                         }
-                        "POST" => {
-                            if let Ok(seg) = WalSegment::decode(&body)
-                                && let Ok(sh) = segment_hash(&seg)
-                            {
-                                if let Ok(mut wh) = st.wal_heads.lock() {
-                                    wh.insert(writer.to_owned(), (seg.header.seq + 1, sh));
-                                }
-                                if let Ok(mut cat) = st.catalog_refs.lock() {
-                                    for e in &seg.entries {
-                                        let key_str = String::from_utf8_lossy(&e.key).into_owned();
-                                        cat.entry(key_str).or_default().push(CatalogVariantRow {
-                                            variant_id: sh,
-                                            content_id: e.content_id,
-                                            kind: e.kind,
-                                            attested_at: e.attested_at,
-                                            metadata: e.metadata.clone(),
-                                            labels: Vec::new(),
-                                        });
+                        let resp_body =
+                            encode_wal_pack_put_response([0x11u8; 16]).unwrap_or_default();
+                        let head = format!(
+                            "HTTP/1.1 201 Created\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&resp_body).await;
+                    } else {
+                        let writer = wal_rest;
+                        match method.as_str() {
+                            "GET" => {
+                                let (next_seq, prev_hash) = st
+                                    .wal_heads
+                                    .lock()
+                                    .ok()
+                                    .and_then(|map| map.get(writer).copied())
+                                    .unwrap_or((1, GENESIS_HASH));
+                                let payload =
+                                    encode_wal_head(next_seq, prev_hash).unwrap_or_default();
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    payload.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(&payload).await;
+                            }
+                            "POST" => {
+                                if let Ok(seg) = WalSegment::decode(&body)
+                                    && let Ok(sh) = segment_hash(&seg)
+                                {
+                                    if let Ok(mut wh) = st.wal_heads.lock() {
+                                        wh.insert(writer.to_owned(), (seg.header.seq + 1, sh));
+                                    }
+                                    if let Ok(mut cat) = st.catalog_refs.lock() {
+                                        for e in &seg.entries {
+                                            let key_str =
+                                                String::from_utf8_lossy(&e.key).into_owned();
+                                            cat.entry(key_str).or_default().push(
+                                                CatalogVariantRow {
+                                                    variant_id: sh,
+                                                    content_id: e.content_id,
+                                                    kind: e.kind,
+                                                    attested_at: e.attested_at,
+                                                    metadata: e.metadata.clone(),
+                                                    labels: Vec::new(),
+                                                },
+                                            );
+                                        }
                                     }
                                 }
+                                let resp = format!(
+                                    "HTTP/1.1 201 Created\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
                             }
-                            let resp = format!(
-                                "HTTP/1.1 201 Created\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            );
-                            let _ = stream.write_all(resp.as_bytes()).await;
+                            _ => {}
                         }
-                        _ => {}
                     }
                 } else if let Some(rest) = target.strip_prefix("/v1/public/catalog/refs/") {
                     let key_encoded = rest.split('?').next().unwrap_or(rest);
@@ -1385,7 +1420,11 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
     let tok_arg = token_path.display().to_string();
 
     // Commit v1 and v2 over the HTTP gateway using cache_a.
-    let cache_a = GatewayPackCache::new(tmp.path().join("cache-a"), Vec::new());
+    let cache_a_dir = tmp.path().join("cache-a");
+    let opts_a = ExecOptions {
+        gateway_pack_cache_dir: Some(cache_a_dir.clone()),
+        gateway_known_pack_ids: Vec::new(),
+    };
 
     let dir_v1 = tmp.path().join("gw-v1");
     write_file(&dir_v1.join("a.txt"), b"v1\n")?;
@@ -1402,7 +1441,7 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
         ],
     )?;
     let c1_json: Value = serde_json::from_str(
-        &execute_with_pack_cache(&inv_c1, &cache_a)
+        &execute_with_options(&inv_c1, &opts_a)
             .await
             .map_err(|e| e.message)?,
     )?;
@@ -1427,7 +1466,7 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
         ],
     )?;
     let c2_json: Value = serde_json::from_str(
-        &execute_with_pack_cache(&inv_c2, &cache_a)
+        &execute_with_options(&inv_c2, &opts_a)
             .await
             .map_err(|e| e.message)?,
     )?;
@@ -1437,11 +1476,20 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
         .to_owned();
 
     // Verify cache_a recorded every uploaded pack id for public domain.
-    let known_ids: Vec<Digest> = cache_a
-        .known_pack_ids(&Domain::Public)
-        .map_err(|e| e.message)?
-        .into_iter()
-        .collect();
+    let index_text = fs::read_to_string(cache_a_dir.join("public/index.txt"))?;
+    let known_ids: Vec<PackId> = index_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let spec = if line.starts_with("blake3:") {
+                line.to_owned()
+            } else {
+                format!("blake3:{line}")
+            };
+            PackId::parse(&spec)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     assert!(
         known_ids.len() >= 4,
         "expected >=4 recorded packs, got {}",
@@ -1459,7 +1507,7 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
         ],
     )?;
     let diff_json: Value = serde_json::from_str(
-        &execute_with_pack_cache(&inv_diff, &cache_a)
+        &execute_with_options(&inv_diff, &opts_a)
             .await
             .map_err(|e| e.message)?,
     )?;
@@ -1469,7 +1517,10 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
     // Cold cache_b knows only the pack digests (simulating TERRANE_GATEWAY_PACK_IDS):
     // checkout must fetch missing packs over GET /v1/public/packs/<id>, verify
     // digests, cache them locally, and materialize all files!
-    let cache_b = GatewayPackCache::new(tmp.path().join("cache-b"), known_ids.clone());
+    let opts_b = ExecOptions {
+        gateway_pack_cache_dir: Some(tmp.path().join("cache-b")),
+        gateway_known_pack_ids: known_ids.clone(),
+    };
     let checkout_dir = tmp.path().join("gw-checkout");
     let inv_checkout = build_gateway_invocation(
         &["checkout"],
@@ -1480,7 +1531,7 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
             ("json", None),
         ],
     )?;
-    let _ = execute_with_pack_cache(&inv_checkout, &cache_b)
+    let _ = execute_with_options(&inv_checkout, &opts_b)
         .await
         .map_err(|e| e.message)?;
     assert_eq!(fs::read(checkout_dir.join("a.txt"))?, b"v2\n");
@@ -1508,7 +1559,7 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
         ],
     )?;
     let blame_json: Value = serde_json::from_str(
-        &execute_with_pack_cache(&inv_blame, &cache_b)
+        &execute_with_options(&inv_blame, &opts_b)
             .await
             .map_err(|e| e.message)?,
     )?;
@@ -1521,7 +1572,7 @@ async fn gateway_pack_cache_roundtrip_serves_cached_and_fetches_missing_packs()
     );
 
     let blame_json_cached: Value = serde_json::from_str(
-        &execute_with_pack_cache(&inv_blame, &cache_b)
+        &execute_with_options(&inv_blame, &opts_b)
             .await
             .map_err(|e| e.message)?,
     )?;
@@ -1598,6 +1649,7 @@ struct FullGatewayState {
     has_count: AtomicUsize,
     pending_polls_remaining: AtomicUsize,
     put_pack_count: AtomicUsize,
+    wal_delta_pack_refs: AtomicUsize,
 }
 
 async fn spawn_full_gateway(
@@ -1625,6 +1677,7 @@ async fn spawn_full_gateway(
         has_count: AtomicUsize::new(0),
         pending_polls_remaining: AtomicUsize::new(initial_pending_polls),
         put_pack_count: AtomicUsize::new(0),
+        wal_delta_pack_refs: AtomicUsize::new(0),
     });
     let server_state = Arc::clone(&state);
 
@@ -1695,15 +1748,7 @@ async fn spawn_full_gateway(
                 } else if target == "/v1/public/has" && method == "POST" {
                     st.has_count.fetch_add(1, Ordering::Relaxed);
                     let requested = decode_has_request(&body).unwrap_or_default();
-                    let still_pending = st
-                        .pending_polls_remaining
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                            if cur > 0 { Some(cur - 1) } else { None }
-                        })
-                        .is_ok();
-                    let bits: Vec<bool> = if still_pending {
-                        vec![false; requested.len()]
-                    } else {
+                    let bits: Vec<bool> = {
                         let objs = st.objects.lock().ok();
                         requested
                             .iter()
@@ -1837,50 +1882,103 @@ async fn spawn_full_gateway(
                         }
                         _ => {}
                     }
-                } else if let Some(writer) = target.strip_prefix("/v1/public/wal/") {
-                    match method.as_str() {
-                        "GET" => {
-                            let (next_seq, prev_hash) = st
-                                .wal_heads
-                                .lock()
-                                .ok()
-                                .and_then(|map| map.get(writer).copied())
-                                .unwrap_or((1, GENESIS_HASH));
-                            let payload = encode_wal_head(next_seq, prev_hash).unwrap_or_default();
-                            let head = format!(
-                                "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                payload.len()
-                            );
-                            let _ = stream.write_all(head.as_bytes()).await;
-                            let _ = stream.write_all(&payload).await;
-                        }
-                        "POST" => {
-                            if let Ok(seg) = WalSegment::decode(&body)
-                                && let Ok(sh) = segment_hash(&seg)
-                            {
-                                if let Ok(mut wh) = st.wal_heads.lock() {
-                                    wh.insert(writer.to_owned(), (seg.header.seq + 1, sh));
-                                }
-                                if let Ok(mut cat) = st.catalog_refs.lock() {
-                                    for e in &seg.entries {
-                                        let key_str = String::from_utf8_lossy(&e.key).into_owned();
-                                        cat.entry(key_str).or_default().push(CatalogVariantRow {
-                                            variant_id: sh,
-                                            content_id: e.content_id,
-                                            kind: e.kind,
-                                            attested_at: e.attested_at,
-                                            metadata: e.metadata.clone(),
-                                            labels: Vec::new(),
-                                        });
-                                    }
-                                }
-                            }
+                } else if let Some(wal_rest) = target.strip_prefix("/v1/public/wal/") {
+                    if let Some((_writer, pack_id)) = wal_rest.split_once("/packs/")
+                        && method == "PUT"
+                    {
+                        let still_pending = st
+                            .pending_polls_remaining
+                            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                                if cur > 0 { Some(cur - 1) } else { None }
+                            })
+                            .is_ok();
+                        if still_pending {
                             let resp = format!(
-                                "HTTP/1.1 201 Created\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                "HTTP/1.1 202 Accepted\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             );
                             let _ = stream.write_all(resp.as_bytes()).await;
+                        } else {
+                            let seq_nonce = st.put_pack_count.fetch_add(1, Ordering::Relaxed) + 1;
+                            if let Ok(parsed_idx) = index_of(&body)
+                                && let Ok(mut objs) = st.objects.lock()
+                            {
+                                for row in &parsed_idx.rows {
+                                    objs.insert(row.id);
+                                }
+                            }
+                            if let Ok(mut map) = st.packs.lock() {
+                                map.insert(pack_id.to_owned(), body);
+                            }
+                            let hex_part = pack_id.strip_prefix("blake3:").unwrap_or(pack_id);
+                            if let Ok(raw_hex) = hex_decode(hex_part)
+                                && let Ok(digest) = Digest::try_from(raw_hex.as_slice())
+                                && let Ok(mut list) = st.pack_digests.lock()
+                                && !list.contains(&digest)
+                            {
+                                list.push(digest);
+                            }
+                            let mut nonce = [0u8; 16];
+                            nonce[..8].copy_from_slice(&(seq_nonce as u64).to_le_bytes());
+                            let resp_body = encode_wal_pack_put_response(nonce).unwrap_or_default();
+                            let head = format!(
+                                "HTTP/1.1 201 Created\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                resp_body.len()
+                            );
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.write_all(&resp_body).await;
                         }
-                        _ => {}
+                    } else {
+                        let writer = wal_rest;
+                        match method.as_str() {
+                            "GET" => {
+                                let (next_seq, prev_hash) = st
+                                    .wal_heads
+                                    .lock()
+                                    .ok()
+                                    .and_then(|map| map.get(writer).copied())
+                                    .unwrap_or((1, GENESIS_HASH));
+                                let payload =
+                                    encode_wal_head(next_seq, prev_hash).unwrap_or_default();
+                                let head = format!(
+                                    "HTTP/1.1 200 OK\r\n{date_hdr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    payload.len()
+                                );
+                                let _ = stream.write_all(head.as_bytes()).await;
+                                let _ = stream.write_all(&payload).await;
+                            }
+                            "POST" => {
+                                if let Ok(seg) = WalSegment::decode(&body)
+                                    && let Ok(sh) = segment_hash(&seg)
+                                {
+                                    st.wal_delta_pack_refs
+                                        .fetch_add(seg.header.delta_packs.len(), Ordering::Relaxed);
+                                    if let Ok(mut wh) = st.wal_heads.lock() {
+                                        wh.insert(writer.to_owned(), (seg.header.seq + 1, sh));
+                                    }
+                                    if let Ok(mut cat) = st.catalog_refs.lock() {
+                                        for e in &seg.entries {
+                                            let key_str =
+                                                String::from_utf8_lossy(&e.key).into_owned();
+                                            cat.entry(key_str).or_default().push(
+                                                CatalogVariantRow {
+                                                    variant_id: sh,
+                                                    content_id: e.content_id,
+                                                    kind: e.kind,
+                                                    attested_at: e.attested_at,
+                                                    metadata: e.metadata.clone(),
+                                                    labels: Vec::new(),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                let resp = format!(
+                                    "HTTP/1.1 201 Created\r\n{date_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
+                            _ => {}
+                        }
                     }
                 } else if let Some(rest) = target.strip_prefix("/v1/public/catalog/refs/") {
                     let key_encoded = rest.split('?').next().unwrap_or(rest);
@@ -1945,9 +2043,12 @@ async fn gateway_dynamic_discovery_ranged_reads_has_dedup_and_pending_poll()
     .await?;
     let tok_arg = token_path.display().to_string();
 
-    let writer_cache = GatewayPackCache::new(tmp.path().join("writer-cache"), Vec::new());
+    let writer_opts = ExecOptions {
+        gateway_pack_cache_dir: Some(tmp.path().join("writer-cache")),
+        gateway_known_pack_ids: Vec::new(),
+    };
 
-    // Commit v1 with compressible payload (exercises Zstd + 202 Pending -> /has poll).
+    // Commit v1 with compressible payload (exercises Zstd + 202 Pending retry).
     let dir_v1 = tmp.path().join("v1");
     let repeated = b"terrane-compressible-line-0123456789\n".repeat(40);
     write_file(&dir_v1.join("big.txt"), &repeated)?;
@@ -1963,7 +2064,7 @@ async fn gateway_dynamic_discovery_ranged_reads_has_dedup_and_pending_poll()
             ("json", None),
         ],
     )?;
-    let _ = execute_with_pack_cache(&inv_c1, &writer_cache)
+    let _ = execute_with_options(&inv_c1, &writer_opts)
         .await
         .map_err(|e| e.message)?;
 
@@ -1980,7 +2081,7 @@ async fn gateway_dynamic_discovery_ranged_reads_has_dedup_and_pending_poll()
             ("json", None),
         ],
     )?;
-    let _ = execute_with_pack_cache(&inv_c2, &writer_cache)
+    let _ = execute_with_options(&inv_c2, &writer_opts)
         .await
         .map_err(|e| e.message)?;
     // Only 1 metadata pack (new commit object) was uploaded — zero redundant data packs!
@@ -1989,11 +2090,18 @@ async fn gateway_dynamic_discovery_ranged_reads_has_dedup_and_pending_poll()
         1
     );
     assert!(gw_state.has_count.load(Ordering::Relaxed) >= 3);
+    assert!(
+        gw_state.wal_delta_pack_refs.load(Ordering::Relaxed) >= 3,
+        "WAL segments must populate delta_packs with uploaded pack refs"
+    );
 
     // Brand-new cold client with ZERO `TERRANE_GATEWAY_PACK_IDS` discovers
     // packs dynamically via `GET /v1/public/packs`, reads `.idx` + ranged 206
     // frames, and NEVER performs a full-pack GET!
-    let cold_cache = GatewayPackCache::new(tmp.path().join("fresh-cold-cache"), Vec::new());
+    let cold_opts = ExecOptions {
+        gateway_pack_cache_dir: Some(tmp.path().join("fresh-cold-cache")),
+        gateway_known_pack_ids: Vec::new(),
+    };
     let out_dir = tmp.path().join("cold-checkout");
     let inv_checkout = build_gateway_invocation(
         &["checkout"],
@@ -2004,7 +2112,7 @@ async fn gateway_dynamic_discovery_ranged_reads_has_dedup_and_pending_poll()
             ("json", None),
         ],
     )?;
-    let _ = execute_with_pack_cache(&inv_checkout, &cold_cache)
+    let _ = execute_with_options(&inv_checkout, &cold_opts)
         .await
         .map_err(|e| e.message)?;
     assert_eq!(fs::read(out_dir.join("big.txt"))?, repeated);

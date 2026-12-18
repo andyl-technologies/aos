@@ -15,31 +15,50 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Read as _;
-use std::os::fd::BorrowedFd;
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use serde_json::{Value, json};
-use terrane_core::base::{ContentRef, Digest, Kind};
-use terrane_core::chunker::{ChunkerProfile, StreamingChunker};
-use terrane_core::content::{CborManifestCodec, Manifest, ManifestCodec as _};
-use terrane_core::ident::{FILE_DOMAIN, format_digest, object_id};
+use terrane_core::base::{ContentRef, Digest};
 use terrane_core::tree::Node;
-use terrane_format::manifest::decode_manifest;
-use terrane_index::{IndexBuilder, IndexView};
 use terrane_mount::composefs;
 use terrane_mount::linux::{
     detach_top_mount, mount_erofs_image, mount_overlay, run_mkcomposefs, scan_upper_dir,
 };
 use terrane_mount::overlay;
-use terrane_pack::{PackBody, PackCodec};
+use terrane_sdk::index::LoadedIndex;
+use terrane_sdk::mount::is_mountpoint;
+use terrane_sdk::{BlobId, ObjectDigest, TreeEntry, TreeNode, WriteSession};
 
-use super::pack_cache::{GatewayPackCache, atomic_write_bytes};
-use super::store::{AuthCreds, ObjectLoader, StoreHandle};
+use super::client::{CliAuth, ExecOptions, convert_view, map_sdk_error, open_read_only_client};
 use super::{CliError, render_path_bytes, require_store_raw, selected_domain, selected_selector};
 use crate::parser::{Failure, Invocation, Rev, parse_view};
+
+static STATE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let seq = STATE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let leaf = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("terrane");
+    let tmp_path = parent.join(format!(".{leaf}.{}.{seq}.tmp", std::process::id()));
+
+    if let Err(err) = fs::write(&tmp_path, bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
 
 fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     let trimmed = path
@@ -70,6 +89,68 @@ pub fn writable_mount_state_path(mountpoint: &Path) -> PathBuf {
 
 pub(super) fn resolve_mountpoint_for_lookup(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn blob_id_to_core(blob: BlobId) -> ContentRef {
+    let digest = Digest::new(*blob.digest().as_bytes());
+    if blob.is_inline() {
+        ContentRef::Inline(digest)
+    } else {
+        ContentRef::Chunked(digest)
+    }
+}
+
+fn core_to_blob_id(cref: ContentRef) -> BlobId {
+    match cref {
+        ContentRef::Inline(d) => BlobId::inline(ObjectDigest::from_bytes(*d.as_bytes())),
+        ContentRef::Chunked(d) => BlobId::chunked(ObjectDigest::from_bytes(*d.as_bytes())),
+    }
+}
+
+fn tree_node_to_core(node: &TreeNode) -> Node {
+    match node {
+        TreeNode::Dir { entries } => Node::Dir(
+            entries
+                .iter()
+                .map(|e| (e.name.clone(), tree_node_to_core(&e.node)))
+                .collect(),
+        ),
+        TreeNode::File {
+            executable,
+            size,
+            blob_id,
+        } => Node::File {
+            executable: *executable,
+            size: *size,
+            content: blob_id_to_core(*blob_id),
+        },
+        TreeNode::Symlink { target } => Node::Symlink(target.clone()),
+        _ => Node::empty_dir(),
+    }
+}
+
+fn core_to_tree_node(node: &Node) -> Result<TreeNode, CliError> {
+    match node {
+        Node::Dir(entries) => {
+            let mut sdk_entries = Vec::with_capacity(entries.len());
+            for (name, child) in entries {
+                let entry = TreeEntry::new(name.clone(), core_to_tree_node(child)?)
+                    .map_err(map_sdk_error)?;
+                sdk_entries.push(entry);
+            }
+            TreeNode::dir(sdk_entries).map_err(map_sdk_error)
+        }
+        Node::File {
+            executable,
+            size,
+            content,
+        } => Ok(TreeNode::file(
+            *executable,
+            *size,
+            core_to_blob_id(*content),
+        )),
+        Node::Symlink(target) => TreeNode::symlink(target.clone()).map_err(map_sdk_error),
+    }
 }
 
 fn validate_strict_child(parent: &Path, child: &Path, label: &str) -> Result<(), CliError> {
@@ -249,258 +330,82 @@ pub(super) fn read_writable_mount_state(
     Ok(state)
 }
 
-/// Streams a single file descriptor through the production [`StreamingChunker`]
-/// in 64 KiB reads so peak memory stays `O(chunk)` rather than the full file
-/// size, producing the exact canonical [`ContentRef`] and chunk/manifest
-/// [`PackBody`] objects matching `terrane_format::manifest::store_file`.
-fn stream_file_from_fd(
-    fd: BorrowedFd<'_>,
-    content_bodies: &mut Vec<PackBody>,
-) -> Result<ContentRef, terrane_mount::MountError> {
-    let profile = ChunkerProfile::production();
-    let mut chunker = StreamingChunker::new(&profile);
-    let mut entries: Vec<(Digest, u64)> = Vec::new();
-    let mut total_size = 0u64;
-    let mut buf = [0u8; 65_536];
-
-    loop {
-        let n = match rustix::io::read(fd, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(err) => {
-                return Err(terrane_mount::MountError::Io {
-                    op: "read(upper file)",
-                    source: std::io::Error::from(err),
-                });
-            }
-        };
-
-        let mut produced = Vec::new();
-        chunker.push(&buf[..n], |chunk| produced.push(chunk));
-        for chunk in produced {
-            let len = chunk.len() as u64;
-            total_size = total_size.checked_add(len).ok_or_else(|| {
-                terrane_mount::MountError::InvalidParameter {
-                    detail: "upper file size overflowed u64".to_owned(),
-                }
-            })?;
-            let id = object_id(Kind::Chunk, &chunk);
-            entries.push((id, len));
-            content_bodies.push(PackBody {
-                kind: Kind::Chunk,
-                id,
-                codec: PackCodec::Raw,
-                stored: chunk,
-            });
-        }
-    }
-
-    let mut trailing = Vec::new();
-    chunker.finish(|chunk| trailing.push(chunk));
-    for chunk in trailing {
-        let len = chunk.len() as u64;
-        total_size = total_size.checked_add(len).ok_or_else(|| {
-            terrane_mount::MountError::InvalidParameter {
-                detail: "upper file size overflowed u64".to_owned(),
-            }
-        })?;
-        let id = object_id(Kind::Chunk, &chunk);
-        entries.push((id, len));
-        content_bodies.push(PackBody {
-            kind: Kind::Chunk,
-            id,
-            codec: PackCodec::Raw,
-            stored: chunk,
-        });
-    }
-
-    if total_size == 0 {
-        let id = object_id(Kind::Chunk, &[]);
-        content_bodies.push(PackBody {
-            kind: Kind::Chunk,
-            id,
-            codec: PackCodec::Raw,
-            stored: Vec::new(),
-        });
-        return Ok(ContentRef::Inline(id));
-    }
-
-    if entries.len() == 1 && total_size <= profile.min() as u64 {
-        return Ok(ContentRef::Inline(entries[0].0));
-    }
-
-    let manifest = Manifest {
-        size: total_size,
-        chunks: entries,
-    };
-    let manifest_bytes = CborManifestCodec.encode(&manifest).map_err(|err| {
-        terrane_mount::MountError::InvalidParameter {
-            detail: format!("encode upper file manifest: {err}"),
-        }
-    })?;
-    let manifest_id = object_id(Kind::Manifest, &manifest_bytes);
-    content_bodies.push(PackBody {
-        kind: Kind::Manifest,
-        id: manifest_id,
-        codec: PackCodec::Raw,
-        stored: manifest_bytes,
-    });
-    Ok(ContentRef::Chunked(manifest_id))
-}
-
 /// Scans `upper_dir` from a writable overlayfs mount by streaming regular
-/// files through [`StreamingChunker`], appends any newly stored chunk/manifest
-/// objects into `content_bodies`, and applies the overlay delta onto
-/// `base_tree`.
-pub(super) fn scan_writable_overlay_tree(
+/// files directly through [`WriteSession::put_stream`] (`O(1 chunk)` RAM) and
+/// applies the overlay delta onto `base_tree`.
+pub(super) async fn scan_writable_overlay_tree(
     upper_dir: &Path,
-    base_tree: &Node,
-    content_bodies: &mut Vec<PackBody>,
-) -> Result<Node, CliError> {
-    let layer = scan_upper_dir(upper_dir, |fd, _size| {
-        stream_file_from_fd(fd, content_bodies)
-    })
-    .map_err(|err| match err {
-        terrane_mount::MountError::UnexpectedOverlayXattr { .. }
-        | terrane_mount::MountError::XattrUnreadable { .. }
-        | terrane_mount::MountError::InvalidParameter { .. }
-        | terrane_mount::MountError::UnsupportedNodes { .. } => {
-            CliError::new(Failure::Refused, err.to_string())
+    base_tree: &TreeNode,
+    mut session: WriteSession,
+) -> Result<(TreeNode, WriteSession), CliError> {
+    let upper_owned = upper_dir.to_path_buf();
+    let base_core = tree_node_to_core(base_tree);
+    let rt_handle = tokio::runtime::Handle::current();
+
+    tokio::task::spawn_blocking(move || -> Result<(TreeNode, WriteSession), CliError> {
+        let mut upload_err: Option<CliError> = None;
+
+        let layer = scan_upper_dir(&upper_owned, |fd, _size| {
+            let duped = rustix::io::dup(fd).map_err(|err| terrane_mount::MountError::Io {
+                op: "dup(upper file)",
+                source: std::io::Error::from(err),
+            })?;
+            let async_file = tokio::fs::File::from_std(File::from(duped));
+            match rt_handle.block_on(session.put_stream(async_file)) {
+                Ok(receipt) => Ok(blob_id_to_core(receipt.blob_id)),
+                Err(err) => {
+                    let msg = err.to_string();
+                    upload_err = Some(map_sdk_error(err));
+                    Err(terrane_mount::MountError::Io {
+                        op: "put_stream(upper file)",
+                        source: std::io::Error::other(msg),
+                    })
+                }
+            }
+        });
+
+        if let Some(err) = upload_err {
+            return Err(err);
         }
-        other => CliError::new(Failure::Unavailable, other.to_string()),
-    })?;
 
-    if !overlay::well_named(&layer) {
-        return Err(CliError::new(
-            Failure::Refused,
-            "overlay upper directory contains invalid entry name",
-        ));
-    }
+        let layer = layer.map_err(|err| match err {
+            terrane_mount::MountError::UnexpectedOverlayXattr { .. }
+            | terrane_mount::MountError::XattrUnreadable { .. }
+            | terrane_mount::MountError::InvalidParameter { .. }
+            | terrane_mount::MountError::UnsupportedNodes { .. } => {
+                CliError::new(Failure::Refused, err.to_string())
+            }
+            other => CliError::new(Failure::Unavailable, other.to_string()),
+        })?;
 
-    overlay::commit(base_tree, &layer).map_err(|bad_paths| {
-        let rendered: Vec<String> = bad_paths.iter().map(|p| render_path_bytes(p)).collect();
+        if !overlay::well_named(&layer) {
+            return Err(CliError::new(
+                Failure::Refused,
+                "overlay upper directory contains invalid entry name",
+            ));
+        }
+
+        let merged_core = overlay::commit(&base_core, &layer).map_err(|bad_paths| {
+            let rendered: Vec<String> = bad_paths.iter().map(|p| render_path_bytes(p)).collect();
+            CliError::new(
+                Failure::Refused,
+                format!(
+                    "overlay upper directory contains unsupported special node(s): {}",
+                    rendered.join(", ")
+                ),
+            )
+        })?;
+
+        let merged_tree = core_to_tree_node(&merged_core)?;
+        Ok((merged_tree, session))
+    })
+    .await
+    .map_err(|err| {
         CliError::new(
-            Failure::Refused,
-            format!(
-                "overlay upper directory contains unsupported special node(s): {}",
-                rendered.join(", ")
-            ),
+            Failure::Unavailable,
+            format!("overlay scan worker failed: {err}"),
         )
-    })
-}
-
-/// Computes `file_id = BLAKE3("terrane-file-v1\0" || file_bytes)` for every
-/// unique regular-file [`ContentRef`] in `tree` by streaming one verified chunk
-/// at a time from `loader` (`O(1 chunk)` RAM).
-async fn compute_sealed_file_ids(
-    tree: &Node,
-    loader: &mut ObjectLoader,
-) -> Result<BTreeMap<ContentRef, Digest>, CliError> {
-    let mut sealed_ids = BTreeMap::new();
-    let mut stack = vec![tree];
-    let profile = ChunkerProfile::production();
-
-    while let Some(node) = stack.pop() {
-        match node {
-            Node::Dir(entries) => {
-                for (_, child) in entries {
-                    stack.push(child);
-                }
-            }
-            Node::File { content, .. } => {
-                if sealed_ids.contains_key(content) {
-                    continue;
-                }
-                let mut hasher = blake3::Hasher::new();
-                hasher.update(FILE_DOMAIN.as_bytes());
-                hasher.update(&[0x00]);
-                match *content {
-                    ContentRef::Inline(chunk_id) => {
-                        let Some((Kind::Chunk, raw)) =
-                            loader.get_kind(Kind::Chunk, &chunk_id).await?
-                        else {
-                            return Err(CliError::new(
-                                Failure::Corrupt,
-                                format!(
-                                    "missing inline chunk {} for mount index",
-                                    format_digest(&chunk_id)
-                                ),
-                            ));
-                        };
-                        hasher.update(&raw);
-                    }
-                    ContentRef::Chunked(manifest_id) => {
-                        let Some((Kind::Manifest, raw)) =
-                            loader.get_kind(Kind::Manifest, &manifest_id).await?
-                        else {
-                            return Err(CliError::new(
-                                Failure::Corrupt,
-                                format!(
-                                    "missing manifest {} for mount index",
-                                    format_digest(&manifest_id)
-                                ),
-                            ));
-                        };
-                        let manifest = decode_manifest(&raw).map_err(|e| {
-                            CliError::new(
-                                Failure::Corrupt,
-                                format!("decode manifest for mount index: {e}"),
-                            )
-                        })?;
-                        if !manifest.shaped(&profile) {
-                            return Err(CliError::new(
-                                Failure::Corrupt,
-                                format!(
-                                    "manifest {} failed shape check for mount index",
-                                    format_digest(&manifest_id)
-                                ),
-                            ));
-                        }
-                        let mut seen_bytes = 0u64;
-                        for (chunk_id, expected_len) in manifest.chunks {
-                            let Some((Kind::Chunk, chunk_raw)) =
-                                loader.get_kind(Kind::Chunk, &chunk_id).await?
-                            else {
-                                return Err(CliError::new(
-                                    Failure::Corrupt,
-                                    format!(
-                                        "missing chunk {} for mount index",
-                                        format_digest(&chunk_id)
-                                    ),
-                                ));
-                            };
-                            if chunk_raw.len() as u64 != expected_len {
-                                return Err(CliError::new(
-                                    Failure::Corrupt,
-                                    format!(
-                                        "chunk {} length {} != manifest {expected_len}",
-                                        format_digest(&chunk_id),
-                                        chunk_raw.len()
-                                    ),
-                                ));
-                            }
-                            hasher.update(&chunk_raw);
-                            seen_bytes = seen_bytes.saturating_add(chunk_raw.len() as u64);
-                        }
-                        if seen_bytes != manifest.size {
-                            return Err(CliError::new(
-                                Failure::Corrupt,
-                                format!(
-                                    "manifest {} size mismatch: expected {}, hashed {seen_bytes}",
-                                    format_digest(&manifest_id),
-                                    manifest.size
-                                ),
-                            ));
-                        }
-                    }
-                }
-                sealed_ids.insert(*content, Digest::new(*hasher.finalize().as_bytes()));
-            }
-            Node::Symlink(_) => {}
-        }
-    }
-    Ok(sealed_ids)
+    })?
 }
 
 fn find_sibling_or_path_binary(name: &str) -> PathBuf {
@@ -515,57 +420,6 @@ fn find_sibling_or_path_binary(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn unescape_mountinfo_field(field: &str) -> Vec<u8> {
-    let bytes = field.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && (b'0'..=b'3').contains(&bytes[i + 1])
-            && (b'0'..=b'7').contains(&bytes[i + 2])
-            && (b'0'..=b'7').contains(&bytes[i + 3])
-        {
-            let val =
-                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
-            out.push(val);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn is_mounted_in_mountinfo(mountinfo: &str, target: &Path) -> bool {
-    let target_bytes = target.as_os_str().as_bytes();
-    let trimmed = if target_bytes.len() > 1 {
-        let mut end = target_bytes.len();
-        while end > 1 && target_bytes[end - 1] == b'/' {
-            end -= 1;
-        }
-        &target_bytes[..end]
-    } else {
-        target_bytes
-    };
-    for line in mountinfo.lines() {
-        // `/proc/self/mountinfo` field 5 (0-indexed 4) is the mount point.
-        if let Some(mount_point) = line.split(' ').nth(4)
-            && unescape_mountinfo_field(mount_point).as_slice() == trimmed
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn is_path_mounted(target: &Path) -> bool {
-    fs::read_to_string("/proc/self/mountinfo")
-        .ok()
-        .is_some_and(|info| is_mounted_in_mountinfo(&info, target))
-}
-
 fn is_mount_einval(err: &terrane_mount::MountError) -> bool {
     matches!(
         err,
@@ -575,25 +429,35 @@ fn is_mount_einval(err: &terrane_mount::MountError) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn mount_read_only_target<F>(
+async fn mount_read_only_target(
     use_image: bool,
-    tree: &Node,
-    lookup_sealed: F,
-    index_bytes: &[u8],
+    tree: &TreeNode,
+    loaded_index: &LoadedIndex,
     ro_target: &Path,
     cfs_path: &Path,
     idx_path: &Path,
     index_only: bool,
-) -> Result<Option<PathBuf>, CliError>
-where
-    F: Fn(&ContentRef) -> Digest,
-{
+) -> Result<Option<PathBuf>, CliError> {
     if use_image {
+        let idx_view = loaded_index.view();
+        let mut sealed_ids: BTreeMap<ContentRef, Digest> = BTreeMap::new();
+        for i in 0..idx_view.len() {
+            if let (Some(blob), Some(fid)) = (idx_view.content_of(i), idx_view.sealed_of(i)) {
+                sealed_ids.insert(blob_id_to_core(blob), Digest::new(*fid.as_bytes()));
+            }
+        }
+        let lookup_sealed = |cref: &ContentRef| -> Digest {
+            let fallback = match cref {
+                ContentRef::Inline(d) | ContentRef::Chunked(d) => *d,
+            };
+            sealed_ids.get(cref).copied().unwrap_or(fallback)
+        };
+        let core_tree = tree_node_to_core(tree);
         let dump = composefs::image(
             |_id: &Digest| true,
             lookup_sealed,
             |id: &Digest| id.as_bytes().to_vec(),
-            tree,
+            &core_tree,
         )
         .ok_or_else(|| {
             CliError::new(
@@ -611,7 +475,8 @@ where
         return Ok(None);
     }
 
-    fs::write(idx_path, index_bytes)
+    loaded_index
+        .write_atomic(idx_path)
         .map_err(|err| CliError::new(Failure::Unavailable, format!("write mount index: {err}")))?;
 
     if !index_only {
@@ -652,7 +517,7 @@ where
                     format!("terrane-fuse exited during mount with status {status}"),
                 ));
             }
-            if is_path_mounted(&canonical_target) {
+            if is_mountpoint(&canonical_target) {
                 mounted = true;
                 break;
             }
@@ -674,10 +539,7 @@ where
     Ok(Some(idx_path.to_path_buf()))
 }
 
-pub(super) async fn cmd_mount(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_mount(inv: &Invocation, options: &ExecOptions) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
     let view_raw = inv
@@ -688,35 +550,26 @@ pub(super) async fn cmd_mount(
         .args
         .get(1)
         .ok_or_else(|| CliError::new(Failure::Usage, "missing mountpoint argument"))?;
-    let view = parse_view(view_raw)
+    let parser_view = parse_view(view_raw)
         .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid view: {view_raw}")))?;
+    let sdk_view = convert_view(&parser_view)?;
 
     let selector = selected_selector(inv)?;
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let mut loader = store.open_loader(&domain).await?;
-    let (cid, tree) = loader
-        .resolve_view_tree(&store, &domain, &view, selector.as_ref())
-        .await?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let client = open_read_only_client(raw_url, &auth, selector.clone(), options).await?;
+    let resolved = client
+        .domain(domain.clone())
+        .resolve_tree(&sdk_view, selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?;
+    let cid = resolved
+        .commit_id()
+        .ok_or_else(|| CliError::new(Failure::Corrupt, "resolved tree view missing commit id"))?;
 
-    // Compute real BLAKE3 file_id (`terrane-file-v1\0 || bytes`) for every
-    // regular file by streaming one chunk at a time so `terrane-seal` verifies
-    // each file's exact claim_id without hydrating the file tree into RAM.
-    let sealed_ids = compute_sealed_file_ids(&tree, &mut loader).await?;
-    let lookup_sealed = |cref: &ContentRef| -> Digest {
-        let fallback = match cref {
-            ContentRef::Inline(d) | ContentRef::Chunked(d) => *d,
-        };
-        sealed_ids.get(cref).copied().unwrap_or(fallback)
-    };
-
-    // Compile and validate the Terrane binary mount index (`terrane-index`).
-    let _ = IndexBuilder::check_bounds(&tree)
-        .map_err(|err| CliError::new(Failure::Refused, format!("index bounds check: {err}")))?;
-    let index_bytes = IndexBuilder::compile(&tree, lookup_sealed)
-        .map_err(|err| CliError::new(Failure::Corrupt, format!("compile mount index: {err}")))?;
-    let _view_check = IndexView::validate_mount(&index_bytes)
-        .map_err(|err| CliError::new(Failure::Corrupt, format!("validate mount index: {err}")))?;
+    // Stream file blobs O(1 chunk) at a time to compute canonical sealed file_ids
+    // and compile + validate the `TRNINDEX` structural mount index.
+    let loaded_index = resolved.compile_index().await.map_err(map_sdk_error)?;
+    let index_len = loaded_index.as_bytes().len();
 
     let mountpoint = Path::new(dir_raw);
     let writable = inv.has_flag("writable");
@@ -730,7 +583,7 @@ pub(super) async fn cmd_mount(
                 format!("canonicalize mountpoint {}: {err}", mountpoint.display()),
             )
         })?;
-        if is_path_mounted(&canonical_mountpoint) {
+        if is_mountpoint(&canonical_mountpoint) {
             return Err(CliError::new(
                 Failure::Refused,
                 format!(
@@ -739,9 +592,6 @@ pub(super) async fn cmd_mount(
                 ),
             ));
         }
-        let domain_str = domain
-            .render()
-            .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
 
         let state_dir = writable_mount_state_dir(&canonical_mountpoint);
         let lower_dir = state_dir.join("lower");
@@ -777,9 +627,8 @@ pub(super) async fn cmd_mount(
 
         let idx_out = mount_read_only_target(
             use_image,
-            &tree,
-            lookup_sealed,
-            &index_bytes,
+            resolved.tree(),
+            loaded_index,
             &lower_dir,
             &cfs_path,
             &idx_path,
@@ -798,15 +647,15 @@ pub(super) async fn cmd_mount(
             ));
         }
 
-        let ref_name = match &view.rev {
+        let ref_name = match &parser_view.rev {
             Rev::Ref(r) => Some(r.render()),
             Rev::Commit(_) => inv.flag_value("ref").map(str::to_owned),
         };
         let state = WritableMountState {
             store: raw_url.to_owned(),
-            domain: domain_str,
+            domain: domain.to_string(),
             ref_name,
-            base_commit: format_digest(&cid),
+            base_commit: cid.to_string(),
             lower: lower_dir,
             upper: upper_dir,
             work: work_dir,
@@ -827,9 +676,8 @@ pub(super) async fn cmd_mount(
             .unwrap_or_else(|| append_path_suffix(mountpoint, ".terrane.idx"));
         let idx_out = mount_read_only_target(
             use_image,
-            &tree,
-            lookup_sealed,
-            &index_bytes,
+            resolved.tree(),
+            loaded_index,
             mountpoint,
             &cfs_path,
             &idx_path,
@@ -842,8 +690,8 @@ pub(super) async fn cmd_mount(
     if inv.has_flag("json") {
         Ok(json!({
             "mounted": dir_raw,
-            "commit": format_digest(&cid),
-            "indexBytes": index_bytes.len(),
+            "commit": cid.to_string(),
+            "indexBytes": index_len,
             "indexPath": index_out_path.map(|p| p.display().to_string()),
             "statePath": state_out_path.map(|p| p.display().to_string()),
             "writable": writable,
@@ -852,9 +700,7 @@ pub(super) async fn cmd_mount(
         .to_string())
     } else {
         Ok(format!(
-            "mounted {} at {dir_raw} (index={} bytes)",
-            format_digest(&cid),
-            index_bytes.len()
+            "mounted {cid} at {dir_raw} (index={index_len} bytes)"
         ))
     }
 }
@@ -910,19 +756,6 @@ pub(super) fn cmd_unmount(inv: &Invocation) -> Result<String, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn mountinfo_parser_matches_exact_unescaped_field_five() {
-        let sample = "36 35 98:0 / /mnt/with\\040space/a rw,relatime - ext4 /dev/sda1 rw\n\
-                      37 35 98:0 / /mnt/foo-bar rw,relatime - fuse.terrane /dev/fuse ro\n";
-        assert!(is_mounted_in_mountinfo(
-            sample,
-            Path::new("/mnt/with space/a")
-        ));
-        assert!(is_mounted_in_mountinfo(sample, Path::new("/mnt/foo-bar")));
-        assert!(!is_mounted_in_mountinfo(sample, Path::new("/mnt/foo")));
-        assert!(!is_mounted_in_mountinfo(sample, Path::new("/dev/sda1")));
-    }
 
     #[test]
     fn append_path_suffix_preserves_existing_extensions() {

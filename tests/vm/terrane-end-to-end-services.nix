@@ -1287,7 +1287,7 @@ testing.mkVMTest {
         giant_path.unlink()
 
         # Confirm cumulative pack bytes on disk exceed 64 MiB + 128 MiB (> 192 MiB).
-        pack_files = list((STORE_DIR / "objects" / "d_public" / "d_packs").rglob("*.pack.obj"))
+        pack_files = list((STORE_DIR / "objects" / "d_public").rglob("*.pack.obj"))
         total_pack_bytes = sum(p.stat().st_size for p in pack_files)
         assert total_pack_bytes > 192 * 1024 * 1024, (len(pack_files), total_pack_bytes)
 
@@ -1694,7 +1694,7 @@ testing.mkVMTest {
         f'catalogId = "{ret_cat_id}"\n'
         f'snapshotKeys = ["{snapshot_pub_hex}"]\n'
         f'tsKeys = ["{ts_pub_hex}"]\n'
-        "compactLeaseTerm = 2\n"
+        "compactLeaseTerm = 4\n"
         "compactLeaseMargin = 1\n"
         "\n"
         "[compactor]\n"
@@ -1707,7 +1707,7 @@ testing.mkVMTest {
         "\n"
         "[gc]\n"
         'holder = "ret-gc"\n'
-        "leaseTerm = 2\n"
+        "leaseTerm = 4\n"
         "leaseMargin = 1\n"
         "sweepSeconds = 1\n"
     )
@@ -1761,8 +1761,8 @@ testing.mkVMTest {
     before_packs, before_bytes = pack_inventory(ret_store)
     assert before_packs >= 4 and before_bytes > 700 * 1024, (before_packs, before_bytes)
 
-    # Sleep past idle_ttl=2s so retention sweeps evict the remaining idle variant into L1 seq=2!
-    time.sleep(3.0)
+    # Sleep past idle_ttl=2s and compactLeaseTerm=4s so retention sweeps evict the remaining idle variant into L1 seq=2!
+    time.sleep(5.0)
     c_ret2 = json.loads(
         subprocess.run(
             [
@@ -1786,7 +1786,7 @@ testing.mkVMTest {
     # Age past grace=2s + variantTtl=2s, then run terrane-gc cycles:
     # cycle 1 drains old WALs & deletes superseded manifest seq=1;
     # cycle 2 tombstones now-unreachable packs;
-    # sleep > grace=2s;
+    # sleep > leaseTerm=4s (also > grace=2s);
     # cycle 3 permanently deletes tombstoned packs!
     time.sleep(3.0)
     gc_logs = []
@@ -1805,7 +1805,7 @@ testing.mkVMTest {
         assert res.returncode == 0, f"terrane-gc step {step} failed ({res.returncode}): {res.stdout}\n{res.stderr}"
         gc_logs.append(res.stdout + res.stderr)
         if step < 2:
-            time.sleep(3.0)
+            time.sleep(5.0)
 
     after_packs, after_bytes = pack_inventory(ret_store)
     assert any("packs_tombstoned=" in log and "packs_tombstoned=0" not in log for log in gc_logs), gc_logs

@@ -556,6 +556,7 @@ impl TestStore {
         let scoped = build_create_only_scoped_store(
             Arc::clone(&self.bucket) as Arc<dyn ObjectStore>,
             &write_cap,
+            &[],
             self.nonces.as_ref(),
         )
         .await?;

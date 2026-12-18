@@ -10,7 +10,9 @@
 //! - [`token_bundle`]: canonical CBOR `[token_cbor_bytes, holder_privkey_32B]`
 //!   bundle codec with strict `0600` file permission enforcement.
 //! - [`exec`]: full production execution engine for all 29 `terrane` commands
-//!   against `file://`, `s3://`, `gs://`, and `https://` stores.
+//!   against `file://`, `s3://`, `gs://`, and `https://` stores, backed by
+//!   `terrane-sdk` for normal user commands and isolated admin/mount/offline
+//!   subsystems for privileged operations.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -20,9 +22,7 @@ pub mod exec;
 pub mod parser;
 pub mod token_bundle;
 
-pub use exec::{
-    CliError, DEFAULT_LOADER_CACHE_BYTES, DirectObjectLoader, StreamingPackBatcher, execute,
-};
+pub use exec::{CliError, ExecOptions, execute, execute_with_options};
 
 pub use parser::{
     ArgSpec, Arity, COMMANDS, CommandSpec, Failure, FlagSpec, GLOBAL_FLAGS, Invocation, Kind,

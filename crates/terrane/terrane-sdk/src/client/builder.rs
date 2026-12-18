@@ -46,8 +46,8 @@ use crate::client::transport::{
 use crate::client::transport::{GatewayReadTransport, GatewayWriteTransport, HybridReadTransport};
 use crate::error::{Error, ErrorKind, Result};
 use crate::types::crypto::Credentials;
-use crate::types::ids::CatalogId;
-use crate::types::naming::EndpointUrl;
+use crate::types::ids::{CatalogId, PackId};
+use crate::types::naming::{Domain, EndpointUrl};
 use crate::types::provenance::{
     QuorumPolicy, Selector, SnapshotTrust, Tier, TrustPolicy, WriteCapability,
 };
@@ -644,7 +644,9 @@ pub struct ClientBuilder {
     timeouts: Timeouts,
     cache_budgets: CacheBudgets,
     gateway_pack_cache_dir: Option<PathBuf>,
+    gateway_known_pack_ids: Vec<PackId>,
     write_capability: Option<WriteCapability>,
+    extra_writable_domains: Vec<Domain>,
     read_consistency: ReadConsistency,
     default_selector: Option<Selector>,
     max_retries: usize,
@@ -659,6 +661,8 @@ impl fmt::Debug for ClientBuilder {
             .field("timeouts", &self.timeouts)
             .field("cache_budgets", &self.cache_budgets)
             .field("gateway_pack_cache_dir", &self.gateway_pack_cache_dir)
+            .field("gateway_known_pack_ids", &self.gateway_known_pack_ids)
+            .field("extra_writable_domains", &self.extra_writable_domains)
             .field("read_consistency", &self.read_consistency)
             .field("max_retries", &self.max_retries)
             .field("max_wal_publish_retries", &self.max_wal_publish_retries)
@@ -675,7 +679,9 @@ impl ClientBuilder {
             timeouts: Timeouts::default(),
             cache_budgets: CacheBudgets::default(),
             gateway_pack_cache_dir: None,
+            gateway_known_pack_ids: Vec::new(),
             write_capability: None,
+            extra_writable_domains: Vec::new(),
             read_consistency: ReadConsistency::EventualDirect,
             default_selector: None,
             max_retries: 2,
@@ -857,6 +863,10 @@ impl ClientBuilder {
             if let Some(cache_dir) = resolve_env_pack_cache_dir() {
                 builder = builder.gateway_pack_cache_dir(cache_dir);
             }
+            let extra_ids = resolve_env_gateway_pack_ids();
+            if !extra_ids.is_empty() {
+                builder = builder.gateway_known_pack_ids(extra_ids);
+            }
             Ok(builder)
         }
         #[cfg(not(feature = "gateway"))]
@@ -890,11 +900,20 @@ impl ClientBuilder {
         self
     }
 
-    /// Configures an optional local directory for caching verified gateway pack
-    /// indexes across requests.
+    /// Configures an optional local directory for caching verified gateway packs
+    /// and pack indexes across requests.
     #[must_use]
     pub fn gateway_pack_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.gateway_pack_cache_dir = Some(dir.into());
+        self
+    }
+
+    /// Configures additional known gateway [`PackId`]s consulted before falling
+    /// back to `GET /v1/<domain>/packs` discovery (for example, from
+    /// `TERRANE_GATEWAY_PACK_IDS`).
+    #[must_use]
+    pub fn gateway_known_pack_ids(mut self, ids: impl IntoIterator<Item = PackId>) -> Self {
+        self.gateway_known_pack_ids = ids.into_iter().collect();
         self
     }
 
@@ -903,6 +922,15 @@ impl ClientBuilder {
     #[must_use]
     pub fn write_capability(mut self, capability: WriteCapability) -> Self {
         self.write_capability = Some(capability);
+        self
+    }
+
+    /// Grants strictly `OpenMode::CreateOnly` WAL and provenance routes for
+    /// additional target disclosure domains on direct object-store connections
+    /// (in addition to domains listed in the capability token's root grants).
+    #[must_use]
+    pub fn writable_domains(mut self, domains: impl IntoIterator<Item = Domain>) -> Self {
+        self.extra_writable_domains = domains.into_iter().collect();
         self
     }
 
@@ -957,9 +985,18 @@ impl ClientBuilder {
         let timeouts = self.timeouts;
         let allowed_homes = self.allowed_homes;
         let pack_cache_dir = self.gateway_pack_cache_dir;
+        let gateway_known_pack_ids = self.gateway_known_pack_ids;
         let default_selector = self.default_selector;
         let read_consistency = self.read_consistency;
         let max_retries = self.max_retries;
+        let _ = (
+            &timeouts,
+            &allowed_homes,
+            &pack_cache_dir,
+            &gateway_known_pack_ids,
+            read_consistency,
+            max_retries,
+        );
 
         match self.spec {
             #[cfg(feature = "gateway")]
@@ -980,6 +1017,7 @@ impl ClientBuilder {
                     budgets.pack_indexes,
                     budgets.decoded_objects,
                     pack_cache_dir,
+                    gateway_known_pack_ids,
                 ));
                 Ok(TerraneClient::new_read_only(Arc::new(read)))
             }
@@ -1011,6 +1049,7 @@ impl ClientBuilder {
                     budgets.pack_indexes,
                     budgets.decoded_objects,
                     pack_cache_dir,
+                    gateway_known_pack_ids,
                 ));
                 let hybrid = Arc::new(HybridReadTransport::new(direct, gw, read_consistency));
                 Ok(TerraneClient::new_read_only(hybrid))
@@ -1039,12 +1078,22 @@ impl ClientBuilder {
         let timeouts = self.timeouts;
         let allowed_homes = self.allowed_homes;
         let pack_cache_dir = self.gateway_pack_cache_dir;
+        let gateway_known_pack_ids = self.gateway_known_pack_ids;
         let write_capability = self.write_capability;
+        let extra_writable_domains = self.extra_writable_domains;
         let default_selector = self.default_selector;
         let read_consistency = self.read_consistency;
         let max_retries = self.max_retries;
         let max_wal_publish_retries = self.max_wal_publish_retries;
         let pack_seal_bytes = self.pack_seal_bytes;
+        let _ = (
+            &timeouts,
+            &allowed_homes,
+            &pack_cache_dir,
+            &gateway_known_pack_ids,
+            read_consistency,
+            max_retries,
+        );
 
         match self.spec {
             #[cfg(feature = "gateway")]
@@ -1064,7 +1113,8 @@ impl ClientBuilder {
                     default_selector,
                     budgets.pack_indexes,
                     budgets.decoded_objects,
-                    pack_cache_dir,
+                    pack_cache_dir.clone(),
+                    gateway_known_pack_ids,
                 ));
                 let write = Arc::new(GatewayWriteTransport::new(
                     http,
@@ -1079,6 +1129,7 @@ impl ClientBuilder {
                     max_retries,
                     pack_seal_bytes,
                     max_wal_publish_retries,
+                    pack_cache_dir,
                 ));
                 Ok(TerraneClient::new_read_write(
                     Arc::new(read),
@@ -1094,9 +1145,13 @@ impl ClientBuilder {
                 })?;
 
                 let (raw_backend, clock, nonces) = store.open_backend(false).await?;
-                let scoped =
-                    build_create_only_scoped_store(raw_backend, &write_cap, nonces.as_ref())
-                        .await?;
+                let scoped = build_create_only_scoped_store(
+                    raw_backend,
+                    &write_cap,
+                    &extra_writable_domains,
+                    nonces.as_ref(),
+                )
+                .await?;
 
                 let cfg = build_catalog_config(&trust, &budgets);
                 let catalog = Arc::new(CatalogClient::new(Arc::clone(&scoped), cfg));
@@ -1146,7 +1201,8 @@ impl ClientBuilder {
                     default_selector,
                     budgets.pack_indexes,
                     budgets.decoded_objects,
-                    pack_cache_dir,
+                    pack_cache_dir.clone(),
+                    gateway_known_pack_ids,
                 ));
                 let read = Arc::new(HybridReadTransport::new(direct, gw_read, read_consistency));
                 let write = Arc::new(GatewayWriteTransport::new(
@@ -1162,6 +1218,7 @@ impl ClientBuilder {
                     max_retries,
                     pack_seal_bytes,
                     max_wal_publish_retries,
+                    pack_cache_dir,
                 ));
                 Ok(TerraneClient::new_read_write(read, Arc::new(write)))
             }
@@ -1245,6 +1302,9 @@ fn parse_endpoint_with_policy(raw: &str, allow_insecure_http: bool) -> Result<En
 
 #[cfg(feature = "gateway")]
 fn resolve_env_pack_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = non_empty_env("TERRANE_PACK_CACHE_DIR") {
+        return Some(PathBuf::from(dir));
+    }
     if let Some(dir) = non_empty_env("TERRANE_PACK_CACHE") {
         return Some(PathBuf::from(dir));
     }
@@ -1260,6 +1320,28 @@ fn resolve_env_pack_cache_dir() -> Option<PathBuf> {
         );
     }
     None
+}
+
+#[cfg(feature = "gateway")]
+fn resolve_env_gateway_pack_ids() -> Vec<PackId> {
+    let Some(raw) = non_empty_env("TERRANE_GATEWAY_PACK_IDS") else {
+        return Vec::new();
+    };
+    raw.split(',')
+        .filter_map(|part| {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(id) = PackId::parse(trimmed) {
+                return Some(id);
+            }
+            if trimmed.len() == 64 {
+                return PackId::parse(&format!("blake3:{trimmed}")).ok();
+            }
+            None
+        })
+        .collect()
 }
 
 pub(crate) fn default_selector_for_trust(
@@ -1299,9 +1381,15 @@ async fn open_direct_read_only(
 pub(crate) async fn build_create_only_scoped_store(
     raw_backend: Arc<dyn ObjectStore>,
     write_cap: &WriteCapability,
+    extra_domains: &[Domain],
     nonces: &dyn NonceSource,
 ) -> Result<Arc<dyn ObjectStore>> {
-    let domains = write_cap.credentials().granted_domains();
+    let mut domains = write_cap.credentials().granted_domains();
+    for dom in extra_domains {
+        if !domains.contains(dom) {
+            domains.push(dom.clone());
+        }
+    }
     let writers = write_cap.writer_ids();
     if writers.is_empty() {
         return Err(

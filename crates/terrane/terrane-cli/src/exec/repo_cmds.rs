@@ -8,57 +8,44 @@ use std::fs;
 use std::path::Path;
 
 use bytes::Bytes;
-use ed25519_dalek::SigningKey;
 use serde_json::json;
-use terrane_catalog::provenance::{DigestTarget, Endorsement};
-use terrane_catalog::recall::{RecallEntry, RecallTarget};
-use terrane_checkout::{ingest_root, scan_directory_streaming};
-use terrane_core::algebra::{MergePolicy, merge as merge_trees};
-use terrane_core::base::Kind;
-use terrane_core::chunker::ChunkerProfile;
-use terrane_core::history::MergeBaseResult;
-use terrane_core::ident::{format_digest, hex_encode};
-use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace};
-use terrane_core::tree::Node;
-use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme};
-use terrane_format::domain::Domain;
+use terrane_authz::encode_token;
+use terrane_core::ident::hex_encode;
 use terrane_format::keys::{CatalogKey, StoreKey};
 use terrane_format::records::{
     RawRestoreRequest, RestoreTargets, StoreRecord, restore_raw_plan_from,
 };
-use terrane_pack::{PackBody, PackCodec};
+use terrane_sdk::{
+    AdminCapability, CheckoutOptions, CommitId, CommitMetadata, Domain, EndorsementTarget,
+    MergePolicy, Namespace, ObjectDigest, RecallRequest, RecallTarget, RefName, Rev,
+    SignedEndorsement, WalEntrySpec,
+};
 use terrane_store::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
 use terrane_store::model::{CreateOutcome, OpenMode, SwapOutcome};
 use terrane_store::probe::probe_store;
 
-use super::keys::read_key_seed;
+use super::admin::open_direct_admin_store;
+use super::client::{
+    CliAuth, ExecOptions, convert_merge_policy, convert_rev, convert_view, map_sdk_error,
+    open_read_only_client, open_read_write_client,
+};
+use super::keys::read_signing_key;
 use super::mount::{
     read_writable_mount_state, resolve_mountpoint_for_lookup, scan_writable_overlay_tree,
     writable_mount_state_dir, write_writable_mount_state,
 };
-use super::pack_cache::GatewayPackCache;
-use super::store::{
-    AuthCreds, StoreHandle, build_signed_commit, check_closure_recalls, resolve_rev_commit,
-    resolve_rev_commit_with_loader,
-};
 use super::{
-    CliError, render_path_bytes, require_store_raw, selected_domain, selected_ref,
-    selected_selector,
+    CliError, parse_cli_domain, require_store_raw, selected_domain, selected_ref, selected_selector,
 };
 use crate::parser::{
-    Failure, Invocation, Rev, parse_claim, parse_commit, parse_digest, parse_domain, parse_number,
-    parse_policy, parse_ref, parse_rev, parse_store_url, parse_view,
+    Failure, Invocation, parse_claim, parse_commit, parse_digest, parse_number, parse_policy,
+    parse_rev, parse_store_url, parse_view,
 };
 use crate::token_bundle::read_token_bundle;
 
-pub(super) async fn cmd_init(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_init(inv: &Invocation) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
-    let creds = AuthCreds::from_invocation(inv)?;
-    let handle = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let store = handle.require_direct("init")?;
+    let store = open_direct_admin_store(raw_url, "init").await?;
 
     let probe_nonce = OsNonceSource
         .next_nonce()
@@ -115,33 +102,35 @@ pub(super) async fn cmd_init(
 
 pub(super) async fn cmd_status(
     inv: &Invocation,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
     let ref_name = selected_ref(inv)?;
     let selector = selected_selector(inv)?;
-    let domain_text = domain
-        .render()
-        .map_err(|err| CliError::new(Failure::Usage, err.to_string()))?;
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
+    let domain_text = domain.to_string();
 
-    let heads = store
-        .resolve_ref_heads(&domain, &ref_name, selector.as_ref())
-        .await?;
-    let manifest_opt = store
-        .get_catalog_manifest(&domain, selector.as_ref())
-        .await?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let client = open_read_only_client(raw_url, &auth, selector.clone(), options).await?;
+    let dom = client.domain(domain);
+
+    let heads = dom
+        .resolve_ref_heads(&ref_name, selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?;
+    let manifest_opt = dom
+        .manifest_summary(selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?;
 
     if inv.has_flag("json") {
-        let heads_json: Vec<String> = heads.iter().map(format_digest).collect();
-        let target = heads.first().map(format_digest);
+        let heads_json: Vec<String> = heads.iter().map(ToString::to_string).collect();
+        let target = heads.first().map(ToString::to_string);
         let manifest_json = manifest_opt.as_ref().map(|m| {
             json!({
                 "epoch": m.epoch,
                 "seq": m.seq,
-                "hotcacheDigest": format_digest(&m.hotcache_digest),
+                "hotcacheDigest": m.hotcache_digest.to_string(),
                 "snapshotSeq": m.snapshot_seq,
                 "timestampNow": m.timestamp_now,
             })
@@ -149,7 +138,7 @@ pub(super) async fn cmd_status(
         Ok(json!({
             "store": raw_url,
             "domain": domain_text,
-            "ref": ref_name.render(),
+            "ref": ref_name.as_str(),
             "target": target,
             "heads": heads_json,
             "manifest": manifest_json,
@@ -158,12 +147,12 @@ pub(super) async fn cmd_status(
     } else {
         let mut out = format!(
             "store: {raw_url}\ndomain: {domain_text}\nref: {}\n",
-            ref_name.render()
+            ref_name.as_str()
         );
         if heads.is_empty() {
             out.push_str("heads: absent\n");
         } else {
-            let rendered: Vec<String> = heads.iter().map(format_digest).collect();
+            let rendered: Vec<String> = heads.iter().map(ToString::to_string).collect();
             out.push_str(&format!("heads: {}\n", rendered.join(", ")));
         }
         if let Some(m) = manifest_opt {
@@ -180,7 +169,7 @@ pub(super) async fn cmd_status(
 
 pub(super) async fn cmd_commit(
     inv: &Invocation,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
 ) -> Result<String, CliError> {
     let dir_arg = inv
         .args
@@ -220,204 +209,124 @@ pub(super) async fn cmd_commit(
     let domain = match inv.flag_value("domain") {
         Some(_) => selected_domain(inv)?,
         None => match &overlay_state {
-            Some(st) => parse_domain(&st.domain).ok_or_else(|| {
+            Some(st) => parse_cli_domain(&st.domain).map_err(|_| {
                 CliError::new(
                     Failure::Corrupt,
                     format!("invalid domain in mount state: {}", st.domain),
                 )
             })?,
-            None => Domain::Public,
+            None => Domain::public(),
         },
     };
     let ref_name = match inv.flag_value("ref") {
         Some(_) => selected_ref(inv)?,
         None => match overlay_state.as_ref().and_then(|st| st.ref_name.as_deref()) {
-            Some(r) => parse_ref(r).ok_or_else(|| {
+            Some(r) => RefName::parse(r).map_err(|_| {
                 CliError::new(Failure::Corrupt, format!("invalid ref in mount state: {r}"))
             })?,
             None => selected_ref(inv)?,
         },
     };
-    if ref_name.space() == RefSpace::Tags {
+    if ref_name.is_tag() {
         return Err(CliError::new(
             Failure::Refused,
-            format!("cannot commit directly to tag {}", ref_name.render()),
+            format!("cannot commit directly to tag {ref_name}"),
         ));
     }
 
     let selector = selected_selector(inv)?;
     let message = inv.flag_value("message").unwrap_or("commit").to_owned();
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(&raw_url, &creds, pack_cache).await?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let (client, _) = open_read_write_client(
+        &raw_url,
+        &auth,
+        &domain,
+        std::slice::from_ref(&domain),
+        selector.clone(),
+        options,
+    )
+    .await?;
+    let dom = client.domain(domain);
 
-    let mut upload_session = store.begin_pack_upload(&domain, &creds);
-    let (tree, overlay_parent, existing_heads) = if let Some(state) = &overlay_state {
-        let base_commit = parse_commit(&state.base_commit).ok_or_else(|| {
+    let (commit_id, wal_seq) = if let Some(mut state) = overlay_state {
+        let base_raw = parse_commit(&state.base_commit).ok_or_else(|| {
             CliError::new(
                 Failure::Corrupt,
                 format!("invalid baseCommit in mount state: {}", state.base_commit),
             )
         })?;
-        let mut loader = store.open_loader(&domain).await?;
-        let base_commit_obj = loader.load_commit(&base_commit).await?;
-        let base_tree = loader.load_tree(&base_commit_obj.tree).await?;
-        let mut overlay_bodies = Vec::new();
-        let merged_tree =
-            scan_writable_overlay_tree(&state.upper, &base_tree, &mut overlay_bodies)?;
-        let raw_batch: Vec<(Kind, terrane_core::base::Digest, Vec<u8>)> = overlay_bodies
-            .into_iter()
-            .map(|b| (b.kind, b.id, b.stored))
-            .collect();
-        upload_session.push_batch(raw_batch).await?;
-        let heads = store
-            .resolve_ref_heads_with_loader(&domain, &ref_name, &mut loader, selector.as_ref())
-            .await?;
-        (merged_tree, Some(base_commit), heads)
-    } else {
-        // Stream directory scanning on a blocking thread in small batches so
-        // `Has` deduplication, Zstd compression, and `SEAL_AT` (32 MiB) pack
-        // uploads run concurrently with bounded O(SEAL_AT) peak RAM.
-        type ObjBatch = Vec<(Kind, terrane_core::base::Digest, Vec<u8>)>;
-        const BATCH_MAX_ITEMS: usize = 64;
-        const BATCH_MAX_BYTES: usize = 2 * 1024 * 1024;
-
-        let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<ObjBatch>(4);
-        let dir_owned = dir_path.to_path_buf();
-        let scan_join = tokio::task::spawn_blocking(move || {
-            let mut pending: ObjBatch = Vec::new();
-            let mut pending_bytes: usize = 0;
-            let found =
-                scan_directory_streaming(&dir_owned, ChunkerProfile::production_ref(), |obj| {
-                    pending_bytes = pending_bytes.saturating_add(obj.body.len());
-                    pending.push((obj.kind, obj.id, obj.body));
-                    if pending.len() >= BATCH_MAX_ITEMS || pending_bytes >= BATCH_MAX_BYTES {
-                        let send_batch = std::mem::take(&mut pending);
-                        pending_bytes = 0;
-                        batch_tx.blocking_send(send_batch).map_err(|_| {
-                            terrane_checkout::CheckoutError::Content(
-                                "object upload channel closed during ingest".to_owned(),
-                            )
-                        })?;
-                    }
-                    Ok(())
-                })?;
-            if !pending.is_empty() {
-                batch_tx.blocking_send(pending).map_err(|_| {
-                    terrane_checkout::CheckoutError::Content(
-                        "object upload channel closed during ingest".to_owned(),
-                    )
-                })?;
-            }
-            Ok::<_, terrane_checkout::CheckoutError>(found)
-        });
-
-        let mut upload_err: Option<CliError> = None;
-        while let Some(batch) = batch_rx.recv().await {
-            if upload_err.is_none()
-                && let Err(err) = upload_session.push_batch(batch).await
-            {
-                upload_err = Some(err);
-            }
-        }
-        let found = scan_join
+        let base_commit = CommitId::from_bytes(*base_raw.as_bytes());
+        let base_tree = dom
+            .load_commit_tree(base_commit)
             .await
-            .map_err(|err| {
-                CliError::new(
-                    Failure::Unavailable,
-                    format!("ingest scan task failed: {err}"),
-                )
-            })?
-            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
-        if let Some(err) = upload_err {
-            return Err(err);
-        }
+            .map_err(map_sdk_error)?;
 
-        let tree = ingest_root(&found).map_err(|bad_path| {
-            CliError::new(
-                Failure::Refused,
-                format!(
-                    "cannot ingest directory entry `{}`",
-                    render_path_bytes(&bad_path)
-                ),
-            )
-        })?;
-        let heads = store
-            .resolve_ref_heads(&domain, &ref_name, selector.as_ref())
-            .await?;
+        let session = dom.begin_write().map_err(map_sdk_error)?;
+        let (merged_tree, mut session) =
+            scan_writable_overlay_tree(&state.upper, &base_tree, session).await?;
 
-        (tree, None, heads)
-    };
-
-    let parents = match (overlay_parent, existing_heads.as_slice()) {
-        (Some(base_cid), []) => vec![base_cid],
-        (Some(base_cid), heads) => {
-            if heads != [base_cid] {
+        let existing_heads = dom
+            .resolve_ref_heads(&ref_name, selector.as_ref())
+            .await
+            .map_err(map_sdk_error)?;
+        let parents = match existing_heads.as_slice() {
+            [] => vec![base_commit],
+            heads if heads == [base_commit] => vec![base_commit],
+            _ => {
                 return Err(CliError::new(
                     Failure::Refused,
                     format!(
-                        "ref {} diverged from writable mount base commit {}; rebase or remount before committing",
-                        ref_name.render(),
-                        format_digest(&base_cid),
+                        "ref {ref_name} diverged from writable mount base commit {base_commit}; rebase or remount before committing"
                     ),
                 ));
             }
-            vec![base_cid]
-        }
-        (None, heads) => heads.to_vec(),
+        };
+
+        let tree_id = session
+            .stage_tree(&merged_tree)
+            .await
+            .map_err(map_sdk_error)?;
+        let meta = CommitMetadata::new("terrane-cli", &message).with_parents(parents.clone());
+        let commit_id = session
+            .stage_signed_commit(tree_id, &meta)
+            .await
+            .map_err(map_sdk_error)?;
+        let delta = session.finish().await.map_err(map_sdk_error)?;
+        let entry =
+            WalEntrySpec::ref_advance(&ref_name, commit_id, &parents).map_err(map_sdk_error)?;
+        let wal = dom
+            .publish_wal(&delta, &[entry])
+            .await
+            .map_err(map_sdk_error)?;
+
+        state.base_commit = commit_id.to_string();
+        write_writable_mount_state(&state_path, &state)?;
+        (commit_id, wal.seq)
+    } else {
+        let receipt = dom
+            .commit_directory(&ref_name, dir_path, "terrane-cli", &message)
+            .await
+            .map_err(map_sdk_error)?;
+        (receipt.commit_id, receipt.wal_seq)
     };
-
-    let now = SystemClock.realtime_secs();
-    let (commit_id, meta_bodies) = build_signed_commit(
-        &tree,
-        parents.clone(),
-        "terrane-cli",
-        &message,
-        &creds,
-        now,
-        Vec::new(),
-    )?;
-    let meta_batch: Vec<(Kind, terrane_core::base::Digest, Vec<u8>)> = meta_bodies
-        .into_iter()
-        .map(|b| (b.kind, b.id, b.stored))
-        .collect();
-    upload_session.push_batch(meta_batch).await?;
-    let (delta_packs, _uploaded) = upload_session.finish().await?;
-
-    let wal_seq = store
-        .append_ref_wal_with_packs(
-            &domain,
-            &creds,
-            &ref_name,
-            RefOp::Advance { commit_id, parents },
-            now,
-            &delta_packs,
-        )
-        .await?;
-
-    if let Some(mut st) = overlay_state {
-        st.base_commit = format_digest(&commit_id);
-        write_writable_mount_state(&state_path, &st)?;
-    }
 
     if inv.has_flag("json") {
         Ok(json!({
-            "ref": ref_name.render(),
-            "commit": format_digest(&commit_id),
+            "ref": ref_name.as_str(),
+            "commit": commit_id.to_string(),
             "seq": wal_seq,
         })
         .to_string())
     } else {
         Ok(format!(
-            "committed {} on {} (wal_seq={wal_seq})",
-            format_digest(&commit_id),
-            ref_name.render()
+            "committed {commit_id} on {ref_name} (wal_seq={wal_seq})"
         ))
     }
 }
 
 pub(super) async fn cmd_checkout(
     inv: &Invocation,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
@@ -430,39 +339,39 @@ pub(super) async fn cmd_checkout(
         .args
         .get(1)
         .ok_or_else(|| CliError::new(Failure::Usage, "missing target directory argument"))?;
-    let view = parse_view(view_raw)
-        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid view: {view_raw}")))?;
+    let view = convert_view(
+        &parse_view(view_raw)
+            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid view: {view_raw}")))?,
+    )?;
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let mut loader = store.open_loader(&domain).await?;
-    let (cid, tree) = loader
-        .resolve_view_tree(&store, &domain, &view, selector.as_ref())
-        .await?;
-    let ops = loader
-        .checkout_tree_streaming(Path::new(dir_raw), &tree)
-        .await?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let client = open_read_only_client(raw_url, &auth, selector.clone(), options).await?;
+    let dom = client.domain(domain);
+    let (cid, tree) = dom
+        .resolve_view(&view, selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?;
+    let receipt = dom
+        .checkout_tree(&tree, Path::new(dir_raw), CheckoutOptions::default())
+        .await
+        .map_err(map_sdk_error)?;
 
     if inv.has_flag("json") {
         Ok(json!({
-            "commit": format_digest(&cid),
+            "commit": cid.to_string(),
             "dir": dir_raw,
-            "operations": ops.len(),
+            "operations": receipt.operations,
         })
         .to_string())
     } else {
         Ok(format!(
-            "checked out {} to {dir_raw} ({} operations)",
-            format_digest(&cid),
-            ops.len()
+            "checked out {cid} to {dir_raw} ({} operations)",
+            receipt.operations
         ))
     }
 }
 
-pub(super) async fn cmd_fork(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_fork(inv: &Invocation, options: &ExecOptions) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
     let selector = selected_selector(inv)?;
@@ -470,68 +379,57 @@ pub(super) async fn cmd_fork(
         .args
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing new ref argument"))?;
-    let new_ref = parse_ref(new_raw)
-        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid ref: {new_raw}")))?;
-    if new_ref.space() != RefSpace::Heads {
+    let new_ref = RefName::parse(new_raw)
+        .map_err(|_| CliError::new(Failure::Usage, format!("invalid ref: {new_raw}")))?;
+    if !new_ref.is_head() {
         return Err(CliError::new(
             Failure::Refused,
-            format!("fork target {} must be in heads/", new_ref.render()),
+            format!("fork target {new_ref} must be in heads/"),
         ));
     }
     let from_ref = match inv.flag_value("from") {
-        Some(raw) => parse_ref(raw)
-            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --from ref: {raw}")))?,
+        Some(raw) => RefName::parse(raw)
+            .map_err(|_| CliError::new(Failure::Usage, format!("invalid --from ref: {raw}")))?,
         None => selected_ref(inv)?,
     };
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    if store
-        .resolve_ref(&domain, &new_ref, selector.as_ref())
-        .await?
+    let auth = CliAuth::from_invocation(inv)?;
+    let (client, _) = open_read_write_client(
+        raw_url,
+        &auth,
+        &domain,
+        std::slice::from_ref(&domain),
+        selector.clone(),
+        options,
+    )
+    .await?;
+    let dom = client.domain(domain);
+    if dom
+        .resolve_ref(&new_ref, selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?
         .is_some()
     {
         return Err(CliError::new(
             Failure::Refused,
-            format!("ref {} already exists", new_ref.render()),
+            format!("ref {new_ref} already exists"),
         ));
     }
-    let cid = resolve_rev_commit(
-        &store,
-        &domain,
-        &Rev::Ref(from_ref.clone()),
-        selector.as_ref(),
-    )
-    .await?;
-    let now = SystemClock.realtime_secs();
-    let wal_seq = store
-        .append_ref_wal(
-            &domain,
-            &creds,
-            &new_ref,
-            RefOp::Advance {
-                commit_id: cid,
-                parents: Vec::new(),
-            },
-            now,
-        )
-        .await?;
+    let (cid, wal) = dom
+        .fork_ref_receipt(&new_ref, &Rev::Ref(from_ref.clone()), selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?;
 
     if inv.has_flag("json") {
         Ok(json!({
-            "fork": new_ref.render(),
-            "from": from_ref.render(),
-            "commit": format_digest(&cid),
-            "seq": wal_seq,
+            "fork": new_ref.as_str(),
+            "from": from_ref.as_str(),
+            "commit": cid.to_string(),
+            "seq": wal.seq,
         })
         .to_string())
     } else {
-        Ok(format!(
-            "forked {} from {} at {}",
-            new_ref.render(),
-            from_ref.render(),
-            format_digest(&cid)
-        ))
+        Ok(format!("forked {new_ref} from {from_ref} at {cid}"))
     }
 }
 
@@ -540,144 +438,87 @@ async fn perform_three_way_merge(
     target_ref: &RefName,
     other_rev: &Rev,
     default_msg: &str,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
     let selector = selected_selector(inv)?;
     let policy = match inv.flag_value("policy") {
-        Some(p) => parse_policy(p)
-            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --policy: {p}")))?,
+        Some(p) => convert_merge_policy(
+            parse_policy(p)
+                .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --policy: {p}")))?,
+        ),
         None => MergePolicy::Fail,
     };
     let message = inv.flag_value("message").unwrap_or(default_msg).to_owned();
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let mut loader = store.open_loader(&domain).await?;
 
-    let ours_heads = store
-        .resolve_ref_heads_with_loader(&domain, target_ref, &mut loader, selector.as_ref())
-        .await?;
-    let Some(&ours_cid) = ours_heads.first() else {
-        return Err(CliError::new(
-            Failure::NotFound,
-            format!("target ref {} not found", target_ref.render()),
-        ));
-    };
-    let theirs_cid =
-        resolve_rev_commit_with_loader(&store, &domain, other_rev, &mut loader, selector.as_ref())
-            .await?;
-
-    let ours_commit = loader.load_commit(&ours_cid).await?;
-    let theirs_commit = loader.load_commit(&theirs_cid).await?;
-    let ours_tree = loader.load_tree(&ours_commit.tree).await?;
-    let theirs_tree = loader.load_tree(&theirs_commit.tree).await?;
-
-    let history = loader
-        .build_commit_history_digests_from(&[ours_cid, theirs_cid])
-        .await?;
-    let base_tree = match history.merge_base(&ours_cid, &theirs_cid) {
-        MergeBaseResult::Unique(base_cid) => {
-            let base_commit = loader.load_commit(&base_cid).await?;
-            loader.load_tree(&base_commit.tree).await?
-        }
-        MergeBaseResult::None => Node::empty_dir(),
-        MergeBaseResult::Ambiguous(bases) => {
-            return Err(CliError::new(
-                Failure::Conflict,
-                format!("ambiguous merge base ({} candidates)", bases.len()),
-            ));
-        }
-    };
-
-    let merged_tree =
-        merge_trees(policy, &base_tree, &ours_tree, &theirs_tree).map_err(|paths| {
-            let rendered: Vec<String> = paths.iter().map(|p| render_path_bytes(p)).collect();
-            CliError::new(
-                Failure::Conflict,
-                format!("merge conflicts at: {}", rendered.join(", ")),
-            )
-        })?;
-
-    let now = SystemClock.realtime_secs();
-    let mut parents = ours_heads;
-    if !parents.contains(&theirs_cid) {
-        parents.push(theirs_cid);
-    }
-    let (commit_id, bodies) = build_signed_commit(
-        &merged_tree,
-        parents.clone(),
-        "terrane-cli",
-        &message,
-        &creds,
-        now,
-        Vec::new(),
-    )?;
-    let (delta_packs, _) = store.write_delta_packs(&domain, &creds, bodies).await?;
-
-    let wal_seq = store
-        .append_ref_wal_with_packs(
-            &domain,
-            &creds,
+    let auth = CliAuth::from_invocation(inv)?;
+    let (client, _) = open_read_write_client(
+        raw_url,
+        &auth,
+        &domain,
+        std::slice::from_ref(&domain),
+        selector.clone(),
+        options,
+    )
+    .await?;
+    let receipt = client
+        .domain(domain)
+        .merge_ref(
             target_ref,
-            RefOp::Advance { commit_id, parents },
-            now,
-            &delta_packs,
+            other_rev,
+            policy,
+            "terrane-cli",
+            &message,
+            selector.as_ref(),
         )
-        .await?;
+        .await
+        .map_err(map_sdk_error)?;
 
     if inv.has_flag("json") {
         Ok(json!({
-            "ref": target_ref.render(),
-            "commit": format_digest(&commit_id),
-            "seq": wal_seq,
+            "ref": target_ref.as_str(),
+            "commit": receipt.commit_id.to_string(),
+            "seq": receipt.wal_seq,
         })
         .to_string())
     } else {
         Ok(format!(
-            "merged {} into {} (wal_seq={wal_seq})",
-            format_digest(&commit_id),
-            target_ref.render()
+            "merged {} into {target_ref} (wal_seq={})",
+            receipt.commit_id, receipt.wal_seq
         ))
     }
 }
 
-pub(super) async fn cmd_merge(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_merge(inv: &Invocation, options: &ExecOptions) -> Result<String, CliError> {
     let target_ref = selected_ref(inv)?;
     let rev_raw = inv
         .args
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing rev argument"))?;
-    let rev = parse_rev(rev_raw)
-        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid rev: {rev_raw}")))?;
-    perform_three_way_merge(inv, &target_ref, &rev, "merge", pack_cache).await
+    let rev = convert_rev(
+        &parse_rev(rev_raw)
+            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid rev: {rev_raw}")))?,
+    )?;
+    perform_three_way_merge(inv, &target_ref, &rev, "merge", options).await
 }
 
-pub(super) async fn cmd_fold(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_fold(inv: &Invocation, options: &ExecOptions) -> Result<String, CliError> {
     let fork_raw = inv
         .args
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing fork ref argument"))?;
-    let fork_ref = parse_ref(fork_raw)
-        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid fork ref: {fork_raw}")))?;
+    let fork_ref = RefName::parse(fork_raw)
+        .map_err(|_| CliError::new(Failure::Usage, format!("invalid fork ref: {fork_raw}")))?;
     let target_ref = match inv.flag_value("into") {
-        Some(raw) => parse_ref(raw)
-            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --into ref: {raw}")))?,
+        Some(raw) => RefName::parse(raw)
+            .map_err(|_| CliError::new(Failure::Usage, format!("invalid --into ref: {raw}")))?,
         None => selected_ref(inv)?,
     };
-    perform_three_way_merge(inv, &target_ref, &Rev::Ref(fork_ref), "fold", pack_cache).await
+    perform_three_way_merge(inv, &target_ref, &Rev::Ref(fork_ref), "fold", options).await
 }
 
-pub(super) async fn cmd_tag(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_tag(inv: &Invocation, options: &ExecOptions) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
     let selector = selected_selector(inv)?;
@@ -688,57 +529,55 @@ pub(super) async fn cmd_tag(
     let tag_ref = RefName::parse(&format!("tags/{name_raw}"))
         .map_err(|err| CliError::new(Failure::Usage, format!("invalid tag name: {err}")))?;
     let target_rev = match inv.args.get(1) {
-        Some(raw) => parse_rev(raw)
-            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid rev: {raw}")))?,
+        Some(raw) => convert_rev(
+            &parse_rev(raw)
+                .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid rev: {raw}")))?,
+        )?,
         None => Rev::Ref(selected_ref(inv)?),
     };
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    if store
-        .resolve_ref(&domain, &tag_ref, selector.as_ref())
-        .await?
+    let auth = CliAuth::from_invocation(inv)?;
+    let (client, _) = open_read_write_client(
+        raw_url,
+        &auth,
+        &domain,
+        std::slice::from_ref(&domain),
+        selector.clone(),
+        options,
+    )
+    .await?;
+    let dom = client.domain(domain);
+    if dom
+        .resolve_ref(&tag_ref, selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?
         .is_some()
     {
         return Err(CliError::new(
             Failure::Refused,
-            format!("tag {} already exists", tag_ref.render()),
+            format!("tag {tag_ref} already exists"),
         ));
     }
-    let cid = resolve_rev_commit(&store, &domain, &target_rev, selector.as_ref()).await?;
-    let now = SystemClock.realtime_secs();
-    let wal_seq = store
-        .append_ref_wal(
-            &domain,
-            &creds,
-            &tag_ref,
-            RefOp::Advance {
-                commit_id: cid,
-                parents: Vec::new(),
-            },
-            now,
-        )
-        .await?;
+    let (cid, wal) = dom
+        .tag_ref_receipt(&tag_ref, &target_rev, selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?;
 
     if inv.has_flag("json") {
         Ok(json!({
-            "tag": tag_ref.render(),
-            "commit": format_digest(&cid),
-            "seq": wal_seq,
+            "tag": tag_ref.as_str(),
+            "commit": cid.to_string(),
+            "seq": wal.seq,
         })
         .to_string())
     } else {
-        Ok(format!(
-            "tagged {} -> {}",
-            tag_ref.render(),
-            format_digest(&cid)
-        ))
+        Ok(format!("tagged {tag_ref} -> {cid}"))
     }
 }
 
 pub(super) async fn cmd_delete(
     inv: &Invocation,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
@@ -747,52 +586,45 @@ pub(super) async fn cmd_delete(
         .args
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing ref name argument"))?;
-    let ref_name = parse_ref(name_raw)
-        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid ref: {name_raw}")))?;
-    if ref_name.space() == RefSpace::Tags {
+    let ref_name = RefName::parse(name_raw)
+        .map_err(|_| CliError::new(Failure::Usage, format!("invalid ref: {name_raw}")))?;
+    if ref_name.is_tag() {
         return Err(CliError::new(
             Failure::Refused,
-            format!("cannot delete fixed tag {}", ref_name.render()),
+            format!("cannot delete fixed tag {ref_name}"),
         ));
     }
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let heads = store
-        .resolve_ref_heads(&domain, &ref_name, selector.as_ref())
-        .await?;
-    if heads.is_empty() {
-        return Err(CliError::new(
-            Failure::NotFound,
-            format!("ref {} not found", ref_name.render()),
-        ));
-    }
-
-    let now = SystemClock.realtime_secs();
-    let wal_seq = store
-        .append_ref_wal(
-            &domain,
-            &creds,
-            &ref_name,
-            RefOp::Delete { supersedes: heads },
-            now,
-        )
-        .await?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let (client, _) = open_read_write_client(
+        raw_url,
+        &auth,
+        &domain,
+        std::slice::from_ref(&domain),
+        selector.clone(),
+        options,
+    )
+    .await?;
+    let wal = client
+        .domain(domain)
+        .delete_ref(&ref_name, selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?;
 
     if inv.has_flag("json") {
         Ok(json!({
-            "deleted": ref_name.render(),
-            "seq": wal_seq,
+            "deleted": ref_name.as_str(),
+            "seq": wal.seq,
         })
         .to_string())
     } else {
-        Ok(format!("deleted {} (wal_seq={wal_seq})", ref_name.render()))
+        Ok(format!("deleted {ref_name} (wal_seq={})", wal.seq))
     }
 }
 
 pub(super) async fn cmd_promote(
     inv: &Invocation,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let from_domain = selected_domain(inv)?;
@@ -801,14 +633,14 @@ pub(super) async fn cmd_promote(
         .args
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing rev argument"))?;
-    let rev = parse_rev(rev_raw)
-        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid rev: {rev_raw}")))?;
+    let rev = convert_rev(
+        &parse_rev(rev_raw)
+            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid rev: {rev_raw}")))?,
+    )?;
     let into_raw = inv
         .flag_value("into")
         .ok_or_else(|| CliError::new(Failure::Usage, "missing required flag --into"))?;
-    let into_domain = parse_domain(into_raw).ok_or_else(|| {
-        CliError::new(Failure::Usage, format!("invalid --into domain: {into_raw}"))
-    })?;
+    let into_domain = parse_cli_domain(into_raw)?;
     if from_domain == into_domain {
         return Err(CliError::new(
             Failure::Refused,
@@ -817,142 +649,57 @@ pub(super) async fn cmd_promote(
     }
 
     let target_ref = match inv.flag_value("target") {
-        Some(raw) => parse_ref(raw)
-            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --target ref: {raw}")))?,
+        Some(raw) => RefName::parse(raw)
+            .map_err(|_| CliError::new(Failure::Usage, format!("invalid --target ref: {raw}")))?,
         None => match &rev {
             Rev::Ref(r) => r.clone(),
             Rev::Commit(_) => selected_ref(inv)?,
+            _ => selected_ref(inv)?,
         },
     };
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let mut src_loader = store.open_loader(&from_domain).await?;
-    let commit_id = resolve_rev_commit_with_loader(
-        &store,
-        &from_domain,
-        &rev,
-        &mut src_loader,
-        selector.as_ref(),
+    let auth = CliAuth::from_invocation(inv)?;
+    let (client, _) = open_read_write_client(
+        raw_url,
+        &auth,
+        &into_domain,
+        std::slice::from_ref(&into_domain),
+        selector.clone(),
+        options,
     )
     .await?;
-
-    // Resolve target ref heads before copying objects to enforce tag
-    // immutability and parent commit ancestry on the target domain.
-    let dst_heads = store
-        .resolve_ref_heads(&into_domain, &target_ref, None)
-        .await?;
-    if target_ref.space() == RefSpace::Tags
-        && let Some(&existing) = dst_heads.first()
-        && existing != commit_id
-    {
-        return Err(CliError::new(
-            Failure::Conflict,
-            format!(
-                "tag {} already exists in destination domain pointing to {}",
-                target_ref.render(),
-                format_digest(&existing)
-            ),
-        ));
-    }
-
-    // Walk ONLY the transitive object closure reachable from `commit_id` so
-    // unrelated objects from `from_domain` are NEVER downloaded or disclosed.
-    let closure = src_loader.collect_commit_closure(commit_id).await?;
-
-    // For non-tag refs that already exist in `into_domain`, require every
-    // current destination head to be an ancestor of `commit_id` (fast-forward).
-    if target_ref.space() != RefSpace::Tags {
-        for dst_head in &dst_heads {
-            let is_ancestor = closure
-                .get(dst_head)
-                .is_some_and(|(kind, _)| *kind == Kind::Commit);
-            if !is_ancestor {
-                return Err(CliError::new(
-                    Failure::Conflict,
-                    format!(
-                        "cannot promote {} onto {}: destination head {} is not an ancestor",
-                        format_digest(&commit_id),
-                        target_ref.render(),
-                        format_digest(dst_head)
-                    ),
-                ));
-            }
-        }
-    }
-
-    // Reject promotion if `commit_id`, any object in its closure, or any
-    // commit authoring token (`TokenId`) is recalled in either domain.
-    let from_recalls = store.load_recalls(&from_domain).await?;
-    let into_recalls = store.load_recalls(&into_domain).await?;
-    check_closure_recalls(
-        "promote",
-        &commit_id,
-        &closure,
-        &[&from_recalls, &into_recalls],
-    )?;
-
-    // Deduplicate against `into_domain` via `Has`, Zstd-compress, and upload
-    // ONLY missing closure objects (data packs before metadata packs).
-    let closure_bodies: Vec<PackBody> = closure
-        .into_iter()
-        .map(|(id, (kind, raw))| PackBody {
-            kind,
-            id,
-            codec: PackCodec::Raw,
-            stored: raw,
-        })
-        .collect();
-    let (delta_packs, packs_copied) = store
-        .write_delta_packs(&into_domain, &creds, closure_bodies)
-        .await?;
-
-    let parents = if target_ref.space() == RefSpace::Tags {
-        Vec::new()
-    } else {
-        dst_heads
-    };
-    let now = SystemClock.realtime_secs();
-    let wal_seq = store
-        .append_ref_wal_with_packs(
+    let receipt = client
+        .promote(
+            &from_domain,
+            &rev,
             &into_domain,
-            &creds,
             &target_ref,
-            RefOp::Advance { commit_id, parents },
-            now,
-            &delta_packs,
+            selector.as_ref(),
         )
-        .await?;
-
-    let from_str = from_domain
-        .render()
-        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-    let into_str = into_domain
-        .render()
-        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+        .await
+        .map_err(map_sdk_error)?;
 
     if inv.has_flag("json") {
         Ok(json!({
-            "promoted": format_digest(&commit_id),
-            "from": from_str,
-            "into": into_str,
-            "target": target_ref.render(),
-            "packsCopied": packs_copied,
-            "seq": wal_seq,
+            "promoted": receipt.commit_id.to_string(),
+            "from": from_domain.to_string(),
+            "into": into_domain.to_string(),
+            "target": target_ref.as_str(),
+            "packsCopied": receipt.packs_uploaded,
+            "seq": receipt.wal_seq,
         })
         .to_string())
     } else {
         Ok(format!(
-            "promoted {} from {from_str} into {into_str} ({}, packs_copied={packs_copied})",
-            format_digest(&commit_id),
-            target_ref.render()
+            "promoted {} from {from_domain} into {into_domain} ({target_ref}, packs_copied={})",
+            receipt.commit_id, receipt.packs_uploaded
         ))
     }
 }
 
 pub(super) async fn cmd_endorse(
     inv: &Invocation,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
@@ -961,8 +708,13 @@ pub(super) async fn cmd_endorse(
     let label_raw = inv
         .flag_value("label")
         .ok_or_else(|| CliError::new(Failure::Usage, "missing required flag --label"))?;
-    let (label_key, label_value) = parse_claim(label_raw)
+    let (label_key_bytes, label_val_bytes) = parse_claim(label_raw)
         .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --label: {label_raw}")))?;
+    let label_key = String::from_utf8(label_key_bytes)
+        .map_err(|_| CliError::new(Failure::Usage, "label key must be valid UTF-8"))?;
+    let label_value = String::from_utf8(label_val_bytes)
+        .map_err(|_| CliError::new(Failure::Usage, "label value must be valid UTF-8"))?;
+
     let key_path = inv
         .flag_value("key")
         .ok_or_else(|| CliError::new(Failure::Usage, "missing required flag --key"))?;
@@ -973,123 +725,126 @@ pub(super) async fn cmd_endorse(
         CliError::new(Failure::Usage, format!("invalid --expires: {expires_raw}"))
     })?;
     let closure_digest = match inv.flag_value("closure") {
-        Some(raw) => Some(parse_digest(raw).ok_or_else(|| {
-            CliError::new(Failure::Usage, format!("invalid --closure digest: {raw}"))
-        })?),
+        Some(raw) => {
+            let d = parse_digest(raw).ok_or_else(|| {
+                CliError::new(Failure::Usage, format!("invalid --closure digest: {raw}"))
+            })?;
+            Some(ObjectDigest::from_bytes(*d.as_bytes()))
+        }
         None => None,
     };
 
-    let endorser_seed = read_key_seed(key_path)?;
-    let endorser_sk = SigningKey::from_bytes(&endorser_seed);
-    let endorser_pub = endorser_sk.verifying_key().to_bytes().to_vec();
+    let endorser_key = read_signing_key(key_path)?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let (client, _) = open_read_write_client(
+        raw_url,
+        &auth,
+        &domain,
+        std::slice::from_ref(&domain),
+        selector.clone(),
+        options,
+    )
+    .await?;
+    let dom = client.domain(domain.clone());
+    let store_info = dom.store_info().await.map_err(map_sdk_error)?;
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let (store_rec, _) = store.load_store_record().await?;
+    let ns_raw = inv.flag_value("ns").unwrap_or("refs");
+    let namespace = Namespace::parse(ns_raw)
+        .map_err(|_| CliError::new(Failure::Usage, format!("invalid --ns: {ns_raw}")))?;
 
-    let (ns, catalog_key, content_id) = if let Some(target_digest_raw) = inv.flag_value("target") {
-        let cid = parse_digest(target_digest_raw).ok_or_else(|| {
+    let (catalog_key, content_id) = if let Some(target_digest_raw) = inv.flag_value("target") {
+        let d = parse_digest(target_digest_raw).ok_or_else(|| {
             CliError::new(
                 Failure::Usage,
                 format!("invalid --target digest: {target_digest_raw}"),
             )
         })?;
-        let ns = inv
-            .flag_value("ns")
-            .map(|s| s.as_bytes().to_vec())
-            .unwrap_or_else(|| REFS_NAMESPACE.to_vec());
+        let cid = ObjectDigest::from_bytes(*d.as_bytes());
         let key = inv
             .flag_value("catalog-key")
             .map(|s| s.as_bytes().to_vec())
-            .unwrap_or_else(|| format_digest(&cid).into_bytes());
-        (ns, key, cid)
+            .unwrap_or_else(|| cid.to_string().into_bytes());
+        (key, cid)
     } else {
-        let rev = match inv.args.first() {
-            Some(raw) => parse_rev(raw)
-                .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid target: {raw}")))?,
-            None => Rev::Ref(selected_ref(inv)?),
-        };
-        let cid = resolve_rev_commit(&store, &domain, &rev, selector.as_ref()).await?;
-        let ns = inv
-            .flag_value("ns")
-            .map(|s| s.as_bytes().to_vec())
-            .unwrap_or_else(|| REFS_NAMESPACE.to_vec());
+        let rev =
+            match inv.args.first() {
+                Some(raw) => convert_rev(&parse_rev(raw).ok_or_else(|| {
+                    CliError::new(Failure::Usage, format!("invalid target: {raw}"))
+                })?)?,
+                None => Rev::Ref(selected_ref(inv)?),
+            };
+        let commit_id = dom
+            .resolve_rev(&rev, selector.as_ref())
+            .await
+            .map_err(map_sdk_error)?;
+        let cid = ObjectDigest::from_bytes(commit_id.into_bytes());
         let key = match inv.flag_value("catalog-key") {
             Some(s) => s.as_bytes().to_vec(),
             None => match &rev {
-                Rev::Ref(r) => r.render().into_bytes(),
-                Rev::Commit(d) => format_digest(d).into_bytes(),
+                Rev::Ref(r) => r.as_str().as_bytes().to_vec(),
+                Rev::Commit(c) => c.to_string().into_bytes(),
+                _ => cid.to_string().into_bytes(),
             },
         };
-        (ns, key, cid)
+        (key, cid)
     };
 
-    let mut endorsement = Endorsement {
-        target: DigestTarget {
-            catalog_id: store_rec.catalog_id().to_vec(),
-            domain: domain.clone(),
-            ns: ns.clone(),
-            key: catalog_key.clone(),
-            content_id,
-            closure_digest,
-        },
-        label_key: label_key.clone(),
-        label_value: label_value.clone(),
-        expires_at: Some(expires),
-        endorser: endorser_pub,
-        signature: Vec::new(),
-    };
-    let pre = endorsement
-        .preimage()
-        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-    endorsement.signature = Ed25519StrictScheme
-        .sign(&endorser_seed, &pre)
-        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let mut target = EndorsementTarget::new(
+        store_info.catalog_id,
+        domain,
+        namespace.clone(),
+        catalog_key.clone(),
+        content_id,
+    );
+    if let Some(cd) = closure_digest {
+        target = target.with_closure_digest(cd);
+    }
 
-    let endorsement_id = store.put_endorsement(&domain, &endorsement).await?;
+    let endorsement = SignedEndorsement::sign(
+        target,
+        label_key.clone(),
+        label_value.clone(),
+        Some(expires),
+        &endorser_key,
+    )
+    .map_err(map_sdk_error)?;
+    let endorsement_id = endorsement.id().map_err(map_sdk_error)?;
+    let _ = dom.endorse(&endorsement).await.map_err(map_sdk_error)?;
 
     if inv.has_flag("json") {
         Ok(json!({
-            "id": format_digest(&endorsement_id),
-            "ns": String::from_utf8_lossy(&ns),
+            "id": endorsement_id.to_string(),
+            "ns": namespace.as_str(),
             "key": String::from_utf8_lossy(&catalog_key),
-            "target": format_digest(&content_id),
-            "label": format!(
-                "{}={}",
-                String::from_utf8_lossy(&label_key),
-                String::from_utf8_lossy(&label_value)
-            ),
+            "target": content_id.to_string(),
+            "label": format!("{label_key}={label_value}"),
             "expires": expires,
         })
         .to_string())
     } else {
         Ok(format!(
-            "endorsed {} with {}={} (id={})",
-            format_digest(&content_id),
-            String::from_utf8_lossy(&label_key),
-            String::from_utf8_lossy(&label_value),
-            format_digest(&endorsement_id)
+            "endorsed {content_id} with {label_key}={label_value} (id={endorsement_id})"
         ))
     }
 }
 
 pub(super) async fn cmd_recall_content(
     inv: &Invocation,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
 ) -> Result<String, CliError> {
-    cmd_recall_digest(inv, pack_cache, false).await
+    cmd_recall_digest(inv, options, false).await
 }
 
 pub(super) async fn cmd_recall_payload(
     inv: &Invocation,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
 ) -> Result<String, CliError> {
-    cmd_recall_digest(inv, pack_cache, true).await
+    cmd_recall_digest(inv, options, true).await
 }
 
 async fn cmd_recall_digest(
     inv: &Invocation,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
     unsigned_payload: bool,
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
@@ -1098,29 +853,42 @@ async fn cmd_recall_digest(
         .args
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing digest argument"))?;
-    let digest = parse_digest(digest_raw)
+    let d = parse_digest(digest_raw)
         .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid digest: {digest_raw}")))?;
-    let reason = inv
-        .flag_value("reason")
-        .unwrap_or("recalled")
-        .as_bytes()
-        .to_vec();
+    let digest = ObjectDigest::from_bytes(*d.as_bytes());
+    let reason = inv.flag_value("reason").unwrap_or("recalled").to_owned();
     let global = inv.has_flag("global");
     let now = SystemClock.realtime_secs();
 
-    let entry = RecallEntry {
-        target: if unsigned_payload {
-            RecallTarget::UnsignedPayload(digest)
-        } else {
-            RecallTarget::ContentDigest(digest)
-        },
-        reason,
-        recalled_at: now,
+    let target = if unsigned_payload {
+        RecallTarget::UnsignedPayload(digest)
+    } else {
+        RecallTarget::ContentDigest(digest)
     };
+    let req = RecallRequest::new(target, reason).recalled_at(now);
+    let recall_id = req.id(now).map_err(map_sdk_error)?;
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let recall_id = store.put_recall(&domain, &entry, None, global).await?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let (client, creds) = open_read_write_client(
+        raw_url,
+        &auth,
+        &domain,
+        std::slice::from_ref(&domain),
+        None,
+        options,
+    )
+    .await?;
+    let admin = AdminCapability::new(creds).map_err(map_sdk_error)?;
+    let dom = client.domain(domain);
+    if global {
+        let _ = dom
+            .recall_global(&admin, &req)
+            .await
+            .map_err(map_sdk_error)?;
+    } else {
+        let _ = dom.recall(&admin, &req).await.map_err(map_sdk_error)?;
+    }
+
     let kind_label = if unsigned_payload {
         "payload"
     } else {
@@ -1129,25 +897,23 @@ async fn cmd_recall_digest(
 
     if inv.has_flag("json") {
         Ok(json!({
-            "id": format_digest(&recall_id),
+            "id": recall_id.to_string(),
             "kind": kind_label,
-            "target": format_digest(&digest),
+            "target": digest.to_string(),
             "global": global,
             "recalledAt": now,
         })
         .to_string())
     } else {
         Ok(format!(
-            "recalled {kind_label} {} (id={}, global={global})",
-            format_digest(&digest),
-            format_digest(&recall_id)
+            "recalled {kind_label} {digest} (id={recall_id}, global={global})"
         ))
     }
 }
 
 pub(super) async fn cmd_recall_token(
     inv: &Invocation,
-    pack_cache: &GatewayPackCache,
+    options: &ExecOptions,
 ) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
@@ -1155,25 +921,23 @@ pub(super) async fn cmd_recall_token(
         .args
         .first()
         .ok_or_else(|| CliError::new(Failure::Usage, "missing tokenId argument"))?;
-    let token_id = parse_digest(token_id_raw)
+    let raw_tid = parse_digest(token_id_raw)
         .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid tokenId: {token_id_raw}")))?;
+    let token_id = ObjectDigest::from_bytes(*raw_tid.as_bytes());
     let root_path = inv
         .flag_value("root-token")
         .ok_or_else(|| CliError::new(Failure::Usage, "missing required flag --root-token"))?;
     let root_bundle = read_token_bundle(Path::new(root_path))
         .map_err(|err| CliError::new(Failure::Refused, err.to_string()))?;
-    let computed_id = root_bundle
+    let computed_raw = root_bundle
         .token
         .id()
         .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let computed_id = ObjectDigest::from_bytes(*computed_raw.as_bytes());
     if computed_id != token_id {
         return Err(CliError::new(
             Failure::Refused,
-            format!(
-                "root token file id {} does not match tokenId {}",
-                format_digest(&computed_id),
-                format_digest(&token_id)
-            ),
+            format!("root token file id {computed_id} does not match tokenId {token_id}"),
         ));
     }
 
@@ -1195,34 +959,50 @@ pub(super) async fn cmd_recall_token(
         }
         None => root_bundle.token.root.expiry,
     };
-    let reason = inv
-        .flag_value("reason")
-        .unwrap_or("revoked")
-        .as_bytes()
-        .to_vec();
+    let reason = inv.flag_value("reason").unwrap_or("revoked").to_owned();
     let global = inv.has_flag("global");
     let now = SystemClock.realtime_secs();
 
-    let entry = RecallEntry {
-        target: RecallTarget::TokenId {
+    let root_token_cbor = encode_token(&root_bundle.token)
+        .map_err(|err| CliError::new(Failure::Corrupt, format!("encode root token: {err}")))?;
+    let req = RecallRequest::new(
+        RecallTarget::TokenId {
             id: token_id,
             token_expiry,
         },
         reason,
-        recalled_at: now,
-    };
+    )
+    .recalled_at(now)
+    .with_root_token_cbor(&root_token_cbor)
+    .map_err(map_sdk_error)?;
+    let recall_id = req.id(now).map_err(map_sdk_error)?;
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let recall_id = store
-        .put_recall(&domain, &entry, Some(&root_bundle.token.root), global)
-        .await?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let (client, creds) = open_read_write_client(
+        raw_url,
+        &auth,
+        &domain,
+        std::slice::from_ref(&domain),
+        None,
+        options,
+    )
+    .await?;
+    let admin = AdminCapability::new(creds).map_err(map_sdk_error)?;
+    let dom = client.domain(domain);
+    if global {
+        let _ = dom
+            .recall_global(&admin, &req)
+            .await
+            .map_err(map_sdk_error)?;
+    } else {
+        let _ = dom.recall(&admin, &req).await.map_err(map_sdk_error)?;
+    }
 
     if inv.has_flag("json") {
         Ok(json!({
-            "id": format_digest(&recall_id),
+            "id": recall_id.to_string(),
             "kind": "token",
-            "tokenId": format_digest(&token_id),
+            "tokenId": token_id.to_string(),
             "tokenExpiry": token_expiry,
             "global": global,
             "recalledAt": now,
@@ -1230,21 +1010,14 @@ pub(super) async fn cmd_recall_token(
         .to_string())
     } else {
         Ok(format!(
-            "recalled token {} (id={}, global={global})",
-            format_digest(&token_id),
-            format_digest(&recall_id)
+            "recalled token {token_id} (id={recall_id}, global={global})"
         ))
     }
 }
 
-pub(super) async fn cmd_restore(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_restore(inv: &Invocation) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
-    let creds = AuthCreds::from_invocation(inv)?;
-    let handle = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let store = handle.require_direct("restore")?;
+    let store = open_direct_admin_store(raw_url, "restore").await?;
 
     let store_key = StoreKey::Store
         .render()

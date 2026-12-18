@@ -23,7 +23,6 @@ terrane-cached = { path = "../terrane-cached" }
 terrane-catalog.workspace = true
 terrane-cbor.workspace = true
 terrane-checkout = { path = "../terrane-checkout" }
-terrane-cli = { path = "../terrane-cli" }
 terrane-compact.workspace = true
 terrane-config.workspace = true
 terrane-core.workspace = true

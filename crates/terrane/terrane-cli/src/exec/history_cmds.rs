@@ -1,26 +1,17 @@
 //! Read-only history and tree inspection command implementations for
 //! `terrane`: `diff`, `log`, and `blame`.
 
-use std::collections::{BTreeSet, VecDeque};
-
 use serde_json::{Value, json};
-use terrane_core::algebra::{Change, diff as diff_trees};
-use terrane_core::base::Digest;
-use terrane_core::ident::format_digest;
-use terrane_format::commit::StoredCommit;
+use terrane_sdk::{Rev, TreeChange};
 
-use super::pack_cache::GatewayPackCache;
-use super::store::{AuthCreds, StoreHandle, resolve_rev_commit_with_loader};
-use super::{
-    CliError, render_path_bytes, require_store_raw, selected_domain, selected_ref,
-    selected_selector,
+use super::client::{
+    CliAuth, ExecOptions, convert_path_segments, convert_rev, convert_view, map_sdk_error,
+    open_read_only_client,
 };
-use crate::parser::{Failure, Invocation, Rev, parse_rev, parse_tree_path, parse_view};
+use super::{CliError, require_store_raw, selected_domain, selected_ref, selected_selector};
+use crate::parser::{Failure, Invocation, parse_rev, parse_tree_path, parse_view};
 
-pub(super) async fn cmd_diff(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_diff(inv: &Invocation, options: &ExecOptions) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
     let selector = selected_selector(inv)?;
@@ -32,30 +23,32 @@ pub(super) async fn cmd_diff(
         .args
         .get(1)
         .ok_or_else(|| CliError::new(Failure::Usage, "missing new view argument"))?;
-    let old_view = parse_view(old_raw)
-        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid view: {old_raw}")))?;
-    let new_view = parse_view(new_raw)
-        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid view: {new_raw}")))?;
+    let old_view = convert_view(
+        &parse_view(old_raw)
+            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid view: {old_raw}")))?,
+    )?;
+    let new_view = convert_view(
+        &parse_view(new_raw)
+            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid view: {new_raw}")))?,
+    )?;
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let mut loader = store.open_loader(&domain).await?;
-    let (_, old_tree) = loader
-        .resolve_view_tree(&store, &domain, &old_view, selector.as_ref())
-        .await?;
-    let (_, new_tree) = loader
-        .resolve_view_tree(&store, &domain, &new_view, selector.as_ref())
-        .await?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let client = open_read_only_client(raw_url, &auth, selector.clone(), options).await?;
+    let changes = client
+        .domain(domain)
+        .diff(&old_view, &new_view, selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?;
 
-    let changes = diff_trees(&old_tree, &new_tree);
     let mut added = 0usize;
     let mut changed = 0usize;
     let mut removed = 0usize;
     for ch in &changes {
         match ch {
-            Change::Added { .. } => added += 1,
-            Change::Changed { .. } => changed += 1,
-            Change::Removed { .. } => removed += 1,
+            TreeChange::Added { .. } => added += 1,
+            TreeChange::Changed { .. } => changed += 1,
+            TreeChange::Removed { .. } => removed += 1,
+            _ => {}
         }
     }
 
@@ -71,16 +64,17 @@ pub(super) async fn cmd_diff(
         }
         let rows: Vec<Value> = changes
             .iter()
-            .map(|ch| match ch {
-                Change::Added { path, .. } => {
-                    json!({ "kind": "added", "path": render_path_bytes(path) })
+            .filter_map(|ch| match ch {
+                TreeChange::Added { path, .. } => {
+                    Some(json!({ "kind": "added", "path": path.to_string() }))
                 }
-                Change::Changed { path, .. } => {
-                    json!({ "kind": "changed", "path": render_path_bytes(path) })
+                TreeChange::Changed { path, .. } => {
+                    Some(json!({ "kind": "changed", "path": path.to_string() }))
                 }
-                Change::Removed { path } => {
-                    json!({ "kind": "removed", "path": render_path_bytes(path) })
+                TreeChange::Removed { path } => {
+                    Some(json!({ "kind": "removed", "path": path.to_string() }))
                 }
+                _ => None,
             })
             .collect();
         return Ok(json!({ "changes": rows }).to_string());
@@ -98,60 +92,44 @@ pub(super) async fn cmd_diff(
 
     let lines: Vec<String> = changes
         .iter()
-        .map(|ch| match ch {
-            Change::Added { path, .. } => format!("A {}", render_path_bytes(path)),
-            Change::Changed { path, .. } => format!("M {}", render_path_bytes(path)),
-            Change::Removed { path } => format!("D {}", render_path_bytes(path)),
+        .filter_map(|ch| match ch {
+            TreeChange::Added { path, .. } => Some(format!("A {path}")),
+            TreeChange::Changed { path, .. } => Some(format!("M {path}")),
+            TreeChange::Removed { path } => Some(format!("D {path}")),
+            _ => None,
         })
         .collect();
     Ok(lines.join("\n"))
 }
 
-pub(super) async fn cmd_log(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_log(inv: &Invocation, options: &ExecOptions) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
     let selector = selected_selector(inv)?;
     let rev = match inv.args.first() {
-        Some(raw) => parse_rev(raw)
-            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid rev: {raw}")))?,
+        Some(raw) => convert_rev(
+            &parse_rev(raw)
+                .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid rev: {raw}")))?,
+        )?,
         None => Rev::Ref(selected_ref(inv)?),
     };
 
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let mut loader = store.open_loader(&domain).await?;
-    let head =
-        resolve_rev_commit_with_loader(&store, &domain, &rev, &mut loader, selector.as_ref())
-            .await?;
-
-    let mut entries: Vec<(Digest, StoredCommit)> = Vec::new();
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(head);
-    queue.push_back(head);
-    while let Some(cid) = queue.pop_front() {
-        if let Ok(commit) = loader.load_commit(&cid).await {
-            for &p in &commit.parents {
-                if visited.insert(p) {
-                    queue.push_back(p);
-                }
-            }
-            entries.push((cid, commit));
-        }
-    }
-    entries.sort_by(|a, b| b.1.time.cmp(&a.1.time).then_with(|| a.0.cmp(&b.0)));
+    let auth = CliAuth::from_invocation(inv)?;
+    let client = open_read_only_client(raw_url, &auth, selector.clone(), options).await?;
+    let entries = client
+        .domain(domain)
+        .log(&rev, None, selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?;
 
     if inv.has_flag("json") {
         let rows: Vec<Value> = entries
             .iter()
-            .map(|(cid, c)| {
+            .map(|c| {
                 json!({
-                    "commit": format_digest(cid),
-                    "tree": format_digest(&c.tree),
-                    "parents": c.parents.iter().map(format_digest).collect::<Vec<_>>(),
+                    "commit": c.commit_id.to_string(),
+                    "tree": c.tree_id.to_string(),
+                    "parents": c.parents.iter().map(ToString::to_string).collect::<Vec<_>>(),
                     "author": c.author,
                     "time": c.time,
                     "message": c.message,
@@ -162,24 +140,13 @@ pub(super) async fn cmd_log(
     } else {
         let lines: Vec<String> = entries
             .iter()
-            .map(|(cid, c)| {
-                format!(
-                    "{} {} {} {}",
-                    format_digest(cid),
-                    c.time,
-                    c.author,
-                    c.message
-                )
-            })
+            .map(|c| format!("{} {} {} {}", c.commit_id, c.time, c.author, c.message))
             .collect();
         Ok(lines.join("\n"))
     }
 }
 
-pub(super) async fn cmd_blame(
-    inv: &Invocation,
-    pack_cache: &GatewayPackCache,
-) -> Result<String, CliError> {
+pub(super) async fn cmd_blame(inv: &Invocation, options: &ExecOptions) -> Result<String, CliError> {
     let raw_url = require_store_raw(inv)?;
     let domain = selected_domain(inv)?;
     let selector = selected_selector(inv)?;
@@ -191,53 +158,39 @@ pub(super) async fn cmd_blame(
         .args
         .get(1)
         .ok_or_else(|| CliError::new(Failure::Usage, "missing path argument"))?;
-    let view = parse_view(view_raw)
-        .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid view: {view_raw}")))?;
+    let view = convert_view(
+        &parse_view(view_raw)
+            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid view: {view_raw}")))?,
+    )?;
     let rel_parts = parse_tree_path(path_raw)
         .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid tree path: {path_raw}")))?;
+    let rel_path = convert_path_segments(&rel_parts)?;
 
-    let mut full_path: Vec<Vec<u8>> = view.subdir.clone();
-    full_path.extend(rel_parts);
-
-    let creds = AuthCreds::from_invocation(inv)?;
-    let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let mut loader = store.open_loader(&domain).await?;
-    let head_cid =
-        resolve_rev_commit_with_loader(&store, &domain, &view.rev, &mut loader, selector.as_ref())
-            .await?;
-    let history = loader.build_commit_history_trees(&head_cid).await?;
-
-    let blame_res = history
-        .blame(|tree, p| tree.lookup(p).cloned(), &head_cid, &full_path)
-        .ok_or_else(|| {
-            CliError::new(
-                Failure::NotFound,
-                format!(
-                    "path `{}` not found at {}",
-                    render_path_bytes(&full_path),
-                    format_digest(&head_cid)
-                ),
-            )
-        })?;
-    let intro_commit = loader.load_commit(&blame_res.introduced).await?;
+    let auth = CliAuth::from_invocation(inv)?;
+    let client = open_read_only_client(raw_url, &auth, selector.clone(), options).await?;
+    let blame_res = client
+        .domain(domain)
+        .blame(&view, &rel_path, selector.as_ref())
+        .await
+        .map_err(map_sdk_error)?;
 
     if inv.has_flag("json") {
         Ok(json!({
-            "path": render_path_bytes(&full_path),
-            "introduced": format_digest(&blame_res.introduced),
-            "author": intro_commit.author,
-            "time": intro_commit.time,
-            "message": intro_commit.message,
-            "carriedBy": blame_res.carried_by.iter().map(format_digest).collect::<Vec<_>>(),
+            "path": blame_res.path.to_string(),
+            "introduced": blame_res.introduced.commit_id.to_string(),
+            "author": blame_res.introduced.author,
+            "time": blame_res.introduced.time,
+            "message": blame_res.introduced.message,
+            "carriedBy": blame_res.carried_by.iter().map(ToString::to_string).collect::<Vec<_>>(),
         })
         .to_string())
     } else {
         Ok(format!(
             "{} {} {} {}",
-            format_digest(&blame_res.introduced),
-            intro_commit.time,
-            intro_commit.author,
-            intro_commit.message
+            blame_res.introduced.commit_id,
+            blame_res.introduced.time,
+            blame_res.introduced.author,
+            blame_res.introduced.message
         ))
     }
 }
