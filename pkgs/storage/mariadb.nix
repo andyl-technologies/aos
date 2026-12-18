@@ -266,7 +266,13 @@ in
       if isDarwin
       then [
         boost
-        boost.dev
+        # Cross builds keep target Boost headers on the host search path; mark
+        # the split `dev` output closure-only so the deployment envelope records
+        # only the primary `boost` runtime dependency.
+        {
+          package = boost.dev;
+          closureOnly = true;
+        }
         bzip2
         curl
         fmt

@@ -72,15 +72,14 @@ in
       executable = true;
     };
 
-    baseRoots = uniqueByPath (
+    isPackageDerivation = value:
+      builtins.isAttrs value && (value ? catalogName || value ? pname || value ? name);
+
+    runtimePackages = uniqueByPath (
       packageRoots
       ++ packageModules
-      ++ deploymentBundle.nativeDeploymentParts
-      ++ deploymentBundle.nativeEvaluationInputs
-      ++ extraRoots
+      ++ builtins.filter isPackageDerivation extraRoots
       ++ [
-        deploymentBundle
-        lib.packageModuleLibrary
         pkgs.ca-certificates
         pkgs.bash
         pkgs.coreutils
@@ -89,6 +88,17 @@ in
         pkgs.util-linux
         pkgs.nix
         pkgs.aos-package-runtime
+      ]
+    );
+
+    baseRoots = uniqueByPath (
+      runtimePackages
+      ++ deploymentBundle.nativeDeploymentParts
+      ++ deploymentBundle.nativeEvaluationInputs
+      ++ extraRoots
+      ++ [
+        deploymentBundle
+        lib.packageModuleLibrary
       ]
     );
 
@@ -144,9 +154,12 @@ in
         findutils
         jq
       ];
-      # Retain every referenced runtime store path so host GC and `aos-sbx-store`
-      # always see the complete closure rooted at this directory derivation.
-      runtimeDeps = baseRoots;
+      # Declare package derivations in `runtimeDeps` so native deployment
+      # envelopes stay well-typed, while retaining every non-package replay
+      # root via `nukeRefsKeep` and `/etc/aos-sandbox-roots` so host GC and
+      # `aos-sbx-store` always see the complete closure rooted at `$out`.
+      runtimeDeps = runtimePackages;
+      nukeRefsKeep = map builtins.toString baseRoots;
       phases = [
         {
           name = "install";

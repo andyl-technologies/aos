@@ -277,14 +277,12 @@
   qemuTargetList = lib.removePrefix "--target-list=" qemuTargetFlag;
   sambaSmbdExecutable = "sbin/smbd";
   sambaSmbdConfigureFlag = "--smbd=${samba-smbd}/${sambaSmbdExecutable}";
-  normalizeSambaSmbdConfigureFlag = executable: flag: let
-    expectedFlag = "--smbd=${samba-smbd}/${executable}";
-  in
-    if flag == expectedFlag
+  normalizeSambaSmbdConfigureFlag = executable: flag:
+    if !lib.hasPrefix "--smbd=" flag
+    then flag
+    else if !isDarwinCross && flag == "--smbd=${samba-smbd}/${executable}"
     then "--smbd=@aos-samba-smbd@/${executable}"
-    else if lib.hasPrefix "--smbd=" flag
-    then throw "unexpected QEMU smbd configure flag: ${flag}"
-    else flag;
+    else throw "unexpected QEMU smbd configure flag: ${flag}";
   qemuConfigureFlags =
     [
       qemuTargetFlag
