@@ -257,6 +257,13 @@ in {
   perCohortCollisionsRemainSeparate = assert builtins.length composed.cohorts == 2;
   assert (builtins.head composed.cohorts).qualifiedCells == (builtins.elemAt composed.cohorts 1).qualifiedCells;
   assert (builtins.head composed.cohorts).selectedEvaluation != (builtins.elemAt composed.cohorts 1).selectedEvaluation; true;
+  cohortsSortedById = let
+    unsorted = compose [selectedOperation] [(cohort "second") (cohort "first")];
+  in
+    assert map (entry: entry.id) unsorted.cohorts == ["first" "second"];
+    assert map (entry: entry.id) unsorted.nativeOperationSpec.cohorts == ["first" "second"]; true;
+  effectDependenciesSorted = assert builtins.any (adapter: builtins.any (effect: builtins.length effect.dependencies > 1) adapter.effects) adapters;
+  assert builtins.all (adapter: builtins.all (effect: effect.dependencies == builtins.sort builtins.lessThan effect.dependencies) adapter.effects) adapters; true;
   missingSemanticCoverageRejected = assert rejectsComposition [
     {
       ability = "missing";
