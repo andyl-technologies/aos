@@ -4118,4 +4118,278 @@ mod tests {
         assert_eq!(report.live_objects, 1);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn collector_marks_generic_cache_meta_inline_and_chunked_closures_reachable() -> TestResult
+    {
+        use terrane_catalog::hotcache::{build_hotcache_with_shards, hotcache_digest};
+        use terrane_catalog::multimap::{EntryValue, Manifest, Record, RecordKey, encode_shard};
+        use terrane_catalog::recall::{RecallSet, Snapshot};
+        use terrane_catalog::wal::EntryKind;
+        use terrane_core::base::ContentRef;
+        use terrane_core::content::{
+            CborManifestCodec, Manifest as ContentManifest, ManifestCodec as _,
+        };
+        use terrane_store::ed25519_dalek::SigningKey;
+        use terrane_surfaces::GenericCacheMeta;
+
+        let bucket = MemoryBucket::with_clock(1_000, 0);
+        let nonces = Arc::new(CounterNonceSource::default());
+        let store_rec = StoreRecord::new([0xC7; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        // 1. Write 3 packs:
+        //    - pack 1: inline chunk referenced by custom namespace `GenericCacheMeta`
+        //    - pack 2: manifest + 2 data chunks referenced by custom namespace `GenericCacheMeta`
+        //    - pack 3: unreferenced orphan chunk (MUST be tombstoned and deleted!)
+        let inline_chunk_id = put_chunk_pack(&bucket, b"custom-inline-payload", [0x11; 16]).await?;
+        let data_chunk_1 = b"chunked-part-one".to_vec();
+        let data_chunk_2 = b"chunked-part-two".to_vec();
+        let cid1 = object_id(Kind::Chunk, &data_chunk_1);
+        let cid2 = object_id(Kind::Chunk, &data_chunk_2);
+        let content_manifest = ContentManifest {
+            size: (data_chunk_1.len() + data_chunk_2.len()) as u64,
+            chunks: vec![
+                (cid1, data_chunk_1.len() as u64),
+                (cid2, data_chunk_2.len() as u64),
+            ],
+        };
+        let manifest_bytes = CborManifestCodec.encode(&content_manifest)?;
+        let manifest_id = object_id(Kind::Manifest, &manifest_bytes);
+
+        let mut chunked_builder = terrane_pack::PackBuilder::new();
+        chunked_builder.add(terrane_pack::PackBody {
+            kind: Kind::Manifest,
+            id: manifest_id,
+            codec: PackCodec::Raw,
+            stored: manifest_bytes,
+        })?;
+        let meta_pack_bytes = chunked_builder.close()?;
+        let meta_pack_id = object_id(Kind::Pack, &meta_pack_bytes);
+        let meta_idx = terrane_pack::index_of(&meta_pack_bytes)?;
+        let _ = bucket
+            .create(
+                &(StoreKey::Pack {
+                    domain: Domain::Public,
+                    id: meta_pack_id,
+                    nonce: [0x22; 16],
+                })
+                .render()?,
+                Bytes::from(meta_pack_bytes),
+            )
+            .await?;
+        let _ = bucket
+            .create(
+                &(StoreKey::Index {
+                    domain: Domain::Public,
+                    id: meta_pack_id,
+                    nonce: [0x22; 16],
+                })
+                .render()?,
+                Bytes::from(terrane_pack::encode_index(&meta_idx)?),
+            )
+            .await?;
+
+        let mut data_builder = terrane_pack::PackBuilder::new();
+        data_builder.add(terrane_pack::PackBody {
+            kind: Kind::Chunk,
+            id: cid1,
+            codec: PackCodec::Raw,
+            stored: data_chunk_1,
+        })?;
+        data_builder.add(terrane_pack::PackBody {
+            kind: Kind::Chunk,
+            id: cid2,
+            codec: PackCodec::Raw,
+            stored: data_chunk_2,
+        })?;
+        let data_pack_bytes = data_builder.close()?;
+        let data_pack_id = object_id(Kind::Pack, &data_pack_bytes);
+        let data_idx = terrane_pack::index_of(&data_pack_bytes)?;
+        let _ = bucket
+            .create(
+                &(StoreKey::Pack {
+                    domain: Domain::Public,
+                    id: data_pack_id,
+                    nonce: [0x33; 16],
+                })
+                .render()?,
+                Bytes::from(data_pack_bytes),
+            )
+            .await?;
+        let _ = bucket
+            .create(
+                &(StoreKey::Index {
+                    domain: Domain::Public,
+                    id: data_pack_id,
+                    nonce: [0x33; 16],
+                })
+                .render()?,
+                Bytes::from(terrane_pack::encode_index(&data_idx)?),
+            )
+            .await?;
+
+        // Orphan pack not referenced by any custom namespace entry.
+        let _orphan_id = put_chunk_pack(&bucket, b"unreferenced-orphan-chunk", [0x44; 16]).await?;
+
+        // 2. Publish L1 Manifest + Hotcache + Snapshot containing two custom-namespace
+        //    `TRNCACHE1` records (`ns = "my-custom-cache"`).
+        let inline_meta = GenericCacheMeta {
+            content_ref: ContentRef::Inline(inline_chunk_id),
+            payload_size_bytes: 21,
+            eviction_priority: 1,
+            refs: Vec::new(),
+            user_metadata: Vec::new(),
+        }
+        .encode()?;
+        let chunked_meta = GenericCacheMeta {
+            content_ref: ContentRef::Chunked(manifest_id),
+            payload_size_bytes: 32,
+            eviction_priority: 2,
+            refs: Vec::new(),
+            user_metadata: Vec::new(),
+        }
+        .encode()?;
+
+        let recs = vec![
+            Record {
+                rkey: RecordKey {
+                    ns: b"my-custom-cache".to_vec(),
+                    key: b"item/chunked".to_vec(),
+                    variant_id: Digest::new([0x01; 32]),
+                },
+                val: EntryValue {
+                    content_id: manifest_id,
+                    unsigned_payload_hash: Digest::new([0x01; 32]),
+                    writer_token_id: Digest::new([0x09; 32]),
+                    metadata: chunked_meta,
+                    origin_claims: Vec::new(),
+                    attested_at: 1_000,
+                    kind: EntryKind::Live,
+                },
+            },
+            Record {
+                rkey: RecordKey {
+                    ns: b"my-custom-cache".to_vec(),
+                    key: b"item/inline".to_vec(),
+                    variant_id: Digest::new([0x02; 32]),
+                },
+                val: EntryValue {
+                    content_id: inline_chunk_id,
+                    unsigned_payload_hash: Digest::new([0x02; 32]),
+                    writer_token_id: Digest::new([0x09; 32]),
+                    metadata: inline_meta,
+                    origin_claims: Vec::new(),
+                    attested_at: 1_000,
+                    kind: EntryKind::Live,
+                },
+            },
+        ];
+
+        let (hc, shards) = build_hotcache_with_shards(&recs, 1024)?;
+        let hc_hash = hotcache_digest(&hc)?;
+        let _ = bucket
+            .create(
+                &(CatalogKey::Hotcache {
+                    domain: Domain::Public,
+                    digest: hc_hash,
+                })
+                .render()?,
+                Bytes::from(hc.encode()?),
+            )
+            .await?;
+        for (node_id, shard_recs) in &shards {
+            let _ = bucket
+                .create(
+                    &(CatalogKey::HotcacheShard {
+                        domain: Domain::Public,
+                        node_id: *node_id,
+                    })
+                    .render()?,
+                    Bytes::from(encode_shard(shard_recs)?),
+                )
+                .await?;
+        }
+
+        let recalls = RecallSet::empty();
+        let manifest = Manifest {
+            catalog_id: store_rec.catalog_id().to_vec(),
+            domain: Domain::Public,
+            seq: 1,
+            prev_seq: 0,
+            prev_manifest_hash: GENESIS_HASH,
+            tree_root: hc.root,
+            pack_dir_root: Digest::ZERO,
+            watermarks: Vec::new(),
+            recall_root: recalls.root(),
+            hotcache_hash: hc_hash,
+            compactor_epoch: 1,
+            created_at: 1_000,
+        };
+        let _ = bucket
+            .create(
+                &(CatalogKey::Manifest {
+                    domain: Domain::Public,
+                    epoch: 1,
+                    seq: 1,
+                })
+                .render()?,
+                Bytes::from(manifest.encode()?),
+            )
+            .await?;
+
+        let snap_sk = SigningKey::from_bytes(&[0x77; 32]);
+        let mut snap = Snapshot::of_manifest(&manifest, recalls, Vec::new(), Vec::new())?;
+        snap.sign(&Ed25519StrictScheme, snap_sk.as_bytes())?;
+        let _ = bucket
+            .create(
+                &(CatalogKey::Snapshot {
+                    domain: Domain::Public,
+                    epoch: 1,
+                    seq: 1,
+                })
+                .render()?,
+                Bytes::from(snap.encode()?),
+            )
+            .await?;
+
+        // 3. Advance past grace window and run two GC cycles (tombstone -> delete).
+        let timing = CatalogTiming::standard();
+        bucket.advance(timing.grace + 100);
+        let store = TypedStore::open(bucket, nonces.as_ref()).await?;
+        let clock = Arc::new(ManualClock::new(100, 1_000 + timing.grace + 100));
+        let cfg = GcConfig {
+            snapshot_keys: vec![snap_sk.verifying_key().to_bytes().to_vec()],
+            ..GcConfig::default()
+        };
+        let collector = Collector::new(store, clock.clone(), nonces, cfg);
+
+        let r1 = collector.run_cycle().await?;
+        // 4 live objects: inline_chunk_id + manifest_id + cid1 + cid2!
+        assert_eq!(r1.live_objects, 4);
+        // Only the 1 orphan pack is tombstoned; all 3 live packs survive!
+        assert_eq!(r1.packs_tombstoned, 1);
+
+        collector.store().backend().advance(timing.grace + 100);
+        clock.advance(10);
+        let r2 = collector.run_cycle().await?;
+        assert_eq!(r2.live_objects, 4);
+        assert_eq!(r2.packs_deleted, 1);
+
+        let remaining_packs: Vec<_> = collector
+            .store()
+            .list_prefix("public/packs/")
+            .await?
+            .into_iter()
+            .filter(|e| e.key.ends_with(".pack"))
+            .collect();
+        assert_eq!(
+            remaining_packs.len(),
+            3,
+            "all 3 packs backing custom-namespace GenericCacheMeta entries MUST survive GC"
+        );
+        Ok(())
+    }
 }
