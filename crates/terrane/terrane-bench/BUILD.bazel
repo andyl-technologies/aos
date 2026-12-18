@@ -4,7 +4,7 @@ load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
 load("//tools/bazel/rules:test.bzl", "aos_rust_clippy", "aos_rust_doc")
 
-package(default_visibility = ["//visibility:public"])
+package(default_visibility = ["//crates/terrane:terrane_internal"])
 
 PACKAGE = aos_rust_package(
     name = "terrane-bench",
@@ -118,4 +118,12 @@ aos_rust_clippy(
 aos_rust_doc(
     name = "terrane_bench_doc",
     crate = ":terrane_bench",
+)
+
+filegroup(
+    name = "manifests",
+    srcs = [
+        "BUILD.bazel",
+        "Cargo.toml",
+    ],
 )

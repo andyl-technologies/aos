@@ -20,8 +20,15 @@ the qualification checks under `tests/` work and why. Operator and user
 documentation lives in [`docs/users/terrane/`](../../users/terrane/README.md);
 a single-page executive summary lives in [terrane.md](../terrane.md).
 
-Core implementation invariants across all 30 crates under `crates/terrane/`:
+Core implementation invariants across all 32 crates under `crates/terrane/`:
 
+- **Sole public Rust SDK boundary (`terrane-sdk`)**: `crates/terrane/terrane-sdk`
+  is the only public Rust library target in `crates/terrane/` (used by
+  `aos-sandbox`, `aos-build-broker`, `terrane-cli`, `terrane-jobs`,
+  `terrane-tiers`, `terrane-fuse`'s network-less host-cache client, and
+  external applications). All internal crates are locked down via Bazel
+  package groups (`terrane_internal`, `compactor_only`, `gc_only`) and
+  audited by `terrane-conformance:capability_audit`.
 - **Zero `.unwrap()` / `.expect()` in production code** and deterministic
   `BTreeMap` / `BTreeSet` iteration everywhere.
 - **Strict `#![forbid(unsafe_code)]`** everywhere except narrow kernel-API
@@ -33,18 +40,20 @@ Core implementation invariants across all 30 crates under `crates/terrane/`:
   `terrane-cached`, `terrane-seal`, `terrane-fuse`, `terrane-job`) plus one
   WebAssembly worker (`terrane-edge`), isolated across six dedicated system
   accounts (`UID 420..425`), four store open modes (`ReadOnly`, `CreateOnly`,
-  `CreateSwap`, `ReadWrite`), and three `TSYNC` seccomp-bpf allowlists.
+  `CreateSwap`, `ReadWrite`), and four `TSYNC` seccomp-bpf allowlists.
 - **100% formal conformance completeness**: `terrane-conformance` replays all
-  **862** checked-in vector pairs (**861** model vectors across **65**
+  **876** checked-in vector pairs (**875** model vectors across **65**
   `modelCommands` plus `programs/table` across **66** directories) and fails
   closed if any command or vector pair is missing, unpaired, or untested.
 
 ## Layers
 
 ```text
-  L10 config, procedures,    terrane-config, terrane-procedure, terrane-checkout,
-      jobs & daemons         terrane-jobs (terrane-job), terraned (terraned),
-                             terrane-cli (terrane), terrane-conformance
+  L10 SDK, config,           terrane-sdk (sole public Rust library),
+      procedures, jobs       terrane-config, terrane-procedure, terrane-checkout,
+      & daemons              terrane-jobs (terrane-job), terraned (terraned),
+                             terrane-cli (terrane), terrane-conformance,
+                             terrane-bench
   L9  protocol surfaces      terrane-nar, terrane-cache-core, terrane-surfaces
   L8  host cache, sealing    terrane-host-model, terrane-host-ipc,
       & mounts               terrane-seal (terrane-seal),
@@ -80,8 +89,9 @@ For a first pass through the implementation, read these five pages in order:
    domain-separated IDs, FastCDC, Prolly trees, packs, indexes, and bucket keys.
 4. [Catalog compaction and GC](catalog-compaction-and-gc.md) for L0 WAL,
    L1 Prolly multimap, Hotcache, `terrane-compact`, and two-mark `terrane-gc`.
-5. [Testing and gates](testing-and-gates.md) for the formal audit, 862-vector
-   conformance gate, Bazel suite, and live KVM VM qualification checks.
+5. [Testing and gates](testing-and-gates.md) for the formal audit, 876-vector
+   conformance gate, `capability_audit`, 62-target Bazel suite, and live KVM VM
+   qualification checks.
 
 After that, go straight to the page for the subsystem you are modifying;
 [crate structure](crate-structure.md) maps every crate to its page.
@@ -91,12 +101,13 @@ After that, go straight to the page for the subsystem you are modifying;
 Foundations:
 
 - [Architecture](architecture.md): 10-layer system overview, nine-program
-  privilege split, UID/GID map, and end-to-end read/write/compaction/GC flows.
+  privilege split, public `terrane-sdk` boundary, UID/GID map, and end-to-end
+  read/write/compaction/GC flows.
 - [Glossary](glossary.md): canonical definitions for Terrane concepts, keys,
   labels, and failure classes.
-- [Crate structure](crate-structure.md): all 30 `crates/terrane/*` crates and
-  3 `crates/linux/aos-linux-*` crates, dependency graph, WASM closure, and
-  unsafe fence.
+- [Crate structure](crate-structure.md): all 32 `crates/terrane/*` crates and
+  3 `crates/linux/aos-linux-*` crates, Bazel visibility lockdown, `terrane-sdk`
+  targets, dependency graph, WASM closure, and unsafe fence.
 
 Storage, catalog, and security:
 
@@ -140,6 +151,7 @@ Control plane, packaging, and qualification:
 - [Packaging](packaging.md): `//crates/terrane:package`, `pkgs.terrane`,
   `pkgs.terrane-edge-dist`, `modules/services/terrane.nix` unit topology and
   systemd hardening, and smoke probes.
-- [Testing and gates](testing-and-gates.md): Lean 4 `TerraneAudit`, 862-vector
-  `completeness_gate`, 52-target Bazel suite, kernel-config assertions, and the
-  three KVM VM qualification suites plus sandbox integration.
+- [Testing and gates](testing-and-gates.md): Lean 4 `TerraneAudit`, 876-vector
+  `completeness_gate`, `capability_audit`, deterministic `terrane-sdk` test
+  doubles, 62-target Bazel suite, kernel-config assertions, and the 10 KVM VM
+  qualification suites plus sandbox integration.
