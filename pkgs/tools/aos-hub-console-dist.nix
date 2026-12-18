@@ -67,6 +67,13 @@ in
     sharedBuildCache = false;
     buildDeps = [buildBinaryen buildWasmBindgen buildNukeReferences];
 
+    passthru.evidenceSources =
+      wasmPackage.passthru.evidenceSources
+      ++ [
+        ./aos-hub-console-dist.nix
+        ../../crates/hub/aos-hub-console/assets/app.css
+      ];
+
     phases = [
       {
         name = "build";

@@ -125,7 +125,7 @@
     ];
   };
 in {
-  inherit source toolchains configuration preparedLock;
+  inherit source toolchains configuration preparedLock repositories;
   # The initial fixtures deliberately use conservative directory selections.
   # Production consumers require the configured-graph inventory before cutover.
   sourceSelection = "explicit-directory-union";
