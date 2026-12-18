@@ -562,7 +562,7 @@ impl aos_build_broker::reapi_exec::ActionRunner for RejectingActionRunner {
             Err(aos_build_broker::reapi_exec::ReapiExecError::Runner(
                 format!(
                     "no --daemon-socket configured for REAPI action {}",
-                    String::from_utf8_lossy(&req.action.action_digest.hash)
+                    req.action.action_digest.hash()
                 ),
             ))
         })

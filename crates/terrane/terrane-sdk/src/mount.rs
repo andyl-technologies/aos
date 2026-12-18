@@ -74,6 +74,8 @@ pub struct FuseMountSpec {
     pub gid: Option<u32>,
     /// Optional pre-acquired `terrane-cached` lease ID handed off via `--lease`.
     pub lease_id: Option<u64>,
+    /// Optional FUSE worker thread count passed via `--workers`.
+    pub workers: Option<usize>,
     /// Maximum duration to wait for `/proc/self/mountinfo` readiness before
     /// killing the child and rolling back.
     pub readiness_timeout: Duration,
@@ -101,6 +103,7 @@ impl FuseMountSpec {
             uid: None,
             gid: None,
             lease_id: None,
+            workers: None,
             readiness_timeout: DEFAULT_MOUNT_READINESS_TIMEOUT,
             poll_interval: DEFAULT_MOUNT_POLL_INTERVAL,
         }
@@ -146,6 +149,13 @@ impl FuseMountSpec {
     #[must_use]
     pub const fn with_lease_id(mut self, lease_id: u64) -> Self {
         self.lease_id = Some(lease_id);
+        self
+    }
+
+    /// Configures the FUSE worker thread count passed to `terrane-fuse --workers`.
+    #[must_use]
+    pub const fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = Some(workers);
         self
     }
 
@@ -257,6 +267,9 @@ pub fn spawn_fuse_detached(spec: &FuseMountSpec) -> Result<SpawnedFuseMount> {
     }
     if let Some(lease_id) = spec.lease_id {
         cmd.arg("--lease").arg(lease_id.to_string());
+    }
+    if let Some(workers) = spec.workers {
+        cmd.arg("--workers").arg(workers.to_string());
     }
 
     let mut child = spawn_in_new_session(&mut cmd).map_err(|err| {

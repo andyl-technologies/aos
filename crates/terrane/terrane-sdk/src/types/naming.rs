@@ -90,6 +90,28 @@ impl Domain {
         )))
     }
 
+    /// Parses a sandbox domain specification accepting canonical `"public"` /
+    /// `"private/<name>"` as well as legacy `"private:<name>"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::ErrorKind::InvalidInput`] if `text` is malformed or the
+    /// private domain name fails validation.
+    pub fn parse_sandbox(text: &str) -> Result<Self> {
+        if text == "public" {
+            return Ok(Self::public());
+        }
+        if let Some(name) = text
+            .strip_prefix("private/")
+            .or_else(|| text.strip_prefix("private:"))
+        {
+            return Self::private(name);
+        }
+        Err(Error::invalid_input(format!(
+            "invalid sandbox domain `{text}`: expected `public`, `private/<name>`, or `private:<name>`"
+        )))
+    }
+
     /// Returns `true` if this is the `public` domain.
     #[must_use]
     pub const fn is_public(&self) -> bool {
@@ -885,8 +907,15 @@ mod tests {
     #[test]
     fn domain_and_ref_name_validation() {
         assert_eq!(Domain::parse("public").ok(), Some(Domain::public()));
+        assert_eq!(Domain::parse_sandbox("public").ok(), Some(Domain::public()));
         let priv_dom = Domain::parse("private/team-a.1");
         assert!(priv_dom.is_ok());
+        assert_eq!(
+            Domain::parse_sandbox("private:team-a.1").ok(),
+            priv_dom.ok()
+        );
+        assert!(Domain::parse_sandbox("private:public").is_err());
+        assert!(Domain::parse_sandbox("private:").is_err());
         assert!(Domain::parse("private/public").is_err());
         assert!(Domain::parse("private/BadUpper").is_err());
         assert!(Domain::parse("team-a").is_err());

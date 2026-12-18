@@ -8,22 +8,22 @@ use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use aos_sandbox_core::alloc::{UID_SPAN, host_uid};
 use aos_sandbox_core::layout::{Item, Runtime, STATE_ROOT, run_dir, sandbox_dir};
 use aos_sandbox_core::spec::parse_terrane_base;
 use serde_json::{Value, json};
+use terrane_sdk::mount::{FuseMountSpec, spawn_fuse_detached};
 
 use crate::sys::{
     atomic_write_file, create_detached_overlay_mount, create_detached_overlay_mount_with_fds,
     create_idmap_userns, ensure_dir_beneath_no_symlinks, lchown_path, mount_idmapped_bind,
     mount_idmapped_bind_fd, mount_idmapped_bind_to_fd, mount_idmapped_bind_with_beneath,
-    move_mount_fd_to_fd, open_dir_anchor, read_proc_starttime, reflink_copy_tree,
-    send_verified_signal, write_file_beneath_no_symlinks,
+    move_mount_fd_to_fd, open_dir_anchor, reflink_copy_tree, send_verified_signal,
+    write_file_beneath_no_symlinks,
 };
 use crate::terrane_bridge::{
     ResolvedTree, SANDBOX_CACHE_LEASE_TTL_SECS, materialize_terrane_tree, release_cache_lease,
@@ -785,15 +785,7 @@ fn unmount_all_under(root: &Path) {
 }
 
 pub(crate) fn is_mountpoint(path: &Path) -> bool {
-    let target = path.to_string_lossy();
-    let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") else {
-        return false;
-    };
-    mountinfo.lines().any(|line| {
-        line.split(' ')
-            .nth(4)
-            .is_some_and(|mp| mp == target.as_ref())
-    })
+    terrane_sdk::mount::is_mountpoint(path)
 }
 
 #[repr(C)]
@@ -1216,72 +1208,32 @@ fn try_start_terrane_base_fuse(
         return false;
     }
 
-    let index_path = rdir.join("base.trnindex");
-    if fs::write(&index_path, &resolved.structural_index).is_err() {
-        return false;
-    }
-    let _ = fs::set_permissions(&index_path, fs::Permissions::from_mode(0o644));
-
-    let lease_id = try_acquire_cache_lease(
-        ipc_dir,
-        &resolved.sealed_file_ids,
-        SANDBOX_CACHE_LEASE_TTL_SECS,
-    )
-    .ok()
-    .flatten();
-
-    let uid_str = slot_uid.to_string();
-    let mut cmd = Command::new("terrane-fuse");
-    cmd.arg("--index")
-        .arg(&index_path)
-        .arg("--cache-socket")
-        .arg(&cache_sock)
-        .arg("--mountpoint")
-        .arg(lower_mapped)
-        .arg("--uid")
-        .arg(&uid_str)
-        .arg("--gid")
-        .arg(&uid_str)
-        .arg("--workers")
-        .arg("2")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(lid) = lease_id {
-        cmd.arg("--lease").arg(lid.to_string());
-    }
-
-    // SAFETY: Calling `setsid()` in the child after fork detaches the FUSE
-    // server from `aos-sbx-rootfs`'s session so it remains alive serving reads.
-    unsafe {
-        cmd.pre_exec(|| {
-            let _ = libc::setsid();
-            Ok(())
-        });
-    }
-
-    let Ok(mut child) = cmd.spawn() else {
-        if let Some(lid) = lease_id {
-            release_cache_lease(ipc_dir, lid);
-        }
+    let Ok(index) = resolved.compile_index() else {
         return false;
     };
-    let pid = child.id();
-    #[allow(clippy::disallowed_methods)]
-    let deadline = Instant::now() + Duration::from_secs(2);
-    #[allow(clippy::disallowed_methods)]
-    while Instant::now() < deadline {
-        if let Ok(Some(_)) = child.try_wait() {
-            unmount_all_under(lower_mapped);
-            if let Some(lid) = lease_id {
-                release_cache_lease(ipc_dir, lid);
-            }
-            return false;
-        }
-        if is_mountpoint(lower_mapped) && fs::read_dir(lower_mapped).is_ok() {
+    let index_path = rdir.join("base.trnindex");
+    if index.write_atomic(&index_path).is_err() {
+        return false;
+    }
+
+    let lease_keys = index.collect_lease_keys();
+    let lease_id = try_acquire_cache_lease(ipc_dir, &lease_keys, SANDBOX_CACHE_LEASE_TTL_SECS)
+        .ok()
+        .flatten();
+
+    let mut spec = FuseMountSpec::new(&index_path, lower_mapped, &cache_sock)
+        .with_owner(slot_uid, slot_uid)
+        .with_workers(2)
+        .with_readiness(Duration::from_secs(2), Duration::from_millis(25));
+    if let Some(lid) = lease_id {
+        spec = spec.with_lease_id(lid);
+    }
+
+    match spawn_fuse_detached(&spec) {
+        Ok(mounted) if fs::read_dir(mounted.mountpoint()).is_ok() => {
             let rec = json!({
-                "pid": pid,
-                "procStarttime": read_proc_starttime(pid).ok(),
+                "pid": mounted.pid(),
+                "procStarttime": mounted.proc_starttime(),
             });
             let _ = atomic_write_file(
                 &rdir.join("base-fuse.json"),
@@ -1299,18 +1251,24 @@ fn try_start_terrane_base_fuse(
                     0o600,
                 );
             }
-            return true;
+            true
         }
-        std::thread::sleep(Duration::from_millis(25));
+        Ok(mounted) => {
+            let _ = send_verified_signal(mounted.pid(), mounted.proc_starttime(), libc::SIGTERM);
+            let _ = mounted.detach();
+            if let Some(lid) = lease_id {
+                release_cache_lease(ipc_dir, lid);
+            }
+            false
+        }
+        Err(_) => {
+            unmount_all_under(lower_mapped);
+            if let Some(lid) = lease_id {
+                release_cache_lease(ipc_dir, lid);
+            }
+            false
+        }
     }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    unmount_all_under(lower_mapped);
-    if let Some(lid) = lease_id {
-        release_cache_lease(ipc_dir, lid);
-    }
-    false
 }
 
 fn teardown_terrane_base_fuse(rdir: &Path) {

@@ -65,12 +65,12 @@ fn terrane_seed_pack_verifies_integrity_and_rejects_tampering() {
     assert_eq!(&pack_stream[..8], b"TRNSEED1");
 
     let decoded = read_seed_pack(&mut pack_stream.as_slice()).expect("decode valid seed pack");
-    let terrane_core::tree::Node::Dir(entries) = &decoded.tree else {
+    let terrane_sdk::TreeNode::Dir { entries } = decoded.tree() else {
         panic!("expected root directory node");
     };
     let names: Vec<&str> = entries
         .iter()
-        .map(|(k, _)| std::str::from_utf8(k).expect("utf8"))
+        .map(|entry| std::str::from_utf8(&entry.name).expect("utf8"))
         .collect();
     assert_eq!(names, vec!["a.sh", "m.link", "z.txt"]);
 
@@ -1049,7 +1049,7 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
 
     let key_path = tmp.path().join("signer.key");
     let signing_key = load_or_create_signing_key_at(&key_path).expect("create signing key");
-    let issuer_hex = terrane_core::ident::hex_encode(&signing_key.verifying_key().to_bytes());
+    let issuer_hex = signing_key.public_key().to_string();
     let trusted_issuers = vec![issuer_hex];
 
     // 1. Publish v1 to `heads/artifacts` in `public`.
@@ -1077,7 +1077,13 @@ fn terrane_bridge_publish_resolve_materialize_and_policy_checks() {
     )
     .expect("resolve v1");
     assert_eq!(resolved1.commit_hex, pub1.commit);
-    assert!(resolved1.structural_index.starts_with(b"TRNINDEX"));
+    assert!(
+        resolved1
+            .compile_index()
+            .expect("compile index")
+            .as_bytes()
+            .starts_with(b"TRNINDEX")
+    );
 
     let out1 = tmp.path().join("out1");
     let idx1 = tmp.path().join("out1.trnindex");

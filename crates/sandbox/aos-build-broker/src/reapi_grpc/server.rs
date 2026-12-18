@@ -23,7 +23,7 @@ use h2::server::SendResponse;
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
-use terrane_surfaces::reapi::{BlobDigest, DigestAlg};
+use terrane_sdk::surfaces::reapi::{ReapiDigest, ReapiDigestAlg};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, Semaphore, watch};
 
@@ -977,12 +977,23 @@ async fn handle_execute(state: &ReapiGrpcState, frame: &[u8], respond: &mut Send
         .into_iter()
         .map(|ev| (ev.name, ev.value))
         .collect();
+    let parsed_action_digest = match ReapiDigest::new(
+        ReapiDigestAlg::Sha256,
+        action_digest.hash.clone(),
+        u64::try_from(action_digest.size_bytes).unwrap_or(0),
+    ) {
+        Ok(d) => d,
+        Err(err) => {
+            send_grpc_error(
+                respond,
+                GRPC_INVALID_ARGUMENT,
+                &format!("invalid action_digest: {err}"),
+            );
+            return;
+        }
+    };
     let reapi_action = ReapiAction {
-        action_digest: BlobDigest {
-            alg: DigestAlg::Sha256,
-            hash: action_digest.hash.as_bytes().to_vec(),
-            size: u64::try_from(action_digest.size_bytes).unwrap_or(0),
-        },
+        action_digest: parsed_action_digest,
         command_argv: cmd_proto.arguments,
         env,
         input_files,

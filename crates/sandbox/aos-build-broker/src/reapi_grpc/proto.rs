@@ -1,22 +1,357 @@
-//! Wire-compatible `prost::Message` definitions for REAPI v2 Execution,
-//! `google.longrunning.Operations`, and Bazel Remote Asset API v1
-//! (`build.bazel.remote.asset.v1.Fetch/FetchBlob`), plus 5-byte gRPC framing.
-//!
-//! Re-exports CAS, ActionCache, Capabilities, and `google.bytestream` messages
-//! directly from [`terrane_surfaces::reapi_proto`].
+//! Wire-compatible `prost::Message` definitions for REAPI v2 (`Capabilities`,
+//! `ContentAddressableStorage`, `ActionCache`, `Execution`),
+//! `google.bytestream`, `google.longrunning.Operations`, `google.rpc.Status`,
+//! and Bazel Remote Asset API v1 (`build.bazel.remote.asset.v1.Fetch/FetchBlob`),
+//! plus 5-byte gRPC framing.
 
 use bytes::{BufMut, BytesMut};
 use prost::Message;
 
-pub use terrane_surfaces::reapi_proto::{
-    BatchReadBlobsRequest, BatchReadBlobsResponse, BatchReadBlobsResponseEntry,
-    BatchUpdateBlobsRequest, BatchUpdateBlobsResponse, BatchUpdateBlobsResponseEntry,
-    COMPRESSOR_IDENTITY, DIGEST_FUNCTION_BLAKE3, DIGEST_FUNCTION_SHA256, FindMissingBlobsRequest,
-    FindMissingBlobsResponse, GRPC_FAILED_PRECONDITION, GRPC_INTERNAL, GRPC_INVALID_ARGUMENT,
-    GRPC_NOT_FOUND, GRPC_OK, GRPC_PERMISSION_DENIED, GRPC_UNAUTHENTICATED, GRPC_UNIMPLEMENTED,
-    GetActionResultRequest, GetCapabilitiesRequest, ProtoDigest, ProtoStatus, ReadRequest,
-    ReadResponse, ServerCapabilities, UpdateActionResultRequest, WriteRequest, WriteResponse,
-};
+/// `build.bazel.remote.execution.v2.DigestFunction.Value.SHA256`.
+pub const DIGEST_FUNCTION_SHA256: i32 = 1;
+
+/// `build.bazel.remote.execution.v2.DigestFunction.Value.BLAKE3`.
+pub const DIGEST_FUNCTION_BLAKE3: i32 = 9;
+
+/// `build.bazel.remote.execution.v2.Compressor.Value.IDENTITY`.
+pub const COMPRESSOR_IDENTITY: i32 = 0;
+
+/// `build.bazel.remote.execution.v2.SymlinkAbsolutePathStrategy.Value.ALLOWED`.
+pub const SYMLINK_ABSOLUTE_PATH_ALLOWED: i32 = 2;
+
+/// `google.rpc.Code.OK`.
+pub const GRPC_OK: i32 = 0;
+
+/// `google.rpc.Code.INVALID_ARGUMENT`.
+pub const GRPC_INVALID_ARGUMENT: i32 = 3;
+
+/// `google.rpc.Code.NOT_FOUND`.
+pub const GRPC_NOT_FOUND: i32 = 5;
+
+/// `google.rpc.Code.PERMISSION_DENIED`.
+pub const GRPC_PERMISSION_DENIED: i32 = 7;
+
+/// `google.rpc.Code.FAILED_PRECONDITION`.
+pub const GRPC_FAILED_PRECONDITION: i32 = 9;
+
+/// `google.rpc.Code.UNIMPLEMENTED`.
+pub const GRPC_UNIMPLEMENTED: i32 = 12;
+
+/// `google.rpc.Code.INTERNAL`.
+pub const GRPC_INTERNAL: i32 = 13;
+
+/// `google.rpc.Code.UNAUTHENTICATED`.
+pub const GRPC_UNAUTHENTICATED: i32 = 16;
+
+/// `build.bazel.remote.execution.v2.Digest`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ProtoDigest {
+    /// Hex-encoded digest hash.
+    #[prost(string, tag = "1")]
+    pub hash: String,
+    /// Size of the referenced blob in bytes.
+    #[prost(int64, tag = "2")]
+    pub size_bytes: i64,
+}
+
+/// `google.rpc.Status`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ProtoStatus {
+    /// gRPC status code (`google.rpc.Code`).
+    #[prost(int32, tag = "1")]
+    pub code: i32,
+    /// Human-readable diagnostic message.
+    #[prost(string, tag = "2")]
+    pub message: String,
+}
+
+impl ProtoStatus {
+    /// Constructs an `OK` status (`code = 0`).
+    #[must_use]
+    pub fn ok() -> Self {
+        Self {
+            code: GRPC_OK,
+            message: String::new(),
+        }
+    }
+
+    /// Constructs a non-OK status with `code` and `message`.
+    #[must_use]
+    pub fn error(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+/// `build.bazel.remote.execution.v2.SemVer`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct SemVer {
+    /// Major version number.
+    #[prost(int32, tag = "1")]
+    pub major: i32,
+    /// Minor version number.
+    #[prost(int32, tag = "2")]
+    pub minor: i32,
+    /// Patch version number.
+    #[prost(int32, tag = "3")]
+    pub patch: i32,
+    /// Pre-release label, if any.
+    #[prost(string, tag = "4")]
+    pub prerelease: String,
+}
+
+/// `build.bazel.remote.execution.v2.FindMissingBlobsRequest`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct FindMissingBlobsRequest {
+    /// Target REAPI `instance_name`.
+    #[prost(string, tag = "1")]
+    pub instance_name: String,
+    /// Blobs whose presence is being queried.
+    #[prost(message, repeated, tag = "2")]
+    pub blob_digests: Vec<ProtoDigest>,
+    /// Digest function enum value (`0` or `1` = SHA-256, `9` = BLAKE3).
+    #[prost(int32, tag = "3")]
+    pub digest_function: i32,
+}
+
+/// `build.bazel.remote.execution.v2.FindMissingBlobsResponse`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct FindMissingBlobsResponse {
+    /// Blobs absent from the CAS.
+    #[prost(message, repeated, tag = "2")]
+    pub missing_blob_digests: Vec<ProtoDigest>,
+}
+
+/// `build.bazel.remote.execution.v2.BatchReadBlobsRequest`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct BatchReadBlobsRequest {
+    /// Target REAPI `instance_name`.
+    #[prost(string, tag = "1")]
+    pub instance_name: String,
+    /// Digests of blobs to fetch.
+    #[prost(message, repeated, tag = "2")]
+    pub digests: Vec<ProtoDigest>,
+    /// Compressors the client can decode.
+    #[prost(int32, repeated, tag = "3")]
+    pub acceptable_compressors: Vec<i32>,
+    /// Digest function enum value.
+    #[prost(int32, tag = "4")]
+    pub digest_function: i32,
+}
+
+/// `build.bazel.remote.execution.v2.BatchReadBlobsResponse.Response`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct BatchReadBlobsResponseEntry {
+    /// Requested blob digest.
+    #[prost(message, optional, tag = "1")]
+    pub digest: Option<ProtoDigest>,
+    /// Raw (or compressed) blob bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: Vec<u8>,
+    /// Per-blob status.
+    #[prost(message, optional, tag = "3")]
+    pub status: Option<ProtoStatus>,
+    /// Compressor applied to `data`.
+    #[prost(int32, tag = "4")]
+    pub compressor: i32,
+}
+
+/// `build.bazel.remote.execution.v2.BatchReadBlobsResponse`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct BatchReadBlobsResponse {
+    /// Per-digest read outcomes.
+    #[prost(message, repeated, tag = "1")]
+    pub responses: Vec<BatchReadBlobsResponseEntry>,
+}
+
+/// `build.bazel.remote.execution.v2.BatchUpdateBlobsRequest.Request`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct BatchUpdateBlobsRequestEntry {
+    /// Expected blob digest.
+    #[prost(message, optional, tag = "1")]
+    pub digest: Option<ProtoDigest>,
+    /// Raw (or compressed) blob bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub data: Vec<u8>,
+    /// Compressor applied to `data`.
+    #[prost(int32, tag = "3")]
+    pub compressor: i32,
+}
+
+/// `build.bazel.remote.execution.v2.BatchUpdateBlobsRequest`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct BatchUpdateBlobsRequest {
+    /// Target REAPI `instance_name`.
+    #[prost(string, tag = "1")]
+    pub instance_name: String,
+    /// Individual blob upload requests.
+    #[prost(message, repeated, tag = "2")]
+    pub requests: Vec<BatchUpdateBlobsRequestEntry>,
+    /// Digest function enum value.
+    #[prost(int32, tag = "5")]
+    pub digest_function: i32,
+}
+
+/// `build.bazel.remote.execution.v2.BatchUpdateBlobsResponse.Response`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct BatchUpdateBlobsResponseEntry {
+    /// Uploaded blob digest.
+    #[prost(message, optional, tag = "1")]
+    pub digest: Option<ProtoDigest>,
+    /// Per-blob upload status.
+    #[prost(message, optional, tag = "2")]
+    pub status: Option<ProtoStatus>,
+}
+
+/// `build.bazel.remote.execution.v2.BatchUpdateBlobsResponse`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct BatchUpdateBlobsResponse {
+    /// Per-blob upload outcomes.
+    #[prost(message, repeated, tag = "1")]
+    pub responses: Vec<BatchUpdateBlobsResponseEntry>,
+}
+
+/// `build.bazel.remote.execution.v2.GetActionResultRequest`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct GetActionResultRequest {
+    /// Target REAPI `instance_name`.
+    #[prost(string, tag = "1")]
+    pub instance_name: String,
+    /// Action digest whose result is queried.
+    #[prost(message, optional, tag = "2")]
+    pub action_digest: Option<ProtoDigest>,
+    /// Hint requesting stdout inlining.
+    #[prost(bool, tag = "3")]
+    pub inline_stdout: bool,
+    /// Hint requesting stderr inlining.
+    #[prost(bool, tag = "4")]
+    pub inline_stderr: bool,
+    /// Hint requesting output file inlining.
+    #[prost(string, repeated, tag = "5")]
+    pub inline_output_files: Vec<String>,
+    /// Digest function enum value.
+    #[prost(int32, tag = "6")]
+    pub digest_function: i32,
+}
+
+/// `build.bazel.remote.execution.v2.UpdateActionResultRequest`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct UpdateActionResultRequest {
+    /// Target REAPI `instance_name`.
+    #[prost(string, tag = "1")]
+    pub instance_name: String,
+    /// Action digest being stored.
+    #[prost(message, optional, tag = "2")]
+    pub action_digest: Option<ProtoDigest>,
+    /// Action result payload.
+    #[prost(message, optional, tag = "3")]
+    pub action_result: Option<ActionResult>,
+    /// Digest function enum value.
+    #[prost(int32, tag = "5")]
+    pub digest_function: i32,
+}
+
+/// `build.bazel.remote.execution.v2.GetCapabilitiesRequest`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct GetCapabilitiesRequest {
+    /// Target REAPI `instance_name`.
+    #[prost(string, tag = "1")]
+    pub instance_name: String,
+}
+
+/// `build.bazel.remote.execution.v2.ActionCacheUpdateCapabilities`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ActionCacheUpdateCapabilities {
+    /// Whether `UpdateActionResult` is permitted.
+    #[prost(bool, tag = "1")]
+    pub update_enabled: bool,
+}
+
+/// `build.bazel.remote.execution.v2.CacheCapabilities`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct CacheCapabilities {
+    /// Supported digest function enum values.
+    #[prost(int32, repeated, tag = "1")]
+    pub digest_functions: Vec<i32>,
+    /// Action cache update permissions.
+    #[prost(message, optional, tag = "2")]
+    pub action_cache_update_capabilities: Option<ActionCacheUpdateCapabilities>,
+    /// Maximum aggregate byte size of a batch CAS RPC.
+    #[prost(int64, tag = "4")]
+    pub max_batch_total_size_bytes: i64,
+    /// Policy for absolute symlinks.
+    #[prost(int32, tag = "5")]
+    pub symlink_absolute_path_strategy: i32,
+    /// Supported compressors for CAS reads.
+    #[prost(int32, repeated, tag = "6")]
+    pub supported_compressors: Vec<i32>,
+    /// Supported compressors for batch CAS updates.
+    #[prost(int32, repeated, tag = "7")]
+    pub supported_batch_update_compressors: Vec<i32>,
+}
+
+/// `build.bazel.remote.execution.v2.ServerCapabilities`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ServerCapabilities {
+    /// CAS and Action Cache capabilities.
+    #[prost(message, optional, tag = "1")]
+    pub cache_capabilities: Option<CacheCapabilities>,
+    /// Lowest supported REAPI semantic version.
+    #[prost(message, optional, tag = "4")]
+    pub low_api_version: Option<SemVer>,
+    /// Highest supported REAPI semantic version.
+    #[prost(message, optional, tag = "5")]
+    pub high_api_version: Option<SemVer>,
+}
+
+/// `google.bytestream.ReadRequest`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ReadRequest {
+    /// Resource name (`[<instance>/]blobs/<hash>/<size>`).
+    #[prost(string, tag = "1")]
+    pub resource_name: String,
+    /// Starting byte offset.
+    #[prost(int64, tag = "2")]
+    pub read_offset: i64,
+    /// Maximum bytes to return (`0` means read to end).
+    #[prost(int64, tag = "3")]
+    pub read_limit: i64,
+}
+
+/// `google.bytestream.ReadResponse`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct ReadResponse {
+    /// Chunk of response bytes (field tag 10 per `bytestream.proto`).
+    #[prost(bytes = "vec", tag = "10")]
+    pub data: Vec<u8>,
+}
+
+/// `google.bytestream.WriteRequest`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct WriteRequest {
+    /// Resource name (`[<instance>/]uploads/<uuid>/blobs/<hash>/<size>`).
+    #[prost(string, tag = "1")]
+    pub resource_name: String,
+    /// Byte offset of `data` within the upload stream.
+    #[prost(int64, tag = "2")]
+    pub write_offset: i64,
+    /// `true` on the final chunk of the upload.
+    #[prost(bool, tag = "3")]
+    pub finish_write: bool,
+    /// Chunk bytes (field tag 10 per `bytestream.proto`).
+    #[prost(bytes = "vec", tag = "10")]
+    pub data: Vec<u8>,
+}
+
+/// `google.bytestream.WriteResponse`.
+#[derive(Clone, PartialEq, Eq, Message)]
+pub struct WriteResponse {
+    /// Total committed uncompressed byte length.
+    #[prost(int64, tag = "1")]
+    pub committed_size: i64,
+}
 
 /// Maximum decoded gRPC request body buffered for unary RPCs (`64 MiB`).
 pub const MAX_GRPC_BODY_BYTES: usize = 64 * 1024 * 1024;

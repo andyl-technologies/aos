@@ -1,11 +1,15 @@
 //! Nix binary cache surface helpers: [`NixStorePath`], [`NixBindingSpec`],
-//! [`build_virtual_store_tree`], [`DEFAULT_NIX_STORE_DIR`], and [`NixCache`].
+//! [`NarNode`], Nix base-32 codecs, [`nar_content_digest`],
+//! [`build_virtual_store_tree`], [`DEFAULT_NIX_STORE_DIR`], and `NixCache`.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
+use terrane_nar::base32 as nar_base32;
+use terrane_nar::nar::{Lit as NarLit, encode as nar_encode, parse as nar_parse};
 use terrane_nar::store_path::{DEFAULT_STORE_DIR, StorePath};
+use terrane_surfaces::nix::nar_content_id;
 #[cfg(any(
     feature = "gateway",
     feature = "direct-fs",
@@ -15,7 +19,7 @@ use terrane_nar::store_path::{DEFAULT_STORE_DIR, StorePath};
 ))]
 use terrane_surfaces::nix::{
     NixBindingPayload, NixBindingWalMeta, decode_nix_wal_meta_details,
-    encode_nix_wal_meta_with_details, nar_content_id, nix_binding_metadata_digest,
+    encode_nix_wal_meta_with_details, nix_binding_metadata_digest,
 };
 
 #[cfg(any(
@@ -58,6 +62,188 @@ use crate::types::tree::{TreeEntry, TreeNode};
 
 /// Canonical Nix store root directory (`/nix/store`).
 pub const DEFAULT_NIX_STORE_DIR: &str = "/nix/store";
+
+/// Canonical Nix Archive (`nix-archive-1`) filesystem tree node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NarNode {
+    /// Regular file with executable permission bit and raw file contents.
+    File {
+        /// Whether the executable permission bit is set.
+        executable: bool,
+        /// Raw file bytes.
+        contents: Vec<u8>,
+    },
+    /// Symbolic link with raw target path bytes.
+    Symlink {
+        /// Symlink target bytes.
+        target: Vec<u8>,
+    },
+    /// Directory containing entries sorted strictly ascending by byte name.
+    Dir {
+        /// `(entry_name, child_node)` pairs.
+        entries: Vec<(Vec<u8>, Self)>,
+    },
+}
+
+impl NarNode {
+    /// Returns `true` if every directory entry name is valid and strictly
+    /// ascending in unsigned byte order.
+    #[must_use]
+    pub fn is_canonical(&self) -> bool {
+        self.to_lit().is_canonical()
+    }
+
+    /// Encodes this canonical [`NarNode`] into `nix-archive-1` NAR bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidInput`] if this node is not canonical.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let lit = self.to_lit();
+        if !lit.is_canonical() {
+            return Err(Error::invalid_input("cannot encode non-canonical NAR node")
+                .with_operation("nar_encode"));
+        }
+        Ok(nar_encode(&lit))
+    }
+
+    /// Parses canonical `nix-archive-1` NAR bytes into a [`NarNode`], returning
+    /// `None` on any syntax, padding, ordering, or trailing-byte violation.
+    #[must_use]
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        nar_parse(bytes).as_ref().map(Self::from_lit)
+    }
+
+    fn to_lit(&self) -> NarLit {
+        match self {
+            Self::File {
+                executable,
+                contents,
+            } => NarLit::File {
+                executable: *executable,
+                contents: contents.clone(),
+            },
+            Self::Symlink { target } => NarLit::Symlink(target.clone()),
+            Self::Dir { entries } => NarLit::Dir(
+                entries
+                    .iter()
+                    .map(|(name, child)| (name.clone(), child.to_lit()))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn from_lit(lit: &NarLit) -> Self {
+        match lit {
+            NarLit::File {
+                executable,
+                contents,
+            } => Self::File {
+                executable: *executable,
+                contents: contents.clone(),
+            },
+            NarLit::Symlink(target) => Self::Symlink {
+                target: target.clone(),
+            },
+            NarLit::Dir(entries) => Self::Dir {
+                entries: entries
+                    .iter()
+                    .map(|(name, child)| (name.clone(), Self::from_lit(child)))
+                    .collect(),
+            },
+        }
+    }
+}
+
+/// Encodes raw digest bytes into canonical Nix base-32 UTF-8 text.
+#[must_use]
+pub fn encode_nix_base32(digest: &[u8]) -> String {
+    nar_base32::encode_string(digest)
+}
+
+/// Encodes raw digest bytes into canonical Nix base-32 ASCII bytes.
+#[must_use]
+pub fn encode_nix_base32_bytes(digest: &[u8]) -> Vec<u8> {
+    nar_base32::encode(digest)
+}
+
+/// Decodes canonical Nix base-32 ASCII bytes into a digest of exactly
+/// `out_len` bytes, returning `None` on invalid characters, length, or
+/// non-zero leftover top bits.
+#[must_use]
+pub fn decode_nix_base32(out_len: usize, text: &[u8]) -> Option<Vec<u8>> {
+    nar_base32::decode(out_len, text)
+}
+
+/// Returns `true` if `ch` belongs to the Nix base-32 alphabet.
+#[must_use]
+pub const fn is_nix_base32_char(ch: u8) -> bool {
+    nar_base32::is_char(ch)
+}
+
+/// Computes the domain-separated Terrane NAR content digest for raw NAR bytes.
+#[must_use]
+pub fn nar_content_digest(nar_bytes: &[u8]) -> ObjectDigest {
+    ObjectDigest::from_core(nar_content_id(nar_bytes))
+}
+
+/// Decompresses a Zstd-compressed NAR payload with a strict decompressed byte
+/// ceiling using Terrane's hardened Zstd codec.
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::IntegrityViolation`] if `compressed` is malformed or would
+/// expand beyond `max_bytes`.
+#[cfg(any(
+    feature = "archive",
+    feature = "trees",
+    feature = "gateway",
+    feature = "direct-fs",
+    feature = "direct-s3",
+    feature = "direct-gcs",
+    feature = "test-support",
+))]
+pub fn decompress_nar_zstd_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    use terrane_pack::{HardenedZstdCodec, ZstdCodec as _};
+
+    HardenedZstdCodec::default()
+        .decompress_bounded(compressed, max_bytes)
+        .map_err(|err| {
+            Error::new(
+                ErrorKind::IntegrityViolation,
+                format!("decompress zstd NAR payload: {err}"),
+            )
+            .with_operation("decompress_nar_zstd_bounded")
+        })
+}
+
+/// Compresses a canonical NAR payload using Terrane's hardened Zstd codec.
+///
+/// # Errors
+///
+/// Returns [`ErrorKind::IntegrityViolation`] if Zstd compression fails.
+#[cfg(any(
+    feature = "archive",
+    feature = "trees",
+    feature = "gateway",
+    feature = "direct-fs",
+    feature = "direct-s3",
+    feature = "direct-gcs",
+    feature = "test-support",
+))]
+pub fn compress_nar_zstd(nar_bytes: &[u8]) -> Result<Vec<u8>> {
+    use terrane_pack::{HardenedZstdCodec, ZstdCodec as _};
+
+    HardenedZstdCodec::default()
+        .compress(nar_bytes)
+        .map_err(|err| {
+            Error::new(
+                ErrorKind::IntegrityViolation,
+                format!("compress zstd NAR payload: {err}"),
+            )
+            .with_operation("compress_nar_zstd")
+        })
+}
 
 /// Validated Nix store path (`<32-char-nixbase32-hash>-<name>`).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -571,6 +757,24 @@ impl NixCache<ReadWrite> {
         narinfo: &[u8],
         refs: &[(NixStorePath, ObjectDigest)],
     ) -> Result<WalPublishReceipt> {
+        self.put_binding_with_attested_at(store_path, nar_bytes, narinfo, refs, None)
+            .await
+    }
+
+    /// Publishes a Nix store-path realization into `ns = "nix"` atomically,
+    /// optionally specifying an explicit writer `attested_at` Unix timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] on encoding, upload, or WAL publication failure.
+    pub async fn put_binding_with_attested_at(
+        &self,
+        store_path: &NixStorePath,
+        nar_bytes: &[u8],
+        narinfo: &[u8],
+        refs: &[(NixStorePath, ObjectDigest)],
+        attested_at: Option<u64>,
+    ) -> Result<WalPublishReceipt> {
         let mut session = self.domain.begin_write()?;
         let nar_receipt = session.put_bytes(nar_bytes).await?;
 
@@ -617,13 +821,54 @@ impl NixCache<ReadWrite> {
                 })?;
 
         let ns = Namespace::parse("nix")?;
-        let content_id = ObjectDigest::from_core(nar_content_id(nar_bytes));
-        let entry = WalEntrySpec::live(
+        let content_id = nar_content_digest(nar_bytes);
+        let mut entry = WalEntrySpec::live(
             ns,
             store_path.hash().as_bytes().to_vec(),
             content_id,
             encoded_wal_meta,
         );
+        if let Some(ts) = attested_at {
+            entry = entry.with_attested_at(ts);
+        }
         self.domain.publish_wal(&delta, &[entry]).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nar_node_and_base32_round_trip() {
+        let node = NarNode::Dir {
+            entries: vec![
+                (
+                    b"bin".to_vec(),
+                    NarNode::File {
+                        executable: true,
+                        contents: b"#!/bin/sh\necho ok\n".to_vec(),
+                    },
+                ),
+                (
+                    b"link".to_vec(),
+                    NarNode::Symlink {
+                        target: b"bin".to_vec(),
+                    },
+                ),
+            ],
+        };
+        assert!(node.is_canonical());
+        let encoded = node.encode().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(NarNode::parse(&encoded), Some(node));
+
+        let digest = nar_content_digest(&encoded);
+        let b32 = encode_nix_base32(digest.as_bytes());
+        assert_eq!(b32.len(), 52);
+        assert!(b32.bytes().all(is_nix_base32_char));
+        assert_eq!(
+            decode_nix_base32(32, b32.as_bytes()),
+            Some(digest.as_bytes().to_vec())
+        );
     }
 }

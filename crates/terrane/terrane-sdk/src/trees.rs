@@ -49,7 +49,10 @@ use terrane_core::history::{History, MergeBaseResult};
 use terrane_core::ident::FILE_DOMAIN;
 use terrane_core::refs::{REFS_NAMESPACE, RefOp, RefSpace, decode_ref_op, encode_ref_op};
 use terrane_core::tree::Node;
-use terrane_format::commit::{StoredCommit, decode_commit};
+use terrane_format::commit::{
+    Ed25519StrictScheme, SignatureScheme as _, StoredCommit, decode_commit,
+    preimage as commit_preimage,
+};
 use terrane_format::manifest::decode_manifest;
 use terrane_format::node::{StoredEntry, StoredNode, decode_node};
 use terrane_format::tree_id::{root_id, written_nodes};
@@ -57,12 +60,13 @@ use terrane_format::tree_load::tree_load;
 use tokio::sync::OnceCell;
 
 use crate::client::{
-    AccessMode, DomainClient, ReadOnly, ReadOnlyDomainClient, ReadWrite, TerraneClient,
+    AccessMode, DomainClient, ReadOnly, ReadOnlyDomainClient, ReadWrite, StoreInfo, TerraneClient,
     WalEntrySpec, WalPublishReceipt, WriteSession,
 };
 use crate::error::{Error, ErrorKind, Result};
 use crate::index::{IndexBuilder, LoadedIndex};
 use crate::io::BlobReader;
+use crate::types::crypto::PublicKey;
 use crate::types::ids::{BlobId, CommitId, FileId, ObjectDigest, ObjectKind, TreeId};
 use crate::types::naming::{Domain, EntryPath, Namespace, RefName};
 use crate::types::provenance::Selector;
@@ -231,11 +235,22 @@ pub struct CommitInfo {
     pub message: String,
     /// Authoring capability token digest embedded in the signed commit.
     pub signer_token_id: ObjectDigest,
+    /// Verified Ed25519 public key that signed this commit.
+    pub signer: PublicKey,
 }
 
 impl CommitInfo {
-    fn from_stored(commit_id: CommitId, stored: StoredCommit) -> Self {
-        Self {
+    fn from_stored(commit_id: CommitId, stored: StoredCommit) -> Result<Self> {
+        let signer_bytes: [u8; 32] = stored.signer.as_slice().try_into().map_err(|_| {
+            Error::new(
+                ErrorKind::IntegrityViolation,
+                format!("commit {commit_id} has invalid signer key length"),
+            )
+            .with_operation("load_commit")
+            .with_subject(commit_id.to_string())
+        })?;
+        let signer = PublicKey::from_bytes(signer_bytes)?;
+        Ok(Self {
             commit_id,
             tree_id: TreeId::from_core(stored.tree),
             parents: stored
@@ -247,7 +262,8 @@ impl CommitInfo {
             time: stored.time,
             message: stored.message,
             signer_token_id: ObjectDigest::from_core(stored.token),
-        }
+            signer,
+        })
     }
 }
 
@@ -794,7 +810,7 @@ impl<M: AccessMode> DomainClient<M> {
     /// if CBOR decoding fails, or another [`Error`] on transport failure.
     pub async fn load_commit(&self, commit_id: CommitId) -> Result<CommitInfo> {
         let stored = self.load_stored_commit(commit_id.to_core()).await?;
-        Ok(CommitInfo::from_stored(commit_id, stored))
+        CommitInfo::from_stored(commit_id, stored)
     }
 
     /// Loads a canonical Prolly directory [`TreeNode`] by its root [`TreeId`],
@@ -1224,25 +1240,40 @@ impl<M: AccessMode> DomainClient<M> {
     // -----------------------------------------------------------------------
 
     async fn load_stored_commit(&self, id: Digest) -> Result<StoredCommit> {
+        let cid = CommitId::from_core(id);
         let raw = self
             .get_object(ObjectKind::Commit, ObjectDigest::from_core(id))
             .await?
             .ok_or_else(|| {
-                Error::new(
-                    ErrorKind::NotFound,
-                    format!("commit {} not found", CommitId::from_core(id)),
-                )
-                .with_operation("load_commit")
-                .with_subject(CommitId::from_core(id).to_string())
+                Error::new(ErrorKind::NotFound, format!("commit {cid} not found"))
+                    .with_operation("load_commit")
+                    .with_subject(cid.to_string())
             })?;
-        decode_commit(&raw).map_err(|err| {
+        let stored = decode_commit(&raw).map_err(|err| {
             Error::new(
                 ErrorKind::IntegrityViolation,
-                format!("decode commit {}: {err}", CommitId::from_core(id)),
+                format!("decode commit {cid}: {err}"),
             )
             .with_operation("load_commit")
-            .with_subject(CommitId::from_core(id).to_string())
-        })
+            .with_subject(cid.to_string())
+        })?;
+        let pre = commit_preimage(&stored).map_err(|err| {
+            Error::new(
+                ErrorKind::IntegrityViolation,
+                format!("commit {cid} signing preimage failed: {err}"),
+            )
+            .with_operation("load_commit")
+            .with_subject(cid.to_string())
+        })?;
+        if !Ed25519StrictScheme.verify(&stored.signer, &pre, &stored.signature) {
+            return Err(Error::new(
+                ErrorKind::IntegrityViolation,
+                format!("commit {cid} failed strict Ed25519 signature verification"),
+            )
+            .with_operation("load_commit")
+            .with_subject(cid.to_string()));
+        }
+        Ok(stored)
     }
 
     async fn load_commit_ancestors(
@@ -2471,6 +2502,26 @@ impl<M: AccessMode> SyncTerraneClient<M> {
         } else {
             self.runtime.block_on(fut)
         }
+    }
+
+    /// Synchronously fetches the store's `STORE` descriptor metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] on transport, missing descriptor, or integrity failure.
+    pub fn store_info(&self) -> Result<StoreInfo> {
+        let client = self.client.clone();
+        self.block_on(async move { client.store_info().await })
+    }
+
+    /// Synchronously loads and verifies a signed commit object by [`CommitId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] if absent or if signature/CBOR verification fails.
+    pub fn load_commit(&self, domain: &Domain, commit_id: CommitId) -> Result<CommitInfo> {
+        let dom = self.client.domain(domain.clone());
+        self.block_on(async move { dom.load_commit(commit_id).await })
     }
 
     /// Synchronously resolves a [`RefName`] in `domain`.
