@@ -4,7 +4,6 @@
   mkSystem,
   pkgs,
   qualificationImage ? false,
-  forwardObserverToCrucible ? false,
   extraRuntimeModules ? [],
   extraHostModule ? "",
   additionalClosures ? [],
@@ -15,7 +14,6 @@
   };
   observer = import ./_ability-execution-observer.nix {
     inherit lib pkgs;
-    forwardToCrucible = forwardObserverToCrucible;
   };
   source = builtins.path {
     path = ./_native-reference-filesystem-configuration.nix;

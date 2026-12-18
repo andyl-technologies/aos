@@ -226,7 +226,7 @@ pub(crate) fn handle_create(
         return Ok(());
     }
 
-    // Host sandbox creation metadata timestamp (not Crucible simulation state).
+    // Host sandbox creation metadata timestamp (outside deterministic state).
     #[allow(clippy::disallowed_methods)]
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -711,7 +711,7 @@ pub(crate) async fn handle_fork(
         return Ok(());
     }
 
-    // Host sandbox creation metadata timestamp (not Crucible simulation state).
+    // Host sandbox creation metadata timestamp (outside deterministic state).
     #[allow(clippy::disallowed_methods)]
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)

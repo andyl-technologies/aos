@@ -80,8 +80,9 @@ plan across a worker fleet. Submit independent `pkg-*` outputs as separate
 builds when you want package-level cluster parallelism; their successful store
 outputs remain reusable by a later `all` build.
 Individual `pkg-*` outputs remain lazy: evaluating `pkg-openjdk-24`, for
-example, does not inspect or realize Crucible merely to enumerate the package
-set. Add new package files through `pkgs/default.nix` filesystem discovery, and
+example, does not inspect or realize unrelated packages merely to enumerate the
+package set. Add new package files through `pkgs/default.nix` filesystem
+discovery, and
 add explicit package aliases to its `packageNames` inventory, so this property
 remains true.
 

@@ -22,7 +22,7 @@
 #   modules/       — NixOS-style configuration modules (including tests)
 #   systems/       — Golden image definitions (auto-discovered)
 #   qualification/ — Release qualification contract and scenario catalog
-#   tests/         — Repository check tree and fleet/Crucible/build suites
+#   tests/         — Repository check tree and fleet/build suites
 {
   system ? builtins.currentSystem,
   crossSystem ? null,

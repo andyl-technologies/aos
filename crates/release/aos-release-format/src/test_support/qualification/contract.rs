@@ -21,7 +21,6 @@ use serde_json::{Value, json};
 pub fn contract() -> Result<QualificationContract> {
     let requirements = [
         ("ability-native-adapter-matrix", "staging", "release", true),
-        ("ability-crucible-baseline", "staging", "release", false),
         ("ability-native-activation", "staging", "release", false),
         ("ability-native-kubernetes", "staging", "release", false),
         ("ability-native-recovery", "staging", "release", false),
@@ -347,7 +346,6 @@ fn profiles() -> Value {
                 },
                 "require_complete_matrix": false,
                 "requirements": [
-                    "ability-crucible-baseline",
                     "ability-native-activation",
                     "ability-native-adapter-matrix",
                     "ability-native-kubernetes",
@@ -381,7 +379,6 @@ fn profiles() -> Value {
                 },
                 "require_complete_matrix": false,
                 "requirements": [
-                    "ability-crucible-baseline",
                     "ability-native-activation",
                     "ability-native-adapter-matrix",
                     "ability-native-kubernetes",
@@ -430,7 +427,6 @@ fn profiles() -> Value {
                 },
                 "require_complete_matrix": true,
                 "requirements": [
-                    "ability-crucible-baseline",
                     "ability-native-activation",
                     "ability-native-adapter-matrix",
                     "ability-native-kubernetes",

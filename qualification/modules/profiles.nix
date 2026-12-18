@@ -40,7 +40,6 @@
     "ability-native-activation"
     "ability-native-kubernetes"
     "ability-native-recovery"
-    "ability-crucible-baseline"
     "ability-native-adapter-matrix"
   ];
 
