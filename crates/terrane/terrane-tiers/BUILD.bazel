@@ -24,6 +24,7 @@ rust_library(
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = [
         "//crates/terrane/terrane-core:terrane_core",
+        "//crates/terrane/terrane-sdk:terrane_sdk_full",
         "//crates/terrane/terrane-store:terrane_store",
     ] + aos_crates_deps([
         "bytes",
@@ -39,6 +40,7 @@ rust_test(
     name = "terrane_tiers_test",
     crate = ":terrane_tiers",
     deps = aos_crates_deps([
+        "ed25519-dalek",
         "tempfile",
     ]),
 )

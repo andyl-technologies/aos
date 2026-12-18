@@ -3,7 +3,7 @@
 //! Privilege-isolated by construction: holds no network stack, authorization
 //! tokens, or object store writers. Serves metadata from a validated structural
 //! index and obtains verity-sealed file descriptors exclusively through
-//! `terrane-host-ipc` from `terrane-cached`.
+//! `terrane-sdk`'s network-less `host-cache` IPC client from `terrane-cached`.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
@@ -27,16 +27,16 @@ use rustix::fs::{FileType, fstat};
 use terrane_config::daemon_rt::{init_tracing, sd_notify};
 use terrane_fuse::FuseError;
 use terrane_fuse::server::{
-    FuseServer, IndexStamp, LeaseGuard, LeaseRenewer, LoadedIndex, ServerConfig, ShutdownHandle,
-    UnixCacheClient,
+    DEFAULT_MAX_KEYS_PER_LEASE, FuseServer, HostCacheClient, IndexStamp, LeaseGuard,
+    LeaseRenewerConfig, LoadedIndex, ServerConfig, ShutdownHandle,
 };
-use terrane_index::file_id;
 use terrane_mount::MountError;
 use terrane_mount::linux::{
     MountLock, attach_detached_mount, detach_mount_fd, detach_top_mount, mount_fuse_detached,
     mount_fuse_dev,
 };
 use terrane_mount::surface::ReaderMode;
+use terrane_sdk::index::compute_file_id;
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static RELOAD: AtomicBool = AtomicBool::new(false);
@@ -225,9 +225,10 @@ fn resolve_mount_lock_path(cli: &Cli, cache_socket: &Path, mountpoint: &Path) ->
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("/run/terrane"));
-    let digest = file_id(mountpoint.as_os_str().as_bytes());
+    let digest = compute_file_id(mountpoint.as_os_str().as_bytes());
     let hex = digest.to_string();
-    dir.join(format!("mount-{}.lock", &hex[..16]))
+    let short = hex.strip_prefix("blake3:").unwrap_or(&hex);
+    dir.join(format!("mount-{}.lock", &short[..16]))
 }
 
 fn stat_index_file(path: &Path) -> Option<IndexStamp> {
@@ -306,7 +307,7 @@ struct Cli {
 
     /// Maximum content keys pinned per host-cache lease before partitioning
     /// automatically across multiple leases.
-    #[arg(long, default_value_t = UnixCacheClient::DEFAULT_MAX_KEYS_PER_LEASE)]
+    #[arg(long, default_value_t = DEFAULT_MAX_KEYS_PER_LEASE)]
     max_keys_per_lease: usize,
 
     /// Path to the advisory `flock` lock file serializing mount installations
@@ -382,28 +383,37 @@ fn validate_inherited_fuse_fd(raw_fd: i32) -> Result<OwnedFd, String> {
 fn acquire_or_borrow_lease(
     cli: &Cli,
     index: &LoadedIndex,
-    cache: &Arc<UnixCacheClient>,
-) -> Result<Arc<LeaseGuard<UnixCacheClient>>, String> {
+    cache: &HostCacheClient,
+) -> Result<LeaseGuard<HostCacheClient>, String> {
     match cli.lease {
-        Some(id) => Ok(Arc::new(LeaseGuard::borrowed(Arc::clone(cache), id))),
+        Some(id) => Ok(cache.borrow_lease(id)),
         None => {
             let keys = index.collect_lease_keys();
-            let partitioned = cache
-                .acquire_leases_partitioned(&keys, cli.lease_ttl, cli.max_keys_per_lease)
-                .map_err(|err| format!("acquire host-cache lease: {err}"))?;
-            Ok(Arc::new(LeaseGuard::owned_partitioned(
-                Arc::clone(cache),
-                partitioned,
-            )))
+            cache
+                .acquire_lease_partitioned(&keys, cli.lease_ttl, None, cli.max_keys_per_lease)
+                .map_err(|err| format!("acquire host-cache lease: {err}"))
         }
     }
+}
+
+fn attach_auto_renewal(
+    cli: &Cli,
+    lease: LeaseGuard<HostCacheClient>,
+) -> Result<LeaseGuard<HostCacheClient>, String> {
+    if !lease.is_armed() {
+        return Ok(lease);
+    }
+    let ttl = cli.lease_ttl.max(1);
+    let interval = Duration::from_secs((ttl / 3).max(1));
+    lease
+        .with_auto_renewal(LeaseRenewerConfig::new(ttl, interval))
+        .map_err(|err| format!("start background lease renewer: {err}"))
 }
 
 struct Generation {
     lease_id: u64,
     shutdown: ShutdownHandle,
     join: thread::JoinHandle<Result<(), FuseError>>,
-    _renewer: Option<LeaseRenewer>,
 }
 
 fn detach_mount_retrying_eintr(mountpoint: &Path) -> Result<(), MountError> {
@@ -428,26 +438,9 @@ fn detach_mount_retrying_eintr(mountpoint: &Path) -> Result<(), MountError> {
     }))
 }
 
-fn start_lease_renewer(
-    cli: &Cli,
-    cache: &Arc<UnixCacheClient>,
-    lease: &LeaseGuard<UnixCacheClient>,
-) -> Result<Option<LeaseRenewer>, String> {
-    if !lease.owns_lease() {
-        return Ok(None);
-    }
-    LeaseRenewer::start(
-        Arc::clone(cache),
-        lease.lease_ids().to_vec(),
-        cli.lease_ttl.max(1),
-    )
-    .map(Some)
-    .map_err(|err| format!("start background lease renewer: {err}"))
-}
-
 fn start_mounted_generation(
     index: LoadedIndex,
-    cache: &Arc<UnixCacheClient>,
+    cache: &HostCacheClient,
     cli: &Cli,
     cache_socket: &Path,
     mode: ReaderMode,
@@ -456,7 +449,8 @@ fn start_mounted_generation(
     beneath: bool,
 ) -> Result<Generation, String> {
     let lease = acquire_or_borrow_lease(cli, &index, cache)?;
-    let lease_id = lease.lease_id();
+    let lease_id = lease.primary_id();
+    let owns_lease = lease.is_armed();
 
     let file = OpenOptions::new()
         .read(true)
@@ -468,18 +462,13 @@ fn start_mounted_generation(
     let config = ServerConfig {
         mode,
         lease_id,
-        owns_lease: lease.owns_lease(),
+        owns_lease,
         passthrough: cli.passthrough,
         workers: cli.workers.max(1),
         uid: cli.uid.unwrap_or(0),
         gid: cli.gid.unwrap_or(0),
         for_writable_lower: cli.for_writable_lower,
     };
-    let server = Arc::new(
-        FuseServer::with_lease(index, config, Arc::clone(cache), Arc::clone(&lease))
-            .map_err(|err| format!("initialize FUSE server: {err}"))?,
-    );
-    let shutdown = server.shutdown_handle();
 
     // SAFETY: `getuid` and `getgid` are thread-safe, infallible POSIX queries.
     let (default_uid, default_gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -493,12 +482,20 @@ fn start_mounted_generation(
         .map_err(|err| format!("read mount lock {}: {err}", lock_path.display()))?
         .saturating_add(1);
 
-    let join = match mount_fuse_detached(fuse_fd.as_fd(), 0o040_555, uid, gid) {
+    let (shutdown, join) = match mount_fuse_detached(fuse_fd.as_fd(), 0o040_555, uid, gid) {
         Ok(detached) => {
             if beneath {
-                // Spawn the replacement generation's worker threads BEFORE
-                // `move_mount(MOVE_MOUNT_BENEATH)` so `FUSE_INIT` is answered
-                // immediately once the mount becomes visible.
+                // Seccomp is already active in following mode; start lease
+                // renewal and spawn the replacement generation's worker threads
+                // BEFORE `move_mount(MOVE_MOUNT_BENEATH)` so `FUSE_INIT` is
+                // answered immediately once the mount becomes visible.
+                let lease = Arc::new(attach_auto_renewal(cli, lease)?);
+                let server = Arc::new(
+                    FuseServer::with_lease(index, config, cache.clone(), lease)
+                        .map_err(|err| format!("initialize FUSE server: {err}"))?,
+                );
+                let shutdown = server.shutdown_handle();
+
                 let join = thread::Builder::new()
                     .name("terrane-fuse-gen".to_owned())
                     .spawn(move || server.serve(fuse_fd))
@@ -536,11 +533,11 @@ fn start_mounted_generation(
                     tracing::warn!(error = %err, "failed to persist mount lock sequence");
                 }
                 drop(mount_lock);
-                join
+                (shutdown, join)
             } else {
                 // Initial mount: attach first, drop capabilities (in pinned mode)
-                // and install seccomp BEFORE spawning workers so every worker
-                // thread inherits the hardened sandbox.
+                // and install seccomp BEFORE spawning the renewer and worker
+                // threads so every background thread inherits the hardened sandbox.
                 attach_detached_mount(detached.as_fd(), mountpoint, false).map_err(|err| {
                     format!("attach FUSE mount onto {}: {err}", mountpoint.display())
                 })?;
@@ -555,10 +552,18 @@ fn start_mounted_generation(
                 }
                 install_fuse_seccomp(mode == ReaderMode::Following)?;
 
-                thread::Builder::new()
+                let lease = Arc::new(attach_auto_renewal(cli, lease)?);
+                let server = Arc::new(
+                    FuseServer::with_lease(index, config, cache.clone(), lease)
+                        .map_err(|err| format!("initialize FUSE server: {err}"))?,
+                );
+                let shutdown = server.shutdown_handle();
+
+                let join = thread::Builder::new()
                     .name("terrane-fuse-gen".to_owned())
                     .spawn(move || server.serve(fuse_fd))
-                    .map_err(|err| format!("spawn FUSE generation thread: {err}"))?
+                    .map_err(|err| format!("spawn FUSE generation thread: {err}"))?;
+                (shutdown, join)
             }
         }
         Err(MountError::Io { source, .. })
@@ -581,10 +586,18 @@ fn start_mounted_generation(
             }
             install_fuse_seccomp(mode == ReaderMode::Following)?;
 
-            thread::Builder::new()
+            let lease = Arc::new(attach_auto_renewal(cli, lease)?);
+            let server = Arc::new(
+                FuseServer::with_lease(index, config, cache.clone(), lease)
+                    .map_err(|err| format!("initialize FUSE server: {err}"))?,
+            );
+            let shutdown = server.shutdown_handle();
+
+            let join = thread::Builder::new()
                 .name("terrane-fuse-gen".to_owned())
                 .spawn(move || server.serve(fuse_fd))
-                .map_err(|err| format!("spawn FUSE generation thread: {err}"))?
+                .map_err(|err| format!("spawn FUSE generation thread: {err}"))?;
+            (shutdown, join)
         }
         Err(err) => {
             return Err(format!(
@@ -594,32 +607,19 @@ fn start_mounted_generation(
         }
     };
 
-    let renewer = match start_lease_renewer(cli, cache, &lease) {
-        Ok(renewer) => renewer,
-        Err(err) => {
-            shutdown.request_shutdown();
-            let _ = join.join();
-            return Err(err);
-        }
-    };
-
     Ok(Generation {
         lease_id,
         shutdown,
         join,
-        _renewer: renewer,
     })
 }
 
 fn join_generation(generation: Generation) -> Result<(), String> {
-    let Generation { join, _renewer, .. } = generation;
-    let res = match join.join() {
+    match generation.join.join() {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(format!("FUSE serve loop failed: {err}")),
         Err(_) => Err("FUSE generation supervisor thread panicked".to_owned()),
-    };
-    drop(_renewer);
-    res
+    }
 }
 
 fn run_inherited_fd(
@@ -627,31 +627,31 @@ fn run_inherited_fd(
     cache_socket: &Path,
     raw_fd: i32,
     index: LoadedIndex,
-    cache: Arc<UnixCacheClient>,
+    cache: HostCacheClient,
     mode: ReaderMode,
 ) -> Result<(), String> {
     let fuse_fd = validate_inherited_fuse_fd(raw_fd)?;
     let lease = acquire_or_borrow_lease(cli, &index, &cache)?;
     let config = ServerConfig {
         mode,
-        lease_id: lease.lease_id(),
-        owns_lease: lease.owns_lease(),
+        lease_id: lease.primary_id(),
+        owns_lease: lease.is_armed(),
         passthrough: cli.passthrough,
         workers: cli.workers.max(1),
         uid: cli.uid.unwrap_or(0),
         gid: cli.gid.unwrap_or(0),
         for_writable_lower: cli.for_writable_lower,
     };
-    let server = Arc::new(
-        FuseServer::with_lease(index, config, Arc::clone(&cache), Arc::clone(&lease))
-            .map_err(|err| format!("initialize FUSE server: {err}"))?,
-    );
     if mode == ReaderMode::Pinned {
         preserve_cache_socket_group_access(cache_socket)?;
         drop_all_capabilities()?;
     }
     install_fuse_seccomp(false)?;
-    let mut renewer = start_lease_renewer(cli, &cache, &lease)?;
+    let lease = Arc::new(attach_auto_renewal(cli, lease)?);
+    let server = Arc::new(
+        FuseServer::with_lease(index, config, cache, lease)
+            .map_err(|err| format!("initialize FUSE server: {err}"))?,
+    );
 
     let shutdown = server.shutdown_handle();
     let done = Arc::new(AtomicBool::new(false));
@@ -673,9 +673,6 @@ fn run_inherited_fd(
         .map_err(|err| format!("FUSE serve loop failed: {err}"));
     let _ = sd_notify("STOPPING=1");
     done.store(true, Ordering::Release);
-    if let Some(ref mut r) = renewer {
-        r.stop();
-    }
     let _ = signal_watcher.join();
     serve_res
 }
@@ -687,7 +684,7 @@ fn run_mounted(
     mountpoint: &Path,
     initial_index: LoadedIndex,
     initial_stamp: IndexStamp,
-    cache: Arc<UnixCacheClient>,
+    cache: HostCacheClient,
     mode: ReaderMode,
 ) -> Result<(), String> {
     let lock_path = resolve_mount_lock_path(cli, cache_socket, mountpoint);
@@ -845,7 +842,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let (index, initial_stamp) = LoadedIndex::load_file_with_stamp(index_path, cli.require_verity)
         .map_err(|err| format!("load structural index {}: {err}", index_path.display()))?;
 
-    let cache = Arc::new(UnixCacheClient::new(cache_socket.to_path_buf()));
+    let cache = HostCacheClient::new(cache_socket.to_path_buf());
     let mode: ReaderMode = cli.mode.into();
 
     if let Some(raw_fd) = cli.fuse_fd {
@@ -903,24 +900,18 @@ mod tests {
     }
 
     #[test]
-    fn following_reload_deduplicates_identical_stamps_even_on_sighup() {
-        let stamp_v1 = IndexStamp {
-            dev: 1,
-            ino: 100,
-            len: 4096,
-            mtime_secs: 1_700_000_000,
-            mtime_nsec: 123,
-            ctime_secs: 1_700_000_000,
-            ctime_nsec: 123,
+    fn following_reload_deduplicates_identical_stamps_even_on_sighup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let p1 = tmp.path().join("v1.index");
+        std::fs::write(&p1, b"v1")?;
+        let Some(stamp_v1) = stat_index_file(&p1) else {
+            panic!("failed to stat temp index file");
         };
-        let stamp_v2 = IndexStamp {
-            ino: 101,
-            ..stamp_v1
-        };
-        let stamp_v3 = IndexStamp {
-            ino: 102,
-            ..stamp_v1
-        };
+        let mut stamp_v2 = stamp_v1;
+        stamp_v2.ino = stamp_v1.ino.wrapping_add(1);
+        let mut stamp_v3 = stamp_v1;
+        stamp_v3.ino = stamp_v1.ino.wrapping_add(2);
 
         // Initial active generation has stamp_v1.
         let mut last_stamp = stamp_v1;
@@ -947,5 +938,6 @@ mod tests {
             decide_following_reload(stamp_v3, last_stamp),
             ReloadDecision::SwapGeneration
         );
+        Ok(())
     }
 }
