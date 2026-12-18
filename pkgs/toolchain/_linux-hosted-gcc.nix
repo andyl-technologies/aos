@@ -83,17 +83,17 @@ in
         name = "unpack";
         script = ''
           mkdir gcc-${version}
-          (cd $src && tar cf - .) | (cd gcc-${version} && tar xf -)
+          tar xJf "$src" --strip-components=1 -C gcc-${version}
           cd gcc-${version}
           chmod -R u+w .
 
           for dependency in gmp mpfr mpc isl; do
             mkdir "$dependency"
           done
-          (cd ${sources.gmp} && tar cf - .) | (cd gmp && tar xf -)
-          (cd ${sources.mpfr} && tar cf - .) | (cd mpfr && tar xf -)
-          (cd ${sources.mpc} && tar cf - .) | (cd mpc && tar xf -)
-          (cd ${sources.isl} && tar cf - .) | (cd isl && tar xf -)
+          tar xJf ${sources.gmp} --strip-components=1 -C gmp
+          tar xJf ${sources.mpfr} --strip-components=1 -C mpfr
+          tar xzf ${sources.mpc} --strip-components=1 -C mpc
+          tar xJf ${sources.isl} --strip-components=1 -C isl
           chmod -R u+w gmp mpfr mpc isl
 
           AOS_RUNTIME_SHELL="$CONFIG_SHELL" \

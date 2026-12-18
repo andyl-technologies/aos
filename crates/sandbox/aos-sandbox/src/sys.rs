@@ -59,7 +59,7 @@ pub fn peer_cred(fd: BorrowedFd<'_>) -> io::Result<PeerCred> {
 /// # Errors
 /// Returns an I/O error if the UID is not present in the host user database.
 pub fn lookup_user(uid: u32) -> io::Result<(String, u32, Vec<u32>)> {
-    let mut buf = vec![0i8; 16_384];
+    let mut buf = vec![0 as libc::c_char; 16_384];
     let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut result: *mut libc::passwd = std::ptr::null_mut();
 
@@ -126,7 +126,7 @@ pub fn lookup_user(uid: u32) -> io::Result<(String, u32, Vec<u32>)> {
 pub fn lookup_uid_by_name(name: &str) -> io::Result<u32> {
     let cname = CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in username"))?;
-    let mut buf = vec![0i8; 16_384];
+    let mut buf = vec![0 as libc::c_char; 16_384];
     let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut result: *mut libc::passwd = std::ptr::null_mut();
 
@@ -157,7 +157,7 @@ pub fn lookup_uid_by_name(name: &str) -> io::Result<u32> {
 /// Resolves a host UID to its login username via `getpwuid_r`.
 #[must_use]
 pub fn lookup_username(uid: u32) -> Option<String> {
-    let mut buf = vec![0i8; 16_384];
+    let mut buf = vec![0 as libc::c_char; 16_384];
     let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut result: *mut libc::passwd = std::ptr::null_mut();
 
@@ -184,7 +184,7 @@ pub fn lookup_username(uid: u32) -> Option<String> {
 /// Resolves a host GID to its group name via `getgrgid_r`.
 #[must_use]
 pub fn lookup_groupname(gid: u32) -> Option<String> {
-    let mut buf = vec![0i8; 16_384];
+    let mut buf = vec![0 as libc::c_char; 16_384];
     let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
     let mut result: *mut libc::group = std::ptr::null_mut();
 
@@ -215,7 +215,7 @@ pub fn lookup_groupname(gid: u32) -> Option<String> {
 pub fn lookup_gid_by_name(name: &str) -> io::Result<u32> {
     let cname = CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in group name"))?;
-    let mut buf = vec![0i8; 16_384];
+    let mut buf = vec![0 as libc::c_char; 16_384];
     let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
     let mut result: *mut libc::group = std::ptr::null_mut();
 
