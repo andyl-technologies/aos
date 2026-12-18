@@ -103,10 +103,12 @@
     else key;
 
   dependencies = builtins.mapAttrs (_: node:
-    lib.unique (
-      builtins.map checkReference (references node.input ++ node.after)
-      ++ lib.optionals (node.handler.kind == "composition") (
-        node.handler.children ++ builtins.map checkReference (references node.handler.exports)
+    builtins.sort builtins.lessThan (
+      lib.unique (
+        builtins.map checkReference (references node.input ++ node.after)
+        ++ lib.optionals (node.handler.kind == "composition") (
+          node.handler.children ++ builtins.map checkReference (references node.handler.exports)
+        )
       )
     ))
   indexed;
