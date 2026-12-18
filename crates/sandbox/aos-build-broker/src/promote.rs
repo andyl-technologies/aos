@@ -33,15 +33,11 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use sha2::{Digest as _, Sha256, Sha512};
-use terrane_catalog::provenance::{ScopedLabel, TrustScope, Variant};
-use terrane_catalog::wal::{EntryKind, WalEntry};
-use terrane_core::base::Digest;
-use terrane_format::manifest::store_file;
-use terrane_nar::{DEFAULT_STORE_DIR, Lit, StorePath, base32};
-use terrane_surfaces::nix::catalog::{
-    Config as NixCatalogConfig, NIX_NAMESPACE, NixBinding, NixBindingPayload, NixBindingWalMeta,
-    binding_valid, nar_content_id, nix_binding_metadata_digest,
+use terrane_sdk::surfaces::nix::{
+    DEFAULT_NIX_STORE_DIR, NarNode, NixBindingSpec, NixStorePath, decode_nix_base32,
+    encode_nix_base32, is_nix_base32_char, nar_content_digest,
 };
+use terrane_sdk::{BlobId, ObjectDigest};
 use thiserror::Error;
 
 use crate::scope::{domain_leq, validate_domain};
@@ -202,10 +198,10 @@ pub struct PromoteRequest<'a> {
     /// Complete set of in-scope store paths allowed to be recorded as references.
     pub allowed_refs: &'a BTreeSet<String>,
     /// Optional content-pinned NAR digests for known `allowed_refs` paths.
-    pub ref_nar_hashes: &'a BTreeMap<String, Digest>,
+    pub ref_nar_hashes: &'a BTreeMap<String, ObjectDigest>,
     /// Optional FOD `(hash_algo, expected_hash)` to verify before promotion.
     pub fod_hash: Option<(&'a str, &'a str)>,
-    /// Attestation timestamp (Unix seconds) written into [`WalEntry`].
+    /// Attestation timestamp (Unix seconds) written into the Terrane WAL entry.
     pub attested_at: u64,
     /// Maximum scanned payload bytes permitted for this output.
     pub max_bytes: u64,
@@ -221,7 +217,7 @@ pub struct PromotedOutput {
     pub domain: String,
     /// Verified in-memory canonical filesystem tree scanned under `openat2`
     /// (used to materialize `.broker-store` without re-reading worker `/work`).
-    pub tree: Lit,
+    pub tree: NarNode,
     /// Deterministic canonical uncompressed NAR bytes.
     pub nar_bytes: Vec<u8>,
     /// Independently computed SHA-256 digest of `nar_bytes`.
@@ -232,10 +228,10 @@ pub struct PromotedOutput {
     pub nar_size: u64,
     /// Verified direct Nix store references restricted to `allowed_refs`.
     pub references: Vec<String>,
-    /// Validated Terrane [`NixBinding`] ready for catalog indexing.
-    pub nix_binding: NixBinding,
-    /// Terrane [`WalEntry`] ready for writer WAL submission in `target_domain`.
-    pub wal_entry: WalEntry,
+    /// Validated Terrane [`NixBindingSpec`] ready for catalog publication.
+    pub nix_binding: NixBindingSpec,
+    /// Writer attestation Unix timestamp (seconds) for WAL publication.
+    pub attested_at: u64,
 }
 
 /// Verified build output produced by [`promote_output_streaming`] without
@@ -261,7 +257,7 @@ pub struct StreamedPromotedOutput {
     /// Verified direct Nix store references restricted to `allowed_refs`.
     pub references: Vec<String>,
     /// Optional content digests for each referenced store path.
-    pub ref_nar_hashes: BTreeMap<String, Digest>,
+    pub ref_nar_hashes: BTreeMap<String, ObjectDigest>,
 }
 
 /// Declarative Nix output reference and requisite policy extracted from
@@ -689,7 +685,7 @@ fn classify_absolute_symlink(
     let mut components = rest.split('/');
     let base = components.next().unwrap_or("");
     let store_root = format!("/nix/store/{base}");
-    if StorePath::parse(base.as_bytes()).is_none()
+    if NixStorePath::parse_base(base).is_err()
         || (store_root != self_store_path && !allowed_refs.contains(&store_root))
     {
         return Err(PromoteError::SymlinkEscape {
@@ -733,10 +729,10 @@ fn check_external_subpath_confined(
     Ok(())
 }
 
-fn lookup_in_lit<'a>(root: &'a Lit, dir_path: &[Vec<u8>], name: &[u8]) -> Option<&'a Lit> {
+fn lookup_in_lit<'a>(root: &'a NarNode, dir_path: &[Vec<u8>], name: &[u8]) -> Option<&'a NarNode> {
     let mut current = root;
     for comp in dir_path {
-        let Lit::Dir(entries) = current else {
+        let NarNode::Dir { entries } = current else {
             return None;
         };
         let idx = entries
@@ -744,7 +740,7 @@ fn lookup_in_lit<'a>(root: &'a Lit, dir_path: &[Vec<u8>], name: &[u8]) -> Option
             .ok()?;
         current = &entries[idx].1;
     }
-    let Lit::Dir(entries) = current else {
+    let NarNode::Dir { entries } = current else {
         return None;
     };
     let idx = entries
@@ -764,7 +760,7 @@ fn validate_symlink_syntax(rel_path: &str, target: &[u8]) -> Result<(), PromoteE
 }
 
 fn resolve_symlink_in_tree(
-    root: &Lit,
+    root: &NarNode,
     start_dir: &[Vec<u8>],
     initial_target: &[u8],
     rel_path: &str,
@@ -809,7 +805,10 @@ fn resolve_symlink_in_tree(
             continue;
         }
 
-        if let Some(Lit::Symlink(next_target)) = lookup_in_lit(root, &cur_dir, &seg) {
+        if let Some(NarNode::Symlink {
+            target: next_target,
+        }) = lookup_in_lit(root, &cur_dir, &seg)
+        {
             hops += 1;
             if hops > MAX_SYMLINK_HOPS {
                 return Err(PromoteError::SymlinkEscape {
@@ -859,20 +858,20 @@ fn resolve_symlink_in_tree(
 /// (up to [`MAX_SYMLINK_HOPS`] = 40 hops), rejecting cycles, chained relative
 /// symlink escapes, and out-of-scope absolute store-path targets.
 fn validate_tree_symlinks(
-    root: &Lit,
+    root: &NarNode,
     allowed_refs: &BTreeSet<String>,
     self_store_path: &str,
 ) -> Result<(), PromoteError> {
     fn walk(
-        root: &Lit,
-        node: &Lit,
+        root: &NarNode,
+        node: &NarNode,
         dir_path: &mut Vec<Vec<u8>>,
         rel_prefix: &str,
         allowed_refs: &BTreeSet<String>,
         self_store_path: &str,
     ) -> Result<(), PromoteError> {
         match node {
-            Lit::Dir(entries) => {
+            NarNode::Dir { entries } => {
                 for (name, child) in entries {
                     let child_rel = if rel_prefix.is_empty() {
                         String::from_utf8_lossy(name).into_owned()
@@ -880,7 +879,7 @@ fn validate_tree_symlinks(
                         format!("{rel_prefix}/{}", String::from_utf8_lossy(name))
                     };
                     match child {
-                        Lit::Symlink(target) => {
+                        NarNode::Symlink { target } => {
                             resolve_symlink_in_tree(
                                 root,
                                 dir_path,
@@ -890,7 +889,7 @@ fn validate_tree_symlinks(
                                 self_store_path,
                             )?;
                         }
-                        Lit::Dir(_) => {
+                        NarNode::Dir { .. } => {
                             dir_path.push(name.clone());
                             walk(
                                 root,
@@ -902,12 +901,12 @@ fn validate_tree_symlinks(
                             )?;
                             dir_path.pop();
                         }
-                        Lit::File { .. } => {}
+                        NarNode::File { .. } => {}
                     }
                 }
                 Ok(())
             }
-            Lit::Symlink(target) => {
+            NarNode::Symlink { target } => {
                 if rel_prefix.is_empty() && dir_path.is_empty() {
                     validate_symlink_syntax(rel_prefix, target)?;
                     if target[0] != b'/' {
@@ -942,7 +941,7 @@ fn validate_tree_symlinks(
                     )
                 }
             }
-            Lit::File { .. } => Ok(()),
+            NarNode::File { .. } => Ok(()),
         }
     }
 
@@ -950,7 +949,7 @@ fn validate_tree_symlinks(
     walk(root, root, &mut dir_path, "", allowed_refs, self_store_path)
 }
 
-/// Validates a parsed canonical NAR [`Lit`] tree: enforces `max_entries` and
+/// Validates a parsed canonical NAR [`NarNode`] tree: enforces `max_entries` and
 /// [`MAX_OUTPUT_SCAN_DEPTH`], rejects invalid entry names (empty, `.`, `..`,
 /// `/`, or NUL), and runs full tree-aware symlink validation
 /// ([`MAX_SYMLINK_HOPS`] = 40) against `allowed_refs` and `self_store_path`.
@@ -959,13 +958,13 @@ fn validate_tree_symlinks(
 /// Returns [`PromoteError::LimitExceeded`] or [`PromoteError::SymlinkEscape`]
 /// when the tree violates count, depth, naming, or symlink confinement checks.
 pub fn validate_lit_tree(
-    tree: &Lit,
+    tree: &NarNode,
     allowed_refs: &BTreeSet<String>,
     self_store_path: &str,
     max_entries: usize,
 ) -> Result<(), PromoteError> {
     fn walk_meta(
-        node: &Lit,
+        node: &NarNode,
         rel_prefix: &str,
         depth: usize,
         remaining_entries: &mut usize,
@@ -984,7 +983,7 @@ pub fn validate_lit_tree(
         }
         *remaining_entries -= 1;
 
-        if let Lit::Dir(entries) = node {
+        if let NarNode::Dir { entries } = node {
             for (name, child) in entries {
                 if name.is_empty()
                     || name.as_slice() == b"."
@@ -1056,7 +1055,7 @@ impl ScanState {
         rel_path: &str,
         expected_dev: libc::dev_t,
         expected_ino: libc::ino_t,
-    ) -> Result<Lit, PromoteError> {
+    ) -> Result<NarNode, PromoteError> {
         let fd = openat2_strict(
             dir_fd,
             c_name,
@@ -1096,7 +1095,7 @@ impl ScanState {
             });
         }
         self.remaining_bytes -= len;
-        Ok(Lit::File {
+        Ok(NarNode::File {
             executable,
             contents,
         })
@@ -1107,7 +1106,7 @@ impl ScanState {
         dir_fd: OwnedFd,
         rel_prefix: &str,
         depth: usize,
-    ) -> Result<Lit, PromoteError> {
+    ) -> Result<NarNode, PromoteError> {
         if depth > MAX_OUTPUT_SCAN_DEPTH {
             return Err(PromoteError::LimitExceeded {
                 reason: format!(
@@ -1179,7 +1178,7 @@ impl ScanState {
         names.sort();
 
         let dir_borrowed = guard.fd();
-        let mut children: Vec<(Vec<u8>, Lit)> = Vec::with_capacity(names.len());
+        let mut children: Vec<(Vec<u8>, NarNode)> = Vec::with_capacity(names.len());
         for name in names {
             let child_rel = if rel_prefix.is_empty() {
                 String::from_utf8_lossy(&name).into_owned()
@@ -1246,7 +1245,7 @@ impl ScanState {
                                 &child_rel,
                             )?;
                             validate_symlink_syntax(&child_rel, &target)?;
-                            children.push((name, Lit::Symlink(target)));
+                            children.push((name, NarNode::Symlink { target }));
                         }
                         other => {
                             return Err(PromoteError::UnsupportedFileType {
@@ -1279,7 +1278,7 @@ impl ScanState {
                     })?;
                     self.charge_bytes(u64::try_from(target.len()).unwrap_or(u64::MAX), &child_rel)?;
                     validate_symlink_syntax(&child_rel, &target)?;
-                    children.push((name, Lit::Symlink(target)));
+                    children.push((name, NarNode::Symlink { target }));
                 }
                 Err(source) => {
                     return Err(PromoteError::Io {
@@ -1290,7 +1289,7 @@ impl ScanState {
             }
         }
 
-        Ok(Lit::Dir(children))
+        Ok(NarNode::Dir { entries: children })
     }
 }
 
@@ -1326,7 +1325,7 @@ pub fn scan_output_tree_under_anchor(
     allowed_refs: &BTreeSet<String>,
     self_store_path: &str,
     max_bytes: u64,
-) -> Result<Lit, PromoteError> {
+) -> Result<NarNode, PromoteError> {
     scan_output_tree_under_anchor_with_limits(
         anchor_dir,
         rel_components,
@@ -1344,7 +1343,7 @@ fn scan_output_tree_under_anchor_with_limits(
     self_store_path: &str,
     max_bytes: u64,
     max_entries: usize,
-) -> Result<Lit, PromoteError> {
+) -> Result<NarNode, PromoteError> {
     let display_full = if rel_components.is_empty() {
         anchor_dir.display().to_string()
     } else {
@@ -1474,7 +1473,7 @@ fn scan_output_tree_under_anchor_with_limits(
                         &display_full,
                     )?;
                     validate_symlink_syntax(&display_full, &target)?;
-                    Lit::Symlink(target)
+                    NarNode::Symlink { target }
                 }
                 other => {
                     return Err(PromoteError::UnsupportedFileType {
@@ -1509,7 +1508,7 @@ fn scan_output_tree_under_anchor_with_limits(
                 &display_full,
             )?;
             validate_symlink_syntax(&display_full, &target)?;
-            Lit::Symlink(target)
+            NarNode::Symlink { target }
         }
         Err(source) => {
             return Err(PromoteError::Io {
@@ -1525,7 +1524,7 @@ fn scan_output_tree_under_anchor_with_limits(
 
 /// Scans `output_root` strictly using Linux `openat2(RESOLVE_BENEATH |
 /// RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` into a canonical
-/// [`terrane_nar::Lit`] tree.
+/// [`NarNode`] tree.
 ///
 /// Rejects symlink escapes, `..` traversal, FIFOs, device nodes, and sockets.
 /// Production callers scanning guest-writable worker trees should prefer
@@ -1540,7 +1539,7 @@ pub fn scan_output_tree(
     allowed_refs: &BTreeSet<String>,
     self_store_path: &str,
     max_bytes: u64,
-) -> Result<Lit, PromoteError> {
+) -> Result<NarNode, PromoteError> {
     let parent = output_root.parent().ok_or_else(|| PromoteError::Io {
         path: output_root.display().to_string(),
         source: io::Error::new(io::ErrorKind::InvalidInput, "output_root has no parent"),
@@ -1568,13 +1567,14 @@ pub fn scan_output_tree(
 ///
 /// Returns [`PromoteError::Catalog`] if `tree` is not canonical (unsorted or
 /// invalid directory entry names).
-pub fn serialize_canonical_nar(tree: &Lit) -> Result<Vec<u8>, PromoteError> {
+pub fn serialize_canonical_nar(tree: &NarNode) -> Result<Vec<u8>, PromoteError> {
     if !tree.is_canonical() {
         return Err(PromoteError::Catalog(
             "scanned output tree is not canonical".to_string(),
         ));
     }
-    Ok(terrane_nar::encode(tree))
+    tree.encode()
+        .map_err(|err| PromoteError::Catalog(err.to_string()))
 }
 
 /// Scans `bytes` for Nix store path references (`/nix/store/<32-nixbase32>-...`)
@@ -1587,8 +1587,8 @@ pub fn serialize_canonical_nar(tree: &Lit) -> Result<Vec<u8>, PromoteError> {
 pub fn scan_store_references(bytes: &[u8], allowed_refs: &BTreeSet<String>) -> Vec<String> {
     let mut allowed_by_hash: BTreeMap<[u8; 32], String> = BTreeMap::new();
     for path in allowed_refs {
-        if let Some(sp) = StorePath::parse_full(DEFAULT_STORE_DIR, path.as_bytes())
-            && let Ok(hash_arr) = <[u8; 32]>::try_from(sp.hash.as_slice())
+        if let Ok(sp) = NixStorePath::parse_full(path, DEFAULT_NIX_STORE_DIR)
+            && let Ok(hash_arr) = <[u8; 32]>::try_from(sp.hash().as_bytes())
         {
             allowed_by_hash.insert(hash_arr, path.clone());
         }
@@ -1606,7 +1606,7 @@ pub fn scan_store_references(bytes: &[u8], allowed_refs: &BTreeSet<String>) -> V
             let hash_start = idx + prefix.len();
             let hash_slice = &bytes[hash_start..hash_start + 32];
             if bytes.get(hash_start + 32) == Some(&b'-')
-                && hash_slice.iter().copied().all(base32::is_char)
+                && hash_slice.iter().copied().all(is_nix_base32_char)
                 && let Ok(hash_arr) = <[u8; 32]>::try_from(hash_slice)
                 && let Some(full_path) = allowed_by_hash.get(&hash_arr)
             {
@@ -1663,7 +1663,7 @@ pub fn parse_expected_digest(expected_alg: &str, raw: &str) -> Result<[u8; 32], 
 
     if body.len() == 52 {
         let decoded =
-            base32::decode(32, body.as_bytes()).ok_or_else(|| PromoteError::InvalidFodHash {
+            decode_nix_base32(32, body.as_bytes()).ok_or_else(|| PromoteError::InvalidFodHash {
                 algo: expected_alg.to_string(),
                 expected: raw.to_string(),
             })?;
@@ -1759,7 +1759,7 @@ pub fn verify_fod_hash(
 /// RESOLVE_NO_MAGICLINKS)`, verifies confinement and optional FOD digest,
 /// serializes canonical NAR bytes, scans allowed store references, enforces
 /// Terrane disclosure lattice monotonicity, and emits a validated
-/// [`NixBinding`] and [`WalEntry`].
+/// [`NixBindingSpec`].
 ///
 /// # Errors
 ///
@@ -1795,8 +1795,8 @@ impl StreamingRefScanner {
     fn new(allowed_refs: &BTreeSet<String>) -> Self {
         let mut allowed_by_hash = BTreeMap::new();
         for path in allowed_refs {
-            if let Some(sp) = StorePath::parse_full(DEFAULT_STORE_DIR, path.as_bytes())
-                && let Ok(hash_arr) = <[u8; 32]>::try_from(sp.hash.as_slice())
+            if let Ok(sp) = NixStorePath::parse_full(path, DEFAULT_NIX_STORE_DIR)
+                && let Ok(hash_arr) = <[u8; 32]>::try_from(sp.hash().as_bytes())
             {
                 allowed_by_hash.insert(hash_arr, path.clone());
             }
@@ -1846,7 +1846,7 @@ impl StreamingRefScanner {
                 let hash_start = idx + prefix.len();
                 let hash_slice = &bytes[hash_start..hash_start + 32];
                 if bytes.get(hash_start + 32) == Some(&b'-')
-                    && hash_slice.iter().copied().all(base32::is_char)
+                    && hash_slice.iter().copied().all(is_nix_base32_char)
                     && let Ok(hash_arr) = <[u8; 32]>::try_from(hash_slice)
                     && let Some(full_path) = self.allowed_by_hash.get(&hash_arr)
                 {
@@ -1926,19 +1926,21 @@ enum MetaNode {
 }
 
 impl MetaNode {
-    fn to_shadow_lit(&self) -> Lit {
+    fn to_shadow_lit(&self) -> NarNode {
         match self {
-            Self::File { executable, .. } => Lit::File {
+            Self::File { executable, .. } => NarNode::File {
                 executable: *executable,
                 contents: Vec::new(),
             },
-            Self::Symlink(target) => Lit::Symlink(target.clone()),
-            Self::Dir(entries) => Lit::Dir(
-                entries
+            Self::Symlink(target) => NarNode::Symlink {
+                target: target.clone(),
+            },
+            Self::Dir(entries) => NarNode::Dir {
+                entries: entries
                     .iter()
                     .map(|(name, child)| (name.clone(), child.to_shadow_lit()))
                     .collect(),
-            ),
+            },
         }
     }
 }
@@ -2460,9 +2462,11 @@ pub fn promote_output_streaming(
         });
     }
 
-    let _store_path = StorePath::parse_full(DEFAULT_STORE_DIR, req.store_path.as_bytes())
-        .ok_or_else(|| PromoteError::InvalidStorePath {
-            path: req.store_path.to_string(),
+    let _store_path =
+        NixStorePath::parse_full(req.store_path, DEFAULT_NIX_STORE_DIR).map_err(|_| {
+            PromoteError::InvalidStorePath {
+                path: req.store_path.to_string(),
+            }
         })?;
 
     let display_full = if rel_components.is_empty() {
@@ -2800,7 +2804,7 @@ pub fn promote_output_streaming(
         }
     }
 
-    let ref_nar_hashes: BTreeMap<String, Digest> = references
+    let ref_nar_hashes: BTreeMap<String, ObjectDigest> = references
         .iter()
         .filter_map(|r| req.ref_nar_hashes.get(r).map(|d| (r.clone(), *d)))
         .collect();
@@ -2819,35 +2823,35 @@ pub fn promote_output_streaming(
     })
 }
 
-/// Constructs a validated Terrane [`NixBinding`] and [`WalEntry`] from a
-/// verified [`StreamedPromotedOutput`] and its complete canonical NAR bytes.
+/// Constructs a validated Terrane [`NixBindingSpec`] from a verified
+/// [`StreamedPromotedOutput`] and its complete canonical NAR bytes.
 ///
 /// # Errors
-/// Returns [`PromoteError`] if `streamed.store_path` is invalid, NAR chunking
-/// fails, or the resulting [`NixBinding`] fails Terrane catalog validation.
+/// Returns [`PromoteError`] if `streamed.store_path` is invalid.
 pub fn build_catalog_binding_from_nar(
     streamed: &StreamedPromotedOutput,
     nar_bytes: &[u8],
-) -> Result<(NixBinding, WalEntry), PromoteError> {
-    let store_path = StorePath::parse_full(DEFAULT_STORE_DIR, streamed.store_path.as_bytes())
-        .ok_or_else(|| PromoteError::InvalidStorePath {
+) -> Result<NixBindingSpec, PromoteError> {
+    let store_path = NixStorePath::parse_full(&streamed.store_path, DEFAULT_NIX_STORE_DIR)
+        .map_err(|_| PromoteError::InvalidStorePath {
             path: streamed.store_path.clone(),
         })?;
-    let mut pinned_refs: Vec<(StorePath, Digest)> = Vec::with_capacity(streamed.references.len());
+    let mut pinned_refs: Vec<(NixStorePath, ObjectDigest)> =
+        Vec::with_capacity(streamed.references.len());
     let mut ref_bases: Vec<String> = Vec::with_capacity(streamed.references.len());
     for ref_path in &streamed.references {
-        if let Some(sp) = StorePath::parse_full(DEFAULT_STORE_DIR, ref_path.as_bytes()) {
+        if let Ok(sp) = NixStorePath::parse_full(ref_path, DEFAULT_NIX_STORE_DIR) {
             let digest = streamed
                 .ref_nar_hashes
                 .get(ref_path)
                 .copied()
-                .unwrap_or(Digest::ZERO);
-            ref_bases.push(String::from_utf8_lossy(&sp.base()).into_owned());
+                .unwrap_or(ObjectDigest::ZERO);
+            ref_bases.push(sp.base_name());
             pinned_refs.push((sp, digest));
         }
     }
 
-    let nar_hash_b32 = base32::encode_string(&streamed.nar_hash_sha256);
+    let nar_hash_b32 = encode_nix_base32(&streamed.nar_hash_sha256);
     let narinfo_text = format!(
         "StorePath: {}\n\
          URL: nar/{nar_hash_b32}.nar\n\
@@ -2861,90 +2865,21 @@ pub fn build_catalog_binding_from_nar(
     );
     let narinfo = narinfo_text.into_bytes();
 
-    let catalog_nar_id = nar_content_id(nar_bytes);
-    let meta_digest_bytes = nix_binding_metadata_digest(&store_path, &narinfo, &pinned_refs);
-    let meta_digest = Digest::try_from(meta_digest_bytes.as_slice())
-        .map_err(|_| PromoteError::Catalog("invalid 32-byte metadata digest".to_string()))?;
-
-    let (nar_content_ref, _) = store_file(nar_bytes)
-        .map_err(|e| PromoteError::Catalog(format!("chunk NAR for Terrane manifest: {e}")))?;
-    let payload_bytes = NixBindingPayload {
-        store_path: store_path.clone(),
-        narinfo: narinfo.clone(),
-        refs: pinned_refs.clone(),
-        nar_content_ref,
-    }
-    .encode()
-    .map_err(|e| PromoteError::Catalog(e.to_string()))?;
-    let (payload_content_ref, _) = store_file(&payload_bytes)
-        .map_err(|e| PromoteError::Catalog(format!("chunk NixBindingPayload: {e}")))?;
-    let wal_meta = NixBindingWalMeta {
-        payload_content_ref,
-        nar_content_ref,
-        metadata_digest: meta_digest_bytes,
-    }
-    .encode()
-    .map_err(|e| PromoteError::Catalog(e.to_string()))?;
-
-    let wal_entry = WalEntry {
-        ns: NIX_NAMESPACE.to_vec(),
-        key: store_path.hash.clone(),
-        content_id: catalog_nar_id,
-        metadata: wal_meta.clone(),
-        attested_at: streamed.attested_at,
-        kind: EntryKind::Live,
-    };
-
-    let labels = vec![
-        ScopedLabel::new(
-            TrustScope::Origin,
-            b"domain".to_vec(),
-            streamed.domain.as_bytes().to_vec(),
-        ),
-        ScopedLabel::new(
-            TrustScope::Origin,
-            b"tier".to_vec(),
-            streamed.selector_tier.as_bytes().to_vec(),
-        ),
-    ];
-
-    let variant_id = Digest::new(*blake3::hash(nar_bytes).as_bytes());
-    let variant = Variant {
-        ns: NIX_NAMESPACE.to_vec(),
-        key: store_path.hash.clone(),
-        variant_id,
-        content_id: catalog_nar_id,
-        unsigned_payload_hash: meta_digest,
-        writer_token_id: Digest::ZERO,
-        raw_signature: Vec::new(),
-        labels,
-        attested_at: streamed.attested_at,
-        metadata: wal_meta,
-        kind: EntryKind::Live,
-    };
-
-    let nix_binding = NixBinding {
+    let catalog_nar_id = nar_content_digest(nar_bytes);
+    Ok(NixBindingSpec::new(
         store_path,
-        nar_hash: catalog_nar_id,
-        nar_size: streamed.nar_size,
-        refs: pinned_refs,
+        catalog_nar_id,
+        streamed.nar_size,
+        BlobId::inline(catalog_nar_id),
+        pinned_refs,
         narinfo,
-        variant,
-    };
-
-    if !binding_valid(&NixCatalogConfig::default(), &nix_binding) {
-        return Err(PromoteError::Catalog(
-            "constructed NixBinding failed Terrane validation".to_string(),
-        ));
-    }
-
-    Ok((nix_binding, wal_entry))
+    ))
 }
 
 /// Scans `<worker>/output`, verifies confinement and optional FOD digest,
 /// serializes canonical NAR bytes, scans allowed store references, enforces
 /// Terrane disclosure lattice monotonicity, and emits a validated
-/// [`NixBinding`] and [`WalEntry`].
+/// [`NixBindingSpec`].
 ///
 /// Production callers scanning guest-writable worker trees should prefer
 /// [`promote_output_under_anchor`] anchored on the root-owned sandbox directory.
@@ -2965,7 +2900,7 @@ fn promote_output_inner<F>(
     scan_tree: F,
 ) -> Result<PromotedOutput, PromoteError>
 where
-    F: FnOnce(&BTreeSet<String>, &str, u64) -> Result<Lit, PromoteError>,
+    F: FnOnce(&BTreeSet<String>, &str, u64) -> Result<NarNode, PromoteError>,
 {
     validate_domain(req.output_domain).map_err(|_| PromoteError::InvalidDomain {
         domain: req.output_domain.to_string(),
@@ -2980,14 +2915,16 @@ where
         });
     }
 
-    let store_path = StorePath::parse_full(DEFAULT_STORE_DIR, req.store_path.as_bytes())
-        .ok_or_else(|| PromoteError::InvalidStorePath {
-            path: req.store_path.to_string(),
+    let store_path =
+        NixStorePath::parse_full(req.store_path, DEFAULT_NIX_STORE_DIR).map_err(|_| {
+            PromoteError::InvalidStorePath {
+                path: req.store_path.to_string(),
+            }
         })?;
 
     let tree = scan_tree(req.allowed_refs, req.store_path, req.max_bytes)?;
     let flat_bytes = match &tree {
-        Lit::File { contents, .. } => Some(contents.as_slice()),
+        NarNode::File { contents, .. } => Some(contents.as_slice()),
         _ => None,
     };
 
@@ -3002,21 +2939,21 @@ where
 
     let references = scan_store_references(&nar_bytes, req.allowed_refs);
 
-    let mut pinned_refs: Vec<(StorePath, Digest)> = Vec::with_capacity(references.len());
+    let mut pinned_refs: Vec<(NixStorePath, ObjectDigest)> = Vec::with_capacity(references.len());
     let mut ref_bases: Vec<String> = Vec::with_capacity(references.len());
     for ref_path in &references {
-        if let Some(sp) = StorePath::parse_full(DEFAULT_STORE_DIR, ref_path.as_bytes()) {
+        if let Ok(sp) = NixStorePath::parse_full(ref_path, DEFAULT_NIX_STORE_DIR) {
             let digest = req
                 .ref_nar_hashes
                 .get(ref_path)
                 .copied()
-                .unwrap_or(Digest::ZERO);
-            ref_bases.push(String::from_utf8_lossy(&sp.base()).into_owned());
+                .unwrap_or(ObjectDigest::ZERO);
+            ref_bases.push(sp.base_name());
             pinned_refs.push((sp, digest));
         }
     }
 
-    let nar_hash_b32 = base32::encode_string(&nar_hash_sha256);
+    let nar_hash_b32 = encode_nix_base32(&nar_hash_sha256);
     let narinfo_text = format!(
         "StorePath: {}\n\
          URL: nar/{nar_hash_b32}.nar\n\
@@ -3029,82 +2966,15 @@ where
     );
     let narinfo = narinfo_text.into_bytes();
 
-    let catalog_nar_id = nar_content_id(&nar_bytes);
-    let meta_digest_bytes = nix_binding_metadata_digest(&store_path, &narinfo, &pinned_refs);
-    let meta_digest = Digest::try_from(meta_digest_bytes.as_slice())
-        .map_err(|_| PromoteError::Catalog("invalid 32-byte metadata digest".to_string()))?;
-
-    let (nar_content_ref, _) = store_file(&nar_bytes)
-        .map_err(|e| PromoteError::Catalog(format!("chunk NAR for Terrane manifest: {e}")))?;
-    let payload_bytes = NixBindingPayload {
-        store_path: store_path.clone(),
-        narinfo: narinfo.clone(),
-        refs: pinned_refs.clone(),
-        nar_content_ref,
-    }
-    .encode()
-    .map_err(|e| PromoteError::Catalog(e.to_string()))?;
-    let (payload_content_ref, _) = store_file(&payload_bytes)
-        .map_err(|e| PromoteError::Catalog(format!("chunk NixBindingPayload: {e}")))?;
-    let wal_meta = NixBindingWalMeta {
-        payload_content_ref,
-        nar_content_ref,
-        metadata_digest: meta_digest_bytes,
-    }
-    .encode()
-    .map_err(|e| PromoteError::Catalog(e.to_string()))?;
-
-    let wal_entry = WalEntry {
-        ns: NIX_NAMESPACE.to_vec(),
-        key: store_path.hash.clone(),
-        content_id: catalog_nar_id,
-        metadata: wal_meta.clone(),
-        attested_at: req.attested_at,
-        kind: EntryKind::Live,
-    };
-
-    let labels = vec![
-        ScopedLabel::new(
-            TrustScope::Origin,
-            b"domain".to_vec(),
-            req.output_domain.as_bytes().to_vec(),
-        ),
-        ScopedLabel::new(
-            TrustScope::Origin,
-            b"tier".to_vec(),
-            req.selector_tier.as_bytes().to_vec(),
-        ),
-    ];
-
-    let variant_id = Digest::new(*blake3::hash(&nar_bytes).as_bytes());
-    let variant = Variant {
-        ns: NIX_NAMESPACE.to_vec(),
-        key: store_path.hash.clone(),
-        variant_id,
-        content_id: catalog_nar_id,
-        unsigned_payload_hash: meta_digest,
-        writer_token_id: Digest::ZERO,
-        raw_signature: Vec::new(),
-        labels,
-        attested_at: req.attested_at,
-        metadata: wal_meta,
-        kind: EntryKind::Live,
-    };
-
-    let nix_binding = NixBinding {
+    let catalog_nar_id = nar_content_digest(&nar_bytes);
+    let nix_binding = NixBindingSpec::new(
         store_path,
-        nar_hash: catalog_nar_id,
+        catalog_nar_id,
         nar_size,
-        refs: pinned_refs,
+        BlobId::inline(catalog_nar_id),
+        pinned_refs,
         narinfo,
-        variant,
-    };
-
-    if !binding_valid(&NixCatalogConfig::default(), &nix_binding) {
-        return Err(PromoteError::Catalog(
-            "constructed NixBinding failed Terrane validation".to_string(),
-        ));
-    }
+    );
 
     Ok(PromotedOutput {
         store_path: req.store_path.to_string(),
@@ -3116,7 +2986,7 @@ where
         nar_size,
         references,
         nix_binding,
-        wal_entry,
+        attested_at: req.attested_at,
     })
 }
 
@@ -3167,13 +3037,16 @@ mod tests {
 
         assert_eq!(promoted.references, vec![ALLOWED_DEP.to_string()]);
         assert_eq!(promoted.domain, "private/team-a");
-        assert!(terrane_nar::parse(&promoted.nar_bytes).is_some());
-        assert!(binding_valid(
-            &NixCatalogConfig::default(),
-            &promoted.nix_binding
-        ));
-        assert!(NixBindingWalMeta::decode(&promoted.wal_entry.metadata).is_some());
-        assert_eq!(promoted.wal_entry.ns, b"nix");
+        assert!(NarNode::parse(&promoted.nar_bytes).is_some());
+        assert_eq!(
+            promoted
+                .nix_binding
+                .store_path
+                .full_path(DEFAULT_NIX_STORE_DIR),
+            OUT_PATH
+        );
+        assert_eq!(promoted.nix_binding.nar_size, promoted.nar_size);
+        assert_eq!(promoted.attested_at, 1_700_000_000);
     }
 
     #[test]
@@ -3301,10 +3174,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(promoted.domain, "public");
-        assert!(binding_valid(
-            &NixCatalogConfig::default(),
-            &promoted.nix_binding
-        ));
+        assert_eq!(
+            promoted
+                .nix_binding
+                .store_path
+                .full_path(DEFAULT_NIX_STORE_DIR),
+            OUT_PATH
+        );
+        assert_eq!(promoted.attested_at, 42);
     }
 
     #[test]

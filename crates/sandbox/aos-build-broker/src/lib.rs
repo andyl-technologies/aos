@@ -154,9 +154,8 @@ pub struct BrokerConfig {
     /// Optional `0o600` JSON file written by `aos-sandboxd` containing the
     /// parent sandbox's live [`aos_sandbox_core::spec::Network`] policy.
     pub network_policy_path: Option<PathBuf>,
-    /// Optional host Terrane `FsStore` directory receiving signed `ns = "nix"`
-    /// [`terrane_catalog::wal::WalSegment`] records and `TRNPACK` delta packs
-    /// for promoted outputs.
+    /// Optional host Terrane store directory receiving signed `ns = "nix"`
+    /// WAL segments and `TRNPACK` delta packs for promoted outputs.
     pub wal_dir: Option<PathBuf>,
     /// Optional host UID range `[first, first + span)` enforced via `SO_PEERCRED`
     /// on incoming `build.sock` and `reapi.sock` Unix socket connections.

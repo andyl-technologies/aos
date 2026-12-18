@@ -5,8 +5,8 @@
 //!
 //! 1. Ephemeral direct-PID-1 [`aos_sandbox_core::spec::Spec`] + `unit::argv` +
 //!    `unit::properties` planning.
-//! 2. Scoped `.trnindex` compilation via [`terrane_index::IndexBuilder::compile`]
-//!    and [`terrane_index::IndexView::validate_mount`] for a 64-path virtual
+//! 2. Scoped `.trnindex` compilation via [`terrane_sdk::index::IndexBuilder::compile`]
+//!    and [`terrane_sdk::index::IndexView::validate_mount`] for a 64-path virtual
 //!    `/nix/store`.
 //! 3. Live Unix-socket Nix worker wire round-trip (`Handshake` +
 //!    `AddTextToStore` + `IsValidPath` + `QueryPathInfo`).
@@ -20,14 +20,12 @@ use std::time::{Duration, Instant};
 use aos_sandbox_core::unit::{UnitHost, argv, properties};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
-use terrane_catalog::provenance::Variant;
-use terrane_catalog::wal::EntryKind;
-use terrane_core::base::{ContentRef, Digest};
-use terrane_core::tree::Node;
-use terrane_index::{IndexBuilder, IndexView};
-use terrane_nar::{StorePath, base32};
-use terrane_surfaces::nix::catalog::{NIX_NAMESPACE, NixBinding};
-use terrane_surfaces::reapi::{DigestAlg, digest_of};
+use terrane_sdk::index::{IndexBuilder, IndexView};
+use terrane_sdk::surfaces::nix::{
+    NixBindingSpec, NixStorePath, build_virtual_store_tree, encode_nix_base32,
+};
+use terrane_sdk::surfaces::reapi::{ReapiDigest, ReapiDigestAlg};
+use terrane_sdk::{BlobId, FileId, ObjectDigest};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 
@@ -178,23 +176,8 @@ fn bench_ephemeral_spec_planning(iterations: usize) -> LatencyStats {
     LatencyStats::from_samples(samples)
 }
 
-fn project_virtual_store_tree(closure: &BTreeMap<Vec<u8>, NixBinding>) -> Node {
-    let mut entries: BTreeMap<Vec<u8>, Node> = BTreeMap::new();
-    for binding in closure.values() {
-        entries.insert(
-            binding.store_path.base(),
-            Node::File {
-                executable: false,
-                size: binding.nar_size,
-                content: ContentRef::Inline(binding.nar_hash),
-            },
-        );
-    }
-    Node::Dir(entries.into_iter().collect())
-}
-
 fn bench_scoped_trnindex_64(iterations: usize) -> Result<LatencyStats, BrokerError> {
-    let mut closure: BTreeMap<Vec<u8>, NixBinding> = BTreeMap::new();
+    let mut closure: BTreeMap<String, NixBindingSpec> = BTreeMap::new();
     for idx in 0..64u32 {
         let seed = format!("bench-store-path-{idx:04}");
         let digest = Sha256::digest(seed.as_bytes());
@@ -202,48 +185,31 @@ fn bench_scoped_trnindex_64(iterations: usize) -> Result<LatencyStats, BrokerErr
         for (i, &b) in digest.iter().enumerate() {
             folded[i % 20] ^= b;
         }
-        let hash_bytes = base32::encode(&folded);
-        let name = format!("pkg-{idx:02}-1.0.0").into_bytes();
-        let sp = StorePath {
-            hash: hash_bytes.clone(),
-            name,
-        };
-        let d = Digest::new(*blake3::hash(seed.as_bytes()).as_bytes());
-        let binding = NixBinding {
-            store_path: sp,
-            nar_hash: d,
-            nar_size: 4096,
-            refs: Vec::new(),
-            narinfo: Vec::new(),
-            variant: Variant {
-                ns: NIX_NAMESPACE.to_vec(),
-                key: hash_bytes.clone(),
-                variant_id: d,
-                content_id: d,
-                unsigned_payload_hash: d,
-                writer_token_id: Digest::ZERO,
-                raw_signature: Vec::new(),
-                labels: Vec::new(),
-                attested_at: 1,
-                metadata: Vec::new(),
-                kind: EntryKind::Live,
-            },
-        };
-        closure.insert(hash_bytes, binding);
+        let hash_str = encode_nix_base32(&folded);
+        let name = format!("pkg-{idx:02}-1.0.0");
+        let sp = NixStorePath::new(hash_str.clone(), name)
+            .map_err(|e| BrokerError::Config(format!("invalid bench store path: {e}")))?;
+        let d = ObjectDigest::from_bytes(*blake3::hash(seed.as_bytes()).as_bytes());
+        let binding = NixBindingSpec::new(sp, d, 4096, BlobId::inline(d), Vec::new(), Vec::new());
+        closure.insert(hash_str, binding);
     }
 
+    let empty_subtrees = BTreeMap::new();
     let mut samples = Vec::with_capacity(iterations);
     for _ in 0..iterations {
-        let (elapsed, res) = time_sync(|| -> Result<usize, BrokerError> {
-            let root = project_virtual_store_tree(&closure);
-            let index_bytes = IndexBuilder::compile(&root, |cref| match cref {
-                ContentRef::Inline(d) | ContentRef::Chunked(d) => *d,
-            })
-            .map_err(|e| BrokerError::Config(format!("compile trnindex: {e}")))?;
-            let view = IndexView::validate_mount(&index_bytes)
-                .map_err(|e| BrokerError::Config(format!("validate trnindex: {e}")))?;
-            Ok(usize::from(view.lookup_child(0, b"nonexistent").is_none()) + index_bytes.len())
-        });
+        let (elapsed, res) =
+            time_sync(|| -> Result<usize, BrokerError> {
+                let root = build_virtual_store_tree(&closure, &empty_subtrees)
+                    .map_err(|e| BrokerError::Config(format!("build virtual store tree: {e}")))?;
+                let index = IndexBuilder::compile(&root, |blob_id| {
+                    FileId::from_bytes(blob_id.digest().into_bytes())
+                })
+                .map_err(|e| BrokerError::Config(format!("compile trnindex: {e}")))?;
+                let view = IndexView::validate_mount(index.as_bytes())
+                    .map_err(|e| BrokerError::Config(format!("validate trnindex: {e}")))?;
+                Ok(usize::from(view.lookup_child(0, b"nonexistent").is_none())
+                    + index.as_bytes().len())
+            });
         let _count = res?;
         samples.push(duration_to_us(elapsed));
     }
@@ -314,7 +280,7 @@ fn bench_reapi_closure_validate_plan(iterations: usize) -> Result<LatencyStats, 
         for (i, &b) in sha.iter().enumerate() {
             folded[i % 20] ^= b;
         }
-        let store_path = format!("/nix/store/{}-dep-{idx:02}", base32::encode_string(&folded));
+        let store_path = format!("/nix/store/{}-dep-{idx:02}", encode_nix_base32(&folded));
         let domain = if idx == 0 { "private/ci" } else { "public" };
         scope.insert_closure_entry(SessionStoreEntry {
             store_path: store_path.clone(),
@@ -328,14 +294,14 @@ fn bench_reapi_closure_validate_plan(iterations: usize) -> Result<LatencyStats, 
         })?;
         entries.push(ClosureManifestEntry {
             path: store_path,
-            nar_hash: format!("sha256:{}", base32::encode_string(&sha)),
+            nar_hash: format!("sha256:{}", encode_nix_base32(&sha)),
         });
     }
 
     let manifest_bytes = serde_json::to_vec(&ClosureManifest { entries })
         .map_err(|e| BrokerError::Config(e.to_string()))?;
     let action = ReapiAction {
-        action_digest: digest_of(DigestAlg::Sha256, b"bench-reapi-action"),
+        action_digest: ReapiDigest::of_bytes(ReapiDigestAlg::Sha256, b"bench-reapi-action"),
         command_argv: vec!["clang".to_string(), "-O2".to_string(), "unit.c".to_string()],
         env: BTreeMap::from([("CC".to_string(), "clang".to_string())]),
         input_files: BTreeMap::from([
