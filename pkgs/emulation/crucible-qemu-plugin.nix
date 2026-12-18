@@ -49,7 +49,14 @@ in
     };
 
     buildDeps = [buildGlibTools buildPkgConfig] ++ lib.optionals (!stdenv.isCross) [glib.dev qemu-crucible];
-    runtimeDeps = [glib qemu-crucible] ++ lib.optionals stdenv.isCross [glib.dev];
+    runtimeDeps =
+      [glib qemu-crucible]
+      ++ lib.optionals stdenv.isCross [
+        {
+          package = glib.dev;
+          closureOnly = true;
+        }
+      ];
 
     preInstall = ''
       export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"

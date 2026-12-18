@@ -84,9 +84,16 @@ in
       ]
       ++ (
         # GLib generators run on the build machine, but swtpm compiles and
-        # links against the target headers and package metadata.
+        # links against the target headers and package metadata. Keep the split
+        # `dev` output closure-only so the deployment envelope records only the
+        # primary `glib` runtime dependency.
         if isCross
-        then [glib.dev]
+        then [
+          {
+            package = glib.dev;
+            closureOnly = true;
+          }
+        ]
         else []
       )
       ++ (

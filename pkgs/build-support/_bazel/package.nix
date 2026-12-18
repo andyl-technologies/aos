@@ -66,6 +66,13 @@
         && extraFiles == []
         && repositories == null
         && analysisTargets == null; build
+      # First-party Bazel cross workspaces are Linux-only; Darwin targets use
+      # Cargo recipes. Keep Linux-only Bazel packages evaluable as fail-closed
+      # derivations on Darwin so cross-platform module closures (for example
+      # `documentationArtifact` / `qualificationArtifact` on `openssh` or `aos`)
+      # do not crash on a null cross workspace during release inventory eval.
+      else if !pkgs.stdenv.hostPlatform.isLinux && workspace == null
+      then null
       else let
         isCross = pkgs.stdenv.isCross;
         targetCpu =
@@ -170,15 +177,21 @@
               else []
             )
             ++ [pkgs.gcc-libs];
-          passthru = passthru // {bazelBuild = resolvedBuild;};
+          passthru = passthru // lib.optionalAttrs (resolvedBuild != null) {bazelBuild = resolvedBuild;};
           phases = [
             {
               name = "install";
-              script = ''
-                ${preInstall}
-                ${installCommands}
-                ${postInstall}
-              '';
+              script =
+                if resolvedBuild == null
+                then ''
+                  echo "mkAosBazelPackage: '${pname}' cannot be built for unsupported platform '${pkgs.stdenv.hostPlatform.system}'" >&2
+                  exit 1
+                ''
+                else ''
+                  ${preInstall}
+                  ${installCommands}
+                  ${postInstall}
+                '';
             }
           ];
         }
