@@ -350,8 +350,8 @@ pub fn spawn_fuse_detached(spec: &FuseMountSpec) -> Result<SpawnedFuseMount> {
     .with_subject(canonical_target.display().to_string()))
 }
 
-// Host-side FUSE readiness polling runs outside Crucible deterministic simulation
-// paths and needs wall-clock monotonic deadlines.
+// Host-side FUSE readiness polling runs outside deterministic state paths
+// and needs wall-clock monotonic deadlines.
 #[allow(clippy::disallowed_methods)]
 fn monotonic_now() -> Instant {
     Instant::now()

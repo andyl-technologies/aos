@@ -6,13 +6,8 @@
 }: let
   workspaces = import ./_bazel-workspaces.nix {inherit pkgs;};
   rustSuites = import ./_bazel-rust-suites.nix {inherit pkgs workspaces;};
-  crucibleSuites = import ./_bazel-crucible.nix {
-    inherit pkgs;
-    inherit (workspaces) crucibleWorkspace;
-  };
   crossAndDev = import ./_bazel-cross-and-dev.nix {
     inherit pkgs workspaces crossAarch64Pkgs;
-    inherit (crucibleSuites) crucible-guest-package;
   };
   reapiAndCache = import ./_bazel-reapi-and-cache.nix {
     inherit pkgs workspaces;
@@ -24,7 +19,6 @@
       crates = pkgs.aosBazelCrates;
     }
     // rustSuites
-    // crucibleSuites
     // crossAndDev
     // reapiAndCache;
 in
@@ -41,7 +35,6 @@ in
           suites.cli-and-native
           suites.activation-and-accache
           suites.hub-and-web
-          suites.crucible
           suites.terrane
           suites.cross-static-ebpf
           suites.dev-parity

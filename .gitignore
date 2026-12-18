@@ -36,10 +36,6 @@ result-*
 # out of the tree (see docs/maintainers/source-build-quickstart.md).
 /tests/ignition-test.json
 
-# crucible CLI default runtime store (main.rs --store default_value)
-.crucible/
-/crates/crucible/crucible-daemon/run-state/
-
 # Dev hub state (aos-hub `serve --dev`): local db + seeded bucket.
 /crates/.aos-hub/
 /crates/hub/aos-hub-native/.aos-hub/

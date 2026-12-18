@@ -9,7 +9,7 @@
   mkDerivation,
 }: let
   generatedDirectory = name:
-    builtins.elem name [".git" ".direnv" ".worktrees" ".crucible" "target"]
+    builtins.elem name [".git" ".direnv" ".worktrees" "target"]
     || lib.hasPrefix "result-" name
     || lib.hasPrefix "target-" name;
 

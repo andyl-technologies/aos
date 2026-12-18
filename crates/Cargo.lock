@@ -3,17 +3,6 @@
 version = 4
 
 [[package]]
-name = "addr2line"
-version = "0.24.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfbe277e56a376000877090da837660b4427aad530e3028d44e0bffe4f89a1c1"
-dependencies = [
- "cpp_demangle",
- "gimli",
- "rustc-demangle",
-]
-
-[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -52,7 +41,6 @@ dependencies = [
  "ctr",
  "ghash",
  "subtle",
- "zeroize",
 ]
 
 [[package]]
@@ -201,21 +189,6 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "toml 0.8.23",
-]
-
-[[package]]
-name = "aos-activation-crucible"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aos-activation",
- "aos-core",
- "aos-fs",
- "crucible-engine",
- "crucible-guest",
- "rustix",
- "serde",
- "tempfile",
 ]
 
 [[package]]
@@ -3217,15 +3190,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "328b822bdcba4d4e402be8d9adb6eebf269f969f8eadef977a553ff3c4fbcb58"
 
 [[package]]
-name = "cpp_demangle"
-version = "0.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2bb79cb74d735044c972aae58ed0aaa9a837e85b01106a54c39e42e97f62253"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "cpubits"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3348,401 +3312,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "acdd7c62a3665c7f6830a51635d9ac9b23ed385797f70a83bb8bafe9c572ab2b"
 dependencies = [
  "winapi",
-]
-
-[[package]]
-name = "crucible-campaign"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "crucible-sqlite-heap",
- "crucible-store",
- "crucible-test-support",
- "num-bigint",
- "num-integer",
- "num-traits",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "unicode-normalization",
-]
-
-[[package]]
-name = "crucible-cli"
-version = "0.1.0"
-dependencies = [
- "aos-crypto",
- "aos-fs",
- "aos-http",
- "aws-credential-types",
- "aws-sdk-s3",
- "clap",
- "clap_complete",
- "crucible-campaign",
- "crucible-control-api",
- "crucible-control-client",
- "crucible-control-server",
- "crucible-daemon",
- "crucible-device",
- "crucible-engine",
- "crucible-guest",
- "crucible-qemu-host",
- "crucible-qemu-protocol",
- "crucible-qemu-shmem",
- "crucible-session",
- "crucible-store",
- "crucible-test-support",
- "hex",
- "libc",
- "rcgen",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tokio-rustls",
- "toml 0.8.23",
- "zeroize",
-]
-
-[[package]]
-name = "crucible-control-api"
-version = "0.1.0"
-dependencies = [
- "crucible-engine",
- "crucible-qemu-protocol",
- "crucible-session",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "crucible-control-client"
-version = "0.1.0"
-dependencies = [
- "aos-http",
- "axum",
- "bytes",
- "crucible-control-api",
- "crucible-control-server",
- "crucible-engine",
- "crucible-qemu-protocol",
- "crucible-qemu-shmem",
- "crucible-session",
- "futures-util",
- "reqwest",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "crucible-control-server"
-version = "0.1.0"
-dependencies = [
- "aos-core",
- "aos-fs",
- "axum",
- "bytes",
- "crucible-control-api",
- "crucible-control-client",
- "crucible-engine",
- "crucible-qemu-protocol",
- "crucible-qemu-shmem",
- "crucible-session",
- "futures-util",
- "http-body-util",
- "hyper-util",
- "rcgen",
- "rustls",
- "rustls-pemfile",
- "rustls-pki-types",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "tokio-rustls",
- "uuid",
-]
-
-[[package]]
-name = "crucible-daemon"
-version = "0.1.0"
-dependencies = [
- "aos-core",
- "aos-crypto",
- "aos-fs",
- "aos-linux-project-quota",
- "blake3",
- "ciborium",
- "crucible-campaign",
- "crucible-control-api",
- "crucible-control-server",
- "crucible-device",
- "crucible-engine",
- "crucible-guest",
- "crucible-qemu-host",
- "crucible-qemu-protocol",
- "crucible-qemu-shmem",
- "crucible-ram",
- "crucible-session",
- "crucible-store",
- "crucible-store-s3",
- "crucible-test-support",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "toml 0.8.23",
-]
-
-[[package]]
-name = "crucible-determinism"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "serde_json",
-]
-
-[[package]]
-name = "crucible-device"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "ciborium",
- "crucible-determinism",
- "crucible-qemu-shmem",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "crucible-engine"
-version = "0.1.0"
-dependencies = [
- "aos-fs",
- "blake3",
- "ciborium",
- "crucible-campaign",
- "crucible-determinism",
- "crucible-device",
- "crucible-node-format",
- "crucible-qemu-protocol",
- "crucible-qemu-shmem",
- "crucible-store",
- "crucible-symbolize",
- "crucible-test-support",
- "regex",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "toml 0.8.23",
- "tracing",
-]
-
-[[package]]
-name = "crucible-guest"
-version = "0.1.0"
-dependencies = [
- "crucible-campaign",
- "crucible-qemu-protocol",
- "libc",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "crucible-node-format"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "hex",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "crucible-node-transport"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "crucible-node-format",
- "libc",
- "rustix",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
-]
-
-[[package]]
-name = "crucible-qemu-debug-gateway"
-version = "0.1.0"
-dependencies = [
- "crucible-control-server",
- "crucible-qemu-protocol",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "crucible-qemu-host"
-version = "0.1.0"
-dependencies = [
- "aos-linux-project-quota",
- "blake3",
- "ciborium",
- "crucible-device",
- "crucible-engine",
- "crucible-node-format",
- "crucible-node-transport",
- "crucible-qemu-protocol",
- "crucible-qemu-shmem",
- "crucible-test-support",
- "libc",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.18",
- "tracing",
-]
-
-[[package]]
-name = "crucible-qemu-plugin"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "crucible-engine",
- "crucible-qemu-protocol",
- "crucible-qemu-shmem",
- "hex",
- "libc",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "crucible-qemu-protocol"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "crucible-test-support",
- "libc",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.18",
- "unicode-normalization",
-]
-
-[[package]]
-name = "crucible-qemu-shmem"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "crucible-qemu-protocol",
- "libc",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "crucible-ram"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "crucible-session"
-version = "0.1.0"
-dependencies = [
- "crucible-engine",
- "crucible-qemu-protocol",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "tokio",
-]
-
-[[package]]
-name = "crucible-sqlite-heap"
-version = "0.1.0"
-dependencies = [
- "libsqlite3-sys",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "crucible-store"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "aos-crypto",
- "aos-fs",
- "blake3",
- "ciborium",
- "crucible-ram",
- "crucible-sqlite-heap",
- "rusqlite",
- "rustix",
- "serde_json",
- "tempfile",
- "thiserror 2.0.18",
- "zeroize",
- "zstd",
-]
-
-[[package]]
-name = "crucible-store-s3"
-version = "0.1.0"
-dependencies = [
- "aws-config",
- "aws-sdk-s3",
- "crucible-store",
- "tokio",
-]
-
-[[package]]
-name = "crucible-symbolize"
-version = "0.1.0"
-dependencies = [
- "addr2line",
- "blake3",
- "cpp_demangle",
- "gimli",
- "object",
- "rustc-demangle",
- "serde",
- "thiserror 2.0.18",
-]
-
-[[package]]
-name = "crucible-test-support"
-version = "0.1.0"
-dependencies = [
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "toml 0.8.23",
 ]
 
 [[package]]
@@ -4592,16 +4161,6 @@ checksum = "f0d8a4362ccb29cb0b265253fb0a2728f592895ee6854fd9bc13f2ffda266ff1"
 dependencies = [
  "opaque-debug",
  "polyval",
-]
-
-[[package]]
-name = "gimli"
-version = "0.31.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07e28edb80900c19c28f1072f2e8aeca7fa06b23cd4169cefe1af5aa3260783f"
-dependencies = [
- "fallible-iterator",
- "stable_deref_trait",
 ]
 
 [[package]]
@@ -5901,15 +5460,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "830b246a0e5f20af87141b25c173cd1b609bd7779a4617d6ec582abaf90870f3"
 
 [[package]]
-name = "object"
-version = "0.36.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62948e14d923ea95ea2c7c86c71013138b66525b86bdc08d2dcc262bdb497b87"
-dependencies = [
- "memchr",
-]
-
-[[package]]
 name = "oco_ref"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7160,12 +6710,6 @@ dependencies = [
  "libsqlite3-sys",
  "smallvec",
 ]
-
-[[package]]
-name = "rustc-demangle"
-version = "0.1.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b74b56ffa8bb2830709a538c2cbcae9aa062db0d2a42563bfb09bdaae44020eb"
 
 [[package]]
 name = "rustc-hash"

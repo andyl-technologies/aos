@@ -361,13 +361,13 @@ fn validate_store_path_release_policy_in_closure(
         }
         const MAX_SOURCE_INFO_BYTES: usize = 256 * 1024;
         let source_info = crate::fs_io::read_bounded_utf8_follow(
-            &Path::new(source_path).join("nix-support/qemu-crucible-source-build-info"),
+            &Path::new(source_path).join("nix-support/aos-corresponding-source-info"),
             MAX_SOURCE_INFO_BYTES,
         )
         .with_context(|| format!("reading corresponding-source identity from {source_path}"))?;
         if !source_info
             .lines()
-            .any(|line| line == format!("qemu_build_id={identity}"))
+            .any(|line| line == format!("build_id={identity}"))
         {
             bail!(
                 "corresponding source `{source_path}` does not match restricted component identity `{identity}`"

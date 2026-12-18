@@ -32,7 +32,7 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 | `pkgs/` | Package expressions, with `_`-prefixed directories for the modules and helpers a package owns | [Code style](code-style.md#nix) |
 | `modules/` | Auto-discovered system modules, organized by feature | [Code style](code-style.md#nix) |
 | `systems/` | System variants that compose modules, and test fixtures | [Boot chain](boot/README.md) |
-| `crates/` | The Rust workspace: the `aos`, `apm`, and `apr` CLIs, Hub, Crucible, Terrane, and their libraries | [Rust workspace](rust-workspace.md) |
+| `crates/` | The Rust workspace: the `aos`, `apm`, and `apr` CLIs, Hub, Terrane, and their libraries | [Rust workspace](rust-workspace.md) |
 | `api/proto/` | Protocol sources for the build and Hub APIs | [Rust workspace](rust-workspace.md#portable-data-and-native-effects) |
 | `qualification/` | The Nix-evaluated release qualification contract | [Release model](release-publishing/release-model.md) |
 | `tests/` | Check derivations; `tests/fleet/` holds the multi-VM tests | [Image-boot testing](boot/image-boot-testing.md) |
@@ -139,21 +139,7 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
   release model, pipeline from planning through qualification and publication,
   and security/key boundaries.
 
-## Crucible
-
-- [Crucible engineering](crucible/README.md) indexes the deterministic multi-VM
-  simulation harness: foundations, Lean 4 formal model and oracle protocol,
-  QEMU integration, bounded host RAM paging, the CNP/1 node contract, boundary
-  protocols, event/assertion semantics, session control plane, exploration and
-  time-travel debugging, and determinism gates.
-- [Campaigns](crucible/campaigns/README.md) indexes persistent, adaptive
-  exploration of one scenario lineage, choice protocol, hot fork, Run Arena and
-  journals, storage, observability, and performance baselines.
-- [Signal-driven fault model](crucible/fault-model/README.md) indexes signal
-  programs, bindings, fault taxonomy, network/storage/QEMU adapters, replay,
-  and resource limits.
-
 ## Legal
 
 The [license map](../legal/licensing.md) is the normative policy for file
-licenses and the Crucible/QEMU process boundary.
+licenses and distribution requirements.

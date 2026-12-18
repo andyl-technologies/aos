@@ -36,14 +36,15 @@ let
   };
   config.aos = {
     execution.observer.socketPath = "/run/aos-instrumentation/controller.sock";
-    abilityCrucible = {
+    tests.executionObserver = {
       enable = true;
+      mode = "managed-service";
       activationOwner = "manager";
       bootstrap = {
-        serviceKey = "ability-crucible.adapter";
+        serviceKey = "boundary-observer.controller";
         directories = [
           {
-            path = "/run/aos/ability-crucible";
+            path = "/run/aos-instrumentation";
             mode = "0700";
             owner = "root";
             group = "root";
@@ -51,26 +52,14 @@ let
         ];
         files = [
           {
-            path = "/run/aos/ability-crucible.json";
+            path = "/run/aos-instrumentation/observer.json";
             content = "{}";
             mode = "0400";
           }
         ];
       };
     };
-    tests.executionObserver = {
-      enable = true;
-      mode = "managed-service";
-      activationOwner = "manager";
-      forwardSocketPath = "/run/aos/ability-crucible/controller.sock";
-      bootstrap = {
-        serviceKey = "boundary-observer.controller";
-        directories = [];
-        files = [];
-      };
-    };
     services = {
-      "ability-crucible.adapter" = service "aos-ability-crucible";
       "boundary-observer.controller" = service "aos-ability-boundary-controller";
       controller = (service "aos-ability-host-controller") // {activationOwner = "image";};
       daemon = (service "example") // {activationOwner = "ability";};
@@ -102,7 +91,6 @@ let
               default = controllerKey != null;
             };
           };
-          options.aos.abilityCrucible = lib.mkOption {type = lib.types.attrs;};
           options.aos.tests.executionObserver = lib.mkOption {type = lib.types.attrs;};
           config.aos = builtins.removeAttrs config.aos ["services"];
         })
@@ -123,7 +111,6 @@ let
                   activationOwner = "ability";
                 };
               daemon = (service "example") // {activationOwner = "ability";};
-              "ability-crucible.adapter" = (service "aos-ability-crucible") // {autoStart = false;};
               "boundary-observer.controller" = (service "aos-ability-boundary-controller") // {autoStart = false;};
             }
             // lib.optionalAttrs (controllerKey != null) {
@@ -149,12 +136,11 @@ let
   };
 in
   assert builtins.length projected."observer.bootstrap".lifecycle.start == 2;
-  assert evaluated.config.aos.services."ability-crucible.adapter".dependencies.requires == ["aos-native-observer-bootstrap.service"];
   assert projected."observer.bootstrap".isolation.filesystem == "host";
-  assert lib.sort builtins.lessThan evaluated.config.aos.services."boundary-observer.controller".dependencies.requires == ["aos-ability-boundary-controller.socket" "aos-ability-crucible.service" "aos-native-observer-bootstrap.service"];
-  assert evaluated.config.aos.services."boot-preparations.aos-ability-host-controller".dependencies.requires == ["aos-ability-crucible.service" "aos-ability-boundary-controller.service"];
-  assert canonical.config.aos.services."control-plane.aos-activate".dependencies.requires == ["aos-ability-crucible.service" "aos-ability-boundary-controller.service"];
-  assert custom.config.aos.services."custom.activator".dependencies.requires == ["aos-ability-crucible.service" "aos-ability-boundary-controller.service"];
+  assert lib.sort builtins.lessThan evaluated.config.aos.services."boundary-observer.controller".dependencies.requires == ["aos-ability-boundary-controller.socket" "aos-native-observer-bootstrap.service"];
+  assert evaluated.config.aos.services."boot-preparations.aos-ability-host-controller".dependencies.requires == ["aos-ability-boundary-controller.service"];
+  assert canonical.config.aos.services."control-plane.aos-activate".dependencies.requires == ["aos-ability-boundary-controller.service"];
+  assert custom.config.aos.services."custom.activator".dependencies.requires == ["aos-ability-boundary-controller.service"];
   assert !(custom.config.aos.services ? "control-plane.aos-activate");
   assert !(custom.config.aos.services ? "boot-preparations.aos-ability-host-controller");
   assert !(canonical.config.aos.services ? "boot-preparations.aos-ability-host-controller");
@@ -168,6 +154,6 @@ in
     && projected.${name}.activation_owner == "manager"
     && projected.${name}.enabled
     && !projected.${name}.auto_start)
-  ["ability-crucible.adapter" "boundary-observer.controller"];
+  ["boundary-observer.controller"];
   assert !(projected ? "early.disabled");
   assert !(projected ? daemon); true

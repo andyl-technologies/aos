@@ -2,7 +2,7 @@
 
 AOS Rust code lives in one Cargo workspace under `crates/`. It contains the AOS
 command-line programs and system services, reusable ecosystem libraries, and
-independent projects such as Hub and Crucible. The authoritative membership is
+independent projects such as Hub and Terrane. The authoritative membership is
 the `members` list in [`crates/Cargo.toml`](../../crates/Cargo.toml); the
 workspace manifest and lockfile live directly under `crates/`.
 
@@ -19,7 +19,7 @@ introduce Cargo namespaces.
   `aos-transfer`, or `aos-systemd-client`.
 - `aos-<subsystem>-<responsibility>` names an AOS implementation, such as
   `aos-activation-sysctl` or `aos-registry-authoring`.
-- `aos-hub-*` and `crucible-*` identify their respective projects.
+- `aos-hub-*` and `terrane-*` identify their respective projects.
 - `aos-core` contains small portable primitives. It does not own terminal
   output, command dispatch, Nix execution, or application policy.
 - Generic suffixes such as `model`, `api`, and `runtime` require an explicit
@@ -51,7 +51,6 @@ crates/
   boot/       boot identity, platform metadata, and installed boot tools
   cli/        command-line programs and presentation
   core/       portable primitives
-  crucible/   deterministic execution, QEMU integration, control, and storage
   hub/        Hub domain, persistence, services, clients, and deployments
   linux/      Linux fs-verity, project quotas, seccomp filters, and systemd clients
   modules/    module formats and documentation
@@ -91,11 +90,6 @@ observers and cloneable progress handles without terminal or transport drivers.
 and registry acquisition accepts observers without a terminal dependency.
 Registry refresh selection, state persistence, aggregate errors, JSON output,
 and recovery commands belong to `aos_package_manager::update`.
-
-Crucible's permissive QEMU protocol and shared-memory crates stay separate from
-the Apache host code and the GPL plugin and debugger code. Moving a directory
-does not change license scope or authorize an otherwise invalid dependency; see
-the [license map](../legal/licensing.md).
 
 ## Portable data and native effects
 
@@ -141,16 +135,8 @@ The [Hub crate overview](../../crates/hub/README.md) describes each Hub package.
 Module activation graphs live in `aos_module_format::graph`. Artifact evidence
 lives in `aos-artifact-evidence`, independently of module activation.
 
-`crucible-control-api` owns control messages, canonical codecs, and
-compatibility contracts; `crucible-control-client` owns client transport; and
-`crucible-control-server` owns server integration and live event-log adapters.
-The control API is consumable by native clients and services, but it retains
-session and engine dependencies and is not a WebAssembly format library.
-Production VM lifecycle belongs to `crucible-daemon`.
-
-`aos-linux-project-quota` is shared for its quota capability. Crucible storage
-keeps its own project scope: its object kinds and persisted identities are
-Crucible domain concepts.
+`aos-linux-project-quota` provides pinned ext4 project-quota setup,
+verification, and release for Linux hosts.
 
 The initrd preparation program is compiled directly by its Nix recipe from
 `crates/boot/aos-boot-runtime/standalone/initrd_preparation.rs` and is not a
@@ -161,16 +147,14 @@ the exception.
 
 ## Inventory
 
-The workspace inventory below lists 132 member packages (including all 30
-Terrane crates). Packages inherit the workspace `Apache-2.0` license unless the
-table lists another one.
+The workspace inventory below lists the workspace member packages. Packages
+inherit the workspace `Apache-2.0` license unless the table lists another one.
 
 | Package | Directory | Responsibility |
 |---|---|---|
 | `aos-activation` | [activation/aos-activation](../../crates/activation/aos-activation/Cargo.toml) | Durable activation and recovery of native module operation graphs |
 | `aos-activation-bpf` | [activation/aos-activation-bpf](../../crates/activation/aos-activation-bpf/Cargo.toml) | Checked Linux realization of package-selected BPF-LSM and BPF network policy resources |
 | `aos-activation-config-files` | [activation/aos-activation-config-files](../../crates/activation/aos-activation-config-files/Cargo.toml) | Reconciles portable configuration files through durable ownership receipts |
-| `aos-activation-crucible` | [activation/aos-activation-crucible](../../crates/activation/aos-activation-crucible/Cargo.toml) | Crucible instrumentation adapters for activation execution |
 | `aos-activation-filesystem` | [activation/aos-activation-filesystem](../../crates/activation/aos-activation-filesystem/Cargo.toml) | Validated storage allocation and filesystem views for activation |
 | `aos-activation-kubernetes` | [activation/aos-activation-kubernetes](../../crates/activation/aos-activation-kubernetes/Cargo.toml) | Native module handlers for K3s configuration and Kubernetes object sets |
 | `aos-activation-nftables` | [activation/aos-activation-nftables](../../crates/activation/aos-activation-nftables/Cargo.toml) | Native reconciliation of the host firewall through one owned nftables table |
@@ -202,28 +186,6 @@ table lists another one.
 | `aos-http` | [core/aos-http](../../crates/core/aos-http/Cargo.toml) | Unified native HTTP/TLS client construction, SSRF DNS pinning, bounded response readers, and retry classification |
 | `aos-proc` | [core/aos-proc](../../crates/core/aos-proc/Cargo.toml) | Native bounded subprocess execution, process-group isolation, executable validation, hermetic Git, and shutdown signals |
 | `aos-sshsig` | [core/aos-sshsig](../../crates/core/aos-sshsig/Cargo.toml) | Pure-Rust, wasm32-clean Ed25519 OpenSSH SSHSIG parsing, signing, and verification |
-| `crucible-campaign` | [crucible/crucible-campaign](../../crates/crucible/crucible-campaign/Cargo.toml) | Canonical campaign identities, facts, planning state, and component contracts |
-| `crucible-cli` | [crucible/crucible-cli](../../crates/crucible/crucible-cli/Cargo.toml) | The `crucible` program: command parsing and presentation for the control plane |
-| `crucible-control-api` | [crucible/crucible-control-api](../../crates/crucible/crucible-control-api/Cargo.toml) | Native transport-independent control contracts and canonical codecs |
-| `crucible-control-client` | [crucible/crucible-control-client](../../crates/crucible/crucible-control-client/Cargo.toml) | HTTP/2 RPC clients and typed transport interfaces |
-| `crucible-control-server` | [crucible/crucible-control-server](../../crates/crucible/crucible-control-server/Cargo.toml) | Lifecycle dispatch, actor adapters, and authenticated HTTP/2 servers |
-| `crucible-daemon` | [crucible/crucible-daemon](../../crates/crucible/crucible-daemon/Cargo.toml) | Host process, VM lifecycle, campaigns, and interactive replay coordination |
-| `crucible-determinism` | [crucible/crucible-determinism](../../crates/crucible/crucible-determinism/Cargo.toml) | Deterministic clock, scheduling, decisions, and reproducibility primitives |
-| `crucible-device` | [crucible/crucible-device](../../crates/crucible/crucible-device/Cargo.toml) | Deterministic device and I/O sub-node models |
-| `crucible-engine` | [crucible/crucible-engine](../../crates/crucible/crucible-engine/Cargo.toml) | Execution graphs, checkpoints, replay, and deterministic engine state |
-| `crucible-guest` | [crucible/crucible-guest](../../crates/crucible/crucible-guest/Cargo.toml) | Optional guest observation and assertion instrumentation |
-| `crucible-node-format` | [crucible/crucible-node-format](../../crates/crucible/crucible-node-format/Cargo.toml) | Portable CNP/1 scalar values, RFC 8785 JCS canonicalization, BLAKE3 identities, and timing schemas |
-| `crucible-node-transport` | [crucible/crucible-node-transport](../../crates/crucible/crucible-node-transport/Cargo.toml) | CNP/1 `SOCK_STREAM` Unix socket framing, `SO_PEERCRED`, blob streaming, and `gem5 + DMTCP` / opt-in KVM providers |
-| `crucible-qemu-debug-gateway` | [crucible/crucible-qemu-debug-gateway](../../crates/crucible/crucible-qemu-debug-gateway/Cargo.toml) | Separate debugger process using QEMU private interfaces (`GPL-2.0-only`) |
-| `crucible-qemu-host` | [crucible/crucible-qemu-host](../../crates/crucible/crucible-qemu-host/Cargo.toml) | Host-side QEMU launch, control, and observation integration |
-| `crucible-qemu-plugin` | [crucible/crucible-qemu-plugin](../../crates/crucible/crucible-qemu-plugin/Cargo.toml) | QEMU instrumentation plugin and boundary publication (`GPL-2.0-only`) |
-| `crucible-qemu-protocol` | [crucible/crucible-qemu-protocol](../../crates/crucible/crucible-qemu-protocol/Cargo.toml) | Versioned control messages across the QEMU process boundary (`MIT OR Apache-2.0`) |
-| `crucible-qemu-shmem` | [crucible/crucible-qemu-shmem](../../crates/crucible/crucible-qemu-shmem/Cargo.toml) | Shared-memory layouts, checked offsets, and observation transport (`MIT OR Apache-2.0`) |
-| `crucible-session` | [crucible/crucible-session](../../crates/crucible/crucible-session/Cargo.toml) | Live session actor and deterministic execution dispatch |
-| `crucible-sqlite-heap` | [crucible/crucible-sqlite-heap](../../crates/crucible/crucible-sqlite-heap/Cargo.toml) | Safe integer-only controls for the linked native SQLite allocator |
-| `crucible-store` | [crucible/crucible-store](../../crates/crucible/crucible-store/Cargo.toml) | Content-addressed storage primitives |
-| `crucible-store-s3` | [crucible/crucible-store-s3](../../crates/crucible/crucible-store-s3/Cargo.toml) | AWS SDK transport for the S3-compatible immutable-store leaf |
-| `crucible-test-support` | [crucible/crucible-test-support](../../crates/crucible/crucible-test-support/Cargo.toml) | Cross-crate test infrastructure, gate vocabulary, and architecture checks |
 | `aos-hub-api` | [hub/aos-hub-api](../../crates/hub/aos-hub-api/Cargo.toml) | Portable Hub API messages, ProtoJSON codecs, and Connect descriptors |
 | `aos-hub-client` | [hub/aos-hub-client](../../crates/hub/aos-hub-client/Cargo.toml) | Typed Hub Connect-JSON client and OAuth login flows |
 | `aos-hub-console` | [hub/aos-hub-console](../../crates/hub/aos-hub-console/Cargo.toml) | Typed Leptos management application for the Hub control plane |

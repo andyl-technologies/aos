@@ -5,7 +5,7 @@ no host tools.
 
 First-party Linux Rust packages (the `aos`/`apm`/`apr` CLIs, `accache`,
 `aos-reapi-local`, native activation and runtime providers, Hub services and
-WebAssembly distributions, and the Crucible packages) are built through the
+WebAssembly distributions, and Terrane packages) are built through the
 first-party Bazel workspace (`mkAosBazelPackage`; see
 [bazel-workspace.md](bazel-workspace.md)). Third-party Rust packages, Darwin
 cross-compilation fallbacks (`aos` and `aos-hub`), and Cargo/nextest test
@@ -91,16 +91,8 @@ contract. Examples:
   its test derivations;
 - `aos-hub-native-postgres-release`, `aos-hub-worker-wasm-release`, and
   `aos-hub-console-wasm-release` for Hub;
-- `crucible-apache-host-release-and-test`, `crucible-gpl-qemu-plugin-release-and-test`,
-  `crucible-gpl-debug-gateway-release-and-test`, and
-  `crucible-static-guest-release-and-test` for Crucible;
 - one static family per native provider, such as
   `aos-nix-store-provider-static-release-and-test`.
-
-The Crucible families follow its process and license boundary: Apache host
-artifacts never seed the GPL plugin or debug gateway, and targets, Rust flags,
-native headers, and libraries are contract inputs (see the
-[license map](../../legal/licensing.md)).
 
 `cargo-hakari` is available in the development shell for measuring
 family-local feature unification. A workspace-hack crate is worth adding only
@@ -146,8 +138,3 @@ that:
 - a consumer builds from restored artifacts and its program runs;
 - registry dependencies are reported fresh in the real-source build;
 - the published build messages do not retain the vendor store path.
-
-The Crucible policy gates under `tests/crucible/` keep narrow test selection,
-private target directories, and deterministic harness arguments. They share one
-vendored dependency set, `tests/crucible/_cargo-deps.nix`, so a lockfile update
-changes a single fixed-output hash.

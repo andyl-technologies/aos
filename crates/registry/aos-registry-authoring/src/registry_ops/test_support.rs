@@ -309,7 +309,7 @@ pub(in crate::registry_ops) fn write_internal_release_policy(path: &Path, identi
     fs::write(
         path.join(RELEASE_POLICY_RELATIVE_PATH),
         format!(
-            "policy_version=1\nartifact_role=internal-component\nstandalone_release=false\nrelease_via=crucible\ncorresponding_source_required=true\ncorresponding_source_identity={identity}\n"
+            "policy_version=1\nartifact_role=internal-component\nstandalone_release=false\nrelease_via=aggregate-suite\ncorresponding_source_required=true\ncorresponding_source_identity={identity}\n"
         ),
     )
     .unwrap();
