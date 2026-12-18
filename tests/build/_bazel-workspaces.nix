@@ -416,6 +416,10 @@ in {
       "//crates/terrane:package"
       "//crates/terrane/terrane-conformance:completeness_gate"
       "//crates/terrane/terrane-host-ipc:unix_ipc"
+      "//crates/terrane/terrane-sdk:terrane_sdk_clippy"
+      "//crates/terrane/terrane-sdk:terrane_sdk_doc"
+      "//crates/terrane/terrane-sdk:terrane_sdk_doc_test"
+      "//crates/terrane/terrane-sdk:terrane_sdk_test"
     ];
   };
 }

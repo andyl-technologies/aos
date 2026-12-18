@@ -145,6 +145,7 @@ members = [
     "terrane/terrane-nar",
     "terrane/terrane-pack",
     "terrane/terrane-procedure",
+    "terrane/terrane-sdk",
     "terrane/terrane-seal",
     "terrane/terrane-store",
     "terrane/terrane-surfaces",
@@ -431,6 +432,7 @@ terrane-mount = { path = "terrane/terrane-mount" }
 terrane-nar = { path = "terrane/terrane-nar" }
 terrane-pack = { path = "terrane/terrane-pack", default-features = false }
 terrane-procedure = { path = "terrane/terrane-procedure" }
+terrane-sdk = { path = "terrane/terrane-sdk" }
 terrane-seal = { path = "terrane/terrane-seal" }
 terrane-store = { path = "terrane/terrane-store" }
 terrane-surfaces = { path = "terrane/terrane-surfaces" }
