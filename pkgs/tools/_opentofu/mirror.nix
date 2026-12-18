@@ -23,9 +23,25 @@
 }: let
   sources = map (provider: provider.passthru.provider.source) providers;
   quotedSources = lib.concatMapStringsSep ", " (source: ''"${source}"'') sources;
+  providerEvidenceSources =
+    lib.concatMap (
+      provider:
+        if provider ? passthru && provider.passthru ? evidenceSources
+        then provider.passthru.evidenceSources
+        else lib.optional (provider ? src && provider.src != null) provider.src
+    )
+    providers;
 in
   mkDerivation ({
-      inherit pname version passthru;
+      inherit pname version;
+      passthru =
+        passthru
+        // {
+          evidenceSources =
+            (passthru.evidenceSources or [])
+            ++ [./mirror.nix ./provider.nix]
+            ++ providerEvidenceSources;
+        };
       src = null;
       runtimeDeps = providers;
 
