@@ -3,6 +3,7 @@
   lib,
   mkDerivation,
   fetchurl,
+  buildPackages,
   bash,
   cadical,
   cmake,
@@ -16,6 +17,10 @@
   stdenv,
 }: let
   version = "4.35.0";
+  buildBash =
+    if stdenv.isCross
+    then buildPackages.bash
+    else bash;
 
   # Lean compiles mimalloc into its runtime from the source tree that its
   # CMake FetchContent declaration names. Supply that exact tag from a pinned
@@ -74,7 +79,7 @@ in
     # Upstream declares its optional independent kernel checkers as
     # ExternalProject Git checkouts outside the default build. CMake requires
     # a Git executable to declare them even though none is cloned here.
-    buildDeps = [cmake git-minimal gnumake pkg-config];
+    buildDeps = [cmake git-minimal gnumake pkg-config] ++ lib.optional stdenv.isCross buildPackages.lean4;
 
     # Lake links user programs with the wrapped AOS compiler by default (see
     # the InstallPath patch below), so it remains a runtime input.
@@ -99,14 +104,23 @@ in
           mkdir -p build/mimalloc/src/mimalloc
           tar xf ${mimallocSource} --strip-components=1 -C build/mimalloc/src/mimalloc
 
-          # Build drivers, make fragments, and installed wrappers name Bash
-          # through /usr/bin/env or /bin, which do not exist in the build
-          # sandbox or on AOS. Use the AOS Bash in both bootstrap stages.
-          interpreter_files="src/bin src/shell src/cmake src/lean.mk.in src/stdlib.make.in"
-          interpreter_files="$interpreter_files stage0/src/bin stage0/src/shell"
-          interpreter_files="$interpreter_files stage0/src/cmake stage0/src/lean.mk.in"
-          interpreter_files="$interpreter_files stage0/src/stdlib.make.in"
-          grep -rlE '/usr/bin/env bash|^#!/bin/(ba)?sh' $interpreter_files |
+          # Build drivers and make fragments execute on the build machine while
+          # installed wrappers run on the target. Bind each to its matching Bash.
+          build_interpreter_files="src/cmake src/lean.mk.in src/stdlib.make.in"
+          build_interpreter_files="$build_interpreter_files stage0/src/bin stage0/src/shell"
+          build_interpreter_files="$build_interpreter_files stage0/src/cmake stage0/src/lean.mk.in"
+          build_interpreter_files="$build_interpreter_files stage0/src/stdlib.make.in"
+          grep -rlE '/usr/bin/env bash|^#!/bin/(ba)?sh' $build_interpreter_files |
+            while IFS= read -r script; do
+              sed -i \
+                -e 's|/usr/bin/env bash|${buildBash}/bin/bash|g' \
+                -e '1s|^#!/bin/sh$|#!${buildBash}/bin/bash|' \
+                -e '1s|^#!/bin/bash$|#!${buildBash}/bin/bash|' \
+                "$script"
+            done
+
+          target_interpreter_files="src/bin src/shell"
+          grep -rlE '/usr/bin/env bash|^#!/bin/(ba)?sh' $target_interpreter_files |
             while IFS= read -r script; do
               sed -i \
                 -e 's|/usr/bin/env bash|${bash}/bin/bash|g' \
@@ -114,7 +128,8 @@ in
                 -e '1s|^#!/bin/bash$|#!${bash}/bin/bash|' \
                 "$script"
             done
-          if grep -rlE '/usr/bin/env|^#!/bin/' $interpreter_files; then
+
+          if grep -rlE '/usr/bin/env|^#!/bin/' $build_interpreter_files $target_interpreter_files; then
             echo "unpatched host interpreter path in Lean build scripts" >&2
             exit 1
           fi
@@ -159,6 +174,13 @@ in
             -DSTAGE1_CMAKE_INSTALL_PREFIX="$out" \
             -DCMAKE_C_COMPILER="$CC" \
             -DCMAKE_CXX_COMPILER="$CXX" \
+            ${lib.optionalString stdenv.isCross ''
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=${stdenv.hostPlatform.cmakeProcessor} \
+            -DCMAKE_AR="$AR" \
+            -DCMAKE_RANLIB="$RANLIB" \
+            -DSTAGE1_PREV_STAGE=${buildPackages.lean4} \
+          ''} \
             -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
             -DFETCHCONTENT_SOURCE_DIR_MIMALLOC="$PWD/build/mimalloc/src/mimalloc" \
             -DCADICAL=${cadical}/bin/cadical \
@@ -173,13 +195,13 @@ in
         name = "build";
         script = ''
           export LEAN_NUM_THREADS="$NIX_BUILD_CORES"
-          make -C build -j"$NIX_BUILD_CORES" SHELL=${bash}/bin/bash
+          make -C build -j"$NIX_BUILD_CORES" SHELL=${buildBash}/bin/bash
         '';
       }
       {
         name = "install";
         script = ''
-          make -C build/stage1 install SHELL=${bash}/bin/bash
+          make -C build/stage1 install SHELL=${buildBash}/bin/bash
 
           # Upstream installs LICENSE and LICENSES at the prefix root; collect
           # them with the notices for components compiled into the runtime.
@@ -191,17 +213,25 @@ in
       }
       {
         name = "check";
-        script = ''
-          "$out/bin/lean" --version | grep -F 'version ${version}'
-          lake_version=$("$out/bin/lake" --version)
-          printf '%s\n' "$lake_version"
-          case $lake_version in
-            *"Lean version ${version}"*) ;;
-            *) echo "lake reports an unexpected Lean version" >&2; exit 1 ;;
-          esac
-          test -x "$out/bin/cadical"
-          test -x "$out/bin/leantar"
-        '';
+        script =
+          if stdenv.isCross
+          then ''
+            test -x "$out/bin/lean"
+            test -x "$out/bin/lake"
+            test -x "$out/bin/cadical"
+            test -x "$out/bin/leantar"
+          ''
+          else ''
+            "$out/bin/lean" --version | grep -F 'version ${version}'
+            lake_version=$("$out/bin/lake" --version)
+            printf '%s\n' "$lake_version"
+            case $lake_version in
+              *"Lean version ${version}"*) ;;
+              *) echo "lake reports an unexpected Lean version" >&2; exit 1 ;;
+            esac
+            test -x "$out/bin/cadical"
+            test -x "$out/bin/leantar"
+          '';
       }
     ];
 
