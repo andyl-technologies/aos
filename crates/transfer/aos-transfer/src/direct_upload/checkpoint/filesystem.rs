@@ -112,7 +112,11 @@ impl PrivateFile {
             .map_err(|_| DirectClientError::Checkpoint)?;
         let named = rustix::fs::statat(&*self.parent, &self.name, AtFlags::SYMLINK_NOFOLLOW)
             .map_err(|_| DirectClientError::Checkpoint)?;
-        if named_parent.st_dev != parent.dev()
+        #[allow(clippy::cast_sign_loss)]
+        let named_parent_dev = named_parent.st_dev as u64;
+        #[allow(clippy::cast_sign_loss)]
+        let named_dev = named.st_dev as u64;
+        if named_parent_dev != parent.dev()
             || named_parent.st_ino != parent.ino()
             || named_parent.st_mode & 0o170000 != 0o040000
             || uid == 65534
@@ -123,7 +127,7 @@ impl PrivateFile {
             || file.nlink() != 1
             || file.dev() != self.device
             || file.ino() != self.inode
-            || named.st_dev != self.device
+            || named_dev != self.device
             || named.st_ino != self.inode
             || named.st_uid != uid
             || named.st_mode & 0o7777 != 0o600

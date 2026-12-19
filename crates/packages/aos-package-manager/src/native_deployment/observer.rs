@@ -104,12 +104,20 @@ fn deployment_observer_projected(
         (1..=90_000).contains(&configuration.timeout_millis),
         "observer timeout exceeds the native bounded dispatch limit"
     );
-    Ok(Some(Box::new(
-        aos_activation::activation::SocketBoundaryObserver::new(
-            configuration.socket_path,
-            std::time::Duration::from_millis(configuration.timeout_millis),
-        )?,
-    )))
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Some(Box::new(
+            aos_activation::activation::SocketBoundaryObserver::new(
+                configuration.socket_path,
+                std::time::Duration::from_millis(configuration.timeout_millis),
+            )?,
+        )))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = configuration.socket_path;
+        anyhow::bail!("native socket boundary observer is only supported on Linux")
+    }
 }
 
 pub(crate) fn configure_profile_observer<S: aos_deployment::transaction::DeploymentStore>(

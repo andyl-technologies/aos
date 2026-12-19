@@ -286,7 +286,7 @@ pub(super) fn apply_ownership_and_mode(
         .map_err(|error| io_err("setting temporary file ownership", error))?;
     }
 
-    fchmod(file, Mode::from_raw_mode(options.mode))
+    fchmod(file, crate::mode_from_u32(options.mode))
         .map_err(|error| io_err("setting temporary file permissions", error))
 }
 
