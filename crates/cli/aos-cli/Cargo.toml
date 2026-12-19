@@ -88,7 +88,6 @@ aos-maintain-engine = { workspace = true, features = ["clap"] }
 aos-release-format = { workspace = true, optional = true }
 aos-image-finalizer = { workspace = true, optional = true }
 aos-closure-analysis = { workspace = true }
-aos-sandbox = { workspace = true }
 aos-sandbox-core = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
@@ -122,6 +121,9 @@ ed25519-dalek = { workspace = true, optional = true }
 url = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+aos-sandbox = { workspace = true }
 
 [dev-dependencies]
 aos-http = { workspace = true, features = ["test-support"] }

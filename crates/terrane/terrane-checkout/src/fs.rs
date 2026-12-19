@@ -66,6 +66,11 @@ pub enum CheckoutError {
     },
 }
 
+#[allow(clippy::cast_possible_truncation)]
+fn mode_from_u32(mode: u32) -> Mode {
+    Mode::from_raw_mode((mode & 0o7777) as rustix::fs::RawMode)
+}
+
 fn errno_to_io(path: PathBuf, err: rustix::io::Errno) -> CheckoutError {
     CheckoutError::Io {
         path,
@@ -280,7 +285,7 @@ where
         match op {
             CheckoutOp::Mkdir { path } => {
                 if path.is_empty() {
-                    mkdirat(CWD, target_path, Mode::from_raw_mode(DIR_MODE))
+                    mkdirat(CWD, target_path, mode_from_u32(DIR_MODE))
                         .map_err(|err| errno_to_io(target_path.to_path_buf(), err))?;
                     let fd = openat(
                         CWD,
@@ -289,7 +294,7 @@ where
                         Mode::empty(),
                     )
                     .map_err(|err| errno_to_io(target_path.to_path_buf(), err))?;
-                    fchmod(&fd, Mode::from_raw_mode(DIR_MODE))
+                    fchmod(&fd, mode_from_u32(DIR_MODE))
                         .map_err(|err| errno_to_io(target_path.to_path_buf(), err))?;
                     root_fd = Some(fd);
                 } else {
@@ -303,7 +308,7 @@ where
                             target_path,
                             path,
                         )?;
-                        mkdirat(parent_fd, leaf_os, Mode::from_raw_mode(DIR_MODE))
+                        mkdirat(parent_fd, leaf_os, mode_from_u32(DIR_MODE))
                             .map_err(|err| errno_to_io(display_rel(target_path, path), err))?;
                         let fd = openat(
                             parent_fd,
@@ -312,7 +317,7 @@ where
                             Mode::empty(),
                         )
                         .map_err(|err| errno_to_io(display_rel(target_path, path), err))?;
-                        fchmod(&fd, Mode::from_raw_mode(DIR_MODE))
+                        fchmod(&fd, mode_from_u32(DIR_MODE))
                             .map_err(|err| errno_to_io(display_rel(target_path, path), err))?;
                         fd
                     };
@@ -363,7 +368,7 @@ where
                         actual,
                     });
                 }
-                fchmod(&file, Mode::from_raw_mode(*mode))
+                fchmod(&file, mode_from_u32(*mode))
                     .map_err(|err| errno_to_io(display_rel(target_path, path), err))?;
             }
             CheckoutOp::Symlink { path, target } => {
@@ -466,7 +471,7 @@ fn read_regular_file_bounded(
         )));
     }
 
-    Ok(Some((fd_stat.st_mode & 0o7777, bytes)))
+    Ok(Some((u32::from(fd_stat.st_mode) & 0o7777, bytes)))
 }
 
 fn list_dir_names(
@@ -501,7 +506,7 @@ where
         return Ok(Found::Other);
     }
 
-    let mode = fd_stat.st_mode & 0o7777;
+    let mode = u32::from(fd_stat.st_mode) & 0o7777;
     let file = File::from(fd);
     let mut callback_err: Option<CheckoutError> = None;
 
