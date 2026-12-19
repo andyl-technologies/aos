@@ -11,6 +11,7 @@ exports:
       - __objc_empty_cache
       - _class_addIvar
       - _class_addMethod
+      - _class_addProtocol
       - _class_conformsToProtocol
       - _class_copyIvarList
       - _class_copyMethodList
@@ -32,13 +33,16 @@ exports:
       - _ivar_getTypeEncoding
       - _method_copyArgumentType
       - _method_copyReturnType
+      - _method_exchangeImplementations
       - _method_getImplementation
       - _method_getName
+      - _method_getNumberOfArguments
       - _method_getTypeEncoding
       - _method_setImplementation
       - _objc_alloc
       - _objc_alloc_init
       - _objc_allocateClassPair
+      - _objc_allocateProtocol
       - _objc_autorelease
       - _objc_autoreleasePoolPop
       - _objc_autoreleasePoolPush
@@ -58,6 +62,7 @@ exports:
       # `OBJC_EXPORT OBJC_NORETURN void objc_exception_rethrow(void)`.
       - _objc_exception_rethrow
       - _objc_getClass
+      - _objc_getClassList
       - _objc_getProperty
       - _objc_getMetaClass
       - _objc_getProtocol
@@ -81,14 +86,17 @@ exports:
       - _objc_sync_enter
       - _objc_sync_exit
       - _objc_terminate
+      - _object_dispose
       - _object_getClass
       - _object_getInstanceVariable
       - _object_setClass
       - _object_setInstanceVariable
       - _protocol_addMethodDescription
       - _protocol_addProtocol
+      - _protocol_conformsToProtocol
       - _protocol_copyProtocolList
       - _protocol_getName
+      - _protocol_isEqual
       - _sel_getName
       - _sel_getUid
       - _sel_registerName
