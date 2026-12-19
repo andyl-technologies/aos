@@ -15,9 +15,16 @@
 //!   "channel": "edge",
 //!   "trustKeys": ["andyl-experimental:Ed25519:<OpenSSH public-key blob>"],
 //!   "rootOwnerSigners": ["andyl-experimental-provenance-v1"],
-//!   "warning": "Experimental image; not for production workloads."
+//!   "warning": "Experimental image; not for production workloads.",
+//!   "coordinator": {
+//!     "enable": false
+//!   }
 //! }
 //! ```
+//!
+//! The optional `coordinator` object comes from the package-owned
+//! `aos.release.coordinator` module. Public release artifacts must omit it or
+//! leave `"enable": false`.
 //!
 //! The profile is checked against the release plan before its artifacts are
 //! built or signed. Selecting a testing system variant cannot silently redirect
@@ -27,6 +34,20 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
 use crate::registry::{RegistryTier, channel_kind, registry_policy};
+
+/// Coordinator-module projection nested under `aos.release.coordinator`.
+///
+/// Public release checks only inspect whether the private maintainer
+/// release-coordinator services are enabled. Additional coordinator options
+/// owned by the Nix module (schedules, wrappers, and credential mappings) are
+/// ignored here while [`ArtifactProfile`] continues to reject unknown
+/// top-level fields.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseCoordinatorProfile {
+    /// Whether the private maintainer release-coordinator services are enabled.
+    pub enable: bool,
+}
 
 /// Evaluated client and support identity shared by a system's release artifacts.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -60,6 +81,10 @@ pub struct ArtifactProfile {
     pub root_owner_signers: Vec<String>,
     /// User-visible lifecycle notice, required for testing and `edge` artifacts.
     pub warning: String,
+    /// Package-owned maintainer release-coordinator module state, when present
+    /// in the evaluated `aos.release` subtree.
+    #[serde(default)]
+    pub coordinator: Option<ReleaseCoordinatorProfile>,
 }
 
 impl ArtifactProfile {
@@ -68,16 +93,26 @@ impl ArtifactProfile {
     /// The baked default channel must have a kind the registry tier carries:
     /// `edge` only for testing registries, any kind for `andyl/main`. Testing
     /// artifacts and `edge` artifacts on any registry must carry a lifecycle
-    /// warning, because neither comes with a support promise.
+    /// warning, because neither comes with a support promise. Public release
+    /// artifacts must also leave the private maintainer release coordinator
+    /// disabled.
     ///
     /// # Errors
-    /// Returns an error for a disabled profile, a registry or tier crossover,
-    /// a channel kind outside the tier, a different root epoch, a different
-    /// client URL or alias, absent or malformed trust keys, or an absent
-    /// warning on a testing or `edge` artifact.
+    /// Returns an error for a disabled profile, an enabled maintainer release
+    /// coordinator, a registry or tier crossover, a channel kind outside the
+    /// tier, a different root epoch, a different client URL or alias, absent or
+    /// malformed trust keys, or an absent warning on a testing or `edge`
+    /// artifact.
     pub fn require_release(&self, registry: &str) -> Result<()> {
         if !self.enabled {
             bail!("selected system does not enable a public release artifact profile");
+        }
+        if self
+            .coordinator
+            .as_ref()
+            .is_some_and(|coordinator| coordinator.enable)
+        {
+            bail!("public release artifacts must not enable the maintainer release coordinator");
         }
         if self.registry != registry {
             bail!("artifact client registry differs from the release destination");
@@ -212,7 +247,113 @@ mod tests {
             trust_keys: vec![aos_registry_format::sshsig::trusted_key_line(&alias, &key)],
             root_owner_signers: vec![format!("{alias}-provenance-v1")],
             warning: "Experimental image; not for production workloads.".into(),
+            coordinator: None,
         }
+    }
+
+    #[test]
+    fn coordinator_projection_accepts_disabled_module_and_ignores_service_options() {
+        let value = serde_json::json!({
+            "enabled": true,
+            "tier": "testing",
+            "registry": "andyl/experimental",
+            "rootEpoch": registry_policy("andyl/experimental").unwrap().root_epoch(),
+            "clientName": "andyl-experimental",
+            "registryOrigin": "https://cdn.aos.andyl.org",
+            "hubUrl": "https://aos.andyl.org",
+            "url": "https://cdn.aos.andyl.org/andyl/experimental/",
+            "channel": "edge",
+            "trustKeys": profile("andyl/experimental").trust_keys,
+            "rootOwnerSigners": ["andyl-experimental-provenance-v1"],
+            "warning": "Experimental image; not for production workloads.",
+            "coordinator": {
+                "enable": false,
+                "alertCheckCalendar": "weekly",
+                "alertCheckProgram": null,
+                "alertCredentials": {},
+                "alertProgram": null,
+                "backupCalendar": "*-*-* 02:00:00",
+                "backupCredentials": {},
+                "backupProgram": null,
+                "fitnessCredentials": {},
+                "fitnessRoot": "/var/lib/aos-release-coordinator/fitness",
+                "releaseCredentials": {},
+                "releaseProgram": null,
+                "restoreCheckCalendar": "Mon *-*-* 04:00:00",
+                "restoreCheckProgram": null,
+                "timestampCalendar": "*-*-* 00/12:00:00",
+                "timestampCredentials": {},
+                "timestampProgram": null
+            }
+        });
+
+        let decoded: ArtifactProfile = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            decoded.coordinator,
+            Some(ReleaseCoordinatorProfile { enable: false })
+        );
+        assert!(decoded.require_release("andyl/experimental").is_ok());
+    }
+
+    #[test]
+    fn coordinator_projection_rejects_enabled_module_and_malformed_shapes() {
+        let enabled = serde_json::json!({
+            "enabled": true,
+            "tier": "testing",
+            "registry": "andyl/experimental",
+            "rootEpoch": registry_policy("andyl/experimental").unwrap().root_epoch(),
+            "clientName": "andyl-experimental",
+            "url": "https://cdn.aos.andyl.org/andyl/experimental/",
+            "channel": "edge",
+            "trustKeys": profile("andyl/experimental").trust_keys,
+            "warning": "Experimental image; not for production workloads.",
+            "coordinator": {
+                "enable": true,
+                "backupCalendar": "*-*-* 02:00:00"
+            }
+        });
+        let decoded: ArtifactProfile = serde_json::from_value(enabled).unwrap();
+        assert_eq!(
+            decoded.coordinator,
+            Some(ReleaseCoordinatorProfile { enable: true })
+        );
+        assert!(decoded.require_release("andyl/experimental").is_err());
+
+        let mut main_with_coordinator = profile("andyl/main");
+        main_with_coordinator.coordinator = Some(ReleaseCoordinatorProfile { enable: true });
+        assert!(main_with_coordinator.require_release("andyl/main").is_err());
+
+        // Missing `enable` inside `coordinator` must fail closed rather than defaulting to false.
+        let missing_enable = serde_json::json!({
+            "enabled": true,
+            "tier": "testing",
+            "registry": "andyl/experimental",
+            "rootEpoch": registry_policy("andyl/experimental").unwrap().root_epoch(),
+            "clientName": "andyl-experimental",
+            "url": "https://cdn.aos.andyl.org/andyl/experimental/",
+            "channel": "edge",
+            "trustKeys": profile("andyl/experimental").trust_keys,
+            "warning": "Experimental image; not for production workloads.",
+            "coordinator": {
+                "backupCalendar": "*-*-* 02:00:00"
+            }
+        });
+        assert!(serde_json::from_value::<ArtifactProfile>(missing_enable).is_err());
+
+        // Unknown top-level fields remain rejected on ArtifactProfile itself.
+        let unknown_top_level = serde_json::json!({
+            "enabled": true,
+            "tier": "testing",
+            "registry": "andyl/experimental",
+            "rootEpoch": registry_policy("andyl/experimental").unwrap().root_epoch(),
+            "clientName": "andyl-experimental",
+            "url": "https://cdn.aos.andyl.org/andyl/experimental/",
+            "channel": "edge",
+            "trustKeys": profile("andyl/experimental").trust_keys,
+            "warning": "Experimental image; not for production workloads.",
+            "unexpectedField": true
+        });
+        assert!(serde_json::from_value::<ArtifactProfile>(unknown_top_level).is_err());
     }
 
     #[test]
@@ -310,6 +451,9 @@ mod tests {
                 profile.trust_keys = self::profile("andyl/main").trust_keys
             },
             |profile: &mut ArtifactProfile| profile.enabled = false,
+            |profile: &mut ArtifactProfile| {
+                profile.coordinator = Some(ReleaseCoordinatorProfile { enable: true })
+            },
         ] {
             let mut invalid = valid.clone();
             change(&mut invalid);
