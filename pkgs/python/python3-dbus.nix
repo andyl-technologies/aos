@@ -3,6 +3,7 @@
   lib,
   mkPythonPackage,
   stdenv,
+  buildPackages,
   fetchurl,
   python3,
   bash,
@@ -11,11 +12,14 @@
   glib,
 }: let
   version = "1.3.2";
+  pythonMajorMinor = builtins.head (builtins.match "([0-9]+\\.[0-9]+).*" python3.version);
+  isLinuxCross = stdenv.isCross && stdenv.hostPlatform.isLinux;
+  isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
 
   # Cross-built Linux tests run their target programs under user-mode
   # emulation; the check phase explains the resulting test policy.
   mesonTestFlags =
-    if stdenv.isCross && stdenv.hostPlatform.isLinux
+    if isLinuxCross
     then ["--timeout-multiplier=20" "--exclude" "import-repeatedly"]
     else ["--timeout-multiplier=10"];
 in
@@ -58,9 +62,9 @@ in
 
     buildMode = "meson";
     mesonLibdir = null;
-    # dbus-1.pc exposes libsystemd through Requires.private, including for
-    # compile flags, so consumers must provide it while resolving D-Bus.
-    extraBuildDeps = [bash dbus systemd glib.dev];
+    # dbus-1.pc exposes libsystemd through Requires.private on Linux, including
+    # for compile flags, so consumers must provide it while resolving D-Bus.
+    extraBuildDeps = [bash dbus glib.dev] ++ lib.optional stdenv.hostPlatform.isLinux systemd;
     pythonDeps = [dbus glib];
 
     postUnpack = ''
@@ -69,44 +73,69 @@ in
         sed -i '1s|^#!.*python.*$|#!${python3}/bin/python3|' {} +
     '';
 
-    preConfigure = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
-      # Native Python and D-Bus tools also expose pkg-config files. Resolve
-      # the extension's libraries from target metadata before those tools.
-      export PKG_CONFIG_PATH="${python3}/lib/pkgconfig:${dbus}/lib/pkgconfig:${glib.dev}/lib/pkgconfig:${systemd}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-      # GLib's unversioned linker symlinks live in its development output.
-      export LDFLAGS="-L${glib.dev}/lib''${LDFLAGS:+ $LDFLAGS}"
+    preConfigure =
+      lib.optionalString stdenv.isCross ''
+        # Native Python and D-Bus tools also expose pkg-config files. Resolve
+        # the extension's libraries from target metadata before those tools.
+        export PKG_CONFIG_PATH="${python3}/lib/pkgconfig:${dbus}/lib/pkgconfig:${glib.dev}/lib/pkgconfig${lib.optionalString stdenv.hostPlatform.isLinux ":${systemd}/lib/pkgconfig"}''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        # GLib's unversioned linker symlinks live in its development output.
+        export LDFLAGS="-L${glib.dev}/lib''${LDFLAGS:+ $LDFLAGS}"
+      ''
+      + lib.optionalString isDarwinCross ''
+        # Meson executes the configured Python to introspect sysconfig, so run
+        # native Python with the Darwin target's sysconfigdata module.
+        set -- ${python3}/lib/python${pythonMajorMinor}/_sysconfigdata_*.py
+        test "$#" -eq 1 && test -f "$1"
+        export _PYTHON_SYSCONFIGDATA_NAME="$(basename "$1" .py)"
+        export _PYTHON_SYSCONFIGDATA_PATH="${python3}/lib/python${pythonMajorMinor}"
+      ''
+      + lib.optionalString isLinuxCross ''
+        # The embedding test has no interpreter executable from which to
+        # locate its standard library. Keep native Python on the build PATH
+        # while directing target test processes to the target installation.
+        sed -i "/^test_env = environment()/a test_env.set('PYTHONHOME', '${python3}')" \
+          test/meson.build
+      '';
 
-      # The embedding test has no interpreter executable from which to
-      # locate its standard library. Keep native Python on the build PATH
-      # while directing target test processes to the target installation.
-      sed -i "/^test_env = environment()/a test_env.set('PYTHONHOME', '${python3}')" \
-        test/meson.build
-    '';
-
-    mesonFlags = [
-      "-Dpython=${python3}/bin/python3"
-      "-Dtests=true"
-      "-Dinstalled_tests=false"
-      "-Ddoc=false"
-    ];
+    mesonFlags =
+      [
+        "-Dpython=${
+          if isDarwinCross
+          then buildPackages.python3
+          else python3
+        }/bin/python3"
+        "-Dtests=${
+          if isDarwinCross
+          then "false"
+          else "true"
+        }"
+        "-Dinstalled_tests=false"
+        "-Ddoc=false"
+      ]
+      ++ lib.optionals isDarwinCross [
+        "-Dpython.platlibdir=lib/python${pythonMajorMinor}/site-packages"
+        "-Dpython.purelibdir=lib/python${pythonMajorMinor}/site-packages"
+      ];
 
     # Reinitializing Python 100 times can exceed Meson's 30-second default on
     # a loaded native builder; emulated cross builds exclude import-repeatedly
     # and run every other test.
     doCheck = true;
-    doCrossCheck = true;
+    doCrossCheck = !isDarwinCross;
     inherit mesonTestFlags;
 
-    postInstall = ''
-      ${lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
+    postInstall =
+      lib.optionalString isLinuxCross ''
         # Meson replaces cross-linker RUNPATHs during installation. Target
         # extension modules must locate their own direct library dependencies.
         for extension in "$out/$PYTHON_SITE_PACKAGES/"_dbus*.so; do
           patchelf --add-rpath "${dbus}/lib:${glib}/lib" "$extension"
         done
-      ''}PYTHONPATH="$out/$PYTHON_SITE_PACKAGES" ${python3}/bin/python3 -c \
-        'import dbus; assert dbus.__version__ == "${version}"'
-    '';
+      ''
+      + lib.optionalString (!isDarwinCross) ''
+        PYTHONPATH="$out/$PYTHON_SITE_PACKAGES" ${python3}/bin/python3 -c \
+          'import dbus; assert dbus.__version__ == "${version}"'
+      '';
 
     meta = {
       description = "Python bindings for the reference D-Bus implementation";

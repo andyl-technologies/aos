@@ -293,7 +293,7 @@ fn copy_dir_fd(
                             FileModePolicy::Preserve => {
                                 fs::set_permissions(
                                     &child_dst,
-                                    fs::Permissions::from_mode(stat.st_mode & 0o7777),
+                                    fs::Permissions::from_mode(u32::from(stat.st_mode) & 0o7777),
                                 )
                                 .map_err(|source| FsError::Io {
                                     operation: "preserving subdirectory permissions",
@@ -319,7 +319,7 @@ fn copy_dir_fd(
                     FileType::RegularFile => {
                         copy_single_file(
                             child_fd,
-                            stat.st_mode & 0o7777,
+                            u32::from(stat.st_mode) & 0o7777,
                             &child_dst,
                             options,
                             stats,
@@ -423,11 +423,11 @@ fn copy_single_file(
 
     match options.file_mode {
         FileModePolicy::Preserve => {
-            fchmod(&output, Mode::from_raw_mode(src_mode))
+            fchmod(&output, crate::mode_from_u32(src_mode))
                 .map_err(|error| io_err("preserving copied file permissions", error))?;
         }
         FileModePolicy::Fixed(mode) => {
-            fchmod(&output, Mode::from_raw_mode(mode))
+            fchmod(&output, crate::mode_from_u32(mode))
                 .map_err(|error| io_err("setting copied file permissions", error))?;
         }
         FileModePolicy::Default => {}

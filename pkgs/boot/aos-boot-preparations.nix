@@ -1,6 +1,7 @@
 ##! aos-boot-preparations - exact compiled initrd configuration commands
 {
   lib,
+  stdenv,
   mkDerivation,
   rust,
   aos,
@@ -22,6 +23,11 @@
   # env!, so the standalone target is deliberately compiled outside Cargo.
   source = ../../crates/boot/aos-boot-runtime/standalone;
   packageRuntime = aos.packageRuntime;
+  rustTool =
+    if stdenv.isCross
+    then rust.passthru.buildTool
+    else rust;
+  rustcTargetFlags = lib.optionalString stdenv.isCross "--target ${stdenv.hostPlatform.config} -C linker=$CC ";
 in
   mkDerivation {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
@@ -34,7 +40,7 @@ in
     version = "0.1.0";
     src = source;
 
-    buildDeps = [rust];
+    buildDeps = [rustTool];
     runtimeDeps = [
       nix
       systemd
@@ -62,9 +68,11 @@ in
           export AOS_BOOT_CONFIGURATION=${packageRuntime}/bin/aos-boot-configuration
           export AOS_CONFIGURATION_BOOT=${aos-configuration-lower}/bin/aos-configuration-boot
 
-          rustc --edition=2024 --crate-name aos_initrd_preparation ${source}/initrd_preparation.rs -o aos-boot-preparations
-          rustc --edition=2024 --crate-name aos_initrd_preparation --test ${source}/initrd_preparation.rs -o aos-boot-preparations-tests
-          ./aos-boot-preparations-tests
+          ${rustTool}/bin/rustc ${rustcTargetFlags}--edition=2024 --crate-name aos_initrd_preparation ${source}/initrd_preparation.rs -o aos-boot-preparations
+          ${lib.optionalString (!stdenv.isCross) ''
+            ${rustTool}/bin/rustc --edition=2024 --crate-name aos_initrd_preparation --test ${source}/initrd_preparation.rs -o aos-boot-preparations-tests
+            ./aos-boot-preparations-tests
+          ''}
         '';
       }
       {

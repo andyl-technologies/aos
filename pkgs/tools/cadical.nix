@@ -4,12 +4,13 @@
   mkDerivation,
   fetchurl,
   gnumake,
-  bash,
+  buildPackages,
   stdenv,
 }: let
   # Lean 4 pins this release for `bv_decide`; its LRAT proof output is part
   # of the contract Lean's checker consumes, so move both together.
   version = "2.1.2";
+  buildBash = buildPackages.bash;
   mkMakePackage = import ../build-support/_make-package.nix {
     inherit lib mkDerivation gnumake stdenv;
   };
@@ -48,12 +49,12 @@ in
       hash = "sha256-KSwruNcS1tBfzj099juSK4+kXgOXSnn3uuW/aMKE8TE=";
     };
 
-    extraBuildDeps = [bash];
+    extraBuildDeps = [buildBash];
     runtimeDeps = [];
 
     sourceRoot = "cadical-rel-${version}";
     postUnpack = ''
-      sed -i '1s|^#!/bin/sh$|#!${bash}/bin/bash|' configure scripts/*.sh
+      sed -i '1s|^#!/bin/sh$|#!${buildBash}/bin/bash|' configure scripts/*.sh
 
       # The generated build header otherwise records the build time and
       # the builder's kernel and hostname. Keep the release identity only.
@@ -63,9 +64,9 @@ in
         scripts/make-build-header.sh
     '';
     configurePhase = ''
-      CXX="$CXX" ${bash}/bin/bash ./configure
+      CXX="$CXX" ${buildBash}/bin/bash ./configure
     '';
-    buildFlags = ["SHELL=${bash}/bin/bash"];
+    buildFlags = ["SHELL=${buildBash}/bin/bash"];
     installPhase = ''
       mkdir -p "$out/bin" "$out/lib" "$out/include" "$out/share/licenses/cadical"
       install -m755 build/cadical build/mobical "$out/bin/"

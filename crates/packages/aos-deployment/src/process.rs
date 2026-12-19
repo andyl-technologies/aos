@@ -8,7 +8,9 @@
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{LazyLock, mpsc};
@@ -190,11 +192,11 @@ fn run_with_diagnostics(
             return Err(error);
         }
     };
-    let leader = match rustix::process::pidfd_open(group, rustix::process::PidfdFlags::empty()) {
+    let leader = match LeaderHandle::open(group) {
         Ok(leader) => leader,
         Err(error) => {
             terminate_and_reap(&mut child, group);
-            return Err(error.into());
+            return Err(error);
         }
     };
     let result = exchange_io(
@@ -224,7 +226,7 @@ struct IoExchange<'a> {
 
 fn exchange_io(
     child: &mut Child,
-    leader: &OwnedFd,
+    leader: &LeaderHandle,
     group: rustix::process::Pid,
     exchange: IoExchange<'_>,
     mut diagnostics: Option<&mut dyn Write>,
@@ -308,7 +310,7 @@ fn exchange_io(
         }
 
         if leader_succeeded.is_none() {
-            leader_succeeded = observe_child_exit(leader)?;
+            leader_succeeded = leader.observe_exit()?;
         }
         if leader_succeeded.is_some() && !group_terminated {
             // The pidfd-observed leader remains waitable, pinning the PGID while
@@ -357,14 +359,42 @@ fn read_available(
     }
 }
 
-fn observe_child_exit(leader: &OwnedFd) -> Result<Option<bool>, io::Error> {
-    let status = rustix::process::waitid(
-        rustix::process::WaitId::PidFd(leader.as_fd()),
-        rustix::process::WaitIdOptions::NOHANG
-            | rustix::process::WaitIdOptions::EXITED
-            | rustix::process::WaitIdOptions::NOWAIT,
-    )?;
-    Ok(status.map(|status| status.exit_status() == Some(0)))
+enum LeaderHandle {
+    #[cfg(target_os = "linux")]
+    PidFd(OwnedFd),
+    #[cfg(not(target_os = "linux"))]
+    Pid(rustix::process::Pid),
+}
+
+impl LeaderHandle {
+    fn open(group: rustix::process::Pid) -> Result<Self, io::Error> {
+        #[cfg(target_os = "linux")]
+        {
+            rustix::process::pidfd_open(group, rustix::process::PidfdFlags::empty())
+                .map(Self::PidFd)
+                .map_err(io::Error::from)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(Self::Pid(group))
+        }
+    }
+
+    fn observe_exit(&self) -> Result<Option<bool>, io::Error> {
+        let target = match self {
+            #[cfg(target_os = "linux")]
+            Self::PidFd(fd) => rustix::process::WaitId::PidFd(fd.as_fd()),
+            #[cfg(not(target_os = "linux"))]
+            Self::Pid(pid) => rustix::process::WaitId::Pid(*pid),
+        };
+        let status = rustix::process::waitid(
+            target,
+            rustix::process::WaitIdOptions::NOHANG
+                | rustix::process::WaitIdOptions::EXITED
+                | rustix::process::WaitIdOptions::NOWAIT,
+        )?;
+        Ok(status.map(|status| status.exit_status() == Some(0)))
+    }
 }
 
 fn require_budget(control: &dyn RuntimeControl, deadline: Instant) -> Result<(), io::Error> {

@@ -214,7 +214,7 @@ pub fn open_private_dir(path: &Path, policy: CustodyPolicy) -> Result<OwnedFd, F
         let next = match openat(&current, *segment, dir_flags, Mode::empty()) {
             Ok(fd) => fd,
             Err(Errno::NOENT) if policy.create_missing => {
-                match mkdirat(&current, *segment, Mode::from_raw_mode(policy.leaf_mode)) {
+                match mkdirat(&current, *segment, crate::mode_from_u32(policy.leaf_mode)) {
                     Ok(()) => {
                         if is_leaf {
                             created_leaf = true;
@@ -358,7 +358,7 @@ fn inspect_ancestor(
         return Err(unsafe_custody(path, "ancestor is not a directory"));
     }
 
-    let mode = stat.st_mode & 0o7777;
+    let mode = u32::from(stat.st_mode) & 0o7777;
     let is_root_owner =
         is_trusted_root_ancestor_owner(stat.st_uid, mode, euid, is_root, unmapped_host_root);
     if stat.st_uid != euid && !is_root_owner {
@@ -459,10 +459,10 @@ fn inspect_or_enforce_leaf(
 
     let desired = policy.leaf_mode & 0o7777;
     if policy.enforce_leaf_mode {
-        fchmod(fd, Mode::from_raw_mode(desired))
+        fchmod(fd, crate::mode_from_u32(desired))
             .map_err(|error| io_err("setting private directory permissions", error))?;
         let after = fstat(fd).map_err(|error| io_err("re-statting leaf directory", error))?;
-        let actual = after.st_mode & 0o7777;
+        let actual = u32::from(after.st_mode) & 0o7777;
         if actual != desired {
             return Err(unsafe_custody(
                 path,
@@ -472,7 +472,7 @@ fn inspect_or_enforce_leaf(
         return Ok(());
     }
 
-    let mode = stat.st_mode & 0o7777;
+    let mode = u32::from(stat.st_mode) & 0o7777;
     let private_leaf = (desired & 0o077) == 0;
     let sticky_root = !private_leaf
         && policy.allow_sticky_root_ancestors

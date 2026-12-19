@@ -173,6 +173,16 @@
           package = targetPkgs.libbpf;
           libraryFile = "lib/libbpf.so";
           pkgConfigFiles = ["lib/pkgconfig/libbpf.pc"];
+          # GNU cross ld does not follow DT_RUNPATH of DT_NEEDED shared
+          # libraries, so expose libbpf's transitive shared dependencies via
+          # rpath-link when cross-linking target binaries.
+          linkopts = lib.optionals targetPkgs.stdenv.isCross [
+            "-Wl,-rpath-link,${targetPkgs.elfutils}/lib"
+            "-Wl,-rpath-link,${targetPkgs.zlib}/lib"
+            "-Wl,-rpath-link,${targetPkgs.zstd}/lib"
+            "-Wl,-rpath-link,${targetPkgs.xz}/lib"
+            "-Wl,-rpath-link,${targetPkgs.bzip2}/lib"
+          ];
         };
         json_c = {
           package = targetPkgs.json-c;

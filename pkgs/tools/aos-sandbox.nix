@@ -2,6 +2,7 @@
 {
   lib,
   stdenv,
+  buildPackages,
   mkAosCargoPackage,
   aosWorkspaceVendor,
   aos-configuration-provider,
@@ -71,11 +72,27 @@
     installLibs = false;
     dontPatchELF = true;
     allowedReferences = [];
-    buildDeps = [binutils coreutils grep remove-references-to];
+    buildDeps = [
+      buildPackages.binutils
+      buildPackages.coreutils
+      buildPackages.grep
+      buildPackages.remove-references-to
+    ];
     runtimeDeps = [];
     preBuild = ''
       mkdir -p "$TMPDIR/static-stubs"
-      ar rcs "$TMPDIR/static-stubs/libgcc_eh.a"
+      libgcc_dir="$(dirname "$($CC -print-libgcc-file-name)")"
+      if [ -f "$libgcc_dir/libgcc_eh.a" ]; then
+        ln -s "$libgcc_dir/libgcc_eh.a" "$TMPDIR/static-stubs/libgcc_eh.a"
+      else
+        ar rcs "$TMPDIR/static-stubs/libgcc_eh.a"
+      fi
+      # Split glibc outputs can retain the original libm member paths in the
+      # static linker script. Rebase them to stdenv.glibc.static for static linking.
+      if [ -f "${stdenv.glibc.static}/lib/libm.a" ]; then
+        sed 's|${builtins.storeDir}/[^ /]*/lib/|${stdenv.glibc.static}/lib/|g' \
+          "${stdenv.glibc.static}/lib/libm.a" > "$TMPDIR/static-stubs/libm.a"
+      fi
       export CARGO_TARGET_${rustTargetEnv}_RUSTFLAGS="-C target-feature=+crt-static -C panic=abort -C relocation-model=static -C link-arg=-static -C link-arg=-no-pie -L native=$TMPDIR/static-stubs --remap-path-prefix=${aosWorkspaceVendor}=/vendor"
     '';
     postInstall = ''
@@ -100,8 +117,8 @@
       fi
       rm -rf "$out"
       install -m 0755 "$bin_path" "$out"
-      strip --strip-all "$out" || true
-      remove-references-to -t ${glibc} -t ${aosWorkspaceVendor} "$out"
+      "''${STRIP:-strip}" --strip-all "$out" || true
+      remove-references-to -t ${stdenv.glibc} -t ${stdenv.glibc.static} -t ${glibc} -t ${aosWorkspaceVendor} "$out"
     '';
     meta = {
       description = "Statically linked confined PID 1 executable for AOS local sandboxes";
