@@ -54,10 +54,19 @@ in
     buildDeps = [pkg-config];
     runtimeDeps = [zstd];
 
-    # Link the AOS zstd library instead of the copy vendored in zstd-sys.
+    # Link the AOS zstd shared library instead of the copy vendored in zstd-sys.
+    # zstd-sys passes `.statik(true)` to pkg-config, which selects non-PIC
+    # libzstd.a on aarch64 when present in libdir; expose a shared-only view.
     cargoEnv = {
       ZSTD_SYS_USE_PKG_CONFIG = "1";
     };
+    preBuild = ''
+      mkdir -p "$TMPDIR/zstd-shared/lib" "$TMPDIR/zstd-shared/pkgconfig"
+      ln -s ${zstd}/lib/libzstd.so* "$TMPDIR/zstd-shared/lib/"
+      sed "s|^libdir=.*|libdir=$TMPDIR/zstd-shared/lib|" \
+        ${zstd}/lib/pkgconfig/libzstd.pc > "$TMPDIR/zstd-shared/pkgconfig/libzstd.pc"
+      export PKG_CONFIG_PATH="$TMPDIR/zstd-shared/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    '';
 
     meta = {
       description = "Compression tools for Lean build artifacts, including leantar";

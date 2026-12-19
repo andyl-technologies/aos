@@ -3,6 +3,7 @@
   lib,
   mkDerivation,
   stdenv,
+  buildPackages,
   lean4,
   gmp,
   libuv,
@@ -58,12 +59,65 @@ in
           export HOME="$TMPDIR/home"
           mkdir -p "$HOME"
 
-          # Link with the Lean toolchain's default compiler rather than the
-          # builder CC so the executable embeds AOS runtime rpaths cleanly.
-          if ! env -u CC -u AR -u LD_LIBRARY_PATH lake build > build.log 2>&1; then
-            cat build.log >&2
-            exit 1
-          fi
+          ${
+            if stdenv.isCross
+            then ''
+              # Elaborate with the native Lean compiler while compiling and
+              # linking the generated C against the target Lean sysroot and
+              # cross toolchain. Lake embeds build-platform GMP/libuv/OpenSSL
+              # paths in its built-in link flags, so remap them to target libs.
+              cross_sysroot="$TMPDIR/lean-cross-sysroot"
+              mkdir -p "$cross_sysroot"
+              ln -s ${buildPackages.lean4}/bin "$cross_sysroot/bin"
+              ln -s ${lean4}/include "$cross_sysroot/include"
+              ln -s ${lean4}/lib "$cross_sysroot/lib"
+              ln -s ${lean4}/share "$cross_sysroot/share"
+
+              cat > "$TMPDIR/lean-cross-cc" <<EOF
+              #!${buildPackages.bash}/bin/bash
+              set -eu
+              args=()
+              for arg in "\$@"; do
+                case "\$arg" in
+                  @*)
+                    rsp="\''${arg#@}"
+                    if [ -f "\$rsp" ]; then
+                      sed -i \
+                        -e 's|${buildPackages.gmp}|${gmp}|g' \
+                        -e 's|${buildPackages.libuv}|${libuv}|g' \
+                        -e 's|${buildPackages.openssl}|${openssl}|g' \
+                        "\$rsp"
+                    fi
+                    args+=("\$arg")
+                    ;;
+                  *)
+                    arg="\''${arg//${buildPackages.gmp}/${gmp}}"
+                    arg="\''${arg//${buildPackages.libuv}/${libuv}}"
+                    arg="\''${arg//${buildPackages.openssl}/${openssl}}"
+                    args+=("\$arg")
+                    ;;
+                esac
+              done
+              exec "$CC" "\''${args[@]}"
+              EOF
+              chmod +x "$TMPDIR/lean-cross-cc"
+
+              if ! LAKE_OVERRIDE_LEAN=1 LEAN_SYSROOT="$cross_sysroot" \
+                LEAN_CC="$TMPDIR/lean-cross-cc" LEAN_AR="$AR" \
+                env -u LD_LIBRARY_PATH "$cross_sysroot/bin/lake" build > build.log 2>&1; then
+                cat build.log >&2
+                exit 1
+              fi
+            ''
+            else ''
+              # Link with the Lean toolchain's default compiler rather than the
+              # builder CC so the executable embeds AOS runtime rpaths cleanly.
+              if ! env -u CC -u AR -u LD_LIBRARY_PATH lake build > build.log 2>&1; then
+                cat build.log >&2
+                exit 1
+              fi
+            ''
+          }
           cat build.log
           grep -E '^info: .*audited [0-9]+ Crucible declarations$' build.log
 

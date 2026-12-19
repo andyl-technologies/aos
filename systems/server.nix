@@ -33,6 +33,7 @@
   # server allowances. Keep edge policy and the native x86 allowances separate.
   aos.image.budgets = lib.mkIf (pkgs.stdenv.hostPlatform.constraints.cpu == "aarch64") {
     maxRootMiB = 768;
+    maxRuntimeClosureMiB = lib.mkDefault 1152;
     maxBootExecutableMiB = 224;
     maxFirmwarePartitionMiB = 768;
     maxDownloadMiB = 1280;

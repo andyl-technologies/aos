@@ -61,7 +61,12 @@
       inherit bootstrapJSON bootstrapGroupsJSON;
       passAsFile = ["bootstrapJSON" "bootstrapGroupsJSON"];
     } ''
-      ${artifacts.buildPackages.systemd.handlers}/bin/aos-service-handler render --output-dir "$out" < "$bootstrapJSONPath"
+      ${artifacts.buildPackages.systemd.handlers}/bin/aos-service-handler \
+        --systemctl "${systemdArtifact}/bin/systemctl" \
+        --true-executable "${artifacts.coreutils}/bin/true" \
+        --flock-executable "${artifacts.util-linux}/bin/flock" \
+        --mac-condition-executable "${systemdArtifact.handlers}/bin/aos-service-handler" \
+        render --output-dir "$out" < "$bootstrapJSONPath"
       ${artifacts.buildPackages.systemd.handlers}/bin/aos-systemd-native-resources render-resource-groups --output-dir "$out" < "$bootstrapGroupsJSONPath"
       # Keep the new output writable for its own metadata finalization.
       cp -a --no-preserve=mode ${baseUnits}/. "$out/"
