@@ -130,12 +130,23 @@ in
       ''
         # Native scanner dependencies also expose bootstrap GLib metadata.
         # Resolve the target image stack's GLib first.
-        export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
+        export LDFLAGS="-L${glib.dev}/lib${lib.optionalString stdenv.hostPlatform.isLinux " \${NIX_LDFLAGS:-}"} ''${LDFLAGS:-}"
         export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig:$PKG_CONFIG_PATH"
         export XDG_DATA_DIRS="${glib}/share:${harfbuzz}/share:${buildPackages.gobject-introspection}/share"
       ''
-      + lib.optionalString stdenv.isCross (mkCrossIntrospection {inherit buildPackages stdenv gobject-introspection;});
-    mesonFlags = ["-Dintrospection=enabled"];
+      + lib.optionalString stdenv.hostPlatform.isDarwin ''
+        # Pango sets _POSIX_C_SOURCE, hiding BSD typedefs needed by CoreFoundation headers.
+        export CFLAGS="-D_DARWIN_C_SOURCE ''${CFLAGS:-}"
+      ''
+      + lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) (mkCrossIntrospection {inherit buildPackages stdenv gobject-introspection;});
+    mesonFlags = [
+      "-Dfontconfig=enabled"
+      "-Dintrospection=${
+        if stdenv.isCross && stdenv.hostPlatform.isDarwin
+        then "disabled"
+        else "enabled"
+      }"
+    ];
 
     checkPhase = ''
       mkdir -p locales

@@ -22,6 +22,10 @@
   stdenv,
   buildPackages,
 }: let
+  # Generating GIR metadata requires executing compiled target binaries on the
+  # build host, which is unsupported when cross-compiling Darwin from Linux.
+  effectiveEnableIntrospection =
+    enableIntrospection && !(stdenv.isCross && stdenv.hostPlatform.isDarwin);
   majorMinor = builtins.concatStringsSep "." (
     builtins.genList (i: builtins.elemAt (builtins.split "\\." version) (i * 2)) 2
   );
@@ -166,7 +170,7 @@ in
         python3
         patch
       ]
-      ++ lib.optional enableIntrospection gobject-introspection;
+      ++ lib.optional effectiveEnableIntrospection gobject-introspection;
     runtimeDeps =
       [
         libffi
@@ -266,7 +270,7 @@ in
               # GLib's shared libraries whose dependencies load transitively.
               export LDFLAGS="$NIX_LDFLAGS ''${LDFLAGS:-}"
             ''
-            + lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux && enableIntrospection) ''
+            + lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux && effectiveEnableIntrospection) ''
               # The scanner runs on the build machine but links a target dumper.
               # Keep its executable native while advertising target GI libraries.
               mkdir -p .aos-introspection
@@ -312,7 +316,7 @@ in
                 -Dsystemtap=disabled \
                 -Ddocumentation=false \
                 -Dintrospection=${
-                if enableIntrospection
+                if effectiveEnableIntrospection
                 then "enabled"
                 else "disabled"
               } \

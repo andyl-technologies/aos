@@ -1,5 +1,7 @@
 ##! libvips with the image-format support distributed by Sharp.
 {
+  lib,
+  stdenv,
   mkMesonPackage,
   fetchurl,
   buildPackages,
@@ -38,12 +40,14 @@ in
     extraBuildDeps = [buildPackages.bc buildPackages.glib.tools buildPackages.gettext];
     runtimeDeps = [glib mozjpeg libpng libwebp libtiff libexif lcms2 cgif libimagequant pango cairo librsvg fontconfig freetype libarchive highway zlib expat heif ultrahdr];
     # Export the public and private pkg-config requirements used by native addons.
-    propagatedDeps = [glib glib.dev mozjpeg libpng libwebp libtiff libexif lcms2 cgif libimagequant pango cairo librsvg fontconfig freetype libarchive highway zlib expat heif ultrahdr util-linux];
+    propagatedDeps =
+      [glib glib.dev mozjpeg libpng libwebp libtiff libexif lcms2 cgif libimagequant pango cairo librsvg fontconfig freetype libarchive highway zlib expat heif ultrahdr]
+      ++ lib.optional stdenv.hostPlatform.isLinux util-linux;
 
     patches = [./patches/sharp-vips-optional-format-tests.patch];
     preConfigure = ''
       export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig:$PKG_CONFIG_PATH"
-      export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
+      export LDFLAGS="-L${glib.dev}/lib${lib.optionalString stdenv.hostPlatform.isLinux " \${NIX_LDFLAGS:-}"} ''${LDFLAGS:-}"
     '';
     # Match sharp-libvips 1.3.3's codec scope, while retaining CLI tests.
     mesonFlags = [

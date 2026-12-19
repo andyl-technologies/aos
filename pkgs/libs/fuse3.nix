@@ -8,7 +8,7 @@
   version = "3.17.4";
 in
   mkMesonPackage {
-    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
+    platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "fuse3";
     smokeTest = lib.qualification.cCompileProbe {
       compileFlags = [

@@ -2,6 +2,7 @@
 {
   mkDerivation,
   fetchurl,
+  lib,
   buildPackages,
   stdenv,
   nodejs,
@@ -13,6 +14,7 @@
     urls = ["https://github.com/nodejs/node-addon-api/archive/refs/tags/v8.9.2.tar.gz"];
     hash = "0sg244s6vshzcfnicxra6dv4466aicdq3l5dfrvh28avw187nbkn";
   };
+  isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
   targetArch =
     if stdenv.hostPlatform.isAarch64
     then "arm64"
@@ -40,15 +42,99 @@ in
         }
         {
           name = "build";
-          script = ''
-            export SHARP_FORCE_GLOBAL_LIBVIPS=1
-            export npm_config_arch=${targetArch}
-            cd node_modules/sharp/src
-            ${buildPackages.nodejs}/bin/node \
-              ${buildPackages.nodejs}/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js \
-              rebuild --release --arch=${targetArch} --nodedir=${nodejs} \
-              --python=${buildPackages.python3}/bin/python3
-          '';
+          script =
+            ''
+              export SHARP_FORCE_GLOBAL_LIBVIPS=1
+              export npm_config_arch=${targetArch}
+            ''
+            + lib.optionalString isDarwinCross ''
+              export npm_config_platform=darwin
+              export npm_config_libc=""
+              DARWIN_TOOLS=$TMPDIR/darwin-tools
+              mkdir -p "$DARWIN_TOOLS"
+              cat > "$DARWIN_TOOLS/xcodebuild" <<'XCODEBUILDEOF'
+              #!${buildPackages.bash}/bin/bash
+              case "$*" in
+                -version)
+                  printf '%s\n' 'Xcode 16.0' 'Build version AOS'
+                  ;;
+                -showsdks)
+                  printf '%s\n' 'macOS SDKs:' 'macOS ${stdenv.sdkVersion} -sdk macosx'
+                  ;;
+                *)
+                  printf 'unsupported xcodebuild query:' >&2
+                  printf ' %s' "$@" >&2
+                  printf '\n' >&2
+                  exit 2
+                  ;;
+              esac
+              XCODEBUILDEOF
+              cat > "$DARWIN_TOOLS/libtool" <<'LIBTOOLEOF'
+              #!${buildPackages.bash}/bin/bash
+              output=
+              inputs=()
+              while [ "$#" -gt 0 ]; do
+                case "$1" in
+                  -static)
+                    shift
+                    ;;
+                  -o)
+                    output=$2
+                    shift 2
+                    ;;
+                  *)
+                    inputs+=("$1")
+                    shift
+                    ;;
+                esac
+              done
+              if [ -z "$output" ]; then
+                printf '%s\n' 'libtool: missing -o output' >&2
+                exit 2
+              fi
+              exec ${stdenv.cc}/bin/ar crs "$output" "''${inputs[@]}"
+              LIBTOOLEOF
+              cat > "$DARWIN_TOOLS/xcrun" <<'XCRUNEOF'
+              #!${buildPackages.bash}/bin/bash
+              if [ "$1" = "--sdk" ]; then
+                shift 2
+              fi
+              case "$1" in
+                --show-sdk-path|--show-sdk-platform-path)
+                  printf '%s\n' '${stdenv.sdk}'
+                  ;;
+                --show-sdk-version|--show-sdk-platform-version)
+                  printf '%s\n' '${stdenv.sdkVersion}'
+                  ;;
+                --show-sdk-build-version)
+                  printf '%s\n' 'AOS'
+                  ;;
+                *)
+                  printf 'unsupported xcrun query:' >&2
+                  printf ' %s' "$@" >&2
+                  printf '\n' >&2
+                  exit 2
+                  ;;
+              esac
+              XCRUNEOF
+              chmod +x \
+                "$DARWIN_TOOLS/libtool" \
+                "$DARWIN_TOOLS/xcodebuild" \
+                "$DARWIN_TOOLS/xcrun"
+              export PATH="$DARWIN_TOOLS:$PATH"
+            ''
+            + ''
+              cd node_modules/sharp/src
+              ${buildPackages.nodejs}/bin/node \
+                ${buildPackages.nodejs}/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js \
+                rebuild --release --arch=${targetArch} --nodedir=${nodejs} \
+                --python=${buildPackages.python3}/bin/python3${lib.optionalString isDarwinCross ''                \
+                               -- \
+                               -f make-mac \
+                               -DOS=mac \
+                               -Dtarget_arch=${targetArch} \
+                               -Dmac_deployment_target=${stdenv.deploymentTarget}''}
+            '';
         }
       ]
       ++ (
@@ -91,23 +177,40 @@ in
       ++ [
         {
           name = "install";
-          script = ''
-            mkdir -p "$out/lib" "$out/share/licenses/sharp-addon"
-            cp build/Release/sharp-*.node "$out/lib/"
-            # Native addons need the same compiler-reference cleanup as shared
-            # libraries, while retaining every linked runtime search path.
-            for addon in "$out"/lib/*.node; do
-              set --
-              for runtime_path in $(patchelf --print-rpath "$addon" | tr ':' ' '); do
-                case "$runtime_path" in
-                  /nix/store/*) set -- "$@" -e "$runtime_path" ;;
-                esac
-              done
-              nuke-refs "$@" "$addon"
-            done
-            cp ../LICENSE "$out/share/licenses/sharp-addon/"
-            cp ../../node-addon-api/LICENSE.md "$out/share/licenses/sharp-addon/node-addon-api-LICENSE.md"
-          '';
+          script =
+            ''
+              mkdir -p "$out/lib" "$out/share/licenses/sharp-addon"
+              cp build/Release/sharp-*.node "$out/lib/"
+            ''
+            + (
+              if stdenv.hostPlatform.isDarwin
+              then ''
+                for addon in "$out"/lib/*.node; do
+                  set --
+                  for runtime_path in $(${stdenv.cc}/bin/objdump --macho --dylibs-used --rpaths "$addon" | grep -o '/nix/store/[^[:space:]/]*' | sort -u); do
+                    set -- "$@" -e "$runtime_path"
+                  done
+                  nuke-refs "$@" "$addon"
+                done
+              ''
+              else ''
+                # Native addons need the same compiler-reference cleanup as shared
+                # libraries, while retaining every linked runtime search path.
+                for addon in "$out"/lib/*.node; do
+                  set --
+                  for runtime_path in $(patchelf --print-rpath "$addon" | tr ':' ' '); do
+                    case "$runtime_path" in
+                      /nix/store/*) set -- "$@" -e "$runtime_path" ;;
+                    esac
+                  done
+                  nuke-refs "$@" "$addon"
+                done
+              ''
+            )
+            + ''
+              cp ../LICENSE "$out/share/licenses/sharp-addon/"
+              cp ../../node-addon-api/LICENSE.md "$out/share/licenses/sharp-addon/node-addon-api-LICENSE.md"
+            '';
         }
       ];
     meta = {

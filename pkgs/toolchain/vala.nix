@@ -7,6 +7,7 @@
   callPackage,
   stdenv,
   graphviz,
+  libtool,
   util-linux,
 }: let
   version = "0.56.19";
@@ -78,7 +79,7 @@ in
 
     buildDeps = [buildPackages.pkg-config buildPackages.gobject-introspection buildPackages.dbus buildPackages.flex buildPackages.bison];
     runtimeDeps =
-      [glib graphviz]
+      [glib graphviz libtool]
       ++ lib.optional stdenv.hostPlatform.isLinux util-linux;
     propagatedDeps =
       [glib]
@@ -95,7 +96,7 @@ in
     '';
     preConfigure = ''
       export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig:$PKG_CONFIG_PATH"
-      export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
+      export LDFLAGS="-L${glib.dev}/lib${lib.optionalString stdenv.hostPlatform.isLinux " \${NIX_LDFLAGS:-}"} ''${LDFLAGS:-}"
       # GIR test compilation resolves GLib's installed introspection data.
       export XDG_DATA_DIRS="${glib}/share:${buildPackages.gobject-introspection}/share"
       export GI_GIRDIR="${glib}/share/gir-1.0"

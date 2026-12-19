@@ -85,11 +85,11 @@ in
     '';
 
     preConfigure =
-      lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
+      lib.optionalString stdenv.isCross ''
         # GLib build tools are native; the backend needs target metadata
         # and the unversioned linker names in GLib's development output.
-        export PKG_CONFIG_PATH=${glib.dev}/lib/pkgconfig:$PKG_CONFIG_PATH
-        export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
+        export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        export LDFLAGS="-L${glib.dev}/lib${lib.optionalString stdenv.hostPlatform.isLinux " \${NIX_LDFLAGS:-}"} ''${LDFLAGS:-}"
       ''
       + ''
         export PKG_CONFIG_PATH="${gsettings-desktop-schemas}/share/pkgconfig:$PKG_CONFIG_PATH"
@@ -103,7 +103,7 @@ in
       "-Dvapi=false"
     ];
 
-    doCrossCheck = true;
+    doCrossCheck = !stdenv.hostPlatform.isDarwin;
     checkPhase = ''
       GSETTINGS_SCHEMA_DIR=${gsettings-desktop-schemas}/share/glib-2.0/schemas \
         meson test -C build --print-errorlogs
