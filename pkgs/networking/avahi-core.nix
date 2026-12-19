@@ -3,6 +3,7 @@
   lib,
   mkAutotoolsPackage,
   fetchurl,
+  stdenv,
   pkg-config,
   gettext,
   file,
@@ -38,6 +39,14 @@ in
     dontDisableStatic = true;
     postUnpack = ''
       sed -i 's|/usr/bin/file|${file}/bin/file|g' configure
+    '';
+
+    preConfigure = lib.optionalString stdenv.isCross ''
+      # GLib headers, pkg-config metadata, and unversioned linker symlinks live
+      # in its dev output, which cross builds exclude from target search paths
+      # because buildDeps are spliced to build-platform tools.
+      export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+      export LDFLAGS="-L${glib.dev}/lib''${LDFLAGS:+ $LDFLAGS}"
     '';
     # This deliberately narrow package owns Avahi's complete C service
     # and client surface: daemons, CLI utilities, event-loop adapters,
