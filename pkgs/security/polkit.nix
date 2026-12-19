@@ -34,6 +34,7 @@
 }: let
   version = "127";
   isLinuxCross = stdenv.isCross && stdenv.hostPlatform.isLinux;
+  mkCrossIntrospection = import ../build-support/_builders/_cross-introspection.nix;
   runtimeLibraries = [glib expat linux-pam dbus duktape systemd gcc-libs];
   runtimeLibraryPath = lib.concatMapStringsSep ":" (package: "${package}/lib") runtimeLibraries;
   testPython =
@@ -151,6 +152,7 @@ in
         export PKG_CONFIG_PATH="${lib.makeSearchPath "lib/pkgconfig" [glib.dev util-linux libselinux libsepol pcre2 gobject-introspection dbus systemd]}''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
         export LDFLAGS="-L${glib.dev}/lib''${LDFLAGS:+ $LDFLAGS}"
       ''
+      + lib.optionalString isLinuxCross (mkCrossIntrospection {inherit buildPackages stdenv gobject-introspection;})
       + ''
         export PKG_CONFIG_SYSTEMD_SYSUSERS_DIR="$out/lib/sysusers.d"
         export PKG_CONFIG_SYSTEMD_TMPFILES_DIR="$out/lib/tmpfiles.d"
