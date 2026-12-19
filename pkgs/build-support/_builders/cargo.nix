@@ -125,7 +125,7 @@
           pname = "cargo-native-build-toolchain";
           version = "0";
           src = null;
-          runtimeDeps = [resolvedBuildPackages.cc];
+          runtimeDeps = [resolvedBuildPackages.bash resolvedBuildPackages.cc];
           phases = [
             {
               name = "install";
