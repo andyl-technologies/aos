@@ -89,6 +89,7 @@ in
         script = ''
           tar xf $src
           cd ldid-${version}
+          patch -p1 < ${./darwin-signer-openssl4.patch}
         '';
       }
       {
