@@ -122,17 +122,21 @@ in
     preConfigure =
       ''
         export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig:${shared-mime-info}/share/pkgconfig:$PKG_CONFIG_PATH"
-        export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
+        export LDFLAGS="-L${glib.dev}/lib${lib.optionalString stdenv.hostPlatform.isLinux " \${NIX_LDFLAGS:-}"} ''${LDFLAGS:-}"
         export XDG_DATA_DIRS="${glycinDataDirPrefix}${shared-mime-info}/share:${glib}/share:${buildPackages.gobject-introspection}/share"
       ''
-      + lib.optionalString stdenv.isCross (mkCrossIntrospection {inherit buildPackages stdenv gobject-introspection;});
+      + lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) (mkCrossIntrospection {inherit buildPackages stdenv gobject-introspection;});
 
     mesonFlags = [
       "-Dpng=enabled"
       "-Djpeg=enabled"
       "-Dtiff=enabled"
       "-Dgif=enabled"
-      "-Dintrospection=enabled"
+      "-Dintrospection=${
+        if stdenv.isCross && stdenv.hostPlatform.isDarwin
+        then "disabled"
+        else "enabled"
+      }"
     ];
     doCheck = true;
 

@@ -148,7 +148,7 @@ in
         export CARGO_NET_OFFLINE=true
         export CARGO_BUILD_JOBS="$NIX_BUILD_CORES"
         export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig:$PKG_CONFIG_PATH"
-        export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
+        export LDFLAGS="-L${glib.dev}/lib${lib.optionalString stdenv.hostPlatform.isLinux " \${NIX_LDFLAGS:-}"} ''${LDFLAGS:-}"
         export RUSTFLAGS="-C linker=$CC -L native=${glib.dev}/lib"
         export XDG_DATA_DIRS="${glycinDataDirPrefix}${shared-mime-info}/share:${glib}/share:${gdk-pixbuf}/share:${buildPackages.gobject-introspection}/share:${buildPackages.vala}/share"
       ''
@@ -156,19 +156,35 @@ in
         mkCargoBuildLinker {inherit lib stdenv buildPackages;}
         + ''
           export PKG_CONFIG_ALLOW_CROSS=1
-          # VAPI generation executes vapigen on the builder; it does not
-          # link a target library or require a target-hosted generator.
-          sed -i "s/dependency('vapigen',/dependency('vapigen', native: true,/" meson.build
         ''
-        + mkCrossIntrospection {inherit buildPackages stdenv gobject-introspection;}
+        + lib.optionalString stdenv.hostPlatform.isLinux (
+          ''
+            # VAPI generation executes vapigen on the builder; it does not
+            # link a target library or require a target-hosted generator.
+            sed -i "s/dependency('vapigen',/dependency('vapigen', native: true,/" meson.build
+          ''
+          + mkCrossIntrospection {inherit buildPackages stdenv gobject-introspection;}
+        )
       );
 
     mesonFlags =
       [
-        "-Dintrospection=enabled"
+        "-Dintrospection=${
+          if stdenv.isCross && stdenv.hostPlatform.isDarwin
+          then "disabled"
+          else "enabled"
+        }"
         "-Dpixbuf=enabled"
-        "-Ddocs=enabled"
-        "-Dvala=enabled"
+        "-Ddocs=${
+          if stdenv.isCross && stdenv.hostPlatform.isDarwin
+          then "disabled"
+          else "enabled"
+        }"
+        "-Dvala=${
+          if stdenv.isCross && stdenv.hostPlatform.isDarwin
+          then "disabled"
+          else "enabled"
+        }"
         "-Davif=enabled"
         "-Drsvg-convert=enabled"
         "-Dtests=true"
@@ -176,15 +192,18 @@ in
       ++ lib.optional stdenv.isCross "-Dtriplet=${stdenv.hostPlatform.config}";
     doCheck = true;
 
-    postInstall = ''
-      mkdir -p "$out/share/licenses/librsvg"
-      cp COPYING* "$out/share/licenses/librsvg/"
-      test -s "$out/share/gir-1.0/Rsvg-2.0.gir"
-      test -s "$out/lib/girepository-1.0/Rsvg-2.0.typelib"
-      test -s "$out/share/vala/vapi/librsvg-2.0.vapi"
-      test -s "$out/share/doc/Rsvg-2.0/index.html"
-      test -s "$out/share/man/man1/rsvg-convert.1"
-    '';
+    postInstall =
+      ''
+        mkdir -p "$out/share/licenses/librsvg"
+        cp COPYING* "$out/share/licenses/librsvg/"
+      ''
+      + lib.optionalString (!(stdenv.isCross && stdenv.hostPlatform.isDarwin)) ''
+        test -s "$out/share/man/man1/rsvg-convert.1"
+        test -s "$out/share/gir-1.0/Rsvg-2.0.gir"
+        test -s "$out/lib/girepository-1.0/Rsvg-2.0.typelib"
+        test -s "$out/share/vala/vapi/librsvg-2.0.vapi"
+        test -s "$out/share/doc/Rsvg-2.0/index.html"
+      '';
 
     meta = {
       description = "SVG rendering library and command-line conversion utility";

@@ -1,6 +1,7 @@
 ##! sops — Editor of encrypted structured files with age, PGP, and KMS keys
 {
   lib,
+  stdenv,
   mkGoPackage,
   fetchurl,
   fetchGoModules,
@@ -41,9 +42,10 @@ in
 
     # The PGP unit tests use real keys through GnuPG. Like upstream's test
     # target, import the functional-test key into a private keyring first.
-    buildDeps = [gnupg];
+    # Cross builds skip Go unit tests, so avoid invoking the target gpg binary.
+    buildDeps = lib.optional (!stdenv.isCross) gnupg;
     runtimeDeps = [gnupg];
-    preBuild = ''
+    preBuild = lib.optionalString (!stdenv.isCross) ''
       export HOME="$TMPDIR/home"
       mkdir -p "$HOME"
       ${gnupg}/bin/gpg --batch --import pgp/sops_functional_tests_key.asc

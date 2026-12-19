@@ -3,6 +3,8 @@
   lib,
   mkMesonPackage,
   fetchurl,
+  stdenv,
+  buildPackages,
   gettext,
   python3,
   bash,
@@ -15,6 +17,21 @@
   version = "1.36.1";
   pythonMajorMinor = builtins.head (builtins.match "([0-9]+\\.[0-9]+).*" python3.version);
   sitePackages = "lib/python${pythonMajorMinor}/site-packages";
+  buildPython =
+    if stdenv.isCross
+    then buildPackages.python3
+    else python3;
+  buildLxml =
+    if stdenv.isCross
+    then buildPackages.python3-lxml
+    else python3-lxml;
+  buildPygments =
+    if stdenv.isCross
+    then buildPackages.python3-pygments
+    else python3-pygments;
+  buildPythonMajorMinor = builtins.head (builtins.match "([0-9]+\\.[0-9]+).*" buildPython.version);
+  buildSitePackages = "lib/python${buildPythonMajorMinor}/site-packages";
+  buildPythonPath = "${buildLxml}/${buildSitePackages}:${buildPygments}/${buildSitePackages}";
 in
   mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
@@ -51,9 +68,9 @@ in
 
     extraBuildDeps = [
       gettext
-      python3
-      python3-lxml
-      python3-pygments
+      buildPython
+      buildLxml
+      buildPygments
       libxslt
       docbook-xml
       docbook-xsl
@@ -71,39 +88,41 @@ in
 
     mesonLibdir = null;
     preConfigure = ''
-      pythonPath=${python3-lxml}/${sitePackages}:${python3-pygments}/${sitePackages}
       mkdir -p .aos-build-tools
       cat > .aos-build-tools/python3 <<EOF
       #!$CONFIG_SHELL
-      export PYTHONPATH="$pythonPath"
-      exec ${python3}/bin/python3 "\$@"
+      export PYTHONPATH="${buildPythonPath}''${PYTHONPATH:+:\$PYTHONPATH}"
+      exec ${buildPython}/bin/python3 "\$@"
       EOF
       chmod 0755 .aos-build-tools/python3
       export PATH="$PWD/.aos-build-tools:$PATH"
-      export PYTHONPATH="$pythonPath''${PYTHONPATH:+:$PYTHONPATH}"
+      export PYTHONPATH="${buildPythonPath}''${PYTHONPATH:+:$PYTHONPATH}"
       export XML_CATALOG_FILES="${docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml"
     '';
     mesonFlags = [
       "-Dtests=false"
       "-Dyelp_manual=false"
     ];
-    postInstall = ''
-      mkdir -p "$out/libexec/gtk-doc"
-      cat > "$out/libexec/gtk-doc/python3" <<'EOF'
-      #!${bash}/bin/bash
-      export PYTHONPATH=${python3-lxml}/${sitePackages}:${python3-pygments}/${sitePackages}
-      export XML_CATALOG_FILES="${docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml"
-      exec ${python3}/bin/python3 "$@"
-      EOF
-      chmod 0755 "$out/libexec/gtk-doc/python3"
-      find "$out/bin" -type f | while read file; do
-        if head -1 "$file" | grep -q 'python3$'; then
-          sed -i '1s|.*|#!${builtins.placeholder "out"}/libexec/gtk-doc/python3|' "$file"
-        fi
-      done
-      sed -i '1s|.*|#!${bash}/bin/bash|' "$out/bin/gtkdocize"
-      "$out/bin/gtkdoc-scan" --version
-    '';
+    postInstall =
+      ''
+        mkdir -p "$out/libexec/gtk-doc"
+        cat > "$out/libexec/gtk-doc/python3" <<'EOF'
+        #!${bash}/bin/bash
+        export PYTHONPATH=${python3-lxml}/${sitePackages}:${python3-pygments}/${sitePackages}
+        export XML_CATALOG_FILES="${docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml"
+        exec ${python3}/bin/python3 "$@"
+        EOF
+        chmod 0755 "$out/libexec/gtk-doc/python3"
+        find "$out/bin" -type f | while read file; do
+          if head -1 "$file" | grep -q 'python3$'; then
+            sed -i '1s|.*|#!${builtins.placeholder "out"}/libexec/gtk-doc/python3|' "$file"
+          fi
+        done
+        sed -i '1s|.*|#!${bash}/bin/bash|' "$out/bin/gtkdocize"
+      ''
+      + lib.optionalString (!stdenv.isCross) ''
+        "$out/bin/gtkdoc-scan" --version
+      '';
 
     checks = {
       testing,

@@ -37,15 +37,16 @@
 }: let
   version = "1.25.0";
   isLinuxCross = stdenv.isCross && stdenv.hostPlatform.isLinux;
+  isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
   testPerl =
-    if isLinuxCross
+    if stdenv.isCross
     then buildPackages.perl
     else perl;
 
   # The HTTP/FTP test servers execute on the builder. Their XS modules must
   # match the native interpreter while the requests exercise the target wget.
   perlTestPackages =
-    if isLinuxCross
+    if stdenv.isCross
     then buildPackages
     else {
       inherit
@@ -129,21 +130,24 @@ in
       hash = "sha256-GSJcx1awoIj8gRSNxqQKDI8ymvf9hIPxx7L+UPTgih8=";
     };
 
-    extraBuildDeps = [patch gettext pkg-config perl lzip glib.dev buildPackages.glibc-locales] ++ perlTestDeps;
-    runtimeDeps = [
-      c-ares
-      gpgme
-      glib
-      libidn2
-      libmetalink
-      libproxy
-      libpsl
-      libunistring
-      zlib
-      pcre2
-      util-linux
-      openssl
-    ];
+    extraBuildDeps =
+      [patch gettext pkg-config perl lzip glib.dev]
+      ++ lib.optionals (!isDarwinCross) ([buildPackages.glibc-locales] ++ perlTestDeps);
+    runtimeDeps =
+      [
+        c-ares
+        gpgme
+        glib
+        libidn2
+        libmetalink
+        libproxy
+        libpsl
+        libunistring
+        zlib
+        pcre2
+        openssl
+      ]
+      ++ lib.optional stdenv.hostPlatform.isLinux util-linux;
     propagatedDeps = [];
 
     unpackCmd = ''lzip -dc "$src" | tar xf -'';
@@ -190,13 +194,17 @@ in
     '';
 
     dontDisableStatic = true;
-    preConfigure = lib.optionalString isLinuxCross ''
-      # GLib keeps unversioned linker symlinks in its development output.
-      # The native development tools on PATH must not select native libs.
-      export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-      # Cross ld does not follow libproxy's RUNPATH to its private backend.
-      export LDFLAGS="-L${glib.dev}/lib -Wl,-rpath-link,${libproxy}/lib/libproxy''${LDFLAGS:+ $LDFLAGS}"
-    '';
+    preConfigure =
+      lib.optionalString stdenv.isCross ''
+        # GLib keeps unversioned linker symlinks in its development output.
+        # The native development tools on PATH must not select native libs.
+        export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+        export LDFLAGS="-L${glib.dev}/lib ''${LDFLAGS:-}"
+      ''
+      + lib.optionalString isLinuxCross ''
+        # Cross ld does not follow libproxy's RUNPATH to its private backend.
+        export LDFLAGS="-Wl,-rpath-link,${libproxy}/lib/libproxy $LDFLAGS"
+      '';
 
     configureFlags = [
       "--enable-libproxy"
@@ -208,7 +216,7 @@ in
     ];
 
     doCheck = true;
-    doCrossCheck = true;
+    doCrossCheck = !isDarwinCross;
     checkPhase = ''
       LOCPATH=${buildPackages.glibc-locales}/lib/locale \
         LC_ALL=C.UTF-8 \
