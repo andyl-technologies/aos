@@ -21,7 +21,7 @@ in
     pname = "workerd-darwin-bazel-toolchain";
     version = "1";
     targetPlatform = stdenv.hostPlatform;
-    runtimeDeps = [compiler llvm stdenv.sdk stdenv.darwinRuntimes];
+    runtimeDeps = [buildPackages.bash compiler llvm stdenv.sdk stdenv.darwinRuntimes];
 
     phases = [
       {

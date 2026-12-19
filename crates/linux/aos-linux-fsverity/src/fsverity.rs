@@ -251,7 +251,7 @@ pub enum FsVerityError {
 /// fails.
 pub fn validate_verity_filesystem(fd: BorrowedFd<'_>) -> Result<(), FsVerityError> {
     let statfs = fstatfs(fd).map_err(|err| FsVerityError::Io(err.into()))?;
-    if !is_supported_verity_filesystem(statfs.f_type) {
+    if !is_supported_verity_filesystem(i64::from(statfs.f_type)) {
         return Err(FsVerityError::UnsupportedFilesystem);
     }
     Ok(())

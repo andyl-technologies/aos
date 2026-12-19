@@ -827,7 +827,7 @@ in
             sed -i "1s|^#!.*|#!$CONFIG_SHELL|" configure
             "$CONFIG_SHELL" ./configure \
               --prefix=$out \
-              --extra-cflags='-DQEMU_CRUCIBLE_BUILD_ID="${qemuBuildIdentity}" -DQEMU_CRUCIBLE_ATOMIC_PATCH_HASH="${atomicPatchHash}" -DQEMU_CRUCIBLE_SHMEM_HEADER_HASH="${shmemHeaderHash}"' \
+              --extra-cflags='-DQEMU_CRUCIBLE_BUILD_ID="${qemuBuildIdentity}" -DQEMU_CRUCIBLE_ATOMIC_PATCH_HASH="${atomicPatchHash}" -DQEMU_CRUCIBLE_SHMEM_HEADER_HASH="${shmemHeaderHash}"${lib.optionalString isDarwinCross " -D__MAC_OS_X_VERSION_MIN_REQUIRED=110000 -D__MAC_OS_X_VERSION_MAX_ALLOWED=150000"}' \
               ${qemuConfigureFlagsScript}
 
             ${lib.optionalString (!isDarwinCross) ''

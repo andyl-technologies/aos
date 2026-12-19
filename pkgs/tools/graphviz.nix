@@ -88,7 +88,12 @@ in
       ''
         # Pango uses the image stack's GLib, including its development output.
         export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig:$PKG_CONFIG_PATH"
-        export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
+        export LDFLAGS="-L${glib.dev}/lib${lib.optionalString stdenv.hostPlatform.isLinux " \${NIX_LDFLAGS:-}"} ''${LDFLAGS:-}"
+      ''
+      + lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isDarwin) ''
+        # Avoid libtool's unsupported `ld -r -keep_private_externs` fallback on ld64.lld.
+        export lt_cv_apple_cc_single_mod=yes
+        export lt_cv_ld_force_load=yes
       ''
       + lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
         # The cross linker does not search build-tree RUNPATH entries

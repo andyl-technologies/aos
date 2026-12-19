@@ -23,9 +23,30 @@
   buildPackages,
 }: let
   version = "1.86.0";
+  isLinuxCross = stdenv.isCross && stdenv.hostPlatform.isLinux;
+  isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
   pythonMajorMinor = builtins.head (builtins.match "([0-9]+\\.[0-9]+).*" python3.version);
   sitePackages = "lib/python${pythonMajorMinor}/site-packages";
   pythonPath = "${setuptools}/${sitePackages}:${python3-mako}/${sitePackages}:${python3-markdown}/${sitePackages}";
+  buildPython =
+    if stdenv.isCross
+    then buildPackages.python3
+    else python3;
+  buildSetuptools =
+    if stdenv.isCross
+    then buildPackages.setuptools
+    else setuptools;
+  buildMako =
+    if stdenv.isCross
+    then buildPackages.python3-mako
+    else python3-mako;
+  buildMarkdown =
+    if stdenv.isCross
+    then buildPackages.python3-markdown
+    else python3-markdown;
+  buildPythonMajorMinor = builtins.head (builtins.match "([0-9]+\\.[0-9]+).*" buildPython.version);
+  buildSitePackages = "lib/python${buildPythonMajorMinor}/site-packages";
+  buildPythonPath = "${buildSetuptools}/${buildSitePackages}:${buildMako}/${buildSitePackages}:${buildMarkdown}/${buildSitePackages}";
 in
   mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
@@ -68,15 +89,15 @@ in
       [
         flex
         bison
-        setuptools
-        python3-mako
-        python3-markdown
-        gtk-doc
+        buildSetuptools
+        buildMako
+        buildMarkdown
         glib.dev
         glib.tools
-        util-linux
       ]
-      ++ lib.optionals (stdenv.isCross && stdenv.hostPlatform.isLinux) [
+      ++ lib.optional (!isDarwinCross) gtk-doc
+      ++ lib.optional stdenv.hostPlatform.isLinux util-linux
+      ++ lib.optionals isLinuxCross [
         buildPackages.gobject-introspection
         libselinux
         libsepol
@@ -88,7 +109,7 @@ in
     postUnpack = ''
       find . -type f -name '*.py' | while read file; do
         if head -1 "$file" | grep -Eq '^#!/usr/bin/(env )?python3'; then
-          sed -i '1s|.*|#!${python3}/bin/python3|' "$file"
+          sed -i '1s|.*|#!${buildPython}/bin/python3|' "$file"
         fi
       done
 
@@ -128,7 +149,7 @@ in
     '';
 
     preConfigure =
-      lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
+      lib.optionalString isLinuxCross ''
         # Cross builds execute the native scanner and link target GLib's
         # development symlinks when producing introspection dumpers.
         export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
@@ -150,24 +171,40 @@ in
         EOF
         chmod 0755 .aos-build-tools/ldd-target .aos-build-tools/g-ir-scanner
       ''
+      + lib.optionalString isDarwinCross ''
+        export LDFLAGS="-L${glib.dev}/lib ''${LDFLAGS:-}"
+        export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+      ''
       + ''
         mkdir -p .aos-build-tools
         cat > .aos-build-tools/python3 <<'EOF'
-        #!${bash}/bin/bash
-        export PYTHONPATH=${pythonPath}''${PYTHONPATH:+:$PYTHONPATH}
-        exec ${python3}/bin/python3 "$@"
+        #!${buildPackages.bash}/bin/bash
+        export PYTHONPATH=${buildPythonPath}''${PYTHONPATH:+:$PYTHONPATH}
+        exec ${buildPython}/bin/python3 "$@"
         EOF
         chmod 0755 .aos-build-tools/python3
         export PATH="$PWD/.aos-build-tools:$PATH"
       '';
 
-    mesonFlags = [
-      "-Dcairo=enabled"
-      "-Dgtk_doc=true"
-    ];
+    mesonFlags =
+      [
+        "-Dcairo=enabled"
+      ]
+      ++ (
+        if isDarwinCross
+        then [
+          # Linux cannot execute Darwin Mach-O introspection dumpers or gtkdoc scanners.
+          "-Dbuild_introspection_data=false"
+          "-Dgtk_doc=false"
+          "-Dtests=false"
+        ]
+        else [
+          "-Dgtk_doc=true"
+        ]
+      );
 
     preBuild = ''
-      export PYTHONPATH=${pythonPath}''${PYTHONPATH:+:$PYTHONPATH}
+      export PYTHONPATH=${buildPythonPath}''${PYTHONPATH:+:$PYTHONPATH}
     '';
 
     doCheck = true;

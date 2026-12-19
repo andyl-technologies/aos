@@ -1,7 +1,7 @@
 ##! Remove compiled artifacts bundled in Cargo source crates.
 {
   runCommand,
-  python3,
+  buildPackages,
 }: {
   name,
   vendor,
@@ -11,7 +11,7 @@ runCommand name {} ''
   mkdir -p "$out"
   cp -r ${vendor}/. "$out/"
 
-  ${python3}/bin/python3 - "$out" <<'PY'
+  ${buildPackages.python3}/bin/python3 - "$out" <<'PY'
   from pathlib import Path
   import stat
   import sys

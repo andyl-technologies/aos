@@ -115,7 +115,7 @@ in
     preConfigure =
       ''
         export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig:$PKG_CONFIG_PATH"
-        export LDFLAGS="-L${glib.dev}/lib $NIX_LDFLAGS ''${LDFLAGS:-}"
+        export LDFLAGS="-L${glib.dev}/lib${lib.optionalString stdenv.hostPlatform.isLinux " \${NIX_LDFLAGS:-}"} ''${LDFLAGS:-}"
       ''
       + lib.optionalString (!stdenv.isCross) ''
         tar xf ${xdgmimeSource}

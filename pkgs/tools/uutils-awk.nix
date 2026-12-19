@@ -39,9 +39,14 @@ in
       # compile; debug assertions select its runtime assertion instead.
       CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS = "true";
       LIBCLANG_PATH = "${buildLlvm}/lib";
-      preBuild = ''
-        gcc_include=$("$CC" -print-file-name=include)
-        export BINDGEN_EXTRA_CLANG_ARGS="-isystem $gcc_include -isystem ${glibc.dev}/include -isystem ${linux-headers}/include"
-      '';
+      preBuild =
+        if stdenv.hostPlatform.isDarwin
+        then ''
+          export BINDGEN_EXTRA_CLANG_ARGS="--target=${stdenv.hostPlatform.config} -isysroot ${stdenv.sdk} -isystem ${stdenv.sdk}/usr/include"
+        ''
+        else ''
+          gcc_include=$("$CC" -print-file-name=include)
+          export BINDGEN_EXTRA_CLANG_ARGS="-isystem $gcc_include -isystem ${glibc.dev}/include -isystem ${linux-headers}/include"
+        '';
     };
   }

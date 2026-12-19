@@ -454,8 +454,8 @@ fn read_secret_file_unix(
         if strict_archive {
             metadata.st_mode & 0o077 == 0
         } else {
-            secret_file_mode_is_secure(path, metadata.st_mode)
-                || secret_file_acl_is_secure(&fd, metadata.st_mode)
+            let mode = u32::from(metadata.st_mode);
+            secret_file_mode_is_secure(path, mode) || secret_file_acl_is_secure(&fd, mode)
         },
         "secret file {} grants group/other permissions",
         path.display()
@@ -574,7 +574,7 @@ fn open_secure_secret_parent_with_policy(
     anyhow::ensure!(
         rustix::fs::FileType::from_raw_mode(metadata.st_mode) == rustix::fs::FileType::Directory
             && trusted_secret_owner(metadata.st_uid)
-            && secret_parent_mode_is_secure(metadata.st_mode),
+            && secret_parent_mode_is_secure(u32::from(metadata.st_mode)),
         "secret parent {} must be a non-writable directory owned by root or the effective user",
         parent.display()
     );

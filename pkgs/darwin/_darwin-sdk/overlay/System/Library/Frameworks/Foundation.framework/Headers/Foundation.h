@@ -43,6 +43,14 @@ typedef double NSTimeInterval;
 @property(readonly, copy) NSString *localizedDescription;
 @end
 
+enum {
+  NSFileNoSuchFileError = 4,
+  NSFileReadNoPermissionError = 257,
+  NSFileWriteNoPermissionError = 513,
+  NSFileWriteVolumeReadOnlyError = 642,
+  NSUserCancelledError = 3072,
+};
+
 typedef NSInteger NSComparisonResult;
 enum { NSOrderedAscending = -1, NSOrderedSame = 0, NSOrderedDescending = 1 };
 

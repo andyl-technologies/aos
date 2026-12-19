@@ -102,5 +102,6 @@ hv_return_t hv_vcpu_invalidate_tlb(hv_vcpuid_t vcpu);
 hv_return_t hv_vcpu_run(hv_vcpuid_t vcpu);
 hv_return_t hv_vcpu_run_until(hv_vcpuid_t vcpu, uint64_t deadline);
 hv_return_t hv_vcpu_interrupt(hv_vcpuid_t *vcpus, unsigned int count);
+hv_return_t hv_vcpu_get_exec_time(hv_vcpuid_t vcpu, uint64_t *time);
 
 #endif

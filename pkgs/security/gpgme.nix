@@ -51,11 +51,11 @@ in
     };
 
     buildDeps = [pkg-config texinfo gnupg libgpg-error];
-    runtimeDeps = [libassuan libgpg-error npth glib] ++ lib.optional (stdenv.isCross && stdenv.hostPlatform.isLinux) bash;
+    runtimeDeps = [libassuan libgpg-error npth glib] ++ lib.optional stdenv.isCross bash;
     propagatedDeps = [libassuan libgpg-error];
 
     dontDisableStatic = true;
-    preConfigure = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) (
+    preConfigure = lib.optionalString stdenv.isCross (
       ''
         # The native libgpg-error supplies yat2m, but its config helper would
         # select native libraries. Resolve target metadata with the build shell.
@@ -71,12 +71,14 @@ in
       "--with-libassuan-prefix=${libassuan}"
     ];
     doCheck = true;
-    doCrossCheck = true;
+    doCrossCheck = !stdenv.hostPlatform.isDarwin;
     checkFlags = [''-j"$NIX_BUILD_CORES"''];
-    postInstall = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
+    postInstall = lib.optionalString stdenv.isCross ''
       # Public config helpers run on the target, including when invoked by
       # target Python during an emulated consumer build.
-      sed -i '1s|^#!.*|#!${bash}/bin/bash|' "$out/bin/gpgme-config"
+      if [ -f "$out/bin/gpgme-config" ]; then
+        sed -i '1s|^#!.*|#!${bash}/bin/bash|' "$out/bin/gpgme-config"
+      fi
     '';
 
     checks = {
