@@ -29,12 +29,17 @@
   aos.filesystems.rootFsType = lib.mkDefault "erofs";
   aos.filesystems.rootReadOnly = lib.mkDefault true;
 
-  # Arm's uncompressed kernel and complete runtime need the measured upstream
-  # server allowances. Keep edge policy and the native x86 allowances separate.
+  # Arm's uncompressed kernel (~60 MiB) and complete runtime need larger server
+  # allowances than x86_64. Signing the ~8,400 kernel modules during external
+  # finalization adds ~21 MiB of CMS signatures to the compressed initrd
+  # (~176.4 MiB) and grows the signed UKI to ~237 MiB; the 768 MiB ESP retains
+  # both normal and recovery A/B UKIs with filesystem headroom. Keep edge
+  # policy and the native x86 allowances separate.
   aos.image.budgets = lib.mkIf (pkgs.stdenv.hostPlatform.constraints.cpu == "aarch64") {
     maxRootMiB = 768;
     maxRuntimeClosureMiB = lib.mkDefault 1152;
-    maxBootExecutableMiB = 224;
+    maxInitrdMiB = lib.mkDefault 192;
+    maxBootExecutableMiB = lib.mkDefault 256;
     maxFirmwarePartitionMiB = 768;
     maxDownloadMiB = 1280;
     maxConvertedDownloadMiB = lib.mkDefault 1792;
