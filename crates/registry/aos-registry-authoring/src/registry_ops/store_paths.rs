@@ -162,6 +162,32 @@ pub(in crate::registry_ops) const RELEASE_POLICY_RELATIVE_PATH: &str =
 pub(in crate::registry_ops) const TARGET_PLATFORM_RELATIVE_PATH: &str =
     "nix-support/aos-target-platform";
 
+/// Reads an optional regular-file metadata entry beneath a Nix store output.
+///
+/// Single-file Nix store outputs (such as standalone executables or scripts)
+/// cannot hold a `nix-support/` directory. Opening a path beneath a regular
+/// file fails with `ENOTDIR`, so non-directory store paths report `Ok(None)`
+/// while still failing closed on unreadable or malformed entries inside
+/// directory outputs.
+fn read_store_metadata_optional(
+    store_path: &Path,
+    relative_path: &str,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    match std::fs::metadata(store_path) {
+        Ok(metadata) if !metadata.is_dir() => return Ok(None),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspecting store path {}", store_path.display()));
+        }
+    }
+
+    let path = store_path.join(relative_path);
+    crate::fs_io::read_bounded_utf8_optional_follow(&path, max_bytes)
+}
+
 /// Resolves the platform a store output is published for.
 ///
 /// New AOS derivations stamp their canonical target platform in
@@ -174,9 +200,10 @@ pub(in crate::registry_ops) fn resolve_publish_platform(
     platform_override: Option<&str>,
 ) -> Result<String> {
     const MAX_MARKER_BYTES: usize = 64 * 1024;
-    let marker = Path::new(store_path).join(TARGET_PLATFORM_RELATIVE_PATH);
+    let store_root = Path::new(store_path);
+    let marker = store_root.join(TARGET_PLATFORM_RELATIVE_PATH);
     let stamped = if let Some(raw) =
-        crate::fs_io::read_bounded_utf8_optional_follow(&marker, MAX_MARKER_BYTES)
+        read_store_metadata_optional(store_root, TARGET_PLATFORM_RELATIVE_PATH, MAX_MARKER_BYTES)
             .with_context(|| format!("reading target platform marker {}", marker.display()))?
     {
         let platform = raw.trim().to_string();
@@ -214,7 +241,7 @@ fn read_release_policy(store_path: &Path) -> Result<Option<BTreeMap<String, Stri
     const MAX_POLICY_BYTES: usize = 256 * 1024;
     let policy_path = store_path.join(RELEASE_POLICY_RELATIVE_PATH);
     let Some(policy_text) =
-        crate::fs_io::read_bounded_utf8_optional_follow(&policy_path, MAX_POLICY_BYTES)
+        read_store_metadata_optional(store_path, RELEASE_POLICY_RELATIVE_PATH, MAX_POLICY_BYTES)
             .with_context(|| format!("reading release policy {}", policy_path.display()))?
     else {
         return Ok(None);

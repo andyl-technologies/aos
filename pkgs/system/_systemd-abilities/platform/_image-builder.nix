@@ -128,7 +128,7 @@
     system_variant = systemVariant;
     kernel_release = kernel.configuration.release;
     recovery_abi = recovery.abi;
-    sbat_generation = system.config.aos.system.stateVersion;
+    sbat_generation = lib.toInt system.config.aos.system.stateVersion;
     sbat = {
       component = "aos";
       vendor = "Andyl Inc.";
