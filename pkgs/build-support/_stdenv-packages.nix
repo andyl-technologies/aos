@@ -574,7 +574,9 @@ in
         license = "GPL-3.0-or-later WITH GCC-exception-3.1";
       } (
         if stdenv.hostPlatform.isDarwin
-        then darwinGcc
+        # Re-identify native companions under `gcc-libs` without changing the
+        # underlying `darwinGcc` derivation.
+        then darwinGcc.overrideAttrs {catalogName = "gcc-libs";}
         else if stdenv.isCross && stdenv.hostPlatform.isLinux
         then linuxTargetGccLibs
         else discoveredPackages.gcc-libs
