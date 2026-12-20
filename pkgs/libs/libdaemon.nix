@@ -2,11 +2,13 @@
 {
   mkAutotoolsPackage,
   fetchurl,
+  buildPackages,
   lib,
   stdenv,
   file,
 }: let
   version = "0.14";
+  isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
 in
   mkAutotoolsPackage {
     # The Unix daemon library uses the glibc and Darwin UNIX03 interfaces.
@@ -22,13 +24,20 @@ in
       hash = "sha256-/SPrX2+Ybcx+cIMHNVujKJq+A8w4H8R6gLykpQqmuDQ=";
     };
 
-    buildDeps = [file];
+    buildDeps = [file] ++ lib.optional isDarwinCross buildPackages.automake;
     runtimeDeps = [];
     propagatedDeps = [];
 
-    postUnpack = ''
-      sed -i 's|/usr/bin/file|${file}/bin/file|g' configure
-    '';
+    postUnpack =
+      ''
+        sed -i 's|/usr/bin/file|${file}/bin/file|g' configure
+      ''
+      + lib.optionalString isDarwinCross ''
+        # The bundled 2009 config.guess/config.sub predate aarch64-apple-darwin.
+        # Refresh both helpers from the AOS-built automake before configure.
+        cp ${buildPackages.automake}/share/automake-*/config.guess config.guess
+        cp ${buildPackages.automake}/share/automake-*/config.sub config.sub
+      '';
 
     # The setpgrp signature probe must run a target program. glibc
     # and Darwin's default UNIX03 interface both declare setpgrp(void).
