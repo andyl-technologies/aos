@@ -136,7 +136,20 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       deploymentChecker = buildPackages.aos-deployment-check;
       inherit (buildPackages) mkDerivation coreutils findutils gzip jq tar;
     };
-  ociTools = mkOciTools {};
+  ociTools =
+    (mkOciTools {})
+    // {
+      # Container root trees (`pkgs.aos-sandbox-base`, `pkgs.mkSandboxBase`)
+      # are target-platform package outputs rather than host-side OCI archive
+      # helpers. Bind `mkDerivation` to the target package set while keeping
+      # build tools on `resolvedBuildPackages` so cross builds stamp
+      # `targetSystem` and `nix-support/aos-target-platform` with
+      # `stdenv.hostPlatform.system`.
+      mkContainerRoot = import ./containers/_aos-oci-backend/container/root-tree.nix {
+        inherit lib mkDerivation;
+        inherit (resolvedBuildPackages) coreutils findutils jq;
+      };
+    };
   mkOciMultiPlatformContainer = args:
     import ./containers/_aos-oci-backend/container/multi-platform.nix (
       args
