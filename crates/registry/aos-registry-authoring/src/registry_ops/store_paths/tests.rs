@@ -2,7 +2,7 @@
 
 use super::{
     RELEASE_POLICY_RELATIVE_PATH, extract_hash, first_letter, parse_store_path,
-    resolve_publish_platform, store_dir_from_store_path,
+    read_release_policy, resolve_publish_platform, store_dir_from_store_path,
     validate_store_path_release_policy_in_closure,
 };
 use crate::registry_ops::test_support::{release_policy_info, write_internal_release_policy};
@@ -56,6 +56,51 @@ fn publish_platform_preserves_native_fallback_for_legacy_outputs() {
         resolve_publish_platform(output.path().to_str().unwrap(), None).unwrap(),
         native_platform()
     );
+}
+
+#[test]
+fn publish_platform_treats_single_file_store_path_as_unmarked() {
+    let tmp = TempDir::new().unwrap();
+    let single_file = tmp
+        .path()
+        .join("0000000000000000000000000000000a-aos-sbx-init-0.1.0");
+    fs::write(&single_file, b"#!/bin/sh\n").unwrap();
+
+    assert_eq!(
+        resolve_publish_platform(single_file.to_str().unwrap(), None).unwrap(),
+        native_platform()
+    );
+    assert_eq!(
+        resolve_publish_platform(single_file.to_str().unwrap(), Some("aarch64-linux")).unwrap(),
+        "aarch64-linux"
+    );
+}
+
+#[test]
+fn release_policy_treats_single_file_store_path_as_unmarked() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp
+        .path()
+        .join("0000000000000000000000000000000a-aos-sandbox-0.1.0");
+    let single_file = tmp
+        .path()
+        .join("0000000000000000000000000000000b-aos-sbx-init-0.1.0");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(&single_file, b"#!/bin/sh\n").unwrap();
+
+    assert_eq!(read_release_policy(&single_file).unwrap(), None);
+
+    validate_store_path_release_policy_in_closure(
+        &release_policy_info(
+            &root,
+            vec![extract_hash(single_file.to_str().unwrap()).to_owned()],
+        ),
+        &[
+            root.to_string_lossy().into_owned(),
+            single_file.to_string_lossy().into_owned(),
+        ],
+    )
+    .unwrap();
 }
 
 #[test]

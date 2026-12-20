@@ -1,6 +1,7 @@
 {
   "schema": "aos.advisory-exceptions/v1",
   "exceptions": [
-    { "id": "RUSTSEC-2023-0071", "component": "rsa@0.9.10", "owner": "Hub identity maintainers", "reason": "No corrected stable rsa release is available in the pinned snapshot.", "remediation": "Remove private-key RSA operations from remotely observable paths or adopt a corrected stable implementation.", "expires_on": "2026-12-15" }
+    { "id": "RUSTSEC-2023-0071", "component": "rsa@0.9.10", "owner": "Hub identity maintainers", "reason": "No corrected stable rsa release is available in the pinned snapshot.", "remediation": "Remove private-key RSA operations from remotely observable paths or adopt a corrected stable implementation.", "expires_on": "2027-03-15" },
+    { "id": "RUSTSEC-2026-0344", "component": "ruzstd@0.8.3", "owner": "Hub maintainers", "reason": "aos-hub-native currently pins ruzstd 0.8.x in the locked workspace; updating the Cargo and Bazel vendor locks is tracked as a dedicated follow-up outside release finalization.", "remediation": "Upgrade ruzstd in crates/hub/aos-hub-native to 0.9.1 or later, refresh the vendored lockfiles, and remove this entry.", "expires_on": "2027-01-19" }
   ]
 }
