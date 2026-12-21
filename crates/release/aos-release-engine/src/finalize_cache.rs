@@ -297,7 +297,7 @@ pub(super) fn load_cache_public_key(key_id: &str, path: &Path) -> Result<Trusted
     TrustedEd25519Key::from_encoded(key_id, &bytes)
 }
 
-fn verify_build_entries(
+pub(crate) fn verify_build_entries(
     registry: &Path,
     packages: &[PackagePlan],
     report: &BuildReportV1,

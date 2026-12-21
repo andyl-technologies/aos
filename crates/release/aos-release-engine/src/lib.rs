@@ -45,6 +45,9 @@ mod tuf;
 mod verify;
 pub mod workflow;
 
+#[cfg(test)]
+mod pipeline_tests;
+
 use std::path::Path;
 
 use anyhow::{Context as _, Result};

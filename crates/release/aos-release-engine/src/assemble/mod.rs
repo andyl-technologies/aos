@@ -74,7 +74,7 @@ struct PendingStage {
     can_link: bool,
 }
 
-struct PayloadBuilder {
+pub(crate) struct PayloadBuilder {
     root: PathBuf,
     artifacts: Vec<ArtifactRecord>,
     /// Queued artifact staging tasks executed in parallel on [`Self::flush`].
@@ -203,6 +203,55 @@ impl PayloadBuilder {
             self.artifacts
                 .push(slot.ok_or_else(|| anyhow!("missing staged artifact record after flush"))?);
         }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_synthetic_image_artifact(
+        &mut self,
+        platform: aos_release_format::platform::Platform,
+        system_variant: &str,
+    ) -> Result<()> {
+        let contract_id = format!("provenance/image/{system_variant}/{platform}/finalized-set");
+        let contract_rel =
+            format!("evidence/images/{system_variant}/{platform}/finalized-set.json");
+        let contract_bytes = format!("{{\"platform\":\"{platform}\"}}").into_bytes();
+        self.write(
+            &contract_bytes,
+            contract_id.clone(),
+            ArtifactKind::Provenance,
+            contract_rel,
+            "application/json",
+        )?;
+        let Some(last) = self.artifacts.last_mut() else {
+            bail!("synthetic image provenance artifact missing");
+        };
+        last.platform = Some(platform);
+
+        let disk_id = format!("image/{system_variant}/{platform}/logical-disk");
+        let disk_rel = format!("images/{system_variant}/{platform}/logical-disk");
+        let disk_bytes = format!("synthetic-logical-disk-{platform}").into_bytes();
+        self.write(
+            &disk_bytes,
+            disk_id,
+            ArtifactKind::Image,
+            disk_rel,
+            "application/octet-stream",
+        )?;
+        let Some(disk) = self.artifacts.last_mut() else {
+            bail!("synthetic image disk artifact missing");
+        };
+        disk.platform = Some(platform);
+        disk.system_variant = Some(system_variant.to_owned());
+        disk.image = Some(ImageArtifactIdentity {
+            contract_schema: "aos.test.image-provider/v1".to_owned(),
+            contract_artifact: contract_id.clone(),
+            role: "aos.test.image-artifact.logical-disk/v1".to_owned(),
+        });
+        disk.relationships.push(ArtifactRelationship {
+            relation: aos_release_format::artifact::ArtifactRelation::Documents,
+            target: contract_id,
+        });
         Ok(())
     }
 
@@ -482,6 +531,19 @@ fn build_manifest(
 
 /// Assembles finalized package, registry, image, OCI, and evidence bytes.
 pub(super) fn run(args: &ReleaseAssembleArgs, nix: &NixRunner, printer: &Printer) -> Result<()> {
+    run_with_image_assembler(args, printer, |plan, payload| {
+        images::assemble(&args.image_sets, plan, nix, payload)
+    })
+}
+
+pub(crate) fn run_with_image_assembler<F>(
+    args: &ReleaseAssembleArgs,
+    printer: &Printer,
+    assemble_images: F,
+) -> Result<()>
+where
+    F: FnOnce(&ReleasePlan, &mut PayloadBuilder) -> Result<()>,
+{
     if args.output.exists() {
         bail!(
             "release assembly output already exists: {}",
@@ -524,7 +586,7 @@ pub(super) fn run(args: &ReleaseAssembleArgs, nix: &NixRunner, printer: &Printer
         inputs.plan_digest,
         &mut payload,
     )?;
-    images::assemble(&args.image_sets, &inputs.plan, nix, &mut payload)?;
+    assemble_images(&inputs.plan, &mut payload)?;
     if let Some(container) = &args.container {
         oci::assemble(container, &args.registry, &inputs.plan, &mut payload)?;
     } else {
