@@ -83,6 +83,38 @@
     return input instanceof HTMLInputElement && input.hasAttribute("data-secret");
   }
 
+  // Replaces previews with the server's rendering of the current draft, so the
+  // preview, the checks, and the review can't disagree.
+  function initPreviews(form) {
+    if (!form.querySelector("[data-preview]")) return;
+    var latest = 0;
+
+    var refresh = debounce(function () {
+      var sequence = ++latest;
+      var body = draft(form);
+      body.set("_intent", "edit");
+      fetch(form.action, { method: "POST", body: body, credentials: "same-origin" }).then(function (response) {
+        if (!response.ok || response.redirected) throw new Error("preview failed");
+        return response.text();
+      }).then(function (text) {
+        if (sequence !== latest) return;
+        var page = new DOMParser().parseFromString(text, "text/html");
+        all(form, "[data-preview]").forEach(function (preview) {
+          var next = page.getElementById(preview.id);
+          // Announce only real changes: previews are live regions.
+          if (next && next.innerHTML !== preview.innerHTML) {
+            preview.replaceChildren.apply(preview, Array.from(next.childNodes));
+          }
+        });
+      }).catch(function () {
+        // The review shows the same facts, so an old preview is harmless.
+      });
+    }, CHECK_DELAY);
+
+    form.addEventListener("input", refresh);
+    form.addEventListener("change", refresh);
+  }
+
   function initForm(form) {
     var touched = new Set();
     var changed = false;
@@ -134,6 +166,7 @@
     form.addEventListener("input", function (event) {
       changed = true;
       applyConditions(form);
+      if (guided) updateActions();
       var field = event.target.closest("[data-field]");
       if (field && field.classList.contains("invalid")) checkTouched();
     });
@@ -143,6 +176,7 @@
       var field = event.target.closest("[data-field]");
       if (field) touched.add(field.getAttribute("data-field"));
       applyConditions(form);
+      if (guided) updateActions();
       checkTouched();
     });
 
@@ -152,6 +186,30 @@
       if (changed && !submitting) event.preventDefault();
     });
 
+    // Earlier answers can make every question of a step irrelevant. A step
+    // without questions still counts, because it has something to read.
+    function isRelevant(step) {
+      return !step.querySelector("[data-field]") || namesIn(step).length > 0;
+    }
+
+    // Returns the closest relevant step in a direction, or -1.
+    function neighbor(direction) {
+      for (var index = current + direction; index >= 0 && index < steps.length; index += direction) {
+        if (isRelevant(steps[index])) return index;
+      }
+      return -1;
+    }
+
+    function updateActions() {
+      var last = neighbor(1) === -1;
+      form.querySelector("[data-step-back]").hidden = neighbor(-1) === -1;
+      form.querySelector("[data-step-next]").hidden = last;
+      form.querySelector("[data-step-submit]").hidden = !last;
+      all(form, "[data-step-marker]").forEach(function (marker, position) {
+        marker.hidden = position < steps.length && !isRelevant(steps[position]);
+      });
+    }
+
     function show(index, focus) {
       current = index;
       steps.forEach(function (step, position) { step.hidden = position !== index; });
@@ -160,9 +218,7 @@
         if (position === index) marker.setAttribute("aria-current", "step");
         else marker.removeAttribute("aria-current");
       });
-      form.querySelector("[data-step-back]").hidden = index === 0;
-      form.querySelector("[data-step-next]").hidden = index === steps.length - 1;
-      form.querySelector("[data-step-submit]").hidden = index !== steps.length - 1;
+      updateActions();
       if (focus) {
         var heading = steps[index].querySelector("h2");
         if (heading) heading.focus();
@@ -185,21 +241,22 @@
           return errors[name] && !(isSecretField(form, name) && fieldValue(form, name));
         });
         if (wrong.length) focusField(form, wrong[0]);
-        else show(current + 1, true);
+        else show(neighbor(1), true);
       }).catch(function () {
         // Without an answer, let the person continue; review checks it all.
-        show(current + 1, true);
+        show(neighbor(1), true);
       });
     }
 
+    applyConditions(form);
     if (guided) {
       form.classList.add("guided");
-      form.querySelector("[data-step-back]").addEventListener("click", function () { show(current - 1, true); });
+      form.querySelector("[data-step-back]").addEventListener("click", function () { show(neighbor(-1), true); });
       form.querySelector("[data-step-next]").addEventListener("click", advance);
       form.addEventListener("keydown", function (event) {
         // Enter continues instead of submitting a half-finished form.
         if (event.key === "Enter" && event.target instanceof HTMLInputElement &&
-            !event.defaultPrevented && current < steps.length - 1) {
+            !event.defaultPrevented && neighbor(1) !== -1) {
           event.preventDefault();
           advance();
         }
@@ -226,7 +283,7 @@
     }
 
     all(form, "[data-combobox]").forEach(function (input) { initCombobox(form, input); });
-    applyConditions(form);
+    initPreviews(form);
   }
 
   // -- Suggestion lists ----------------------------------------------------
