@@ -533,7 +533,7 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
     assert!(page.contains("qemu-kvm"));
     assert!(page.contains(&format!("{} B", public_fixture.raw.len())));
     assert!(page.contains(&raw_sha256));
-    assert!(page.contains("provider contract"));
+    assert!(page.contains("artifact contract"));
     assert!(page.contains("aos.test.boot-artifacts/v1"));
     assert!(page.contains("verified"));
     assert!(page.contains("aos image download"));

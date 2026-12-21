@@ -7,8 +7,10 @@ use aos_module_docs::runtime::RuntimeDocument;
 use axum::body::Bytes;
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
+use maud::{Html as Markup, html};
 
-use super::console_render::{SessionIndicator, StateLine, page_with_session};
+use super::browse_pages::{crumb, document as document_page};
+use super::console_render::{SessionIndicator, StateLine};
 
 /// Limits documents so URL-encoded forms, including `document=`, fit the request ceiling.
 pub const VIEWER_DOCUMENT_BYTES: usize = (crate::connect::CONNECT_REQUEST_BODY_LIMIT_BYTES - 9) / 3;
@@ -29,25 +31,41 @@ document.querySelector('#runtime-file')?.addEventListener('change', async (event
   input.value = await file.text();
 });"#;
 
-fn page(content: &str) -> String {
-    let body = format!(
-        r#"<h1>Runtime abilities</h1>
-<p>Browse a generated module reference or inspect a deferred transaction before deployment.</p>
-<ol><li>Build package payloads and module sources.</li><li>Compose package, operator, and handler modules.</li><li>Generate a typed effect graph.</li><li>APM executes handlers and records the generation.</li></ol>
-<p>Load <code>options.json</code> from a package documentation artifact, or an exported <code>aos.package.transaction</code> document. This viewer reads the supplied document; it does not connect to a running system or save an uploaded document.</p>
-<form method="post" action="/-/runtime-abilities">
-<label for="runtime-file">Choose a JSON document</label><input id="runtime-file" type="file" accept="application/json,.json">
-<label for="runtime-json">Document JSON</label><textarea id="runtime-json" name="document" rows="12" required data-limit="{}"></textarea>
-<button type="submit">Inspect document</button></form>
-<script src="/_assets/runtime-documentation.js" defer></script>
-{}
-"#,
-        VIEWER_DOCUMENT_BYTES, content
-    );
-    page_with_session(
-        "runtime abilities",
-        &[(String::new(), "runtime abilities".into())],
-        &body,
+/// Renders the import form, followed by the outcome of the last submission.
+fn page(outcome: Markup) -> String {
+    let body = html! {
+        h1 { "Runtime abilities" }
+        p.lede { "Read a package's configuration reference, or see what an update would do before you apply it." }
+        (outcome)
+        form.document-form method="post" action="/-/runtime-abilities" {
+            h2 { "Open a document" }
+            p {
+                "Choose " code { "options.json" } " from a package's documentation, or an exported "
+                code { "aos.package.transaction" } ". The Hub shows it to you and does not keep it."
+            }
+            label for="runtime-file" { "Choose a JSON document" }
+            input #runtime-file type="file" accept="application/json,.json";
+            label for="runtime-json" { "Or paste its contents" }
+            textarea #runtime-json name="document" rows="12" required spellcheck="false"
+                data-limit=(VIEWER_DOCUMENT_BYTES) {}
+            button type="submit" { "Inspect document" }
+        }
+        details {
+            summary { "Where these documents come from" }
+            ol {
+                li { "Packages are built together with the modules that configure them." }
+                li { "AOS combines those modules with your own configuration." }
+                li { "The result is a list of steps, in order, which is what a transaction document holds." }
+                li { "APM carries out the steps and records the new system generation." }
+            }
+            p.dim { "A document describes a plan. It is not proof of what is running on a machine." }
+        }
+        script src="/_assets/runtime-documentation.js" defer {}
+    };
+    document_page(
+        "Runtime abilities",
+        &[crumb("Runtime abilities")],
+        body,
         &StateLine::timed(aos_hub_model::clock::Instant::now()),
         &SessionIndicator::anonymous(),
     )
@@ -65,7 +83,7 @@ pub async fn viewer() -> Response {
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CACHE_CONTROL, "private, no-store"),
         ],
-        Html(page("")),
+        Html(page(html! {})),
     )
         .into_response()
 }
@@ -102,10 +120,14 @@ pub async fn preview(body: Bytes) -> Response {
             })
     };
     let (status, content) = match response {
-        Ok(document) => (StatusCode::OK, document.render_html()),
+        // The document renderer escapes the submitted text itself.
+        Ok(document) => (
+            StatusCode::OK,
+            Markup::from_already_escaped(document.render_html()),
+        ),
         Err(error) => (
             StatusCode::BAD_REQUEST,
-            format!("<p role=\"alert\">{}</p>", super::render::escape(&error)),
+            html! { p.bad role="alert" { "This document could not be read: " (error) } },
         ),
     };
     (
@@ -119,7 +141,7 @@ pub async fn preview(body: Bytes) -> Response {
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        Html(page(&content)),
+        Html(page(content)),
     )
         .into_response()
 }

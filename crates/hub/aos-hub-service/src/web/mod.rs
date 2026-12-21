@@ -21,6 +21,8 @@
 //!   and threads the signed-in identity via an explicit
 //!   [`SessionIndicator`](console_render::SessionIndicator), superseding the
 //!   anonymous proto-shaped builders in [`render`].
+//! - `search`: results across everything the caller may see, as a page or as
+//!   JSON for the command palette.
 //! - [`host_delivery`] — whether the request's exact host delivers each listed
 //!   registry, from the enabled routes the route dispatcher already resolved,
 //!   so the home and registry pages can mark registries clients cannot fetch
@@ -64,6 +66,7 @@ pub mod release_browse;
 pub mod release_pages;
 pub mod render;
 pub mod runtime_documentation;
+pub(crate) mod search;
 pub mod session;
 pub(crate) mod shell;
 pub mod status_pages;

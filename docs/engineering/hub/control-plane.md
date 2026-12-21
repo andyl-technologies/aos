@@ -397,10 +397,24 @@ release, marks trains within ninety days of their end date, and lists older
 trains as end of life. Without the table, the browser applies the default rule
 alone.
 
-Docs combines the release's configuration paths into one tree. Any path may be
-opened as a subtree. Child lists, variant lists, and indexed search results use
-50-item cursor pages. Expanding a branch fetches only its immediate children;
-selecting an option loads its exact verified documentation object. Search covers
-the entire release unless the reader chooses the current subtree. Typed path
-segments preserve literal dots and dynamic attributes without confusing them
-with hierarchy separators.
+Docs lists the entries of the release's verified package references: packages,
+options, and operations. Search matches whole indexed words, and a page shows at
+most 1,000 entries. Each entry links to an exact package version and platform,
+with the document digest in the address.
+
+Public pages are rendered on the server and work without JavaScript. Scripts
+only add conveniences such as copy buttons, filter suggestions, and live
+filtering.
+
+`GET /-/search?q=` searches registries, packages, caches, and organizations. It
+answers with a page, or with a JSON list of at most 20 results for the command
+palette when the client accepts only JSON. The handler first decides which
+registries the caller may read, using the same checks as the registry pages, and
+then runs the package query over those registries alone. Private names therefore
+cannot be inferred from results or counts. Organizations have no public
+directory, so only signed-in callers search them; visitors find caches only when
+the instance lists caches publicly. Responses are never stored in shared caches.
+One search looks up access for at most 200 non-public resources of each kind.
+
+A page that cannot read its data says so instead of showing an empty list. The
+Hub's home page and search also answer 503 in that case, so monitoring notices.

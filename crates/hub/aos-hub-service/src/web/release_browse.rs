@@ -12,12 +12,12 @@
 
 use aos_hub_model::clock::Instant;
 use std::cmp::Ordering;
-use std::fmt::Write as _;
 
 use super::browse::Rendered;
-use super::browse_pages::{registry_crumbs, registry_nav_at_release, state_line};
-use super::console_render::{page_with_session, urlencode, SessionIndicator};
-use super::render::escape;
+use super::browse_pages::{
+    document, hidden_inputs, registry_crumbs, registry_nav_at_release, state_line,
+};
+use super::console_render::{SessionIndicator, urlencode};
 use aos_hub_db::db::ChannelSummary;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::IndexStatus;
@@ -28,6 +28,7 @@ use aos_hub_db::db::RegistryRecord;
 use aos_hub_db::db::ReleaseRow;
 use aos_hub_db::db::VersionDetail;
 use aos_registry_format::manifest::PackageToml;
+use maud::{Html, html};
 
 /// Number of newest releases offered directly in the selector.
 const RECENT_RELEASES: usize = 10;
@@ -109,18 +110,7 @@ impl ReleaseContext {
         let selected = if all_releases {
             None
         } else if let Some(value) = requested.or(default) {
-            let value = channels
-                .iter()
-                .find(|channel| channel.name == value)
-                .map(|channel| channel.frontier.as_deref())
-                .unwrap_or(Some(value))?;
-            Some(
-                releases
-                    .iter()
-                    .find(|release| release.semver == value || release.commit_oid == value)?
-                    .semver
-                    .clone(),
-            )
+            Some(find_release(&releases, &channels, value)?.semver.clone())
         } else {
             releases
                 .iter()
@@ -192,9 +182,14 @@ impl ReleaseContext {
             .find(|release| Some(release.semver.as_str()) == self.selected())
     }
 
+    /// Resolves a version, commit, or channel name to a published version.
+    pub(crate) fn resolve(&self, name: &str) -> Option<&str> {
+        find_release(&self.releases, &self.channels, name.trim())
+            .map(|release| release.semver.as_str())
+    }
+
     /// Builds navigation preserving the selected content version.
-    #[must_use]
-    pub fn nav(&self, slug: &str, active: &str) -> String {
+    pub(crate) fn nav(&self, slug: &str, active: &str) -> Html {
         registry_nav_at_release(slug, active, self.query_value())
     }
 
@@ -225,93 +220,68 @@ impl ReleaseContext {
     /// detail pages resolve the package in the newly selected release.
     /// Pagination and digests belong to the old selection and must not be
     /// included in `filters`.
-    #[must_use]
-    pub fn selector(&self, slug: &str, action: &str, filters: &[(&str, &str)]) -> String {
-        let mut hidden = String::new();
-        for (key, value) in filters {
-            let _ = write!(
-                hidden,
-                "<input type=\"hidden\" name=\"{}\" value=\"{}\">",
-                escape(key),
-                escape(value)
-            );
-        }
+    pub(crate) fn selector(&self, slug: &str, action: &str, filters: &[(&str, &str)]) -> Html {
         let channel_targets = self.channel_targets();
-
-        let mut body = String::from("<div class=\"release-selector\" data-release-picker>");
         // Only the viewed release belongs in the context rail. Other channel
         // frontiers are destinations in the picker, not additional selections.
-        if let Some(version) = self.selected() {
-            let channel = channel_targets
-                .iter()
-                .find(|(_, target)| *target == version)
-                .map(|(name, _)| format!("{} ", escape(name)))
-                .unwrap_or_default();
-            let _ = write!(
-                body,
-                "<div class=\"release-rail\"><a class=\"release-pill\" href=\"{}\" aria-current=\"true\">{channel}<strong>{}</strong></a></div>",
-                escape(&release_href(slug, version)),
-                escape(version)
-            );
-        } else if self.all_releases {
-            body.push_str("<span class=\"release-pill\" aria-current=\"true\">All releases</span>");
-        }
-
-        let _ = write!(
-            body,
-            "<form method=\"get\" action=\"{}\" class=\"release-jump\" role=\"search\" aria-label=\"Switch release\">{hidden}<label><span class=\"visually-hidden\">Version, channel, or commit</span><input type=\"search\" name=\"release\" data-release-jump list=\"release-options\" placeholder=\"Find version, channel, or commit\" required autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\"></label><button type=\"submit\">Switch</button><div id=\"release-suggestions\" class=\"filter-suggest release-suggest\" hidden></div><datalist id=\"release-options\">",
-            escape(action)
-        );
-        if self.allow_all {
-            body.push_str("<option value=\"all\">All releases</option>");
-        }
-        for (name, version) in &channel_targets {
-            let _ = write!(
-                body,
-                "<option value=\"{}\">{} → {}</option>",
-                escape(name),
-                escape(name),
-                escape(version)
-            );
-        }
+        let viewed_channel = channel_targets
+            .iter()
+            .find(|(_, target)| Some(*target) == self.selected())
+            .map(|(name, _)| *name);
         let mut offered = std::collections::BTreeSet::new();
-        for release in self
+        let recent: Vec<&str> = self
             .releases
             .iter()
             .take(RECENT_RELEASES)
             .chain(self.release())
-        {
-            if offered.insert(&release.semver) {
-                let _ = write!(
-                    body,
-                    "<option value=\"{}\">{}</option>",
-                    escape(&release.semver),
-                    escape(&release.semver)
-                );
+            .map(|release| release.semver.as_str())
+            .filter(|version| offered.insert(*version))
+            .collect();
+
+        html! {
+            div.release-selector data-release-picker {
+                @if let Some(version) = self.selected() {
+                    div.release-rail {
+                        a.release-pill href=(release_href(slug, version)) aria-current="true" {
+                            @if let Some(channel) = viewed_channel { (channel) " " }
+                            strong { (version) }
+                        }
+                    }
+                } @else if self.all_releases {
+                    span.release-pill aria-current="true" { "All releases" }
+                }
+                form.release-jump method="get" action=(action) role="search" aria-label="Switch release" {
+                    (hidden_inputs(filters))
+                    label {
+                        span.visually-hidden { "Version, channel, or commit" }
+                        input type="search" name="release" data-release-jump list="release-options"
+                            placeholder="Find version, channel, or commit" required
+                            autocomplete="off" autocapitalize="off" spellcheck="false";
+                    }
+                    button type="submit" { "Switch" }
+                    div.filter-suggest.release-suggest #release-suggestions hidden {}
+                    datalist #release-options {
+                        @if self.allow_all { option value="all" { "All releases" } }
+                        @for (name, version) in &channel_targets { option value=(name) { (name) " → " (version) } }
+                        @for version in recent { option value=(version) { (version) } }
+                    }
+                }
+                a.release-link href=(format!("/{slug}/-/releases")) { "Browse releases →" }
+                (self.index_json())
+            }
+            @if self.releases.is_empty() {
+                p.dim { "No releases have been published yet." }
+            } @else if self.selected.is_none() && !self.all_releases {
+                p.dim { "No verified release is available. Choose a release to inspect its contents and verification status." }
             }
         }
-        body.push_str("</datalist></form>");
-
-        let _ = write!(
-            body,
-            "<a class=\"release-link\" href=\"/{}/-/releases\">Browse releases →</a>",
-            escape(slug)
-        );
-        body.push_str(&self.index_json());
-        body.push_str("</div>");
-        if self.releases.is_empty() {
-            body.push_str("<p class=\"dim\">No releases have been published yet.</p>");
-        } else if self.selected.is_none() && !self.all_releases {
-            body.push_str("<p class=\"dim\">No verified release is available. Choose a release to inspect its contents and verification status.</p>");
-        }
-        body
     }
 
     /// Embeds the compact release index that powers the typed jump's typeahead.
     ///
     /// Versions only, plus channel names: a few bytes per release rather than
     /// a rendered option each, and inert data under the strict script policy.
-    fn index_json(&self) -> String {
+    fn index_json(&self) -> Html {
         let channels = self
             .channel_targets()
             .into_iter()
@@ -331,8 +301,27 @@ impl ReleaseContext {
         let json = serde_json::json!({"channels": channels, "releases": releases, "allow_all": self.allow_all})
             .to_string()
             .replace('<', "\\u003c");
-        format!("<script type=\"application/json\" data-release-index>{json}</script>")
+        // `<` is encoded above, so a published value cannot end the element.
+        html! { script type="application/json" data-release-index { (Html::from_already_escaped(json)) } }
     }
+}
+
+/// Finds the release a version, commit, or channel name refers to.
+///
+/// A channel refers to its newest target, so one without a target finds nothing.
+fn find_release<'a>(
+    releases: &'a [ReleaseRow],
+    channels: &[ChannelSummary],
+    name: &str,
+) -> Option<&'a ReleaseRow> {
+    let channel = channels.iter().find(|channel| channel.name == name);
+    let name = match channel {
+        Some(channel) => channel.frontier.as_deref()?,
+        None => name,
+    };
+    releases
+        .iter()
+        .find(|release| release.semver == name || release.commit_oid == name)
 }
 
 /// Orders releases by semantic precedence, newest first.
@@ -365,14 +354,16 @@ pub(crate) fn unavailable_page(
     session: &SessionIndicator,
 ) -> String {
     let slug = &registry.slug;
-    let mut body = context.nav(slug, section);
-    body.push_str("<h1>Content unavailable</h1>");
-    body.push_str(&context.selector(slug, &format!("/{slug}/-/{section}"), &[]));
-    let _ = write!(body, "<p>{}</p>", escape(message));
-    page_with_session(
+    let body = html! {
+        (context.nav(slug, section))
+        h1 { "Content unavailable" }
+        (context.selector(slug, &format!("/{slug}/-/{section}"), &[]))
+        p { (message) }
+    };
+    document(
         "Content unavailable",
         &registry_crumbs(slug, &[]),
-        &body,
+        body,
         &state_line(status, started),
         session,
     )
@@ -679,9 +670,11 @@ mod tests {
         assert!(ReleaseContext::select(releases.clone(), Some("missing"), None, false).is_none());
         assert!(ReleaseContext::select(releases.clone(), None, Some("HEAD"), false).is_none());
         assert!(ReleaseContext::select(releases.clone(), None, Some("all"), false).is_none());
-        assert!(ReleaseContext::select(releases, None, Some("all"), true)
-            .unwrap()
-            .is_all());
+        assert!(
+            ReleaseContext::select(releases, None, Some("all"), true)
+                .unwrap()
+                .is_all()
+        );
         let preview = ReleaseContext::select(
             vec![release("2.0.0-rc.1", "preview", true)],
             None,
@@ -726,22 +719,26 @@ mod tests {
             stable.channel_targets(),
             vec![("stable", "1.9.0"), ("beta", "2.0.0-rc.1")]
         );
-        assert!(ReleaseContext::select_among(
-            releases.clone(),
-            channels.clone(),
-            None,
-            Some("staged"),
-            false
-        )
-        .is_none());
-        assert!(ReleaseContext::select_among(
-            releases.clone(),
-            channels.clone(),
-            None,
-            Some("dangling"),
-            false
-        )
-        .is_none());
+        assert!(
+            ReleaseContext::select_among(
+                releases.clone(),
+                channels.clone(),
+                None,
+                Some("staged"),
+                false
+            )
+            .is_none()
+        );
+        assert!(
+            ReleaseContext::select_among(
+                releases.clone(),
+                channels.clone(),
+                None,
+                Some("dangling"),
+                false
+            )
+            .is_none()
+        );
         assert_eq!(
             ReleaseContext::select_among(releases, channels, Some("beta"), None, false)
                 .unwrap()
@@ -765,7 +762,9 @@ mod tests {
             false,
         )
         .unwrap();
-        let html = context.selector("org/main", "/org/main/-/docs", &[("root", "abc")]);
+        let html = context
+            .selector("org/main", "/org/main/-/docs", &[("root", "abc")])
+            .into_string();
         assert_eq!(html.matches("<option ").count(), 12, "{html}");
         assert!(html.contains("<option value=\"stable\">stable → 1.100.0</option>"));
         assert!(html.contains("<option value=\"1.119.0\">1.119.0</option>"));
@@ -786,7 +785,8 @@ mod tests {
 
         let current = ReleaseContext::select_among(releases, channels, None, Some("stable"), false)
             .unwrap()
-            .selector("org/main", "/org/main/-/docs", &[]);
+            .selector("org/main", "/org/main/-/docs", &[])
+            .into_string();
         assert!(current.contains("aria-current=\"true\">stable <strong>1.100.0</strong>"));
         assert_eq!(current.matches("class=\"release-pill\"").count(), 1);
     }
@@ -807,7 +807,7 @@ mod tests {
         assert!(location.contains("release=1.2.3"));
         assert!(location.contains("page=2"));
         assert!(location.contains("filter=license+%3D%3D+MIT"));
-        let nav = context.nav("org/main", "docs");
+        let nav = context.nav("org/main", "docs").into_string();
         for tab in ["packages", "docs", "images", "containers"] {
             assert!(nav.contains(&format!("/{tab}?release=1.2.3")));
         }
