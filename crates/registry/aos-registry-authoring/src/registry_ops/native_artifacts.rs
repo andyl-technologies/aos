@@ -16,7 +16,8 @@ use super::PackageCoordinate;
 use super::metadata::{NativeArtifactsRecord, record_native_artifacts};
 use super::sha256_hex;
 use super::store_paths::{
-    StoreQueries, first_letter, validate_store_path_release_policy, write_store_files,
+    StoreQueries, first_letter, validate_package_release_policy_for_roots,
+    validate_store_path_release_policy, write_store_files,
 };
 use aos_deployment_format::model::Envelope;
 use aos_registry_format::consumer::NativeArtifactMeta;
@@ -173,7 +174,7 @@ pub(crate) fn publish_native_documents(
     let (deployment_meta, envelope, mut roots) = decode_verified_envelope_and_roots(store, input)?;
     let documentation = inspect_documentation_companion(store, input, &envelope, &mut roots)?;
     let qualification = inspect_qualification_companion(store, input, &envelope, &mut roots)?;
-    retain_native_roots(store, directory, roots, printer)?;
+    retain_native_roots(store, directory, &envelope.package.path, roots, printer)?;
     record_native_catalog_entry(
         directory,
         input,
@@ -311,19 +312,26 @@ fn inspect_qualification_companion(
 }
 
 /// Deduplicates, policy-checks, and writes store graph records for all roots.
+///
+/// Release policy is evaluated against `publication_root` over the union of all
+/// co-retained closures so an aggregate suite's internal runtime dependencies
+/// are authorized by the suite's own aggregate policy without allowing unmarked
+/// publication roots or uncovered restricted components.
 fn retain_native_roots(
     store: &StoreQueries,
     directory: &Path,
+    publication_root: &str,
     mut roots: Vec<String>,
     printer: &Printer,
 ) -> Result<()> {
+    roots.push(publication_root.to_owned());
     roots.sort();
     roots.dedup();
     let root_paths = roots.iter().map(String::as_str).collect::<Vec<_>>();
     store.load_closures(&root_paths)?;
+    let publication_root_info = store.introspect(publication_root)?;
+    validate_package_release_policy_for_roots(store, &publication_root_info, &roots)?;
     for root in roots {
-        let info = store.introspect(&root)?;
-        validate_store_path_release_policy(store, &info)?;
         write_store_files(store, directory, &root, false, false, printer)?;
     }
     Ok(())
