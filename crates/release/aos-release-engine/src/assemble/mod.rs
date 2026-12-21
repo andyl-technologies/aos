@@ -21,7 +21,7 @@ use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
 use aos_release_format::advisory::{ADVISORY_DISPOSITION_V1, AdvisoryDispositionV1};
@@ -64,9 +64,23 @@ struct LicenseInventoryEntry<'a> {
     source_artifact_ids: Vec<&'a str>,
 }
 
+struct PendingStage {
+    source: PathBuf,
+    destination: PathBuf,
+    id: String,
+    kind: ArtifactKind,
+    relative: String,
+    attributes: ArtifactAttributes,
+    can_link: bool,
+}
+
 struct PayloadBuilder {
     root: PathBuf,
     artifacts: Vec<ArtifactRecord>,
+    /// Queued artifact staging tasks executed in parallel on [`Self::flush`].
+    pending: Vec<PendingStage>,
+    /// Destination relative paths already claimed in this payload tree.
+    staged_paths: BTreeSet<String>,
     /// `(dev, ino)` pairs already hardlinked into this payload tree so duplicate
     /// references (such as two outputs sharing a store path) fall back to a copy
     /// rather than creating an intra-tree hardlink alias.
@@ -80,6 +94,8 @@ impl PayloadBuilder {
         Ok(Self {
             root,
             artifacts: Vec::new(),
+            pending: Vec::new(),
+            staged_paths: BTreeSet::new(),
             linked_inodes: BTreeSet::new(),
         })
     }
@@ -92,7 +108,7 @@ impl PayloadBuilder {
         relative: String,
         attributes: ArtifactAttributes,
     ) -> Result<()> {
-        self.stage(source, id, kind, relative, attributes, false)
+        self.enqueue(source, id, kind, relative, attributes, false)
     }
 
     /// Stages an immutable binary artifact, hardlinking when the filesystem
@@ -105,10 +121,10 @@ impl PayloadBuilder {
         relative: String,
         attributes: ArtifactAttributes,
     ) -> Result<()> {
-        self.stage(source, id, kind, relative, attributes, true)
+        self.enqueue(source, id, kind, relative, attributes, true)
     }
 
-    fn stage(
+    fn enqueue(
         &mut self,
         source: &Path,
         id: String,
@@ -117,6 +133,9 @@ impl PayloadBuilder {
         attributes: ArtifactAttributes,
         allow_hard_link: bool,
     ) -> Result<()> {
+        if !self.staged_paths.insert(relative.clone()) {
+            bail!("release payload repeats destination path {relative}");
+        }
         let destination = self.root.join(&relative);
         let parent = destination
             .parent()
@@ -127,33 +146,63 @@ impl PayloadBuilder {
                 .ok()
                 .filter(|meta| meta.file_type().is_file())
                 .is_some_and(|meta| self.linked_inodes.insert((meta.dev(), meta.ino())));
-        let captured = if can_link {
-            capture::link_or_copy_payload_file(source, &destination, &relative)?
-        } else {
-            capture::copy_payload_file(source, &destination, &relative)?
-        };
-        if let Some(expected) = attributes.expected
-            && (captured.size_bytes != expected.0 || captured.sha256 != expected.1)
-        {
-            bail!("release artifact {id} differs from its finalized identity");
-        }
-        self.artifacts.push(ArtifactRecord {
+        self.pending.push(PendingStage {
+            source: source.to_path_buf(),
+            destination,
             id,
             kind,
-            platform: attributes.platform,
-            system_variant: attributes.system_variant,
-            image: attributes.image,
-            path: captured.path,
-            size_bytes: captured.size_bytes,
-            sha256: captured.sha256,
-            media_type: attributes.media_type,
-            compression: attributes.compression,
-            derivation: attributes.derivation,
-            output: attributes.output,
-            store_path: attributes.store_path,
-            nar_hash: attributes.nar_hash,
-            relationships: attributes.relationships,
+            relative,
+            attributes,
+            can_link,
         });
+        Ok(())
+    }
+
+    /// Executes all queued staging tasks in parallel across a bounded worker
+    /// pool and appends verified artifact records in deterministic enqueue order.
+    ///
+    /// Hardlink tasks (`can_link == true`) run in a first parallel phase before
+    /// copy tasks (`can_link == false`). By construction of
+    /// [`Self::linked_inodes`], every task in the link phase touches a distinct
+    /// source `(dev, ino)`, so stripping write bits and creating hardlinks
+    /// cannot race with a concurrent copy reading the same source inode's
+    /// `FileSnapshot`.
+    fn flush(&mut self) -> Result<()> {
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        let total = pending.len();
+        let mut link_tasks = Vec::new();
+        let mut copy_tasks = Vec::new();
+        for (index, task) in pending.into_iter().enumerate() {
+            if task.can_link {
+                link_tasks.push((index, task));
+            } else {
+                copy_tasks.push((index, task));
+            }
+        }
+
+        let linked = capture::parallel_try_map(link_tasks, |(index, task)| {
+            Ok((index, stage_pending_artifact(task)?))
+        })?;
+        let copied = capture::parallel_try_map(copy_tasks, |(index, task)| {
+            Ok((index, stage_pending_artifact(task)?))
+        })?;
+
+        let mut ordered: Vec<Option<ArtifactRecord>> = vec![None; total];
+        for (index, record) in linked.into_iter().chain(copied) {
+            if let Some(slot) = ordered.get_mut(index) {
+                *slot = Some(record);
+            }
+        }
+
+        self.artifacts.reserve(total);
+        for slot in ordered {
+            self.artifacts
+                .push(slot.ok_or_else(|| anyhow!("missing staged artifact record after flush"))?);
+        }
         Ok(())
     }
 
@@ -165,20 +214,65 @@ impl PayloadBuilder {
         relative: String,
         media_type: &str,
     ) -> Result<()> {
-        let source = self
-            .root
-            .join(format!(".generated-{}", self.artifacts.len()));
+        if !self.staged_paths.insert(relative.clone()) {
+            bail!("release payload repeats destination path {relative}");
+        }
+        let destination = self.root.join(&relative);
+        let parent = destination
+            .parent()
+            .context("release artifact destination has no parent")?;
+        fs::create_dir_all(parent)?;
+        let sequence = self.artifacts.len().saturating_add(self.pending.len());
+        let source = self.root.join(format!(".generated-{sequence}"));
         crate::write_new_file_mode(&source, bytes, 0o644)?;
-        let result = self.copy(
-            &source,
+        let result = stage_pending_artifact(PendingStage {
+            source: source.clone(),
+            destination,
             id,
             kind,
             relative,
-            ArtifactAttributes::exact(media_type, bytes)?,
-        );
-        fs::remove_file(&source)?;
-        result
+            attributes: ArtifactAttributes::exact(media_type, bytes)?,
+            can_link: false,
+        });
+        let remove_result = fs::remove_file(&source);
+        let record = result?;
+        remove_result?;
+        self.artifacts.push(record);
+        Ok(())
     }
+}
+
+fn stage_pending_artifact(task: PendingStage) -> Result<ArtifactRecord> {
+    let captured = if task.can_link {
+        capture::link_or_copy_payload_file(&task.source, &task.destination, &task.relative)?
+    } else {
+        capture::copy_payload_file(&task.source, &task.destination, &task.relative)?
+    };
+    if let Some(expected) = task.attributes.expected
+        && (captured.size_bytes != expected.0 || captured.sha256 != expected.1)
+    {
+        bail!(
+            "release artifact {} differs from its finalized identity",
+            task.id
+        );
+    }
+    Ok(ArtifactRecord {
+        id: task.id,
+        kind: task.kind,
+        platform: task.attributes.platform,
+        system_variant: task.attributes.system_variant,
+        image: task.attributes.image,
+        path: captured.path,
+        size_bytes: captured.size_bytes,
+        sha256: captured.sha256,
+        media_type: task.attributes.media_type,
+        compression: task.attributes.compression,
+        derivation: task.attributes.derivation,
+        output: task.attributes.output,
+        store_path: task.attributes.store_path,
+        nar_hash: task.attributes.nar_hash,
+        relationships: task.attributes.relationships,
+    })
 }
 
 struct ArtifactAttributes {
@@ -437,7 +531,10 @@ pub(super) fn run(args: &ReleaseAssembleArgs, nix: &NixRunner, printer: &Printer
         oci::require_absent(&args.registry)?;
     }
 
-    let manifest = build_manifest(&inputs, payload.artifacts)?;
+    let manifest = build_manifest(&inputs, {
+        payload.flush()?;
+        payload.artifacts
+    })?;
     let manifest_bytes = canonical::to_vec(&manifest)?;
     crate::write_new_file_mode(
         &assembled.join("release-manifest-payload.json"),
@@ -798,5 +895,155 @@ mod tests {
         let report = report_with(ReproducibilityResult::Reproduced);
 
         assert!(require_repeat_build_policy("example/unknown", &report).is_err());
+    }
+
+    #[test]
+    fn payload_builder_parallel_flush_rejects_size_and_digest_mismatches() -> Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let src_ok = workspace.path().join("ok.bin");
+        let src_tampered = workspace.path().join("tampered.bin");
+        fs::write(&src_ok, b"expected-ok")?;
+        fs::write(&src_tampered, b"actual-bytes")?;
+
+        let mut payload = PayloadBuilder::new(workspace.path().join("payload-size-mismatch"))?;
+        payload.copy(
+            &src_ok,
+            "evidence/ok".to_owned(),
+            ArtifactKind::Evidence,
+            "evidence/ok.bin".to_owned(),
+            ArtifactAttributes::exact("application/octet-stream", b"expected-ok")?,
+        )?;
+        payload.copy(
+            &src_tampered,
+            "evidence/tampered".to_owned(),
+            ArtifactKind::Evidence,
+            "evidence/tampered.bin".to_owned(),
+            ArtifactAttributes::exact("application/octet-stream", b"short")?,
+        )?;
+        let err = payload
+            .flush()
+            .expect_err("size mismatch must fail closed during parallel flush");
+        assert!(
+            err.to_string()
+                .contains("differs from its finalized identity")
+        );
+
+        let mut payload_digest =
+            PayloadBuilder::new(workspace.path().join("payload-digest-mismatch"))?;
+        payload_digest.copy(
+            &src_tampered,
+            "evidence/tampered-same-len".to_owned(),
+            ArtifactKind::Evidence,
+            "evidence/tampered.bin".to_owned(),
+            ArtifactAttributes::exact("application/octet-stream", b"ACTUAL-BYTES")?,
+        )?;
+        let err = payload_digest
+            .flush()
+            .expect_err("digest mismatch must fail closed during parallel flush");
+        assert!(
+            err.to_string()
+                .contains("differs from its finalized identity")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn payload_builder_parallel_flush_stages_shared_source_inodes_without_racing() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let workspace = tempfile::tempdir()?;
+
+        for round in 0..16_usize {
+            let source_dir = workspace.path().join(format!("sources-{round}"));
+            let payload_dir = workspace.path().join(format!("payload-{round}"));
+            fs::create_dir_all(&source_dir)?;
+
+            let mut sources = Vec::new();
+            for index in 0..24_usize {
+                let path = source_dir.join(format!("blob-{index:02}.nar.zst"));
+                let mut bytes = vec![u8::try_from((round * 31 + index) % 251)?; 16 * 1024];
+                bytes[0] = u8::try_from(index)?;
+                bytes[1] = u8::try_from(round)?;
+                fs::write(&path, &bytes)?;
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+                let digest = Sha256Digest::of_bytes(&bytes);
+                let size = u64::try_from(bytes.len())?;
+                sources.push((path, bytes, digest, size));
+            }
+
+            let mut payload = PayloadBuilder::new(payload_dir.clone())?;
+            let mut expected = Vec::new();
+
+            for (index, (path, bytes, digest, size)) in sources.iter().enumerate() {
+                if index % 2 == 1 {
+                    let pre_copy_id = format!("artifact/{index:02}/pre-copy");
+                    let pre_copy_rel = format!("cache/pre-copy-{index:02}.nar.zst");
+                    payload.copy(
+                        path,
+                        pre_copy_id.clone(),
+                        ArtifactKind::Evidence,
+                        pre_copy_rel.clone(),
+                        ArtifactAttributes::exact("application/octet-stream", bytes)?,
+                    )?;
+                    expected.push((pre_copy_id, pre_copy_rel, *digest, *size));
+                }
+
+                let link_id = format!("artifact/{index:02}/link");
+                let link_rel = format!("cache/link-{index:02}.nar.zst");
+                payload.link_immutable(
+                    path,
+                    link_id.clone(),
+                    ArtifactKind::Evidence,
+                    link_rel.clone(),
+                    ArtifactAttributes::exact("application/octet-stream", bytes)?,
+                )?;
+                expected.push((link_id, link_rel, *digest, *size));
+
+                let dup_link_id = format!("artifact/{index:02}/dup-link");
+                let dup_link_rel = format!("cache/dup-link-{index:02}.nar.zst");
+                payload.link_immutable(
+                    path,
+                    dup_link_id.clone(),
+                    ArtifactKind::Evidence,
+                    dup_link_rel.clone(),
+                    ArtifactAttributes::exact("application/octet-stream", bytes)?,
+                )?;
+                expected.push((dup_link_id, dup_link_rel, *digest, *size));
+
+                let copy_id = format!("artifact/{index:02}/copy");
+                let copy_rel = format!("cache/copy-{index:02}.nar.zst");
+                payload.copy(
+                    path,
+                    copy_id.clone(),
+                    ArtifactKind::Evidence,
+                    copy_rel.clone(),
+                    ArtifactAttributes::exact("application/octet-stream", bytes)?,
+                )?;
+                expected.push((copy_id, copy_rel, *digest, *size));
+            }
+
+            payload.flush()?;
+
+            assert_eq!(payload.artifacts.len(), expected.len());
+            let mut staged_inodes = BTreeSet::new();
+            for (record, (exp_id, exp_rel, exp_digest, exp_size)) in
+                payload.artifacts.iter().zip(&expected)
+            {
+                assert_eq!(&record.id, exp_id);
+                assert_eq!(record.path.as_str(), exp_rel.as_str());
+                assert_eq!(record.sha256, *exp_digest);
+                assert_eq!(record.size_bytes, *exp_size);
+
+                let staged_path = payload_dir.join(record.path.as_str());
+                let meta = fs::symlink_metadata(&staged_path)?;
+                assert!(
+                    staged_inodes.insert((meta.dev(), meta.ino())),
+                    "payload must not contain intra-tree inode aliases ({exp_rel})"
+                );
+                assert_eq!(Sha256Digest::of_bytes(fs::read(&staged_path)?), *exp_digest);
+            }
+        }
+
+        Ok(())
     }
 }
