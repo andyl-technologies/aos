@@ -129,14 +129,55 @@ fn built_releases_finalize_images_then_sign_and_assemble_in_order() -> anyhow::R
     release.images[0].output = Output::Absent;
     assert_eq!(
         next(&release, &staging(), &options())?,
-        run(Step::FinalizeImage {
+        run(Step::FinalizeImages(vec![FinalizeImageTarget {
             system_variant: "server".to_owned(),
             platform: Platform::X86_64Linux,
-        })
+        }]))
     );
 
     release.images[0].output = Output::Incomplete;
     assert!(next(&release, &staging(), &options()).is_err());
+
+    // Multiple absent Linux image targets are batched for concurrent execution,
+    // completed siblings are skipped on resume, and any incomplete target fails closed.
+    let mut multi = built_release();
+    multi.images = vec![
+        ImageFact {
+            system_variant: "server".to_owned(),
+            platform: Platform::X86_64Linux,
+            output: Output::Absent,
+        },
+        ImageFact {
+            system_variant: "server".to_owned(),
+            platform: Platform::Aarch64Linux,
+            output: Output::Absent,
+        },
+    ];
+    let step = next(&multi, &staging(), &options())?;
+    assert_eq!(
+        step,
+        run(Step::FinalizeImages(vec![
+            FinalizeImageTarget {
+                system_variant: "server".to_owned(),
+                platform: Platform::X86_64Linux,
+            },
+            FinalizeImageTarget {
+                system_variant: "server".to_owned(),
+                platform: Platform::Aarch64Linux,
+            },
+        ]))
+    );
+    multi.images[0].output = Output::Complete;
+    assert_eq!(
+        next(&multi, &staging(), &options())?,
+        run(Step::FinalizeImages(vec![FinalizeImageTarget {
+            system_variant: "server".to_owned(),
+            platform: Platform::Aarch64Linux,
+        }]))
+    );
+    multi.images[0].output = Output::Absent;
+    multi.images[1].output = Output::Incomplete;
+    assert!(next(&multi, &staging(), &options()).is_err());
 
     release.images[0].output = Output::Complete;
     release.container_required = true;
