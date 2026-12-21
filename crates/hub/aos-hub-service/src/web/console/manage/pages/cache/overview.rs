@@ -263,12 +263,14 @@ impl Limits {
 impl OrganizationQuota {
     fn render(&self, cache: &pb::BinaryCache) -> Html {
         let elsewhere = self.used_bytes.saturating_sub(cache.used_bytes);
+        let available = |max: u64| max.saturating_sub(self.used_bytes);
         html! {
             h3 { "Organization limit" }
             @if let Some(max) = self.max_bytes {
                 (viz::proportion("Organization storage", &[
                     (viz::Share::Keep, "This cache", cache.used_bytes, bytes(cache.used_bytes)),
                     (viz::Share::Hold, "Everything else", elsewhere, bytes(elsewhere)),
+                    (viz::Share::Free, "Available", available(max), bytes(available(max))),
                 ]))
                 p { "The organization uses " (usage(&bytes(self.used_bytes), &bytes(max), self.used_bytes, max))
                     ". Uploads are refused at the limit." }

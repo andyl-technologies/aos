@@ -111,6 +111,8 @@ pub(crate) enum Share {
     Hold,
     /// Goes away.
     Delete,
+    /// Unused room under a limit.
+    Free,
 }
 
 impl Share {
@@ -119,6 +121,7 @@ impl Share {
             Self::Keep => "viz-keep",
             Self::Hold => "viz-hold",
             Self::Delete => "viz-delete",
+            Self::Free => "viz-free",
         }
     }
 }

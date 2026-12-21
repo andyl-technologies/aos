@@ -259,9 +259,10 @@ table.data td small, table.data th small { display: block; color: var(--dim); fo
 .viz .viz-node.missing { stroke-dasharray: 4 3; fill: none; }
 .viz .viz-line { stroke: var(--control-rule); fill: none; }
 .viz .viz-arrow { fill: var(--control-rule); }
-.viz .viz-keep { fill: var(--accent); }
-.viz .viz-hold { fill: var(--release-3); }
-.viz .viz-delete { fill: var(--bad); }
+:is(.viz, .viz-key) .viz-keep { fill: var(--accent); }
+:is(.viz, .viz-key) .viz-hold { fill: var(--release-3); }
+:is(.viz, .viz-key) .viz-delete { fill: var(--bad); }
+:is(.viz, .viz-key) .viz-free { fill: var(--rule); }
 .viz-key { display: flex; flex-wrap: wrap; gap: 0.3rem 1.25rem; margin: 0; padding: 0; list-style: none; font-size: 0.88rem; }
 .viz-key svg { width: 0.75rem; height: 0.75rem; margin-right: 0.4rem; }
 .checklist { margin: 0; padding: 0; border: 1px solid var(--rule); border-radius: 8px; list-style: none; }
