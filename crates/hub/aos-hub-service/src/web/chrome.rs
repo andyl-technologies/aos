@@ -229,6 +229,7 @@ pub fn page_with_session(
         state,
         session,
         flash: None,
+        csrf: None,
     }
     .render()
 }

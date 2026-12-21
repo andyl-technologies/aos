@@ -210,7 +210,6 @@
   mkAosBazelRuntimeTools = {
     runtimePkgs ? pkgs,
     extraEnvFiles ? {},
-    hubConsoleDist ? null,
     hubUploadDist ? null,
   }: let
     buildHostPkgs = pkgs.buildPackages;
@@ -241,39 +240,6 @@
       )
       envFiles);
     exportedEnvFiles = builtins.concatStringsSep "\n" (map (name: "        ${builtins.toJSON name},") (builtins.attrNames envFiles));
-    hubConsoleAssets = [
-      "hub-console/hub-console.js"
-      "hub-console/hub-console_bg.wasm"
-      "hub-console/hub-console_bg.wasm.gz"
-      "hub-console/hub-console.css"
-    ];
-    stageHubConsole = lib.optionalString (hubConsoleDist != null) ''
-      mkdir -p "$out/hub-console"
-      ln -s ${hubConsoleDist}/hub-console.js "$out/hub-console/hub-console.js"
-      ln -s ${hubConsoleDist}/hub-console_bg.wasm "$out/hub-console/hub-console_bg.wasm"
-      ln -s ${hubConsoleDist}/hub-console_bg.wasm.gz "$out/hub-console/hub-console_bg.wasm.gz"
-      ln -s ${hubConsoleDist}/hub-console.css "$out/hub-console/hub-console.css"
-    '';
-    hubConsoleEnvBzl =
-      if hubConsoleDist != null
-      then ''
-        HUB_CONSOLE_BUILD_SCRIPT_DATA = [
-            "@aos_runtime_tools//:hub-console/hub-console.js",
-            "@aos_runtime_tools//:hub-console/hub-console_bg.wasm",
-            "@aos_runtime_tools//:hub-console/hub-console_bg.wasm.gz",
-            "@aos_runtime_tools//:hub-console/hub-console.css",
-        ]
-        HUB_CONSOLE_BUILD_SCRIPT_ENV = {
-            "AOS_HUB_CONSOLE_JS": "$(execpath @aos_runtime_tools//:hub-console/hub-console.js)",
-            "AOS_HUB_CONSOLE_WASM": "$(execpath @aos_runtime_tools//:hub-console/hub-console_bg.wasm)",
-            "AOS_HUB_CONSOLE_WASM_GZ": "$(execpath @aos_runtime_tools//:hub-console/hub-console_bg.wasm.gz)",
-            "AOS_HUB_CONSOLE_CSS": "$(execpath @aos_runtime_tools//:hub-console/hub-console.css)",
-        }
-      ''
-      else ''
-        HUB_CONSOLE_BUILD_SCRIPT_DATA = []
-        HUB_CONSOLE_BUILD_SCRIPT_ENV = {}
-      '';
     hubUploadAssets = lib.optionals (hubUploadDist != null) [
       "hub-upload/hub-upload.js"
       "hub-upload/hub-upload_bg.wasm"
@@ -304,25 +270,16 @@
         HUB_UPLOAD_BUILD_SCRIPT_ENV = {}
       '';
     exportedHubUploadFiles = builtins.concatStringsSep "\n" (map (name: "        ${builtins.toJSON name},") hubUploadAssets);
-    exportedHubConsoleFiles = lib.optionalString (hubConsoleDist != null) (
-      builtins.concatStringsSep "\n" (map (name: "        ${builtins.toJSON name},") hubConsoleAssets)
-    );
-    hubConsoleFilegroupSrcs =
-      if hubConsoleDist != null
-      then builtins.concatStringsSep "\n" (map (name: "        ${builtins.toJSON name},") hubConsoleAssets)
-      else "";
   in
     buildHostPkgs.runCommand "aos-bazel-runtime-tools" {} ''
       mkdir -p "$out/bin"
       ln -s ${buildHostPkgs.protobuf}/bin/protoc "$out/bin/protoc"
       ${writeEnvFiles}
-      ${stageHubConsole}
       ${stageHubUpload}
       cat > "$out/tools.bzl" <<'BZL'
       NIX_STORE = "${buildHostPkgs.nix}/bin/nix-store"
       SSL_CERT_FILE = "${buildHostPkgs.ca-certificates}/etc/ssl/certs/ca-certificates.crt"
       TEST_TOOLS_PATH = "${buildHostPkgs.nix}/bin:${buildHostPkgs.git-minimal}/bin:${buildHostPkgs.openssh}/bin:${buildHostPkgs.zstd}/bin:${buildHostPkgs.bash}/bin:${buildHostPkgs.coreutils}/bin:${buildHostPkgs.findutils}/bin:${buildHostPkgs.grep}/bin:${buildHostPkgs.sed}/bin:${buildHostPkgs.procps-ng}/bin"
-      ${hubConsoleEnvBzl}
       ${hubUploadEnvBzl}
       BZL
       cat > "$out/BUILD.bazel" <<'BUILD'
@@ -331,19 +288,11 @@
               "bin/protoc",
               "tools.bzl",
       ${exportedEnvFiles}
-      ${exportedHubConsoleFiles}
       ${exportedHubUploadFiles}
           ],
           visibility = ["//visibility:public"],
       )
 
-      filegroup(
-          name = "hub_console_assets",
-          srcs = [
-      ${hubConsoleFilegroupSrcs}
-          ],
-          visibility = ["//visibility:public"],
-      )
       BUILD
       touch "$out/REPO.bazel"
     '';
@@ -361,7 +310,6 @@
       "core/aos-crypto"
       "core/aos-sshsig"
       "hub/aos-hub-api"
-      "hub/aos-hub-console"
       "hub/aos-hub-db"
       "hub/aos-hub-model"
       "hub/aos-hub-service"

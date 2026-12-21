@@ -550,6 +550,7 @@ fn html_response(status: StatusCode, cx: &Cx, page: &Page, flash: Option<&str>) 
         state: &StateLine::timed(cx.started),
         session: &session,
         flash,
+        csrf: Some(&cx.csrf),
     };
     let mut response = (status, document.render()).into_response();
 

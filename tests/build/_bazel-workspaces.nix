@@ -213,7 +213,6 @@ in {
       "crates/core/aos-proc"
       "crates/hub/aos-hub-api"
       "crates/hub/aos-hub-client"
-      "crates/hub/aos-hub-console"
       "crates/hub/aos-hub-db"
       "crates/hub/aos-hub-model"
       "crates/hub/aos-hub-native"
@@ -236,7 +235,6 @@ in {
       "crates/transfer/aos-transfer"
     ];
     analysisTargets = [
-      "//crates/hub/aos-hub-console:aos_hub_console"
       "//crates/hub/aos-hub-native:package"
       "//crates/hub/aos-hub-upload:aos_hub_upload"
       "//crates/hub/aos-hub-worker:aos_hub_worker"

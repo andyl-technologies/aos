@@ -19,7 +19,6 @@
     "aos-ebpf-net-policy"
     "aos-hub"
     "aos-hub-cloudflare"
-    "aos-hub-console-dist"
     "aos-hub-dialect-tests"
     "aos-hub-e2e"
     "aos-hub-upload-dist"

@@ -70,7 +70,6 @@ members = [
 
     "hub/aos-hub-api",
     "hub/aos-hub-client",
-    "hub/aos-hub-console",
     "hub/aos-hub-db",
     "hub/aos-hub-model",
     "hub/aos-hub-native",

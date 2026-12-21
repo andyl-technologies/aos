@@ -33,6 +33,9 @@ pub(crate) struct Document<'a> {
     pub(crate) session: &'a SessionIndicator,
     /// Outcome of the change that led here.
     pub(crate) flash: Option<&'a str>,
+    /// Form token of the session, for scripts that exchange it for a bearer at
+    /// `/-/auth/session-token`.
+    pub(crate) csrf: Option<&'a str>,
 }
 
 impl Document<'_> {
@@ -51,6 +54,7 @@ impl Document<'_> {
                 head {
                     meta charset="utf-8";
                     meta name="viewport" content="width=device-width, initial-scale=1";
+                    @if let Some(csrf) = self.csrf { meta name="aos-session-csrf" content=(csrf); }
                     title { (self.title) " — " (brand) }
                     script src=(format!("/_assets/theme.js?v={version}")) {}
                     link rel="stylesheet" href=(format!("/_assets/style.css?v={version}"));

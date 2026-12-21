@@ -11,10 +11,6 @@ use aos_hub_native::auth::extract::mint_csrf_token;
 use aos_hub_native::auth::session::COOKIE_NAME;
 use aos_hub_native::db::Database;
 use aos_hub_native::server::{AppState, router};
-use aos_hub_service::web::assets::console_bootstrap_name;
-use aos_hub_service::web::assets::console_css_name;
-use aos_hub_service::web::assets::console_js_name;
-use aos_hub_service::web::assets::console_wasm_name;
 use aos_hub_service::web::console::ConsoleRouteMatched;
 use aos_hub_service::web::console::route_manifest;
 use axum::body::Body;
@@ -337,56 +333,6 @@ async fn guided_changes_refuse_requests_without_the_form_token() {
     let path = "/-/org/acme/actions/token-create";
     let response = send(&app, "POST", path, Some(&cookie), Some(forged)).await;
     assert_eq!(response.status, StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn browser_console_assets_have_explicit_types_and_cache_identity() {
-    let db = Arc::new(Database::open_in_memory().await.unwrap());
-    let app = router(app_state(db).await).await;
-    for (name, media_type) in [
-        (console_js_name(), "text/javascript"),
-        (console_bootstrap_name(), "text/javascript"),
-        (console_wasm_name(), "application/wasm"),
-        (console_css_name(), "text/css"),
-    ] {
-        let path = format!("/_assets/{name}");
-        let response = send(&app, "GET", &path, None, None).await;
-        assert_eq!(response.status, StatusCode::OK, "{path}");
-        assert!(
-            response
-                .content_type
-                .as_deref()
-                .is_some_and(|value| value.starts_with(media_type)),
-            "{path}"
-        );
-        assert!(
-            response
-                .cache_control
-                .as_deref()
-                .is_some_and(|value| value.contains("immutable")),
-            "{path}"
-        );
-        if name.starts_with("hub-console-bootstrap-") {
-            let source = String::from_utf8(response.body).unwrap();
-            assert!(source.contains(&console_js_name()));
-            assert!(source.contains(&console_wasm_name()));
-            assert!(source.contains("import init, { mount }"));
-            assert!(source.contains("init({ module_or_path:"));
-            assert!(source.contains("mount();"));
-        }
-    }
-    for legacy in [
-        "/_assets/hub-console.js",
-        "/_assets/hub-console-bootstrap.js",
-        "/_assets/hub-console_bg.wasm",
-        "/_assets/hub-console.css",
-    ] {
-        assert_eq!(
-            send(&app, "GET", legacy, None, None).await.status,
-            StatusCode::NOT_FOUND,
-            "legacy asset path remained mounted: {legacy}"
-        );
-    }
 }
 
 #[tokio::test]

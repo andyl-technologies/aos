@@ -81,7 +81,6 @@
   # Every generator and generated browser input is consumed on Linux even
   # when the final WebAssembly distribution is evaluated for Darwin.
   buildBinaryen = buildPackages.callPackage ./workerd/_binaryen.nix {};
-  buildConsoleDist = buildPackages.aos-hub-console-dist;
   buildUploadDist = buildPackages.aos-hub-upload-dist;
   buildEsbuild = buildPackages.esbuild;
   buildWasmBindgen = buildPackages.wasm-bindgen-cli;
@@ -121,7 +120,6 @@
         buildPackages.aosBazelRepositories
         // {
           aos_runtime_tools = buildPackages.mkAosBazelRuntimeTools {
-            hubConsoleDist = buildConsoleDist;
             hubUploadDist = buildUploadDist;
             extraEnvFiles = {
               "hub_worker.env" = "AOS_HUB_WORKER_SOURCE_DIGEST=${builtins.hashString "sha256" (toString workerSource)}";
@@ -179,7 +177,7 @@
           input = "The Worker shim, WebAssembly module, and static-asset tree.";
           operation = "Inspect the deployment surface and validate its binary module.";
           expected = "The shim references the module, the module is WebAssembly, and required static assets exist.";
-          script = "import pathlib\nroot = pathlib.Path(\"@out@\")\nshim = (root / \"shim.mjs\").read_text()\nwasm = (root / \"index.wasm\").read_bytes()\nassets = root / \"assets/_assets\"\nassert \"index.wasm\" in shim and wasm.startswith(b\"\\\\0asm\")\nassert all((assets / name).stat().st_size > 0 for name in [\"style.css\", \"app.js\", \"theme.js\"])\nprint(\"aos-hub-worker-dist data passed\")\n";
+          script = "import pathlib\nroot = pathlib.Path(\"@out@\")\nshim = (root / \"shim.mjs\").read_text()\nwasm = (root / \"index.wasm\").read_bytes()\nassets = root / \"assets/_assets\"\nassert \"index.wasm\" in shim and wasm.startswith(b\"\\\\0asm\")\nassert all((assets / name).stat().st_size > 0 for name in [\"style.css\", \"app.js\", \"theme.js\", \"hub.css\", \"hub.js\", \"passkey.js\", \"upload.js\"])\nprint(\"aos-hub-worker-dist data passed\")\n";
           stdout = "aos-hub-worker-dist data passed\n";
         };
         badInput = {
@@ -392,7 +390,7 @@
             # browse pages + stylesheet reference (e.g. /_assets/style.css), and
             # rename the fonts to the lowercase-hyphenated URL names. The `_headers`
             # file gives stable browse assets a bounded lifetime and the generated,
-            # content-addressed console bundle an immutable lifetime.
+            # content-addressed upload engine an immutable lifetime.
             mkdir -p "$out/assets/_assets"
             cp ${staticAssetsDir}/style.css "$out/assets/_assets/style.css"
             cp ${staticAssetsDir}/app.js    "$out/assets/_assets/app.js"
@@ -412,41 +410,24 @@
               ${staticAssetsDir}/theme.js \
               ${staticAssetsDir}/hub.css \
               ${staticAssetsDir}/hub.js \
-              ${buildConsoleDist}/hub-console.js \
-              ${buildConsoleDist}/hub-console_bg.wasm \
-              ${buildConsoleDist}/hub-console.css \
-              > "$TMPDIR/hub-console-version-input"
-            # The generated bootstrap is immutable under the same content key.
-            # Include its API contract revision so template-only changes cannot
-            # leave browsers pinned to an older initializer.
-            printf 'bootstrap-api=object-v1\n' \
-              >> "$TMPDIR/hub-console-version-input"
-            cat ${staticAssetsDir}/upload.js \
+              ${staticAssetsDir}/passkey.js \
+              ${staticAssetsDir}/upload.js \
               ${staticAssetsDir}/upload-cache.js \
               ${staticAssetsDir}/upload-registry.js \
               ${staticAssetsDir}/upload.css \
               ${buildUploadDist}/hub-upload.js \
               ${buildUploadDist}/hub-upload_bg.wasm \
-              >> "$TMPDIR/hub-console-version-input"
-            sha256sum "$TMPDIR/hub-console-version-input" \
-              > "$TMPDIR/hub-console-version-hash"
-            cut -c1-8 "$TMPDIR/hub-console-version-hash" \
-              > "$TMPDIR/hub-console-version"
-            read -r console_version < "$TMPDIR/hub-console-version"
-            cp ${buildConsoleDist}/hub-console.js \
-              "$out/assets/_assets/hub-console-$console_version.js"
-            cp ${buildConsoleDist}/hub-console_bg.wasm \
-              "$out/assets/_assets/hub-console-''${console_version}_bg.wasm"
-            cp ${buildConsoleDist}/hub-console.css \
-              "$out/assets/_assets/hub-console-$console_version.css"
-            printf "import init, { mount } from './hub-console-%s.js';\n\nawait init({ module_or_path: new URL('./hub-console-%s_bg.wasm', import.meta.url) });\nmount();\n" \
-              "$console_version" "$console_version" \
-              > "$out/assets/_assets/hub-console-bootstrap-$console_version.js"
+              > "$TMPDIR/asset-version-input"
+            sha256sum "$TMPDIR/asset-version-input" \
+              > "$TMPDIR/asset-version-hash"
+            cut -c1-8 "$TMPDIR/asset-version-hash" \
+              > "$TMPDIR/asset-version"
+            read -r asset_version < "$TMPDIR/asset-version"
             cp ${buildUploadDist}/hub-upload.js \
-              "$out/assets/_assets/hub-upload-$console_version.js"
+              "$out/assets/_assets/hub-upload-$asset_version.js"
             cp ${buildUploadDist}/hub-upload_bg.wasm \
-              "$out/assets/_assets/hub-upload-''${console_version}_bg.wasm"
-            printf '/_assets/*\n  Cache-Control: public, max-age=3600, must-revalidate\n\n/_assets/hub-console*\n  Cache-Control: public, max-age=31536000, immutable\n\n/_assets/hub-upload*\n  Cache-Control: public, max-age=31536000, immutable\n' \
+              "$out/assets/_assets/hub-upload-''${asset_version}_bg.wasm"
+            printf '/_assets/*\n  Cache-Control: public, max-age=3600, must-revalidate\n\n/_assets/hub-upload*\n  Cache-Control: public, max-age=31536000, immutable\n' \
               > "$out/assets/_headers"
           '';
         }

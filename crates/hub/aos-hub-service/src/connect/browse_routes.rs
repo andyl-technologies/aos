@@ -582,7 +582,7 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
             get(assets::upload_registry_js),
         )
         .route("/_assets/upload.css", get(assets::upload_css))
-        .route("/_assets/{asset}", get(assets::console_asset))
+        .route("/_assets/{asset}", get(assets::versioned_asset))
         .route("/_assets/geist-sans-variable.woff2", get(assets::font_sans))
         .route("/_assets/geist-mono-variable.woff2", get(assets::font_mono))
         .route("/_assets/OFL.txt", get(assets::font_license));

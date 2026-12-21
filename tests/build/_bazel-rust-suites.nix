@@ -252,7 +252,6 @@ in rec {
     pname = "aos-bazel-hub-and-web-tests";
     workspace = hubAndWebWorkspace;
     targets = [
-      "//crates/hub/aos-hub-console:aos_hub_console_test"
       "//crates/hub/aos-hub-upload:aos_hub_upload_test"
       "//crates/hub/aos-hub-db:aos_hub_db_test"
       "//crates/hub/aos-hub-model:aos_hub_model_test"
@@ -290,7 +289,6 @@ in rec {
     workspace = hubAndWebWorkspace;
     bazelFlags = ["--platforms=//tools/bazel/toolchains:wasm32"];
     targets = [
-      "//crates/hub/aos-hub-console:aos_hub_console_wasm"
       "//crates/hub/aos-hub-upload:aos_hub_upload_wasm"
       "//crates/hub/aos-hub-worker:aos_hub_worker_wasm"
       "//crates/registry/aos-registry-web:aos_registry_web_wasm"

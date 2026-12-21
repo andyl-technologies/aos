@@ -29,6 +29,7 @@ fn respond(status: StatusCode, title: &str, session: &SessionIndicator, body: Ht
         state: &StateLine::default(),
         session,
         flash: None,
+        csrf: None,
     }
     .render();
 

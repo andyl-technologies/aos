@@ -57,30 +57,6 @@ pub static HUB_JS: &str = include_str!("static_assets/hub.js");
 #[cfg(feature = "embedded-assets")]
 pub static PASSKEY_JS: &str = include_str!("static_assets/passkey.js");
 
-/// The generated browser-console ES module.
-#[cfg(feature = "embedded-assets")]
-pub static CONSOLE_JS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hub-console.js"));
-/// Empty placeholder when static assets are served by the edge `[assets]` binding.
-#[cfg(not(feature = "embedded-assets"))]
-pub static CONSOLE_JS: &[u8] = &[];
-
-/// The generated browser-console WebAssembly module, stored pre-gzipped to keep
-/// the native server binary compact. Clients advertising `Accept-Encoding: gzip`
-/// receive these bytes directly; non-gzip clients receive a decompressed copy.
-#[cfg(feature = "embedded-assets")]
-pub static CONSOLE_WASM_GZ: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/hub-console_bg.wasm.gz"));
-/// Empty placeholder when static assets are served by the edge `[assets]` binding.
-#[cfg(not(feature = "embedded-assets"))]
-pub static CONSOLE_WASM_GZ: &[u8] = &[];
-
-/// The browser-console stylesheet.
-#[cfg(feature = "embedded-assets")]
-pub static CONSOLE_CSS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hub-console.css"));
-/// Empty placeholder when static assets are served by the edge `[assets]` binding.
-#[cfg(not(feature = "embedded-assets"))]
-pub static CONSOLE_CSS: &[u8] = &[];
-
 /// The script that drives upload panels (`/_assets/upload.js`).
 #[cfg(feature = "embedded-assets")]
 pub static UPLOAD_JS: &str = include_str!("static_assets/upload.js");
@@ -125,37 +101,13 @@ static UPLOAD_ENGINE_WASM_GZ: &[u8] =
 pub const UPLOAD_ENGINE_PRESENT: bool =
     matches!(env!("AOS_HUB_UPLOAD_ENGINE").as_bytes(), b"present");
 
-/// Compile-time 8-character content identity used in every console asset filename.
+/// Compile-time 8-character content identity shared by every content-addressed asset filename.
 static ASSET_VERSION: &str = env!("AOS_HUB_ASSET_VERSION");
 
-/// Returns the short content identity used in every console asset filename.
+/// Returns the short content identity shared by every content-addressed asset filename.
 #[must_use]
 pub fn asset_version() -> &'static str {
     ASSET_VERSION
-}
-
-/// Returns the content-addressed console JavaScript filename.
-#[must_use]
-pub fn console_js_name() -> String {
-    format!("hub-console-{}.js", asset_version())
-}
-
-/// Returns the content-addressed console WebAssembly filename.
-#[must_use]
-pub fn console_wasm_name() -> String {
-    format!("hub-console-{}_bg.wasm", asset_version())
-}
-
-/// Returns the content-addressed console stylesheet filename.
-#[must_use]
-pub fn console_css_name() -> String {
-    format!("hub-console-{}.css", asset_version())
-}
-
-/// Returns the content-addressed console bootstrap filename.
-#[must_use]
-pub fn console_bootstrap_name() -> String {
-    format!("hub-console-bootstrap-{}.js", asset_version())
 }
 
 /// Returns the content-addressed filename of the upload engine's interface.
@@ -332,11 +284,11 @@ pub async fn theme_js() -> Response {
         .into_response()
 }
 
-/// Serves one exact content-addressed browser-console asset.
+/// Serves one exact content-addressed asset.
 ///
 /// Unknown and stable legacy filenames return `404`; this keeps the immutable
 /// cache contract honest across both native and Worker deployments.
-pub async fn console_asset(headers: HeaderMap, Path(asset): Path<String>) -> Response {
+pub async fn versioned_asset(headers: HeaderMap, Path(asset): Path<String>) -> Response {
     #[cfg(not(feature = "embedded-assets"))]
     {
         let _ = (headers, asset);
@@ -345,30 +297,6 @@ pub async fn console_asset(headers: HeaderMap, Path(asset): Path<String>) -> Res
 
     #[cfg(feature = "embedded-assets")]
     {
-        if asset == console_js_name() {
-            return immutable_asset("text/javascript; charset=utf-8", CONSOLE_JS);
-        }
-        if asset == console_wasm_name() {
-            return console_wasm_response(&headers);
-        }
-        if asset == console_css_name() {
-            return immutable_asset("text/css; charset=utf-8", CONSOLE_CSS);
-        }
-        if asset == console_bootstrap_name() {
-            let source = format!(
-                "import init, {{ mount }} from './{}';\n\nawait init({{ module_or_path: new URL('./{}', import.meta.url) }});\nmount();\n",
-                console_js_name(),
-                console_wasm_name(),
-            );
-            return (
-                [
-                    (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-                    (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-                ],
-                source,
-            )
-                .into_response();
-        }
         if UPLOAD_ENGINE_PRESENT && asset == upload_engine_js_name() {
             return immutable_asset("text/javascript; charset=utf-8", UPLOAD_ENGINE_JS);
         }
@@ -449,46 +377,6 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
 }
 
 #[cfg(feature = "embedded-assets")]
-fn decompress_console_wasm() -> Result<Vec<u8>, std::io::Error> {
-    use std::io::Read as _;
-    let mut decoder = flate2::read::GzDecoder::new(CONSOLE_WASM_GZ);
-    let mut bytes = Vec::new();
-    decoder.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
-#[cfg(feature = "embedded-assets")]
-fn console_wasm_response(headers: &HeaderMap) -> Response {
-    if accepts_gzip(headers) {
-        return (
-            [
-                (header::CONTENT_TYPE, "application/wasm"),
-                (header::CONTENT_ENCODING, "gzip"),
-                (header::VARY, "Accept-Encoding"),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            ],
-            CONSOLE_WASM_GZ,
-        )
-            .into_response();
-    }
-    match decompress_console_wasm() {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, "application/wasm"),
-                (header::VARY, "Accept-Encoding"),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(err) => {
-            tracing::error!(error = %err, "failed to decompress embedded console WASM");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
-        }
-    }
-}
-
-#[cfg(feature = "embedded-assets")]
 fn immutable_asset(content_type: &'static str, bytes: &'static [u8]) -> Response {
     (
         [
@@ -554,7 +442,6 @@ mod tests {
 
     #[test]
     fn compile_time_asset_version_matches_sha256_contract() {
-        let wasm = decompress_console_wasm().unwrap();
         let mut hasher = Sha256::new();
         hasher.update(STYLESHEET.as_bytes());
         hasher.update(APP_JS.as_bytes());
@@ -562,10 +449,6 @@ mod tests {
         hasher.update(HUB_CSS.as_bytes());
         hasher.update(HUB_JS.as_bytes());
         hasher.update(PASSKEY_JS.as_bytes());
-        hasher.update(CONSOLE_JS);
-        hasher.update(&wasm);
-        hasher.update(CONSOLE_CSS);
-        hasher.update(b"bootstrap-api=object-v1\n");
         hasher.update(UPLOAD_JS.as_bytes());
         hasher.update(UPLOAD_CACHE_JS.as_bytes());
         hasher.update(UPLOAD_REGISTRY_JS.as_bytes());
@@ -584,11 +467,11 @@ mod tests {
             StatusCode::NOT_FOUND
         };
         for name in [upload_engine_js_name(), upload_engine_wasm_name()] {
-            let response = console_asset(HeaderMap::new(), Path(name)).await;
+            let response = versioned_asset(HeaderMap::new(), Path(name)).await;
             assert_eq!(response.status(), expected);
         }
 
-        let stale = console_asset(HeaderMap::new(), Path("hub-upload-0.js".into())).await;
+        let stale = versioned_asset(HeaderMap::new(), Path("hub-upload-0.js".into())).await;
         assert_eq!(stale.status(), StatusCode::NOT_FOUND);
     }
 
@@ -605,28 +488,5 @@ mod tests {
 
         headers.insert(header::ACCEPT_ENCODING, "gzip;q=0.5".parse().unwrap());
         assert!(accepts_gzip(&headers));
-    }
-
-    #[tokio::test]
-    async fn console_wasm_serves_precompressed_gzip_or_transparently_decompresses() {
-        let mut gzip_headers = HeaderMap::new();
-        gzip_headers.insert(header::ACCEPT_ENCODING, "gzip, br".parse().unwrap());
-        let gz_resp = console_asset(gzip_headers, Path(console_wasm_name())).await;
-        assert_eq!(gz_resp.status(), StatusCode::OK);
-        assert_eq!(gz_resp.headers().get(header::CONTENT_ENCODING).unwrap(), "gzip");
-        assert_eq!(gz_resp.headers().get(header::VARY).unwrap(), "Accept-Encoding");
-        let gz_body = axum::body::to_bytes(gz_resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(gz_body.as_ref(), CONSOLE_WASM_GZ);
-
-        let plain_resp = console_asset(HeaderMap::new(), Path(console_wasm_name())).await;
-        assert_eq!(plain_resp.status(), StatusCode::OK);
-        assert!(plain_resp.headers().get(header::CONTENT_ENCODING).is_none());
-        assert_eq!(plain_resp.headers().get(header::VARY).unwrap(), "Accept-Encoding");
-        let plain_body = axum::body::to_bytes(plain_resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(plain_body.as_ref(), decompress_console_wasm().unwrap().as_slice());
     }
 }

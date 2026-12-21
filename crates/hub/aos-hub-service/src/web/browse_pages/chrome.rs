@@ -37,6 +37,7 @@ pub(crate) fn document(
         state,
         session,
         flash: None,
+        csrf: None,
     }
     .render()
 }

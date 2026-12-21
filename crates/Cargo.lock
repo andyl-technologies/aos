@@ -781,32 +781,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aos-hub-console"
-version = "0.1.0"
-dependencies = [
- "aos-core",
- "aos-crypto",
- "aos-hub-api",
- "aos-hub-ui",
- "aos-registry-format",
- "async-lock",
- "base64 0.22.1",
- "futures",
- "hex",
- "js-sys",
- "leptos",
- "md-5 0.11.0",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.18",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
 name = "aos-hub-db"
 version = "0.1.0"
 dependencies = [

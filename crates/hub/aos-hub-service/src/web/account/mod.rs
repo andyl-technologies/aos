@@ -57,6 +57,7 @@ pub(crate) fn document(
         state: &StateLine::timed(started),
         session,
         flash: None,
+        csrf: None,
     }
     .render()
 }

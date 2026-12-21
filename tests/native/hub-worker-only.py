@@ -103,7 +103,7 @@ class WorkerHub(SETTINGS.NativeHub):
         self.seal = secrets.token_hex(32)
         self.configuration = self.root / "worker-options.json"
         self.runner = HERE.parent / "fleet" / "_hub-worker-runner.cjs"
-        self.console = Path(args.console_dist).resolve(strict=True)
+        self.upload = Path(args.upload_dist).resolve(strict=True)
         self.dist = Path(args.worker_dist).resolve(strict=True)
         miniflare = Path(args.wrangler_root) / "lib/node_modules/wrangler/node_modules/miniflare"
         selected_inputs = {
@@ -115,8 +115,8 @@ class WorkerHub(SETTINGS.NativeHub):
             "workerShim": self.dist / "shim.mjs",
             "workerWasm": self.dist / "index.wasm",
             "miniflareManifest": miniflare / "package.json",
-            **{name: self.console / name for name in [
-                "hub-console.js", "hub-console_bg.wasm", "hub-console.css",
+            **{name: self.upload / name for name in [
+                "hub-upload.js", "hub-upload_bg.wasm",
             ]},
         }
         self.inputs = {}
@@ -228,23 +228,12 @@ class WorkerHub(SETTINGS.NativeHub):
     def check_assets(self):
         status, shell, _ = self.request("/-/instance")
         self.check(status == 200, "authenticated Worker shell is available")
-        bootstrap = re.search(rb'src="(/_assets/hub-console-bootstrap-[a-f0-9]{8}\.js)"', shell)
-        css = re.search(rb'href="(/_assets/hub-console-[a-f0-9]{8}\.css)"', shell)
-        self.check(bootstrap is not None and css is not None, "Worker shell names versioned production assets")
-        status, source, _ = self.request(bootstrap[1].decode())
-        self.check(status == 200 and b"mount();" in source, "Worker console bootstrap is served")
-        for pattern, local in [
-            (rb"hub-console-[a-f0-9]{8}_bg\.wasm", "hub-console_bg.wasm"),
-            (rb"hub-console-[a-f0-9]{8}\.js", "hub-console.js"),
-        ]:
-            selected = re.search(pattern, source)
-            self.check(selected is not None, f"bootstrap selects {local}")
-            status, content, _ = self.request("/_assets/" + selected[0].decode())
-            self.check(status == 200 and content == (self.console / local).read_bytes(),
+        version = re.search(rb'src="/_assets/hub\.js\?v=([a-f0-9]{8})"', shell)
+        self.check(version is not None, "Worker page names versioned production assets")
+        for suffix, local in [(".js", "hub-upload.js"), ("_bg.wasm", "hub-upload_bg.wasm")]:
+            status, content, _ = self.request(f"/_assets/hub-upload-{version[1].decode()}{suffix}")
+            self.check(status == 200 and content == (self.upload / local).read_bytes(),
                        f"Worker serves exact selected production {local}")
-        status, content, _ = self.request(css[1].decode())
-        self.check(status == 200 and content == (self.console / "hub-console.css").read_bytes(),
-                   "Worker serves exact selected production CSS")
 
 
 def exercise(hub):
@@ -288,7 +277,7 @@ def exercise(hub):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ["hub-binary", "worker-dist", "console-dist", "node-binary", "wrangler-root", "openssl-binary"]:
+    for name in ["hub-binary", "worker-dist", "upload-dist", "node-binary", "wrangler-root", "openssl-binary"]:
         parser.add_argument("--" + name, required=True)
     args = parser.parse_args()
     hub = WorkerHub(args)
