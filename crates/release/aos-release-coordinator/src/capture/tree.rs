@@ -3,16 +3,19 @@
 use std::fs::{self, File};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use aos_release_format::artifact::BundlePath;
-use aos_release_format::digest::Sha256Digest;
 use aos_release_format::verify::CapturedFile;
 use rustix::fs::{Mode, OFlags, open, openat};
 
+use super::pool::{
+    HASH_BUFFER_BYTES, PushOutcome, TaskSender, copy_buffered, default_worker_count,
+    run_bounded_pool,
+};
 use super::{
-    CaptureState, FileSnapshot, Identity, MAX_DEPTH, MAX_ENTRIES, assert_directory_entries,
+    FileSnapshot, Identity, MAX_DEPTH, MAX_ENTRIES, WalkState, assert_directory_entries,
     directory_entries, is_read_only,
 };
 
@@ -21,8 +24,10 @@ use super::{
 ///
 /// Writable control files remain single-link copies so strict control-file
 /// readers continue to observe `nlink == 1`. Read-only immutable artifacts are
-/// hashed, checked for stability, and staged with [`link_or_copy`] to avoid
-/// duplicating multi-gigabyte release payloads across work directories.
+/// hashed, checked for stability, and staged with [`link_or_copy`] across a
+/// bounded worker pool to avoid duplicating multi-gigabyte release payloads
+/// across work directories. Returned identities are sorted by canonical
+/// relative path.
 ///
 /// # Errors
 ///
@@ -105,7 +110,8 @@ pub fn link_or_copy(source: &Path, destination: &Path) -> Result<()> {
         .create_new(true)
         .open(destination)
         .with_context(|| format!("creating immutable artifact {}", destination.display()))?;
-    std::io::copy(&mut reader, &mut writer)
+    let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
+    copy_buffered(&mut reader, &mut writer, &mut buffer)
         .with_context(|| format!("copying {} to {}", source.display(), destination.display()))?;
     writer.sync_all()?;
     let readonly_mode = (mode & 0o7777) & !0o222;
@@ -144,11 +150,13 @@ pub fn link_or_copy_payload_file(
         bail!("release payload contains a writable linked file: {relative}");
     }
 
-    let (copied, core_digest) = aos_core::Sha256Digest::from_reader_counted(&mut file)?;
+    let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
+    let mut hasher = aos_core::io::Sha256Writer::sink();
+    let copied = copy_buffered(&mut file, &mut hasher, &mut buffer)?;
     if copied != snapshot.size || FileSnapshot::of(&file)? != snapshot {
         bail!("release payload file changed during capture: {relative}");
     }
-    let sha256 = Sha256Digest::parse(&core_digest.to_string())?;
+    let sha256 = hasher.finalize_digest();
 
     link_or_copy(source, destination)?;
 
@@ -189,7 +197,8 @@ pub fn copy_payload_file(
         Mode::empty(),
     )
     .with_context(|| format!("opening release payload file {}", source.display()))?;
-    let metadata = File::from(handle.try_clone()?).metadata()?;
+    let file = File::from(handle);
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         bail!(
             "release payload source is not a regular file: {}",
@@ -197,12 +206,21 @@ pub fn copy_payload_file(
         );
     }
 
-    let mut state = CaptureState::default();
-    copy_payload_regular(handle, relative, destination, &mut state, true)?;
-    state
-        .files
-        .pop()
-        .ok_or_else(|| anyhow!("release payload file capture produced no identity"))
+    let snapshot = FileSnapshot::of(&file)?;
+    if snapshot.links != 1 && !is_read_only(snapshot.mode) {
+        bail!("release payload contains a linked or aliased file: {relative}");
+    }
+    let bundle_path = BundlePath::parse(relative)?;
+    let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
+    copy_payload_regular_file(
+        file,
+        snapshot,
+        bundle_path,
+        relative,
+        destination,
+        true,
+        &mut buffer,
+    )
 }
 
 /// Copies a publication surface without following links or accepting aliases.
@@ -298,12 +316,65 @@ struct TreeCopyConfig<'a> {
     stage_mode: TreeStageMode,
 }
 
+enum TreeFileTask {
+    StageImmutable {
+        source: File,
+        source_path: PathBuf,
+        bundle_path: BundlePath,
+        relative: String,
+        target: PathBuf,
+        snapshot: FileSnapshot,
+    },
+    CopyRegular {
+        source: File,
+        bundle_path: BundlePath,
+        relative: String,
+        target: PathBuf,
+        snapshot: FileSnapshot,
+        durable: bool,
+    },
+}
+
 fn copy_tree(
     source: &Path,
     destination: &Path,
     reserve_release_controls: bool,
     durable: bool,
     stage_mode: TreeStageMode,
+) -> Result<Vec<CapturedFile>> {
+    copy_tree_with_workers(
+        source,
+        destination,
+        reserve_release_controls,
+        durable,
+        stage_mode,
+        default_worker_count(),
+    )
+}
+
+#[cfg(test)]
+pub(super) fn stage_payload_tree_with_workers(
+    source: &Path,
+    destination: &Path,
+    workers: usize,
+) -> Result<Vec<CapturedFile>> {
+    copy_tree_with_workers(
+        source,
+        destination,
+        true,
+        true,
+        TreeStageMode::LinkReadOnlyImmutable,
+        workers,
+    )
+}
+
+fn copy_tree_with_workers(
+    source: &Path,
+    destination: &Path,
+    reserve_release_controls: bool,
+    durable: bool,
+    stage_mode: TreeStageMode,
+    workers: usize,
 ) -> Result<Vec<CapturedFile>> {
     let root = open(
         source,
@@ -326,8 +397,16 @@ fn copy_tree(
         durable,
         stage_mode,
     };
-    let mut state = CaptureState::default();
-    copy_payload_directory(&config, &root, "", 0, &mut state)?;
+    let mut walk = WalkState::default();
+    let mut files = run_bounded_pool(
+        workers,
+        |sender| {
+            let _ = copy_payload_directory(&config, &root, "", 0, &mut walk, sender)?;
+            Ok(())
+        },
+        process_tree_file,
+    )?;
+
     let reopened = open(
         source,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -336,7 +415,8 @@ fn copy_tree(
     if Identity::of(&File::from(reopened))? != root_identity {
         bail!("release payload root changed during capture");
     }
-    Ok(state.files)
+    files.sort_by(|left, right| left.path.as_str().cmp(right.path.as_str()));
+    Ok(files)
 }
 
 fn copy_payload_directory(
@@ -344,18 +424,19 @@ fn copy_payload_directory(
     directory: &OwnedFd,
     relative: &str,
     depth: usize,
-    state: &mut CaptureState,
-) -> Result<()> {
+    walk: &mut WalkState,
+    sender: &TaskSender<'_, TreeFileTask, CapturedFile>,
+) -> Result<bool> {
     if depth > MAX_DEPTH {
         bail!("release payload exceeds maximum depth of {MAX_DEPTH}");
     }
     let names = directory_entries(directory)?;
     for name in &names {
-        state.entries = state
+        walk.entries = walk
             .entries
             .checked_add(1)
             .ok_or_else(|| anyhow!("release payload entry count overflow"))?;
-        if state.entries > MAX_ENTRIES {
+        if walk.entries > MAX_ENTRIES {
             bail!("release payload exceeds maximum entry count of {MAX_ENTRIES}");
         }
         let child = openat(
@@ -383,25 +464,13 @@ fn copy_payload_directory(
         let target = config.destination.join(&child_path);
         if metadata.is_dir() {
             fs::create_dir(&target)?;
-            copy_payload_directory(config, &child, &child_path, depth + 1, state)?;
+            if !copy_payload_directory(config, &child, &child_path, depth + 1, walk, sender)? {
+                return Ok(false);
+            }
         } else if metadata.is_file() {
-            let should_link = match config.stage_mode {
-                TreeStageMode::CopyAll => false,
-                TreeStageMode::LinkReadOnlyImmutable => is_read_only(metadata.mode()),
-                TreeStageMode::LinkSurfaceImmutable => {
-                    is_read_only(metadata.mode()) && is_immutable_surface_path(&child_path)
-                }
-            };
-            if should_link {
-                stage_immutable_regular(
-                    child,
-                    &config.source_root.join(&child_path),
-                    &child_path,
-                    &target,
-                    state,
-                )?;
-            } else {
-                copy_payload_regular(child, &child_path, &target, state, config.durable)?;
+            let task = prepare_tree_file(config, child, &child_path, target, walk)?;
+            if sender.push(task)? == PushOutcome::Aborted {
+                return Ok(false);
             }
         } else {
             bail!("release payload contains a symlink or special file: {child_path}");
@@ -416,65 +485,123 @@ fn copy_payload_directory(
             bail!("release payload member changed during capture: {child_path}");
         }
     }
-    assert_directory_entries(directory, &names)
+    assert_directory_entries(directory, &names)?;
+    Ok(true)
 }
 
-fn stage_immutable_regular(
+fn prepare_tree_file(
+    config: &TreeCopyConfig<'_>,
     handle: OwnedFd,
-    source_path: &Path,
     relative: &str,
-    target: &Path,
-    state: &mut CaptureState,
-) -> Result<()> {
-    let mut source = File::from(handle);
+    target: PathBuf,
+    walk: &mut WalkState,
+) -> Result<TreeFileTask> {
+    let source = File::from(handle);
     let snapshot = FileSnapshot::of(&source)?;
-    if !is_read_only(snapshot.mode) || !state.identities.insert(snapshot.identity) {
-        bail!("release payload contains a writable or aliased file: {relative}");
-    }
-    let mut hasher = aos_core::io::Sha256Writer::sink();
-    let copied = std::io::copy(&mut source, &mut hasher)?;
-    if copied != snapshot.size || FileSnapshot::of(&source)? != snapshot {
-        bail!("release payload file changed during staging: {relative}");
-    }
-    let sha256 = hasher.finalize_digest();
-    link_or_copy(source_path, target)?;
+    let should_link = match config.stage_mode {
+        TreeStageMode::CopyAll => false,
+        TreeStageMode::LinkReadOnlyImmutable => is_read_only(snapshot.mode),
+        TreeStageMode::LinkSurfaceImmutable => {
+            is_read_only(snapshot.mode) && is_immutable_surface_path(relative)
+        }
+    };
+    let bundle_path = BundlePath::parse(relative)?;
 
-    let after = FileSnapshot::of(&source)?;
-    if after.identity != snapshot.identity
-        || after.size != snapshot.size
-        || after.modified_seconds != snapshot.modified_seconds
-        || after.modified_nanoseconds != snapshot.modified_nanoseconds
-    {
-        bail!("release payload file changed during hardlink staging: {relative}");
+    if should_link {
+        if !is_read_only(snapshot.mode) || !walk.identities.insert(snapshot.identity) {
+            bail!("release payload contains a writable or aliased file: {relative}");
+        }
+        Ok(TreeFileTask::StageImmutable {
+            source,
+            source_path: config.source_root.join(relative),
+            bundle_path,
+            relative: relative.to_owned(),
+            target,
+            snapshot,
+        })
+    } else {
+        if (snapshot.links != 1 && !is_read_only(snapshot.mode))
+            || !walk.identities.insert(snapshot.identity)
+        {
+            bail!("release payload contains a linked or aliased file: {relative}");
+        }
+        Ok(TreeFileTask::CopyRegular {
+            source,
+            bundle_path,
+            relative: relative.to_owned(),
+            target,
+            snapshot,
+            durable: config.durable,
+        })
     }
-    state.files.push(CapturedFile {
-        path: BundlePath::parse(relative)?,
-        size_bytes: snapshot.size,
-        sha256,
-    });
-    Ok(())
 }
 
-fn copy_payload_regular(
-    handle: OwnedFd,
+fn process_tree_file(task: TreeFileTask, buffer: &mut [u8]) -> Result<CapturedFile> {
+    match task {
+        TreeFileTask::StageImmutable {
+            mut source,
+            source_path,
+            bundle_path,
+            relative,
+            target,
+            snapshot,
+        } => {
+            let mut hasher = aos_core::io::Sha256Writer::sink();
+            let copied = copy_buffered(&mut source, &mut hasher, buffer)?;
+            if copied != snapshot.size || FileSnapshot::of(&source)? != snapshot {
+                bail!("release payload file changed during staging: {relative}");
+            }
+            let sha256 = hasher.finalize_digest();
+            link_or_copy(&source_path, &target)?;
+
+            let after = FileSnapshot::of(&source)?;
+            if after.identity != snapshot.identity
+                || after.size != snapshot.size
+                || after.modified_seconds != snapshot.modified_seconds
+                || after.modified_nanoseconds != snapshot.modified_nanoseconds
+            {
+                bail!("release payload file changed during hardlink staging: {relative}");
+            }
+            Ok(CapturedFile {
+                path: bundle_path,
+                size_bytes: snapshot.size,
+                sha256,
+            })
+        }
+        TreeFileTask::CopyRegular {
+            source,
+            bundle_path,
+            relative,
+            target,
+            snapshot,
+            durable,
+        } => copy_payload_regular_file(
+            source,
+            snapshot,
+            bundle_path,
+            &relative,
+            &target,
+            durable,
+            buffer,
+        ),
+    }
+}
+
+fn copy_payload_regular_file(
+    mut source: File,
+    snapshot: FileSnapshot,
+    bundle_path: BundlePath,
     relative: &str,
     target: &Path,
-    state: &mut CaptureState,
     durable: bool,
-) -> Result<()> {
-    let mut source = File::from(handle);
-    let snapshot = FileSnapshot::of(&source)?;
-    if (snapshot.links != 1 && !is_read_only(snapshot.mode))
-        || !state.identities.insert(snapshot.identity)
-    {
-        bail!("release payload contains a linked or aliased file: {relative}");
-    }
+    buffer: &mut [u8],
+) -> Result<CapturedFile> {
     let mut destination = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(target)?;
     let mut hasher = aos_core::io::Sha256Writer::new(&mut destination);
-    let copied = std::io::copy(&mut source, &mut hasher)?;
+    let copied = copy_buffered(&mut source, &mut hasher, buffer)?;
     let sha256 = hasher.finalize_digest();
     if durable {
         destination.sync_all()?;
@@ -482,10 +609,9 @@ fn copy_payload_regular(
     if copied != snapshot.size || FileSnapshot::of(&source)? != snapshot {
         bail!("release payload file changed during copy: {relative}");
     }
-    state.files.push(CapturedFile {
-        path: BundlePath::parse(relative)?,
+    Ok(CapturedFile {
+        path: bundle_path,
         size_bytes: snapshot.size,
         sha256,
-    });
-    Ok(())
+    })
 }

@@ -62,6 +62,7 @@ pub(super) fn assemble(
         &ids.canonical_ids,
         payload,
     )?;
+    payload.flush()?;
 
     Ok(CacheAssembly {
         source_ids: ids.source_ids,
@@ -316,51 +317,18 @@ fn read_cache(cache: &Path, key: &TrustedEd25519Key) -> Result<BTreeMap<String, 
     let mut paths = fs::read_dir(cache)?
         .map(|entry| entry.map(|entry| entry.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
+    paths.retain(|path| {
+        path.extension().and_then(|extension| extension.to_str()) == Some("narinfo")
+    });
     paths.sort();
+
+    let verified = super::super::capture::parallel_try_map(paths, |path| {
+        verify_cache_entry(cache, path, key)
+    })?;
+
     let mut entries = BTreeMap::new();
-    for path in paths {
-        if path.extension().and_then(|extension| extension.to_str()) != Some("narinfo") {
-            continue;
-        }
-        let bytes = super::super::capture::control_file(&path, "signed narinfo")?;
-        let text = std::str::from_utf8(&bytes).context("narinfo is not UTF-8")?;
-        let parsed = info::parse(text)?;
-        // Source-inclusive caches retain build recipes alongside outputs.
-        require_store_path(&parsed.store_path, parsed.store_path.ends_with(".drv"))?;
-        verify_signature(&parsed, key)
-            .with_context(|| format!("verifying signed narinfo {}", path.display()))?;
-        let expected_name = format!("{}.narinfo", info::store_hash(&parsed.store_path));
-        if path.file_name().and_then(|name| name.to_str()) != Some(&expected_name) {
-            bail!("cache narinfo filename differs from its StorePath");
-        }
-        let relative = aos_release_format::artifact::BundlePath::parse(parsed.url.clone())?;
-        if !relative.as_str().starts_with("nar/") {
-            bail!("cache narinfo URL is outside the nar directory");
-        }
-        let nar_path = cache.join(relative.as_str());
-        let compression = aos_nar::cache::NarCompression::parse(&parsed.compression)?;
-        aos_nar::verify::verify_nar_identity_with_compression(
-            &nar_path,
-            &parsed.nar_hash,
-            parsed.nar_size,
-            compression,
-        )
-        .with_context(|| format!("verifying NAR payload {}", nar_path.display()))?;
-        let narinfo_id = format!("narinfo/{}", info::store_hash(&parsed.store_path));
-        let store_path = parsed.store_path.clone();
-        if entries
-            .insert(
-                store_path.clone(),
-                CacheEntry {
-                    narinfo_path: path,
-                    nar_path,
-                    info: parsed,
-                    narinfo_id,
-                    narinfo_identity: (u64::try_from(bytes.len())?, Sha256Digest::of_bytes(&bytes)),
-                },
-            )
-            .is_some()
-        {
+    for (store_path, entry) in verified {
+        if entries.insert(store_path.clone(), entry).is_some() {
             bail!("static cache repeats StorePath {store_path}");
         }
     }
@@ -368,6 +336,47 @@ fn read_cache(cache: &Path, key: &TrustedEd25519Key) -> Result<BTreeMap<String, 
         bail!("static cache contains no signed narinfos");
     }
     Ok(entries)
+}
+
+fn verify_cache_entry(
+    cache: &Path,
+    path: PathBuf,
+    key: &TrustedEd25519Key,
+) -> Result<(String, CacheEntry)> {
+    let bytes = super::super::capture::control_file(&path, "signed narinfo")?;
+    let text = std::str::from_utf8(&bytes).context("narinfo is not UTF-8")?;
+    let parsed = info::parse(text)?;
+    // Source-inclusive caches retain build recipes alongside outputs.
+    require_store_path(&parsed.store_path, parsed.store_path.ends_with(".drv"))?;
+    verify_signature(&parsed, key)
+        .with_context(|| format!("verifying signed narinfo {}", path.display()))?;
+    let expected_name = format!("{}.narinfo", info::store_hash(&parsed.store_path));
+    if path.file_name().and_then(|name| name.to_str()) != Some(&expected_name) {
+        bail!("cache narinfo filename differs from its StorePath");
+    }
+    let relative = aos_release_format::artifact::BundlePath::parse(parsed.url.clone())?;
+    if !relative.as_str().starts_with("nar/") {
+        bail!("cache narinfo URL is outside the nar directory");
+    }
+    let nar_path = cache.join(relative.as_str());
+    let compression = aos_nar::cache::NarCompression::parse(&parsed.compression)?;
+    aos_nar::verify::verify_nar_identity_with_compression(
+        &nar_path,
+        &parsed.nar_hash,
+        parsed.nar_size,
+        compression,
+    )
+    .with_context(|| format!("verifying NAR payload {}", nar_path.display()))?;
+    let narinfo_id = format!("narinfo/{}", info::store_hash(&parsed.store_path));
+    let store_path = parsed.store_path.clone();
+    let entry = CacheEntry {
+        narinfo_path: path,
+        nar_path,
+        info: parsed,
+        narinfo_id,
+        narinfo_identity: (u64::try_from(bytes.len())?, Sha256Digest::of_bytes(&bytes)),
+    };
+    Ok((store_path, entry))
 }
 
 fn validate_report_paths(
