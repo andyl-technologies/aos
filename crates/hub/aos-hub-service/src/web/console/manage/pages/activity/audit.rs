@@ -239,7 +239,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let filter = Filter::read(&cx.query);
     let page = |body: Html| {
         Page::new("Audit log", body)
-            .lead("Who changed what, and when. Entries can't be edited or removed.")
+            .lead("Who changed what, and when. Entries can't be edited or removed. Some changes aren't recorded here yet, including access tokens, signing keys, and storage credentials.")
     };
     let (since, before) = match filter.range() {
         Ok(range) => range,

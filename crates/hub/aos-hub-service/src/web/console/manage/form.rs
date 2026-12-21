@@ -380,9 +380,9 @@ impl Field {
             Control::Select(_) | Control::Cards(_) => "Choose an option.".to_string(),
             Control::Checks(_) => "Choose at least one.".to_string(),
             Control::Switch => "Confirm this to continue.".to_string(),
-            // A question can't be folded into a sentence.
-            _ if self.label.ends_with('?') => "Fill this in to continue.".to_string(),
-            _ => format!("Enter the {}.", lower_first(&self.label)),
+            // Labels may be questions or verbs, so none is quoted here. The
+            // summary at the top already names the field.
+            _ => "Fill this in to continue.".to_string(),
         }
     }
 
@@ -879,7 +879,7 @@ mod tests {
         let errors = form().check(&Values::from_body(b"name=ok&custom=on"));
         assert_eq!(
             errors.get("host").map(String::as_str),
-            Some("Enter the hostname.")
+            Some("Fill this in to continue.")
         );
     }
 
