@@ -16,6 +16,9 @@ const MAX_QEMU_OUTPUT_BYTES: u64 = 1024 * 1024;
 const MAX_VMDK_DESCRIPTOR_BYTES: u64 = 1024 * 1024;
 const VMDK_SECTOR_BYTES: u64 = 512;
 const VHD_FOOTER_BYTES: u64 = 512;
+// Pin a fixed worker thread count (never `-T0`) so `zstd` multithreaded
+// compression produces bit-for-bit identical output regardless of host cores.
+const ZSTD_THREADS_ARG: &str = "-T8";
 
 /// Download encodings proven to reconstruct one exact logical disk.
 #[derive(Debug)]
@@ -57,78 +60,109 @@ pub async fn build_disk_formats(
             .await
             .context("joining logical disk digest task")??;
 
-    let raw_zstd = output_directory.join("aos.raw.zst");
-    let _ = zstd
-        .run_to_new_file(
-            [
-                "--ultra",
-                "-22",
-                "--long=27",
-                "-T1",
-                "--no-progress",
-                "-q",
-                "-c",
-                "--",
-                path_text(logical_disk)?,
-            ],
-            None,
-            &raw_zstd,
-            raw_download_budget_bytes,
-        )
-        .await?;
-    verify_zstd_round_trip(&raw_zstd, logical_size, logical_digest, scratch, zstd).await?;
+    let raw_scratch = scratch.join("raw-zstd");
+    let qcow2_scratch = scratch.join("qcow2");
+    let vmdk_scratch = scratch.join("vmdk");
+    let vhd_scratch = scratch.join("vhd");
+    for dir in [&raw_scratch, &qcow2_scratch, &vmdk_scratch, &vhd_scratch] {
+        tokio::fs::create_dir(dir).await?;
+    }
 
-    let round_trip = LogicalDiskExpectation {
-        logical_disk,
-        expected_size: logical_size,
-        expected_digest: logical_digest,
-        scratch,
-        qemu_img,
+    let raw_zstd = output_directory.join("aos.raw.zst");
+    let qcow2 = output_directory.join("aos.qcow2");
+    let vmdk = output_directory.join("aos.vmdk");
+    let vhd = output_directory.join("aos.vhd");
+
+    let raw_branch = async {
+        let _ = zstd
+            .run_to_new_file(
+                [
+                    "-19",
+                    ZSTD_THREADS_ARG,
+                    "--long=27",
+                    "--no-progress",
+                    "-q",
+                    "-c",
+                    "--",
+                    path_text(logical_disk)?,
+                ],
+                None,
+                &raw_zstd,
+                raw_download_budget_bytes,
+            )
+            .await?;
+        verify_zstd_round_trip(&raw_zstd, logical_size, logical_digest, &raw_scratch, zstd).await
     };
 
-    let qcow2 = output_directory.join("aos.qcow2");
-    convert(
-        qemu_img,
-        logical_disk,
-        "qcow2",
-        Some("compat=1.1,cluster_size=65536,lazy_refcounts=off"),
-        &qcow2,
-    )
-    .await?;
-    require_bounded(&qcow2, converted_download_budget_bytes).await?;
-    verify_qemu_round_trip(&qcow2, "qcow2", &round_trip).await?;
+    let qcow2_branch = async {
+        let round_trip = LogicalDiskExpectation {
+            logical_disk,
+            expected_size: logical_size,
+            expected_digest: logical_digest,
+            scratch: &qcow2_scratch,
+            qemu_img,
+        };
+        convert(
+            qemu_img,
+            logical_disk,
+            "qcow2",
+            Some("compat=1.1,cluster_size=65536,lazy_refcounts=off"),
+            &qcow2,
+        )
+        .await?;
+        require_bounded(&qcow2, converted_download_budget_bytes).await?;
+        verify_qemu_round_trip(&qcow2, "qcow2", &round_trip).await
+    };
 
-    let vmdk = output_directory.join("aos.vmdk");
-    convert(
-        qemu_img,
-        logical_disk,
-        "vmdk",
-        Some("subformat=streamOptimized,compat6=on"),
-        &vmdk,
-    )
-    .await?;
-    let vmdk_path = vmdk.clone();
-    tokio::task::spawn_blocking(move || normalize_vmdk_cid(&vmdk_path, logical_digest))
-        .await
-        .context("joining VMDK normalization task")??;
-    require_bounded(&vmdk, converted_download_budget_bytes).await?;
-    verify_qemu_round_trip(&vmdk, "vmdk", &round_trip).await?;
+    let vmdk_branch = async {
+        let round_trip = LogicalDiskExpectation {
+            logical_disk,
+            expected_size: logical_size,
+            expected_digest: logical_digest,
+            scratch: &vmdk_scratch,
+            qemu_img,
+        };
+        convert(
+            qemu_img,
+            logical_disk,
+            "vmdk",
+            Some("subformat=streamOptimized,compat6=on"),
+            &vmdk,
+        )
+        .await?;
+        let vmdk_path = vmdk.clone();
+        tokio::task::spawn_blocking(move || normalize_vmdk_cid(&vmdk_path, logical_digest))
+            .await
+            .context("joining VMDK normalization task")??;
+        require_bounded(&vmdk, converted_download_budget_bytes).await?;
+        verify_qemu_round_trip(&vmdk, "vmdk", &round_trip).await
+    };
 
-    let vhd = output_directory.join("aos.vhd");
-    convert(
-        qemu_img,
-        logical_disk,
-        "vpc",
-        Some("subformat=dynamic,force_size=on"),
-        &vhd,
-    )
-    .await?;
-    let vhd_path = vhd.clone();
-    tokio::task::spawn_blocking(move || normalize_vhd_footers(&vhd_path, logical_digest))
-        .await
-        .context("joining VHD normalization task")??;
-    require_bounded(&vhd, converted_download_budget_bytes).await?;
-    verify_qemu_round_trip(&vhd, "vpc", &round_trip).await?;
+    let vhd_branch = async {
+        let round_trip = LogicalDiskExpectation {
+            logical_disk,
+            expected_size: logical_size,
+            expected_digest: logical_digest,
+            scratch: &vhd_scratch,
+            qemu_img,
+        };
+        convert(
+            qemu_img,
+            logical_disk,
+            "vpc",
+            Some("subformat=dynamic,force_size=on"),
+            &vhd,
+        )
+        .await?;
+        let vhd_path = vhd.clone();
+        tokio::task::spawn_blocking(move || normalize_vhd_footers(&vhd_path, logical_digest))
+            .await
+            .context("joining VHD normalization task")??;
+        require_bounded(&vhd, converted_download_budget_bytes).await?;
+        verify_qemu_round_trip(&vhd, "vpc", &round_trip).await
+    };
+
+    tokio::try_join!(raw_branch, qcow2_branch, vmdk_branch, vhd_branch)?;
 
     Ok(DiskFormatsV1 {
         raw_zstd,
@@ -453,6 +487,71 @@ mod tests {
         let normalized = fs::read(path)?;
         assert_eq!(&normalized[..512], &normalized[512..]);
         assert_ne!(&normalized[64..80], &[0_u8; 16]);
+        Ok(())
+    }
+
+    #[test]
+    fn zstd_fixed_thread_compression_is_bit_for_bit_reproducible() -> Result<()> {
+        let Some(zstd_bin) = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("zstd"))
+                .find(|candidate| candidate.is_file())
+        }) else {
+            return Ok(());
+        };
+
+        let temporary = tempfile::tempdir()?;
+        let payload_path = temporary.path().join("payload.bin");
+        // Build a 2 MiB semi-compressible payload large enough to span multiple
+        // zstd multithreaded job blocks.
+        let mut payload = Vec::with_capacity(2 * 1024 * 1024);
+        for index in 0_u32..65_536 {
+            let mixed = index.wrapping_mul(2_654_435_761);
+            payload.extend_from_slice(&mixed.to_le_bytes());
+            payload.extend_from_slice(&[0_u8; 28]);
+        }
+        fs::write(&payload_path, &payload)?;
+
+        for args in [
+            vec![
+                "-19",
+                ZSTD_THREADS_ARG,
+                "--long=27",
+                "--no-progress",
+                "-q",
+                "-c",
+                "--",
+            ],
+            vec!["-19", ZSTD_THREADS_ARG, "-q", "-c", "--"],
+        ] {
+            let run = || -> Result<Vec<u8>> {
+                let output = std::process::Command::new(&zstd_bin)
+                    .args(&args)
+                    .arg(&payload_path)
+                    .output()?;
+                anyhow::ensure!(
+                    output.status.success(),
+                    "zstd failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(output.stdout)
+            };
+            let first = run()?;
+            let second = run()?;
+            assert_eq!(
+                first, second,
+                "zstd {args:?} must be bit-for-bit reproducible"
+            );
+
+            let compressed_path = temporary.path().join("out.zst");
+            fs::write(&compressed_path, &first)?;
+            let decoded = std::process::Command::new(&zstd_bin)
+                .args(["-d", "-q", "-c", "--"])
+                .arg(&compressed_path)
+                .output()?;
+            anyhow::ensure!(decoded.status.success(), "zstd decompression failed");
+            assert_eq!(decoded.stdout, payload);
+        }
         Ok(())
     }
 }

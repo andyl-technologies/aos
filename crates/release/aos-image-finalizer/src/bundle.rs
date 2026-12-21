@@ -360,18 +360,12 @@ async fn archive_recovery_bundle(
         .recovery_bundle_limit_mib()
         .checked_mul(1024 * 1024)
         .context("recovery bundle byte budget overflow")?;
+    // Pin `-T8` (never `-T0`) so recovery-bundle compression stays bit-for-bit
+    // deterministic regardless of host CPU count.
     let _ = request
         .zstd
         .run_to_new_file(
-            [
-                "--ultra",
-                "-22",
-                "-T1",
-                "-q",
-                "-c",
-                "--",
-                path_text(&archive)?,
-            ],
+            ["-19", "-T8", "-q", "-c", "--", path_text(&archive)?],
             None,
             &recovery_bundle,
             maximum,
