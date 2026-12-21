@@ -12,8 +12,10 @@ use crate::registry_ops::release_commit;
 /// Immutable pack artifacts generated for one signed registry release.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RegistryReleaseArtifacts {
-    /// Full pack for a major or minor anchor.
+    /// Primary (first sorted) full pack for a major or minor anchor.
     pub full_pack: Option<String>,
+    /// All full packs for a major or minor anchor in sorted order.
+    pub full_packs: Vec<String>,
     /// Compressed thin deltas from all supported predecessor releases.
     pub deltas: Vec<String>,
 }
@@ -21,8 +23,8 @@ pub struct RegistryReleaseArtifacts {
 /// Generate the pack artifacts for a release under
 /// `.git/releases/<version>/`.
 ///
-/// Major and minor releases get a self-contained full pack, recorded in
-/// `info/packs` for dumb-HTTP fetchers. Every release also gets a
+/// Major and minor releases get one or more bounded, self-contained full packs,
+/// recorded in `info/packs` for dumb-HTTP fetchers. Every release also gets a
 /// zstd-compressed thin delta from each prior release selected by the
 /// delta scheme, so consumers on a supported base version can fetch a
 /// compact incremental pack instead of the full history.
@@ -55,18 +57,23 @@ pub(crate) async fn write_release_artifacts(
         .await
         .with_context(|| format!("creating {}", info_dir.display()))?;
 
-    let full_pack = match pack::release_kind(version) {
+    let full_packs = match pack::release_kind(version) {
         pack::ReleaseKind::Major | pack::ReleaseKind::Minor => {
-            Some(write_full_pack_artifact(dir, &commit, &pack_dir, resume, printer).await?)
+            write_full_pack_artifacts(dir, &commit, &pack_dir, resume, printer).await?
         }
-        pack::ReleaseKind::Patch => None,
+        pack::ReleaseKind::Patch => Vec::new(),
     };
+    let full_pack = full_packs.first().cloned();
 
-    if let Some(full_pack) = &full_pack {
+    if !full_packs.is_empty() {
         let packs_path = info_dir.join("packs");
+        let listing = full_packs
+            .iter()
+            .map(|name| format!("P {name}\n"))
+            .collect::<String>();
         crate::fs_io::write_atomic_async(
             &packs_path,
-            format!("P {full_pack}\n").into_bytes(),
+            listing.into_bytes(),
             aos_fs::AtomicWriteOptions::new().mode(0o644),
         )
         .await
@@ -95,48 +102,74 @@ pub(crate) async fn write_release_artifacts(
         );
     }
 
-    Ok(RegistryReleaseArtifacts { full_pack, deltas })
+    Ok(RegistryReleaseArtifacts {
+        full_pack,
+        full_packs,
+        deltas,
+    })
 }
 
-/// Generate (or, with `resume`, reuse) the full `pack-*.pack` for a
-/// release commit, staging it in a tempdir before copying it and its
-/// `.idx` into place.
-async fn write_full_pack_artifact(
+/// Generate (or, with `resume`, reuse) the bounded full `pack-*.pack` set for a
+/// release commit, staging them in a tempdir before installing each `.idx` and
+/// `.pack` into place.
+async fn write_full_pack_artifacts(
     dir: &Path,
     commit: &str,
     pack_dir: &Path,
     resume: bool,
     printer: &Printer,
-) -> Result<String> {
-    let existing = existing_full_pack_async(pack_dir.to_path_buf()).await?;
-    if let Some(existing) = existing {
+) -> Result<Vec<String>> {
+    let existing = existing_full_packs_async(pack_dir.to_path_buf()).await?;
+    if !existing.is_empty() {
         if resume {
-            let idx = pack_dir.join(existing.trim_end_matches(".pack").to_string() + ".idx");
-            if !tokio::fs::try_exists(&idx).await? {
-                bail!(
-                    "full pack {existing} exists but its index {} is missing; rerun without --resume to regenerate it",
-                    idx.display()
-                );
+            for pack_name in &existing {
+                let idx = pack_dir.join(pack_name.trim_end_matches(".pack").to_string() + ".idx");
+                if !tokio::fs::try_exists(&idx).await? {
+                    bail!(
+                        "full pack {pack_name} exists but its index {} is missing; rerun without --resume to regenerate it",
+                        idx.display()
+                    );
+                }
             }
-            printer.info(&format!("Full pack {existing} already exists; resuming."));
+            printer.info(&format!(
+                "Full pack(s) {} already exist; resuming.",
+                existing.join(", ")
+            ));
             return Ok(existing);
         }
-        bail!("full pack {existing} already exists; pass --resume to reuse it");
+        bail!(
+            "full pack(s) {} already exist; pass --resume to reuse them",
+            existing.join(", ")
+        );
     }
 
     let (private_staging, tmp) =
         create_artifact_staging_dir(dir, ".tmp-full-pack-", pack_dir, "full-pack").await?;
-    let pack_path = pack::full_pack(dir, commit, tmp.path()).await?;
-    let pack_name = file_name_string(&pack_path)?;
-    let idx_path = pack_path.with_extension("idx");
-    if !tokio::fs::try_exists(&idx_path).await? {
-        bail!("full pack index was not generated: {}", idx_path.display());
+    let pack_paths = pack::full_packs(dir, commit, tmp.path()).await?;
+    if pack_paths.is_empty() {
+        bail!("full-pack generation produced no packs");
     }
-    let idx_name = file_name_string(&idx_path)?;
-    install_immutable_async(idx_path, pack_dir.join(idx_name), private_staging.clone()).await?;
-    install_immutable_async(pack_path, pack_dir.join(&pack_name), private_staging).await?;
-    printer.success(&format!("Generated full pack {pack_name}."));
-    Ok(pack_name)
+
+    let mut pack_names = Vec::with_capacity(pack_paths.len());
+    for pack_path in pack_paths {
+        let pack_name = file_name_string(&pack_path)?;
+        let idx_path = pack_path.with_extension("idx");
+        if !tokio::fs::try_exists(&idx_path).await? {
+            bail!("full pack index was not generated: {}", idx_path.display());
+        }
+        let idx_name = file_name_string(&idx_path)?;
+        install_immutable_async(idx_path, pack_dir.join(idx_name), private_staging.clone()).await?;
+        install_immutable_async(
+            pack_path,
+            pack_dir.join(&pack_name),
+            private_staging.clone(),
+        )
+        .await?;
+        printer.success(&format!("Generated full pack {pack_name}."));
+        pack_names.push(pack_name);
+    }
+    pack_names.sort();
+    Ok(pack_names)
 }
 
 /// Generate (or, with `resume`, reuse) the `delta-<base>.pack.zst` thin
@@ -172,8 +205,8 @@ async fn write_delta_artifact(
     Ok(artifact_name)
 }
 
-async fn existing_full_pack_async(pack_dir: PathBuf) -> Result<Option<String>> {
-    tokio::task::spawn_blocking(move || existing_full_pack(&pack_dir))
+async fn existing_full_packs_async(pack_dir: PathBuf) -> Result<Vec<String>> {
+    tokio::task::spawn_blocking(move || existing_full_packs(&pack_dir))
         .await
         .context("full-pack scan task panicked")?
 }
@@ -209,11 +242,10 @@ async fn install_immutable_async(
         .context("release artifact install task panicked")?
 }
 
-/// Find an already-generated full pack in `pack_dir`; more than one is an
-/// error because `info/packs` records exactly one.
-fn existing_full_pack(pack_dir: &Path) -> Result<Option<String>> {
+/// Find already-generated full packs in `pack_dir`, returned in sorted order.
+fn existing_full_packs(pack_dir: &Path) -> Result<Vec<String>> {
     if !pack_dir.exists() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let mut packs = Vec::new();
     for entry in
@@ -229,14 +261,7 @@ fn existing_full_pack(pack_dir: &Path) -> Result<Option<String>> {
         }
     }
     packs.sort();
-    if packs.len() > 1 {
-        bail!(
-            "multiple full packs already exist in {}: {}",
-            pack_dir.display(),
-            packs.join(", "),
-        );
-    }
-    Ok(packs.into_iter().next())
+    Ok(packs)
 }
 
 fn file_name_string(path: &Path) -> Result<String> {
@@ -268,4 +293,55 @@ fn install_immutable(source: &Path, destination: &Path, staging: &Path) -> Resul
         aos_fs::Durability::Full,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_full_packs_returns_sorted_pack_filenames_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path();
+        fs::write(pack_dir.join("pack-bbbb.pack"), b"b").unwrap();
+        fs::write(pack_dir.join("pack-bbbb.idx"), b"b-idx").unwrap();
+        fs::write(pack_dir.join("pack-aaaa.pack"), b"a").unwrap();
+        fs::write(pack_dir.join("pack-aaaa.idx"), b"a-idx").unwrap();
+        fs::write(pack_dir.join("delta-1.0.0.pack.zst"), b"delta").unwrap();
+
+        let packs = existing_full_packs(pack_dir).unwrap();
+        assert_eq!(packs, vec!["pack-aaaa.pack", "pack-bbbb.pack"]);
+    }
+
+    #[tokio::test]
+    async fn write_full_pack_artifacts_resume_validates_all_existing_pack_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path().join("pack");
+        fs::create_dir_all(&pack_dir).unwrap();
+        fs::write(pack_dir.join("pack-bbbb.pack"), b"b").unwrap();
+        fs::write(pack_dir.join("pack-bbbb.idx"), b"b-idx").unwrap();
+        fs::write(pack_dir.join("pack-aaaa.pack"), b"a").unwrap();
+        fs::write(pack_dir.join("pack-aaaa.idx"), b"a-idx").unwrap();
+
+        let printer = Printer::new(1, false, false);
+        let resumed = write_full_pack_artifacts(dir.path(), "HEAD", &pack_dir, true, &printer)
+            .await
+            .unwrap();
+        assert_eq!(resumed, vec!["pack-aaaa.pack", "pack-bbbb.pack"]);
+
+        let err = write_full_pack_artifacts(dir.path(), "HEAD", &pack_dir, false, &printer)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("pass --resume"), "{err:#}");
+
+        fs::remove_file(pack_dir.join("pack-bbbb.idx")).unwrap();
+        let missing_idx_err =
+            write_full_pack_artifacts(dir.path(), "HEAD", &pack_dir, true, &printer)
+                .await
+                .unwrap_err();
+        assert!(
+            format!("{missing_idx_err:#}").contains("is missing"),
+            "{missing_idx_err:#}"
+        );
+    }
 }

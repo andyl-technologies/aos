@@ -82,7 +82,7 @@ pub fn scheme_deltas(
     bases
 }
 
-pub use aos_registry_client::registry::pack::full_pack;
+pub use aos_registry_client::registry::pack::{full_pack, full_packs};
 
 /// Generate a thin delta pack from `from_commit` to `to_commit`.
 ///
