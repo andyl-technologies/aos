@@ -3,13 +3,13 @@
 //! Magic links are a human-login method alongside passwords and passkeys,
 //! and the account-recovery path. The hub mints a high-entropy link secret,
 //! emails the human a URL embedding it, and consumes the secret exactly
-//! once on click — proving control of the mailbox. Only the SHA-256 hash is
+//! once when they confirm the sign-in — proving control of the mailbox. Only the SHA-256 hash is
 //! stored; the link expires in [`MAGIC_LINK_TTL_SECS`].
 //!
 //! ```text
-//! https://hub.example.com/login/magic?token=<64 hex chars>
-//!                                            └ 32 random bytes; hashed at rest,
-//!                                              single-use, 15-minute expiry
+//! https://hub.example.com/auth/magic?token=<64 hex chars>
+//!                                           └ 32 random bytes; hashed at rest,
+//!                                             single-use, 15-minute expiry
 //! ```
 //!
 //! Actual delivery is abstracted behind the [`Mailer`] trait, whose single
@@ -23,8 +23,8 @@
 
 use aos_hub_db::backend::BackendBounds;
 
-pub use aos_hub_model::auth::magic::new_magic_secret;
 pub use aos_hub_model::auth::magic::MAGIC_LINK_TTL_SECS;
+pub use aos_hub_model::auth::magic::new_magic_secret;
 
 /// Delivers a rendered transactional email to an address.
 ///
@@ -120,9 +120,11 @@ mod tests {
     #[tokio::test]
     async fn log_mailer_is_infallible() {
         let mailer = LogMailer;
-        assert!(mailer
-            .send_magic_link("a@b.com", "https://h/login/magic?token=x")
-            .await
-            .is_ok());
+        assert!(
+            mailer
+                .send_magic_link("a@b.com", "https://h/login/magic?token=x")
+                .await
+                .is_ok()
+        );
     }
 }

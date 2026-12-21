@@ -108,16 +108,19 @@ async fn send(
 
 async fn login(app: &axum::Router, db: &Database, email: &str) -> String {
     let secret = db.create_magic_link(email).await.unwrap();
-    let response = send(
-        app,
-        "GET",
-        &format!("/auth/magic?token={secret}"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(response.status, StatusCode::SEE_OTHER);
-    let set_cookie = response.set_cookie.expect("magic login sets a cookie");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/auth/magic")
+        .header(header::HOST, "127.0.0.1:8420")
+        .header(header::ORIGIN, "http://127.0.0.1:8420")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(format!("token={secret}")))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let set_cookie = response.headers()[header::SET_COOKIE]
+        .to_str()
+        .expect("magic login sets a cookie");
     let value = set_cookie
         .strip_prefix(&format!("{COOKIE_NAME}="))
         .and_then(|value| value.split(';').next())

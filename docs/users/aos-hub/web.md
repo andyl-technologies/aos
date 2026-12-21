@@ -127,15 +127,19 @@ for the common APR, Hub, and filesystem contracts.
 
 ## Sign in and administer a Hub
 
-Open `/login`. A deployment may offer password, passkey, magic-link, or OIDC
-sign-in depending on its configuration. Settings pages keep their headings
+Open `/login`. The page leads with a password where the Hub allows one and with
+an email link otherwise. It also offers a passkey, and your organization's own
+sign-in when any organization has set one up. If you followed a link to a
+page that needs an account, you go there after signing in. Settings pages keep their headings
 short; the `?` mark beside a section title opens its explanation on hover,
 focus, or click. The browser session is separate from
 the bearer tokens used by API clients.
 
 After signing in, use:
 
-- `/-/account` for the current account;
+- `/-/account` for the current account: how you can sign in, what could make
+  the account safer, your password, sessions, tokens, and roles;
+- `/-/account/passkeys` to add, rename, or remove passkeys;
 - the organization and instance settings under `/-/` for administrative work;
 - `/<org>/<registry>/-/settings` for registry configuration.
 
@@ -234,7 +238,10 @@ email. The invitee signs in as the exact matching address. The first visit
 exchanges the URL credential for a short-lived, HttpOnly browser handoff and
 redirects to a clean URL before showing navigation or login. Password,
 magic-link, passkey, and SSO login all return to that clean acceptance page.
-The invitee reviews and accepts it; the Hub then consumes the invitation and
+The page shows the role, where it applies, and when the invitation expires. If
+the invitee is signed in with another address, or the invitation was used,
+cancelled, or expired, the page lists the possible reasons and offers to switch
+accounts. The invitee reviews and accepts it; the Hub then consumes the invitation and
 creates the membership atomically. Member managers can cancel a pending
 invitation from the same page. Accepted, cancelled, and expired invitations
 remain visible as history.
@@ -294,7 +301,9 @@ visibility, writes, and typed service methods.
   settings.
 - Passkeys provide usernameless WebAuthn sign-in. They require JavaScript on
   the otherwise server-rendered sign-in page.
-- Magic links are single-use and expire after 15 minutes. Native deployments
+- Magic links are single-use and expire after 15 minutes. Opening one only
+  shows which account it signs in; choose **Continue signing in** to finish.
+  Mail scanners that open links therefore do not use them up. Native deployments
   currently log them; Worker deployments need Email Service or an HTTP relay
   for delivery.
 - OIDC is configured per organization and uses authorization code with PKCE.

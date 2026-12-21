@@ -74,6 +74,32 @@ impl Database {
         Ok(n > 0)
     }
 
+    /// Renames one of a user's active passkeys by its row id.
+    ///
+    /// Scoped to `user_id` so a caller can only rename their own credential.
+    /// Returns `false` when no active matching credential exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn rename_webauthn_credential(
+        &self,
+        user_id: i64,
+        id: i64,
+        label: &str,
+    ) -> Result<bool> {
+        let renamed = self
+            .backend
+            .execute(
+                "UPDATE webauthn_credentials
+                    SET label = ?3
+                  WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL",
+                &vals![id, user_id, label],
+            )
+            .await?;
+        Ok(renamed > 0)
+    }
+
     /// Atomically advances an active credential's stored signature counter via
     /// compare-and-swap.
     ///

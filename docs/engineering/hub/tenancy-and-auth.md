@@ -106,7 +106,14 @@ Browser sessions sign in with any of these methods, all served by the shared
 router on both runtimes (`crates/hub/aos-hub-service/src/auth/`):
 
 - **Magic links** — single-use, emailed links that prove mailbox control; also
-  the account recovery path.
+  the account recovery path. `GET /auth/magic` only checks the link and asks for
+  confirmation, because mail scanners and link previews open links on their own.
+  `POST /auth/magic` consumes it, and creates the account if needed. No session
+  exists yet to bind a form token to, so the `POST` requires an `Origin` that
+  exactly matches the Hub. This stops another site from signing a visitor in to
+  an account it controls. The confirmation page sends
+  `Referrer-Policy: strict-origin`, which keeps the token out of `Referer`
+  without turning `Origin` into `null`.
 - **Passwords** — Argon2id hashes stored in PHC (Password Hashing
   Competition) string format, with constant-time verification.
 - **Passkeys** — a first-party WebAuthn relying party that accepts only
@@ -116,6 +123,19 @@ router on both runtimes (`crates/hub/aos-hub-service/src/auth/`):
   RS256 ID-token verification.
   Email-first login routes an address in a captured domain to that
   organization's provider.
+
+These pages are server-rendered forms in `web/account/` that need no script.
+Passkeys are the exception, because browsers only offer them to scripts. They
+use the static `/_assets/passkey.js`, so every page keeps a content policy
+without inline scripts.
+
+`/activate` shows who is asking, the scope, the permissions approval would
+grant, the lifetime, and how to revoke it. The preview applies the same rule as
+approval, and the page offers no approval when nothing would be granted.
+
+Pages for missing content are identical whether the content is absent or
+hidden. Pages that cannot load answer `503` with `Retry-After`; pages for a
+feature that an administrator turned off answer `404`.
 
 The console's browser application exchanges its session and CSRF
 (cross-site request forgery) token for an in-memory access JWT at

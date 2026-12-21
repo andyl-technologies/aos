@@ -20,7 +20,8 @@ pub mod ports;
 pub mod router;
 
 pub use handlers::CLIENT_IP_HEADER;
-pub use manifest::{route_manifest, ConsoleRouteMatched, RouteMethods, RouteSpec};
+pub(crate) use handlers::safe_return_path;
+pub use manifest::{ConsoleRouteMatched, RouteMethods, RouteSpec, route_manifest};
 pub use nested::dispatch_nested;
 pub use ports::{ConsoleDeps, HttpClient};
 pub use router::console_router;

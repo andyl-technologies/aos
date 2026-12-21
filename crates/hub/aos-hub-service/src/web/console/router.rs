@@ -20,6 +20,7 @@ use super::handlers;
 use super::handlers::RequestStart;
 use super::manifest::{ConsoleRouteMatched, declared_route, route_methods_for_path};
 use super::ports::ConsoleDeps;
+use crate::web::chrome::SessionIndicator;
 
 #[cfg(not(target_arch = "wasm32"))]
 type SharedState = ConsoleDeps;
@@ -63,7 +64,7 @@ async fn method_not_allowed() -> StatusCode {
 async fn enforce_declared_route(request: axum::extract::Request, next: Next) -> Response {
     let methods = route_methods_for_path(request.uri().path());
     let Some(methods) = methods else {
-        return StatusCode::NOT_FOUND.into_response();
+        return crate::web::status_pages::not_found(&SessionIndicator::anonymous(), None);
     };
     let allowed = (*request.method() == Method::GET && methods.allows_get())
         || (*request.method() == Method::POST && methods.allows_post());
@@ -167,8 +168,16 @@ pub fn console_router(deps: ConsoleDeps) -> Router {
         .route(
             "/login",
             get(
-                |State(state): State<SharedState>, start: RequestStart, query: Query<_>| {
-                    send_bridge(handlers::login_form(from_state(state), start, query))
+                |State(state): State<SharedState>,
+                 headers,
+                 start: RequestStart,
+                 query: Query<_>| {
+                    send_bridge(handlers::login_form(
+                        from_state(state),
+                        headers,
+                        start,
+                        query,
+                    ))
                 },
             )
             .post(|State(state): State<SharedState>, headers, start, form| {
@@ -204,14 +213,22 @@ pub fn console_router(deps: ConsoleDeps) -> Router {
                  headers,
                  start: RequestStart,
                  query: Query<_>| {
-                    send_bridge(handlers::magic_consume(
+                    send_bridge(handlers::magic_review(
                         from_state(state),
                         headers,
                         start,
                         query,
                     ))
                 },
-            ),
+            )
+            .post(|State(state): State<SharedState>, headers, start, form| {
+                send_bridge(handlers::magic_consume(
+                    from_state(state),
+                    headers,
+                    start,
+                    form,
+                ))
+            }),
         )
         .route(
             "/auth/sso",
@@ -253,9 +270,16 @@ pub fn console_router(deps: ConsoleDeps) -> Router {
         )
         .route(
             "/logout",
-            get(|State(state): State<SharedState>, headers, start| {
-                send_bridge(handlers::logout_form(from_state(state), headers, start))
-            })
+            get(
+                |State(state): State<SharedState>, headers, start, query: Query<_>| {
+                    send_bridge(handlers::logout_form(
+                        from_state(state),
+                        headers,
+                        start,
+                        query,
+                    ))
+                },
+            )
             .post(|State(state): State<SharedState>, headers, form| {
                 send_bridge(handlers::logout(from_state(state), headers, form))
             }),
@@ -310,8 +334,16 @@ pub fn console_router(deps: ConsoleDeps) -> Router {
         )
         .route(
             "/-/account/passkeys",
-            get(|State(state): State<SharedState>, headers, start| {
-                send_bridge(handlers::passkeys(from_state(state), headers, start))
+            get(
+                |State(state): State<SharedState>, headers, start, query: Query<_>| {
+                    send_bridge(handlers::passkeys(from_state(state), headers, start, query))
+                },
+            ),
+        )
+        .route(
+            "/-/account/passkeys/rename",
+            post(|State(state): State<SharedState>, headers, form| {
+                send_bridge(handlers::passkeys_rename(from_state(state), headers, form))
             }),
         )
         .route(
@@ -403,14 +435,17 @@ pub fn console_router(deps: ConsoleDeps) -> Router {
                     ))
                 },
             )
-            .post(|State(state): State<SharedState>, headers, path, form| {
-                send_bridge(handlers::accept_invitation(
-                    from_state(state),
-                    headers,
-                    path,
-                    form,
-                ))
-            }),
+            .post(
+                |State(state): State<SharedState>, headers, start, path, form| {
+                    send_bridge(handlers::accept_invitation(
+                        from_state(state),
+                        headers,
+                        start,
+                        path,
+                        form,
+                    ))
+                },
+            ),
         )
         .route("/{registry}/-/settings", management_get())
         .route("/{registry}/-/settings/{page}", management_get())

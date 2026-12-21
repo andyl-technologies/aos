@@ -52,6 +52,11 @@ pub static HUB_CSS: &str = include_str!("static_assets/hub.css");
 #[cfg(feature = "embedded-assets")]
 pub static HUB_JS: &str = include_str!("static_assets/hub.js");
 
+/// Drives passkey sign-in and enrollment (`/_assets/passkey.js`), which browsers
+/// only offer to scripts.
+#[cfg(feature = "embedded-assets")]
+pub static PASSKEY_JS: &str = include_str!("static_assets/passkey.js");
+
 /// The generated browser-console ES module.
 #[cfg(feature = "embedded-assets")]
 pub static CONSOLE_JS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hub-console.js"));
@@ -194,6 +199,23 @@ pub async fn hub_js() -> Response {
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         HUB_JS,
+    )
+        .into_response()
+}
+
+/// Serves the passkey script with a one-hour cache.
+pub async fn passkey_js() -> Response {
+    #[cfg(not(feature = "embedded-assets"))]
+    return StatusCode::NOT_FOUND.into_response();
+
+    #[cfg(feature = "embedded-assets")]
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        PASSKEY_JS,
     )
         .into_response()
 }
@@ -399,6 +421,7 @@ mod tests {
         hasher.update(THEME_JS.as_bytes());
         hasher.update(HUB_CSS.as_bytes());
         hasher.update(HUB_JS.as_bytes());
+        hasher.update(PASSKEY_JS.as_bytes());
         hasher.update(CONSOLE_JS);
         hasher.update(&wasm);
         hasher.update(CONSOLE_CSS);

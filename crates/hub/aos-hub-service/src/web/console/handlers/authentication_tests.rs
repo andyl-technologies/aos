@@ -76,12 +76,13 @@ async fn genuine_cookie_bridge_pins_live_uuid_and_hash_then_logout_revokes_beare
             .unwrap()
     );
     assert!(!serde_json::to_string(&claims).unwrap().contains(&secret));
-    assert!(deps
-        .db
-        .current_authenticated_actor(&claims)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        deps.db
+            .current_authenticated_actor(&claims)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     // The server-side page bridge shares exactly the authenticated pin source.
     let session = require_session(&deps, &headers).await.unwrap();
@@ -97,18 +98,20 @@ async fn genuine_cookie_bridge_pins_live_uuid_and_hash_then_logout_revokes_beare
     );
 
     deps.db.revoke_session(&secret).await.unwrap();
-    assert!(deps
-        .db
-        .current_authenticated_actor(&claims)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(deps
-        .db
-        .current_authenticated_actor(&page_claims)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        deps.db
+            .current_authenticated_actor(&claims)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        deps.db
+            .current_authenticated_actor(&page_claims)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         session_token(deps, headers).await.status(),
         StatusCode::UNAUTHORIZED
@@ -130,12 +133,13 @@ async fn browser_exchange_rejects_missing_csrf_and_live_bearer_checks_session_ex
         .mint_browser_session(&session.access_auth(), 300)
         .unwrap();
     let claims = deps.jwt_keys.verify(&token).unwrap();
-    assert!(deps
-        .db
-        .current_authenticated_actor(&claims)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        deps.db
+            .current_authenticated_actor(&claims)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     deps.db
         .fixture_backend()
@@ -148,12 +152,13 @@ async fn browser_exchange_rejects_missing_csrf_and_live_bearer_checks_session_ex
         )
         .await
         .unwrap();
-    assert!(deps
-        .db
-        .current_authenticated_actor(&claims)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        deps.db
+            .current_authenticated_actor(&claims)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         session_token(deps, headers).await.status(),
         StatusCode::UNAUTHORIZED
@@ -170,12 +175,13 @@ async fn deleted_browser_owner_slot_reuse_cannot_revive_retained_session_bearer(
         .unwrap();
     let old = deps.jwt_keys.verify(&token).unwrap();
     deps.db.delete_user(old.owner_id).await.unwrap();
-    assert!(deps
-        .db
-        .current_authenticated_actor(&old)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        deps.db
+            .current_authenticated_actor(&old)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     deps.db
         .fixture_backend()
@@ -213,12 +219,13 @@ async fn deleted_browser_owner_slot_reuse_cannot_revive_retained_session_bearer(
             aos_hub_db::value::Value::Int(now + 3600),
         ],
     ).await.unwrap();
-    assert!(deps
-        .db
-        .current_authenticated_actor(&old)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        deps.db
+            .current_authenticated_actor(&old)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -249,6 +256,7 @@ async fn login_form_hides_password_form_when_disabled() {
         .unwrap();
     let response = login_form(
         deps,
+        HeaderMap::new(),
         RequestStart(Instant::now()),
         Query(LoginQuery::default()),
     )
@@ -329,4 +337,186 @@ async fn reauth_form_offers_magic_link_refresh_for_passwordless_user() {
     assert!(body.contains("name=\"mode\" value=\"magic\""));
     assert!(body.contains("name=\"next\" value=\"/-/account/passkeys\""));
     assert!(!body.contains("action=\"/-/reauth\""));
+}
+
+async fn page_text(response: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 256 * 1024)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+async fn invitation_page(deps: ConsoleDeps, mut headers: HeaderMap) -> String {
+    let cookies = format!(
+        "{}; {}=aosi_fixture",
+        headers[header::COOKIE].to_str().unwrap(),
+        super::invitations::INVITATION_HANDOFF_COOKIE,
+    );
+    headers.insert(header::COOKIE, cookies.parse().unwrap());
+    let response = invitation_acceptance(
+        deps,
+        headers,
+        RequestStart(Instant::now()),
+        axum::extract::Path("acme".to_string()),
+        Query(serde_json::from_str("{}").unwrap()),
+    )
+    .await;
+    page_text(response).await
+}
+
+#[tokio::test]
+async fn invitations_are_only_described_to_the_invited_address() {
+    let (deps, headers, _) = fixture().await;
+    let org = deps.db.create_org("acme", "Acme").await.unwrap();
+    let scope = deps
+        .db
+        .org_by_slug("acme")
+        .await
+        .unwrap()
+        .unwrap()
+        .stable_id;
+    let expires_at = aos_hub_model::clock::now_unix_secs() + 3_600;
+
+    deps.db
+        .create_invitation(
+            org,
+            "someone@example.test",
+            &scope,
+            "viewer",
+            "hash-1",
+            expires_at,
+        )
+        .await
+        .unwrap();
+    let other = invitation_page(deps.clone(), headers.clone()).await;
+    assert!(other.contains("Use a different account"), "{other}");
+    assert!(!other.contains("someone@example.test"));
+    assert!(!other.contains("Viewer"));
+
+    deps.db
+        .create_invitation(
+            org,
+            "browser@example.test",
+            &scope,
+            "maintainer",
+            "hash-2",
+            expires_at,
+        )
+        .await
+        .unwrap();
+    let own = invitation_page(deps, headers).await;
+    assert!(own.contains("Maintainer"), "{own}");
+    assert!(own.contains("Join acme"), "{own}");
+}
+
+#[tokio::test]
+async fn device_review_leaves_out_what_the_approver_cannot_grant() {
+    let (deps, _, _) = fixture().await;
+    deps.db.create_org("acme", "Acme").await.unwrap();
+    let scope = deps
+        .db
+        .org_by_slug("acme")
+        .await
+        .unwrap()
+        .unwrap()
+        .stable_id;
+    let viewer = deps
+        .db
+        .create_user("viewer@example.test", None)
+        .await
+        .unwrap();
+    deps.db
+        .grant_membership("user", viewer, &scope, "viewer")
+        .await
+        .unwrap();
+    let secret = deps.db.create_session(viewer, 3600, 1).await.unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        format!("{COOKIE_NAME}={secret}").parse().unwrap(),
+    );
+
+    let requested =
+        ["read", "publish"].map(|verb| aos_hub_model::auth::permission_from_str(verb).unwrap());
+    let (_, user_code, _) = deps
+        .db
+        .start_device_authorization(&scope, &requested)
+        .await
+        .unwrap();
+    let query = serde_json::json!({ "user_code": user_code.to_lowercase() });
+    let response = activate_form(
+        deps,
+        headers,
+        RequestStart(Instant::now()),
+        Query(serde_json::from_value(query).unwrap()),
+    )
+    .await;
+
+    let page = page_text(response).await;
+    assert!(page.contains("1 kind of access"), "{page}");
+    assert!(page.contains("1 more requested, but not given"), "{page}");
+    assert!(page.contains("value=\"approve\""), "{page}");
+}
+
+#[tokio::test]
+async fn passkeys_can_only_be_renamed_by_their_owner() {
+    let (deps, headers, secret) = fixture().await;
+    let owner = deps
+        .db
+        .user_by_email("browser@example.test")
+        .await
+        .unwrap()
+        .unwrap();
+    let other = deps
+        .db
+        .create_user("other@example.test", None)
+        .await
+        .unwrap();
+    let mine = deps
+        .db
+        .add_webauthn_credential(owner, "mine", "key", 0, None, None)
+        .await
+        .unwrap();
+    let theirs = deps
+        .db
+        .add_webauthn_credential(other, "theirs", "key", 0, None, None)
+        .await
+        .unwrap();
+
+    let csrf = mint_csrf_token(&secret);
+    let rename = |id: i64, label: &str, csrf: &str| {
+        let form = serde_json::json!({ "csrf": csrf, "id": id, "label": label });
+        passkeys_rename(
+            deps.clone(),
+            headers.clone(),
+            Form(serde_json::from_value(form).unwrap()),
+        )
+    };
+    assert_eq!(
+        rename(mine, " Laptop ", &csrf).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(
+        rename(theirs, "Taken", &csrf).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        rename(mine, "  ", &csrf).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        rename(mine, "Forged", "wrong").await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let label =
+        |credentials: Vec<aos_hub_db::db::WebauthnCredentialRecord>| credentials[0].label.clone();
+    assert_eq!(
+        label(deps.db.list_user_credentials(owner).await.unwrap()).as_deref(),
+        Some("Laptop")
+    );
+    assert_eq!(
+        label(deps.db.list_user_credentials(other).await.unwrap()),
+        None
+    );
 }

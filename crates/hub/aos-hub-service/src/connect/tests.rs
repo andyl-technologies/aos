@@ -306,7 +306,8 @@ fn credentialed_browse_responses_are_never_shared_cached() {
 #[test]
 fn unavailable_browser_pages_keep_machine_error_statuses_separate() {
     let page = browse_page_response(Rendered::ServiceUnavailable);
-    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(page.headers().contains_key(header::RETRY_AFTER));
     assert_eq!(
         page.headers()[header::CONTENT_TYPE],
         "text/html; charset=utf-8"
@@ -315,6 +316,7 @@ fn unavailable_browser_pages_keep_machine_error_statuses_separate() {
 
     let api = browse_response(Rendered::ServiceUnavailable);
     assert_eq!(api.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!api.headers().contains_key(header::CONTENT_TYPE));
 }
 
 #[test]
