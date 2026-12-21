@@ -14,6 +14,7 @@
 //! - [`pages`] - the pages themselves, grouped by scope.
 
 pub(crate) mod action;
+pub(crate) mod actors;
 pub(crate) mod cx;
 pub(crate) mod form;
 pub(crate) mod pages;

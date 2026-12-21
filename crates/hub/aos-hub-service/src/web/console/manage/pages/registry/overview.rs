@@ -1,9 +1,10 @@
 //! Registry overview and the settings that decide who can use it.
 
 use aos_hub_api as pb;
-use maud::html;
+use maud::{Html, html};
 
 use super::super::Page;
+use super::details;
 use crate::service::RpcError;
 use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
@@ -22,6 +23,9 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         html! { @if can_configure { (ui::button_secondary(label, &cx.action_href(key))) } }
     };
     let never_published = registry.last_indexed_commit.is_empty();
+    let organization = cx.org_slug()?;
+    let addresses = addresses(cx, &registry).await?;
+    let details = details::section(cx, &registry).await;
 
     let body = html! {
         @if registry.index_state == "failed" {
@@ -41,7 +45,11 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             ("Catalog", ui::status(if never_published { "awaiting first release" } else { &registry.index_state })),
             ("Last updated", ui::time(registry.indexed_at)),
             ("Published version", ui::hash(&registry.last_indexed_commit)),
+            ("Belongs to", html! { a href=(format!("/-/org/{organization}")) { (organization) } }),
         ])))
+        (addresses)
+        @if !never_published { (explore(cx, &registry)) }
+        (details)
         (ui::section_with("Visibility", "Who can find and download from this registry.",
             change("visibility", "Change visibility"), ui::facts(&[
                 ("Visible to", html! { strong { (visibility_label(&registry.visibility)) } " " span.dim { (visibility_about(&registry.visibility)) } }),
@@ -57,7 +65,8 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         (ui::section_with("Search engines and AI", "What automated visitors may read.",
             change("crawling", "Edit"), ui::facts(&[
                 ("Crawling", html! { (crawl_label(&registry.crawl_policy)) }),
-                ("llms.txt", html! { @if registry.llms_txt_body.trim().is_empty() { "Written automatically from the catalog" } @else { "Custom text" } }),
+                ("llms.txt", html! { @if registry.llms_txt_body.trim().is_empty() { "Written automatically from the catalog" } @else { "Custom text" } " "
+                    @if registry.visibility == "public" { a href=(format!("/{}/llms.txt", registry.slug)) { "View" } } }),
             ])))
     };
 
@@ -72,6 +81,84 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             "View registry",
             &format!("/{}", registry.slug),
         )))
+}
+
+/// Shows the addresses machines can use, as currently confirmed by delivery.
+async fn addresses(cx: &Cx, registry: &pb::Registry) -> Result<Html, PageError> {
+    if !cx.allows("route.read") {
+        return Ok(html! {});
+    }
+    let topology = cx
+        .svc
+        .get_surface_topology(
+            cx.auth(),
+            pb::GetSurfaceTopologyRequest {
+                surface: Some(pb::SurfaceRef {
+                    target: Some(pb::surface_ref::Target::RegistrySlug(registry.slug.clone())),
+                }),
+            },
+        )
+        .await?;
+    let routes: Vec<_> = topology
+        .routes
+        .iter()
+        .filter(|route| route.spec.as_ref().is_some_and(|spec| spec.enabled))
+        .filter(|route| !route.canonical_rendered_url.is_empty())
+        .collect();
+    let settings = ui::button_secondary("Delivery settings", &cx.page_href("delivery"));
+    Ok(ui::section_with(
+        "Addresses",
+        "Give these to the machines that install from this registry.",
+        settings,
+        html! {
+            @if routes.is_empty() {
+                p.dim { "No public address is set up yet, so only the Hub itself serves this registry." }
+            }
+            @for route in routes {
+                (ui::copyable(&route.canonical_rendered_url))
+                @let state = route.observation.as_ref().map_or("pending", |observed| observed.state.as_str());
+                @if ui::Tone::of(state) != Tone::Good { p { (ui::status(state)) " This address may not work yet." } }
+            }
+        },
+    ))
+}
+
+/// Links to what visitors can browse and what maintainers look after.
+fn explore(cx: &Cx, registry: &pb::Registry) -> Html {
+    let public = |page: &str| format!("/{}/-/{page}", registry.slug);
+    let caches = registry.consumer_cache_stack.len();
+    ui::section(
+        "Contents",
+        "",
+        ui::facts(&[
+            (
+                "Browse",
+                html! {
+                    a href=(public("packages")) { "Packages" } ", "
+                    a href=(public("releases")) { "Releases" } ", "
+                    a href=(public("channels")) { "Channels" } ", "
+                    a href=(public("images")) { "Images" } ", "
+                    a href=(public("docs")) { "Documentation" }
+                },
+            ),
+            (
+                "Binary caches",
+                html! {
+                    a href=(cx.page_href("caches")) {
+                        @match caches {
+                            0 => { "None, machines build from source" }
+                            1 => { "1 cache" }
+                            _ => { (caches) " caches" }
+                        }
+                    }
+                },
+            ),
+            (
+                "Containers",
+                html! { a href=(cx.page_href("containers")) { "Repositories and tags" } },
+            ),
+        ]),
+    )
 }
 
 fn visibility_label(visibility: &str) -> &str {
