@@ -4,9 +4,15 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 /// Selects a separate budget for expensive pages and batched controls.
+///
+/// `SignedIn` covers pages requested with a session cookie. Managing a
+/// distribution loads many pages, live status and suggestions, which the
+/// anonymous budget would cut off. The cookie is not verified here, so its
+/// budget stays bounded for anyone who invents one.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum OriginClass {
     Browse,
+    SignedIn,
     Control,
 }
 
@@ -16,6 +22,7 @@ pub(crate) struct ShieldLimits {
     pub active: usize,
     pub clients: usize,
     pub browse_per_minute: u32,
+    pub signed_in_per_minute: u32,
     pub control_per_minute: u32,
 }
 
@@ -29,6 +36,7 @@ impl Default for ShieldLimits {
             active: DEFAULT_SHIELD_MAX_ACTIVE,
             clients: 4096,
             browse_per_minute: 120,
+            signed_in_per_minute: 600,
             control_per_minute: 2400,
         }
     }
@@ -105,6 +113,7 @@ impl OriginShield {
         }
         let budget = match class {
             OriginClass::Browse => self.limits.browse_per_minute,
+            OriginClass::SignedIn => self.limits.signed_in_per_minute,
             OriginClass::Control => self.limits.control_per_minute,
         };
         let counter = state.clients.entry(key).or_insert((window, 0));

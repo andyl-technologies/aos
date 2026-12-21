@@ -431,6 +431,7 @@ fn OrganizationAudit(client: ApiClient, organization: String) -> impl IntoView {
                             scope,
                             page_size: 50,
                             page_token,
+                            ..Default::default()
                         },
                     )
                     .await

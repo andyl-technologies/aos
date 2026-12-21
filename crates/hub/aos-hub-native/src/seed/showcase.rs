@@ -7,8 +7,9 @@
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
+use sha2::{Digest as _, Sha256};
 
-use crate::db::Database;
+use crate::db::{Database, NewSurfacePlacementSpec, OrgQuota, SurfaceTarget};
 use crate::domain::Role;
 
 /// Returns whether a server is reachable only from the machine it runs on.
@@ -28,9 +29,13 @@ pub fn is_private_to_this_machine(listen_addr: SocketAddr, external_url: &str) -
 
 /// Adds demo content and instance access for the demo account.
 ///
+/// Nobody can sign in as the invented colleagues: they have no password, and
+/// the invitation's secret is discarded.
+///
 /// # Errors
 ///
-/// Returns an error when the demo account is missing or the database fails.
+/// Returns an error when the demo organization is missing or the database
+/// fails.
 pub async fn furnish(db: &Database) -> Result<()> {
     let user = db
         .find_or_create_user(super::DEMO_EMAIL)
@@ -39,6 +44,110 @@ pub async fn furnish(db: &Database) -> Result<()> {
     db.grant_membership("user", user, "instance", Role::Owner.as_str())
         .await
         .context("granting the demo account instance access")?;
+
+    let org = db
+        .org_by_slug(super::DEMO_ORG)
+        .await?
+        .context("the demo organization is missing")?;
+    add_people(db, org.id, &org.stable_id)
+        .await
+        .context("adding demo people")?;
+    add_resources(db, org.id, &org.stable_id)
+        .await
+        .context("adding demo resources")?;
+
+    let second = db
+        .create_org_with_owner("acme", "Acme Robotics", user)
+        .await?;
+    db.create_project(second, "", "Acme Robotics root").await?;
+    Ok(())
+}
+
+async fn add_people(db: &Database, org: i64, scope: &str) -> Result<()> {
+    for (email, name, role) in [
+        ("ada@example.com", "Ada Moreno", Role::Admin),
+        ("lin@example.com", "Lin Okafor", Role::Maintainer),
+        ("sam@example.com", "Sam Whitfield", Role::Viewer),
+    ] {
+        let person = db.create_user(email, Some(name)).await?;
+        db.grant_membership("user", person, scope, role.as_str())
+            .await?;
+    }
+
+    let robot = db.create_service_account(org, "release-bot").await?;
+    db.grant_membership("service_account", robot, scope, Role::Maintainer.as_str())
+        .await?;
+
+    let unusable_token = hex::encode(Sha256::digest(uuid::Uuid::new_v4().as_bytes()));
+    let next_week = aos_hub_model::clock::now_unix_secs() + 7 * 24 * 60 * 60;
+    db.create_invitation(
+        org,
+        "jo@example.com",
+        scope,
+        Role::Viewer.as_str(),
+        &unusable_token,
+        next_week,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn add_resources(db: &Database, org: i64, scope: &str) -> Result<()> {
+    db.create_project(org, "platform", "Platform").await?;
+    db.create_delivery_domain(
+        scope,
+        Some(org),
+        "packages.example.com",
+        "seed-delivery-domain",
+    )
+    .await?;
+    db.set_org_quota(
+        org,
+        &OrgQuota {
+            max_bytes: Some(50 * 1024 * 1024 * 1024),
+            max_objects: Some(100_000),
+            max_registries: Some(10),
+            max_tokens: Some(25),
+        },
+    )
+    .await?;
+
+    let cache = db
+        .create_binary_cache(
+            Some(org),
+            "demo/builds",
+            "CI builds",
+            "private",
+            40,
+            "zstd",
+            true,
+        )
+        .await?;
+    let cache = db
+        .binary_cache_by_id(cache)
+        .await?
+        .context("the demo cache disappeared")?;
+    // The registries' seeding already let this organization use the binding.
+    let binding = db
+        .instance_default_binding()
+        .await?
+        .context("the default storage binding is missing")?;
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::BinaryCache(cache.id),
+            name: "primary".into(),
+            binding_id: binding.id,
+            prefix: "caches/builds".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await?;
+    db.observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await?;
     Ok(())
 }
 
