@@ -536,6 +536,30 @@ impl ConsoleRoute {
         resolve_registry(&segments)
     }
 
+    /// Resolves the URL of one guided change below a management scope.
+    ///
+    /// Changes live at `{scope root}/actions/{key}`. The returned route selects
+    /// the scope overview, and the returned key is only syntactically valid: the
+    /// server still decides whether that action exists for the scope.
+    #[must_use]
+    pub fn resolve_action(path: &str) -> Option<(Self, String)> {
+        let (root, key) = path.rsplit_once("/actions/")?;
+        if key.contains('/') || !canonical_segment(key) {
+            return None;
+        }
+
+        // Inventory pages have no single resource, so only creation actions
+        // reach them; the caller's action table enforces that distinction.
+        let route = Self::resolve(root)?;
+        (route.page.key == "overview").then(|| (route, key.to_string()))
+    }
+
+    /// Constructs the URL of one guided change in this scope.
+    #[must_use]
+    pub fn action_href(&self, key: &str) -> String {
+        format!("{}/actions/{key}", self.base_path)
+    }
+
     /// Returns the deterministic navigation for the resolved scope.
     #[must_use]
     pub fn navigation(&self) -> &'static [PageSpec] {
@@ -1161,6 +1185,30 @@ mod tests {
             "/acme/../main/-/settings/packages",
         ] {
             assert!(registry_catalog_redirect(path).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn guided_changes_resolve_only_below_a_scope_root() {
+        for (path, base) in [
+            ("/-/instance/actions/branding", "/-/instance"),
+            ("/-/orgs/actions/organization-create", "/-/orgs"),
+            ("/-/org/acme/actions/webhook-create", "/-/org/acme"),
+            ("/-/org/acme/caches/build/actions/gc-run", "/-/org/acme/caches/build"),
+            ("/acme/tools/main/-/settings/actions/visibility", "/acme/tools/main/-/settings"),
+        ] {
+            let (route, key) = ConsoleRoute::resolve_action(path).expect(path);
+            assert_eq!(route.base_path, base);
+            assert_eq!(route.action_href(&key), path);
+        }
+        for path in [
+            "/-/org/acme/members/actions/invite",
+            "/-/org/acme/actions/a/b",
+            "/-/org/acme/actions/",
+            "/-/org/acme/actions/..",
+            "/actions/visibility",
+        ] {
+            assert!(ConsoleRoute::resolve_action(path).is_none(), "{path}");
         }
     }
 

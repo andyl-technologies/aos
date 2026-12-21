@@ -43,6 +43,7 @@
 //! `serve --dev --seed` is safe to leave on across restarts.
 
 mod publication;
+pub mod showcase;
 
 use std::net::SocketAddr;
 use std::path::Path;

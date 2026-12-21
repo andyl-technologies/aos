@@ -375,70 +375,17 @@ pub fn page_with_session(
     state: &StateLine,
     session: &SessionIndicator,
 ) -> String {
-    let mut statline = String::new();
-    if let Some(commit) = &state.surface_commit {
-        let short: String = commit.chars().take(12).collect();
-        let _ = write!(statline, "surface {}", escape(&short));
+    crate::web::shell::Document {
+        title,
+        crumbs,
+        sidebar: None,
+        // Callers build this fragment from escaped parts.
+        body: maud::Html::from_already_escaped(body.to_string()),
+        state,
+        session,
+        flash: None,
     }
-    if let Some(at) = state.indexed_at {
-        if !statline.is_empty() {
-            statline.push_str(" · ");
-        }
-        let _ = write!(statline, "indexed at unix {at}");
-    }
-    if let Some(s) = &state.state
-        && s != "fresh"
-    {
-        if !statline.is_empty() {
-            statline.push_str(" · ");
-        }
-        let _ = write!(statline, "index state: {}", escape(s));
-    }
-    if !statline.is_empty() {
-        statline.push_str(" · ");
-    }
-    statline.push_str(app_version());
-    if let Some(started) = state.started {
-        // A page that does no I/O renders in sub-millisecond time — and on the
-        // Cloudflare Worker the wall clock (`Date.now()`) only advances across
-        // I/O, so an I/O-free page always measures exactly 0. Render that as
-        // "<1ms" so the footer reads as "instant" rather than looking broken.
-        let ms = started.elapsed().as_millis();
-        if ms == 0 {
-            statline.push_str(" · rendered <1ms");
-        } else {
-            let _ = write!(statline, " · rendered {ms}ms");
-        }
-    }
-
-    // The brand is operator-configurable through instance settings.
-    let brand = effective_brand();
-    let header = masthead(&brand, &site_tagline(), crumbs, &session.render());
-    let page_title = page_title(&brand, title);
-    // The announcement banner (when set) sits above the content on every page;
-    // the footer carries the configured legal/contact links beside the statline.
-    let announcement = announcement_html();
-    let footer_links = footer_links_html();
-
-    format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>{page_title}</title>\n\
-         <script src=\"/_assets/theme.js?v={ver}\"></script>\n\
-         <link rel=\"stylesheet\" href=\"/_assets/style.css?v={ver}\">\n\
-         <script src=\"/_assets/app.js?v={ver}\" defer></script>\n</head>\n<body>\n\
-         <a class=\"skip-link\" href=\"#main-content\">Skip to content</a>\
-         {header}\n\
-         {announcement}\
-         <main id=\"main-content\">\n{body}\n</main>\n\
-         <footer class=\"statline\">{statline}{footer_links}\
-         <button class=\"theme-toggle\" type=\"button\" data-theme-toggle \
-         title=\"Switch theme: system, light, dark\">Theme: \
-         <span data-theme-label=\"system\">System</span>\
-         <span data-theme-label=\"light\">Light</span>\
-         <span data-theme-label=\"dark\">Dark</span></button></footer>\n</body>\n</html>\n",
-        ver = crate::web::assets::asset_version(),
-    )
+    .render()
 }
 
 // -- table variants + small primitives -------------------------------------
@@ -1515,8 +1462,8 @@ mod tests {
         assert!(html.contains("class=\"token-head\""));
         assert!(html.contains("class=\"token-permissions\""));
         assert!(html.contains("<a class=\"token-manage\" href=\"/andyl/main/-/settings/tokens\">"));
-        assert!(html.contains("<a href=\"/-/instance\"><svg class=\"menu-icon\""));
-        assert!(html.contains("</svg>settings</a>"));
+        assert!(html.contains("<a href=\"/-/instance\" data-primary><svg class=\"menu-icon\""));
+        assert!(html.contains("</svg>Settings</a>"));
         assert!(html.contains(&format!("title=\"{id}\"")));
         assert!(html.contains(">0123456789ab…</code>"));
         assert!(!html.contains("<th>permissions</th>"));

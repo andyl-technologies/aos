@@ -60,6 +60,7 @@ pub mod release_pages;
 pub mod render;
 pub mod runtime_documentation;
 pub mod session;
+pub(crate) mod shell;
 pub mod status_pages;
 pub mod toml_highlight;
 

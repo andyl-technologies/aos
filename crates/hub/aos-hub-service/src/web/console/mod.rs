@@ -1,9 +1,10 @@
-//! Shared authentication routes and browser-console shell.
+//! Shared authentication routes and server-rendered management pages.
 //!
 //! Native Hub and Cloudflare Worker deployments mount the same login/account
-//! ceremonies and the same authenticated application shell. Management data
-//! and mutations do not have a second Web-only server implementation: the
-//! browser application invokes the generated Connect API used by the CLI.
+//! ceremonies and the same [`manage`] pages. Management does not have a second
+//! authorization path: pages and guided actions call the same
+//! [`RpcService`](crate::service::RpcService) methods as the Connect API and
+//! the CLI, with a short-lived bearer minted from the browser session.
 //!
 //! The pre-auth `/login`, `/login/password`, `/auth/passkey/begin`, and
 //! `/activate` paths are shared: they meter on the [`CLIENT_IP_HEADER`] each
@@ -12,6 +13,7 @@
 //! token exchange and JWKS fetch go through the [`HttpClient`] port.
 
 pub mod handlers;
+pub mod manage;
 pub mod manifest;
 pub mod nested;
 pub mod ports;

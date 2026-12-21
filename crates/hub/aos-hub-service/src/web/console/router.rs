@@ -1,12 +1,12 @@
-//! Authentication endpoints and the canonical browser-console application shell.
+//! Authentication endpoints and server-rendered management pages.
 //!
-//! Management reads and mutations use the generated Connect API. This router
-//! retains only authentication/account ceremonies plus exact GET deep links
-//! from [`aos_hub_ui`]. Native and Worker deployments mount this
-//! same router, so neither runtime can retain a server-rendered management form
-//! or a private mutation alias.
+//! Management pages and guided actions are declared by [`aos_hub_ui`] and
+//! rendered by [`manage`](super::manage), which calls the same service methods
+//! as the Connect API. Native and Worker deployments mount this same router,
+//! so neither runtime can grow a private management surface.
 
 use axum::Router;
+use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
@@ -103,23 +103,34 @@ impl DeclaredRouter {
     }
 }
 
-async fn management_app(state: SharedState, headers: HeaderMap, uri: Uri) -> Response {
+async fn management(
+    state: SharedState,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
     if let Some(destination) = aos_hub_ui::registry_catalog_redirect(uri.path()) {
         return axum::response::Redirect::to(&destination).into_response();
     }
-    if aos_hub_ui::ConsoleRoute::resolve(uri.path()).is_none() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    handlers::management_app(from_state(state), headers, uri).await
+    super::manage::serve(from_state(state), method, uri, headers, body).await
 }
 
 fn management_get() -> MethodRouter<SharedState> {
     get(
         |State(state): State<SharedState>, headers: HeaderMap, uri: Uri| {
-            send_bridge(management_app(state, headers, uri))
+            send_bridge(management(state, Method::GET, headers, uri, Bytes::new()))
         },
     )
     .head(method_not_allowed)
+}
+
+fn management_action() -> MethodRouter<SharedState> {
+    management_get().post(
+        |State(state): State<SharedState>, headers: HeaderMap, uri: Uri, body: Bytes| {
+            send_bridge(management(state, Method::POST, headers, uri, body))
+        },
+    )
 }
 
 /// Builds the shared authentication and browser-console router.
@@ -403,5 +414,17 @@ pub fn console_router(deps: ConsoleDeps) -> Router {
         )
         .route("/{registry}/-/settings", management_get())
         .route("/{registry}/-/settings/{page}", management_get())
+        .route("/-/instance/actions/{action}", management_action())
+        .route("/-/orgs/actions/{action}", management_action())
+        .route("/-/org/{org}/actions/{action}", management_action())
+        .route("/-/caches/{cache}/actions/{action}", management_action())
+        .route(
+            "/-/org/{org}/caches/{cache}/actions/{action}",
+            management_action(),
+        )
+        .route(
+            "/{registry}/-/settings/actions/{action}",
+            management_action(),
+        )
         .finish(deps)
 }

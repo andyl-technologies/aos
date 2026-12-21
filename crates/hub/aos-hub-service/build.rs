@@ -30,6 +30,9 @@ fn main() -> io::Result<()> {
     let app_js = read_static(&manifest_dir, "src/web/static_assets/app.js")?;
     let theme_js = read_static(&manifest_dir, "src/web/static_assets/theme.js")?;
 
+    let hub_css = read_static(&manifest_dir, "src/web/static_assets/hub.css")?;
+    let hub_js = read_static(&manifest_dir, "src/web/static_assets/hub.js")?;
+
     let console_js = stage(
         "AOS_HUB_CONSOLE_JS",
         &output.join("hub-console.js"),
@@ -57,6 +60,8 @@ fn main() -> io::Result<()> {
     hasher.update(&stylesheet);
     hasher.update(&app_js);
     hasher.update(&theme_js);
+    hasher.update(&hub_css);
+    hasher.update(&hub_js);
     hasher.update(&console_js);
     hasher.update(&console_wasm);
     hasher.update(&console_css);

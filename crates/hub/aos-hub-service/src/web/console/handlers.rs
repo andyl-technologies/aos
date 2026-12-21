@@ -26,7 +26,7 @@ mod magic_logout;
 mod oauth;
 mod oidc;
 mod passkeys;
-mod session;
+pub(in crate::web::console) mod session;
 
 pub(crate) use account::{account, account_revoke_all_sessions, account_set_password};
 pub(crate) use invitations::{
@@ -42,7 +42,7 @@ pub(crate) use passkeys::{
 };
 pub use session::CLIENT_IP_HEADER;
 pub(crate) use session::{
-    RequestStart, management_app, reauth, reauth_form, resolved_client_ip, session_token,
+    RequestStart, reauth, reauth_form, resolved_client_ip, session_token,
 };
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -138,6 +138,8 @@ fn open_regular_nofollow_at_rejects_symlinks_and_hardlinks() {
     assert!(open_regular_nofollow_at(&dir_fd, OsStr::new("real.txt"), false).is_ok());
 }
 
+// rustix offers no `mknodat` on macOS, so the FIFO cannot be created there.
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 fn open_regular_nofollow_at_rejects_fifo_without_blocking() {
     let dir = TempDir::new().unwrap();

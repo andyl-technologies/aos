@@ -225,7 +225,14 @@ async fn deleted_browser_owner_slot_reuse_cannot_revive_retained_session_bearer(
 async fn management_app_preserves_return_to_on_unauthenticated_redirect() {
     let (deps, _, _) = fixture().await;
     let uri: axum::http::Uri = "/-/org/acme/registries".parse().unwrap();
-    let response = management_app(deps, HeaderMap::new(), uri).await;
+    let response = crate::web::console::manage::serve(
+        deps,
+        axum::http::Method::GET,
+        uri,
+        HeaderMap::new(),
+        axum::body::Bytes::new(),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         response.headers().get(header::LOCATION).unwrap(),

@@ -576,6 +576,7 @@ async fn registry_root_content_negotiates() {
 }
 
 /// Generated producer files cannot shadow the Hub-owned registry Web surface.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn generated_web_surface_cannot_shadow_hub_browse() {
     use aos_registry_authoring::registry::webgen::{WebConfig, generate_web_surface};

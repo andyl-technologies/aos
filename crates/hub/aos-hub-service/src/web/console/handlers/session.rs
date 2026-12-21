@@ -68,9 +68,9 @@ pub(crate) fn internal(err: anyhow::Error) -> Response {
 ///
 /// Built by [`require_session`] from the request's `__Host-aos_session` cookie.
 pub(crate) struct Session {
-    pub(super) secret: String,
-    pub(super) auth: DbSession,
-    pub(super) email: String,
+    pub(in crate::web::console) secret: String,
+    pub(in crate::web::console) auth: DbSession,
+    pub(in crate::web::console) email: String,
 }
 
 /// Load and validate the request's session, or return a redirect to `/login`.
@@ -92,7 +92,7 @@ pub(crate) async fn require_session(
 }
 
 /// Loads a session and preserves one validated destination through login.
-pub(super) async fn require_session_with_return(
+pub(in crate::web::console) async fn require_session_with_return(
     deps: &ConsoleDeps,
     headers: &HeaderMap,
     return_to: Option<&str>,
@@ -136,12 +136,12 @@ impl Session {
     }
 
     /// The session's current effective grants.
-    pub(super) async fn grants(&self, db: &Database) -> anyhow::Result<Vec<(Scope, Role)>> {
+    pub(in crate::web::console) async fn grants(&self, db: &Database) -> anyhow::Result<Vec<(Scope, Role)>> {
         db.effective_scopes(self.principal()).await
     }
 
     /// The CSRF synchronizer token bound to this session.
-    pub(super) fn csrf(&self) -> String {
+    pub(in crate::web::console) fn csrf(&self) -> String {
         mint_csrf_token(&self.secret)
     }
 
@@ -159,7 +159,7 @@ impl Session {
         }
     }
 
-    pub(super) fn api_bearer(&self, deps: &ConsoleDeps) -> anyhow::Result<String> {
+    pub(in crate::web::console) fn api_bearer(&self, deps: &ConsoleDeps) -> anyhow::Result<String> {
         let ttl = self
             .auth
             .expires_at
@@ -268,7 +268,7 @@ async fn session_token_inner(
     Ok(response)
 }
 
-async fn route_permissions(
+pub(in crate::web::console) async fn route_permissions(
     db: &Database,
     grants: &[(Scope, Role)],
     route: Option<&str>,
@@ -325,84 +325,11 @@ async fn route_permissions(
         .collect())
 }
 
-/// Serves the authenticated browser-application shell for a route advertisement.
-pub(crate) async fn management_app(
-    deps: ConsoleDeps,
-    headers: HeaderMap,
-    uri: axum::http::Uri,
-) -> Response {
-    let return_to = uri
-        .path_and_query()
-        .map_or_else(|| uri.path(), axum::http::uri::PathAndQuery::as_str);
-    let session = match require_session_with_return(&deps, &headers, Some(return_to)).await {
-        Ok(session) => session,
-        Err(response) => return *response,
-    };
-    let csrf = html_attribute(&session.csrf());
-    let brand = html_attribute(&crate::web::console_render::effective_brand());
-    let title = if brand.is_empty() { "AOS Hub" } else { &brand };
-    let chrome = crate::web::console_render::site_chrome_snapshot();
-    let tagline = html_attribute(&chrome.tagline);
-    let announcement = html_attribute(&chrome.announcement);
-    let tos_url = html_attribute(&chrome.tos_url);
-    let privacy_url = html_attribute(&chrome.privacy_url);
-    let support_url = html_attribute(&chrome.support_url);
-    let app_version = html_attribute(crate::web::console_render::app_version());
-    let container_gc_enabled = deps
-        .control
-        .as_ref()
-        .is_some_and(|control| control.container_rollout.garbage_collection);
-    let css = crate::web::assets::console_css_name();
-    let bootstrap = crate::web::assets::console_bootstrap_name();
-    let asset_version = crate::web::assets::asset_version();
-    let html = format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n\
-         <meta charset=\"utf-8\">\n\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>{title}</title>\n\
-         <meta name=\"aos-session-csrf\" content=\"{csrf}\">\n\
-         <meta name=\"aos-site-brand\" content=\"{brand}\">\n\
-         <meta name=\"aos-site-tagline\" content=\"{tagline}\">\n\
-         <meta name=\"aos-site-announcement\" content=\"{announcement}\">\n\
-         <meta name=\"aos-site-tos-url\" content=\"{tos_url}\">\n\
-         <meta name=\"aos-site-privacy-url\" content=\"{privacy_url}\">\n\
-         <meta name=\"aos-site-support-url\" content=\"{support_url}\">\n\
-         <meta name=\"aos-app-version\" content=\"{app_version}\">\n\
-         <meta name=\"aos-container-gc-enabled\" content=\"{container_gc_enabled}\">\n\
-         <script src=\"/_assets/theme.js?v={asset_version}\"></script>\n\
-         <link rel=\"stylesheet\" href=\"/_assets/style.css?v={asset_version}\">\n\
-         <link rel=\"stylesheet\" href=\"/_assets/{css}\">\n\
-         <script src=\"/_assets/app.js?v={asset_version}\" defer></script>\n\
-         <script type=\"module\" src=\"/_assets/{bootstrap}\"></script>\n\
-         </head>\n<body>\n\
-         <noscript>The AOS Hub management console requires JavaScript. \
-          <a href=\"/\">Browse registries</a> · \
-          <a href=\"/-/account\">Account</a> · \
-          <a href=\"/logout\">Log out</a></noscript>\n\
-         </body>\n</html>\n"
-    );
-    (
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; frame-ancestors 'none'",
-            ),
-            (header::X_FRAME_OPTIONS, "DENY"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (header::REFERRER_POLICY, "no-referrer"),
-        ],
-        html,
-    )
-        .into_response()
-}
-
 pub(super) fn html_attribute(value: &str) -> String {
     aos_core::text::escape_html(value)
 }
 
-pub(super) fn request_has_exact_origin(headers: &HeaderMap, external_url: &str) -> bool {
+pub(in crate::web::console) fn request_has_exact_origin(headers: &HeaderMap, external_url: &str) -> bool {
     let Some(origin) = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
@@ -742,7 +669,7 @@ pub(crate) fn resolved_client_ip(headers: &HeaderMap) -> String {
 }
 
 /// Extracts one named cookie value across all `Cookie` request headers.
-pub(super) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(in crate::web::console) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     let prefix = format!("{name}=");
     headers
         .get_all(header::COOKIE)

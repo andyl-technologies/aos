@@ -467,6 +467,8 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
         .route("/_assets/style.css", get(assets::stylesheet))
         .route("/_assets/app.js", get(assets::app_js))
         .route("/_assets/theme.js", get(assets::theme_js))
+        .route("/_assets/hub.css", get(assets::hub_css))
+        .route("/_assets/hub.js", get(assets::hub_js))
         .route("/_assets/{asset}", get(assets::console_asset))
         .route("/_assets/geist-sans-variable.woff2", get(assets::font_sans))
         .route("/_assets/geist-mono-variable.woff2", get(assets::font_mono))

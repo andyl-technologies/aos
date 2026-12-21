@@ -351,6 +351,8 @@ mod tests {
 
     use super::*;
 
+    // rustix offers no `mknodat` on macOS, so the FIFO cannot be created there.
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn read_regular_rejects_fifo_without_blocking() {
         let dir = TempDir::new().unwrap();

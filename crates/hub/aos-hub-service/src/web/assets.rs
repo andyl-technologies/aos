@@ -43,6 +43,15 @@ pub static THEME_JS: &str = include_str!("static_assets/theme.js");
 #[cfg(not(feature = "embedded-assets"))]
 pub static THEME_JS: &str = "";
 
+/// Styles for the shared page shell and management pages (`/_assets/hub.css`).
+#[cfg(feature = "embedded-assets")]
+pub static HUB_CSS: &str = include_str!("static_assets/hub.css");
+
+/// Progressive enhancement for forms, search, and live status
+/// (`/_assets/hub.js`). Every page works without it.
+#[cfg(feature = "embedded-assets")]
+pub static HUB_JS: &str = include_str!("static_assets/hub.js");
+
 /// The generated browser-console ES module.
 #[cfg(feature = "embedded-assets")]
 pub static CONSOLE_JS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hub-console.js"));
@@ -151,6 +160,40 @@ pub async fn app_js() -> Response {
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         APP_JS,
+    )
+        .into_response()
+}
+
+/// Serves the page shell and management stylesheet with a one-hour cache.
+pub async fn hub_css() -> Response {
+    #[cfg(not(feature = "embedded-assets"))]
+    return StatusCode::NOT_FOUND.into_response();
+
+    #[cfg(feature = "embedded-assets")]
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        HUB_CSS,
+    )
+        .into_response()
+}
+
+/// Serves the management enhancement script with a one-hour cache.
+pub async fn hub_js() -> Response {
+    #[cfg(not(feature = "embedded-assets"))]
+    return StatusCode::NOT_FOUND.into_response();
+
+    #[cfg(feature = "embedded-assets")]
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        HUB_JS,
     )
         .into_response()
 }
@@ -354,6 +397,8 @@ mod tests {
         hasher.update(STYLESHEET.as_bytes());
         hasher.update(APP_JS.as_bytes());
         hasher.update(THEME_JS.as_bytes());
+        hasher.update(HUB_CSS.as_bytes());
+        hasher.update(HUB_JS.as_bytes());
         hasher.update(CONSOLE_JS);
         hasher.update(&wasm);
         hasher.update(CONSOLE_CSS);

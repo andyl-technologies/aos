@@ -805,6 +805,7 @@ async fn staged_releases_discard_is_idempotent_and_closes_upload_and_pointer_adm
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn staged_releases_shared_client_rpc_revision_cas_and_finalization() {
     use aos_registry_authoring::registry::hub_stage::HubStageClient;

@@ -1435,7 +1435,13 @@ async fn maybe_seed_dev(
     )
     .await
     {
-        Ok(aos_hub_native::seed::SeedOutcome::Seeded(report)) => report.print(),
+        Ok(aos_hub_native::seed::SeedOutcome::Seeded(report)) => {
+            use aos_hub_native::seed::showcase;
+            if showcase::is_private_to_this_machine(listen_addr, external_url) {
+                showcase::furnish(db).await?;
+            }
+            report.print();
+        }
         Ok(aos_hub_native::seed::SeedOutcome::AlreadySeeded) => {
             tracing::info!("seed skipped: demo data already present");
         }
