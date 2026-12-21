@@ -117,16 +117,18 @@ router on both runtimes (`crates/hub/aos-hub-service/src/auth/`):
   Email-first login routes an address in a captured domain to that
   organization's provider.
 
-The console's browser application exchanges its session and CSRF
-(cross-site request forgery) token for an in-memory access JWT at
-`POST /-/auth/session-token` and then calls the same API as the CLI
-([control-plane.md](control-plane.md#browser-authentication)).
+Management pages use the session directly: the Hub calls its own API on the
+person's behalf while rendering the page
+([control-plane.md](control-plane.md#management-pages)).
 
 ## Audit and offboarding
 
-Every mutation records an append-only audit entry: who did what, at which
-scope, with cross-references to the configuration change-set and any git
-history it produced (`AuditService`). Organization deletion is a soft delete
+Audit entries are append-only and record who did what, at which scope, with cross-references to the configuration change-set and any git
+history it produced (`AuditService`). Coverage is incomplete: some plan-applied
+mutations commit without an entry or an outbox event. These include access
+tokens, service accounts, signing keys, registry and cache creation, storage
+bindings and credentials, placements, and retention rules. Their
+`topology_plans` rows still record the actor and time. Organization deletion is a soft delete
 with a grace window; a purge job hard-deletes expired organizations, and an
 organization export contains token metadata but never usable credentials. A
 user cannot be deleted while they are the sole owner of an organization.

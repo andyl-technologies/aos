@@ -37,22 +37,24 @@ missing interface is never treated as an implicit exclusion.
 The Connect API is the sole management authority:
 
 ```text
-browser session --CSRF exchange--> five-minute access JWT --+
-                                                            |
-aos hub login --> access JWT + refresh credential ----------+--> aos.hub.v1
-                                                            |
-service account --> access token --> access JWT ------------+
+management page --session bearer, in process------------+
+                                                        |
+aos hub login --> access JWT + refresh credential ------+--> aos.hub.v1
+                                                        |
+service account --> access token --> access JWT --------+
 ```
 
 The credential terms (access token, access JWT, refresh credential) are
 defined in [tenancy-and-auth.md](tenancy-and-auth.md#credentials).
 
-The Web application does not submit management forms to bespoke HTTP handlers.
-The CLI does not inspect Hub storage or invoke hidden operator endpoints. Both
-clients serialize the generated ProtoJSON request types and consume the same
-response and error contracts.
+Management pages call the same service methods as the Connect API, inside the
+Hub process and with a bearer minted from the signed-in session. Those methods
+check access, plan, and apply. The pages add presentation: they turn a form
+into the generated request types and turn plans and failures into plain
+language. The CLI does not inspect Hub storage or invoke hidden operator
+endpoints; it serializes the generated ProtoJSON request types.
 
-Every browser and CLI unary request sends the shared
+Every unary request over the network sends the shared
 `connect-protocol-version: 1` contract exported by `aos-hub-api`; the
 native and Worker dispatchers reject a missing, repeated, or different value.
 This is one protocol constant used by all clients and servers, not parallel
@@ -65,29 +67,14 @@ page. The API remains the sole authority for live invite-only and signup-domain
 policy when the user plans creation; route visibility does not duplicate or
 bypass that policy.
 
-A Web route's organization slug is only a locator. Before an organization page
-lists or creates scoped infrastructure, the client calls `GetOrganization` and
-uses the returned immutable `authorization_scope_key`. It carries the slug
-separately only for API references whose declared identity is a human-facing
-organization name. Constructing `org:{slug}` or parsing a stable scope back
-into a slug is forbidden.
+A Web route's organization slug is only a locator. The request resolves it once
+to the immutable authorization scope, and every permission on the page is
+evaluated against that scope from live grants. Constructing `org:{slug}` or
+parsing a stable scope back into a slug is forbidden.
 
-Web inventory is complete rather than viewport-sized: every paginated list
-follows opaque `next_page_token` values to exhaustion. The shared browser
-transport rejects a repeated non-empty token, so a server pagination cycle
-fails visibly instead of spinning or silently truncating the resource graph.
-Malformed tokens are rejected even when the selected inventory is empty.
-
-The browser exchanges its short-lived management session when client-side
-history crosses a canonical settings-scope root. Sibling pages under one
-instance, organization, registry, or cache root share the same permission set
-and retain the mounted shell during navigation. Route permissions therefore
-always describe the exact current scope; a permission union obtained for a
-global inventory is never reused to render an organization, registry, or cache
-editor. When a scope crossing does require a new session, the application
-retains the previous shell through the transition instead of replacing the
-viewport with a loading page. Destination workflows own localized loading
-states for their panels.
+Long lists are paged with the API's opaque `next_page_token`, carried in the
+address so that a page can be linked and reloaded. Malformed tokens are
+rejected even when the selected inventory is empty.
 
 Every durable desired-state mutation follows one interaction:
 
@@ -131,76 +118,84 @@ account, invitation, and public browsing routes listed below. The service
 authorization implementation is the authority for each method's permission and
 scope.
 
-The native console integration suite exercises a zero-membership session
-exchange. The real-workerd deployment fixture (`pkgs/tools/aos-hub-worker-do-e2e.nix`)
-exchanges a browser session and completes an authenticated read plus one
-reviewed plan/apply mutation through the production Worker route stack.
+The native console integration suite renders management pages, checks that they
+reveal nothing to people without access, and checks that changes require the
+form token. The real-workerd deployment fixture
+(`pkgs/tools/aos-hub-worker-do-e2e.nix`) completes an authenticated read plus
+one reviewed plan/apply mutation through the production Worker route stack.
 
-## Browser application boundary
+## Management pages
 
-The management application (`crates/hub/aos-hub-console`) is a Rust/Leptos
-workspace member rendered entirely in the browser (client-side rendering). It
-imports
-the wasm-clean messages and generated Connect paths from `aos-hub-api` and
-uses a typed transport over browser `fetch`. It does not maintain handwritten
-wire structs or method URLs.
+Management pages are rendered on the server with [Maud](https://maud.lambda.xyz)
+templates in `crates/hub/aos-hub-service/src/web/console/manage`. That crate
+compiles for native and `wasm32`, so the native, hybrid, and Worker deployments
+serve the same pages from the same code. There is no client application:
 
-The bundle is compiled with the repository Rust toolchain for
-`wasm32-unknown-unknown`, processed by the version-matched `wasm-bindgen`, and
-installed as content-addressed JavaScript, WebAssembly, and CSS. Native and
-Worker packages consume that same derivation. The application shell is not
-cached; content-addressed assets are immutable. The generated module exports
-the application mount entry point, and both runtime bootstrap modules call it
-explicitly after WebAssembly initialization. Packaging and Worker E2E gates
-reject a bootstrap that initializes the library without mounting the console.
+- the first response already contains the content and only what the caller may
+  see;
+- a page works before, or without, its script; and
+- the browser never holds a bearer.
 
-The server shell loads the Hub's established `style.css` and `app.js` before
-the content-addressed console assets. The client renders the same masthead,
-session links, settings navigation, page measure, controls, forms, tables,
-badges, attached-help behavior, focus behavior, responsive disclosure, and
-version statline with configured legal links used by the server-rendered
-pages. The management shell does not expose transport implementation labels.
-Console CSS is strictly additive: packaging fails if it declares a root theme,
-forces a color scheme, selects a replacement font, or introduces
-dashboard-style elevation, so public, login, account, and other
-server-rendered pages keep their appearance.
+First-party scripts under `/_assets/` only enhance the page: live field checks,
+suggestions, form steps, copy buttons, and the command palette. They are plain
+JavaScript, and the content security policy forbids inline and third-party
+scripts. File uploads are the one management feature that requires a script.
 
-The client owns:
+### Guided changes
 
-- scoped navigation and deep-link routing;
-- API reads, pagination, and permission-aware rendering;
-- typed editors and semantic plan review;
-- operation status, cancellation, and retry;
-- direct/proxy and multipart cache-object and publication uploads.
+Every change implements the `Action` trait and lives at
+`{scope}/actions/{key}` below its settings scope. The framework in `action.rs`
+and `serve.rs` owns the parts that must behave the same everywhere:
 
-Bearer credentials, secret values, and upload authorization material are never
-persisted by the application. Secret inputs are one-way fields or references,
-and a newly issued secret is shown exactly once.
+```text
+GET  form ---> POST check    live field corrections (JSON)
+          |--> GET  suggest  choices for a field (JSON)
+          `--> POST review -> plan -> what will change -> POST apply -> outcome
+                    ^                        |                 |
+                    `---- edit, draft kept --+-- expired, stale'
+```
 
-## Browser authentication
+- **Review carries the plan, not trust.** Hidden fields hold the plan ID,
+  confirmation hash, and idempotency key. The service checks all three again
+  when the plan is applied, so changing them can only cause a refusal.
+- **Drafts survive.** Validation errors, stale plans, and expired reviews return
+  to the form with the values still filled in.
+- **Ceremony follows risk.** `Quick` changes apply directly unless the plan has a
+  warning. `Review` changes show their effects first. `Destructive` changes also
+  require typing the resource's name, which the server checks. No level skips
+  planning.
+- **Links never change anything.** A link can prefill a form and, when nothing is
+  left to ask, open its review. It never does this for a `Quick` change, because
+  opening the link would then apply it.
+- **Writes require the form token.** Every POST carries the session's CSRF token.
 
-`POST /-/auth/session-token` is the only bridge from a browser session to the
-Connect API. It requires:
+A newly issued secret is rendered once, in the response that created it, and is
+never stored by the page.
 
-- a valid HttpOnly session cookie;
-- an allowed same-origin request;
-- the session's CSRF proof; and
-- an unexpired user and membership state.
+### Server-side access
 
-The request names the current canonical deep link in `x-aos-console-route`.
-The Hub resolves that route to its immutable authorization scope and evaluates
-permissions from live grants; an unknown or mismatched route produces an empty
-permission set. The `no-store` response contains a five-minute access JWT,
-principal summary, effective grants, and the evaluated route permissions. The
-application holds it only in memory and filters navigation from those
-server-evaluated capabilities. After one API `401`, the application may
-exchange once and retry once. A second failure navigates to
-`/login?next=<current-deep-link>`.
+A page resolves the session, scope, and live permissions once per request.
+Navigation and buttons follow those permissions, and the service checks them
+again for every call. A person without access gets the same not-found page as
+for an address that does not exist.
+
+Some pages also read facts that no API method exposes, such as an
+organization's storage limit. These reads stay behind the page's own permission
+check and never decide whether a change is allowed.
+
+## Browser session exchange
+
+`POST /-/auth/session-token` exchanges a browser session for a five-minute
+access JWT. The management pages do not use it. It serves scripts and tests that
+sign in like a browser and then call the Connect API. It requires a valid
+HttpOnly session cookie, an allowed same-origin request, the session's CSRF
+proof, and an unexpired user and membership state. The request may name a
+management address in `x-aos-console-route`; the response then lists the
+permissions evaluated for that address, or none when it is unknown.
 
 Login, account password and passkey management, session revocation, OIDC
-callbacks, invitation redemption, and device approval are server-rendered.
-They establish or alter authentication state and are not management API
-shortcuts. The sign-in methods themselves are described in
+callbacks, invitation redemption, and device approval establish or alter
+authentication state. The sign-in methods are described in
 [tenancy-and-auth.md](tenancy-and-auth.md#credentials).
 
 ## CLI authentication and profiles
@@ -371,15 +366,17 @@ upload ticket.
 
 ## Server-rendered routes
 
-Canonical management GET URLs are application deep links that return the
-console shell. Management has no server-rendered POST routes, redirects,
-aliases, dual-write paths, or feature flags; every management mutation is an
-`aos.hub.v1` call. The server-rendered route classes are limited to:
+All pages are rendered on the server. The route classes are:
 
+- management pages, and their guided changes under `/actions/`;
 - login, logout, OIDC, magic-link, and passkey authentication;
 - account password, passkey, and session management;
 - invitation and device-code activation; and
 - public registry, package, release, channel, image, and byte-delivery pages.
+
+A management POST is a form around an `aos.hub.v1` plan and apply. It has no
+write path of its own, so the audit, idempotency, and concurrency rules are the
+API's.
 
 ## Public browser
 
