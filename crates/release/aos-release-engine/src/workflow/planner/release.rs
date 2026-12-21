@@ -5,6 +5,68 @@ use aos_release_format::state::ReleaseState;
 
 use super::{FinalizeImageTarget, Next, Options, Output, ReleaseFacts, Step};
 
+/// Returns the ordered registry and cache preparation steps that can overlap
+/// with pending image finalizations without crossing any manual gate.
+///
+/// Linux `finalize-image` targets depend only on `plan.json` and the built
+/// assemblies, while `prepare-registry -> [accept-transaction ->]
+/// finalize-registry -> finalize-cache` depend only on `plan.json`, `build/`,
+/// `inputs/source-registry`, and `inputs/container`. Returns an empty vector
+/// when no images are pending, any image output is incomplete, a manual gate
+/// blocks the next registry step, or the cache is already finalized.
+pub(in super::super) fn overlap_registry_steps(
+    release: &ReleaseFacts,
+    options: &Options,
+) -> Vec<Step> {
+    if release.global != Some(ReleaseState::Built) {
+        return Vec::new();
+    }
+    if release
+        .images
+        .iter()
+        .any(|image| image.output == Output::Incomplete)
+    {
+        return Vec::new();
+    }
+    if !release
+        .images
+        .iter()
+        .any(|image| image.output == Output::Absent)
+    {
+        return Vec::new();
+    }
+    if release.container_required && !release.container_input {
+        return Vec::new();
+    }
+
+    let mut steps = Vec::new();
+    let mut prepared = release.registry_prepared;
+    let mut finalized = release.registry_finalized;
+
+    if !prepared {
+        if !release.source_registry_input {
+            return steps;
+        }
+        steps.push(Step::PrepareRegistry);
+        prepared = true;
+    }
+    if prepared && !finalized {
+        if release.transaction_review_required && !release.transaction_accepted {
+            if options.accept_transaction {
+                steps.push(Step::AcceptTransaction);
+            } else {
+                return steps;
+            }
+        }
+        steps.push(Step::FinalizeRegistry);
+        finalized = true;
+    }
+    if finalized && !release.cache {
+        steps.push(Step::FinalizeCache);
+    }
+    steps
+}
+
 /// Returns the next release-wide step, or `None` once the bundle is verified.
 pub(in super::super) fn next_release_step(
     release: &ReleaseFacts,

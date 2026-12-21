@@ -115,6 +115,28 @@ pub(super) async fn run(
                         "{label} completed without changing the release state; inspect the work directory"
                     );
                 }
+                if let Step::FinalizeImages(targets) = &step {
+                    let registry_chain =
+                        planner::overlap_registry_steps(&observation.release, &options);
+                    if !registry_chain.is_empty() {
+                        let chain_labels = registry_chain
+                            .iter()
+                            .map(|item| item.describe(&destination.name))
+                            .collect::<Vec<_>>()
+                            .join(" -> ");
+                        printer.info(&format!("Running {label} concurrently with {chain_labels}"));
+                        driver
+                            .execute_images_with_registry_chain(
+                                targets,
+                                &registry_chain,
+                                &destination,
+                                &observation,
+                            )
+                            .await?;
+                        previous = Some(step);
+                        continue;
+                    }
+                }
                 printer.info(&format!("Running {label}"));
                 driver
                     .execute(&step, &destination, &observation)
