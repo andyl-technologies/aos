@@ -89,7 +89,8 @@ pub(crate) struct Problem {
 impl Problem {
     /// Explains a service failure.
     pub(crate) fn from_rpc(error: &RpcError) -> Self {
-        let detail = Some(sentence(error.message())).filter(|text| !text.is_empty());
+        let detail = Some(sentence(error.message()))
+            .filter(|text| !text.is_empty() && !is_database_statement(text));
         if let Some(problem) = Self::from_reason(error, detail.clone()) {
             return problem;
         }
@@ -247,6 +248,16 @@ fn status_of(error: &RpcError) -> u16 {
     }
 }
 
+/// Whether a service message quotes a database statement.
+///
+/// Some services report a failed precondition with the guarded statement
+/// itself. It helps nobody on this page and exposes the schema.
+fn is_database_statement(message: &str) -> bool {
+    message
+        .to_ascii_lowercase()
+        .contains("checked batch expected")
+}
+
 /// Capitalizes a service message and ends it with a period.
 pub(crate) fn sentence(message: &str) -> String {
     let message = message.trim();
@@ -277,6 +288,15 @@ mod tests {
         let problem = Problem::from_rpc(&error);
         assert_eq!(problem.recovery, Recovery::ReviewAgain);
         assert_eq!(problem.detail.as_deref(), Some("Plan expired."));
+    }
+
+    #[test]
+    fn database_statements_are_never_shown() {
+        let problem = Problem::from_rpc(&RpcError::FailedPrecondition(
+            "checked batch expected 1 affected rows, got 0 for UPDATE registries".into(),
+        ));
+        assert_eq!(problem.status, 422);
+        assert!(problem.detail.is_none());
     }
 
     #[test]
