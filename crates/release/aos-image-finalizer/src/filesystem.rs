@@ -210,9 +210,11 @@ pub async fn rebuild_initrd(
             maximum_archive_bytes,
         )
         .await?;
+    // Pin `-T8` (never `-T0`) for bit-for-bit deterministic output across hosts
+    // while keeping `-19` compression for the 192 MiB aarch64 initrd budget.
     let _ = zstd
         .run_to_new_file(
-            ["-19", "-T1", "-q", "-c", "--", path_text(&archive)?],
+            ["-19", "-T8", "-q", "-c", "--", path_text(&archive)?],
             None,
             output,
             maximum_bytes,
