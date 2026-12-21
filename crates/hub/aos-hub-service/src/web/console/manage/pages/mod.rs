@@ -22,6 +22,7 @@ mod people;
 mod placements;
 mod publishing;
 mod registry;
+mod uploads;
 
 use aos_hub_ui::ConsoleScope;
 use maud::Html;
