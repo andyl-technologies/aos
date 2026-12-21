@@ -56,7 +56,9 @@ fn parse_role_lines(lines: &[String]) -> Result<BTreeMap<String, String>, String
         };
         let (group, role) = (group.trim(), role.trim().to_lowercase());
         if group.is_empty() {
-            return Err(format!("Line {number} has no group before the equals sign."));
+            return Err(format!(
+                "Line {number} has no group before the equals sign."
+            ));
         }
         if Role::parse(&role).is_none() {
             return Err(format!(
@@ -452,6 +454,13 @@ impl Action for ConfigureSso {
 
         let first_time = current.is_none();
         let before = current.unwrap_or_default();
+        let changes = differences(&before, &request, first_time);
+        if changes.iter().all(Option::is_none) {
+            return Err(ActionError::field(
+                "unchanged",
+                "These are the current settings. Change something first, or cancel.",
+            ));
+        }
         let mut review = Review::planned(
             response,
             if first_time {
@@ -460,7 +469,7 @@ impl Action for ConfigureSso {
                 "change how your team signs in."
             },
         )?
-        .changes(differences(&before, &request, first_time))
+        .changes(changes)
         .confirm(if first_time {
             "Turn on single sign-on"
         } else {
@@ -468,15 +477,14 @@ impl Action for ConfigureSso {
         });
         // The service only says that sign-in may change; say what changes.
         review.warnings.clear();
-        if enforce && !before.enforce_sso {
+        if enforce && verified && !before.enforce_sso {
             review = review.warning(
                 "If the connection doesn't work, only owners can still sign in. Keep this browser signed in until you've tested it.",
             );
         }
         if enforce && !verified {
-            review = review.consequence(
-                "Nobody is required to use it until you verify an email domain.",
-            );
+            review = review
+                .consequence("Nobody is required to use it until you verify an email domain.");
         }
         if matches!(default_role, "owner" | "admin") {
             review = review.warning(format!(
@@ -537,7 +545,7 @@ fn differences(
     let mapping = |json: &str| role_lines(&parse_role_map(json));
 
     let secret = match (after.replace_client_secret, after.client_secret.is_empty()) {
-        (true, false) => Some(Change::add("Client secret", "Replaced with the one you entered")),
+        (true, false) => Some(Change::add("Client secret", "The one you entered")),
         (true, true) if before.client_secret_configured => {
             Some(Change::remove("Client secret", "Stored secret"))
         }
@@ -560,14 +568,22 @@ fn differences(
             before.jwks_uri.clone(),
             after.jwks_uri.clone(),
         ),
-        compare("Client ID", before.client_id.clone(), after.client_id.clone()),
+        compare(
+            "Client ID",
+            before.client_id.clone(),
+            after.client_id.clone(),
+        ),
         secret,
         compare(
             "Requested information",
             before.scopes.clone(),
             after.scopes.clone(),
         ),
-        compare("New people", people(before.allow_jit), people(after.allow_jit)),
+        compare(
+            "New people",
+            people(before.allow_jit),
+            people(after.allow_jit),
+        ),
         compare(
             "Role for everyone",
             roles::label(&before.default_role).to_string(),

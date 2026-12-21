@@ -121,7 +121,7 @@ fn reference_problem(reference: &str) -> Option<&'static str> {
     aos_hub_model::secret_version::validate_secret_version_ref(reference)
         .is_err()
         .then_some(
-            "Use the form provider://namespace/name/version, like vault://hub/webhook/1. Enter where the secret is stored, not the secret itself.",
+            "Use the form provider://namespace/name/version, like vault://hub/webhook/v1. Enter where the secret is stored, not the secret itself.",
         )
 }
 
@@ -168,9 +168,9 @@ impl Action for CreateWebhook {
         Ok(Form::new("Add a webhook", cx.page_href("webhooks"))
             .intro("The Hub sends a signed message to your address whenever something you choose happens.")
             .step(
-                Step::new("Address").field(
-                    Field::text("url", "Where should messages go?")
-                        .hint("A public https:// address of the system that receives them.")
+                Step::new("Address").about("The system that should hear about events.").field(
+                    Field::text("url", "Receiving address")
+                        .hint("Messages are sent here. It has to be a public https:// address.")
                         .placeholder("https://ci.example.com/hooks/hub")
                         .required()
                         .rule(Rule::HttpsUrl)
@@ -212,14 +212,14 @@ impl Action for CreateWebhook {
                         }
                     })
                     .field(
-                        Field::text("secret_version_ref", "Where the secret is stored")
-                            .hint("Like vault://hub/webhook/1. Never paste the secret itself.")
-                            .help("The form is provider://namespace/name/version. The provider is vault, worker, native, or secret, depending on how this Hub is set up. The version makes sure a changed secret is never used by surprise.")
-                            .placeholder("vault://hub/webhook/1")
+                        Field::text("secret_version_ref", "Secret location")
+                            .hint("Where the secret is stored, like vault://hub/webhook/v1. Never paste the secret itself.")
+                            .help("The form is provider://namespace/name/version. The provider is vault, worker, native, or secret, depending on how this Hub is set up. The version is “v” and a number, and makes sure a changed secret is never used by surprise.")
+                            .placeholder("vault://hub/webhook/v1")
                             .required(),
                     )
                     .field(
-                        Field::text("fingerprint", "Fingerprint of the secret")
+                        Field::text("fingerprint", "Secret fingerprint")
                             .hint("The SHA-256 of the secret: 64 characters, 0 to 9 and a to f. The Hub compares it, to catch a mix-up before anything is sent.")
                             .required(),
                     ),
@@ -371,12 +371,13 @@ impl Action for DeleteWebhook {
                 },
             )
             .await?;
-        let mut review = Review::planned(response, format!("stop sending events to {}.", webhook.url))?
-            .change(Change::remove("Webhook", &webhook.url))
-            .change(Change::remove("Events", summarize(&webhook.events)))
-            .consequence("Whatever acts on these messages stops being told.")
-            .consequence("Messages that are still waiting to be sent are dropped.")
-            .confirm("Delete webhook");
+        let mut review =
+            Review::planned(response, format!("stop sending events to {}.", webhook.url))?
+                .change(Change::remove("Webhook", &webhook.url))
+                .change(Change::remove("Events", summarize(&webhook.events)))
+                .consequence("Whatever acts on these messages stops being told.")
+                .consequence("Messages that are still waiting to be sent are dropped.")
+                .confirm("Delete webhook");
         // The service's warning is the last consequence in its own terms.
         review.warnings.clear();
         Ok(review)
@@ -410,7 +411,7 @@ mod tests {
     #[test]
     fn a_pasted_secret_is_refused_as_a_reference() {
         assert!(reference_problem("hunter2").is_some());
-        assert!(reference_problem("vault://hub/webhook/1").is_none());
+        assert!(reference_problem("vault://hub/webhook/v1").is_none());
         assert!(!is_fingerprint("hunter2"));
         assert!(is_fingerprint(&"a1".repeat(32)));
     }
@@ -418,8 +419,8 @@ mod tests {
     #[test]
     fn long_selections_are_summarized() {
         assert_eq!(summarize(&[]), "Everything");
-        let many = ["release.published", "channel.advanced", "index.completed"]
-            .map(ToString::to_string);
+        let many =
+            ["release.published", "channel.advanced", "index.completed"].map(ToString::to_string);
         assert_eq!(summarize(&many), "Release published, and 2 more");
     }
 }

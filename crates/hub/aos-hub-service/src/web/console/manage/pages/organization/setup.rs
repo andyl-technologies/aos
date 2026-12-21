@@ -250,9 +250,8 @@ impl Progress {
     }
 
     fn optional(&self, cx: &Cx, registry: &pb::Registry) -> Vec<Task> {
-        let open = |label: &str, key: &str| {
-            Some((label.to_string(), registry_href(&registry.slug, key)))
-        };
+        let open =
+            |label: &str, key: &str| Some((label.to_string(), registry_href(&registry.slug, key)));
         let verb = |done: bool| if done { "Review" } else { "Set up" };
         let mut tasks = vec![
             Task {

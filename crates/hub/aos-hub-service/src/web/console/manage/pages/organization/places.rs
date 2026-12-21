@@ -2,28 +2,34 @@
 
 use maud::{Html, html};
 
-use super::super::organization::shared;
+use super::shared;
 use crate::web::console::manage::cx::Cx;
 use crate::web::console::manage::form::{Choice, Field};
 use crate::web::console::manage::problem::PageError;
 
+/// Kind of the project that stands for the organization's top level.
+///
+/// Registries there belong to the organization directly, so a role on this
+/// project would give access to nothing. It is named in lists but not offered.
+const ROOT_PROJECT: &str = "Root project";
+
 /// One place a role can be given on.
 #[derive(Clone, Debug)]
-pub(super) struct Place {
+pub(in super::super) struct Place {
     /// Immutable key the service identifies the place by.
-    pub(super) key: String,
+    pub(in super::super) key: String,
     /// Address people recognize it by.
-    pub(super) name: String,
+    pub(in super::super) name: String,
     /// What it is, such as "Registry".
-    pub(super) kind: &'static str,
+    pub(in super::super) kind: &'static str,
 }
 
 /// Every place in the organization, the organization itself first.
-pub(super) struct Places(Vec<Place>);
+pub(in super::super) struct Places(Vec<Place>);
 
 impl Places {
     /// Loads the organization's projects, registries, and caches.
-    pub(super) async fn load(cx: &Cx) -> Result<Self, PageError> {
+    pub(in super::super) async fn load(cx: &Cx) -> Result<Self, PageError> {
         let organization = cx.organization().await?;
         let mut places = vec![Place {
             key: organization.authorization_scope_key.clone(),
@@ -31,10 +37,18 @@ impl Places {
             kind: "Whole organization",
         }];
         for project in shared::projects(cx, &organization.slug).await? {
-            places.push(Place {
-                key: project.authorization_scope_key,
-                name: format!("{}/{}", organization.slug, project.path),
-                kind: "Project",
+            places.push(if project.path.is_empty() {
+                Place {
+                    key: project.authorization_scope_key,
+                    name: project.name,
+                    kind: ROOT_PROJECT,
+                }
+            } else {
+                Place {
+                    key: project.authorization_scope_key,
+                    name: format!("{}/{}", organization.slug, project.path),
+                    kind: "Project",
+                }
             });
         }
         for registry in shared::registries(cx, &organization.slug).await? {
@@ -55,17 +69,17 @@ impl Places {
     }
 
     /// Returns the key of the whole organization.
-    pub(super) fn organization_key(&self) -> &str {
+    pub(in super::super) fn organization_key(&self) -> &str {
         self.0.first().map_or("", |place| place.key.as_str())
     }
 
     /// Finds a place by key.
-    pub(super) fn find(&self, key: &str) -> Option<&Place> {
+    pub(in super::super) fn find(&self, key: &str) -> Option<&Place> {
         self.0.iter().find(|place| place.key == key)
     }
 
     /// Finds a selected place, or the whole organization when none is selected.
-    pub(super) fn selected(&self, key: &str) -> Result<&Place, PageError> {
+    pub(in super::super) fn selected(&self, key: &str) -> Result<&Place, PageError> {
         if key.is_empty() {
             self.0.first().ok_or(PageError::NotFound)
         } else {
@@ -74,7 +88,7 @@ impl Places {
     }
 
     /// Describes a place in a sentence, such as "the registry acme/tools".
-    pub(super) fn describe(&self, key: &str) -> String {
+    pub(in super::super) fn describe(&self, key: &str) -> String {
         match self.find(key) {
             Some(_) if key == self.organization_key() => "the whole organization".to_string(),
             Some(place) => format!("the {} {}", place.kind.to_lowercase(), place.name),
@@ -83,11 +97,14 @@ impl Places {
         }
     }
 
+    fn offered(&self) -> impl Iterator<Item = &Place> {
+        self.0.iter().filter(|place| place.kind != ROOT_PROJECT)
+    }
+
     /// Asks where a role should apply.
-    pub(super) fn field(&self) -> Field {
+    pub(in super::super) fn field(&self) -> Field {
         let choices = self
-            .0
-            .iter()
+            .offered()
             .map(|place| Choice::new(&place.key, &place.name).about(place.kind))
             .collect();
         Field::select("scope", "Where does it apply?", choices)
@@ -98,13 +115,13 @@ impl Places {
     }
 
     /// Lets people switch between places, without JavaScript.
-    pub(super) fn picker(&self, cx: &Cx, selected: &str) -> Html {
+    pub(in super::super) fn picker(&self, cx: &Cx, selected: &str) -> Html {
         html! {
             @if self.0.len() > 1 {
                 form.toolbar method="get" action=(cx.here_with(&[])) {
                     label for="member-scope" { "Show access to" }
                     select #member-scope.input name="scope" {
-                        @for place in &self.0 {
+                        @for place in self.offered() {
                             option value=(place.key) selected[place.key == selected] {
                                 (place.name) " (" (place.kind.to_lowercase()) ")"
                             }

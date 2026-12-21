@@ -30,7 +30,10 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .map(|project| {
             let held = held_by(&project.path, organization, &registries).len();
             vec![
-                html! { (project.name) small { code { (project.path) } } },
+                html! {
+                    (project.name)
+                    small { @if project.path.is_empty() { "Top level of the organization" } @else { code { (project.path) } } }
+                },
                 html! {
                     @if held == 0 { span.dim { "Empty" } }
                     @else { (counted(held, "registry", "registries")) }
@@ -94,7 +97,12 @@ fn held_by<'a>(
     organization: &str,
     registries: &'a [pb::Registry],
 ) -> Vec<&'a pb::Registry> {
-    let project = format!("{organization}/{path}");
+    // The root project stands for the organization itself.
+    let project = if path.is_empty() {
+        organization.to_string()
+    } else {
+        format!("{organization}/{path}")
+    };
     registries
         .iter()
         .filter(|registry| {
@@ -127,6 +135,7 @@ pub(super) async fn location_field(
     choices.extend(
         projects
             .iter()
+            .filter(|project| !project.path.is_empty())
             .map(|project| Choice::new(&project.path, &project.path).about(&project.name)),
     );
     Ok(Field::select(name, label, choices))
@@ -285,12 +294,23 @@ impl Action for DeleteProject {
                 },
             )
             .await?;
-        let mut review =
-            Review::planned(response, format!("delete the project “{}”.", project.name))?
-                .change(Change::remove("Project", &project.path))
-                .consequence("Roles given on this project stop working. Roles on the organization stay.")
-                .consequence("You can create a project with the same address again, but its roles don't come back.")
-                .confirm("Delete project");
+        let mut review = Review::planned(
+            response,
+            format!("delete the project “{}”.", project.name),
+        )?
+        .change(Change::remove(
+            "Project",
+            if project.path.is_empty() {
+                &project.name
+            } else {
+                &project.path
+            },
+        ))
+        .consequence("Roles given on this project stop working. Roles on the organization stay.")
+        .consequence(
+            "You can create a project with the same address again, but its roles don't come back.",
+        )
+        .confirm("Delete project");
         for registry in held_by(&project.path, organization, &registries) {
             review = review.blocker(format!(
                 "The registry {} is in this project. Delete it first.",
@@ -349,5 +369,9 @@ mod tests {
         let held = held_by("platform", "acme", &all);
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].slug, "acme/platform/tools");
+
+        let root = held_by("", "acme", &all);
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0].slug, "acme/platform");
     }
 }

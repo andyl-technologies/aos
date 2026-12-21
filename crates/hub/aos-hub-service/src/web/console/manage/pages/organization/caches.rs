@@ -65,7 +65,7 @@ pub(in super::super) fn rows(caches: &[pb::BinaryCache]) -> Vec<Vec<maud::Html>>
                     @else if !cache.signed { (ui::badge(Tone::Warn, "Not signed")) }
                     @else { (ui::badge(Tone::Good, "Ready")) }
                 },
-                html! { (ui::time(cache.updated_at)) },
+                html! { (ui::time(cache.updated_at.max(cache.created_at))) },
             ]
         })
         .collect()
@@ -90,11 +90,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             can_create.then(|| create.clone()),
         ),
     );
-    Ok(
-        Page::new("Binary caches", ui::filterable("caches", caches.len(), table))
-            .lead("Caches store finished builds, so nobody has to build the same thing twice.")
-            .action_if(can_create && !caches.is_empty(), create),
+    Ok(Page::new(
+        "Binary caches",
+        ui::filterable("caches", caches.len(), table),
     )
+    .lead("Caches store finished builds, so nobody has to build the same thing twice.")
+    .action_if(can_create && !caches.is_empty(), create))
 }
 
 /// Explains cache creation at its bookmarkable address.
@@ -262,7 +263,9 @@ impl Action for CreateCache {
                 if mass_query { "Allowed" } else { "Not allowed" },
             ))
             .consequence("The address is permanent.")
-            .consequence("Builds can be uploaded once its storage is ready and a signing key is set.")
+            .consequence(
+                "Builds can be uploaded once its storage is ready and a signing key is set.",
+            )
             .confirm("Create cache");
         // Replaced by the consequences above, which avoid internal terms.
         review.warnings.clear();

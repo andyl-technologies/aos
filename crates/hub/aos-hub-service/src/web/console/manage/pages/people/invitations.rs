@@ -4,13 +4,13 @@ use aos_hub_api as pb;
 use maud::{Html, html};
 
 use super::roles;
-use super::scopes::Places;
 use crate::service::RpcError;
 use crate::web::console::manage::action::{
     Action, Change, Confirmed, Meta, Receipt, Review, Risk, confirm,
 };
 use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect, with_query};
 use crate::web::console::manage::form::{Errors, Field, Form, Rule};
+use crate::web::console::manage::pages::organization::places::Places;
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;

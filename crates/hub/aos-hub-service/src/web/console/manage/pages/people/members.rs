@@ -4,7 +4,6 @@ use aos_hub_api as pb;
 use maud::{Html, html};
 
 use super::super::Page;
-use super::scopes::Places;
 use super::{invitations, roles};
 use crate::service::RpcError;
 use crate::web::console::manage::action::{
@@ -12,6 +11,7 @@ use crate::web::console::manage::action::{
 };
 use crate::web::console::manage::cx::{Cx, PAGE_SIZE, collect};
 use crate::web::console::manage::form::{Choice, Errors, Field, Form, Rule, Suggestion};
+use crate::web::console::manage::pages::organization::places::Places;
 use crate::web::console::manage::problem::{ActionError, PageError};
 use crate::web::console::manage::ui::{self, Tone};
 use crate::web::console::manage::values::Values;
@@ -222,7 +222,10 @@ impl RoleChange<'_> {
         let place = places.describe(self.scope);
         let summary = match (before.role.as_str(), self.role) {
             (_, "") => format!("remove {who} from {place}."),
-            ("", role) => format!("make {who} {} of {place}.", with_article(roles::label(role))),
+            ("", role) => format!(
+                "make {who} {} of {place}.",
+                with_article(roles::label(role))
+            ),
             (_, role) => format!(
                 "change {who} to {} of {place}.",
                 with_article(roles::label(role))
@@ -250,14 +253,13 @@ impl RoleChange<'_> {
                 "A role on the whole organization, if they have one, still applies."
             });
             if self.kind == SERVICE_ACCOUNT {
-                review =
-                    review.consequence("Automation that uses this account may stop working.");
+                review = review.consequence("Automation that uses this account may stop working.");
             }
         }
         let steps_down = before.role == "owner" && self.role != "owner";
         if steps_down && organization_wide && self.kind == PERSON && owners.len() <= 1 {
             review = review.blocker(format!(
-                "{who} is the only owner. Make someone else an owner first, so the organization can still be managed."
+                "The only owner is {who}. Make someone else an owner first, so the organization can still be managed."
             ));
         }
         if is_viewer(cx, self.kind, self.who) && before.role != self.role {
@@ -285,14 +287,17 @@ fn with_article(role: &str) -> String {
     format!("{article} {}", role.to_lowercase())
 }
 
-async fn apply(cx: &Cx, confirmed: &Confirmed, message: &str, scope: &str) -> Result<Receipt, RpcError> {
+async fn apply(
+    cx: &Cx,
+    confirmed: &Confirmed,
+    message: &str,
+    scope: &str,
+) -> Result<Receipt, RpcError> {
     cx.svc
         .apply_set_membership(cx.auth(), confirm!(confirmed, ApplyTopologyPlanRequest))
         .await?;
-    let members = crate::web::console::manage::cx::with_query(
-        &cx.page_href("members"),
-        &[("scope", scope)],
-    );
+    let members =
+        crate::web::console::manage::cx::with_query(&cx.page_href("members"), &[("scope", scope)]);
     Ok(Receipt::done(message, members))
 }
 
@@ -326,12 +331,17 @@ impl Action for AddMember {
             .intro("For accounts that already exist. To bring in someone new, send them an invitation instead.");
         // Without service accounts there is nothing to choose between.
         if accounts.is_empty() {
-            form = form.field(Field::hidden("kind", PERSON)).field(email_field());
+            form = form
+                .field(Field::hidden("kind", PERSON))
+                .field(email_field());
         } else {
             let choices = accounts
                 .iter()
                 .map(|account| {
-                    Choice::new(format!("{}/{}", account.org_slug, account.name), &account.name)
+                    Choice::new(
+                        format!("{}/{}", account.org_slug, account.name),
+                        &account.name,
+                    )
                 })
                 .collect();
             form = form
@@ -441,7 +451,9 @@ impl Action for AddMember {
 
 fn email_field() -> Field {
     Field::combobox("email", "Email address")
-        .hint("The address they sign in with. Members of the organization are suggested as you type.")
+        .hint(
+            "The address they sign in with. Members of the organization are suggested as you type.",
+        )
         .placeholder("name@example.com")
         .required()
         .rule(Rule::Email)
@@ -587,7 +599,8 @@ mod tests {
     fn the_hidden_account_field_never_wins() {
         let person = Values::from_body(b"kind=user&email=a@example.com&account=acme/ci");
         assert_eq!(selected_account(&person), (PERSON, "a@example.com"));
-        let account = Values::from_body(b"kind=service_account&email=a@example.com&account=acme/ci");
+        let account =
+            Values::from_body(b"kind=service_account&email=a@example.com&account=acme/ci");
         assert_eq!(selected_account(&account), (SERVICE_ACCOUNT, "acme/ci"));
     }
 

@@ -240,10 +240,12 @@ impl Action for RotateChallenge {
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
         let domain = load(cx, values).await?;
         let response = plan_claim(cx, &domain.domain, values.get("version"), key).await?;
-        let mut review =
-            Review::planned(response, format!("get a new DNS record for {}.", domain.domain))?
-                .consequence("The current record stops counting. Replace it with the new one.")
-                .confirm("Get new record");
+        let mut review = Review::planned(
+            response,
+            format!("get a new DNS record for {}.", domain.domain),
+        )?
+        .consequence("The current record stops counting. Replace it with the new one.")
+        .confirm("Get new record");
         review.warnings.clear();
         if domain.state == VERIFIED {
             review = review.warning(
@@ -284,7 +286,14 @@ impl Action for VerifyDomain {
             .field(Field::hidden("domain", &domain.domain))
             .field(Field::hidden("version", domain.resource_version));
         if domain.state == VERIFIED {
-            step = step.about("This domain is already verified. You can leave the record in place.");
+            step =
+                step.about("This domain is already verified. You can leave the record in place.");
+        } else if super::sso::provider(cx)
+            .await?
+            .is_some_and(|provider| provider.enforce_sso)
+        {
+            // Verifying is what makes a requirement set earlier take effect.
+            step = step.about("Single sign-on is required. As soon as this domain is verified, people with this address have to use it. Test it first if you haven't.");
         }
         Ok(
             Form::new(format!("Verify {}", domain.domain), cx.page_href("sso"))

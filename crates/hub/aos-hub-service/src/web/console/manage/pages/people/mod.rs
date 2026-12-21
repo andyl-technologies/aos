@@ -6,7 +6,6 @@ mod identity;
 mod invitations;
 mod members;
 mod roles;
-mod scopes;
 mod sso;
 mod sso_form;
 mod webhook_events;

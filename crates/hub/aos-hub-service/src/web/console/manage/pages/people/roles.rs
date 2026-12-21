@@ -50,7 +50,10 @@ const ABILITIES: &[(&str, &str)] = &[
     ("Publish releases", "publish"),
     ("Move releases through channels", "channel.advance"),
     ("Manage signing keys", "keys.manage"),
-    ("Create and configure registries and caches", "registry.configure"),
+    (
+        "Create and configure registries and caches",
+        "registry.configure",
+    ),
     ("Manage storage and delivery", "placement.manage"),
     ("Manage people", "members.manage"),
     ("Read the audit log", "audit.read"),

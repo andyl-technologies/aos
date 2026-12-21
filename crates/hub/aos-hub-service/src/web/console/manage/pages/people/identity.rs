@@ -284,13 +284,11 @@ impl Action for RenameServiceAccount {
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
-        Ok(
-            check_name(cx, values.get("new_name"), values.get("name"))
-                .await?
-                .map(|problem| ("new_name".to_string(), problem))
-                .into_iter()
-                .collect(),
-        )
+        Ok(check_name(cx, values.get("new_name"), values.get("name"))
+            .await?
+            .map(|problem| ("new_name".to_string(), problem))
+            .into_iter()
+            .collect())
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {

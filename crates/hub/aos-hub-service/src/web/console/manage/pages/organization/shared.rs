@@ -219,12 +219,18 @@ mod tests {
 
     #[test]
     fn links_reach_nested_registries_and_standalone_caches() {
-        assert_eq!(registry_href("acme/tools", "overview"), "/acme/tools/-/settings");
+        assert_eq!(
+            registry_href("acme/tools", "overview"),
+            "/acme/tools/-/settings"
+        );
         assert_eq!(
             registry_href("acme/platform/tools", "placements"),
             "/acme/platform/tools/-/settings/placements"
         );
-        assert_eq!(cache_href("acme/build", "overview"), "/-/org/acme/caches/build");
+        assert_eq!(
+            cache_href("acme/build", "overview"),
+            "/-/org/acme/caches/build"
+        );
         assert_eq!(cache_href("shared", "overview"), "/-/caches/shared");
     }
 

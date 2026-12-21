@@ -7,6 +7,7 @@
 pub(super) mod caches;
 mod danger;
 pub(super) mod overview;
+pub(super) mod places;
 mod projects;
 mod registries;
 mod setup;

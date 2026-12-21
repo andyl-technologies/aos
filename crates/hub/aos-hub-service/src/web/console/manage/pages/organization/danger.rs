@@ -161,10 +161,12 @@ impl Action for DeleteOrganization {
                 confirm!(confirmed, ApplyOrganizationMutationRequest),
             )
             .await?;
-        Ok(Receipt::done("Organization deleted", "/-/orgs").page(ui::note(
-            Tone::Good,
-            "The organization is offline",
-            html! { p { "Nobody can use it any more. Its data is erased in 30 days." } },
-        )))
+        Ok(
+            Receipt::done("Organization deleted", "/-/orgs").page(ui::note(
+                Tone::Good,
+                "The organization is offline",
+                html! { p { "Nobody can use it any more. Its data is erased in 30 days." } },
+            )),
+        )
     }
 }

@@ -55,7 +55,11 @@ pub(super) fn name(binding: &pb::Binding) -> &str {
 fn describe(binding: &pb::Binding) -> String {
     use pb::binding_spec::Provider;
 
-    let kind = match binding.spec.as_ref().and_then(|spec| spec.provider.as_ref()) {
+    let kind = match binding
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.provider.as_ref())
+    {
         Some(Provider::LocalFilesystem(_)) => "Folder on the Hub's own disk",
         Some(Provider::S3(_)) => "S3-compatible bucket",
         Some(Provider::R2(_) | Provider::DeploymentR2(_)) => "Cloudflare R2 bucket",
@@ -98,10 +102,9 @@ pub(super) async fn step(cx: &Cx, noun: &str) -> Result<Step, PageError> {
         .iter()
         .map(|binding| Choice::new(&binding.stable_id, name(binding)).about(describe(binding)))
         .collect();
-    choices.push(
-        Choice::new("later", "Decide later")
-            .about(format!("The {noun} can't hold anything until you connect storage.")),
-    );
+    choices.push(Choice::new("later", "Decide later").about(format!(
+        "The {noun} can't hold anything until you connect storage."
+    )));
     Ok(step.field(
         Field::cards("binding", "Where should files be stored?", choices)
             .hint("You can add more copies in other locations at any time.")

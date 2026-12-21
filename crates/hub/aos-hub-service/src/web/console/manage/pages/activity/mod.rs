@@ -1,5 +1,7 @@
 //! Background operations and the audit log.
 
+mod audit;
+
 use aos_hub_api as pb;
 use maud::{Html, html};
 
@@ -36,7 +38,8 @@ const STATES: &[(&str, &str)] = &[
 pub(crate) async fn page(cx: &Cx) -> Result<Page, PageError> {
     match cx.route.page.key {
         "operations" => operations(cx).await,
-        _ => Ok(Page::new(cx.route.page.label, html! {})),
+        "audit" => audit::page(cx).await,
+        _ => Err(PageError::NotFound),
     }
 }
 

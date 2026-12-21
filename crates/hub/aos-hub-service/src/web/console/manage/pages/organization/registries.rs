@@ -24,15 +24,11 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let rows: Vec<_> = registries
         .iter()
         .map(|registry| {
-            let title = if registry.name.is_empty() {
-                &registry.slug
-            } else {
-                &registry.name
-            };
             vec![
+                // Addresses are unique, while published names often repeat.
                 html! {
-                    a href=(shared::registry_href(&registry.slug, "overview")) { (title) }
-                    small { code { (registry.slug) } }
+                    a href=(shared::registry_href(&registry.slug, "overview")) { (registry.slug) }
+                    @if !registry.description.is_empty() { small { (registry.description) } }
                 },
                 html! { (visibility_label(&registry.visibility)) },
                 catalog_status(registry),
@@ -51,7 +47,13 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .collect();
     let table = ui::table(
         "Registries",
-        &["Registry", "Visible to", "Status", "Last updated", "Actions"],
+        &[
+            "Registry",
+            "Visible to",
+            "Status",
+            "Last updated",
+            "Actions",
+        ],
         &rows,
         ui::empty(
             "No registries yet",
@@ -59,11 +61,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             can_create.then(|| create.clone()),
         ),
     );
-    Ok(
-        Page::new("Registries", ui::filterable("registries", rows.len(), table))
-            .lead("Each registry has its own releases, access, and storage.")
-            .action_if(can_create && !rows.is_empty(), create),
+    Ok(Page::new(
+        "Registries",
+        ui::filterable("registries", rows.len(), table),
     )
+    .lead("Each registry has its own releases, access, and storage.")
+    .action_if(can_create && !rows.is_empty(), create))
 }
 
 fn catalog_status(registry: &pb::Registry) -> maud::Html {
@@ -128,7 +131,10 @@ pub(super) async fn name_conflict(cx: &Cx, slug: &str) -> Result<Option<String>,
     if shared::projects(cx, cx.org_slug()?)
         .await?
         .iter()
-        .any(|project| slug.split_once('/').is_some_and(|(_, path)| path == project.path))
+        .any(|project| {
+            slug.split_once('/')
+                .is_some_and(|(_, path)| path == project.path)
+        })
     {
         return Ok(Some(format!(
             "A project already uses {slug}. Choose another name."
@@ -304,8 +310,8 @@ impl Action for CreateRegistry {
             "You can publish after its storage has been checked. The setup checklist takes you through what's left.",
         );
         if keys.is_empty() {
-            review =
-                review.consequence("Releases are refused until you trust at least one signing key.");
+            review = review
+                .consequence("Releases are refused until you trust at least one signing key.");
         }
         if values.get("visibility") == "public" {
             review = review.consequence("Everyone can see that this registry exists right away.");
@@ -364,9 +370,15 @@ mod tests {
 
     #[test]
     fn the_address_includes_the_project() {
-        assert_eq!(slug("acme", &Values::from_body(b"name=tools")), "acme/tools");
         assert_eq!(
-            slug("acme", &Values::from_body(b"name=tools&project=platform/web")),
+            slug("acme", &Values::from_body(b"name=tools")),
+            "acme/tools"
+        );
+        assert_eq!(
+            slug(
+                "acme",
+                &Values::from_body(b"name=tools&project=platform/web")
+            ),
             "acme/platform/web/tools"
         );
     }
