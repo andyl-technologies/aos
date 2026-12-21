@@ -67,7 +67,7 @@ use aos_release_format::qualification::QualificationContract;
 use async_trait::async_trait;
 
 #[cfg(test)]
-use self::inputs::{LiveState, RegistryBase, first_release_base};
+use self::inputs::{LiveState, RegistryBase, UnsignedImageAssembly, first_release_base};
 #[cfg(test)]
 use super::workdir;
 
