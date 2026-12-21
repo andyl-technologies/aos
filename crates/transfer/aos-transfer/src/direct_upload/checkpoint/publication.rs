@@ -11,6 +11,9 @@ use aos_hub_api::{direct_upload::*, RegistryPublicationManifestSession};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Bounds the number of objects admitted into one direct publication checkpoint.
+pub const MAX_PUBLICATION_OBJECTS: u32 = 250_000;
+
 /// Exact original bounded manifest request retained before logical admission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -50,7 +53,7 @@ impl DirectPublicationHeader {
             || (!self.parent_publication_id.is_empty()
                 && !valid_direct_identity(&self.parent_publication_id))
             || self.object_count == 0
-            || self.object_count > 50_000
+            || self.object_count > MAX_PUBLICATION_OBJECTS
         {
             return Err(DirectClientError::Checkpoint);
         }
@@ -208,5 +211,32 @@ impl SqliteDirectCheckpoints {
             Ok(DirectPublicationAdmission(value))
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_header_enforces_250k_object_count_bound() {
+        let digest = "a".repeat(64);
+        let header = |object_count| DirectPublicationHeader {
+            registry: "andyl/main".into(),
+            registry_stable_id: "reg-1".into(),
+            deployment_id: "dep-1".into(),
+            principal_id: digest.clone(),
+            generation: digest.clone(),
+            refs_digest: digest.clone(),
+            default_commit: digest.clone(),
+            parent_publication_id: String::new(),
+            manifest_digest: digest.clone(),
+            object_count,
+        };
+
+        assert!(header(0).validate().is_err());
+        assert!(header(65_000).validate().is_ok());
+        assert!(header(MAX_PUBLICATION_OBJECTS).validate().is_ok());
+        assert!(header(MAX_PUBLICATION_OBJECTS + 1).validate().is_err());
     }
 }

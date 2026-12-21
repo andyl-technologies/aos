@@ -26,7 +26,12 @@ use crate::surface::SurfaceClient;
 use crate::verify::{VerifiedBundle, verified_bundle};
 
 /// Upper bound for a prepared mutable surface pointer loaded into a stage revision.
-const MAX_MUTABLE_POINTER_BYTES: usize = 4 * 1024 * 1024;
+///
+/// Matches [`aos_registry_format::object_bundle::MAX_AGGREGATE_BUNDLE_BYTES`] so
+/// large aggregate object bundles (`objects/aos-index-v1/all`) stay within the
+/// shared pointer limit.
+const MAX_MUTABLE_POINTER_BYTES: usize =
+    aos_registry_format::object_bundle::MAX_AGGREGATE_BUNDLE_BYTES;
 
 /// Builds or resumes the exact shared candidate revision from captured registry evidence.
 pub(super) async fn candidate_revision(
@@ -86,7 +91,7 @@ pub(super) async fn candidate_revision(
             &public,
             &base,
             &pointer.path,
-            4 * 1024 * 1024,
+            MAX_MUTABLE_POINTER_BYTES,
         )
         .await?
         .map(|bytes| format!("sha256:{}", Sha256Digest::of_bytes(bytes).hex()));
@@ -466,5 +471,14 @@ mod stage_resume_tests {
 
         assert!(resumable_candidate_revision(&record, &proposed, false, Some(2), true).is_err());
         assert!(resumable_candidate_revision(&record, &proposed, false, Some(1), true).is_ok());
+    }
+
+    #[test]
+    fn mutable_pointer_bound_matches_aggregate_object_bundle_limit() {
+        assert_eq!(
+            MAX_MUTABLE_POINTER_BYTES,
+            aos_registry_format::object_bundle::MAX_AGGREGATE_BUNDLE_BYTES
+        );
+        assert_eq!(MAX_MUTABLE_POINTER_BYTES, 32 * 1024 * 1024);
     }
 }

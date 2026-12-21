@@ -14,7 +14,7 @@ use super::{
     DirectHubControl, DirectUploadCoordinator, DirectUploadOptions,
 };
 
-const MAX_OBJECTS: usize = 50_000;
+const MAX_OBJECTS: usize = 250_000;
 const MAX_INVENTORY_REPLY: usize = 64 * 1024 * 1024;
 
 /// Hashes the existing canonical sorted publication tuple manifest.
