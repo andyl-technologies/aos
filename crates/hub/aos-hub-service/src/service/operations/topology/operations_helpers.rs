@@ -336,7 +336,7 @@ impl RpcService {
                     .org_by_id(id)
                     .await
                     .map_err(RpcError::internal)?
-                    .ok_or_else(|| RpcError::not_found("org"))?;
+                    .ok_or_else(|| RpcError::not_found("organization"))?;
                 self.require_permission(
                     &claims,
                     Permission::StorageManage,
