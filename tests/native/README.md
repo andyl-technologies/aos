@@ -21,7 +21,9 @@ python=$(nix-build -A pkgs.python3 --no-out-link)
 For incremental testing, binaries built with `nix develop -c cargo build` can
 also be passed explicitly. The native Hub build must receive
 `AOS_HUB_CONSOLE_JS`, `AOS_HUB_CONSOLE_WASM`, and `AOS_HUB_CONSOLE_CSS` from the
-current `pkgs.aos-hub-console-dist` output. The test rejects development fallback
+current `pkgs.aos-hub-console-dist` output. The upload panels also need
+`AOS_HUB_UPLOAD_JS` and `AOS_HUB_UPLOAD_WASM` from `pkgs.aos-hub-upload-dist`;
+without them, pages offer the equivalent command. The test rejects development fallback
 assets. It retains its private temporary directory, server log, and JSON check
 record for diagnosis, and terminates its own server on completion or failure.
 

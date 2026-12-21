@@ -134,7 +134,7 @@ serve the same pages from the same code. There is no client application:
 - the first response already contains the content and only what the caller may
   see;
 - a page works before, or without, its script; and
-- the browser never holds a bearer.
+- the browser holds a bearer only while uploading files.
 
 First-party scripts under `/_assets/` only enhance the page: live field checks,
 suggestions, form steps, copy buttons, and the command palette. They are plain
@@ -183,11 +183,38 @@ Some pages also read facts that no API method exposes, such as an
 organization's storage limit. These reads stay behind the page's own permission
 check and never decide whether a change is allowed.
 
+## Browser uploads
+
+Management pages are server-rendered, but an upload needs to hash files, keep
+several requests in flight, and continue after a reload. That work lives in
+`crates/hub/aos-hub-upload`, a WebAssembly module without a user interface.
+`static_assets/upload.js` and its cache and registry modules own the panel and
+its queue, and call the engine for validation, hashing, checkpoints, and every
+Hub request. The panel's markup comes from the server, with the equivalent
+command line for browsers without JavaScript or WebAssembly.
+
+`pkgs.aos-hub-upload-dist` builds the engine, and the Native and Worker
+packages serve the same bytes under content-addressed names. A Hub built
+without the engine says so and shows the command instead of a panel.
+
+The engine exchanges the page's session for a bearer through
+`POST /-/auth/session-token`, holds it only in memory, and exchanges again
+after a `401`. IndexedDB holds upload checkpoints, never credentials or signed
+URLs. When a Hub lets browsers send parts to storage, the page's
+Content-Security-Policy lists exactly the storage origins of the bindings that
+the cache or registry can write to. All other uploads pass through the Hub and
+need no extra origin.
+
+Files are stored in dependency order: archives first, then the descriptions
+that refer to them, because the Hub refuses a description whose archive is
+missing. Registry files stay invisible until the person publishes them in a
+separate last step.
+
 ## Browser session exchange
 
 `POST /-/auth/session-token` exchanges a browser session for a five-minute
-access JWT. The management pages do not use it. It serves scripts and tests that
-sign in like a browser and then call the Connect API. It requires a valid
+access JWT. Page rendering does not use it. It serves browser uploads, and
+scripts and tests that sign in like a browser and then call the Connect API. It requires a valid
 HttpOnly session cookie, an allowed same-origin request, the session's CSRF
 proof, and an unexpired user and membership state. The request may name a
 management address in `x-aos-console-route`; the response then lists the

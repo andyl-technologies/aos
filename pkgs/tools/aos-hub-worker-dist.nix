@@ -82,6 +82,7 @@
   # when the final WebAssembly distribution is evaluated for Darwin.
   buildBinaryen = buildPackages.callPackage ./workerd/_binaryen.nix {};
   buildConsoleDist = buildPackages.aos-hub-console-dist;
+  buildUploadDist = buildPackages.aos-hub-upload-dist;
   buildEsbuild = buildPackages.esbuild;
   buildWasmBindgen = buildPackages.wasm-bindgen-cli;
   buildNodejs = buildPackages.nodejs;
@@ -121,6 +122,7 @@
         // {
           aos_runtime_tools = buildPackages.mkAosBazelRuntimeTools {
             hubConsoleDist = buildConsoleDist;
+            hubUploadDist = buildUploadDist;
             extraEnvFiles = {
               "hub_worker.env" = "AOS_HUB_WORKER_SOURCE_DIGEST=${builtins.hashString "sha256" (toString workerSource)}";
             };
@@ -395,22 +397,21 @@
             cp ${staticAssetsDir}/style.css "$out/assets/_assets/style.css"
             cp ${staticAssetsDir}/app.js    "$out/assets/_assets/app.js"
             cp ${staticAssetsDir}/theme.js  "$out/assets/_assets/theme.js"
-            cp ${staticAssetsDir}/hub.css   "$out/assets/_assets/hub.css"
-            cp ${staticAssetsDir}/hub.js    "$out/assets/_assets/hub.js"
-            cp ${staticAssetsDir}/passkey.js "$out/assets/_assets/passkey.js"
+            for page_asset in hub.css hub.js passkey.js upload.css upload.js upload-cache.js upload-registry.js; do
+              cp ${staticAssetsDir}/"$page_asset" "$out/assets/_assets/$page_asset"
+            done
             cp ${staticAssetsDir}/Geist-Variable.woff2 \
               "$out/assets/_assets/geist-sans-variable.woff2"
             cp ${staticAssetsDir}/GeistMono-Variable.woff2 \
               "$out/assets/_assets/geist-mono-variable.woff2"
             cp ${staticAssetsDir}/OFL.txt   "$out/assets/_assets/OFL.txt"
-            # Same files in the same order as aos-hub-service/build.rs, or the
-            # Worker links a version that these file names do not carry.
+            # The order must match aos-hub-service/build.rs: pages name these files
+            # by the version that the build script derives from the same bytes.
             cat ${staticAssetsDir}/style.css \
               ${staticAssetsDir}/app.js \
               ${staticAssetsDir}/theme.js \
               ${staticAssetsDir}/hub.css \
               ${staticAssetsDir}/hub.js \
-              ${staticAssetsDir}/passkey.js \
               ${buildConsoleDist}/hub-console.js \
               ${buildConsoleDist}/hub-console_bg.wasm \
               ${buildConsoleDist}/hub-console.css \
@@ -419,6 +420,13 @@
             # Include its API contract revision so template-only changes cannot
             # leave browsers pinned to an older initializer.
             printf 'bootstrap-api=object-v1\n' \
+              >> "$TMPDIR/hub-console-version-input"
+            cat ${staticAssetsDir}/upload.js \
+              ${staticAssetsDir}/upload-cache.js \
+              ${staticAssetsDir}/upload-registry.js \
+              ${staticAssetsDir}/upload.css \
+              ${buildUploadDist}/hub-upload.js \
+              ${buildUploadDist}/hub-upload_bg.wasm \
               >> "$TMPDIR/hub-console-version-input"
             sha256sum "$TMPDIR/hub-console-version-input" \
               > "$TMPDIR/hub-console-version-hash"
@@ -434,7 +442,11 @@
             printf "import init, { mount } from './hub-console-%s.js';\n\nawait init({ module_or_path: new URL('./hub-console-%s_bg.wasm', import.meta.url) });\nmount();\n" \
               "$console_version" "$console_version" \
               > "$out/assets/_assets/hub-console-bootstrap-$console_version.js"
-            printf '/_assets/*\n  Cache-Control: public, max-age=3600, must-revalidate\n\n/_assets/hub-console*\n  Cache-Control: public, max-age=31536000, immutable\n' \
+            cp ${buildUploadDist}/hub-upload.js \
+              "$out/assets/_assets/hub-upload-$console_version.js"
+            cp ${buildUploadDist}/hub-upload_bg.wasm \
+              "$out/assets/_assets/hub-upload-''${console_version}_bg.wasm"
+            printf '/_assets/*\n  Cache-Control: public, max-age=3600, must-revalidate\n\n/_assets/hub-console*\n  Cache-Control: public, max-age=31536000, immutable\n\n/_assets/hub-upload*\n  Cache-Control: public, max-age=31536000, immutable\n' \
               > "$out/assets/_headers"
           '';
         }

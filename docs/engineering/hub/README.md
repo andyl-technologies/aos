@@ -46,6 +46,7 @@ earlier one defines. Terms used across pages are collected in the
 | `crates/hub/aos-hub-client` | Native API client and OAuth login, device authorization, and token refresh, used by `aos hub`. |
 | `crates/hub/aos-hub-ui` | Navigation, canonical settings routes, and presentation types shared by the console and service. |
 | `crates/hub/aos-hub-console` | The WebAssembly browser console. |
+| `crates/hub/aos-hub-upload` | The WebAssembly engine behind the upload panels for binary caches and registries. |
 | `crates/hub/aos-hub-native` | The `aos-hub` executable and native database, network, and filesystem adapters. |
 | `crates/hub/aos-hub-worker` | The Cloudflare Worker deployment, Durable Object database bridge, and platform adapters. |
 

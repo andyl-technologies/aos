@@ -692,6 +692,11 @@ async fn router_with_ports(
         rpc_service = rpc_service
             .with_hybrid_delivery()
             .with_hybrid_upload_mode(upload_mode)
+            .with_managed_upload_origin(
+                direct_factory
+                    .as_ref()
+                    .and_then(|factory| factory.managed_upload_origin()),
+            )
             .with_worker_credential_registration();
     }
     if let Some(provider) = &state.domain_probe_terminator {

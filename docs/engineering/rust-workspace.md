@@ -232,6 +232,7 @@ table lists another one.
 | `aos-hub-native` | [hub/aos-hub-native](../../crates/hub/aos-hub-native/Cargo.toml) | The `aos-hub` executable with native HTTP, database, and storage adapters |
 | `aos-hub-service` | [hub/aos-hub-service](../../crates/hub/aos-hub-service/Cargo.toml) | Runtime-neutral Hub application services, authorization, and transport adapters |
 | `aos-hub-ui` | [hub/aos-hub-ui](../../crates/hub/aos-hub-ui/Cargo.toml) | Shared Hub navigation, routes, and presentation values |
+| `aos-hub-upload` | [hub/aos-hub-upload](../../crates/hub/aos-hub-upload/Cargo.toml) | Browser upload engine for Hub binary caches and registries |
 | `aos-hub-worker` | [hub/aos-hub-worker](../../crates/hub/aos-hub-worker/Cargo.toml) | Cloudflare Worker deployment with SQLite and R2 adapters |
 | `aos-linux-fsverity` | [linux/aos-linux-fsverity](../../crates/linux/aos-linux-fsverity/Cargo.toml) | Safe Linux fs-verity ioctl wrappers for enabling, measuring, and checking file verity |
 | `aos-linux-project-quota` | [linux/aos-linux-project-quota](../../crates/linux/aos-linux-project-quota/Cargo.toml) | Pinned ext4 project-quota installation, verification, and release |
