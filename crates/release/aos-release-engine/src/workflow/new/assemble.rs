@@ -14,7 +14,7 @@ use aos_release_format::qualification::QualificationContract;
 use aos_release_format::registry::registry_policy;
 use aos_release_format::release_tests::QualificationPredecessor;
 
-use super::inputs::{LiveState, RegistryBase, predecessor, registry_base};
+use super::inputs::{LiveState, RegistryBase, derive_images, predecessor, registry_base};
 use crate::capture;
 use crate::config::MaintainerConfig;
 use crate::options::ReleaseNewArgs;
@@ -106,13 +106,18 @@ pub(in crate::workflow::new) async fn prepare(
     let contract = live.contract(&config.registry, &work.contract()).await?;
     live.verify_surfaces(config).await?;
     let base = registry_base(args, config, live).await?;
-    let images_path = args.images.clone();
-    let images: Vec<ImagePlan> = tokio::task::spawn_blocking(move || -> Result<Vec<ImagePlan>> {
-        let bytes = capture::control_file(&images_path, "image decisions")?;
-        canonical::from_slice(&bytes, "image decisions")
-    })
-    .await
-    .context("joining image decisions reader worker")??;
+    let images: Vec<ImagePlan> = match &args.images {
+        Some(images_path) => {
+            let images_path = images_path.clone();
+            tokio::task::spawn_blocking(move || -> Result<Vec<ImagePlan>> {
+                let bytes = capture::control_file(&images_path, "image decisions")?;
+                canonical::from_slice(&bytes, "image decisions")
+            })
+            .await
+            .context("joining image decisions reader worker")??
+        }
+        None => derive_images(&contract, live)?,
+    };
     let inputs = RequestInputs {
         version: args.version.clone(),
         release_id: release_id.clone(),
