@@ -158,8 +158,12 @@ impl ReleaseTreeOptions {
 /// Summary of the artifacts produced by [`release_registry_tree`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReleaseReport {
-    /// Filename of the generated full pack, when the release kind needs one.
+    /// Filename of the primary (first sorted) full pack, when the release kind
+    /// needs one.
     pub full_pack: Option<String>,
+    /// Filenames of all full packs in sorted order, when the release kind needs
+    /// them.
+    pub full_packs: Vec<String>,
     /// Filenames of the generated compressed thin-delta packs.
     pub deltas: Vec<String>,
     /// Static Nix cache generation report, when one was requested.

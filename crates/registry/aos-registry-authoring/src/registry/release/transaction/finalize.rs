@@ -144,6 +144,7 @@ impl PreparedRegistryRelease {
             source_branch: self.source_branch.clone(),
             container: self.container.clone(),
             full_pack: artifacts.full_pack,
+            full_packs: artifacts.full_packs,
             deltas: artifacts.deltas,
         })
     }

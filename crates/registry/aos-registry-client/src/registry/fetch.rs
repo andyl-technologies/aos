@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 use crate::registry::pack;
 use crate::registry::transport::RegistryTransport;
@@ -29,6 +29,7 @@ use crate::registry::transport::RegistryTransport;
 const MAX_PACK_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_PACK_OUTPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_SYNC_DOWNLOAD_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const MAX_RELEASE_FULL_PACKS: usize = 64;
 
 struct DownloadBudget {
     remaining: u64,
@@ -96,8 +97,8 @@ pub enum FetchStep {
 pub struct AvailableArtifacts {
     /// Published `(target, base)` thin-delta pairs.
     pub deltas: BTreeSet<(semver::Version, semver::Version)>,
-    /// Published full packs, mapping release version to pack filename.
-    pub full_packs: BTreeMap<semver::Version, String>,
+    /// Published full packs, mapping release version to sorted pack filenames.
+    pub full_packs: BTreeMap<semver::Version, Vec<String>>,
 }
 
 /// Return the delta bases a producer publishes at `target`, nearest first.
@@ -205,11 +206,16 @@ pub fn plan_from_artifacts(
     }
 
     let anchor = anchor_for(target);
-    if let Some(pack) = artifacts.full_packs.get(&anchor) {
-        let mut steps = vec![FetchStep::Full {
-            version: anchor.clone(),
-            pack: pack.clone(),
-        }];
+    if let Some(packs) = artifacts.full_packs.get(&anchor)
+        && !packs.is_empty()
+    {
+        let mut steps = packs
+            .iter()
+            .map(|pack| FetchStep::Full {
+                version: anchor.clone(),
+                pack: pack.clone(),
+            })
+            .collect::<Vec<_>>();
         if anchor != *target && artifacts.deltas.contains(&(target.clone(), anchor.clone())) {
             steps.push(FetchStep::Delta {
                 target: target.clone(),
@@ -332,7 +338,7 @@ pub async fn resolve_objects_with_progress(
 
     let anchor = anchor_for(target);
     set_phase(progress, "Downloading registry release pack");
-    match fetch_full_pack(
+    match fetch_full_packs(
         repo_dir,
         &transport,
         &anchor,
@@ -341,8 +347,7 @@ pub async fn resolve_objects_with_progress(
     )
     .await
     {
-        Ok(Some(full_step)) => {
-            let mut steps = vec![full_step];
+        Ok(Some(mut steps)) => {
             if anchor != *target {
                 set_phase(progress, "Downloading registry delta");
                 match fetch_delta(
@@ -443,54 +448,71 @@ async fn fetch_delta(
     Ok(None)
 }
 
-/// Try to download and index the self-contained full pack for `version`.
+/// Try to download and index all self-contained full packs for `version`.
 ///
-/// Reads the release's `objects/info/packs` listing, downloads the first
+/// Reads the release's `objects/info/packs` listing, downloads every listed
 /// pack and indexes it (regenerating its `.idx`), and returns `Ok(None)` when
-/// the release publishes no full pack.
-async fn fetch_full_pack(
+/// the release publishes no full packs.
+async fn fetch_full_packs(
     repo_dir: &Path,
     transport: &RegistryTransport,
     version: &semver::Version,
     progress: Option<&TransferProgress>,
     download_budget: &mut DownloadBudget,
-) -> Result<Option<FetchStep>> {
+) -> Result<Option<Vec<FetchStep>>> {
     let release = release_path(version);
     let info_path = format!("releases/{release}/objects/info/packs");
     let Some(info) = get_optional(transport, &info_path, progress).await? else {
         return Ok(None);
     };
     let info = String::from_utf8(info).context("release objects/info/packs is not UTF-8")?;
-    let Some(pack_name) = parse_info_packs(&info).into_iter().next() else {
-        return Ok(None);
-    };
-
-    let pack_relative = format!("releases/{release}/objects/pack/{pack_name}");
-    let pack_path = local_pack_path(repo_dir, &pack_name)?;
-    if !download_optional_to_file(
-        transport,
-        &pack_relative,
-        &pack_path,
-        progress,
-        download_budget,
-    )
-    .await?
-    {
+    let mut pack_names = Vec::new();
+    let mut seen = BTreeSet::new();
+    for pack_name in parse_info_packs(&info) {
+        if seen.insert(pack_name.clone()) {
+            pack_names.push(pack_name);
+        }
+    }
+    if pack_names.is_empty() {
         return Ok(None);
     }
-
-    if let Some(progress) = progress {
-        progress.activity_phase("Indexing registry release pack");
+    if pack_names.len() > MAX_RELEASE_FULL_PACKS {
+        bail!(
+            "release {version} advertises {} full packs (limit {MAX_RELEASE_FULL_PACKS})",
+            pack_names.len()
+        );
     }
 
-    // libgit2's pack writer regenerates and verifies the index, so the
-    // server-published `.idx` is neither downloaded nor trusted.
-    pack::index_pack(repo_dir, &pack_path).await?;
+    let mut steps = Vec::with_capacity(pack_names.len());
+    for pack_name in pack_names {
+        let pack_relative = format!("releases/{release}/objects/pack/{pack_name}");
+        let pack_path = local_pack_path(repo_dir, &pack_name)?;
+        if !download_optional_to_file(
+            transport,
+            &pack_relative,
+            &pack_path,
+            progress,
+            download_budget,
+        )
+        .await?
+        {
+            bail!("release full pack {pack_name} listed in {info_path} is missing");
+        }
 
-    Ok(Some(FetchStep::Full {
-        version: version.clone(),
-        pack: pack_name,
-    }))
+        if let Some(progress) = progress {
+            progress.activity_phase("Indexing registry release pack");
+        }
+
+        // libgit2's pack writer regenerates and verifies the index, so the
+        // server-published `.idx` is neither downloaded nor trusted.
+        pack::index_pack(repo_dir, &pack_path).await?;
+        steps.push(FetchStep::Full {
+            version: version.clone(),
+            pack: pack_name,
+        });
+    }
+
+    Ok(Some(steps))
 }
 
 /// Fetch the release tag with plain `git fetch` (the correctness floor).
@@ -734,7 +756,7 @@ mod tests {
         artifacts.deltas.insert((target.clone(), version("1.4.1")));
         artifacts
             .full_packs
-            .insert(version("1.4.0"), "pack-full.pack".to_string());
+            .insert(version("1.4.0"), vec!["pack-full.pack".to_string()]);
 
         let plan = plan_from_artifacts(&target, &[version("1.4.1")], &artifacts);
         assert_eq!(
@@ -753,7 +775,7 @@ mod tests {
         let mut artifacts = AvailableArtifacts::default();
         artifacts
             .full_packs
-            .insert(version("1.4.0"), "pack-full.pack".to_string());
+            .insert(version("1.4.0"), vec!["pack-full.pack".to_string()]);
         artifacts.deltas.insert((target.clone(), version("1.4.0")));
 
         let plan = plan_from_artifacts(&target, &[], &artifacts);
@@ -763,6 +785,37 @@ mod tests {
                 FetchStep::Full {
                     version: version("1.4.0"),
                     pack: "pack-full.pack".to_string(),
+                },
+                FetchStep::Delta {
+                    target,
+                    base: version("1.4.0"),
+                    compressed: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_emits_all_packs_for_multi_pack_anchor() {
+        let target = version("1.4.2");
+        let mut artifacts = AvailableArtifacts::default();
+        artifacts.full_packs.insert(
+            version("1.4.0"),
+            vec!["pack-a.pack".to_string(), "pack-b.pack".to_string()],
+        );
+        artifacts.deltas.insert((target.clone(), version("1.4.0")));
+
+        let plan = plan_from_artifacts(&target, &[], &artifacts);
+        assert_eq!(
+            plan.steps,
+            vec![
+                FetchStep::Full {
+                    version: version("1.4.0"),
+                    pack: "pack-a.pack".to_string(),
+                },
+                FetchStep::Full {
+                    version: version("1.4.0"),
+                    pack: "pack-b.pack".to_string(),
                 },
                 FetchStep::Delta {
                     target,
