@@ -142,6 +142,9 @@ table.data tbody tr:last-child > * { border-bottom: 0; }
 table.data td small, table.data th small { display: block; color: var(--dim); font-weight: 400; }
 .filter .input { width: min(24rem, 100%); margin-bottom: 0.6rem; }
 .pager { display: flex; gap: 0.6rem; margin-top: 1rem; }
+.toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 0.6rem 0.9rem; margin-bottom: 1rem; }
+.toolbar label { color: var(--dim); font-size: 0.9rem; }
+.toolbar .input { display: block; min-height: 2.5rem; max-width: 100%; }
 
 .empty { padding: 2.25rem 1.5rem; border: 1px dashed var(--rule); border-radius: 8px; text-align: center; }
 .empty h3 { margin: 0; }
