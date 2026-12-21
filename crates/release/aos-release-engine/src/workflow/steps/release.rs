@@ -285,6 +285,7 @@ impl Driver<'_> {
                 signer_timeout_seconds: config.signer.timeout_seconds,
                 priority: CACHE_PRIORITY,
                 jobs: None,
+                predecessor_cache: config.predecessor_bundle.clone(),
                 output: work.cache(),
             },
             self.printer,

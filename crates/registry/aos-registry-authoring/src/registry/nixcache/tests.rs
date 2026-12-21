@@ -93,7 +93,9 @@ fn cache_write_failure_child() {
         );
 
         // Also verify StagedFile cleans up its unique temporary file on publish failure.
-        let blocked_dir = output.path().join(if compressed { "dir-zstd" } else { "dir-plain" });
+        let blocked_dir = output
+            .path()
+            .join(if compressed { "dir-zstd" } else { "dir-plain" });
         std::fs::create_dir(&blocked_dir).unwrap();
         let publish_result = if compressed {
             compress_nar_to_file(source, &blocked_dir, NAR_ZSTD_LEVEL, 1)
@@ -106,7 +108,10 @@ fn cache_write_failure_child() {
             .filter_map(Result::ok)
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
-        assert!(leftover_temps.is_empty(), "failed NAR temporary file was retained");
+        assert!(
+            leftover_temps.is_empty(),
+            "failed NAR temporary file was retained"
+        );
     }
 
     std::fs::write(receipt, "verified").unwrap();
@@ -794,3 +799,212 @@ fn set_mtime_days_ago(path: &Path, days: u64) {
 
 #[cfg(not(unix))]
 fn set_mtime_days_ago(_path: &Path, _days: u64) {}
+
+#[test]
+fn seed_cache_reuses_verified_static_nar_and_rejects_tampering_or_drift() {
+    let seed_dir = TempDir::new().unwrap();
+    let out_dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(seed_dir.path().join("nar")).unwrap();
+    std::fs::create_dir_all(out_dir.path().join("nar")).unwrap();
+
+    let payload = b"verified predecessor NAR bytes for incremental reuse";
+    let compressed = zstd::stream::encode_all(payload.as_slice(), 3).unwrap();
+    let nar_hash = format!("sha256:{}", hex::encode(Sha256::digest(payload)));
+    let file_hash = format!("sha256:{}", hex::encode(Sha256::digest(&compressed)));
+    let file_size = compressed.len() as u64;
+    let store_path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-example-1.0.0";
+    let dep_path = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-runtime-1.0.0";
+    let url = nar_url(store_path, &file_hash, NarCompression::Zstd).unwrap();
+
+    let seed_nar = seed_dir.path().join(&url);
+    std::fs::write(&seed_nar, &compressed).unwrap();
+    std::fs::write(
+        seed_dir.path().join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.narinfo"),
+        format!(
+            "StorePath: {store_path}\nURL: {url}\nCompression: zstd\nFileHash: {file_hash}\nFileSize: {file_size}\nNarHash: {nar_hash}\nNarSize: {}\nReferences: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-runtime-1.0.0\n",
+            payload.len()
+        ),
+    )
+    .unwrap();
+
+    let info = CachePathInfo {
+        path: store_path.to_owned(),
+        nar_hash: nar_hash.clone(),
+        nar_size: payload.len() as u64,
+        references: vec![dep_path.to_owned()],
+        deriver: None,
+    };
+
+    let seed = SeedCache::open(seed_dir.path()).unwrap();
+    assert!(seed.has_candidate(&info));
+
+    // Writable seed NAR must be copied (single-link) rather than hard-linked.
+    let entry = CacheEntry {
+        info: info.clone(),
+        reusable: None,
+        compression: NarCompression::Zstd,
+    };
+    let reused =
+        write_cache_entry(&entry, out_dir.path(), "/nix/store", None, Some(&seed), 1).unwrap();
+    assert!(
+        reused,
+        "matching seed NAR should be reused without re-dumping"
+    );
+    let out_nar = out_dir.path().join(&url);
+    assert_eq!(std::fs::read(&out_nar).unwrap(), compressed);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(std::fs::metadata(&out_nar).unwrap().nlink(), 1);
+    }
+
+    // Read-only seed NAR is hard-linked to avoid copying bytes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let out_ro = TempDir::new().unwrap();
+        std::fs::create_dir_all(out_ro.path().join("nar")).unwrap();
+        std::fs::set_permissions(&seed_nar, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let staged = seed
+            .try_stage_verified_nar(&info, NarCompression::Zstd, out_ro.path())
+            .expect("read-only matching seed NAR should stage via hard-link");
+        assert!(staged.hardlinked);
+        assert_eq!(std::fs::metadata(&staged.nar_path).unwrap().nlink(), 2);
+        std::fs::set_permissions(&seed_nar, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // Changed NarHash or References must reject the seed.
+    let mut different_nar = info.clone();
+    different_nar.nar_hash = format!("sha256:{}", "00".repeat(32));
+    assert!(
+        seed.try_stage_verified_nar(&different_nar, NarCompression::Zstd, out_dir.path())
+            .is_none()
+    );
+
+    let mut different_refs = info.clone();
+    different_refs.references.clear();
+    assert!(
+        seed.try_stage_verified_nar(&different_refs, NarCompression::Zstd, out_dir.path())
+            .is_none()
+    );
+
+    // Tampered compressed bytes (same length, different content -> wrong FileHash) must be rejected.
+    let mut tampered = compressed.clone();
+    tampered[0] ^= 0xff;
+    std::fs::write(&seed_nar, &tampered).unwrap();
+    let out_tampered = TempDir::new().unwrap();
+    std::fs::create_dir_all(out_tampered.path().join("nar")).unwrap();
+    assert!(
+        seed.try_stage_verified_nar(&info, NarCompression::Zstd, out_tampered.path())
+            .is_none()
+    );
+    assert!(
+        std::fs::read_dir(out_tampered.path().join("nar"))
+            .unwrap()
+            .next()
+            .is_none(),
+        "rejected tampered seed must leave no partial files in output nar/"
+    );
+
+    // Symlinked seed NAR must be rejected (no-follow check).
+    #[cfg(unix)]
+    {
+        let external = TempDir::new().unwrap();
+        let target = external.path().join("real.nar.zst");
+        std::fs::write(&target, &compressed).unwrap();
+        std::fs::remove_file(&seed_nar).unwrap();
+        std::os::unix::fs::symlink(&target, &seed_nar).unwrap();
+        assert!(
+            seed.try_stage_verified_nar(&info, NarCompression::Zstd, out_tampered.path())
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn seed_cache_reuses_verified_nar_from_finalized_release_bundle_layout() {
+    let bundle_dir = TempDir::new().unwrap();
+    let out_dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(bundle_dir.path().join("cache/narinfo")).unwrap();
+    std::fs::create_dir_all(bundle_dir.path().join("closure")).unwrap();
+    std::fs::create_dir_all(out_dir.path().join("nar")).unwrap();
+
+    let payload = b"finalized release bundle closure NAR fixture";
+    let compressed = zstd::stream::encode_all(payload.as_slice(), 3).unwrap();
+    let nar_hash = format!("sha256:{}", hex::encode(Sha256::digest(payload)));
+    let file_hash = format!("sha256:{}", hex::encode(Sha256::digest(&compressed)));
+    let file_size = compressed.len() as u64;
+    let hash = "cccccccccccccccccccccccccccccccc";
+    let store_path = format!("/nix/store/{hash}-shared-lib-2.0.0");
+    let url = nar_url(&store_path, &file_hash, NarCompression::Zstd).unwrap();
+
+    let bundle_nar = bundle_dir.path().join(format!("closure/{hash}.nar.zst"));
+    std::fs::write(&bundle_nar, &compressed).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&bundle_nar, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    std::fs::write(
+        bundle_dir.path().join(format!("cache/narinfo/{hash}.narinfo")),
+        format!(
+            "StorePath: {store_path}\nURL: {url}\nCompression: zstd\nFileHash: {file_hash}\nFileSize: {file_size}\nNarHash: {nar_hash}\nNarSize: {}\n",
+            payload.len()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        bundle_dir.path().join("release-manifest.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "payload": {
+                "artifacts": [
+                    {
+                        "path": format!("closure/{hash}.nar.zst"),
+                        "relationships": [
+                            {
+                                "relation": "authenticated-by",
+                                "target": format!("narinfo/{hash}"),
+                            }
+                        ]
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let info = CachePathInfo {
+        path: store_path.clone(),
+        nar_hash: nar_hash.clone(),
+        nar_size: payload.len() as u64,
+        references: Vec::new(),
+        deriver: None,
+    };
+    let seed = SeedCache::open(bundle_dir.path()).unwrap();
+    assert!(seed.has_candidate(&info));
+
+    let entry = CacheEntry {
+        info,
+        reusable: None,
+        compression: NarCompression::Zstd,
+    };
+    let reused =
+        write_cache_entry(&entry, out_dir.path(), "/nix/store", None, Some(&seed), 1).unwrap();
+    assert!(reused);
+
+    let written_narinfo =
+        std::fs::read_to_string(out_dir.path().join(format!("{hash}.narinfo"))).unwrap();
+    let parsed = narinfo::parse(&written_narinfo).unwrap();
+    assert_eq!(parsed.store_path, store_path);
+    assert_eq!(parsed.url, url);
+    assert_eq!(parsed.file_size, Some(file_size));
+    assert!(
+        parsed.signatures.is_empty(),
+        "seed reuse must emit unsigned narinfo for fresh batch signing"
+    );
+    assert_eq!(
+        std::fs::read(out_dir.path().join(&url)).unwrap(),
+        compressed
+    );
+}

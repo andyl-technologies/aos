@@ -392,6 +392,9 @@ pub struct ReleaseFinalizeCacheArgs {
     /// Maximum parallel NAR compression jobs
     #[cfg_attr(feature = "clap", arg(long))]
     pub jobs: Option<usize>,
+    /// Optional predecessor release bundle or static cache directory for verified NAR reuse
+    #[cfg_attr(feature = "clap", arg(long))]
+    pub predecessor_cache: Option<PathBuf>,
     /// New externally signed static-cache directory
     #[cfg_attr(feature = "clap", arg(long))]
     pub output: PathBuf,
@@ -557,7 +560,10 @@ pub struct ReleasePlanArgs {
     #[cfg_attr(feature = "clap", arg(long = "override"))]
     pub overrides: Vec<PathBuf>,
     /// Release-evidence key as KEY_ID=PATH that may approve overrides
-    #[cfg_attr(feature = "clap", arg(long = "override-key", value_name = "KEY_ID=PATH"))]
+    #[cfg_attr(
+        feature = "clap",
+        arg(long = "override-key", value_name = "KEY_ID=PATH")
+    )]
     pub override_keys: Vec<String>,
     /// Maintainer branch prefix for overridden hotfix branches [env: AOS_BRANCH_PREFIX]
     #[cfg_attr(feature = "clap", arg(long))]

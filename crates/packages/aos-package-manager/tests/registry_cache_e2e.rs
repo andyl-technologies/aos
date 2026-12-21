@@ -66,6 +66,7 @@ async fn static_nix_cache_e2e_generates_serves_and_downloads_real_store_path() -
             jobs: None,
             membership: None,
             no_skip: false,
+            seed_cache: None,
         },
         &printer,
     )

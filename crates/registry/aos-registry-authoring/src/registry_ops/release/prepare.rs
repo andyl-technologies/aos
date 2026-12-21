@@ -183,6 +183,7 @@ async fn publish_release_cache(
             jobs: options.jobs,
             membership: membership.as_ref(),
             no_skip: options.no_skip,
+            seed_cache: None,
         },
         printer,
     )
