@@ -6,12 +6,10 @@
   ...
 }: let
   observer = config.aos.execution.observer;
-  crucible = config.aos.abilityCrucible or {};
   boundary = config.aos.tests.executionObserver or {};
   enabled = settings: (settings.enable or false) && (settings.activationOwner or "ability") == "manager";
   projections = lib.filter (projection: projection.serviceKey != "") (
-    lib.optional (enabled crucible) crucible.bootstrap
-    ++ lib.optional (enabled boundary && boundary.mode == "managed-service") boundary.bootstrap
+    lib.optional (enabled boundary && boundary.mode == "managed-service") boundary.bootstrap
   );
   seedName = "aos-native-observer-bootstrap";
   seedUnit = "${seedName}.service";
@@ -115,7 +113,6 @@ in {
           };
         };
       })
-      (lib.mkIf (enabled crucible) (listenerDependency "ability-crucible.adapter"))
       (lib.mkIf (enabled boundary && boundary.mode == "managed-service") (listenerDependency "boundary-observer.controller"))
       (lib.mkIf (enabled boundary && boundary.mode == "managed-service") {
         aos.services."boundary-observer.controller".dependencies = {
@@ -128,12 +125,6 @@ in {
       {
         aos.services = lib.mkIf (observer != null && projections != []) (lib.mkMerge (builtins.map dispatchDependency dispatchKeys));
       }
-      (lib.mkIf (enabled boundary && enabled crucible && (boundary.forwardSocketPath or null) != null) {
-        aos.services."boundary-observer.controller".dependencies = {
-          after = lib.mkAfter ["aos-ability-crucible.service"];
-          requires = lib.mkAfter ["aos-ability-crucible.service"];
-        };
-      })
     ]
   );
 }

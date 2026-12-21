@@ -1,5 +1,0 @@
-filegroup(
-    name = "vectors",
-    srcs = glob(["*.json"]),
-    visibility = ["//visibility:public"],
-)

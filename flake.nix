@@ -296,9 +296,6 @@
         rust-cargo-artifacts = aos.checks.rust.cargo-artifacts;
         rust-aos = aos.checks.rust.aos;
         rust-aos-test-targets = aos.checks.rust.aos-test-targets;
-        rust-crucible-controller = aos.checks.rust.crucible-controller;
-        rust-crucible-qemu-plugin = aos.checks.rust.crucible-qemu-plugin;
-        rust-crucible-guest = aos.checks.rust.crucible-guest;
         advisories = aos.checks.advisories;
       }
       // flattenAttrs "eval" (builtins.removeAttrs aos.checks.eval-suites ["core"])
@@ -339,9 +336,6 @@
       {
         aos = aos.pkgs.aos;
         rust-aos-test-targets = aos.checks.rust.aos-test-targets;
-        rust-crucible-controller = aos.checks.rust.crucible-controller;
-        rust-crucible-qemu-plugin = aos.checks.rust.crucible-qemu-plugin;
-        rust-crucible-guest = aos.checks.rust.crucible-guest;
         advisories = aos.checks.advisories;
       }
       // flattenAttrs "downstream" aos.checks.downstream;
@@ -409,19 +403,10 @@
           default = aos.pkgs.aos;
           aos = aos.pkgs.aos;
 
-          crucible-envoy-network-smoke = import ./tests/crucible/_envoy-network-smoke.nix {
-            pkgs = aos.pkgs;
-          };
           apm = aos.pkgs.aos.apm;
           apr = aos.pkgs.aos.apr;
           toolchain-cache-check = toolchainCacheCheck system;
           all = allPackages;
-          crucible-nginx-curl-guest = import ./tests/crucible/_nginx-curl-http-200-guest.nix {
-            pkgs = aos.pkgs;
-          };
-          crucible-envoy-network-guest = import ./tests/crucible/_envoy-network-guest.nix {
-            pkgs = aos.pkgs;
-          };
         }
         # Releases run on the coordinator only. Its tooling installs the
         # hosted aarch64-linux executor, exported there as

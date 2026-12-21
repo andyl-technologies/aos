@@ -1,7 +1,7 @@
 # Security policy
 
 This policy covers the AOS operating system, packages, build and release
-tooling, `aos`, `apm`, `apr`, AOS Hub, and Crucible, including their bundled
+tooling, `aos`, `apm`, `apr`, AOS Hub, and Terrane, including their bundled
 dependencies and integrations.
 
 ## Report a vulnerability

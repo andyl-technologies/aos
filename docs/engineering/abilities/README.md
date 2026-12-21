@@ -167,7 +167,6 @@ Native handlers for host resources live in `crates/activation/`:
 | `aos-activation-nix-store` | Local Nix database convergence and persistent objects |
 | `aos-activation-kubernetes` | K3s configuration and Kubernetes object sets |
 | `aos-activation-systemd` | Packaged units, identities, listeners, watchdogs, and credentials (`aos-systemd-native-resource-provider`), and credential encryption |
-| `aos-activation-crucible` | Optional Crucible observation of the executor |
 
 The `serviceManagement` service and resource-group handlers and the
 container-bootstrap handler are Python programs in

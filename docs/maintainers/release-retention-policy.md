@@ -1,6 +1,6 @@
 # andyl/experimental release retention policy
 
-Policy id: `andyl-experimental-retention-v1`
+Policy id: `andyl-experimental-retention-v2`
 
 This is the public retention policy for releases published to the
 `andyl/experimental` registry. It is versioned: a change to this text is a new
@@ -11,10 +11,6 @@ policy id, never an edit in place.
 Every distributed binary is retained together with the complete corresponding
 source required to rebuild it. Release planning records this as
 `require_corresponding_source`, and canonical releases may not set it false.
-
-This obligation covers the patched QEMU distributed with the Crucible suite,
-whose matching `qemu-crucible-source` output is co-retained by enforced release
-policy.
 
 ## What is retained
 

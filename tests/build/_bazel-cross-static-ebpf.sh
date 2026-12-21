@@ -14,13 +14,9 @@ assert_static_elf() {
   fi
 }
 
-assert_static_elf "$CRUCIBLE_GUEST_PKG/bin/crucible-guest"
 assert_static_elf "$NIX_STORE_PROVIDER_PKG/bin/aos-nix-store-provider"
 assert_static_elf "$EBPF_LSM_PKG/bin/aos-ebpf-lsm-provider"
 assert_static_elf "$EBPF_NET_PKG/bin/aos-ebpf-net-policy-provider"
-
-"$CRUCIBLE_GUEST_PKG/bin/crucible-guest" --help > "$TMPDIR/crucible-guest.help"
-grep -Fq 'verbs:' "$TMPDIR/crucible-guest.help"
 
 if "$NIX_STORE_PROVIDER_PKG/bin/aos-nix-store-provider" --invalid-probe 2>"$TMPDIR/nix-store.err"; then
   echo "aos-nix-store-provider unexpectedly accepted invalid arguments" >&2

@@ -187,7 +187,7 @@ pub(crate) async fn handle_exec(
         .collect();
 
     let session_id = if !effective_command.detach {
-        // Host session start timestamp (not Crucible simulation state).
+        // Host session start timestamp (outside deterministic state).
         #[allow(clippy::disallowed_methods)]
         let started_at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
