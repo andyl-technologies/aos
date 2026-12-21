@@ -89,13 +89,29 @@
         inherit artifacts;
         probe = projected.value;
       };
+      # Qualification companions retain direct store references to the package
+      # payload they qualify. When that package is an aggregate release root
+      # pairing restricted components with corresponding source, copy its
+      # `nix-support/aos-release-policy` onto the companion root so strict
+      # publication checks verify direct co-retention on every published root.
+      releasePolicySource =
+        if
+          ((package.passthru or {}).standaloneRelease or false)
+          && (package.passthru or {}) ? correspondingSource
+        then package
+        else null;
     in {
       qualificationDocument = document;
-      qualificationArtifact = artifactBuilders.writeTextFile {
-        name = "${packageName}-qualification";
-        destination = "/qualification.json";
-        text = builtins.toJSON document;
-      };
+      qualificationArtifact = artifactBuilders.writeTextFile (
+        {
+          name = "${packageName}-qualification";
+          destination = "/qualification.json";
+          text = builtins.toJSON document;
+        }
+        // lib.optionalAttrs (releasePolicySource != null) {
+          inherit releasePolicySource;
+        }
+      );
     });
 
   deploymentLib = import ../../lib {system = stdenv.hostPlatform.system;};
