@@ -42,6 +42,7 @@
 
 mod atomic;
 mod lock;
+mod platform;
 pub mod private;
 pub mod read;
 #[cfg(feature = "sqlite")]

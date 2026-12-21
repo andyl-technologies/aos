@@ -15,6 +15,7 @@ use std::path::Path;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, openat, statat};
 
 use crate::atomic::{FsError, io_err, read_bounded};
+use crate::platform;
 use crate::private::verify_private_regular_metadata;
 
 /// Options controlling how [`open_regular`] and [`open_regular_at`] open and
@@ -290,7 +291,7 @@ pub fn read_regular_at(
             && before.ino() == after.ino()
             && before.mtime() == after.mtime()
             && before.mtime_nsec() == after.mtime_nsec()
-            && before.dev() == current.st_dev
+            && before.dev() == platform::device(&current)
             && before.ino() == current.st_ino;
         if !unchanged {
             return Err(FsError::ChangedDuringRead {
