@@ -821,7 +821,8 @@ fn is_slug(value: &str) -> bool {
         })
 }
 
-fn slugify(value: &str) -> String {
+/// Turns a display name into a lowercase name that is safe in URLs.
+pub(crate) fn slugify(value: &str) -> String {
     let mut slug = String::new();
     for character in value.trim().chars() {
         if character.is_ascii_alphanumeric() || matches!(character, '_' | '.') {
