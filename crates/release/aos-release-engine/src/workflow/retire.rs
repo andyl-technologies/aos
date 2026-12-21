@@ -38,6 +38,10 @@ pub(super) fn run(args: &ReleaseRetireArgs, printer: &Printer) -> Result<()> {
 
     workdir::rename_noreplace(&source, &retired)?;
 
+    if args.target == ReleaseRetireTarget::Image {
+        normalize_retired_image_staging_trees(&retired)?;
+    }
+
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.porcelain-retire/v1",
         "release_id": session.plan.release_id,
@@ -188,9 +192,20 @@ const fn target_name(target: ReleaseRetireTarget) -> &'static str {
     }
 }
 
+/// Ensures read-only unpacked staging trees inside a retired image work
+/// directory are owner-writable so subsequent cleanup never fails with EACCES.
+fn normalize_retired_image_staging_trees(retired: &std::path::Path) -> Result<()> {
+    for relative in ["filesystem-stage/trees", "bundle-stage/recovery-scratch"] {
+        let staging = retired.join(relative);
+        aos_image_finalizer::filesystem::make_tree_owner_writable(&staging)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
 
@@ -212,6 +227,32 @@ mod tests {
         assert!(first.is_dir());
         assert!(second.is_dir());
         assert!(!dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn retiring_read_only_image_staging_trees_makes_cleanup_succeed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let image_dir = root.path().join("server");
+        let store_pkg = image_dir.join("filesystem-stage/trees/root/usr/lib/aos/nix/store/pkg/bin");
+        fs::create_dir_all(&store_pkg)?;
+        let binary = store_pkg.join("app");
+        fs::write(&binary, b"bin")?;
+
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o444))?;
+        fs::set_permissions(&store_pkg, fs::Permissions::from_mode(0o555))?;
+        fs::set_permissions(
+            store_pkg.parent().context("missing pkg dir")?,
+            fs::Permissions::from_mode(0o555),
+        )?;
+
+        let retired = workdir::next_retired_path(&image_dir)?;
+        workdir::rename_noreplace(&image_dir, &retired)?;
+        assert!(fs::remove_dir_all(&retired).is_err());
+
+        normalize_retired_image_staging_trees(&retired)?;
+        fs::remove_dir_all(&retired)?;
+        assert!(!retired.exists());
         Ok(())
     }
 }
