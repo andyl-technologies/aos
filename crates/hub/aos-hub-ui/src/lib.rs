@@ -752,6 +752,13 @@ pub const INSTANCE_PAGES: &[PageSpec] = &[
         "topology-defaults",
     ),
     PageSpec::new(
+        "container-routes",
+        "Container routes",
+        "Infrastructure",
+        "container-routes",
+        "instance-settings",
+    ),
+    PageSpec::new(
         "identity",
         "Identity & signup",
         "Access & trust",
@@ -1287,6 +1294,7 @@ mod tests {
                     "gateways",
                     "gateways-new",
                     "defaults",
+                    "container-routes",
                     "identity",
                     "tokens",
                     "resource-defaults",
