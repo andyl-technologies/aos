@@ -15,12 +15,12 @@ use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_nix::{CheckReport, NixRunner};
 use aos_release_format::build::{
-    BUILD_REPORT_V1, BuildOutputEvidence, BuildReportV1, BuildSourceEvidence,
+    BUILD_REPORT_V1, BuildOutputEvidence, BuildReportV1, BuildSourceEvidence, PlannedNixOutput,
     ReproducibilityResult, planned_nix_outputs,
 };
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
-use aos_release_format::plan::ReleasePlan;
+use aos_release_format::plan::{ImagePlan, PackagePlan, ReleasePlan};
 use aos_release_format::platform::{MatrixCell, Platform};
 use aos_release_format::registry::{RegistryTier, registry_policy};
 use aos_release_format::sbom::SpdxDocument;
@@ -63,21 +63,47 @@ pub(super) fn run(args: &ReleaseBuildArgs, nix: &NixRunner, printer: &Printer) -
         .into_iter()
         .collect::<Vec<_>>();
 
-    instantiate_planned_roots(nix, &plan, &derivations)?;
+    instantiate_planned_roots(nix, &plan, &derivations, printer)?;
 
-    printer.info(&format!(
-        "Realizing {} exact outputs from {} derivations...",
-        planned.len(),
-        derivations.len()
-    ));
-    nix.realise_derivations(&derivations, false)?;
     let repeat_build = if tier.requires_repeat_build_check() {
+        printer.info(&format!(
+            "Realizing {} exact outputs from {} derivations...",
+            planned.len(),
+            derivations.len()
+        ));
+        nix.realise_derivations(&derivations, false)?;
         printer.info("Repeat-building planned derivations with Nix --check...");
         let checks = nix.check_derivations(&derivations)?;
         let unreproduced = admit_check_failures(tier, &checks)?;
         warn_unreproduced(printer, tier, &unreproduced);
         RepeatBuild::Checked(unreproduced)
     } else {
+        let planned_output_paths = planned
+            .values()
+            .map(|output| PathBuf::from(output.store_path))
+            .collect::<Vec<_>>();
+        let valid_outputs = query_valid_store_paths(
+            &planned_output_paths,
+            |path| fs::symlink_metadata(path).is_ok(),
+            |batch| nix.path_info_json(batch),
+        );
+        let unrealized = select_unrealized_derivations(&planned, &valid_outputs);
+        if unrealized.is_empty() {
+            printer.info(&format!(
+                "All {} planned outputs from {} derivations are already valid in the Nix store; \
+                 skipping realization",
+                planned.len(),
+                derivations.len()
+            ));
+        } else {
+            printer.info(&format!(
+                "Realizing {} unrealized derivation(s) ({} of {} already valid in the Nix store)...",
+                unrealized.len(),
+                derivations.len().saturating_sub(unrealized.len()),
+                derivations.len()
+            ));
+            nix.realise_derivations(&unrealized, false)?;
+        }
         printer.info(&format!(
             "Skipping the Nix --check repeat build: the {tier} registry tier records \
              outputs as not checked"
@@ -103,6 +129,7 @@ pub(super) fn run(args: &ReleaseBuildArgs, nix: &NixRunner, printer: &Printer) -
     let path_info = path_info
         .as_object()
         .context("Nix path-info response is not an object")?;
+    let mut derivation_outputs = DerivationOutputCache::default();
     let mut outputs = Vec::with_capacity(planned.len());
     for (id, expected) in &planned {
         let value = path_info
@@ -115,7 +142,11 @@ pub(super) fn run(args: &ReleaseBuildArgs, nix: &NixRunner, printer: &Printer) -
             info.deriver.as_deref(),
             expected.derivation,
             expected.store_path,
-            |derivation| nix.derivation_outputs(Path::new(derivation)),
+            |derivation| {
+                derivation_outputs
+                    .lookup(derivation, |path| nix.derivation_outputs(Path::new(path)))
+                    .cloned()
+            },
         )?;
         info.references.sort();
         info.references.dedup();
@@ -209,6 +240,36 @@ pub(super) fn run(args: &ReleaseBuildArgs, nix: &NixRunner, printer: &Printer) -
     Ok(())
 }
 
+/// Maximum number of store paths checked per `nix path-info` validity batch.
+const VALIDITY_BATCH_SIZE: usize = 128;
+
+/// Memoizes `nix derivation show` output maps across repeated equivalent-deriver
+/// checks within one build run.
+#[derive(Default)]
+struct DerivationOutputCache {
+    outputs: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl DerivationOutputCache {
+    /// Returns cached outputs for `derivation`, invoking `load` once on miss.
+    ///
+    /// Failures from `load` are not cached so every subsequent lookup fails
+    /// closed rather than concealing an unreadable derivation.
+    fn lookup(
+        &mut self,
+        derivation: &str,
+        load: impl FnOnce(&str) -> Result<BTreeMap<String, String>>,
+    ) -> Result<&BTreeMap<String, String>> {
+        if !self.outputs.contains_key(derivation) {
+            let loaded = load(derivation)?;
+            self.outputs.insert(derivation.to_owned(), loaded);
+        }
+        self.outputs
+            .get(derivation)
+            .with_context(|| format!("cached outputs disappeared for {derivation}"))
+    }
+}
+
 /// Requires a realized output's recorded deriver to be the planned one or
 /// an equivalent derivation.
 ///
@@ -240,7 +301,7 @@ fn require_equivalent_deriver(
     recorded: Option<&str>,
     planned: &str,
     store_path: &str,
-    outputs: impl Fn(&str) -> Result<BTreeMap<String, String>>,
+    mut outputs: impl FnMut(&str) -> Result<BTreeMap<String, String>>,
 ) -> Result<()> {
     let Some(recorded) = recorded else {
         bail!("realized output {id} has no recorded deriver");
@@ -339,50 +400,156 @@ fn warn_unreproduced(
     }
 }
 
-fn instantiate_planned_roots(
-    nix: &NixRunner,
-    plan: &ReleasePlan,
-    planned_derivations: &[PathBuf],
-) -> Result<()> {
-    // Instantiate exactly as `step plan` evaluated: the native platform
-    // without `crossSystem`, because passing it selects a cross stdenv whose
-    // derivations differ from the planned native ones.
-    let build_platform: String =
-        serde_json::from_value(nix.eval_json("stdenv.buildPlatform.system")?)
-            .context("decoding the native Nix build platform")?;
-    let cross_target =
-        |platform: Platform| (platform.as_str() != build_platform).then_some(platform.as_str());
+/// Returns whether a planned store `.drv` already exists as a regular file.
+fn is_store_derivation_present(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+}
 
-    let mut instantiated = BTreeSet::new();
-    let release_platforms = Platform::ALL.map(Platform::as_str);
-    for platform in Platform::ALL {
-        instantiated.extend(nix.instantiate_all_for_target(
-            "releasePackageDerivationRoots",
-            cross_target(platform),
-            &release_platforms,
-        )?);
+/// Platforms and image cells whose planned derivations are missing from the store.
+struct MissingInstantiationTargets<'a> {
+    missing_derivations: BTreeSet<&'a Path>,
+    package_platforms: Vec<Platform>,
+    images: Vec<(&'a str, Platform)>,
+}
+
+/// Partitions planned derivations by store presence and selects only the
+/// package platforms and image cells that own at least one missing `.drv`.
+fn select_missing_instantiation_targets<'a>(
+    packages: &'a [PackagePlan],
+    images: &'a [ImagePlan],
+    planned_derivations: &'a [PathBuf],
+    is_present: impl Fn(&Path) -> bool,
+) -> MissingInstantiationTargets<'a> {
+    let missing_derivations: BTreeSet<&'a Path> = planned_derivations
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|path| !is_present(path))
+        .collect();
+    if missing_derivations.is_empty() {
+        return MissingInstantiationTargets {
+            missing_derivations,
+            package_platforms: Vec::new(),
+            images: Vec::new(),
+        };
     }
 
-    for image in &plan.images {
-        let attribute = format!(
-            "systems.{}.config.system.build.unsignedImageAssembly",
-            image.system_variant
-        );
-        for cell in &image.platforms {
-            if !matches!(cell.decision, MatrixCell::Artifact { .. }) {
+    let mut package_platforms = BTreeSet::new();
+    for package in packages {
+        for cell in &package.platforms {
+            let MatrixCell::Artifact { artifact } = &cell.decision else {
                 continue;
-            }
-            let derivation = match cross_target(cell.platform) {
-                Some(target) => nix.instantiate_for_target(&attribute, target)?,
-                None => nix.instantiate(&attribute)?,
             };
-            instantiated.insert(derivation);
+            if artifact.artifacts.iter().any(|planned| {
+                planned
+                    .derivation
+                    .as_deref()
+                    .is_some_and(|drv| missing_derivations.contains(Path::new(drv)))
+            }) {
+                package_platforms.insert(cell.platform);
+            }
         }
     }
 
-    let missing = planned_derivations
+    let mut missing_images = BTreeSet::new();
+    for image in images {
+        for cell in &image.platforms {
+            let MatrixCell::Artifact { artifact } = &cell.decision else {
+                continue;
+            };
+            if artifact.artifacts.iter().any(|planned| {
+                planned
+                    .derivation
+                    .as_deref()
+                    .is_some_and(|drv| missing_derivations.contains(Path::new(drv)))
+            }) {
+                missing_images.insert((image.system_variant.as_str(), cell.platform));
+            }
+        }
+    }
+
+    MissingInstantiationTargets {
+        missing_derivations,
+        package_platforms: package_platforms.into_iter().collect(),
+        images: missing_images.into_iter().collect(),
+    }
+}
+
+/// Runs instantiation for every missing package platform and image cell
+/// concurrently and verifies that every missing planned derivation was produced.
+fn instantiate_missing_targets<FP, FI>(
+    targets: &MissingInstantiationTargets<'_>,
+    instantiate_package_platform: FP,
+    instantiate_image: FI,
+) -> Result<()>
+where
+    FP: Fn(Platform) -> Result<Vec<PathBuf>> + Sync,
+    FI: Fn(&str, Platform) -> Result<PathBuf> + Sync,
+{
+    if targets.missing_derivations.is_empty() {
+        return Ok(());
+    }
+
+    let (package_results, image_results) = std::thread::scope(|scope| {
+        let package_handles = targets
+            .package_platforms
+            .iter()
+            .copied()
+            .map(|platform| {
+                let runner = &instantiate_package_platform;
+                (platform, scope.spawn(move || runner(platform)))
+            })
+            .collect::<Vec<_>>();
+        let image_handles = targets
+            .images
+            .iter()
+            .copied()
+            .map(|(variant, platform)| {
+                let runner = &instantiate_image;
+                (
+                    variant,
+                    platform,
+                    scope.spawn(move || runner(variant, platform)),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let package_results = package_handles
+            .into_iter()
+            .map(|(platform, handle)| {
+                let outcome = handle.join().map_err(|_| {
+                    anyhow::anyhow!("package instantiation thread panicked for {platform}")
+                })?;
+                outcome.with_context(|| format!("instantiating release packages for {platform}"))
+            })
+            .collect::<Vec<_>>();
+
+        let image_results = image_handles
+            .into_iter()
+            .map(|(variant, platform, handle)| {
+                let outcome = handle.join().map_err(|_| {
+                    anyhow::anyhow!(
+                        "image instantiation thread panicked for {variant} on {platform}"
+                    )
+                })?;
+                outcome.with_context(|| format!("instantiating image {variant} for {platform}"))
+            })
+            .collect::<Vec<_>>();
+
+        (package_results, image_results)
+    });
+
+    let mut instantiated = BTreeSet::new();
+    for result in package_results {
+        instantiated.extend(result?);
+    }
+    for result in image_results {
+        instantiated.insert(result?);
+    }
+
+    let missing = targets
+        .missing_derivations
         .iter()
-        .filter(|derivation| !instantiated.contains(*derivation))
+        .filter(|derivation| !instantiated.contains(**derivation))
         .map(|derivation| derivation.display().to_string())
         .collect::<Vec<_>>();
     if !missing.is_empty() {
@@ -393,6 +560,115 @@ fn instantiate_planned_roots(
     }
 
     Ok(())
+}
+
+/// Queries Nix validity in batches for store paths already present on disk.
+///
+/// Any batch whose query fails is treated conservatively as invalid so its
+/// derivations are passed to `nix-store --realise`.
+fn query_valid_store_paths(
+    paths: &[PathBuf],
+    is_present: impl Fn(&Path) -> bool,
+    query_batch: impl Fn(&[PathBuf]) -> Result<serde_json::Value>,
+) -> BTreeSet<String> {
+    let existing = paths
+        .iter()
+        .filter(|path| is_present(path))
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+
+    let mut valid = BTreeSet::new();
+    for batch in existing.chunks(VALIDITY_BATCH_SIZE) {
+        let Ok(value) = query_batch(batch) else {
+            continue;
+        };
+        let Some(object) = value.as_object() else {
+            continue;
+        };
+        for path in batch {
+            let key = path.to_string_lossy();
+            if object
+                .get(key.as_ref())
+                .is_some_and(|entry| !entry.is_null())
+            {
+                valid.insert(key.into_owned());
+            }
+        }
+    }
+    valid
+}
+
+/// Returns the sorted unique derivations that still have at least one planned
+/// output absent from `valid_outputs`.
+fn select_unrealized_derivations<'a>(
+    planned: &BTreeMap<&'a str, PlannedNixOutput<'a>>,
+    valid_outputs: &BTreeSet<String>,
+) -> Vec<PathBuf> {
+    planned
+        .values()
+        .filter(|output| !valid_outputs.contains(output.store_path))
+        .map(|output| PathBuf::from(output.derivation))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+fn instantiate_planned_roots(
+    nix: &NixRunner,
+    plan: &ReleasePlan,
+    planned_derivations: &[PathBuf],
+    printer: &Printer,
+) -> Result<()> {
+    let targets = select_missing_instantiation_targets(
+        &plan.packages,
+        &plan.images,
+        planned_derivations,
+        is_store_derivation_present,
+    );
+    if targets.missing_derivations.is_empty() {
+        printer.info(&format!(
+            "All {} planned derivations already exist in the Nix store; skipping instantiation",
+            planned_derivations.len()
+        ));
+        return Ok(());
+    }
+
+    printer.info(&format!(
+        "Instantiating {} missing planned derivation(s) across {} package platform(s) and {} image cell(s)...",
+        targets.missing_derivations.len(),
+        targets.package_platforms.len(),
+        targets.images.len()
+    ));
+
+    // Instantiate exactly as `step plan` evaluated: the native platform
+    // without `crossSystem`, because passing it selects a cross stdenv whose
+    // derivations differ from the planned native ones.
+    let build_platform: String =
+        serde_json::from_value(nix.eval_json("stdenv.buildPlatform.system")?)
+            .context("decoding the native Nix build platform")?;
+    let cross_target =
+        |platform: Platform| (platform.as_str() != build_platform).then_some(platform.as_str());
+    let release_platforms = Platform::ALL.map(Platform::as_str);
+
+    instantiate_missing_targets(
+        &targets,
+        |platform| {
+            nix.instantiate_all_for_target(
+                "releasePackageDerivationRoots",
+                cross_target(platform),
+                &release_platforms,
+            )
+        },
+        |variant, platform| {
+            let attribute = format!("systems.{variant}.config.system.build.unsignedImageAssembly");
+            match cross_target(platform) {
+                Some(target) => nix.instantiate_for_target(&attribute, target),
+                None => nix.instantiate(&attribute),
+            }
+        },
+    )
 }
 
 fn build_journal(
@@ -768,5 +1044,340 @@ mod tests {
         assert!(require_utc_time("2026-09-03T00:00:00Z", "time").is_ok());
         assert!(require_utc_time("2026-99-99T00:00:00Z", "time").is_err());
         assert!(require_utc_time("2026-09-03T00:00:00+01:00", "time").is_err());
+    }
+
+    #[test]
+    fn derivation_output_cache_memoizes_repeated_equivalent_deriver_lookups() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let loads = AtomicUsize::new(0);
+        let mut cache = DerivationOutputCache::default();
+        let loader = outputs(GETENT_PATH);
+
+        for (id, store_path) in [("main", MAIN_PATH), ("getent", GETENT_PATH)] {
+            require_equivalent_deriver(
+                id,
+                Some(EQUIVALENT_DRV),
+                PLANNED_DRV,
+                store_path,
+                |derivation| {
+                    cache
+                        .lookup(derivation, |path| {
+                            loads.fetch_add(1, Ordering::SeqCst);
+                            loader(path)
+                        })
+                        .cloned()
+                },
+            )?;
+        }
+
+        assert_eq!(
+            loads.load(Ordering::SeqCst),
+            2,
+            "each distinct derivation should be queried only once across multiple outputs"
+        );
+
+        let failed_loads = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let err = cache.lookup("/nix/store/missing.drv", |_| {
+                failed_loads.fetch_add(1, Ordering::SeqCst);
+                bail!("transient read failure")
+            });
+            assert!(err.is_err());
+        }
+        assert_eq!(
+            failed_loads.load(Ordering::SeqCst),
+            2,
+            "failed lookups must not be cached"
+        );
+        Ok(())
+    }
+
+    fn planned_cell(
+        platform: Platform,
+        id: &str,
+        drv: &str,
+        store_path: &str,
+    ) -> aos_release_format::plan::PlatformCell<aos_release_format::plan::PlannedArtifactSet> {
+        aos_release_format::plan::PlatformCell {
+            platform,
+            decision: MatrixCell::Artifact {
+                artifact: aos_release_format::plan::PlannedArtifactSet {
+                    artifacts: vec![aos_release_format::plan::PlannedArtifact {
+                        id: id.to_owned(),
+                        derivation: Some(drv.to_owned()),
+                        output: Some("out".to_owned()),
+                        store_path: Some(store_path.to_owned()),
+                        source_store_paths: Vec::new(),
+                    }],
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn instantiate_skips_when_all_planned_derivations_exist_as_regular_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let drv_x86 = dir.path().join("x86.drv");
+        let drv_arm = dir.path().join("arm.drv");
+        fs::write(&drv_x86, b"drv")?;
+        fs::write(&drv_arm, b"drv")?;
+
+        let packages = vec![PackagePlan {
+            name: "example".to_owned(),
+            publication: None,
+            platform_versions: BTreeMap::new(),
+            platforms: vec![
+                planned_cell(
+                    Platform::X86_64Linux,
+                    "package/example/x86_64-linux/out",
+                    &drv_x86.display().to_string(),
+                    MAIN_PATH,
+                ),
+                planned_cell(
+                    Platform::Aarch64Linux,
+                    "package/example/aarch64-linux/out",
+                    &drv_arm.display().to_string(),
+                    GETENT_PATH,
+                ),
+            ],
+        }];
+        let planned_drvs = vec![drv_x86.clone(), drv_arm.clone()];
+
+        let targets = select_missing_instantiation_targets(
+            &packages,
+            &[],
+            &planned_drvs,
+            is_store_derivation_present,
+        );
+        assert!(targets.missing_derivations.is_empty());
+        assert!(targets.package_platforms.is_empty());
+        assert!(targets.images.is_empty());
+
+        instantiate_missing_targets(
+            &targets,
+            |_| bail!("package instantiation must be skipped when all .drv files exist"),
+            |_, _| bail!("image instantiation must be skipped when all .drv files exist"),
+        )?;
+
+        #[cfg(unix)]
+        {
+            let link_drv = dir.path().join("symlink.drv");
+            std::os::unix::fs::symlink(&drv_x86, &link_drv)?;
+            assert!(
+                !is_store_derivation_present(&link_drv),
+                "symlinks must not satisfy store derivation presence checks"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn instantiate_runs_only_missing_platforms_and_images_concurrently() -> Result<()> {
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let dir = tempfile::tempdir()?;
+        let present_pkg = dir.path().join("present-x86.drv");
+        let missing_arm_pkg = dir.path().join("missing-arm.drv");
+        let missing_darwin_pkg = dir.path().join("missing-darwin.drv");
+        let present_img = dir.path().join("present-img.drv");
+        let missing_img = dir.path().join("missing-img.drv");
+        fs::write(&present_pkg, b"drv")?;
+        fs::write(&present_img, b"drv")?;
+
+        let packages = vec![PackagePlan {
+            name: "example".to_owned(),
+            publication: None,
+            platform_versions: BTreeMap::new(),
+            platforms: vec![
+                planned_cell(
+                    Platform::X86_64Linux,
+                    "package/example/x86_64-linux/out",
+                    &present_pkg.display().to_string(),
+                    MAIN_PATH,
+                ),
+                planned_cell(
+                    Platform::Aarch64Linux,
+                    "package/example/aarch64-linux/out",
+                    &missing_arm_pkg.display().to_string(),
+                    MAIN_PATH,
+                ),
+                planned_cell(
+                    Platform::Aarch64Darwin,
+                    "package/example/aarch64-darwin/out",
+                    &missing_darwin_pkg.display().to_string(),
+                    MAIN_PATH,
+                ),
+            ],
+        }];
+        let images = vec![ImagePlan {
+            system_variant: "server".to_owned(),
+            platforms: vec![
+                planned_cell(
+                    Platform::X86_64Linux,
+                    "image/server/x86_64-linux/logical-disk",
+                    &present_img.display().to_string(),
+                    MAIN_PATH,
+                ),
+                planned_cell(
+                    Platform::Aarch64Linux,
+                    "image/server/aarch64-linux/logical-disk",
+                    &missing_img.display().to_string(),
+                    GETENT_PATH,
+                ),
+            ],
+        }];
+        let planned_drvs = vec![
+            present_pkg,
+            missing_arm_pkg.clone(),
+            missing_darwin_pkg.clone(),
+            present_img,
+            missing_img.clone(),
+        ];
+
+        let targets = select_missing_instantiation_targets(
+            &packages,
+            &images,
+            &planned_drvs,
+            is_store_derivation_present,
+        );
+        assert_eq!(
+            targets.package_platforms,
+            vec![Platform::Aarch64Linux, Platform::Aarch64Darwin]
+        );
+        assert_eq!(targets.images, vec![("server", Platform::Aarch64Linux)]);
+
+        // A 3-party barrier only completes if all 2 missing package platforms
+        // and the 1 missing image cell execute concurrently.
+        let barrier = Arc::new(Barrier::new(3));
+        let seen_platforms = Arc::new(Mutex::new(BTreeSet::new()));
+        instantiate_missing_targets(
+            &targets,
+            |platform| {
+                barrier.wait();
+                seen_platforms
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("poisoned"))?
+                    .insert(platform);
+                match platform {
+                    Platform::Aarch64Linux => Ok(vec![missing_arm_pkg.clone()]),
+                    Platform::Aarch64Darwin => Ok(vec![missing_darwin_pkg.clone()]),
+                    other => bail!("unexpected platform {other}"),
+                }
+            },
+            |variant, platform| {
+                barrier.wait();
+                assert_eq!(variant, "server");
+                assert_eq!(platform, Platform::Aarch64Linux);
+                Ok(missing_img.clone())
+            },
+        )?;
+        assert_eq!(
+            *seen_platforms
+                .lock()
+                .map_err(|_| anyhow::anyhow!("poisoned"))?,
+            BTreeSet::from([Platform::Aarch64Linux, Platform::Aarch64Darwin])
+        );
+
+        // Fail closed when instantiation omits any missing planned derivation.
+        let err = instantiate_missing_targets(
+            &targets,
+            |_| Ok(Vec::new()),
+            |_, _| Ok(missing_img.clone()),
+        )
+        .expect_err("omitted missing derivation must fail closed");
+        assert!(
+            err.to_string()
+                .contains("did not instantiate planned derivations"),
+            "{err:#}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unrealized_derivation_filtering_keeps_only_derivations_with_invalid_outputs() {
+        let valid_only_drv = "/nix/store/11111111111111111111111111111111-valid.drv";
+        let valid_only_out = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-valid";
+        let partial_drv = "/nix/store/22222222222222222222222222222222-partial.drv";
+        let partial_out_valid = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-partial";
+        let partial_out_missing = "/nix/store/cccccccccccccccccccccccccccccccc-partial-dev";
+        let failing_batch_drv = "/nix/store/33333333333333333333333333333333-corrupt.drv";
+        let failing_batch_out = "/nix/store/dddddddddddddddddddddddddddddddd-corrupt";
+
+        let make_output =
+            |drv: &'static str, out: &'static str, store_path: &'static str| PlannedNixOutput {
+                package: "example",
+                version: "1.0.0",
+                license_expression: "Apache-2.0",
+                source_store_paths: &[],
+                platform: Platform::X86_64Linux,
+                derivation: drv,
+                output: out,
+                store_path,
+            };
+
+        let planned = BTreeMap::from([
+            (
+                "valid/out",
+                make_output(valid_only_drv, "out", valid_only_out),
+            ),
+            (
+                "partial/out",
+                make_output(partial_drv, "out", partial_out_valid),
+            ),
+            (
+                "partial/dev",
+                make_output(partial_drv, "dev", partial_out_missing),
+            ),
+            (
+                "corrupt/out",
+                make_output(failing_batch_drv, "out", failing_batch_out),
+            ),
+        ]);
+
+        let all_paths = planned
+            .values()
+            .map(|output| PathBuf::from(output.store_path))
+            .collect::<Vec<_>>();
+
+        // `partial_out_missing` is absent on disk; `failing_batch_out` returns
+        // null from Nix path-info (invalid/unregistered).
+        let valid = query_valid_store_paths(
+            &all_paths,
+            |path| path != Path::new(partial_out_missing),
+            |batch| {
+                assert!(
+                    !batch.contains(&PathBuf::from(partial_out_missing)),
+                    "paths missing on disk must not be passed to nix path-info"
+                );
+                Ok(serde_json::json!({
+                    valid_only_out: { "narSize": 10 },
+                    partial_out_valid: { "narSize": 20 },
+                    failing_batch_out: null,
+                }))
+            },
+        );
+
+        assert_eq!(
+            valid,
+            BTreeSet::from([valid_only_out.to_owned(), partial_out_valid.to_owned()])
+        );
+        assert_eq!(
+            select_unrealized_derivations(&planned, &valid),
+            vec![PathBuf::from(partial_drv), PathBuf::from(failing_batch_drv)]
+        );
+
+        // If `nix path-info` fails for a batch, every path in that batch is
+        // conservatively treated as unrealized.
+        let none_valid = query_valid_store_paths(
+            &all_paths,
+            |_| true,
+            |_| bail!("nix path-info failed for batch"),
+        );
+        assert!(none_valid.is_empty());
+        assert_eq!(
+            select_unrealized_derivations(&planned, &none_valid).len(),
+            3
+        );
     }
 }
