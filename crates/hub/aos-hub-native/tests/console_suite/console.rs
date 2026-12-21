@@ -210,7 +210,7 @@ async fn every_removed_management_post_is_absent() {
 }
 
 #[tokio::test]
-async fn canonical_management_links_serve_one_authenticated_shell() {
+async fn management_pages_render_on_the_server_for_people_with_access() {
     let db = Arc::new(Database::open_in_memory().await.unwrap());
     let app = router(app_state(Arc::clone(&db)).await).await;
 
@@ -221,52 +221,44 @@ async fn canonical_management_links_serve_one_authenticated_shell() {
         Some("/login?next=%2F-%2Finstance")
     );
 
-    let cookie = login(&app, &db, "console@example.com").await;
+    let cookie = login(&app, &db, "owner@example.com").await;
+    let owner = db
+        .user_by_email("owner@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    db.grant_membership("user", owner, "instance", "owner")
+        .await
+        .unwrap();
+    db.create_org_with_owner("acme", "Acme", owner)
+        .await
+        .unwrap();
+
     for path in [
         "/-/instance",
-        "/-/instance/bindings",
+        "/-/instance/tokens",
         "/-/caches",
         "/-/orgs",
+        "/-/org/acme",
         "/-/org/acme/projects",
-        "/-/org/acme/caches/build/garbage-collection",
-        "/acme/main/-/settings",
-        "/acme/infra/prod/cdn/-/settings/placements",
+        "/-/org/acme/operations",
     ] {
         let response = send(&app, "GET", path, Some(&cookie), None).await;
         assert_eq!(response.status, StatusCode::OK, "{path}");
-        assert_eq!(response.cache_control.as_deref(), Some("no-store"));
-        assert!(
-            response
-                .content_security_policy
-                .as_deref()
-                .is_some_and(|value| value.contains("'wasm-unsafe-eval'")),
-            "{path}"
-        );
+        assert_eq!(response.cache_control.as_deref(), Some("private, no-store"));
+
+        let policy = response.content_security_policy.unwrap_or_default();
+        assert!(policy.contains("script-src 'self'"), "{path}: {policy}");
+        assert!(!policy.contains("unsafe-inline"), "{path}: {policy}");
+
         let body = String::from_utf8(response.body).unwrap();
-        assert!(body.contains("name=\"aos-session-csrf\""), "{path}");
-        assert!(body.contains("name=\"aos-site-brand\""), "{path}");
-        for chrome_field in [
-            "aos-site-tagline",
-            "aos-site-announcement",
-            "aos-site-tos-url",
-            "aos-site-privacy-url",
-            "aos-site-support-url",
-            "aos-app-version",
-        ] {
-            assert!(body.contains(&format!("name=\"{chrome_field}\"")), "{path}");
-        }
-        assert!(body.contains("/_assets/style.css?v="), "{path}");
+        assert!(body.contains("<h1"), "{path} has no heading");
+        assert!(!body.contains(" style=\""), "{path} has inline style");
         let theme_script = body.find("/_assets/theme.js?v=").unwrap();
         let stylesheet = body.find("/_assets/style.css?v=").unwrap();
         assert!(
             theme_script < stylesheet,
             "{path} applies appearance before paint"
-        );
-        assert!(body.contains("/_assets/app.js?v="), "{path}");
-        assert!(body.contains(&console_bootstrap_name()), "{path}");
-        assert!(
-            !body.contains("<form"),
-            "management shell contains a legacy form: {path}"
         );
     }
 
@@ -277,6 +269,71 @@ async fn canonical_management_links_serve_one_authenticated_shell() {
     let unknown = send(&app, "GET", "/-/org/acme/not-a-page", Some(&cookie), None).await;
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
     assert!(!unknown.matched_console_route);
+}
+
+#[tokio::test]
+async fn management_pages_reveal_nothing_to_people_without_access() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let app = router(app_state(Arc::clone(&db)).await).await;
+    let owner = db.create_user("owner@example.com", None).await.unwrap();
+    db.create_org_with_owner("acme", "Acme Robotics", owner)
+        .await
+        .unwrap();
+    let cookie = login(&app, &db, "outsider@example.com").await;
+
+    let instance = send(&app, "GET", "/-/instance", Some(&cookie), None).await;
+    assert_eq!(instance.status, StatusCode::FORBIDDEN);
+
+    // A hidden organization must look like one that doesn't exist.
+    for page in [
+        "",
+        "/projects",
+        "/members",
+        "/audit",
+        "/danger",
+        "/actions/token-create",
+    ] {
+        let hidden = send(
+            &app,
+            "GET",
+            &format!("/-/org/acme{page}"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        let absent = send(
+            &app,
+            "GET",
+            &format!("/-/org/nope{page}"),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(hidden.status, absent.status, "{page}");
+        assert_ne!(hidden.status, StatusCode::OK, "{page}");
+        let body = String::from_utf8(hidden.body).unwrap();
+        assert!(!body.contains("Acme Robotics"), "{page}");
+    }
+}
+
+#[tokio::test]
+async fn guided_changes_refuse_requests_without_the_form_token() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let app = router(app_state(Arc::clone(&db)).await).await;
+    let cookie = login(&app, &db, "owner@example.com").await;
+    let owner = db
+        .user_by_email("owner@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    db.create_org_with_owner("acme", "Acme", owner)
+        .await
+        .unwrap();
+
+    let forged = "_intent=apply&comment=stolen&_plan=x&_hash=y&_idem=z";
+    let path = "/-/org/acme/actions/token-create";
+    let response = send(&app, "POST", path, Some(&cookie), Some(forged)).await;
+    assert_eq!(response.status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
