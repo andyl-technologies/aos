@@ -597,7 +597,7 @@ impl Database {
             statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
         }
         statements.extend(
-            self.build_create_topology_operation_statements(input, now, expected_registry_version)
+            self.build_create_topology_operation_statements(input, now, expected_registry_version, None)
                 .await?,
         );
         self.backend.checked_batch(&statements).await?;
@@ -609,11 +609,15 @@ impl Database {
     /// Builds the checked SQL statements that insert a new topology operation
     /// and its target rows so callers can embed them inside a larger atomic
     /// checked batch.
+    ///
+    /// Pass `advanced_placement` when an earlier statement of that batch
+    /// updates the named placement, so its target names the next version.
     pub(crate) async fn build_create_topology_operation_statements(
         &self,
         input: &NewTopologyOperation,
         now: i64,
         expected_registry_version: Option<(i64, i64)>,
+        advanced_placement: Option<i64>,
     ) -> Result<Vec<CheckedStatement>> {
         validate_key_bytes(&input.operation_id, "topology operation id", 64)?;
         validate_key_bytes(&input.operation_kind, "topology operation kind", 64)?;
@@ -626,7 +630,7 @@ impl Database {
         }
         let mut resolved = Vec::with_capacity(input.targets.len());
         for target in &input.targets {
-            resolved.push(self.resolve_operation_target(target).await?);
+            resolved.push(self.resolve_operation_target(target, advanced_placement).await?);
         }
         let primary_targets = input
             .targets

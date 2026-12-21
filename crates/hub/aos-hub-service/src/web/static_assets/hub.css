@@ -133,7 +133,7 @@ header.masthead.hub-top .crumbs { justify-content: flex-start; margin-top: 0.6re
 .facts dt { color: var(--dim); font-size: 0.9rem; }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
 
-.table-wrap { overflow-x: auto; border: 1px solid var(--rule); border-radius: 8px; }
+.table-wrap { position: relative; overflow-x: auto; border: 1px solid var(--rule); border-radius: 8px; }
 table.data { margin: 0; }
 table.data th, table.data td { padding: 0.65rem 0.9rem; border-bottom: 1px solid var(--rule-faint); text-align: left; vertical-align: top; }
 table.data thead th { background: var(--surface); color: var(--dim); font-size: 0.8rem; font-weight: 500; white-space: nowrap; }
@@ -271,3 +271,9 @@ table.data td small, table.data th small { display: block; color: var(--dim); fo
 .checklist .mark { display: grid; place-items: center; width: 1.5rem; height: 1.5rem; border: 1px solid var(--control-rule); border-radius: 50%; font-size: 0.8rem; }
 .checklist .done .mark { border-color: var(--accent); background: var(--accent-fill); color: var(--accent-ink); }
 .checklist p { margin: 0; color: var(--dim); font-size: 0.88rem; }
+
+/* Long names, hashes, and statuses wrap instead of widening a phone page. */
+.managed :not(pre, .copyable) > code, .badge { overflow-wrap: anywhere; }
+@media (max-width: 45rem) {
+  .managed .badge { white-space: normal; }
+}

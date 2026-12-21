@@ -727,13 +727,13 @@ impl Draft {
 
 /// Replaces a database statement in an error with advice.
 ///
-/// The service reports a refused update as the statement that failed. Changing
-/// the access rule of an existing address is the known way to get there.
+/// The service reports a refused update as the statement that failed, which
+/// happens when the address or its content changed after the review.
 fn refused_settings(error: RpcError) -> RpcError {
     match error {
         RpcError::FailedPrecondition(message) if message.contains("UPDATE routes SET") => {
             RpcError::FailedPrecondition(
-                "The Hub couldn't store these settings together. If you changed who can download, move to a new address with the access you want instead".into(),
+                "The address or its content changed after this review. Review the change again".into(),
             )
         }
         error => error,

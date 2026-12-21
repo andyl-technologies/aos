@@ -312,7 +312,7 @@ pub(crate) fn plain(message: &str) -> String {
     const PLAIN: &[(&str, &str)] = &[
         (
             "placement target version is stale",
-            "The copy changed while you reviewed this, or the Hub can't retire it. If trying again doesn't help, change the copy's settings to stop using it instead. After that you can remove it",
+            "The copy changed while you reviewed this. Review the change again",
         ),
         (
             "Only a draining placement",
