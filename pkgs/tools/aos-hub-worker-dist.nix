@@ -395,14 +395,22 @@
             cp ${staticAssetsDir}/style.css "$out/assets/_assets/style.css"
             cp ${staticAssetsDir}/app.js    "$out/assets/_assets/app.js"
             cp ${staticAssetsDir}/theme.js  "$out/assets/_assets/theme.js"
+            cp ${staticAssetsDir}/hub.css   "$out/assets/_assets/hub.css"
+            cp ${staticAssetsDir}/hub.js    "$out/assets/_assets/hub.js"
+            cp ${staticAssetsDir}/passkey.js "$out/assets/_assets/passkey.js"
             cp ${staticAssetsDir}/Geist-Variable.woff2 \
               "$out/assets/_assets/geist-sans-variable.woff2"
             cp ${staticAssetsDir}/GeistMono-Variable.woff2 \
               "$out/assets/_assets/geist-mono-variable.woff2"
             cp ${staticAssetsDir}/OFL.txt   "$out/assets/_assets/OFL.txt"
+            # Same files in the same order as aos-hub-service/build.rs, or the
+            # Worker links a version that these file names do not carry.
             cat ${staticAssetsDir}/style.css \
               ${staticAssetsDir}/app.js \
               ${staticAssetsDir}/theme.js \
+              ${staticAssetsDir}/hub.css \
+              ${staticAssetsDir}/hub.js \
+              ${staticAssetsDir}/passkey.js \
               ${buildConsoleDist}/hub-console.js \
               ${buildConsoleDist}/hub-console_bg.wasm \
               ${buildConsoleDist}/hub-console.css \

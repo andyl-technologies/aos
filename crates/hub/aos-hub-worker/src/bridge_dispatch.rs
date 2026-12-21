@@ -591,7 +591,7 @@ mod tests {
             )
             .await;
 
-            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
             assert_eq!(response.headers()["cache-control"], "private, no-store");
             let body = axum::body::to_bytes(response.into_body(), 1 << 20)
                 .await
@@ -1408,7 +1408,8 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(login_csp.contains("frame-ancestors 'none'"), "{login_csp}");
-        assert!(login_csp.contains("'nonce-"), "{login_csp}");
+        // The passkey script is a static file, so no page allows inline scripts.
+        assert!(!login_csp.contains("script-src"), "{login_csp}");
         assert_eq!(login.headers()[header::X_FRAME_OPTIONS], "DENY");
         assert_eq!(login.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
 

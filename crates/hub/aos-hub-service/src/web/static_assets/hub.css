@@ -277,3 +277,64 @@ table.data td small, table.data th small { display: block; color: var(--dim); fo
 @media (max-width: 45rem) {
   .managed .badge { white-space: normal; }
 }
+
+/* ==== Sign-in and account ====
+ * Pages from web/account and web/status_pages. They have no sidebar, so
+ * `body.managed` rules do not reach them and everything hangs off `.identity`. */
+.identity { min-width: 0; }
+.identity.focused { max-width: 30rem; margin: 2.5rem auto 4rem; }
+.identity h1 { margin: 0 0 0.6rem; }
+.identity h2 { margin: 0; padding: 0; border: 0; font-size: 1.1rem; }
+.identity p { overflow-wrap: anywhere; }
+.identity .lead { margin: 0 0 1.4rem; color: var(--ink); font-size: 1.03rem; }
+.identity .back { margin: 0 0 0.75rem; font-size: 0.9rem; }
+.identity .hint { margin: 0.5rem 0 1rem; color: var(--dim); font-size: 0.88rem; }
+.identity form { margin: 0 0 1rem; }
+.identity form.narrow, .identity .passkey[data-passkey="register"] { max-width: 28rem; }
+.identity [hidden] { display: none; }
+
+.identity .field-row { display: block; margin: 0 0 1rem; }
+.identity .field-row .label { display: block; margin-bottom: 0.3rem; font-size: 0.95rem; font-weight: 500; }
+.identity .field-row .optional { color: var(--dim); font-size: 0.85rem; font-weight: 400; }
+.identity .field-row input { box-sizing: border-box; width: 100%; max-width: none; min-height: 2.75rem; border: 1px solid var(--control-rule); border-radius: 6px; }
+.identity .field-row input[aria-invalid] { border-color: var(--bad); }
+.identity input.code { font-family: var(--mono, monospace); font-size: 1.2rem; letter-spacing: 0.12em; text-transform: uppercase; }
+.identity .field-error { margin: 0 0 1rem; }
+
+.identity .actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 1rem 0; }
+.identity :is(button, .button) { min-height: 2.6rem; border-radius: 6px; }
+.identity .button { display: inline-flex; align-items: center; }
+.identity :is(button, .button).secondary { border-color: var(--control-rule); background: var(--paper); color: var(--ink); }
+.identity :is(button, .button).secondary:hover { background: var(--surface-hover); }
+.identity button.danger { border-color: var(--bad); background: var(--paper); color: var(--bad); }
+.identity button.danger:hover { background: var(--bad-soft); }
+
+.identity .alternatives { margin: 1.5rem 0; }
+.identity .alternatives > * + * { margin-top: 0.75rem; }
+.identity.focused .alternatives :is(.passkey button, .button) { width: 100%; justify-content: center; text-align: center; }
+.identity .divider { display: flex; align-items: center; gap: 0.8rem; margin: 1.25rem 0; color: var(--dim); font-size: 0.88rem; }
+.identity .divider::before, .identity .divider::after { content: ""; flex: 1; border-top: 1px solid var(--rule); }
+.identity .first-time { padding-top: 1rem; border-top: 1px solid var(--rule-faint); }
+.identity .passkey-status { margin: 0.5rem 0 0; color: var(--bad); font-size: 0.9rem; }
+.identity .passkey-status:empty { display: none; }
+.identity .passkey-status.quiet { color: var(--dim); }
+
+.identity .disclosure > summary { padding: 0.35rem 0; color: var(--dim); cursor: pointer; font-size: 0.92rem; }
+.identity .disclosure[open] > summary { color: var(--ink); }
+.identity .disclosure ul { margin: 0.25rem 0 0.75rem; padding-left: 1.2rem; }
+.identity .ability-group { margin: 0.6rem 0 0; font-size: 0.9rem; }
+.identity .steps { margin: 0 0 1rem; padding-left: 1.3rem; }
+.identity .steps li { margin: 0.35rem 0; }
+.identity .device-code { margin: 0 0 1.4rem; padding: 1rem; border: 1px solid var(--rule); border-radius: 8px; background: var(--surface); font-family: var(--mono, monospace); font-size: 1.6rem; letter-spacing: 0.12em; text-align: center; }
+
+.identity td small { display: block; color: var(--dim); font-size: 0.85rem; }
+.identity .row-actions { display: flex; flex-wrap: wrap; gap: 0 1.25rem; }
+.identity .row-actions .disclosure[open] { flex-basis: 100%; max-width: 24rem; }
+
+@media (max-width: 40rem) {
+  .identity.focused { margin: 1rem auto 2.5rem; }
+  .identity .actions > * { flex: 1 1 100%; justify-content: center; text-align: center; }
+  .identity .checklist li { grid-template-columns: 1.75rem minmax(0, 1fr); }
+  .identity .checklist li > a { grid-column: 2; justify-self: start; }
+  .identity .facts > div { grid-template-columns: minmax(0, 1fr); gap: 0.15rem; }
+}

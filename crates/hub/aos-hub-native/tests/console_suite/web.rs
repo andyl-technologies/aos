@@ -62,7 +62,7 @@ async fn disabled_container_browser_pages_render_configuration_state() {
     ] {
         let (status, headers, body) = get(&app, &format!("/empty/-/{page}")).await;
 
-        assert_eq!(status, StatusCode::OK, "{page}");
+        assert_eq!(status, StatusCode::NOT_FOUND, "{page}");
         assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
         assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
         assert!(body.contains("Container browsing is not enabled for this Hub."));
@@ -113,10 +113,31 @@ async fn unavailable_browser_data_is_a_page_and_not_an_empty_catalog() {
 
     let (status, headers, body) = get(&app, "/empty/-/packages").await;
 
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(headers.contains_key(header::RETRY_AFTER));
     assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
     assert!(body.contains("We could not load the content for this page."));
     assert!(!body.contains("No packages have been published"));
+}
+
+#[tokio::test]
+async fn missing_pages_help_browsers_and_stay_empty_for_other_clients() {
+    let db = Arc::new(Database::open_in_memory().await.unwrap());
+    let app = router(Arc::new(
+        AppState::new(db, "http://127.0.0.1:8420".into()).await,
+    ))
+    .await;
+
+    for path in ["/missing/", "/acme/missing", "/acme/missing/-/packages"] {
+        let (status, headers, body) = get_with_accept(&app, path, Some("text/html")).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+        assert!(body.contains("href=\"/login?next=%2F"), "{path}: {body}");
+
+        let (status, _, body) = get_with_accept(&app, path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        assert!(body.is_empty(), "{path}: {body}");
+    }
 }
 
 /// Register and index a fixture surface, returning the served app + db.
@@ -217,6 +238,7 @@ async fn static_assets_are_served_by_the_shared_router() {
         ("/_assets/style.css", "text/css; charset=utf-8"),
         ("/_assets/app.js", "text/javascript; charset=utf-8"),
         ("/_assets/theme.js", "text/javascript; charset=utf-8"),
+        ("/_assets/passkey.js", "text/javascript; charset=utf-8"),
         ("/_assets/geist-sans-variable.woff2", "font/woff2"),
         ("/_assets/geist-mono-variable.woff2", "font/woff2"),
         ("/_assets/OFL.txt", "text/plain; charset=utf-8"),

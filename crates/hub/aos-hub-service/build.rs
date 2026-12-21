@@ -32,6 +32,7 @@ fn main() -> io::Result<()> {
 
     let hub_css = read_static(&manifest_dir, "src/web/static_assets/hub.css")?;
     let hub_js = read_static(&manifest_dir, "src/web/static_assets/hub.js")?;
+    let passkey_js = read_static(&manifest_dir, "src/web/static_assets/passkey.js")?;
 
     let console_js = stage(
         "AOS_HUB_CONSOLE_JS",
@@ -62,6 +63,7 @@ fn main() -> io::Result<()> {
     hasher.update(&theme_js);
     hasher.update(&hub_css);
     hasher.update(&hub_js);
+    hasher.update(&passkey_js);
     hasher.update(&console_js);
     hasher.update(&console_wasm);
     hasher.update(&console_css);

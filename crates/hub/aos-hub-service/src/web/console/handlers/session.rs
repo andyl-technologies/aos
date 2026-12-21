@@ -7,16 +7,18 @@ use axum::extract::{Form, Query};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 
+use crate::web::account::confirm::{self, Identity};
 use crate::web::console::ports::ConsoleDeps;
-use crate::web::console_render as console;
 use crate::web::csrf::{connect_or_csrf_ok, mint_csrf_token, verify_csrf_token};
 use crate::web::session::resolve_session_from_headers;
+use crate::web::status_pages;
 use aos_hub_db::db::{Database, SessionAuth as DbSession, SessionAuthentication};
 use aos_hub_model::auth::session::ABSOLUTE_LIFETIME_SECS;
 use aos_hub_model::domain::{Permission, Principal, Role, Scope, iam};
 
 use super::login_password::{
-    authentication_policy_response, current_authentication_policy, safe_return_path,
+    AuthenticationPolicyDecision, authentication_policy_response, current_authentication_policy,
+    safe_return_path, sso_start_path,
 };
 
 /// A per-request start instant, captured when the handler's arguments are
@@ -63,6 +65,14 @@ pub(crate) fn internal(err: anyhow::Error) -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
 }
 
+/// Logs an unexpected failure and answers with a page that explains it.
+///
+/// Browser pages use this; endpoints read by programs use [`internal`].
+pub(super) fn internal_page(err: anyhow::Error) -> Response {
+    tracing::error!(error = %format!("{err:#}"), "request failed");
+    status_pages::internal_error()
+}
+
 /// A resolved session: the secret (for CSRF minting), the user row, and the
 /// user's email.
 ///
@@ -106,11 +116,11 @@ pub(in crate::web::console) async fn require_session_with_return(
             );
             return Err(Box::new(Redirect::to(&location).into_response()));
         }
-        Err(err) => return Err(Box::new(internal(err))),
+        Err(err) => return Err(Box::new(internal_page(err))),
     };
     let policy = current_authentication_policy(deps, &resolved.email, Some(resolved.auth.user_id))
         .await
-        .map_err(|err| Box::new(internal(err)))?;
+        .map_err(|err| Box::new(internal_page(err)))?;
     if let Some(response) = authentication_policy_response(
         policy.decide(&resolved.auth.authentication),
         safe_return_path(return_to),
@@ -118,7 +128,7 @@ pub(in crate::web::console) async fn require_session_with_return(
         deps.db
             .revoke_session(&resolved.secret)
             .await
-            .map_err(|err| Box::new(internal(err)))?;
+            .map_err(|err| Box::new(internal_page(err)))?;
         return Err(Box::new(response));
     }
 
@@ -136,7 +146,10 @@ impl Session {
     }
 
     /// The session's current effective grants.
-    pub(in crate::web::console) async fn grants(&self, db: &Database) -> anyhow::Result<Vec<(Scope, Role)>> {
+    pub(in crate::web::console) async fn grants(
+        &self,
+        db: &Database,
+    ) -> anyhow::Result<Vec<(Scope, Role)>> {
         db.effective_scopes(self.principal()).await
     }
 
@@ -325,11 +338,10 @@ pub(in crate::web::console) async fn route_permissions(
         .collect())
 }
 
-pub(super) fn html_attribute(value: &str) -> String {
-    aos_core::text::escape_html(value)
-}
-
-pub(in crate::web::console) fn request_has_exact_origin(headers: &HeaderMap, external_url: &str) -> bool {
+pub(in crate::web::console) fn request_has_exact_origin(
+    headers: &HeaderMap,
+    external_url: &str,
+) -> bool {
     let Some(origin) = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
@@ -366,9 +378,7 @@ pub(super) fn check_csrf(session: &Session, csrf: &str) -> Result<(), Box<Respon
     if connect_or_csrf_ok(&headers, Some(&session.secret)) {
         Ok(())
     } else {
-        Err(Box::new(
-            (StatusCode::FORBIDDEN, "bad or missing CSRF token").into_response(),
-        ))
+        Err(Box::new(status_pages::expired_form()))
     }
 }
 
@@ -386,42 +396,60 @@ async fn reauth_html_response(
         .user_has_password(session.auth.user_id)
         .await
         .unwrap_or(false);
-    let password_enabled = password_set && password_login_enabled(deps).await;
-    let has_passkeys = deps
+    let password = password_set && password_login_enabled(deps).await;
+    let passkey = deps
         .db
         .list_user_credentials(session.auth.user_id)
         .await
-        .is_ok_and(|creds| !creds.is_empty());
-    let nonce = has_passkeys.then(crate::auth::webauthn::new_challenge);
-    let page = console::reauth_page(
-        &console::ReauthPageOptions {
+        .is_ok_and(|credentials| !credentials.is_empty());
+    let required_sso = required_sso_start(deps, session, return_to).await;
+
+    let page = confirm::identity(
+        &Identity {
             email: &session.email,
             csrf: &session.csrf(),
             return_to,
             error,
-            password_enabled,
-            passkey_nonce: nonce.as_deref(),
+            password,
+            passkey,
+            required_sso: required_sso.as_deref(),
         },
         started,
     );
-    match nonce {
-        Some(nonce) => {
-            let csp = format!(
-                "default-src 'self'; script-src 'self' 'nonce-{nonce}'; frame-ancestors 'none'"
-            );
-            (
-                status,
-                [
-                    (header::CONTENT_SECURITY_POLICY, csp),
-                    (header::X_FRAME_OPTIONS, "DENY".to_string()),
-                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-                    (header::CACHE_CONTROL, "private, no-store".to_string()),
-                ],
-                Html(page),
-            )
-                .into_response()
+    auth_html_response(status, page)
+}
+
+/// Returns where to start the organization's sign-in when nothing else works.
+///
+/// This only chooses what the page offers. Every sign-in route applies the
+/// policy itself, so a failed lookup here falls back to offering all of them.
+async fn required_sso_start(
+    deps: &ConsoleDeps,
+    session: &Session,
+    return_to: &str,
+) -> Option<String> {
+    let policy = current_authentication_policy(deps, &session.email, Some(session.auth.user_id))
+        .await
+        .ok()?;
+    let allows_local = [
+        SessionAuthentication::Password,
+        SessionAuthentication::MagicLink,
+    ]
+    .iter()
+    .any(|method| policy.decide(method) == AuthenticationPolicyDecision::Allowed);
+    if allows_local {
+        return None;
+    }
+
+    match policy.decide(&session.auth.authentication) {
+        AuthenticationPolicyDecision::Allowed => policy
+            .providers
+            .first()
+            .map(|provider| sso_start_path(&provider.org_slug, Some(return_to))),
+        AuthenticationPolicyDecision::RequireSso(org_slug) => {
+            Some(sso_start_path(org_slug, Some(return_to)))
         }
-        None => auth_html_response(status, page),
+        AuthenticationPolicyDecision::IncompatibleProviders => None,
     }
 }
 
@@ -565,7 +593,7 @@ async fn reauth_inner(
         .to_string();
     let policy = current_authentication_policy(&deps, &session.email, Some(session.auth.user_id))
         .await
-        .map_err(|err| Box::new(internal(err)))?;
+        .map_err(|err| Box::new(internal_page(err)))?;
     if let Some(response) = authentication_policy_response(
         policy.decide(&SessionAuthentication::Password),
         Some(&return_to),
@@ -577,7 +605,7 @@ async fn reauth_inner(
             &deps,
             &session,
             &return_to,
-            Some("Password login is disabled on this instance. Confirm with a passkey, email link, or SSO."),
+            Some("This Hub no longer accepts passwords. Confirm another way."),
             StatusCode::OK,
             started,
         )
@@ -595,7 +623,7 @@ async fn reauth_inner(
         if let crate::ratelimit::RateDecision::Limited { retry_after } =
             deps.ratelimit.check(class, key, now).await
         {
-            return Ok(too_many_requests(retry_after));
+            return Ok(status_pages::rate_limited(retry_after));
         }
     }
     // Verify the password against the session's own user (never a different
@@ -604,13 +632,13 @@ async fn reauth_inner(
         .db
         .user_for_password(&session.email)
         .await
-        .map_err(|err| Box::new(internal(err)))?
+        .map_err(|err| Box::new(internal_page(err)))?
     else {
         return Ok(reauth_html_response(
             &deps,
             &session,
             &return_to,
-            Some("This account has no password set — confirm with a passkey, email link, or SSO."),
+            Some("This account has no password. Confirm another way."),
             StatusCode::OK,
             started,
         )
@@ -623,7 +651,7 @@ async fn reauth_inner(
             &deps,
             &session,
             &return_to,
-            Some("Incorrect password."),
+            Some("That password isn't right. Try again."),
             StatusCode::OK,
             started,
         )
@@ -632,7 +660,7 @@ async fn reauth_inner(
     deps.db
         .elevate_session_with_authentication(&session.secret, &SessionAuthentication::Password)
         .await
-        .map_err(|err| Box::new(internal(err)))?;
+        .map_err(|err| Box::new(internal_page(err)))?;
     Ok(Redirect::to(&return_to).into_response())
 }
 
@@ -683,7 +711,9 @@ pub(in crate::web::console) fn cookie_value(headers: &HeaderMap, name: &str) -> 
         })
 }
 
-/// Returns a rate-limit response with a bounded positive retry interval.
+/// Returns a plain rate-limit response with a bounded positive retry interval.
+///
+/// For endpoints that scripts call; pages use [`status_pages::rate_limited`].
 pub(super) fn too_many_requests(retry_after: i64) -> Response {
     (
         StatusCode::TOO_MANY_REQUESTS,
