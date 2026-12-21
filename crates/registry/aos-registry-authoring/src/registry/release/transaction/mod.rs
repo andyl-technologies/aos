@@ -184,6 +184,15 @@ pub struct FinalizedRegistryRelease {
 /// Materializes one planned entry without committing or moving a ref.
 #[async_trait]
 pub trait RegistryEntryAuthor {
+    /// Returns the expected publication metadata for `package` when the author
+    /// supports skipping unchanged `(package, version, platform)` groups.
+    ///
+    /// Returning `None` (the default) disables incremental skipping for that
+    /// package so every entry is authored unconditionally.
+    fn package_publication(&self, _package: &str) -> Option<&RegistryPackagePublication> {
+        None
+    }
+
     /// Prepares to author `entries`, which follow in a deterministic order.
     ///
     /// Implementations may load shared, read-only state such as store
