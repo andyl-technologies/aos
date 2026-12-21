@@ -128,23 +128,6 @@
       fleetFiles
     );
 
-  crucibleChecksBase = import ./crucible {
-    inherit pkgs lib mkSystem testing;
-  };
-  crucibleFleetChecks = import ./crucible/_fleet-checks.nix {
-    inherit pkgs lib crucibleChecks;
-  };
-  crucibleReferenceIntegrity = import ./crucible/reference-integrity.nix {
-    inherit pkgs lib;
-    crucibleChecks = crucibleChecksBase;
-    fleetChecks = crucibleFleetChecks;
-  };
-  crucibleChecks =
-    crucibleChecksBase
-    // {
-      referenceIntegrity = crucibleReferenceIntegrity;
-    };
-
   kotlinBootstrapArgs = {
     inherit (buildPackages) mkDerivation;
     inherit (lib) fetchgit fetchurl;
@@ -186,9 +169,6 @@ in rec {
     aos = pkgs.aos.passthru.tests;
     aos-test-targets = pkgs.aos.passthru.testTargets;
     systemd-native-unit-parser = import ./abilities/systemd-native-unit-parser.nix {inherit pkgs;};
-    crucible-controller = pkgs.crucible-controller;
-    crucible-qemu-plugin = pkgs.crucible-qemu-plugin;
-    crucible-guest = pkgs.crucible-guest;
   };
 
   advisories = import ./advisory-gate {inherit pkgs;};
@@ -196,7 +176,6 @@ in rec {
   # Lean models: proofs, the axiom audit, and executable conformance vectors.
   formal = import ./formal {
     inherit pkgs;
-    crucibleConformance = build.bazel.crucible-formal-conformance;
   };
 
   # Pure ability suites evaluate focused module fixed points. Full image
@@ -389,7 +368,6 @@ in rec {
   fleet-spec = import ../lib/testing/fleet-spec-check.nix {inherit pkgs lib;};
   systemd-lib = import ./abilities/systemd-lib.nix {inherit pkgs lib;};
   systemd-generate = import ./abilities/systemd-generate.nix {inherit pkgs lib;};
-  crucible = crucibleChecks;
 
   system-structure-variants = lib.mapAttrs (variant: sys:
     import ../lib/testing/system-structure.nix {
@@ -443,7 +421,7 @@ in rec {
   integration = packageChecks // stdenvChecks;
 
   fleet = let
-    base = discoverFleetTests // crucibleFleetChecks;
+    base = discoverFleetTests;
     runtimeConfigNames = [
       "ability-native-power-loss"
       "apm-desired-sequencing"

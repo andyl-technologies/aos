@@ -123,7 +123,7 @@ fn shared_foundation_remains_portable_and_project_independent() -> Result<(), Bo
 
     for dependency in dependencies {
         assert!(
-            !dependency.starts_with("aos-") && !dependency.starts_with("crucible-"),
+            !dependency.starts_with("aos-"),
             "portable core imports project or domain capability {dependency}"
         );
     }
@@ -154,32 +154,5 @@ fn reusable_project_libraries_do_not_depend_on_their_applications() -> Result<()
         ],
     );
     workspace.assert_independent("aos-hub-db", &["aos-hub-service", "aos-hub-native"]);
-    workspace.assert_independent("crucible-control-api", &["crucible-qemu-host"]);
-    workspace.assert_independent("crucible-control-client", &["crucible-qemu-host"]);
-    Ok(())
-}
-
-#[test]
-fn qemu_boundary_remains_permissive_and_independent() -> Result<(), Box<dyn Error>> {
-    let workspace = Workspace::load()?;
-
-    for package in ["crucible-qemu-protocol", "crucible-qemu-shmem"] {
-        let manifest = workspace
-            .manifests
-            .get(package)
-            .ok_or("missing boundary package")?;
-        assert_eq!(
-            manifest["package"]["license"].as_str(),
-            Some("MIT OR Apache-2.0")
-        );
-        workspace.assert_independent(
-            package,
-            &[
-                "crucible-qemu-host",
-                "crucible-qemu-plugin",
-                "crucible-qemu-debug-gateway",
-            ],
-        );
-    }
     Ok(())
 }

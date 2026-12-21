@@ -16,7 +16,7 @@ aos --help
 aos-dev run apm --help
 aos-dev run apr --help
 aos-dev cache init
-aos-dev build package crucible --no-out-link
+aos-dev build package aos --no-out-link
 ```
 
 Tool-running commands (`aos-dev run`) fetch or build ordinary packaged binaries

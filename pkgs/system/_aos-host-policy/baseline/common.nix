@@ -40,9 +40,6 @@ in {
       aos.configurationLower.enable = true;
       aos.security.ebpfLsm.enable = lib.mkDefault true;
     }
-    (lib.optionalAttrs (options.aos ? abilityCrucible) {
-      aos.abilityCrucible.activationOwner = lib.mkIf config.aos.abilityCrucible.enable (lib.mkDefault "manager");
-    })
     (lib.optionalAttrs (options.aos.tests or {} ? executionObserver) {
       aos.tests.executionObserver.activationOwner =
         lib.mkIf

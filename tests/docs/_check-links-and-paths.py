@@ -61,14 +61,6 @@ ALLOWED_MISSING_PATHS = {
         "docs/users/aos/package-authoring.md",
         "pkgs/acme/acme-health-agent.nix",
     ),
-    (
-        "docs/engineering/crucible/campaigns/performance-and-validation.md",
-        "tests/crucible/fixtures/campaign-performance-reference-baseline-v1.env",
-    ),
-    (
-        "docs/engineering/crucible/campaigns/performance-baseline.md",
-        "tests/crucible/fixtures/campaign-performance-reference-baseline-v1.env",
-    ),
 }
 
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")

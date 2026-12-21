@@ -142,7 +142,7 @@ pub struct BenchReceipt {
 }
 
 /// Monotonic timer wrapper isolating `Instant::now` / `Instant::elapsed` for
-/// benchmark measurement (explicitly allowed outside Crucible state paths).
+/// benchmark measurement (explicitly allowed outside deterministic state paths).
 #[derive(Debug, Clone, Copy)]
 pub struct BenchTimer {
     start: Instant,

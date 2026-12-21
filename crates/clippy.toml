@@ -1,11 +1,11 @@
 disallowed-methods = [
-  { path = "std::time::Instant::now", reason = "host monotonic time must not enter Crucible state paths" },
-  { path = "std::time::Instant::elapsed", reason = "elapsed host time must not enter Crucible state paths" },
-  { path = "std::time::SystemTime::now", reason = "host wall-clock time must not enter Crucible state paths" },
-  { path = "rand::thread_rng", reason = "randomness must come from Crucible's seeded decision streams" },
-  { path = "rand::rng", reason = "randomness must come from Crucible's seeded decision streams" },
-  { path = "rand::random", reason = "randomness must come from Crucible's seeded decision streams" },
-  { path = "getrandom::getrandom", reason = "host entropy must not enter Crucible state paths", allow-invalid = true },
+  { path = "std::time::Instant::now", reason = "host monotonic time must not enter deterministic state paths" },
+  { path = "std::time::Instant::elapsed", reason = "elapsed host time must not enter deterministic state paths" },
+  { path = "std::time::SystemTime::now", reason = "host wall-clock time must not enter deterministic state paths" },
+  { path = "rand::thread_rng", reason = "randomness must come from an explicit seeded source" },
+  { path = "rand::rng", reason = "randomness must come from an explicit seeded source" },
+  { path = "rand::random", reason = "randomness must come from an explicit seeded source" },
+  { path = "getrandom::getrandom", reason = "host entropy must not enter deterministic state paths", allow-invalid = true },
 ]
 
 disallowed-types = [

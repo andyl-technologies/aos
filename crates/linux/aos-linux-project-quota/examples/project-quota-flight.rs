@@ -10,7 +10,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
-// crucible-lint: allow clippy-disallowed-method -- the disposable VM probe intentionally launches unprivileged subprocesses.
+// The disposable VM probe intentionally launches unprivileged subprocesses.
 #![allow(clippy::disallowed_methods)]
 
 use std::error::Error;

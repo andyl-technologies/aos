@@ -41,7 +41,6 @@ let
       ../../pkgs/tests/_aos-registry-server/module.nix
       ../../pkgs/tests/_ability-package-smoke/module.nix
       ../../pkgs/tests/_aos-ability-boundary-observer/module.nix
-      ../../pkgs/tools/_aos-ability-crucible/module.nix
       ({lib, ...}: {
         options.assertions = lib.mkOption {
           type = lib.types.listOf lib.types.anything;
@@ -82,7 +81,6 @@ let
   smoke = select "echo" "sample";
 in {
   observerUsesExplicitNativeSocket = evaluated.config.aos.execution.observer.socketPath == "/run/aos-instrumentation/controller.sock";
-  crucibleRetainsReadiness = builtins.length (select "realize" "ability-crucible.adapter").input.lifecycle.post_start == 1;
   desiredWaitsForStateAndConfig = builtins.length desired.dependencies == 2;
   stateSurvivesPruning = (select "persistentAllocate" "desired-prune-test-state").lifetime == "persistent";
   argvPreservesEscaping = builtins.tail (builtins.head argv.input.lifecycle.start).executable.arguments == ["plain" "two words" "semi;colon" ''quote"inner'' "colon:value"];

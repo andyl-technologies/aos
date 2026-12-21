@@ -33,7 +33,7 @@ pub enum TimeError {
 #[must_use]
 #[allow(clippy::disallowed_methods)]
 pub fn unix_now_secs() -> u64 {
-    // Explicit host wall-clock helper for non-Crucible metadata/logging paths.
+    // Explicit host wall-clock helper for metadata and logging paths.
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

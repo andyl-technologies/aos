@@ -90,31 +90,6 @@
       };
     };
 
-  qemuCompareProbe = lib.qualification.singleCommandProbe {
-    primary = {
-      input = "Two raw disk-image byte streams with identical contents.";
-      operation = "Compare the images byte for byte through qemu-img's raw-image reader.";
-      expected = "qemu-img reports the two images as identical.";
-      argv = ["@out@/bin/qemu-img" "compare" "-f" "raw" "-F" "raw" "left.raw" "right.raw"];
-      files = {
-        "left.raw" = "AOS raw image payload\n";
-        "right.raw" = "AOS raw image payload\n";
-      };
-      stdout = "Images are identical.\n";
-      stderr = "";
-    };
-    badInput = {
-      input = "Two raw disk-image byte streams that differ in one value.";
-      operation = "Compare the mismatched images through qemu-img.";
-      expected = "qemu-img identifies the content mismatch and returns its comparison status.";
-      argv = ["@out@/bin/qemu-img" "compare" "-f" "raw" "-F" "raw" "left.raw" "right.raw"];
-      files = {
-        "left.raw" = "answer=41\n";
-        "right.raw" = "answer=42\n";
-      };
-    };
-  };
-
   darwinGcc = import ../darwin/_darwin-gcc.nix {
     inherit lib mkDerivation fetchurl stdenv buildPackages;
     bash = self.bash;
@@ -307,20 +282,6 @@ in
           previous.phases;
         })
       else package;
-
-    qemu-crucible = mkQemuPackage {
-      pname = "qemu-crucible";
-      smokeTest = qemuCompareProbe;
-      enablePlugins = true;
-      applyCruciblePatch = true;
-    };
-
-    qemu-crucible-reference = mkQemuPackage {
-      pname = "qemu-crucible-reference";
-      smokeTest = qemuCompareProbe;
-      enablePlugins = true;
-      applyCruciblePatch = false;
-    };
 
     # The cross stdenv keeps a native-built SDK internally for bootstrapping.
     # The public package is rebuilt through the host package set so APR sees
@@ -677,17 +638,3 @@ in
       then discoveredPackages.${name}
       else withBootstrapPublication name
     )))
-  # The full patched-QEMU suite boots its build under KVM, so it exists only
-  # in native package sets. Cross image assembly freezes every exposed package
-  # path; an attribute that refuses cross evaluation would abort it.
-  // lib.optionalAttrs (!stdenv.isCross) {
-    qemu-crucible-full-test-suite = callPackage ../emulation/qemu.nix {
-      pname = "qemu-crucible";
-      enablePlugins = true;
-      applyCruciblePatch = true;
-      testOnlyNonDistributable = true;
-      fullUpstreamTestSuiteOnly = true;
-      # The outer VM is deliberately the generic, unpatched package.
-      qemuTestRunner = self.qemu;
-    };
-  }

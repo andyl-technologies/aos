@@ -444,7 +444,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     src = aosWorkspaceVendorSource;
     name = "aos-workspace-vendor";
     sourceRoot = "source";
-    hash = "sha256-+YD2yNNpdJ0sHj3aklQe0lu6/jj1UdOUMIlFtUTe4eo=";
+    hash = "sha256-sjZRNNW0sIniWE/uefVdkbJwTTh4h1atBKlGrFF+UL4=";
   };
 
   # Auto-discover package recipes and their source-owner paths in a single
@@ -575,9 +575,6 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     // outputPackages
     // {
       nuke-references = null;
-      qemu-crucible = null;
-      qemu-crucible-reference = null;
-      crucible-controller = null;
       git-minimal = null;
       gcc = null;
       glibc = null;
@@ -665,9 +662,6 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
         callPackage ./filesystem/zfs.nix {inherit kernel;};
       nvidiaOpenForKernel = kernel:
         callPackage ./kernel/nvidia-open.nix {inherit kernel;};
-      crucible-controller = callPackage ./tools/crucible/crucible.nix {
-        controllerOnly = true;
-      };
       sqliteStatic = callPackage ./db/sqlite.nix {enableStatic = true;};
       git-minimal = callPackage ./tools/git.nix {minimal = true;};
       kubelet = callPackage ./kubernetes/kubelet.nix {inherit kubeSource;};

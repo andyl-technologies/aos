@@ -39,7 +39,7 @@ impl LocalStore {
     }
 
     fn schedule_prune_if_over_limit(&self, limit: u64) {
-        // Local daemon cache-prune throttle; not part of Crucible deterministic state.
+        // Local daemon cache-prune throttle; outside deterministic state paths.
         #[allow(clippy::disallowed_methods)]
         let now = Instant::now();
         {
