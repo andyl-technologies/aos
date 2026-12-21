@@ -104,10 +104,15 @@ impl RpcService {
             &input.scope,
             &input,
             &req.idempotency_key,
-            vec![format!(
-                "issue access token for {}:{}",
-                input.owner_kind, input.owner_ref
-            )],
+            vec![
+                format!(
+                    "issue access token for {}:{}",
+                    input.owner_kind, input.owner_ref
+                ),
+                format!("limit it to scope {}", input.scope),
+                format!("allow {}", input.permissions.join(", ")),
+                format!("expire it after {} seconds", input.ttl_secs),
+            ],
             Vec::new(),
         )
         .await

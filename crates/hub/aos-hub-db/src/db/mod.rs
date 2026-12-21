@@ -547,12 +547,10 @@ pub use worker_jobs::*;
 /// keeps validating after its `revoked_at` stamp.
 const ROTATION_GRACE_SECS: i64 = 3600;
 
-/// Maximum `audit_log` rows scanned per [`Database::list_audit`] call.
+/// Maximum `audit_log` rows returned by one audit query.
 ///
-/// The audit log is append-only and unbounded, so the query reads at most this
-/// many most-recent rows (`ORDER BY id DESC LIMIT`) before scope-filtering them
-/// in Rust — a single request can never materialize the whole table. Generous
-/// enough that a paged console/RPC view always sees recent activity.
+/// The audit log is append-only and unbounded, so no single request may
+/// materialize the whole table. Callers page to read further back.
 const MAX_AUDIT_SCAN: i64 = 10_000;
 
 /// Largest integer that every Hub SQL transport represents exactly.

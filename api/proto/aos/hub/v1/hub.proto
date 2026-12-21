@@ -2948,6 +2948,14 @@ message ListAuditRequest {
   string scope = 1;
   uint32 page_size = 2;
   string page_token = 3;
+  // Case-insensitive text the actor label must contain; empty matches all.
+  string actor_contains = 4;
+  // Case-insensitive text the action must contain; empty matches all.
+  string action_contains = 5;
+  // Inclusive lower bound in Unix seconds; zero means unbounded.
+  int64 created_since = 6;
+  // Exclusive upper bound in Unix seconds; zero means unbounded.
+  int64 created_before = 7;
 }
 
 message ListAuditResponse {

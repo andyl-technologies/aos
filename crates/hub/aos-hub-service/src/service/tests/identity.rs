@@ -2008,3 +2008,49 @@ async fn invitation_cancel_ceiling_and_ctl5_denied_apply_does_not_strand_plan() 
         "CTL-5: denied apply must not strand topology_plans.apply_idempotency_key reserved"
     );
 }
+
+#[tokio::test]
+async fn organizations_are_invisible_to_people_who_cannot_read_them() {
+    let (service, db, _lease, admin_auth) = injected_service(vec![], vec![]).await;
+    db.create_org("quiet-org", "Quiet organization")
+        .await
+        .unwrap();
+    let outsider = db
+        .create_user("outsider@example.test", None)
+        .await
+        .unwrap();
+    let authority = crate::service::authentication::browser_test_auth(
+        &db,
+        outsider,
+        vec![Permission::Read],
+    )
+    .await;
+    let token = JwtKeys::from_secret(b"injected-write-flow-test-key")
+        .mint(&authority, 3600)
+        .unwrap();
+    let outsider_auth = format!("Bearer {token}");
+    let request = |slug: &str| pb::GetOrganizationRequest { slug: slug.into() };
+
+    // A hidden organization must look exactly like one that doesn't exist.
+    let hidden = service
+        .get_organization(Some(&outsider_auth), request("quiet-org"))
+        .await
+        .unwrap_err();
+    let absent = service
+        .get_organization(Some(&outsider_auth), request("no-such-org"))
+        .await
+        .unwrap_err();
+    assert_eq!(hidden.to_string(), absent.to_string());
+    assert!(matches!(hidden, RpcError::NotFound(_)));
+
+    assert!(matches!(
+        service.get_organization(None, request("quiet-org")).await,
+        Err(RpcError::Unauthenticated(_))
+    ));
+    assert!(
+        service
+            .get_organization(Some(&admin_auth), request("quiet-org"))
+            .await
+            .is_ok()
+    );
+}
