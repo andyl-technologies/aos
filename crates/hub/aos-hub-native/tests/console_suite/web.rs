@@ -217,6 +217,13 @@ async fn static_assets_are_served_by_the_shared_router() {
         ("/_assets/style.css", "text/css; charset=utf-8"),
         ("/_assets/app.js", "text/javascript; charset=utf-8"),
         ("/_assets/theme.js", "text/javascript; charset=utf-8"),
+        ("/_assets/upload.js", "text/javascript; charset=utf-8"),
+        ("/_assets/upload-cache.js", "text/javascript; charset=utf-8"),
+        (
+            "/_assets/upload-registry.js",
+            "text/javascript; charset=utf-8",
+        ),
+        ("/_assets/upload.css", "text/css; charset=utf-8"),
         ("/_assets/geist-sans-variable.woff2", "font/woff2"),
         ("/_assets/geist-mono-variable.woff2", "font/woff2"),
         ("/_assets/OFL.txt", "text/plain; charset=utf-8"),

@@ -70,7 +70,8 @@ network-isolated Nix sandboxes and in direct host development builds.
   the `aos` / `apm` / `apr` CLIs, `accache`, `aos-reapi-local`, native
   activation and runtime providers (including static ELF providers and CO-RE
   eBPF programs), Hub services (`aos-hub`, `aos-hub-dialect-tests`, and the
-  `wasm32` `aos-hub-console-dist` / `aos-hub-worker-dist` asset pipelines), and
+  `wasm32` `aos-hub-console-dist` / `aos-hub-upload-dist` /
+  `aos-hub-worker-dist` asset pipelines), and
   the Crucible components (`crucible-controller`, `crucible-debug-gateway`,
   `crucible-qemu-plugin`, `crucible-guest`, `crucible-fleet-store`, and
   `aos-ability-crucible`) while enforcing the Apache/GPL process and closure

@@ -1017,6 +1017,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "aos-hub-upload"
+version = "0.1.0"
+dependencies = [
+ "aos-core",
+ "aos-hub-api",
+ "aos-registry-format",
+ "async-lock",
+ "futures",
+ "hex",
+ "js-sys",
+ "md-5 0.11.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.18",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "aos-hub-worker"
 version = "0.1.0"
 dependencies = [

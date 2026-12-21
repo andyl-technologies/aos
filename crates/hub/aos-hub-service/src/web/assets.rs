@@ -76,6 +76,50 @@ pub static CONSOLE_CSS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hub-co
 #[cfg(not(feature = "embedded-assets"))]
 pub static CONSOLE_CSS: &[u8] = &[];
 
+/// The script that drives upload panels (`/_assets/upload.js`).
+#[cfg(feature = "embedded-assets")]
+pub static UPLOAD_JS: &str = include_str!("static_assets/upload.js");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static UPLOAD_JS: &str = "";
+
+/// The cache workflow of upload panels (`/_assets/upload-cache.js`).
+#[cfg(feature = "embedded-assets")]
+pub static UPLOAD_CACHE_JS: &str = include_str!("static_assets/upload-cache.js");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static UPLOAD_CACHE_JS: &str = "";
+
+/// The registry workflow of upload panels (`/_assets/upload-registry.js`).
+#[cfg(feature = "embedded-assets")]
+pub static UPLOAD_REGISTRY_JS: &str = include_str!("static_assets/upload-registry.js");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static UPLOAD_REGISTRY_JS: &str = "";
+
+/// The styles of upload panels (`/_assets/upload.css`).
+#[cfg(feature = "embedded-assets")]
+pub static UPLOAD_CSS: &str = include_str!("static_assets/upload.css");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static UPLOAD_CSS: &str = "";
+
+/// The generated JavaScript interface of the upload engine.
+#[cfg(feature = "embedded-assets")]
+static UPLOAD_ENGINE_JS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hub-upload.js"));
+
+/// The upload engine's WebAssembly module, stored compressed.
+#[cfg(feature = "embedded-assets")]
+static UPLOAD_ENGINE_WASM_GZ: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/hub-upload_bg.wasm.gz"));
+
+/// Whether this build contains the browser upload engine.
+///
+/// Development builds without WebAssembly tools leave it out. Their upload
+/// panels then show the equivalent command instead.
+pub const UPLOAD_ENGINE_PRESENT: bool =
+    matches!(env!("AOS_HUB_UPLOAD_ENGINE").as_bytes(), b"present");
+
 /// Compile-time 8-character content identity used in every console asset filename.
 static ASSET_VERSION: &str = env!("AOS_HUB_ASSET_VERSION");
 
@@ -107,6 +151,18 @@ pub fn console_css_name() -> String {
 #[must_use]
 pub fn console_bootstrap_name() -> String {
     format!("hub-console-bootstrap-{}.js", asset_version())
+}
+
+/// Returns the content-addressed filename of the upload engine's interface.
+#[must_use]
+pub fn upload_engine_js_name() -> String {
+    format!("hub-upload-{}.js", asset_version())
+}
+
+/// Returns the content-addressed filename of the upload engine's module.
+#[must_use]
+pub fn upload_engine_wasm_name() -> String {
+    format!("hub-upload-{}_bg.wasm", asset_version())
 }
 
 /// Geist Sans variable (OFL), self-hosted for prose and interface text.
@@ -198,6 +254,57 @@ pub async fn hub_js() -> Response {
         .into_response()
 }
 
+/// Serves the upload panel script with a one-hour cache.
+pub async fn upload_js() -> Response {
+    upload_script(UPLOAD_JS)
+}
+
+/// Serves the cache workflow of upload panels with a one-hour cache.
+pub async fn upload_cache_js() -> Response {
+    upload_script(UPLOAD_CACHE_JS)
+}
+
+/// Serves the registry workflow of upload panels with a one-hour cache.
+pub async fn upload_registry_js() -> Response {
+    upload_script(UPLOAD_REGISTRY_JS)
+}
+
+#[cfg(not(feature = "embedded-assets"))]
+fn upload_script(_source: &'static str) -> Response {
+    // The edge serves these files itself, so the placeholder is never useful.
+    StatusCode::NOT_FOUND.into_response()
+}
+
+#[cfg(feature = "embedded-assets")]
+fn upload_script(source: &'static str) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        source,
+    )
+        .into_response()
+}
+
+/// Serves the upload panel styles with a one-hour cache.
+pub async fn upload_css() -> Response {
+    #[cfg(not(feature = "embedded-assets"))]
+    return StatusCode::NOT_FOUND.into_response();
+
+    #[cfg(feature = "embedded-assets")]
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        UPLOAD_CSS,
+    )
+        .into_response()
+}
+
 /// Serves the appearance preference bootstrap with a one-hour cache.
 pub async fn theme_js() -> Response {
     #[cfg(not(feature = "embedded-assets"))]
@@ -252,7 +359,52 @@ pub async fn console_asset(headers: HeaderMap, Path(asset): Path<String>) -> Res
             )
                 .into_response();
         }
+        if UPLOAD_ENGINE_PRESENT && asset == upload_engine_js_name() {
+            return immutable_asset("text/javascript; charset=utf-8", UPLOAD_ENGINE_JS);
+        }
+        if UPLOAD_ENGINE_PRESENT && asset == upload_engine_wasm_name() {
+            return upload_engine_response(&headers);
+        }
         StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+#[cfg(feature = "embedded-assets")]
+fn decompress(compressed: &[u8]) -> Result<Vec<u8>, std::io::Error> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(compressed).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(feature = "embedded-assets")]
+fn upload_engine_response(headers: &HeaderMap) -> Response {
+    if accepts_gzip(headers) {
+        let mut response = immutable_asset("application/wasm", UPLOAD_ENGINE_WASM_GZ);
+        response.headers_mut().insert(
+            header::CONTENT_ENCODING,
+            header::HeaderValue::from_static("gzip"),
+        );
+        response.headers_mut().insert(
+            header::VARY,
+            header::HeaderValue::from_static("Accept-Encoding"),
+        );
+        return response;
+    }
+    match decompress(UPLOAD_ENGINE_WASM_GZ) {
+        Ok(bytes) => (
+            [
+                (header::CONTENT_TYPE, "application/wasm"),
+                (header::VARY, "Accept-Encoding"),
+                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!(%error, "failed to decompress the embedded upload engine");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 
@@ -403,8 +555,30 @@ mod tests {
         hasher.update(&wasm);
         hasher.update(CONSOLE_CSS);
         hasher.update(b"bootstrap-api=object-v1\n");
+        hasher.update(UPLOAD_JS.as_bytes());
+        hasher.update(UPLOAD_CACHE_JS.as_bytes());
+        hasher.update(UPLOAD_REGISTRY_JS.as_bytes());
+        hasher.update(UPLOAD_CSS.as_bytes());
+        hasher.update(UPLOAD_ENGINE_JS);
+        hasher.update(decompress(UPLOAD_ENGINE_WASM_GZ).unwrap());
         let expected = &hex::encode(hasher.finalize())[..8];
         assert_eq!(asset_version(), expected);
+    }
+
+    #[tokio::test]
+    async fn the_upload_engine_is_served_only_when_this_build_contains_it() {
+        let expected = if UPLOAD_ENGINE_PRESENT {
+            StatusCode::OK
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        for name in [upload_engine_js_name(), upload_engine_wasm_name()] {
+            let response = console_asset(HeaderMap::new(), Path(name)).await;
+            assert_eq!(response.status(), expected);
+        }
+
+        let stale = console_asset(HeaderMap::new(), Path("hub-upload-0.js".into())).await;
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
     }
 
     #[test]

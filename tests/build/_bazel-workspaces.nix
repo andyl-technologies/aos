@@ -219,6 +219,7 @@ in {
       "crates/hub/aos-hub-native"
       "crates/hub/aos-hub-service"
       "crates/hub/aos-hub-ui"
+      "crates/hub/aos-hub-upload"
       "crates/hub/aos-hub-worker"
       "crates/modules/aos-module-docs"
       "crates/modules/aos-module-format"
@@ -237,6 +238,7 @@ in {
     analysisTargets = [
       "//crates/hub/aos-hub-console:aos_hub_console"
       "//crates/hub/aos-hub-native:package"
+      "//crates/hub/aos-hub-upload:aos_hub_upload"
       "//crates/hub/aos-hub-worker:aos_hub_worker"
       "//crates/registry/aos-registry-web:aos_registry_web"
     ];

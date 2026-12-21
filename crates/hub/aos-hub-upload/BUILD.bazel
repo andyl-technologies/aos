@@ -1,0 +1,82 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_library", "rust_shared_library")
+load("//tools/bazel/rules:crates.bzl", "aos_crates_deps")
+load("//tools/bazel/rules:package.bzl", "aos_package")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-hub-upload",
+    version = "0.1.0",
+    edition = "2024",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Browser upload engine for AOS Hub binary caches and registries",
+)
+
+LIB_SRCS = glob(["src/**/*.rs"])
+
+UPLOAD_DEPS = [
+    "//crates/core/aos-core:aos_core",
+    "//crates/hub/aos-hub-api:aos_hub_api",
+    "//crates/registry/aos-registry-format:aos_registry_format",
+] + aos_crates_deps([
+    "async-lock",
+    "hex",
+    "md-5",
+    "serde",
+    "serde_json",
+    "sha2",
+    "thiserror",
+]) + select({
+    "@platforms//cpu:wasm32": [
+        "@aos_wasm_crates//:futures",
+        "@aos_wasm_crates//:js-sys",
+        "@aos_wasm_crates//:wasm-bindgen",
+        "@aos_wasm_crates//:wasm-bindgen-futures",
+        "@aos_wasm_crates//:web-sys",
+    ],
+    "//conditions:default": [
+        "@aos_crates//:url",
+    ],
+})
+
+rust_library(
+    name = "aos_hub_upload",
+    crate_name = "aos_hub_upload",
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = UPLOAD_DEPS,
+)
+
+rust_shared_library(
+    name = "aos_hub_upload_wasm",
+    crate_name = "aos_hub_upload",
+    srcs = LIB_SRCS,
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    rustc_flags = [
+        "-Copt-level=z",
+        "-Ccodegen-units=1",
+        "-Cstrip=symbols",
+    ],
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+    deps = UPLOAD_DEPS,
+)
+
+aos_package(
+    name = "wasm_package",
+    package = PACKAGE,
+    artifacts = {
+        ":aos_hub_upload_wasm": "aos_hub_upload.wasm",
+    },
+    target_compatible_with = ["@platforms//cpu:wasm32"],
+)
+
+rust_test(
+    name = "aos_hub_upload_test",
+    crate = ":aos_hub_upload",
+    deps = aos_crates_deps(["futures"]),
+)

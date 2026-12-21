@@ -79,6 +79,7 @@ impl RpcService {
             deployment_id: None,
             hybrid_delivery: false,
             hybrid_upload_mode: aos_hub_db::hybrid_upload::HybridUploadMode::default(),
+            managed_upload_origin: None,
             surface_write,
             lease,
             reindexer,

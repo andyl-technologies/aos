@@ -22,6 +22,7 @@
     "aos-hub-console-dist"
     "aos-hub-dialect-tests"
     "aos-hub-e2e"
+    "aos-hub-upload-dist"
     "aos-hub-worker-dist"
     "aos-hub-worker-do-e2e"
     "aos-landlock"

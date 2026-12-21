@@ -18,6 +18,7 @@ database schema; the browser console calls the Hub API.
 | [`aos-hub-native`](aos-hub-native/) | The `aos-hub` executable and native database, network, and filesystem adapters |
 | [`aos-hub-worker`](aos-hub-worker/) | Cloudflare Worker deployment, Durable Object database bridge, and platform adapters |
 | [`aos-hub-console`](aos-hub-console/) | WebAssembly browser console |
+| [`aos-hub-upload`](aos-hub-upload/) | WebAssembly engine behind the upload panels for binary caches and registries |
 
 ## How the pieces fit together
 

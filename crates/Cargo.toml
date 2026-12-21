@@ -76,6 +76,7 @@ members = [
     "hub/aos-hub-native",
     "hub/aos-hub-service",
     "hub/aos-hub-ui",
+    "hub/aos-hub-upload",
     "hub/aos-hub-worker",
 
     "linux/aos-linux-fsverity",

@@ -177,6 +177,33 @@ Bearer credentials, secret values, and upload authorization material are never
 persisted by the application. Secret inputs are one-way fields or references,
 and a newly issued secret is shown exactly once.
 
+## Browser uploads
+
+Management pages are server-rendered, but an upload needs to hash files, keep
+several requests in flight, and continue after a reload. That work lives in
+`crates/hub/aos-hub-upload`, a WebAssembly module without a user interface.
+`static_assets/upload.js` and its cache and registry modules own the panel and
+its queue, and call the engine for validation, hashing, checkpoints, and every
+Hub request. The panel's markup comes from the server, with the equivalent
+command line for browsers without JavaScript or WebAssembly.
+
+`pkgs.aos-hub-upload-dist` builds the engine, and the Native and Worker
+packages serve the same bytes under content-addressed names. A Hub built
+without the engine says so and shows the command instead of a panel.
+
+The engine exchanges the page's session for a bearer through
+`POST /-/auth/session-token`, holds it only in memory, and exchanges again
+after a `401`. IndexedDB holds upload checkpoints, never credentials or signed
+URLs. When a Hub lets browsers send parts to storage, the page's
+Content-Security-Policy lists exactly the storage origins of the bindings that
+the cache or registry can write to. All other uploads pass through the Hub and
+need no extra origin.
+
+Files are stored in dependency order: archives first, then the descriptions
+that refer to them, because the Hub refuses a description whose archive is
+missing. Registry files stay invisible until the person publishes them in a
+separate last step.
+
 ## Browser authentication
 
 `POST /-/auth/session-token` is the only bridge from a browser session to the

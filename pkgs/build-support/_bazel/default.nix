@@ -211,6 +211,7 @@
     runtimePkgs ? pkgs,
     extraEnvFiles ? {},
     hubConsoleDist ? null,
+    hubUploadDist ? null,
   }: let
     buildHostPkgs = pkgs.buildPackages;
     defaultEnvFiles = {
@@ -273,6 +274,36 @@
         HUB_CONSOLE_BUILD_SCRIPT_DATA = []
         HUB_CONSOLE_BUILD_SCRIPT_ENV = {}
       '';
+    hubUploadAssets = lib.optionals (hubUploadDist != null) [
+      "hub-upload/hub-upload.js"
+      "hub-upload/hub-upload_bg.wasm"
+      "hub-upload/hub-upload_bg.wasm.gz"
+    ];
+    stageHubUpload = lib.optionalString (hubUploadDist != null) ''
+      mkdir -p "$out/hub-upload"
+      ln -s ${hubUploadDist}/hub-upload.js "$out/hub-upload/hub-upload.js"
+      ln -s ${hubUploadDist}/hub-upload_bg.wasm "$out/hub-upload/hub-upload_bg.wasm"
+      ln -s ${hubUploadDist}/hub-upload_bg.wasm.gz "$out/hub-upload/hub-upload_bg.wasm.gz"
+    '';
+    hubUploadEnvBzl =
+      if hubUploadDist != null
+      then ''
+        HUB_UPLOAD_BUILD_SCRIPT_DATA = [
+            "@aos_runtime_tools//:hub-upload/hub-upload.js",
+            "@aos_runtime_tools//:hub-upload/hub-upload_bg.wasm",
+            "@aos_runtime_tools//:hub-upload/hub-upload_bg.wasm.gz",
+        ]
+        HUB_UPLOAD_BUILD_SCRIPT_ENV = {
+            "AOS_HUB_UPLOAD_JS": "$(execpath @aos_runtime_tools//:hub-upload/hub-upload.js)",
+            "AOS_HUB_UPLOAD_WASM": "$(execpath @aos_runtime_tools//:hub-upload/hub-upload_bg.wasm)",
+            "AOS_HUB_UPLOAD_WASM_GZ": "$(execpath @aos_runtime_tools//:hub-upload/hub-upload_bg.wasm.gz)",
+        }
+      ''
+      else ''
+        HUB_UPLOAD_BUILD_SCRIPT_DATA = []
+        HUB_UPLOAD_BUILD_SCRIPT_ENV = {}
+      '';
+    exportedHubUploadFiles = builtins.concatStringsSep "\n" (map (name: "        ${builtins.toJSON name},") hubUploadAssets);
     exportedHubConsoleFiles = lib.optionalString (hubConsoleDist != null) (
       builtins.concatStringsSep "\n" (map (name: "        ${builtins.toJSON name},") hubConsoleAssets)
     );
@@ -286,11 +317,13 @@
       ln -s ${buildHostPkgs.protobuf}/bin/protoc "$out/bin/protoc"
       ${writeEnvFiles}
       ${stageHubConsole}
+      ${stageHubUpload}
       cat > "$out/tools.bzl" <<'BZL'
       NIX_STORE = "${buildHostPkgs.nix}/bin/nix-store"
       SSL_CERT_FILE = "${buildHostPkgs.ca-certificates}/etc/ssl/certs/ca-certificates.crt"
       TEST_TOOLS_PATH = "${buildHostPkgs.nix}/bin:${buildHostPkgs.git-minimal}/bin:${buildHostPkgs.openssh}/bin:${buildHostPkgs.zstd}/bin:${buildHostPkgs.bash}/bin:${buildHostPkgs.coreutils}/bin:${buildHostPkgs.findutils}/bin:${buildHostPkgs.grep}/bin:${buildHostPkgs.sed}/bin:${buildHostPkgs.procps-ng}/bin"
       ${hubConsoleEnvBzl}
+      ${hubUploadEnvBzl}
       BZL
       cat > "$out/BUILD.bazel" <<'BUILD'
       exports_files(
@@ -299,6 +332,7 @@
               "tools.bzl",
       ${exportedEnvFiles}
       ${exportedHubConsoleFiles}
+      ${exportedHubUploadFiles}
           ],
           visibility = ["//visibility:public"],
       )
@@ -332,6 +366,7 @@
       "hub/aos-hub-model"
       "hub/aos-hub-service"
       "hub/aos-hub-ui"
+      "hub/aos-hub-upload"
       "hub/aos-hub-worker"
       "modules/aos-module-docs"
       "modules/aos-module-format"

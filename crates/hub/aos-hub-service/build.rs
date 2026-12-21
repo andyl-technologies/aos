@@ -14,6 +14,9 @@ fn main() -> io::Result<()> {
     println!("cargo:rerun-if-env-changed=AOS_HUB_CONSOLE_WASM");
     println!("cargo:rerun-if-env-changed=AOS_HUB_CONSOLE_WASM_GZ");
     println!("cargo:rerun-if-env-changed=AOS_HUB_CONSOLE_CSS");
+    println!("cargo:rerun-if-env-changed=AOS_HUB_UPLOAD_JS");
+    println!("cargo:rerun-if-env-changed=AOS_HUB_UPLOAD_WASM");
+    println!("cargo:rerun-if-env-changed=AOS_HUB_UPLOAD_WASM_GZ");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| {
         io::Error::new(
@@ -56,6 +59,13 @@ fn main() -> io::Result<()> {
         b"/* Console CSS is supplied by the production package. */\n",
     )?;
 
+    let upload_script = read_static(&manifest_dir, "src/web/static_assets/upload.js")?;
+    let upload_cache_script = read_static(&manifest_dir, "src/web/static_assets/upload-cache.js")?;
+    let upload_registry_script =
+        read_static(&manifest_dir, "src/web/static_assets/upload-registry.js")?;
+    let upload_css = read_static(&manifest_dir, "src/web/static_assets/upload.css")?;
+    let upload_engine = stage_upload_engine(&output)?;
+
     let mut hasher = Sha256::new();
     hasher.update(&stylesheet);
     hasher.update(&app_js);
@@ -66,6 +76,12 @@ fn main() -> io::Result<()> {
     hasher.update(&console_wasm);
     hasher.update(&console_css);
     hasher.update(CONSOLE_BOOTSTRAP_VERSION);
+    hasher.update(&upload_script);
+    hasher.update(&upload_cache_script);
+    hasher.update(&upload_registry_script);
+    hasher.update(&upload_css);
+    hasher.update(&upload_engine.script);
+    hasher.update(&upload_engine.module);
     let digest = hasher.finalize();
     let version = format!(
         "{:02x}{:02x}{:02x}{:02x}",
@@ -73,6 +89,35 @@ fn main() -> io::Result<()> {
     );
     println!("cargo:rustc-env=AOS_HUB_ASSET_VERSION={version}");
     Ok(())
+}
+
+/// The browser upload engine as supplied by the package build.
+struct UploadEngine {
+    script: Vec<u8>,
+    module: Vec<u8>,
+}
+
+/// Stages the upload engine, or empty files when the build supplies none.
+///
+/// `AOS_HUB_UPLOAD_ENGINE` tells the pages which it is, so a development build
+/// without WebAssembly tools offers the command line instead of a panel that
+/// cannot work.
+fn stage_upload_engine(output: &Path) -> io::Result<UploadEngine> {
+    let script = stage("AOS_HUB_UPLOAD_JS", &output.join("hub-upload.js"), &[])?;
+    let module = read_optional("AOS_HUB_UPLOAD_WASM", &[])?;
+    let compressed = match env::var_os("AOS_HUB_UPLOAD_WASM_GZ") {
+        Some(_) => read_optional("AOS_HUB_UPLOAD_WASM_GZ", &[])?,
+        None => gzip_stored(&module),
+    };
+    write_staged(&output.join("hub-upload_bg.wasm.gz"), &compressed)?;
+
+    let availability = if script.is_empty() || module.is_empty() {
+        "missing"
+    } else {
+        "present"
+    };
+    println!("cargo:rustc-env=AOS_HUB_UPLOAD_ENGINE={availability}");
+    Ok(UploadEngine { script, module })
 }
 
 fn read_static(manifest_dir: &Path, relative: &str) -> io::Result<Vec<u8>> {
