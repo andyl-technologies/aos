@@ -267,3 +267,71 @@ table.data td small, table.data th small { display: block; color: var(--dim); fo
 .checklist .mark { display: grid; place-items: center; width: 1.5rem; height: 1.5rem; border: 1px solid var(--control-rule); border-radius: 50%; font-size: 0.8rem; }
 .checklist .done .mark { border-color: var(--accent); background: var(--accent-fill); color: var(--accent-ink); }
 .checklist p { margin: 0; color: var(--dim); font-size: 0.88rem; }
+
+/* -- Public pages ---------------------------------------------------------- */
+
+/* Browsing pages have no sidebar and reuse older components from style.css, so
+ * these rules bring shared badges, notices, and buttons up to the shell's look.
+ */
+body:not(.managed) .badge { padding: 0.1rem 0.5rem; border: 0; border-radius: 5px; font-size: 0.8rem; font-weight: 500; }
+body:not(.managed) .button.secondary { background: var(--paper); border-color: var(--control-rule); color: var(--ink); }
+body:not(.managed) .button.secondary:hover { background: var(--surface-hover); }
+
+.public-head { margin-bottom: 1.5rem; }
+.public-head h1 { margin-bottom: 0.4rem; }
+.public-head p { margin: 0.4rem 0; }
+.public-search { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem; margin: 1rem 0; }
+.public-search label { flex: 1 1 16rem; max-width: 34rem; margin: 0; }
+.public-search input[type="search"] { width: 100%; }
+
+.registry-list .registry-name { font-weight: 600; }
+.registry-list td, .package-list td { vertical-align: top; }
+td.nowrap, th.nowrap { white-space: nowrap; }
+
+.content-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr)); gap: 0.75rem; margin: 1rem 0; padding: 0; list-style: none; }
+.content-cards a { display: flex; flex-direction: column; gap: 0.2rem; height: 100%; padding: 0.8rem 1rem; border: 1px solid var(--rule); border-radius: 8px; color: var(--ink); }
+.content-cards a:hover { background: var(--surface); text-decoration: none; }
+.content-cards strong { color: var(--accent); font-weight: 600; }
+.content-cards span { color: var(--dim); font-size: 0.88rem; }
+
+.steps { padding-left: 1.4rem; }
+.steps > li { margin-bottom: 1.25rem; }
+.steps h3 { margin: 0 0 0.3rem; }
+
+/* The button sits beside the text, never over the end of a long command. */
+.command { display: flex; align-items: flex-start; gap: 0.5rem; margin: 0.5rem 0; padding: 0.4rem 0.4rem 0.4rem 0.8rem; border: 1px solid var(--rule); border-radius: 8px; background: var(--surface); }
+.command pre { flex: 1; min-width: 0; margin: 0; padding: 0.3rem 0; border: 0; background: none; overflow-x: auto; }
+
+.command-list { display: grid; gap: 0.4rem; margin: 0.6rem 0; }
+.container-pull-command { display: grid; grid-template-columns: 5rem minmax(0, 1fr); align-items: center; gap: 0.5rem; }
+.command-client { color: var(--dim); font-size: 0.85rem; }
+.container-card { padding: 1rem 0; border-bottom: 1px solid var(--rule-faint); }
+.container-card h3 { margin: 0; }
+.container-card p { margin: 0.3rem 0; }
+
+.target-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin: 1rem 0; }
+.target-picker > span { margin-right: 0.4rem; color: var(--dim); }
+.target-picker a { padding: 0.3rem 0.7rem; border: 1px solid var(--rule); border-radius: 6px; color: var(--ink); font-size: 0.88rem; }
+.target-picker a:hover { background: var(--surface); text-decoration: none; }
+.target-picker a[aria-current] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 500; }
+
+.health-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); gap: 0.75rem; margin: 1rem 0; }
+.health-summary > div { padding: 0.9rem 1rem; border: 1px solid var(--rule); border-radius: 8px; }
+.health-summary dt { margin-bottom: 0.3rem; color: var(--dim); font-size: 0.88rem; }
+.health-summary dd { margin: 0; overflow-wrap: anywhere; }
+.health-summary dd p { margin: 0.4rem 0 0; font-size: 0.9rem; }
+
+.search-results ul, .doc-entries { margin: 0.5rem 0 1rem; padding: 0; list-style: none; }
+.search-results li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.2rem 1rem; padding: 0.55rem 0; border-bottom: 1px solid var(--rule-faint); }
+.doc-entries li { padding: 0.7rem 0; border-bottom: 1px solid var(--rule-faint); }
+.doc-entries p { margin: 0.2rem 0; }
+
+.document-form { display: grid; justify-items: start; gap: 0.6rem; margin: 1.5rem 0; }
+.document-form h2, .document-form p { margin: 0; }
+.document-form textarea { width: 100%; }
+
+@media (max-width: 40rem) {
+  .container-pull-command { grid-template-columns: minmax(0, 1fr); gap: 0.15rem; }
+  .content-cards { grid-template-columns: minmax(0, 1fr); }
+  .registry-list, .package-list { display: block; overflow-x: auto; }
+}

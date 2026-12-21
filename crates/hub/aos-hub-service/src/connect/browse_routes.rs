@@ -181,6 +181,50 @@ pub(super) fn browse_page_response(rendered: Rendered) -> Response {
     }
 }
 
+/// Renders a page whose failure must also be visible to monitors and crawlers.
+///
+/// Unlike [`browse_page_response`], unavailable content answers 503 along with
+/// the explanation, because an unreadable Hub must not look like an empty one.
+pub(super) fn failing_page_response(rendered: Rendered) -> Response {
+    let failed = matches!(rendered, Rendered::ServiceUnavailable);
+    let mut response = browse_page_response(rendered);
+    if failed {
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    }
+    response
+}
+
+/// Answers a search as JSON when the client accepts it, or else as a page.
+///
+/// Results depend on who asks, so no shared cache may keep either form.
+pub(super) async fn search_response(
+    svc: &RpcService,
+    headers: &HeaderMap,
+    query: Option<&str>,
+) -> Response {
+    let as_json = headers
+        .get(header::ACCEPT)
+        .and_then(|accept| accept.to_str().ok())
+        .is_some_and(|accept| accept.contains("application/json") && !accept.contains("text/html"));
+    let query = browse::BrowseQuery::parse(query);
+    let rendered = crate::web::search::search(svc, headers, query.q.as_deref(), as_json).await;
+
+    let mut response = if as_json {
+        browse_response(rendered)
+    } else {
+        failing_page_response(rendered)
+    };
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response.headers_mut().insert(
+        header::VARY,
+        HeaderValue::from_static("Accept, Authorization, Cookie"),
+    );
+    response
+}
+
 /// Prevents credential-dependent browse responses from entering shared caches.
 pub(super) fn apply_browse_cache_policy(headers: &HeaderMap, response: Response) -> Response {
     let credentialed = headers.contains_key(header::AUTHORIZATION)
@@ -457,6 +501,15 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
             get(runtime_documentation::viewer).post(runtime_documentation::preview),
         )
         .route(
+            "/-/search",
+            get(
+                |State(state): State<SharedState>, headers: HeaderMap, uri: axum::http::Uri| {
+                    let svc = from_state(state);
+                    send_bridge(async move { search_response(&svc, &headers, uri.query()).await })
+                },
+            ),
+        )
+        .route(
             "/-/api/runtime-documentation",
             post(runtime_documentation::inspect),
         )
@@ -549,9 +602,8 @@ pub(super) fn mount_browse_routes(mut r: Router<SharedState>) -> Router<SharedSt
                 send_bridge(async move {
                     let q = browse::BrowseQuery::parse(uri.query());
                     let host_routes = host_routes.map(|Extension(routes)| routes);
-                    let response = browse_page_response(
-                        browse::home(&svc, &headers, &q, host_routes.as_ref()).await,
-                    );
+                    let rendered = browse::home(&svc, &headers, &q, host_routes.as_ref()).await;
+                    let response = failing_page_response(rendered);
                     apply_browse_cache_policy(&headers, response)
                 })
             },

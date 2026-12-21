@@ -963,7 +963,7 @@ async fn anonymous_container_browse_discovers_public_tags_and_manifests_only() {
         index.contains("aria-current=\"page\">Containers"),
         "{index}"
     );
-    assert!(index.contains("OCI repositories available"), "{index}");
+    assert!(index.contains("<h1>Container repositories</h1>"), "{index}");
     assert!(index.contains("repository=aos"), "{index}");
     assert!(
         index.contains(&format!("{}/aos", public.authority)),
@@ -996,7 +996,7 @@ async fn anonymous_container_browse_discovers_public_tags_and_manifests_only() {
     assert!(repository.contains("tag=latest"), "{repository}");
     assert!(repository.contains("tag=sbom"), "{repository}");
     assert!(repository.contains("docker pull"), "{repository}");
-    assert!(repository.contains("data-copy-value"), "{repository}");
+    assert!(repository.contains("data-copy="), "{repository}");
 
     let response = public
         .http

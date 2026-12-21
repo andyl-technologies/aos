@@ -85,6 +85,17 @@ pub struct PackageRow {
     pub platforms: Vec<String>,
 }
 
+/// One package whose name or description matches a search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageSearchHit {
+    /// Registry that indexed the package.
+    pub registry_id: i64,
+    /// Package name.
+    pub name: String,
+    /// One-line description.
+    pub description: String,
+}
+
 /// Full package detail for the package page.
 #[derive(Debug, Clone)]
 pub struct PackageDetail {

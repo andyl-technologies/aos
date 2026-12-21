@@ -497,7 +497,7 @@ async fn releases_page_shows_pack_presence() {
         detail.contains("Git pack") && detail.contains("Available"),
         "{detail}"
     );
-    assert!(detail.contains("unix 1770000000"), "{detail}");
+    assert!(detail.contains("2026-02-02T02:40:00Z"), "{detail}");
 }
 
 #[tokio::test]

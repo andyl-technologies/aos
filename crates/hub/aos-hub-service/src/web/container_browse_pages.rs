@@ -1,46 +1,41 @@
-//! Public, no-JavaScript OCI repository browsing pages.
+//! Container pages: pull a published image and inspect what it contains.
 //!
-//! These renderers expose only delivery-safe repository, tag, manifest, and
-//! platform projections. Publication sessions, retention policy, garbage
-//! collection, and mutation controls remain confined to the authenticated
-//! management console.
+//! These pages expose only what clients can already download. Upload sessions,
+//! retention, garbage collection, and changes stay in the management pages.
 
-use std::fmt::Write as _;
+use std::collections::BTreeSet;
 
-use crate::web::browse::BrowseQuery;
-use crate::web::browse_pages::catalog_select;
-use crate::web::browse_pages::registry_crumbs;
-use crate::web::browse_pages::registry_nav;
-use crate::web::browse_pages::state_line;
-use crate::web::console_render::page_with_session;
-use crate::web::console_render::urlencode;
-use crate::web::console_render::Pager;
-use crate::web::console_render::SessionIndicator;
-use crate::web::release_browse::ReleaseContext;
-use crate::web::render::escape;
-use crate::web::render::human_size;
-use crate::web::render::table;
-use aos_hub_db::db::IndexStatus;
-use aos_hub_db::db::OciAdminManifestRecord;
-use aos_hub_db::db::OciAdminPlatformRecord;
-use aos_hub_db::db::OciAdminRepositoryRecord;
-use aos_hub_db::db::OciAdminTagRecord;
-use aos_hub_db::db::RegistryRecord;
+use aos_hub_db::db::{
+    IndexStatus, OciAdminManifestRecord, OciAdminPlatformRecord, OciAdminRepositoryRecord,
+    OciAdminTagRecord, RegistryRecord, ReleaseContainerRow,
+};
 use aos_hub_model::clock::Instant;
 use aos_oci_types::RepositoryName;
+use maud::{Html, html};
+
+use crate::web::browse::BrowseQuery;
+use crate::web::browse_pages::{
+    catalog_select, clear_link, crumb, document, hash, hidden_inputs, pager_nav, query_string,
+    registry_crumbs, registry_nav_at_release, state_line,
+};
+use crate::web::console::manage::ui;
+use crate::web::console_render::{Pager, SessionIndicator, urlencode};
+use crate::web::release_browse::{ReleaseContext, release_href, release_order};
+use crate::web::render::human_size;
+
+/// Containers per page of the release catalog.
+const CONTAINERS_PER_PAGE: usize = 25;
 
 fn repository_href(slug: &str, repository: &RepositoryName) -> String {
     format!(
-        "/{}/-/containers/repository?repository={}",
-        slug,
+        "/{slug}/-/containers/repository?repository={}",
         urlencode(repository.as_str())
     )
 }
 
 fn manifest_href(slug: &str, repository: &RepositoryName, digest: &str) -> String {
     format!(
-        "/{}/-/containers/manifest?repository={}&digest={}",
-        slug,
+        "/{slug}/-/containers/manifest?repository={}&digest={}",
         urlencode(repository.as_str()),
         urlencode(digest)
     )
@@ -48,11 +43,18 @@ fn manifest_href(slug: &str, repository: &RepositoryName, digest: &str) -> Strin
 
 fn tag_href(slug: &str, repository: &RepositoryName, tag: &str) -> String {
     format!(
-        "/{}/-/containers/tag?repository={}&tag={}",
-        slug,
+        "/{slug}/-/containers/tag?repository={}&tag={}",
         urlencode(repository.as_str()),
         urlencode(tag)
     )
+}
+
+/// Trims a filter and drops it when blank, as an unfiltered menu submits.
+fn filter_value(value: &Option<String>) -> Option<&str> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
 }
 
 /// Renders containers from signed release roots, independently of mutable tags.
@@ -61,286 +63,275 @@ pub(crate) fn release_index(
     registry: &RegistryRecord,
     status: Option<&IndexStatus>,
     context: &ReleaseContext,
-    containers: &[aos_hub_db::db::ReleaseContainerRow],
+    containers: &[ReleaseContainerRow],
     authority: Option<&str>,
     browse: &BrowseQuery,
     started: Instant,
     session: &SessionIndicator,
 ) -> String {
     let slug = &registry.slug;
-    let query = browse
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let normalize = |value: &Option<String>| {
-        value
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-    };
-    let channel = normalize(&browse.channel);
-    let architecture = normalize(&browse.architecture);
-    let filters = [
-        ("q", query),
-        ("channel", channel.as_deref()),
-        ("architecture", architecture.as_deref()),
-    ]
-    .into_iter()
-    .filter_map(|(name, value)| value.map(|value| (name, value)))
-    .collect::<Vec<_>>();
-    let channel_names = |release: &str| {
-        context
-            .channels()
-            .iter()
-            .filter(|channel| {
-                channel.frontier.as_deref() == Some(release)
-                    || channel
-                        .partitions
-                        .iter()
-                        .any(|target| target.as_deref() == Some(release))
-            })
-            .map(|channel| channel.name.as_str())
-            .collect::<Vec<_>>()
-    };
-    let architecture_options = containers
-        .iter()
-        .flat_map(|container| &container.architectures)
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .map(|value| (value.clone(), value.clone()))
-        .collect::<Vec<_>>();
-    let channel_options = context
-        .channels()
-        .iter()
-        .map(|channel| (channel.name.clone(), channel.name.clone()))
-        .collect::<Vec<_>>();
+    let path = format!("/{slug}/-/containers");
+    let query = filter_value(&browse.q);
+    let channel = filter_value(&browse.channel);
+    let architecture = filter_value(&browse.architecture);
+    let release = context.query_value().unwrap_or_default();
 
-    let mut body = context.nav(slug, "containers");
-    body.push_str("<h1>Containers</h1>");
-    body.push_str(&context.selector(slug, &format!("/{slug}/-/containers"), &filters));
     let needle = query.unwrap_or_default().to_lowercase();
-    let mut containers = containers
+    let mut matches: Vec<_> = containers
         .iter()
         .filter(|container| {
-            (context.is_all() || context.selected() == Some(container.release.as_str()))
-                && channel
-                    .as_deref()
-                    .is_none_or(|channel| channel_names(&container.release).contains(&channel))
-                && architecture
-                    .as_ref()
-                    .is_none_or(|architecture| container.architectures.contains(architecture))
-                && (container
-                    .repository
-                    .as_str()
-                    .to_lowercase()
-                    .contains(&needle)
-                    || container.package.to_lowercase().contains(&needle))
+            let in_release =
+                context.is_all() || context.selected() == Some(container.release.as_str());
+            let in_channel = channel.is_none_or(|channel| {
+                release_channels(context, &container.release).contains(&channel)
+            });
+            let runs_on = architecture.is_none_or(|architecture| {
+                container
+                    .architectures
+                    .iter()
+                    .any(|value| value == architecture)
+            });
+            let mentions = [container.repository.as_str(), &container.package]
+                .into_iter()
+                .any(|text| text.to_lowercase().contains(&needle));
+            in_release && in_channel && runs_on && mentions
         })
-        .collect::<Vec<_>>();
-    containers.sort_by(|a, b| {
-        crate::web::release_browse::release_order(&a.release, &b.release)
-            .then_with(|| a.repository.as_str().cmp(b.repository.as_str()))
-            .then_with(|| a.package.cmp(&b.package))
+        .collect();
+    matches.sort_by(|left, right| {
+        release_order(&left.release, &right.release)
+            .then_with(|| left.repository.as_str().cmp(right.repository.as_str()))
+            .then_with(|| left.package.cmp(&right.package))
     });
-    let release = context.query_value().unwrap_or_default();
-    let _ = write!(
-        body,
-        "<form method=\"get\" data-live class=\"catalog-filters\" role=\"search\" aria-label=\"Search containers\">\
-         <input type=\"hidden\" name=\"release\" value=\"{}\">\
-         <div class=\"catalog-search\"><label>Search<input type=\"search\" name=\"q\" value=\"{}\" \
-         placeholder=\"Package or repository\"></label><button type=\"submit\">Search</button>\
-         <a href=\"/{}/-/containers?release={}\">Clear filters</a></div>\
-         <div class=\"catalog-filter-fields\">{}{}</div></form>",
-        escape(release),
-        escape(query.unwrap_or_default()),
-        escape(slug),
-        urlencode(release),
-        catalog_select("channel", "Channel", "All channels", &channel_options, channel.as_deref()),
-        catalog_select("architecture", "Architecture", "All architectures", &architecture_options, architecture.as_deref()),
-    );
-    let pager = Pager::new(browse.page_number(), 25, containers.len());
-    let rows = pager
-        .slice(&containers)
-        .iter()
-        .map(|container| {
-            let href = format!(
-                "{}&release={}",
-                manifest_href(slug, &container.repository, &container.digest.to_string()),
-                urlencode(&container.release)
-            );
-            let reference = distribution_reference(authority, &container.repository)
-                .map(|base| format!("{base}@{}", container.digest));
-            vec![
-                format!(
-                    "<a href=\"{}\">{}</a>",
-                    escape(&crate::web::release_browse::release_href(
-                        slug,
-                        &container.release
-                    )),
-                    escape(&container.release)
-                ),
-                format!(
-                    "<a href=\"{}\">{}</a>",
-                    escape(&href),
-                    escape(&container.package)
-                ),
-                escape(container.repository.as_str()),
-                escape(&channel_names(&container.release).join(", ")),
-                escape(&container.architectures.join(", ")),
-                pull_commands(reference.as_deref()),
-                format!("<a href=\"{}\">Platforms and details →</a>", escape(&href)),
-            ]
-        })
-        .collect::<Vec<_>>();
-    if rows.is_empty() {
-        body.push_str("<p class=\"dim\">No containers match these filters.</p>");
-    } else {
-        let headers = [
-            "release",
-            "container",
-            "repository",
-            "channel",
-            "architecture",
-            "pull",
-            "details",
-        ];
-        if context.is_all() {
-            let page = pager.slice(&containers);
-            let mut start = 0;
-            while start < page.len() {
-                let release = &page[start].release;
-                let end = start
-                    + page[start..]
-                        .iter()
-                        .take_while(|row| &row.release == release)
-                        .count();
-                let _ = write!(
-                    body,
-                    "<section class=\"release-group\"><h2><a href=\"{}\">Release {}</a></h2>",
-                    escape(&crate::web::release_browse::release_href(slug, release)),
-                    escape(release)
-                );
-                body.push_str(&table(&headers, &rows[start..end]));
-                body.push_str("</section>");
-                start = end;
+
+    let pager = Pager::new(browse.page_number(), CONTAINERS_PER_PAGE, matches.len());
+    let page = pager.slice(&matches);
+    let kept: Vec<(&str, &str)> = [
+        ("q", query),
+        ("channel", channel),
+        ("architecture", architecture),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name, value?)))
+    .collect();
+    let page_query = query_string(&[
+        ("release", Some(release)),
+        ("q", query),
+        ("channel", channel),
+        ("architecture", architecture),
+    ]);
+
+    let body = html! {
+        (context.nav(slug, "containers"))
+        h1 { "Containers" }
+        p.lede {
+            "Images built from this registry's packages. The commands below pull the exact image each release signed."
+        }
+        (context.selector(slug, &path, &kept))
+        (release_filters(&path, context, containers, browse))
+
+        @if page.is_empty() {
+            (ui::empty(
+                "No containers match these filters.",
+                "This release may not include any. Remove a filter, or choose another release above.",
+                Some(html! { a href=(format!("{path}/repositories")) { "Browse all repositories" } }),
+            ))
+        } @else {
+            // Rows are sorted by release, so each group is one contiguous run.
+            @for group in page.chunk_by(|left, right| left.release == right.release) {
+                section.release-group {
+                    @if context.is_all() {
+                        h2 { a href=(release_href(slug, &group[0].release)) { "Release " (group[0].release) } }
+                    }
+                    @for container in group { (release_container(slug, context, container, authority)) }
+                }
             }
-        } else {
-            body.push_str(&table(&headers, &rows));
+            (pager_nav(pager, &path, &page_query))
+            p { a href=(format!("{path}/repositories")) { "Browse repositories and current tags" } }
         }
-        let mut pager_query = format!("release={}", urlencode(release));
-        for (name, value) in &filters {
-            let _ = write!(pager_query, "&{}={}", urlencode(name), urlencode(value));
-        }
-        body.push_str(&pager.nav(&format!("/{slug}/-/containers"), &pager_query));
-    }
-    let _ = write!(body, "<details><summary>Repository inventory</summary><p><a href=\"/{}/-/containers/repositories\">Browse repositories and current tags</a></p></details>", escape(slug));
-    page_with_session(
+    };
+
+    document(
         "Containers",
-        &registry_crumbs(slug, &[(String::new(), "containers".into())]),
-        &body,
+        &registry_crumbs(slug, &[crumb("Containers")]),
+        body,
         &state_line(status, started),
         session,
     )
 }
 
-fn distribution_reference(authority: Option<&str>, repository: &RepositoryName) -> Option<String> {
-    authority.map(|authority| format!("{authority}/{}", repository.as_str()))
-}
-
-fn next_page(href: &str, cursor: Option<&str>) -> String {
-    let Some(cursor) = cursor else {
-        return String::new();
-    };
-    let separator = if href.contains('?') { "&amp;" } else { "?" };
-    format!(
-        "<nav class=\"pagination\" aria-label=\"pagination\"><a rel=\"next\" href=\"{}{}cursor={}\">Next page</a></nav>",
-        escape(href),
-        separator,
-        escape(&urlencode(cursor))
-    )
-}
-
-fn pull_commands(reference: Option<&str>) -> String {
-    let Some(reference) = reference else {
-        return "<p class=\"dim\">No ready OCI delivery route is available.</p>".to_string();
-    };
-    let mut html = String::from("<div class=\"command-list\">");
-    for (label, command) in [
-        ("Docker", format!("docker pull {reference}")),
-        ("nerdctl", format!("nerdctl pull {reference}")),
-        ("AOS", format!("aos container pull {reference}")),
-    ] {
-        let _ = write!(
-            html,
-            "<div class=\"copy-row container-pull-command\"><strong>{}</strong><code class=\"merge-cmd\">{}</code><button type=\"button\" class=\"hash-copy copy-btn\" data-copy-value=\"{}\" aria-label=\"Copy {} pull command\">copy</button></div>",
-            escape(label),
-            escape(&command),
-            escape(&command),
-            escape(label)
-        );
-    }
-    html.push_str("</div>");
-    html
-}
-
-fn platform_rows(platforms: &[OciAdminPlatformRecord]) -> Vec<Vec<String>> {
-    platforms
+/// Lists the channels that currently give `release` to any machine.
+fn release_channels<'a>(context: &'a ReleaseContext, release: &str) -> Vec<&'a str> {
+    context
+        .channels()
         .iter()
-        .map(|platform| {
-            let variant = platform
-                .platform
-                .variant
-                .as_deref()
-                .map(|value| format!("/{value}"))
-                .unwrap_or_default();
-            vec![
-                escape(&format!(
-                    "{}/{}{variant}",
-                    platform.platform.os, platform.platform.architecture
-                )),
-                escape(&platform.aos_system),
-                format!(
-                    "<code>{}</code>",
-                    escape(&platform.manifest_digest.to_string())
-                ),
-                platform.layer_count.to_string(),
-                escape(&human_size(platform.compressed_byte_size)),
-                escape(&human_size(platform.unpacked_byte_size)),
-            ]
+        .filter(|channel| {
+            channel
+                .frontier
+                .iter()
+                .chain(channel.partitions.iter().flatten())
+                .any(|target| target == release)
         })
+        .map(|channel| channel.name.as_str())
         .collect()
 }
 
-fn manifest_summary(manifest: &OciAdminManifestRecord) -> String {
-    let rows = vec![
-        vec![
-            "Digest".to_string(),
-            format!("<code>{}</code>", escape(&manifest.digest.to_string())),
-        ],
-        vec![
-            "Media type".to_string(),
-            escape(manifest.media_type.as_str()),
-        ],
-        vec!["Size".to_string(), escape(&human_size(manifest.byte_size))],
-        vec!["Layers".to_string(), manifest.layer_count.to_string()],
-        vec![
-            "Child manifests".to_string(),
-            manifest.child_count.to_string(),
-        ],
-        vec![
-            "Config".to_string(),
-            manifest
-                .config_digest
-                .map(|digest| format!("<code>{}</code>", escape(&digest.to_string())))
-                .unwrap_or_else(|| "—".to_string()),
-        ],
-    ];
-    table(&["field", "value"], &rows)
+fn release_filters(
+    path: &str,
+    context: &ReleaseContext,
+    containers: &[ReleaseContainerRow],
+    browse: &BrowseQuery,
+) -> Html {
+    let release = context.query_value().unwrap_or_default();
+    let architectures: Vec<_> = containers
+        .iter()
+        .flat_map(|container| &container.architectures)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|value| (value.clone(), value.clone()))
+        .collect();
+    let channels: Vec<_> = context
+        .channels()
+        .iter()
+        .map(|channel| (channel.name.clone(), channel.name.clone()))
+        .collect();
+    html! {
+        form.catalog-filters method="get" role="search" aria-label="Search containers" {
+            (hidden_inputs(&[("release", release)]))
+            div.catalog-search {
+                label {
+                    "Search"
+                    input type="search" name="q" value=(filter_value(&browse.q).unwrap_or_default())
+                        placeholder="Package or repository";
+                }
+                button type="submit" { "Search" }
+                (clear_link(path, Some(release)))
+            }
+            div.catalog-filter-fields {
+                (catalog_select("channel", "Channel", "All channels", &channels, filter_value(&browse.channel)))
+                (catalog_select("architecture", "Architecture", "All architectures", &architectures, filter_value(&browse.architecture)))
+            }
+        }
+    }
 }
 
-/// Renders the public OCI repository index for one visible registry.
+fn release_container(
+    slug: &str,
+    context: &ReleaseContext,
+    container: &ReleaseContainerRow,
+    authority: Option<&str>,
+) -> Html {
+    let digest = container.digest.to_string();
+    let href = format!(
+        "{}&release={}",
+        manifest_href(slug, &container.repository, &digest),
+        urlencode(&container.release)
+    );
+    let channels = release_channels(context, &container.release);
+    let reference = distribution_reference(authority, &container.repository)
+        .map(|base| format!("{base}@{digest}"));
+    html! {
+        article.container-card {
+            h3 { a href=(href) { (container.package) } }
+            p.dim {
+                (container.repository) " · release "
+                a href=(release_href(slug, &container.release)) { (container.release) }
+                @if !channels.is_empty() { " · channel " (channels.join(", ")) }
+                @if !container.architectures.is_empty() { " · " (container.architectures.join(", ")) }
+            }
+            (pull_commands(reference.as_deref()))
+            p { a href=(href) { "Platforms and details →" } }
+        }
+    }
+}
+
+fn distribution_reference(authority: Option<&str>, repository: &RepositoryName) -> Option<String> {
+    authority.map(|authority| format!("{authority}/{repository}"))
+}
+
+/// Renders the link to the next page of a cursor-paginated list.
+fn next_page(href: &str, cursor: Option<&str>) -> Html {
+    let separator = if href.contains('?') { '&' } else { '?' };
+    let next = cursor.map(|cursor| format!("{href}{separator}cursor={}", urlencode(cursor)));
+    ui::pager(None, next.as_deref())
+}
+
+/// Renders the pull command for each client, or says why there is none.
+fn pull_commands(reference: Option<&str>) -> Html {
+    let Some(reference) = reference else {
+        return html! {
+            p.dim {
+                "No ready OCI delivery route is available, so container clients cannot pull this yet. "
+                "An administrator of this registry can add one."
+            }
+        };
+    };
+    let clients = [
+        ("Docker", format!("docker pull {reference}")),
+        ("nerdctl", format!("nerdctl pull {reference}")),
+        ("AOS", format!("aos container pull {reference}")),
+    ];
+    html! {
+        div.command-list {
+            @for (client, command) in clients {
+                div.container-pull-command { span.command-client { (client) } (ui::copyable(&command)) }
+            }
+        }
+    }
+}
+
+fn platform_table(platforms: &[OciAdminPlatformRecord]) -> Html {
+    html! {
+        h2 { "Runnable platforms" }
+        p.dim { "Your client picks the entry that matches the machine it runs on." }
+        div.table-scroll role="region" aria-label="Runnable platforms" tabindex="0" {
+            table {
+                thead { tr {
+                    th scope="col" { "Platform" }
+                    th scope="col" { "AOS system" }
+                    th scope="col" { "Manifest" }
+                    th scope="col" { "Layers" }
+                    th scope="col" { "Download" }
+                    th scope="col" { "Unpacked" }
+                } }
+                tbody { @for entry in platforms {
+                    tr {
+                        td {
+                            (entry.platform.os) "/" (entry.platform.architecture)
+                            @if let Some(variant) = &entry.platform.variant { "/" (variant) }
+                        }
+                        td { (entry.aos_system) }
+                        td { (hash(&entry.manifest_digest.to_string())) }
+                        td { (entry.layer_count) }
+                        td { (human_size(entry.compressed_byte_size)) }
+                        td { (human_size(entry.unpacked_byte_size)) }
+                    }
+                } }
+            }
+        }
+        @if platforms.is_empty() { p.dim { "No runnable platforms are recorded for this image." } }
+    }
+}
+
+fn manifest_summary(manifest: &OciAdminManifestRecord) -> Html {
+    ui::facts(&[
+        ("Digest", html! { code { (manifest.digest.to_string()) } }),
+        ("Media type", html! { (manifest.media_type.as_str()) }),
+        ("Size", html! { (human_size(manifest.byte_size)) }),
+        ("Layers", html! { (manifest.layer_count) }),
+        ("Child manifests", html! { (manifest.child_count) }),
+        (
+            "Config",
+            html! {
+                @match manifest.config_digest {
+                    Some(digest) => code { (digest.to_string()) },
+                    None => span.dim { "None" },
+                }
+            },
+        ),
+    ])
+}
+
+/// Renders the container repositories of one registry.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn repository_index(
@@ -354,69 +345,75 @@ pub fn repository_index(
     session: &SessionIndicator,
 ) -> String {
     let slug = &registry.slug;
-    let mut body = registry_nav(slug, "containers");
-    body.push_str(
-        "<h1>Containers</h1>\n<p>OCI repositories available through this registry.</p>\n",
-    );
-    let _ = write!(
-        body,
-        "<form method=\"get\" action=\"/{}/-/containers/repositories\" class=\"filter-form\"><label>Repository prefix <input name=\"q\" value=\"{}\" autocomplete=\"off\"></label><button type=\"submit\">Filter</button></form>",
-        escape(slug),
-        escape(query.unwrap_or_default())
-    );
-    if repositories.is_empty() {
-        body.push_str(if query.is_some_and(|value| !value.trim().is_empty()) {
-            "<p class=\"dim\">No container repositories match this prefix.</p>"
-        } else {
-            "<p class=\"dim\">No container repositories have been published yet.</p>"
-        });
-    } else {
-        let rows = repositories
-            .iter()
-            .map(|repository| {
-                let reference = distribution_reference(authority, &repository.name)
-                    .unwrap_or_else(|| "route unavailable".to_string());
-                vec![
-                    format!(
-                        "<a href=\"{}\">{}</a>",
-                        escape(&repository_href(slug, &repository.name)),
-                        escape(repository.name.as_str())
-                    ),
-                    escape(&repository.description),
-                    repository.tag_count.to_string(),
-                    repository.manifest_count.to_string(),
-                    escape(&human_size(repository.compressed_byte_size)),
-                    format!("<code>{}</code>", escape(&reference)),
-                ]
-            })
-            .collect::<Vec<_>>();
-        body.push_str(&table(
-            &[
-                "repository",
-                "description",
-                "tags",
-                "manifests",
-                "size",
-                "pull reference",
-            ],
-            &rows,
-        ));
-    }
-    let next_href = query.map_or_else(
-        || format!("/{slug}/-/containers/repositories"),
-        |query| format!("/{slug}/-/containers/repositories?q={}", urlencode(query)),
-    );
-    body.push_str(&next_page(&next_href, next_cursor));
-    page_with_session(
+    let path = format!("/{slug}/-/containers/repositories");
+    let is_filtered = query.is_some_and(|value| !value.trim().is_empty());
+
+    let body = html! {
+        (registry_nav_at_release(slug, "containers", None))
+        h1 { "Container repositories" }
+        p.lede { "A repository holds every published version of one container image." }
+        form.filter-form method="get" action=(path) role="search" {
+            label { "Name starts with " input name="q" value=(query.unwrap_or_default()) autocomplete="off"; }
+            " " button type="submit" { "Filter" }
+        }
+        @if repositories.is_empty() && is_filtered {
+            (ui::empty(
+                "No container repositories match this prefix.",
+                "The filter looks at the start of the name, such as systems/ for systems/minimal.",
+                Some(html! { a href=(path) { "Show all repositories" } }),
+            ))
+        } @else if repositories.is_empty() {
+            (ui::empty(
+                "No container repositories have been published yet.",
+                "Images appear here once the registry's maintainers publish them.",
+                None,
+            ))
+        } @else {
+            div.table-scroll role="region" aria-label="Container repositories" tabindex="0" {
+                table {
+                    thead { tr {
+                        th scope="col" { "Repository" }
+                        th scope="col" { "Description" }
+                        th scope="col" { "Tags" }
+                        th scope="col" { "Size" }
+                        th scope="col" { "Address" }
+                    } }
+                    tbody { @for repository in repositories {
+                        tr {
+                            td { a href=(repository_href(slug, &repository.name)) { (repository.name) } }
+                            td { (repository.description) }
+                            td { (repository.tag_count) }
+                            td { (human_size(repository.compressed_byte_size)) }
+                            td { @match distribution_reference(authority, &repository.name) {
+                                Some(reference) => code { (reference) },
+                                None => span.dim { "Not available to clients yet" },
+                            } }
+                        }
+                    } }
+                }
+            }
+        }
+        (next_page(&match query {
+            Some(query) => format!("{path}?q={}", urlencode(query)),
+            None => path.clone(),
+        }, next_cursor))
+    };
+    document(
         &format!("{slug} containers"),
-        &registry_crumbs(slug, &[(String::new(), "containers".to_string())]),
-        &body,
+        &registry_crumbs(
+            slug,
+            &[
+                (format!("/{slug}/-/containers"), "Containers".into()),
+                crumb("Repositories"),
+            ],
+        ),
+        body,
         &state_line(status, started),
         session,
     )
 }
 
-/// Renders one public OCI repository and all current tag pointers.
+/// Renders one repository: how to pull it, then its current tags.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn repository(
@@ -430,73 +427,82 @@ pub fn repository(
     session: &SessionIndicator,
 ) -> String {
     let slug = &registry.slug;
-    let base = distribution_reference(authority, &repository.name);
-    let mut body = registry_nav(slug, "containers");
-    let _ = write!(
-        body,
-        "<h1>Container repository {}</h1><p>{}</p><p>{} tags · {} manifests · {}</p>",
-        escape(repository.name.as_str()),
-        escape(&repository.description),
-        repository.tag_count,
-        repository.manifest_count,
-        escape(&human_size(repository.compressed_byte_size))
-    );
-    body.push_str("<h2>Tags</h2>");
-    if tags.is_empty() {
-        body.push_str("<p class=\"dim\">No tags are published. Pull commands appear when a published tag identifies an available manifest.</p>");
-    } else {
-        let rows = tags
-            .iter()
-            .map(|tag| {
-                let digest = tag.digest.to_string();
-                vec![
-                    format!(
-                        "<a href=\"{}\">{}</a>",
-                        escape(&tag_href(slug, &repository.name, tag.name.as_str())),
-                        escape(tag.name.as_str())
-                    ),
-                    format!(
-                        "<a href=\"{}\"><code>{}</code></a>",
-                        escape(&manifest_href(slug, &repository.name, &digest)),
-                        escape(&digest)
-                    ),
-                    escape(tag.media_type.as_str()),
-                    escape(&tag.ownership_kind),
-                ]
-            })
-            .collect::<Vec<_>>();
-        body.push_str(&table(&["tag", "digest", "media type", "owner"], &rows));
-    }
-    body.push_str(&next_page(
-        &repository_href(slug, &repository.name),
-        next_cursor,
-    ));
-    if let Some(tag) = tags.first() {
-        let _ = write!(
-            body,
-            "<h2>Pull a published image</h2><p>This command pins the current digest of tag <a href=\"{}\">{}</a>. Select another tag above for a different version.</p>",
-            escape(&tag_href(slug, &repository.name, tag.name.as_str())),
-            escape(tag.name.as_str()),
-        );
-        let reference = base.map(|base| format!("{base}@{}", tag.digest));
-        body.push_str(&pull_commands(reference.as_deref()));
-    }
-    page_with_session(
-        repository.name.as_str(),
+    let name = &repository.name;
+    let base = distribution_reference(authority, name);
+
+    let body = html! {
+        (registry_nav_at_release(slug, "containers", None))
+        h1 { "Container repository " (name) }
+        @if !repository.description.is_empty() { p.lede { (repository.description) } }
+        p.dim {
+            (repository.tag_count) " tags · " (repository.manifest_count) " manifests · "
+            (human_size(repository.compressed_byte_size))
+        }
+        @if let Some(tag) = tags.first() {
+            h2 { "Pull a published image" }
+            p {
+                "This pulls exactly what tag " a href=(tag_href(slug, name, tag.name.as_str())) { (tag.name) }
+                " points to today, even if the tag moves later. For another version, choose a tag below."
+            }
+            (pull_commands(base.map(|base| format!("{base}@{}", tag.digest)).as_deref()))
+        }
+        h2 { "Tags" }
+        @if tags.is_empty() {
+            p.dim { "No tags are published. Pull commands appear when a published tag identifies an available manifest." }
+        } @else {
+            (tag_table(slug, name, tags))
+        }
+        (next_page(&repository_href(slug, name), next_cursor))
+    };
+    document(
+        name.as_str(),
         &registry_crumbs(
             slug,
             &[
-                (format!("/{slug}/-/containers"), "containers".to_string()),
-                (String::new(), repository.name.to_string()),
+                (format!("/{slug}/-/containers"), "Containers".into()),
+                crumb(name.as_str()),
             ],
         ),
-        &body,
+        body,
         &state_line(status, started),
         session,
     )
 }
 
-/// Renders one public tag with an immutable digest pull and platform matrix.
+fn tag_table(slug: &str, repository: &RepositoryName, tags: &[OciAdminTagRecord]) -> Html {
+    html! {
+        div.table-scroll role="region" aria-label="Tags" tabindex="0" {
+            table {
+                thead { tr {
+                    th scope="col" { "Tag" }
+                    th scope="col" { "Digest" }
+                    th scope="col" { "Updated" }
+                    th scope="col" { "Follows" }
+                } }
+                tbody { @for tag in tags {
+                    @let digest = tag.digest.to_string();
+                    tr {
+                        td { a href=(tag_href(slug, repository, tag.name.as_str())) { (tag.name) } }
+                        td { a href=(manifest_href(slug, repository, &digest)) { code { (digest) } } }
+                        td { (ui::time(tag.updated_at)) }
+                        td { (tag_source(tag)) }
+                    }
+                } }
+            }
+        }
+    }
+}
+
+/// Says what decides where a tag points.
+fn tag_source(tag: &OciAdminTagRecord) -> String {
+    match (&tag.release, &tag.channel) {
+        (_, Some(channel)) => format!("Channel {channel}"),
+        (Some(release), None) => format!("Release {release}"),
+        (None, None) => ui::humanize(&tag.ownership_kind),
+    }
+}
+
+/// Renders one tag: pull commands, contents, and platforms.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn tag(
@@ -515,54 +521,42 @@ pub fn tag(
     let base = distribution_reference(authority, repository);
     let tag_reference = base.as_ref().map(|base| format!("{base}:{}", tag.name));
     let digest_reference = base.as_ref().map(|base| format!("{base}@{}", tag.digest));
-    let mut body = registry_nav(slug, "containers");
-    let _ = write!(
-        body,
-        "<h1>{}:{}</h1><p>Current <strong>{}</strong> tag owned by {}.</p>",
-        escape(repository.as_str()),
-        escape(tag.name.as_str()),
-        escape(tag.name.as_str()),
-        escape(&tag.ownership_kind)
-    );
-    body.push_str("<h2>Pull by tag</h2>");
-    body.push_str(&pull_commands(tag_reference.as_deref()));
-    body.push_str("<h2>Pull immutably</h2>");
-    body.push_str(&pull_commands(digest_reference.as_deref()));
-    body.push_str("<h2>Manifest</h2>");
-    body.push_str(&manifest_summary(manifest));
-    body.push_str("<h2>Runnable platforms</h2>");
-    body.push_str(&table(
-        &[
-            "platform",
-            "AOS system",
-            "manifest",
-            "layers",
-            "compressed",
-            "unpacked",
-        ],
-        &platform_rows(platforms),
-    ));
-    body.push_str(&next_page(
-        &tag_href(slug, repository, tag.name.as_str()),
-        next_cursor,
-    ));
-    page_with_session(
-        &format!("{}:{}", repository, tag.name),
+
+    let body = html! {
+        (registry_nav_at_release(slug, "containers", None))
+        h1 { (repository) ":" (tag.name) }
+        p.dim { "Follows: " (tag_source(tag)) " · updated " (ui::time(tag.updated_at)) }
+
+        h2 { "Pull by tag" }
+        p { "Gets whatever the tag points to when you run it, so you receive updates." }
+        (pull_commands(tag_reference.as_deref()))
+        h2 { "Pull immutably" }
+        p { "Always gets this exact image. Use it where every machine must run the same thing." }
+        (pull_commands(digest_reference.as_deref()))
+
+        (platform_table(platforms))
+        (next_page(&tag_href(slug, repository, tag.name.as_str()), next_cursor))
+        h2 { "Manifest" }
+        p.dim { "The signed list of layers that make up this image." }
+        (manifest_summary(manifest))
+    };
+    document(
+        &format!("{repository}:{}", tag.name),
         &registry_crumbs(
             slug,
             &[
-                (format!("/{slug}/-/containers"), "containers".to_string()),
+                (format!("/{slug}/-/containers"), "Containers".into()),
                 (repository_href(slug, repository), repository.to_string()),
-                (String::new(), tag.name.to_string()),
+                crumb(tag.name.as_str()),
             ],
         ),
-        &body,
+        body,
         &state_line(status, started),
         session,
     )
 }
 
-/// Renders one immutable public manifest and its runnable platform matrix.
+/// Renders one immutable manifest and the platforms it runs on.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn manifest(
@@ -578,58 +572,44 @@ pub fn manifest(
     session: &SessionIndicator,
 ) -> String {
     let slug = &registry.slug;
-    let reference = distribution_reference(authority, repository)
-        .map(|base| format!("{base}@{}", manifest.digest));
-    let mut body = context
-        .map(|context| context.nav(slug, "containers"))
-        .unwrap_or_else(|| registry_nav(slug, "containers"));
-    let _ = write!(body, "<h1>{}</h1>", escape(repository.as_str()));
-    if let Some(context) = context {
-        body.push_str(&context.selector(
-            slug,
-            &format!("/{slug}/-/containers/repository"),
-            &[("repository", repository.as_str())],
-        ));
+    let digest = manifest.digest.to_string();
+    let reference =
+        distribution_reference(authority, repository).map(|base| format!("{base}@{digest}"));
+    let mut this_page = manifest_href(slug, repository, &digest);
+    if let Some(release) = context.and_then(ReleaseContext::selected) {
+        this_page.push_str(&format!("&release={}", urlencode(release)));
     }
-    body.push_str("<h2>Pull</h2>");
-    body.push_str(&pull_commands(reference.as_deref()));
-    body.push_str("<details><summary>Details</summary>");
-    body.push_str(&manifest_summary(manifest));
-    body.push_str("</details>");
-    body.push_str("<h2>Runnable platforms</h2>");
-    body.push_str(&table(
-        &[
-            "platform",
-            "AOS system",
-            "manifest",
-            "layers",
-            "compressed",
-            "unpacked",
-        ],
-        &platform_rows(platforms),
-    ));
-    body.push_str(&next_page(
-        &format!(
-            "{}{}",
-            manifest_href(slug, repository, &manifest.digest.to_string()),
-            context
-                .and_then(ReleaseContext::selected)
-                .map(|release| format!("&release={}", urlencode(release)))
-                .unwrap_or_default()
-        ),
-        next_cursor,
-    ));
-    page_with_session(
+
+    let body = html! {
+        @match context {
+            Some(context) => (context.nav(slug, "containers")),
+            None => (registry_nav_at_release(slug, "containers", None)),
+        }
+        h1 { (repository) }
+        @if let Some(context) = context {
+            (context.selector(
+                slug,
+                &format!("/{slug}/-/containers/repository"),
+                &[("repository", repository.as_str())],
+            ))
+        }
+        h2 { "Pull" }
+        (pull_commands(reference.as_deref()))
+        (platform_table(platforms))
+        (next_page(&this_page, next_cursor))
+        details { summary { "Details" } (manifest_summary(manifest)) }
+    };
+    document(
         "container manifest",
         &registry_crumbs(
             slug,
             &[
-                (format!("/{slug}/-/containers"), "containers".to_string()),
+                (format!("/{slug}/-/containers"), "Containers".into()),
                 (repository_href(slug, repository), repository.to_string()),
-                (String::new(), manifest.digest.to_string()),
+                crumb(&digest.chars().take(19).collect::<String>()),
             ],
         ),
-        &body,
+        body,
         &state_line(status, started),
         session,
     )
@@ -638,6 +618,7 @@ pub fn manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aos_hub_db::db::{ChannelSummary, ReleaseRow};
     use aos_oci_types::{MediaType, Sha256Digest, Tag};
 
     fn test_registry() -> RegistryRecord {
@@ -664,7 +645,7 @@ mod tests {
         let registry = test_registry();
         let releases = ["1.0.0", "2.0.0", "3.0.0"]
             .into_iter()
-            .map(|version| aos_hub_db::db::ReleaseRow {
+            .map(|version| ReleaseRow {
                 semver: version.into(),
                 tag_oid: format!("tag-{version}"),
                 commit_oid: format!("commit-{version}"),
@@ -675,7 +656,7 @@ mod tests {
             .collect();
         let context = ReleaseContext::select_among(
             releases,
-            vec![aos_hub_db::db::ChannelSummary {
+            vec![ChannelSummary {
                 name: "stable".into(),
                 frontier: Some("2.0.0".into()),
                 partitions: vec![Some("1.0.0".into())],
@@ -686,7 +667,7 @@ mod tests {
         )
         .unwrap();
         let mut containers = (0..30)
-            .map(|index| aos_hub_db::db::ReleaseContainerRow {
+            .map(|index| ReleaseContainerRow {
                 release: "1.0.0".into(),
                 repository: RepositoryName::parse(&format!("web{index:02}")).unwrap(),
                 package: format!("web{index:02}"),
@@ -792,8 +773,8 @@ mod tests {
         assert!(!html.contains("pull oci.example/systems/minimal</code>"));
         assert!(!html.contains(":latest"));
         assert!(
-            html.find("<h2>Tags</h2>").unwrap()
-                < html.find("<h2>Pull a published image</h2>").unwrap()
+            html.find("<h2>Pull a published image</h2>").unwrap()
+                < html.find("<h2>Tags</h2>").unwrap()
         );
         let empty = render(&[], Some("oci.example"));
         assert!(empty.contains("No tags are published"));

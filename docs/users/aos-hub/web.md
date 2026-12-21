@@ -24,7 +24,13 @@ named `cdn` in the `acme` organization:
 | Channel detail | `/acme/cdn/-/channels/<name>` |
 | Releases | `/acme/cdn/-/releases` |
 | System images | `/acme/cdn/-/images` |
+| Release comparison | `/acme/cdn/-/releases?from=<release>&to=<release>` |
 | Registry health | `/acme/cdn/-/health` |
+
+**Search** in the page header, or `/-/search?q=<text>`, finds registries,
+packages, caches, and organizations across the Hub by name. Results include only
+what you may open, so sign in to search private resources. Type at least two
+characters.
 
 Packages, Docs, Images, and Containers show one exact release at a time. The
 release selector offers each channel's current target, the newest releases,
@@ -88,6 +94,10 @@ the train's support statement at release, a table of every claim with its
 required and achieved assurance, and provenance digests. The Hub shows the
 section only after verifying the record's signed qualification envelope
 against its trusted keys; the served registry remains the authority.
+
+To see which packages were added, removed, or updated between two releases, use
+**Compare releases** on the Releases page. A release page also links to its
+changes since the previous release.
 
 A channel page shows the target release, the minimum allowed release, and the
 share of the 256 rollout partitions assigned, then the rollout bar and a

@@ -13,7 +13,7 @@ use crate::web::host_delivery::HostRoutes;
 
 use super::browse_routes::{
     apply_browse_cache_policy, apply_browse_resource_cache_policy, browse_dispatch,
-    browse_page_response, browse_response,
+    browse_page_response, browse_response, failing_page_response, search_response,
 };
 use super::routing::{
     DOMAIN_PROBE_PATH, RegistryDocument, attestation_matches_route, attested_access_matches_route,
@@ -317,6 +317,49 @@ fn unavailable_browser_pages_keep_machine_error_statuses_separate() {
     assert_eq!(api.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
+#[tokio::test]
+async fn search_is_private_and_negotiates_a_page_or_json() {
+    let (service, _db) = crate::service::cache_upload_tests::delivery_test_service().await;
+    let mut palette = HeaderMap::new();
+    palette.insert(
+        header::ACCEPT,
+        HeaderValue::from_static("application/json"),
+    );
+
+    for (headers, content_type) in [
+        (HeaderMap::new(), "text/html; charset=utf-8"),
+        (palette, "application/json"),
+    ] {
+        let response = search_response(&service, &headers, Some("q=curl")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], content_type);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(
+            response.headers()[header::VARY],
+            "Accept, Authorization, Cookie"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_home_page_is_a_server_error() {
+    let (service, db) = crate::service::cache_upload_tests::delivery_test_service().await;
+    db.fixture_backend()
+        .execute("DROP TABLE registry_index", &[])
+        .await
+        .unwrap();
+
+    let query = crate::web::browse::BrowseQuery::default();
+    let rendered = crate::web::browse::home(&service, &HeaderMap::new(), &query, None).await;
+    let response = failing_page_response(rendered);
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/html; charset=utf-8"
+    );
+}
+
 #[test]
 fn documentation_responses_distinguish_mutable_selectors_from_content_addresses() {
     let children = browse_response(Rendered::PrivateJson("{}".into()));
@@ -557,6 +600,7 @@ fn only_control_plane_paths_bypass_delivery_resolution() {
         "/oauth2/token",
         "/aos.hub.v1.RouteService/ListRoutes",
         "/-/org/acme/caches",
+        "/-/search",
         "/acme/main/-/settings/routes",
         "/_assets/style.css",
         "/robots.txt",
