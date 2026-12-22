@@ -48,6 +48,12 @@ fn release_step_and_porcelain_commands_accept_valid_invocations() {
         "maintain release step qualification respond --request request.json --scenarios scenarios.json --identity linux-x86-v1 --report-root /run/aos-release/reports",
         "maintain release step compose-surface --to production/stable --plan release-plan.json --bundle bundle --manifest-key release=release.pub --base-surface registry-surface --root 12.root.json --targets 43.targets.json --delegated 19.stable.json --snapshot 44.snapshot.json --timestamp 87.timestamp.json --trusted-root-key root-1=root-1.pub --now 2026-09-03T12:00:00Z --output complete-surface",
         "maintain release step publish --to production/stable --bundle bundle --journal journal.jsonl --trusted-key release=release.pub --receipt-key production=production.pub --evidence qualification-a --evidence qualification-b --output published --surface composed --trusted-root-key root=root.pub",
+        "maintain release step publish --to production/stable --bundle bundle --journal journal.jsonl --trusted-key release=release.pub --receipt-key production=production.pub --output published --verify-all-objects",
+        "maintain release step publish --to production/stable --bundle bundle --journal journal.jsonl --trusted-key release=release.pub --receipt-key production=production.pub --output published --full-readback",
+        "maintain release advance --to staging/edge --verify-all-objects",
+        "maintain release advance --to staging/edge --full-readback",
+        "maintain release publish --to staging/edge --verify-all-objects",
+        "maintain release publish --to staging/edge --full-readback",
         "maintain release step channel advance --to staging/edge --ring 1 --bundle bundle --journal journal.jsonl --publication-receipt receipt.json --trusted-key release=release.pub --receipt-key staging=staging.pub --output ring-1",
     ];
     for cmd in accepted {

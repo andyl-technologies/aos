@@ -108,6 +108,10 @@ pub struct ReleasePublishArgs {
     /// New receipt-and-journal directory; existing paths are never replaced
     #[cfg_attr(feature = "clap", arg(long))]
     pub output: PathBuf,
+    /// Verify every published object byte-for-byte on public read-back instead of
+    /// sampling immutable payloads
+    #[cfg_attr(feature = "clap", arg(long, alias = "full-readback"))]
+    pub verify_all_objects: bool,
     /// Optional Hub direct-upload policy and retry-journal overrides.
     #[cfg_attr(feature = "clap", command(flatten))]
     pub direct_upload: ReleaseDirectUploadArgs,
