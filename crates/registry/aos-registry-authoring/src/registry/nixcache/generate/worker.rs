@@ -21,6 +21,7 @@ use super::super::{
     CacheEntry, CachePathInfo, MAX_NARINFO_BYTES, MAX_STORE_PROCESS_WORKERS, NAR_ZSTD_LEVEL,
     ReusableNar,
 };
+use super::seed::SeedCache;
 
 /// Concurrently gather [`CachePathInfo`] for every path, bounded by
 /// `workers` and the store-process limit. Each task validates the path, queries
@@ -142,47 +143,62 @@ pub(in crate::registry::nixcache) fn reusable_nar(
 /// Write one cache entry: produce (or reuse) the compressed NAR, then render
 /// and write its narinfo. `threads` is the zstd thread count for a fresh
 /// compression (ignored when the NAR is reused).
+///
+/// Returns `true` when the NAR payload was reused from `output_dir` or
+/// `seed_cache`, and `false` when freshly dumped/compressed from the store.
 pub(in crate::registry::nixcache) fn write_cache_entry(
     entry: &CacheEntry,
     output_dir: &Path,
     store_dir: &str,
     signer: Option<&NarInfoSigner>,
+    seed_cache: Option<&SeedCache>,
     threads: u32,
-) -> Result<()> {
+) -> Result<bool> {
     let info = &entry.info;
     let previous_nar_path = staged_nar_path(output_dir, info);
-    let (file_hash, file_size, nar_path) = if let Some(reusable) = &entry.reusable {
-        let nar_path = output_dir.join("nar").join(&reusable.name);
-        let (file_hash, file_size) =
-            reuse_file_digest(output_dir, info, &nar_path, reusable, entry.compression)?;
-        (file_hash, file_size, nar_path)
-    } else {
-        let pending_path = output_dir.join("nar").join(format!(
-            ".{}.{}.pending",
-            store_hash(&info.path),
-            entry.compression.extension()
-        ));
-        let (file_hash, file_size) = match entry.compression {
-            NarCompression::None => dump_nar_to_file(&info.path, &pending_path)?,
-            NarCompression::Zstd => {
-                compress_nar_to_file(&info.path, &pending_path, NAR_ZSTD_LEVEL, threads)?
-            }
-            NarCompression::Xz => bail!("static cache generation does not select xz"),
-        };
-        let url = nar_url(&info.path, &file_hash, entry.compression)?;
-        let nar_name = url
-            .strip_prefix("nar/")
-            .context("generated NAR URL does not use the nar/ prefix")?;
-        let nar_path = output_dir.join("nar").join(nar_name);
-        std::fs::rename(&pending_path, &nar_path).with_context(|| {
-            format!(
-                "renaming {} -> {}",
-                pending_path.display(),
-                nar_path.display()
+    let (file_hash, file_size, nar_path, reused, hardlinked_seed) =
+        if let Some(reusable) = &entry.reusable {
+            let nar_path = output_dir.join("nar").join(&reusable.name);
+            let (file_hash, file_size) =
+                reuse_file_digest(output_dir, info, &nar_path, reusable, entry.compression)?;
+            (file_hash, file_size, nar_path, true, false)
+        } else if let Some(staged) = seed_cache
+            .and_then(|seed| seed.try_stage_verified_nar(info, entry.compression, output_dir))
+        {
+            (
+                staged.file_hash,
+                staged.file_size,
+                staged.nar_path,
+                true,
+                staged.hardlinked,
             )
-        })?;
-        (file_hash, file_size, nar_path)
-    };
+        } else {
+            let pending_path = output_dir.join("nar").join(format!(
+                ".{}.{}.pending",
+                store_hash(&info.path),
+                entry.compression.extension()
+            ));
+            let (file_hash, file_size) = match entry.compression {
+                NarCompression::None => dump_nar_to_file(&info.path, &pending_path)?,
+                NarCompression::Zstd => {
+                    compress_nar_to_file(&info.path, &pending_path, NAR_ZSTD_LEVEL, threads)?
+                }
+                NarCompression::Xz => bail!("static cache generation does not select xz"),
+            };
+            let url = nar_url(&info.path, &file_hash, entry.compression)?;
+            let nar_name = url
+                .strip_prefix("nar/")
+                .context("generated NAR URL does not use the nar/ prefix")?;
+            let nar_path = output_dir.join("nar").join(nar_name);
+            std::fs::rename(&pending_path, &nar_path).with_context(|| {
+                format!(
+                    "renaming {} -> {}",
+                    pending_path.display(),
+                    nar_path.display()
+                )
+            })?;
+            (file_hash, file_size, nar_path, false, false)
+        };
 
     let body = render_static_narinfo(
         &StaticNarInfoInput {
@@ -209,7 +225,9 @@ pub(in crate::registry::nixcache) fn write_cache_entry(
             .durability(aos_fs::Durability::None),
     )
     .with_context(|| format!("writing {}", narinfo_path.display()))?;
-    touch_path(&nar_path)?;
+    if !hardlinked_seed {
+        touch_path(&nar_path)?;
+    }
     touch_path(&narinfo_path)?;
     if let Some(previous_nar_path) = previous_nar_path
         && previous_nar_path != nar_path
@@ -221,7 +239,7 @@ pub(in crate::registry::nixcache) fn write_cache_entry(
             )
         })?;
     }
-    Ok(())
+    Ok(reused)
 }
 
 /// Resolves the currently staged NAR for one narinfo without accepting escapes.

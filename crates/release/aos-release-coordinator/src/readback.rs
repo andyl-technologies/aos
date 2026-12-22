@@ -38,8 +38,13 @@ const MAX_DEPLOYMENT_ID_BYTES: usize = 1024;
 const RANGE_PROBE_BYTES: usize = 64 * 1024;
 /// Whole-request deadline for small objects and probes.
 const BASE_REQUEST_SECS: u64 = 120;
-/// Full reads of one object before an interrupted transfer fails read-back.
-const READ_BACK_ATTEMPTS: u32 = 3;
+/// Attempts per read-back request before a transient transport or HTTP failure
+/// aborts read-back.
+const READ_BACK_ATTEMPTS: u32 = 4;
+/// Initial backoff before retrying a transient read-back failure.
+const READ_BACK_RETRY_BASE: Duration = Duration::from_millis(250);
+/// Upper bound on backoff between read-back retry attempts.
+const READ_BACK_RETRY_MAX: Duration = Duration::from_secs(2);
 /// Slowest per-stream rate a full read-back may sustain before it fails.
 const MIN_READ_BACK_BYTES_PER_SEC: u64 = 256 * 1024;
 const PUBLIC_READ_BACK_CONCURRENCY: usize = 16;
@@ -234,10 +239,12 @@ async fn read_http_object(
         attempt += 1;
         match read_full(client, url, object.byte_size, &object.sha256).await {
             Ok(ends) => break ends,
-            // A streamed response without a content length can end early or
-            // stall; that is a transport failure, so read the object again.
-            // A complete body with the wrong digest is never retried.
-            Err(error) if attempt < READ_BACK_ATTEMPTS && is_interrupted_read(&error) => {}
+            // Retry interrupted transfers and transient origin/CDN errors
+            // (429 and 5xx). A complete body with the wrong size or digest
+            // is never retried.
+            Err(error) if attempt < READ_BACK_ATTEMPTS && is_retryable_read_full_error(&error) => {
+                tokio::time::sleep(read_back_backoff(attempt)).await;
+            }
             Err(error) => return Err(error),
         }
     };
@@ -320,8 +327,35 @@ impl std::fmt::Display for ShortRead {
 
 impl std::error::Error for ShortRead {}
 
-/// Reports whether a full read-back failed in transport rather than content.
-fn is_interrupted_read(error: &anyhow::Error) -> bool {
+/// A byte-range read-back whose HTTP status was not `206 Partial Content`.
+#[derive(Debug)]
+struct UnexpectedRangeStatus(reqwest::StatusCode);
+
+impl std::fmt::Display for UnexpectedRangeStatus {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "origin did not honor the exact byte-range read-back request (HTTP {})",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for UnexpectedRangeStatus {}
+
+fn read_back_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(16);
+    READ_BACK_RETRY_BASE
+        .saturating_mul(1_u32 << shift)
+        .min(READ_BACK_RETRY_MAX)
+}
+
+fn is_transient_http_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// Reports whether a read-back failed in transport rather than content.
+fn is_transient_transport_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause.downcast_ref::<ShortRead>().is_some()
             || cause.downcast_ref::<reqwest::Error>().is_some_and(|error| {
@@ -330,7 +364,55 @@ fn is_interrupted_read(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Reports whether a full read-back failure is transient and safe to retry.
+fn is_retryable_read_full_error(error: &anyhow::Error) -> bool {
+    is_transient_transport_error(error)
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                .is_some_and(is_transient_http_status)
+        })
+}
+
+/// Reports whether a byte-range read-back failure is transient and safe to retry.
+fn is_retryable_range_error(error: &anyhow::Error) -> bool {
+    is_transient_transport_error(error)
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<UnexpectedRangeStatus>()
+                .is_some_and(|unexpected| {
+                    unexpected.0 == reqwest::StatusCode::OK
+                        || is_transient_http_status(unexpected.0)
+                })
+        })
+}
+
 async fn verify_range(
+    client: &reqwest::Client,
+    url: &Url,
+    start: u64,
+    expected: &[u8],
+    complete_size: u64,
+) -> Result<()> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match verify_range_once(client, url, start, expected, complete_size).await {
+            Ok(()) => return Ok(()),
+            // Retry transport blips, transient 429/5xx statuses, and momentary
+            // 200 OK responses while a CDN edge populates its cache from the
+            // full GET. Content, size, and Content-Range mismatches fail closed
+            // immediately.
+            Err(error) if attempt < READ_BACK_ATTEMPTS && is_retryable_range_error(&error) => {
+                tokio::time::sleep(read_back_backoff(attempt)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn verify_range_once(
     client: &reqwest::Client,
     url: &Url,
     start: u64,
@@ -347,7 +429,7 @@ async fn verify_range(
         .send()
         .await?;
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
-        bail!("origin did not honor the exact byte-range read-back request");
+        return Err(anyhow::Error::new(UnexpectedRangeStatus(response.status())));
     }
     let expected_header = format!("bytes {start}-{end}/{complete_size}");
     if response
@@ -530,6 +612,176 @@ mod tests {
         );
         assert!(object_url(&base, "../escape").is_err());
         assert!(object_url(&base, "/absolute").is_err());
+        Ok(())
+    }
+
+    fn http_response(status: &str, extra_headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in extra_headers {
+            response.push_str(&format!("{name}: {value}\r\n"));
+        }
+        response.push_str("\r\n");
+        let mut bytes = response.into_bytes();
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    async fn spawn_scripted_server(
+        responses: Vec<Vec<u8>>,
+    ) -> Result<(
+        Url,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    )> {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let base = base_url(&format!("http://{address}/registry"))?;
+        let count = Arc::new(AtomicUsize::new(0));
+        let server_count = Arc::clone(&count);
+        let mut queue = VecDeque::from(responses);
+
+        let handle = tokio::spawn(async move {
+            while let Some(reply) = queue.pop_front() {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut request = Vec::new();
+                let mut chunk = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                server_count.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(&reply).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        Ok((base, count, handle))
+    }
+
+    #[tokio::test]
+    async fn read_full_retries_transient_503_and_429() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let body = b"hello transient read-back";
+        let (base, count, server) = spawn_scripted_server(vec![
+            http_response("503 Service Unavailable", &[], b"edge unavailable"),
+            http_response("429 Too Many Requests", &[], b"slow down"),
+            http_response("200 OK", &[], body),
+        ])
+        .await?;
+        let client = public_client()?;
+
+        let result =
+            read_back_objects(&client, &base, &[object("objects/aa/one", body)], false).await;
+        server.abort();
+        result?;
+        assert_eq!(count.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_range_retries_transient_503_and_200_before_206() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let body = b"hello range world";
+        let content_range = format!("bytes 0-{}/{}", body.len() - 1, body.len());
+        let (base, count, server) = spawn_scripted_server(vec![
+            http_response("200 OK", &[], body),
+            http_response("503 Service Unavailable", &[], b"edge error"),
+            http_response("200 OK", &[], body),
+            http_response(
+                "206 Partial Content",
+                &[("Content-Range", &content_range)],
+                body,
+            ),
+            http_response("200 OK", &[], body),
+            http_response(
+                "206 Partial Content",
+                &[("Content-Range", &content_range)],
+                body,
+            ),
+        ])
+        .await?;
+        let client = public_client()?;
+
+        let result =
+            read_back_objects(&client, &base, &[object("objects/aa/range", body)], true).await;
+        server.abort();
+        result?;
+        assert_eq!(count.load(Ordering::SeqCst), 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_full_digest_mismatch_fails_closed_without_retry() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let (base, count, server) = spawn_scripted_server(vec![
+            http_response("200 OK", &[], b"wrong"),
+            http_response("200 OK", &[], b"right"),
+        ])
+        .await?;
+        let client = public_client()?;
+
+        let error = read_back_objects(&client, &base, &[object("objects/aa/bad", b"right")], false)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(format!("{error:#}").contains("digest or size differs"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn verify_range_persistent_non_206_fails_closed_with_status() -> Result<()> {
+        use std::sync::atomic::Ordering;
+
+        let body = b"range-body";
+        let (base, count, server) = spawn_scripted_server(vec![
+            http_response("200 OK", &[], body),
+            http_response("200 OK", &[], body),
+            http_response("200 OK", &[], body),
+            http_response("200 OK", &[], body),
+            http_response("200 OK", &[], body),
+        ])
+        .await?;
+        let client = public_client()?;
+
+        let error = read_back_objects(&client, &base, &[object("objects/aa/no206", body)], true)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            1 + usize::try_from(READ_BACK_ATTEMPTS)?
+        );
+        assert!(format!("{error:#}").contains("HTTP 200"));
+
+        let (base, count, server) = spawn_scripted_server(vec![
+            http_response("200 OK", &[], body),
+            http_response("403 Forbidden", &[], b"denied"),
+            http_response("200 OK", &[], body),
+        ])
+        .await?;
+        let error = read_back_objects(&client, &base, &[object("objects/aa/forbid", body)], true)
+            .await
+            .unwrap_err();
+        server.abort();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(format!("{error:#}").contains("HTTP 403"));
         Ok(())
     }
 }

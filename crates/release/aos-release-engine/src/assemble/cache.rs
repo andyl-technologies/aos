@@ -629,6 +629,39 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn hardlinked_read_only_predecessor_nar_passes_cache_assembly() -> Result<()> {
+        let (seed_cache, key) = signed_cache(false)?;
+        let reused_cache = tempfile::tempdir()?;
+        fs::create_dir_all(reused_cache.path().join("nar"))?;
+        fs::copy(
+            seed_cache.path().join("nix-cache-info"),
+            reused_cache.path().join("nix-cache-info"),
+        )?;
+        let narinfo_name = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.narinfo";
+        let narinfo_text = fs::read_to_string(seed_cache.path().join(narinfo_name))?;
+        let parsed = info::parse(&narinfo_text)?;
+        let seed_nar = seed_cache.path().join(&parsed.url);
+        let reused_nar = reused_cache.path().join(&parsed.url);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&seed_nar, fs::Permissions::from_mode(0o444))?;
+        }
+        fs::hard_link(&seed_nar, &reused_nar)?;
+        fs::write(reused_cache.path().join(narinfo_name), &narinfo_text)?;
+
+        let output = tempfile::tempdir()?;
+        let mut payload = PayloadBuilder::new(output.path().join("reused"))?;
+        assemble(reused_cache.path(), &empty_report(), &key, &mut payload)?;
+        assert_eq!(payload.artifacts.len(), 3);
+        for artifact in &payload.artifacts {
+            artifact.validate()?;
+        }
+        Ok(())
+    }
+
     fn signed_cache(
         use_incorrect_file_hash: bool,
     ) -> Result<(tempfile::TempDir, TrustedEd25519Key)> {

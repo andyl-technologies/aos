@@ -110,6 +110,7 @@ async fn cache_generate(
             jobs: *jobs,
             membership: membership.as_ref(),
             no_skip: *no_skip,
+            seed_cache: None,
         },
         printer,
     )

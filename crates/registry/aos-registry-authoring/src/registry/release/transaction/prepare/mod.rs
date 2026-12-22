@@ -1,6 +1,7 @@
 //! Intent and transaction validation and isolated release-clone preparation.
 
 mod isolated;
+mod reuse;
 mod validate;
 
 use std::path::Path;
