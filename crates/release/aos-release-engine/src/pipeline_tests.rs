@@ -544,6 +544,7 @@ async fn native_companions_and_source_identity_flow_end_to_end() -> Result<()> {
         registry: REGISTRY_NAME.to_owned(),
         registry_base_commit: base_commit,
         registry_base_generation: 0,
+        first_release: false,
         source: SourceIdentity {
             commit: "a".repeat(40),
             tree_digest: Sha256Digest::of_bytes(b"tree"),

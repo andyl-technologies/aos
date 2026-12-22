@@ -212,10 +212,10 @@ fn built_releases_finalize_images_then_sign_and_assemble_in_order() -> anyhow::R
     );
 
     release.cache = true;
-    assert!(waits(
-        &next(&release, &staging(), &options())?,
-        "inputs/advisory-disposition.json"
-    ));
+    assert_eq!(
+        next(&release, &staging(), &options())?,
+        run(Step::GenerateAdvisoryDisposition)
+    );
 
     release.advisory_input = true;
     assert_eq!(next(&release, &staging(), &options())?, run(Step::Assemble));

@@ -293,6 +293,59 @@ impl Driver<'_> {
         .await
     }
 
+    /// Evaluates repository advisory policy against the exact frozen plan and
+    /// built SBOM, writing `inputs/advisory-disposition.json` automatically
+    /// when no blocking unresolved advisories remain for the registry tier.
+    ///
+    /// Production registries fail closed on any unresolved advisory; testing
+    /// registries record unresolved advisories according to tier policy.
+    pub(super) async fn generate_advisory_disposition(&self) -> Result<()> {
+        let work = &self.session.work;
+        let output = work.advisory_disposition();
+        if output.is_file() {
+            return Ok(());
+        }
+        if let Some(parent) = output.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let repo = self.nix()?.root();
+        let tier =
+            aos_release_format::registry::registry_policy(&self.session.plan.registry)?.tier();
+        let today = aos_advisory::advisory::CalendarDate::today_utc()?;
+        let reviewed_at = now();
+        let report = aos_advisory::advisory::disposition::generate_disposition(
+            &aos_advisory::advisory::disposition::DispositionRequest {
+                repo,
+                plan_path: &work.plan(),
+                sbom_path: &work.sbom(),
+                output_path: &output,
+                today,
+                reviewed_at: &reviewed_at,
+                authority_id: "aos-release-advisory-gate",
+                osv_report_path: None,
+                live_config: None,
+                allow_unresolved: tier.accepts_unresolved_advisories(),
+            },
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "generating advisory disposition at {} (resolve blocking advisories or supply \
+                 a reviewed disposition at {} and rerun advance)",
+                work.relative(&output),
+                work.relative(&output),
+            )
+        })?;
+        self.printer.success(&format!(
+            "Generated advisory disposition for {} ({} source(s), {} unresolved) at {}",
+            self.session.plan.release_id,
+            report.sources.len(),
+            report.unresolved_advisories.len(),
+            work.relative(&output),
+        ));
+        Ok(())
+    }
+
     pub(super) fn assemble(&self) -> Result<()> {
         let config = &self.session.config;
         let work = &self.session.work;

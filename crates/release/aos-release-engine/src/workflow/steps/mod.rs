@@ -55,6 +55,7 @@ impl Driver<'_> {
             Step::AcceptTransaction => self.accept_transaction(),
             Step::FinalizeRegistry => self.finalize_registry().await,
             Step::FinalizeCache => self.finalize_cache().await,
+            Step::GenerateAdvisoryDisposition => self.generate_advisory_disposition().await,
             Step::Assemble => self.assemble(),
             Step::PrepareFinalizeSigning => self.prepare_finalize_signing().await,
             Step::Finalize => self.finalize().await,
