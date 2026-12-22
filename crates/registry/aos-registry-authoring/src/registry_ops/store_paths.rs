@@ -7,7 +7,7 @@ use aos_nix::{configure_aos_nix_store, run_nix_bounded};
 use aos_registry_format::consumer::{package_name_bucket, validate_platform_name};
 use aos_registry_format::platform::native_platform;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -285,6 +285,47 @@ pub(in crate::registry_ops) fn validate_store_path_release_policy(
 ) -> Result<()> {
     let closure_paths = store.closure(&info.path)?;
     validate_store_path_release_policy_in_closure(info, &closure_paths)
+}
+
+/// Validates release policy for one package publication root over the union of
+/// its own closure and every co-retained native root (runtime dependencies,
+/// outputs, module sources, and companions).
+///
+/// Standalone publication roots still call [`validate_store_path_release_policy`].
+/// Evaluating the deduplicated union closure against `publication_root` lets a
+/// validated `aggregate-release-root` package retain its internal runtime
+/// dependencies while still failing closed if `publication_root` lacks an
+/// aggregate policy or if any co-retained root introduces a restricted
+/// component not paired by `publication_root`.
+///
+/// # Errors
+/// Returns an error if any closure query fails or if the combined closure
+/// contains a restricted internal component not validly paired by
+/// `publication_root`.
+pub(in crate::registry_ops) fn validate_package_release_policy_for_roots(
+    store: &StoreQueries,
+    publication_root: &StorePathInfo,
+    roots: &[String],
+) -> Result<()> {
+    let mut closures = Vec::with_capacity(roots.len() + 1);
+    closures.push(store.closure(&publication_root.path)?);
+    for root in roots {
+        closures.push(store.closure(root)?);
+    }
+    validate_package_release_policy_in_closures(publication_root, &closures)
+}
+
+fn validate_package_release_policy_in_closures(
+    publication_root: &StorePathInfo,
+    closures: &[Vec<String>],
+) -> Result<()> {
+    let union_closure = closures
+        .iter()
+        .flat_map(|closure| closure.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    validate_store_path_release_policy_in_closure(publication_root, &union_closure)
 }
 
 fn validate_store_path_release_policy_in_closure(

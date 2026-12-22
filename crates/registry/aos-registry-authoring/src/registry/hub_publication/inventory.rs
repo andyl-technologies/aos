@@ -13,22 +13,23 @@ pub struct PinnedPublication {
     pub root: std::os::fd::OwnedFd,
 }
 
-// A complete package origin includes immutable Git/index objects and paired
-// narinfo/NAR cache objects. The supported catalog exceeds twenty thousand
-// files, so keep admission bounded at a capacity that leaves useful headroom
-// for catalog and history growth between releases.
+// A complete multi-platform package origin includes immutable Git/index
+// objects, native companions, and paired narinfo/NAR cache objects. Full
+// four-platform releases exceed sixty thousand files, so keep admission
+// bounded at a capacity that leaves useful headroom for catalog and history
+// growth between releases.
 /// Bounds the number of objects admitted into one publication.
-pub const MAX_PUBLICATION_OBJECTS: usize = 50_000;
+pub const MAX_PUBLICATION_OBJECTS: usize = 250_000;
 
-// Entries include directories. A valid 50,000-object surface needs additional
+// Entries include directories. A valid 250,000-object surface needs additional
 // room for its directory structure without relaxing the object limit.
-const MAX_PUBLICATION_ENTRIES: usize = 75_000;
+const MAX_PUBLICATION_ENTRIES: usize = 300_000;
 
 const MAX_PUBLICATION_PATH_BYTES: usize = 512;
 
 const MAX_PUBLICATION_DIRECTORY_DEPTH: usize = 32;
 
-const MAX_PUBLICATION_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PUBLICATION_MANIFEST_BYTES: usize = 128 * 1024 * 1024;
 
 /// Inventories a publication root and validates the complete object set.
 ///
@@ -794,5 +795,12 @@ mod tests {
         std::fs::remove_file(root.join("operator-notes")).unwrap();
         symlink(root.join("HEAD"), root.join("index.html")).unwrap();
         assert!(publication_from_root(root, "andyl/main").is_err());
+    }
+
+    #[test]
+    fn publication_scale_bounds_accommodate_multi_platform_releases() {
+        assert_eq!(MAX_PUBLICATION_OBJECTS, 250_000);
+        assert_eq!(MAX_PUBLICATION_ENTRIES, 300_000);
+        assert_eq!(MAX_PUBLICATION_MANIFEST_BYTES, 128 * 1024 * 1024);
     }
 }

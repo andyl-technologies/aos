@@ -16,9 +16,17 @@ use worker::{
     Env, Fetch, Headers, Request, RequestInit, RequestRedirect, Response, ResponseBody, Result,
 };
 
+use crate::hybrid_control_stream::{
+    MAX_CONTROL_RESPONSE_BYTES, MAX_RPC_CONTROL_RESPONSE_BYTES, bounded_byte_stream,
+    declared_content_length_within_limit, is_streamed_control_response,
+};
+
 use super::MAX_CONTROL_BODY_BYTES;
 
-const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+fn rpc_control_response_limit_error() -> worker::Error {
+    worker::console_error!("hybrid_origin_response_rejected reason=rpc_control_stream_limit");
+    worker::Error::RustError("hybrid control response is too large".into())
+}
 
 /// Proxies one bounded control request to the signed Native origin.
 ///
@@ -199,7 +207,7 @@ pub(crate) async fn proxy_origin(
     })?;
     let signal = worker::AbortSignal::from(controller.signal());
     let fetch_req = Fetch::Request(upstream);
-    let response = {
+    let mut response = {
         let fetch = std::pin::pin!(fetch_req.send_with_signal(&signal));
         let timer = std::pin::pin!(worker::Delay::from(timeout));
         match futures_util::future::select(fetch, timer).await {
@@ -286,6 +294,80 @@ pub(crate) async fn proxy_origin(
     // HEAD describes the selected representation without transferring its
     // body. Its Content-Length can exceed the control body limit legitimately.
     let head = request.method() == worker::Method::Head;
+    let route_class = match (assertion.method.as_str(), assertion.path_and_query.as_str()) {
+        ("GET", "/-/instance") => "instance_page",
+        ("POST", "/aos.hub.v1.PublishService/UpsertStagedRelease") => "staged_release_metadata",
+        ("POST", "/aos.hub.v1.PublishService/AppendRegistryPublicationManifest") => {
+            "publication_manifest_metadata"
+        }
+        _ => "other",
+    };
+    let native_elapsed_log = native_elapsed_ms
+        .map(|duration| duration.to_string())
+        .unwrap_or_else(|| "missing".to_owned());
+
+    if !head && is_streamed_control_response(assertion.method.as_str(), public_url.path()) {
+        let declared_length = headers.get("content-length")?;
+        if !declared_content_length_within_limit(
+            declared_length.as_deref(),
+            MAX_RPC_CONTROL_RESPONSE_BYTES,
+        ) {
+            worker::console_error!(
+                "hybrid_origin_response_rejected reason=rpc_control_response_limit"
+            );
+            return Response::error("hybrid control response is too large", 502);
+        }
+        let response_bytes_log = match response.body() {
+            ResponseBody::Empty => "0".to_owned(),
+            ResponseBody::Body(bytes) => {
+                if bytes.len() > MAX_RPC_CONTROL_RESPONSE_BYTES {
+                    worker::console_error!(
+                        "hybrid_origin_response_rejected reason=rpc_control_response_limit"
+                    );
+                    return Response::error("hybrid control response is too large", 502);
+                }
+                bytes.len().to_string()
+            }
+            ResponseBody::Stream(_) => declared_length.unwrap_or_else(|| "streamed".to_owned()),
+        };
+        let worker_elapsed_ms = (js_sys::Date::now() - request_started_ms).max(0.0) as u64;
+        worker::console_log!(
+            "hybrid_origin_request id={} method={} status={} route_class={} request_bytes={} response_bytes={} elapsed_ms={} worker_elapsed_ms={} native_elapsed_ms={}",
+            assertion.request_id,
+            assertion.method,
+            status,
+            route_class,
+            request_body_bytes,
+            response_bytes_log,
+            origin_elapsed_ms,
+            worker_elapsed_ms,
+            native_elapsed_log,
+        );
+        headers.delete("content-length")?;
+        let buffered = match response.body() {
+            ResponseBody::Empty => Some(Vec::new()),
+            ResponseBody::Body(bytes) => Some(bytes.clone()),
+            ResponseBody::Stream(_) => None,
+        };
+        if let Some(body) = buffered {
+            return Ok(Response::from_body(if body.is_empty() {
+                ResponseBody::Empty
+            } else {
+                ResponseBody::Body(body)
+            })?
+            .with_status(status)
+            .with_headers(headers));
+        }
+        let stream = bounded_byte_stream(
+            response.stream()?,
+            MAX_RPC_CONTROL_RESPONSE_BYTES,
+            rpc_control_response_limit_error,
+        );
+        return Ok(Response::from_stream(stream)?
+            .with_status(status)
+            .with_headers(headers));
+    }
+
     let body = if head {
         Vec::new()
     } else {
@@ -295,18 +377,7 @@ pub(crate) async fn proxy_origin(
         };
         body
     };
-    let route_class = match (assertion.method.as_str(), assertion.path_and_query.as_str()) {
-        ("GET", "/-/instance") => "instance_page",
-        ("POST", "/aos.hub.v1.PublishService/UpsertStagedRelease") => "staged_release_metadata",
-        ("POST", "/aos.hub.v1.PublishService/AppendRegistryPublicationManifest") => {
-            "publication_manifest_metadata"
-        }
-        _ => "other",
-    };
     let worker_elapsed_ms = (js_sys::Date::now() - request_started_ms).max(0.0) as u64;
-    let native_elapsed_log = native_elapsed_ms
-        .map(|duration| duration.to_string())
-        .unwrap_or_else(|| "missing".to_owned());
     worker::console_log!(
         "hybrid_origin_request id={} method={} status={} route_class={} request_bytes={} response_bytes={} elapsed_ms={} worker_elapsed_ms={} native_elapsed_ms={}",
         assertion.request_id,

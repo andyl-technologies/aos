@@ -585,6 +585,41 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn staged_source_artifacts_pass_artifact_record_validation() -> Result<()> {
+        let (valid_cache, key) = signed_cache(false)?;
+        let output = tempfile::tempdir()?;
+        let mut payload = PayloadBuilder::new(output.path().join("with-source"))?;
+        let nar_bytes = b"signed cache identity fixture";
+        let mut report = empty_report();
+        report
+            .sources
+            .push(aos_release_format::build::BuildSourceEvidence {
+                store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture".to_owned(),
+                nar_hash: Sha256Digest::of_bytes(nar_bytes).to_string(),
+                nar_size: u64::try_from(nar_bytes.len())?,
+            });
+
+        assemble(valid_cache.path(), &report, &key, &mut payload)?;
+
+        let source = payload
+            .artifacts
+            .iter()
+            .find(|artifact| artifact.kind == ArtifactKind::Source)
+            .context("assembled payload lacks staged source artifact")?;
+        assert_eq!(
+            source.store_path.as_deref(),
+            Some("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-fixture")
+        );
+        assert!(source.derivation.is_none());
+        assert!(source.output.is_none());
+        assert!(source.nar_hash.is_some());
+        for artifact in &payload.artifacts {
+            artifact.validate()?;
+        }
+        Ok(())
+    }
+
     fn signed_cache(
         use_incorrect_file_hash: bool,
     ) -> Result<(tempfile::TempDir, TrustedEd25519Key)> {

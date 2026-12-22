@@ -189,6 +189,9 @@
 in
   assert (!stdenv.isCross && stdenv.hostPlatform.system == "x86_64-linux") || isSupportedCross;
     mkBazelPackage {
+      # Keep the underlying derivation name stable while publishing native
+      # companions under the public `workerd-source` package coordinate.
+      catalogName = "workerd-source";
       pname = "workerd-modern-source";
       platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
       smokeTest = lib.qualification.pythonScriptProbe {

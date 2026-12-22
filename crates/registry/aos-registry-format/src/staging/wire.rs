@@ -1,9 +1,10 @@
 //! Bounded wire encoding for exact registry candidate revisions.
 //!
-//! Candidate inventories can contain 50,000 immutable objects. RPC messages
-//! carry their canonical JSON in `revision_gzip`; protobuf JSON represents the
-//! compressed bytes as base64. Small callers may supply `revision_json` instead.
-//! Exactly one field is populated in a detail response or an upsert request.
+//! Candidate inventories can contain up to 250,000 immutable objects. RPC
+//! messages carry their canonical JSON in `revision_gzip`; protobuf JSON
+//! represents the compressed bytes as base64. Small callers may supply
+//! `revision_json` instead. Exactly one field is populated in a detail
+//! response or an upsert request.
 //!
 //! ```text
 //! revision_json: empty
@@ -23,7 +24,7 @@ pub const MAX_DECODED_REVISION_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_COMPRESSED_REVISION_BYTES: usize = 6 * 1024 * 1024 - 4 * 1024;
 
 /// Bounds the candidate's immutable object inventory.
-pub const MAX_REVISION_OBJECTS: usize = 50_000;
+pub const MAX_REVISION_OBJECTS: usize = 250_000;
 
 /// Encodes one validated candidate as bounded gzip-compressed JSON.
 ///
