@@ -53,7 +53,7 @@ use aos_release_format::state::ReleaseState;
 
 use super::workdir::Phase;
 
-pub(super) use self::release::next_release_step;
+pub(super) use self::release::{next_release_step, overlap_registry_steps};
 
 /// Remaining validity below which an unpublished refreshed timestamp is re-signed.
 ///
