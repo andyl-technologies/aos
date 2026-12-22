@@ -190,7 +190,10 @@ fn resolve_repo_relative_path_rejects_broken_and_parent_escaping_symlinks() -> R
     fs::create_dir_all(&outside)?;
 
     // Broken symlink directly pointing outside the repo.
-    std::os::unix::fs::symlink(outside.join("missing.patch"), repo.join("pkgs/broken.patch"))?;
+    std::os::unix::fs::symlink(
+        outside.join("missing.patch"),
+        repo.join("pkgs/broken.patch"),
+    )?;
     assert!(resolve_repo_relative_path(&repo, "pkgs/broken.patch", "patch").is_err());
 
     // Symlinked directory pointing outside the repo with a nonexistent child file.

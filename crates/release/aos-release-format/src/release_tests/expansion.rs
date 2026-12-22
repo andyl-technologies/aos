@@ -139,9 +139,9 @@ pub(super) fn expand(
             } else {
                 None
             };
-            // A qualification snapshot is the first installed source. Its
-            // selected recovery cases record no predecessor transition.
-            let predecessor = if plan.is_qualification_snapshot() {
+            // A qualification snapshot or first release has no prior published
+            // source. Its selected recovery cases record no predecessor transition.
+            let predecessor = if plan.allows_missing_predecessor() {
                 None
             } else if requires_predecessor(&requirement.id)
                 || claim.as_ref().is_some_and(|claim| {

@@ -297,6 +297,7 @@ pub(super) fn test_plan_and_sbom(
         registry: registry.to_string(),
         registry_base_commit: oid.clone(),
         registry_base_generation: 1,
+        first_release: false,
         source: SourceIdentity {
             commit: oid.clone(),
             tree_digest: d("tree"),

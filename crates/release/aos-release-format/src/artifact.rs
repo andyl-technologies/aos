@@ -190,10 +190,13 @@ pub struct ArtifactRecord {
     /// Closed artifact kind.
     pub kind: ArtifactKind,
     /// Target identity, absent only for truly target-independent metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<Platform>,
     /// System variant for image artifacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_variant: Option<String>,
     /// Opaque provider contract identity, present only for image artifacts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageArtifactIdentity>,
     /// Exact regular-file path below the bundle root.
     pub path: BundlePath,
@@ -206,14 +209,19 @@ pub struct ArtifactRecord {
     /// Delivery compression.
     pub compression: Compression,
     /// Nix derivation path when the artifact is a derivation output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub derivation: Option<String>,
     /// Nix output name when the artifact is a derivation output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     /// Nix store path when the artifact has a realized store identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_path: Option<String>,
     /// NAR identity when the artifact represents a store path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nar_hash: Option<Sha256Digest>,
     /// Typed relationships to other logical artifacts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub relationships: Vec<ArtifactRelationship>,
 }
 
@@ -453,5 +461,51 @@ mod tests {
                 .to_string()
                 .contains("incomplete Nix identity")
         );
+    }
+
+    #[test]
+    fn artifact_record_omits_empty_optional_fields_and_decodes_legacy_nulls() -> Result<()> {
+        let compact = sample_artifact(ArtifactKind::NarInfo);
+        let serialized = crate::canonical::to_vec(&compact)?;
+        let text = std::str::from_utf8(&serialized)?;
+        for omitted in [
+            "\"platform\"",
+            "\"system_variant\"",
+            "\"image\"",
+            "\"derivation\"",
+            "\"output\"",
+            "\"store_path\"",
+            "\"nar_hash\"",
+            "\"relationships\"",
+        ] {
+            assert!(
+                !text.contains(omitted),
+                "compact artifact record should omit {omitted}: {text}"
+            );
+        }
+        let round_trip: ArtifactRecord = serde_json::from_slice(&serialized)?;
+        assert_eq!(round_trip, compact);
+
+        // Older manifests that serialized explicit null fields and empty relationships still decode.
+        let legacy = serde_json::json!({
+            "id": compact.id,
+            "kind": "nar-info",
+            "platform": null,
+            "system_variant": null,
+            "image": null,
+            "path": compact.path.as_str(),
+            "size_bytes": compact.size_bytes,
+            "sha256": compact.sha256,
+            "media_type": compact.media_type,
+            "compression": "zstd",
+            "derivation": null,
+            "output": null,
+            "store_path": null,
+            "nar_hash": null,
+            "relationships": [],
+        });
+        let decoded: ArtifactRecord = serde_json::from_value(legacy)?;
+        assert_eq!(decoded, compact);
+        Ok(())
     }
 }
