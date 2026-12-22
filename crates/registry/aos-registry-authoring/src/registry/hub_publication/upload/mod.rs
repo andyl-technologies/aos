@@ -105,6 +105,17 @@ pub(super) async fn upload_registry_publication_with_commit(
     let result: Result<hub_types::RegistryPublication> = async {
         let declared = validate_publication_response(&publication, &pinned.request.objects)?;
         let objects = publication_objects_in_upload_order(&publication);
+        let verified_count = objects.iter().filter(|object| object.verified).count();
+        let remaining_count = objects.len().saturating_sub(verified_count);
+        let mode_label = if prepared.is_some() {
+            "direct-to-object-store"
+        } else {
+            "legacy worker-proxied (Hub advertised transfer_mode=legacy)"
+        };
+        printer.info(&format!(
+            "Hub publication {publication_id}: {mode_label}; {verified_count}/{} objects already verified, {remaining_count} to upload",
+            objects.len()
+        ));
         let pointer_start = objects.partition_point(|object| object.kind != "mutable_pointer");
         let (immutable_objects, pointer_objects) = objects.split_at(pointer_start);
 

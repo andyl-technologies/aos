@@ -142,7 +142,7 @@ pub async fn upload_registry_publication_with_options(
         commit: true,
         immutable_only: false,
         stage: None,
-        options,
+        options: direct_upload::with_default_authentication(access, options),
     })
     .await
 }
@@ -169,7 +169,7 @@ pub async fn prepare_registry_publication_with_options(
         commit: false,
         immutable_only: false,
         stage: None,
-        options,
+        options: direct_upload::with_default_authentication(access, options),
     })
     .await
 }
