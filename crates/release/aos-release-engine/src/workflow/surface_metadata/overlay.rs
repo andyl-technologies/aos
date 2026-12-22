@@ -40,18 +40,13 @@ impl Driver<'_> {
 
             // The composed surface is the complete registry surface `step
             // timestamp publish` needs: the projected bundle plus metadata.
+            // Compose directly from the single verified bundle capture so we
+            // never re-hash or copy the full bundle across tempdirs.
             let trusted_keys = keys::trusted(config)?;
             let bundle = verify::verified_bundle(&work.bundle(), &trusted_keys)?;
             let layout =
                 surface_layout::plan_surface_layout(&work.bundle(), &bundle.manifest.payload)?;
-            let projected = surface_layout::materialize(
-                &work.bundle(),
-                &bundle.captured.files,
-                &layout,
-                &bundle.captured.manifest_bytes,
-                None,
-            )?;
-            compose_surface::run(
+            compose_surface::compose_from_verified(
                 &ReleaseComposeSurfaceArgs {
                     to: name.to_owned(),
                     release_record: (destination.surface == SurfaceRole::Production)
@@ -59,7 +54,7 @@ impl Driver<'_> {
                     plan: work.plan(),
                     bundle: work.bundle(),
                     manifest_keys: trusted_keys,
-                    base_surface: projected.root().to_path_buf(),
+                    base_surface: work.bundle(),
                     root: metadata.root,
                     previous_root: None,
                     targets: metadata.targets,
@@ -72,6 +67,8 @@ impl Driver<'_> {
                     now: format_time(SystemTime::now()),
                     output: composed.clone(),
                 },
+                &bundle,
+                &layout,
                 self.printer,
             )?;
         }
