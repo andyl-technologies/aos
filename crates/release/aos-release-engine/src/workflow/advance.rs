@@ -195,12 +195,10 @@ fn failure_context(session: &Session, destination: &str, step: &Step, label: &st
         | Step::RefreshTimestamp
         | Step::ComposeSurface
         | Step::PublishTimestamp => {
-            let attempt = session.work.timestamp_attempt(destination);
             format!(
-                "{label} failed; if the surface's timestamp moved or the signed timestamp \
-                 expired, move {} aside (for example to timestamp.retired-<n>) and rerun \
-                 advance to sign its successor",
-                session.work.relative(&attempt)
+                "{label} failed; rerun advance to retry idempotently or automatically retire a \
+                 superseded timestamp (or run aos maintain release retire --target timestamp \
+                 --to {destination} to force a fresh attempt)"
             )
         }
         _ => format!("{label} failed"),
