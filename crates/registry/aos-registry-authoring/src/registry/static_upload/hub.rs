@@ -201,7 +201,8 @@ fn inventory(
     registry: &str,
 ) -> Result<BeginRegistryPublicationRequest> {
     anyhow::ensure!(
-        !files.is_empty() && files.len() <= 50_000,
+        !files.is_empty()
+            && files.len() <= crate::registry::hub_publication::inventory::MAX_PUBLICATION_OBJECTS,
         "static inventory exceeds publication limits"
     );
     let mut objects = Vec::with_capacity(files.len());

@@ -89,30 +89,54 @@
         inherit artifacts;
         probe = projected.value;
       };
+      # Qualification companions retain direct store references to the package
+      # payload they qualify. When that package is an aggregate release root
+      # pairing restricted components with corresponding source, copy its
+      # `nix-support/aos-release-policy` onto the companion root so strict
+      # publication checks verify direct co-retention on every published root.
+      releasePolicySource =
+        if
+          ((package.passthru or {}).standaloneRelease or false)
+          && (package.passthru or {}) ? correspondingSource
+        then package
+        else null;
     in {
       qualificationDocument = document;
-      qualificationArtifact = artifactBuilders.writeTextFile {
-        name = "${packageName}-qualification";
-        destination = "/qualification.json";
-        text = builtins.toJSON document;
-      };
+      qualificationArtifact = artifactBuilders.writeTextFile (
+        {
+          name = "${packageName}-qualification";
+          destination = "/qualification.json";
+          text = builtins.toJSON document;
+        }
+        // lib.optionalAttrs (releasePolicySource != null) {
+          inherit releasePolicySource;
+        }
+      );
     });
 
   deploymentLib = import ../../lib {system = stdenv.hostPlatform.system;};
   compatibility = deploymentLib.releaseCompatibility;
 
   nativeArtifactsFor = package: let
-    packageName = artifactLib.nameFor package;
-    deployment = assert compatibility.checkSeeds [package]; artifactLib.envelope package;
+    # Stdenv-linked cross packages do not pass through pkgs/default.nix's
+    # mkDerivation, so their raw Nix `system` is the build host. Default
+    # `targetSystem` to this package set's host platform before building
+    # deployment envelopes and module documentation.
+    packageWithTarget =
+      if package ? targetSystem
+      then package
+      else package // {targetSystem = stdenv.hostPlatform.system;};
+    packageName = artifactLib.nameFor packageWithTarget;
+    deployment = assert compatibility.checkSeeds [packageWithTarget]; artifactLib.envelope packageWithTarget;
     documentation =
       (deploymentLib.evalPackageModules {
         scope = ["package" packageName];
-        packages = [package];
+        packages = [packageWithTarget];
       })
       .documentation;
     documentationSources =
       builtins.map (record: record.configRoot)
-      (deploymentLib.packageModules.closure [package]);
+      (deploymentLib.packageModules.closure [packageWithTarget]);
     # Documentation can describe available payloads without selecting them.
     # Only its authenticated module source locations carry retention contexts.
     documentationText =
@@ -122,7 +146,7 @@
   in {
     inherit deployment documentation;
     deploymentArtifact = artifactBuilders.writeTextFile {
-      name = "${packageName}-${package.outputName or "out"}-deployment";
+      name = "${packageName}-${packageWithTarget.outputName or "out"}-deployment";
       destination = "/deployment.json";
       text = builtins.toJSON deployment;
     };
@@ -141,12 +165,18 @@
       if builtins.elem actualOutput (package.outputs or ["out"])
       then actualOutput
       else "out";
+    targetSystem = package.targetSystem or stdenv.hostPlatform.system;
+    # Secondary outputs may point to separately built single-output derivations
+    # (for example glibc's finalized `bin` utilities). Carry the owning
+    # package's logical `outputs` list and `targetSystem` onto every output
+    # view while preserving each view's physical `drvPath` and `outputName`.
     common =
       builtins.intersectAttrs {
         pname = null;
         catalogName = null;
         version = null;
         versionRequirement = null;
+        outputs = null;
         meta = null;
         module = null;
         moduleDeps = null;
@@ -158,7 +188,8 @@
         qualificationDocument = null;
         qualificationArtifact = null;
       }
-      package;
+      package
+      // {inherit targetSystem;};
     views = builtins.listToAttrs (builtins.map (output: {
       name = output;
       value =
@@ -169,7 +200,7 @@
         in
           selected;
     }) (package.outputs or [primaryOutput]));
-    result = package // views // {${actualOutput} = result;} // nativeArtifactsFor result;
+    result = package // {inherit targetSystem;} // views // {${actualOutput} = result;} // nativeArtifactsFor result;
   in
     if package ? deploymentArtifact
     then package
@@ -206,7 +237,8 @@
     release = packageVersions.normalize version;
     normalized = lib.qualification.normalizePackageProbe packageProbe;
     # Giving a selected derivation output its own public package coordinate
-    # creates one logical payload, rather than borrowing its parent's siblings.
+    # creates one logical payload, rather than borrowing its parent's siblings
+    # or service module declarations.
     selectedAlias =
       (package.outputName or "out")
       != "out"
@@ -214,8 +246,14 @@
     payload =
       if selectedAlias
       then
-        (builtins.removeAttrs package (package.outputs or []))
+        (builtins.removeAttrs package ((package.outputs or [])
+          ++ [
+            "module"
+            "moduleDeps"
+            "outputPackages"
+          ]))
         // {
+          pname = packageName;
           outputs = ["out"];
           out = package;
         }

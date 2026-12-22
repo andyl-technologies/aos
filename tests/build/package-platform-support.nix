@@ -324,6 +324,26 @@ in
   ];
   assert builtins.toString pkgs.dnsutils == builtins.toString pkgs.bind.dnsutils;
   assert builtins.toString pkgs.dnsutils != builtins.toString pkgs.bind.out;
+  assert pkgs.dnsutils.deployment.package.name == "dnsutils";
+  assert pkgs.dnsutils.deployment.package.outputs
+  == {out = builtins.unsafeDiscardStringContext (toString pkgs.dnsutils);};
+  assert pkgs.dnsutils.deployment.module == null;
+  assert pkgs.dnsutils.documentation.scope == ["package" "dnsutils"];
+  assert pkgs.dnsutils.qualificationDocument.package
+  == {
+    name = "dnsutils";
+    version = pkgs.bind.version;
+  };
+  assert pkgs.workerd-source.deployment.package.name == "workerd-source";
+  assert pkgs.workerd-source.documentation.scope == ["package" "workerd-source"];
+  assert pkgs.workerd-source.qualificationDocument.package.name == "workerd-source";
+  assert pkgs.glibc.bin.deployment.package.outputs == pkgs.glibc.deployment.package.outputs;
+  assert pkgs.glibc.bin.deployment.package.path
+  == builtins.unsafeDiscardStringContext (toString pkgs.glibc.bin);
+  assert pkgs.cc.deployment.system == pkgs.stdenv.hostPlatform.system;
+  assert pkgs.gcc.deployment.system == pkgs.stdenv.hostPlatform.system;
+  assert pkgs.getent.deployment.system == pkgs.stdenv.hostPlatform.system;
+  assert pkgs.gcc-libs.deployment.package.name == "gcc-libs";
   assert builtins.toString pkgs.getent == builtins.toString pkgs.glibc.getent;
   assert builtins.toString pkgs.getent != builtins.toString pkgs.glibc.out;
   assert builtins.all (

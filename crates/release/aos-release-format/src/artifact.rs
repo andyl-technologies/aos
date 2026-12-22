@@ -268,21 +268,24 @@ impl ArtifactRecord {
             );
         }
 
-        let nix_fields = [
-            self.derivation.is_some(),
-            self.output.is_some(),
-            self.store_path.is_some(),
-            self.nar_hash.is_some(),
-        ];
-        if nix_fields.iter().any(|present| *present) && !nix_fields.iter().all(|present| *present) {
-            bail!("artifact {} has an incomplete Nix identity", self.id);
-        }
-        if let (Some(derivation), Some(output), Some(store_path)) =
-            (&self.derivation, &self.output, &self.store_path)
-        {
-            require_store_path(derivation, true)?;
-            require_identifier(output, "artifact output name")?;
-            require_store_path(store_path, false)?;
+        match (
+            &self.derivation,
+            &self.output,
+            &self.store_path,
+            &self.nar_hash,
+        ) {
+            (None, None, None, None) => {}
+            // Retained corresponding sources are Nix store paths without a
+            // build derivation or derivation output name.
+            (None, None, Some(store_path), Some(_)) if self.kind == ArtifactKind::Source => {
+                require_store_path(store_path, false)?;
+            }
+            (Some(derivation), Some(output), Some(store_path), Some(_)) => {
+                require_store_path(derivation, true)?;
+                require_identifier(output, "artifact output name")?;
+                require_store_path(store_path, false)?;
+            }
+            _ => bail!("artifact {} has an incomplete Nix identity", self.id),
         }
         for relationship in &self.relationships {
             require_identifier(&relationship.target, "artifact relationship target")?;
@@ -352,5 +355,103 @@ mod tests {
             assert!(BundlePath::parse(invalid).is_err(), "accepted {invalid}");
         }
         assert!(BundlePath::parse("packages/a.nar.zst").is_ok());
+    }
+
+    fn sample_artifact(kind: ArtifactKind) -> ArtifactRecord {
+        ArtifactRecord {
+            id: "source/00000000000000000000000000000000".to_owned(),
+            kind,
+            platform: None,
+            system_variant: None,
+            image: None,
+            path: BundlePath::parse("sources/00000000000000000000000000000000.nar.zst")
+                .expect("valid bundle path"),
+            size_bytes: 128,
+            sha256: Sha256Digest::of_bytes(b"source-nar"),
+            media_type: "application/x-nix-nar".to_owned(),
+            compression: Compression::Zstd,
+            derivation: None,
+            output: None,
+            store_path: None,
+            nar_hash: None,
+            relationships: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn source_artifacts_accept_store_path_and_nar_hash_without_derivation() {
+        let store_path = "/nix/store/00000000000000000000000000000000-source";
+        let nar_hash = Sha256Digest::of_bytes(b"uncompressed-source");
+
+        let mut source = sample_artifact(ArtifactKind::Source);
+        assert!(source.validate().is_ok());
+
+        source.store_path = Some(store_path.to_owned());
+        source.nar_hash = Some(nar_hash);
+        assert!(source.validate().is_ok());
+
+        source.derivation = Some(format!("{store_path}.drv"));
+        source.output = Some("out".to_owned());
+        assert!(source.validate().is_ok());
+    }
+
+    #[test]
+    fn source_artifacts_reject_incomplete_or_derivation_store_path_nix_identities() {
+        let store_path = "/nix/store/00000000000000000000000000000000-source";
+        let nar_hash = Sha256Digest::of_bytes(b"uncompressed-source");
+
+        let mut store_path_only = sample_artifact(ArtifactKind::Source);
+        store_path_only.store_path = Some(store_path.to_owned());
+        assert!(
+            store_path_only
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete Nix identity")
+        );
+
+        let mut nar_hash_only = sample_artifact(ArtifactKind::Source);
+        nar_hash_only.nar_hash = Some(nar_hash);
+        assert!(
+            nar_hash_only
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete Nix identity")
+        );
+
+        let mut drv_store_path = sample_artifact(ArtifactKind::Source);
+        drv_store_path.store_path = Some(format!("{store_path}.drv"));
+        drv_store_path.nar_hash = Some(nar_hash);
+        assert!(drv_store_path.validate().is_err());
+
+        let mut derivation_without_output = sample_artifact(ArtifactKind::Source);
+        derivation_without_output.derivation = Some(format!("{store_path}.drv"));
+        derivation_without_output.store_path = Some(store_path.to_owned());
+        derivation_without_output.nar_hash = Some(nar_hash);
+        assert!(
+            derivation_without_output
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete Nix identity")
+        );
+    }
+
+    #[test]
+    fn non_source_artifacts_still_require_complete_nix_identity() {
+        let mut package = sample_artifact(ArtifactKind::PackageNar);
+        package.id = "package/example/x86_64-linux/out".to_owned();
+        package.platform = Some(Platform::X86_64Linux);
+        package.store_path = Some("/nix/store/00000000000000000000000000000000-example".to_owned());
+        package.nar_hash = Some(Sha256Digest::of_bytes(b"package-nar"));
+
+        assert!(
+            package
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete Nix identity")
+        );
     }
 }
