@@ -46,7 +46,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let everyone = html! {
         (ui::section_with(
             "Who can view and download",
-            "This applies before any of the roles below.",
             html! { @if cx.allows("registry.configure") { (ui::button_secondary("Change visibility", &visibility_href(cx))) } },
             ui::facts(&[("Visible to", html! { (visibility_sentence(&visibility)) })]),
         ))
@@ -63,7 +62,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         return Ok(Page {
             body: html! {
                 (everyone)
-                (ui::section("Your access", "Only administrators can see who else has access.", html! {
+                (ui::section("Your access", html! {
                     ul { @for verb in cx.permissions() { li { (permissions::label(verb)) } } }
                 }))
                 (related(cx, noun, &organization))
@@ -81,7 +80,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .collect();
     let body = html! {
         (everyone)
-        (ui::section("People and service accounts", "Roles given higher up also apply here.", html! {
+        (ui::section("People and service accounts", html! {
             (holder_table(cx, &layers, noun))
             @if !hidden.is_empty() {
                 p.dim { "Others may have access through " (hidden.join(" and ")) ". You don't have permission to see who." }
@@ -112,7 +111,6 @@ pub(in crate::web::console::manage::pages) async fn administrators(
     };
     Ok(ui::section_with(
         "Administrators",
-        "A role given here applies to every organization, registry, and cache. Owners can also change these settings.",
         ui::button_secondary("Add someone", &cx.action_href("access-grant")),
         html! {
             @if owners == 1 {
@@ -405,7 +403,6 @@ fn holder_table(cx: &Cx, layers: &[Layer], noun: &str) -> Html {
             &rows,
             ui::empty(
                 "Nobody has been given a role yet",
-                &format!("Give someone a role to let them help run this {noun}."),
                 Some(ui::button("Give access", &cx.action_href("access-grant"))),
             ),
         ),
@@ -444,7 +441,6 @@ fn visibility_sentence(visibility: &str) -> &str {
 fn related(cx: &Cx, noun: &str, organization: &str) -> Html {
     ui::section(
         "Other ways in",
-        "Tokens and signing keys are managed separately.",
         html! {
             ul {
                 @if cx.allows("tokens.self") || cx.allows("tokens.manage") {

@@ -25,7 +25,6 @@ named `cdn` in the `acme` organization:
 | Releases | `/acme/cdn/-/releases` |
 | System images | `/acme/cdn/-/images` |
 | Release comparison | `/acme/cdn/-/releases?from=<release>&to=<release>` |
-| Registry health | `/acme/cdn/-/health` |
 
 **Search** in the page header, or `/-/search?q=<text>`, finds registries,
 packages, caches, and organizations across the Hub by name. Results include only

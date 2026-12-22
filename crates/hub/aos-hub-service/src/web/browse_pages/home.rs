@@ -65,7 +65,6 @@ pub fn instance_home(
             @if matches.is_empty() {
                 (ui::empty(
                     "No registries match.",
-                    "Try a shorter word, or search packages and organizations too.",
                     Some(html! {
                         a href="/" { "Show all registries" } " · "
                         a href=(format!("/-/search?{}", query_string(&[("q", query)]))) { "Search the whole Hub" }
@@ -101,15 +100,11 @@ fn no_registries(session: &SessionIndicator) -> Html {
     if session.email.is_some() {
         return ui::empty(
             "No registries yet",
-            "A registry holds the releases your machines install from. Create the first one from \
-             your organization's page.",
             Some(ui::button("Open your organizations", "/-/orgs")),
         );
     }
     ui::empty(
         "No public registries",
-        "This Hub has nothing to show without signing in. Sign in to see the registries you \
-         have access to.",
         Some(ui::button("Sign in", "/login")),
     )
 }

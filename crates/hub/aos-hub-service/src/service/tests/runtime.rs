@@ -170,9 +170,11 @@ async fn image_head_unsatisfied_range_and_auth_gate_never_fetch_storage_bytes() 
         panic!("signed image HEAD must return metadata response");
     };
     assert_eq!(head.status(), StatusCode::OK);
-    assert!(!head
-        .headers()
-        .contains_key(axum::http::header::CONTENT_RANGE));
+    assert!(
+        !head
+            .headers()
+            .contains_key(axum::http::header::CONTENT_RANGE)
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     let unsatisfied = service
@@ -191,15 +193,17 @@ async fn image_head_unsatisfied_range_and_auth_gate_never_fetch_storage_bytes() 
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     let (service, registry, object_key, calls) = image_metadata_service("private").await;
-    assert!(service
-        .registry_serve(
-            ReadAuthorization::AuthorizationHeader(None),
-            &registry,
-            &object_key,
-            image_http_request(DeliveryMethod::Get, None),
-        )
-        .await
-        .is_err());
+    assert!(
+        service
+            .registry_serve(
+                ReadAuthorization::AuthorizationHeader(None),
+                &registry,
+                &object_key,
+                image_http_request(DeliveryMethod::Get, None),
+            )
+            .await
+            .is_err()
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
@@ -353,9 +357,11 @@ fn typed_pin_impacts_are_closed_deduplicated_and_canonical() {
             pb::PinResolutionAction::Release as i32,
         ]
     );
-    assert!(!impact
-        .allowed_actions
-        .contains(&(pb::PinResolutionAction::Unspecified as i32)));
+    assert!(
+        !impact
+            .allowed_actions
+            .contains(&(pb::PinResolutionAction::Unspecified as i32))
+    );
 }
 
 #[tokio::test]

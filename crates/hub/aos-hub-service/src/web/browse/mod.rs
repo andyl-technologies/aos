@@ -32,7 +32,7 @@
 //! /{slug}/-/channels               channel index (HTML)
 //! /{slug}/-/channels/{name}        channel 256-partition grid (HTML; ?bucket)
 //! /{slug}/-/releases               releases (HTML)
-//! /{slug}/-/health                 per-registry health (HTML)
+//! /{slug}/-/health                 redirects to registry settings
 //! /{slug}/-/api/registry           registry meta + index (JSON)
 //! /{slug}/-/api/packages           package list (JSON)
 //! /{slug}/-/api/packages/{name}    package detail (JSON)
@@ -84,7 +84,7 @@ pub use containers::{
 pub use images::images;
 pub use packages::{documentation, documentation_search, package, packages};
 pub use query::BrowseQuery;
-pub use registry::{abilities, channel, channels, health, home, registry_home};
+pub use registry::{abilities, channel, channels, home, registry_home};
 pub use releases::{release, releases};
 
 /// Visibility checks a list resolves at the same time.

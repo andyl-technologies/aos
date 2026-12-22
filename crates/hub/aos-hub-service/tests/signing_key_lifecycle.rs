@@ -83,15 +83,16 @@ async fn rotation_preserves_exact_usage_until_reviewed_repin() {
         .unwrap();
     assert_eq!(repinned.generation, 2);
 
-    assert!(db
-        .rotate_signing_key(
+    assert!(
+        db.rotate_signing_key(
             &generation_one,
             "uncommitted-public-key",
             &"3".repeat(64),
             "external",
         )
         .await
-        .is_err());
+        .is_err()
+    );
     let unchanged = db.signing_key_by_stable_id(&key_id).await.unwrap().unwrap();
     assert_eq!(unchanged.generation, 2);
 

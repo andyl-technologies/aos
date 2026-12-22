@@ -341,12 +341,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let add = ui::button("Add a key", &cx.action_href("signing-enroll"));
     let body = html! {
         @for key in signing.keys.iter().filter(|key| is_active(key)) { (rotation(cx, &signing, key)) }
-        (ui::section("What gets checked", "Assign the key that signs each of these, so the Hub can check it.", html! {
+        (ui::section("What gets checked", html! {
             (use_table(cx, &signing))
             @if signing.truncated { p.dim { "Only the first " (USE_LIMIT) " are shown. Open a registry or cache to see all of its own." } }
         }))
-        (ui::section("Keys", "Public keys only. Private keys stay with whoever signs.", key_table(cx, &signing)))
-        (ui::section("How replacing a key works", "You can replace a key without interrupting anyone.", html! {
+        (ui::section("Keys", key_table(cx, &signing)))
+        (ui::section("How replacing a key works", html! {
             ol {
                 li { "Create a new key pair on the machine that signs." }
                 li { "Replace the key here, using the new public key. The old version keeps verifying what it already covers." }
@@ -361,9 +361,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             p { "If a private key has leaked, do all of this straight away, then check recently published content for anything that isn't yours." }
         }))
     };
-    Ok(Page::new("Signing keys", body)
-        .lead("Signatures prove that content came from you and wasn't altered. The Hub checks them with the public keys listed here.")
-        .action_if(!signing.keys.is_empty(), add))
+    Ok(Page::new("Signing keys", body).action_if(!signing.keys.is_empty(), add))
 }
 
 /// Shows the remaining steps while some uses rely on an older key version.
@@ -411,7 +409,6 @@ fn rotation(cx: &Cx, signing: &Signing, key: &pb::SigningKey) -> Html {
     }));
     ui::section(
         &format!("Finish replacing {}", key.name),
-        "Some uses still rely on the old version.",
         viz::checklist(&tasks),
     )
 }
@@ -452,11 +449,7 @@ fn use_table(cx: &Cx, signing: &Signing) -> Html {
             "What gets checked",
             &["What", "Key", "Status", "Actions"],
             &rows,
-            ui::empty(
-                "Nothing here can be signed yet",
-                "Create a registry or cache that belongs to this organization first.",
-                None,
-            ),
+            ui::empty("Nothing here can be signed yet", None),
         ),
     )
 }
@@ -530,7 +523,6 @@ fn key_table(cx: &Cx, signing: &Signing) -> Html {
         &rows,
         ui::empty(
             "No signing keys yet",
-            "Create a key pair on the machine that signs, then add its public half here.",
             Some(ui::button("Add a key", &cx.action_href("signing-enroll"))),
         ),
     )

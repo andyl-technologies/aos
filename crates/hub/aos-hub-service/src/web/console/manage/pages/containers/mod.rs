@@ -85,7 +85,6 @@ pub(crate) async fn page(cx: &Cx) -> Result<Page, PageError> {
         }
         (content)
     })
-    .lead("Container images that people pull with Docker, Podman, or Kubernetes.")
     .action_if(
         cx.allows("registry.configure") && cx.svc.container_rollout.administration,
         ui::button("New repository", &cx.action_href("container-repository-create")),

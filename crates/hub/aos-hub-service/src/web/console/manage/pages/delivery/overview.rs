@@ -88,7 +88,6 @@ fn published(cx: &Cx, topology: &Topology, infrastructure: &Infrastructure) -> H
         }
         (ui::section(
             "Published addresses",
-            "What clients are told to use. New setups pick these up automatically.",
             html! {
                 (ui::table("Published addresses", &["For", "Address", "Status", ""], &rows, html! {}))
                 @if let Some(route) = main { (route_path(topology, infrastructure, route)) }
@@ -187,12 +186,10 @@ fn all_addresses(cx: &Cx, topology: &Topology, infrastructure: &Infrastructure) 
     };
     let empty = ui::empty(
         "People can't download from an address of your own yet",
-        "Set one up on this Hub, or on a CDN or storage provider you use.",
         manages.then(|| ui::button("Set up an address", &cx.action_href("address-setup"))),
     );
     ui::section_with(
         "All addresses",
-        &about,
         html! {
             @if manages {
                 (ui::button_secondary("Add one by hand", &cx.action_href("address-add")))
@@ -220,7 +217,6 @@ async fn request_check(cx: &Cx, topology: &Topology) -> Html {
         .filter(|audience| !topology.surface.is_cache || !matches!(audience.key, "git" | "oci"));
     ui::section(
         "Check a download link",
-        "Paste a link that doesn't work to see which address handles it, or why none does. Nothing is downloaded.",
         html! {
             form.action-form method="get" {
                 div.field {

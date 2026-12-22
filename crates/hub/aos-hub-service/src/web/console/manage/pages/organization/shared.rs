@@ -204,7 +204,6 @@ pub(in super::super) fn start_page(
 ) -> Page {
     let body: Html = ui::section(
         "Before you start",
-        "",
         html! {
             ul { @for need in needs { li { (need) } } }
             (ui::button(action, href))

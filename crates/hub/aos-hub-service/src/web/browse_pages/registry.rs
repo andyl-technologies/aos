@@ -67,7 +67,7 @@ pub fn registry_home(
             (ui::note(Tone::Warn, "The last refresh failed", html! {
                 p {
                     "You are seeing the contents from the last successful refresh. "
-                    a href=(format!("/{slug}/-/health")) { "See registry health" }
+                    @if manage_link { a href=(format!("/{slug}/-/settings")) { "See what went wrong" } }
                 }
             }))
         }
@@ -332,9 +332,8 @@ mod tests {
             "{html}"
         );
         assert!(html.contains("--trust-key demo:Ed25519:AAAA"));
-        // Unvalidated caches say so; the health page is linked.
         assert!(!html.contains("not yet validated"));
-        assert!(html.contains("/demo/-/health"));
+        assert!(!html.contains("/demo/-/health"));
         assert!(html.contains("aria-label=\"Copy full trust key\""));
         assert!(!html.contains("class=\"cache-url\""));
     }

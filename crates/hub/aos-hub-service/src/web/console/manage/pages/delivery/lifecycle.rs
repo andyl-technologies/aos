@@ -278,13 +278,11 @@ impl Action for Publish {
             .collect();
         let first = offered.first().map_or("nix_cache", |audience| audience.key);
 
-        let mut form = Form::new("Choose a published address", cx.page_href("delivery"))
-            .intro("New setups use the published address automatically. Every kind of download has one.")
-            .field(
-                Field::cards("audience", "For which kind of download?", kinds)
-                    .value(first)
-                    .required(),
-            );
+        let mut form = Form::new("Choose a published address", cx.page_href("delivery")).field(
+            Field::cards("audience", "For which kind of download?", kinds)
+                .value(first)
+                .required(),
+        );
         // One list per kind, because each address serves only some of them.
         for (field, audience) in FIELDS {
             if !offered.iter().any(|known| known.key == audience) {

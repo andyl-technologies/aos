@@ -222,19 +222,27 @@ mod tests {
             HostDelivery::Disabled,
             HostDelivery::Unrouted,
         ] {
-            assert!(status
-                .badge_html()
-                .is_some_and(|badge| badge.contains("badge")));
-            assert!(status
-                .notice_html()
-                .is_some_and(|notice| notice.contains("route")));
+            assert!(
+                status
+                    .badge_html()
+                    .is_some_and(|badge| badge.contains("badge"))
+            );
+            assert!(
+                status
+                    .notice_html()
+                    .is_some_and(|notice| notice.contains("route"))
+            );
         }
-        assert!(HostDelivery::Unrouted
-            .notice_html()
-            .is_some_and(|notice| notice.contains("no public route on this host yet")));
-        assert!(HostDelivery::Disabled
-            .notice_html()
-            .is_some_and(|notice| notice.contains("route is disabled")));
+        assert!(
+            HostDelivery::Unrouted
+                .notice_html()
+                .is_some_and(|notice| notice.contains("no public route on this host yet"))
+        );
+        assert!(
+            HostDelivery::Disabled
+                .notice_html()
+                .is_some_and(|notice| notice.contains("route is disabled"))
+        );
     }
 
     #[test]

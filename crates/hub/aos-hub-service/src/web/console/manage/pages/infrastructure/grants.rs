@@ -176,7 +176,6 @@ pub(super) async fn section(
     );
     Ok(ui::section_with(
         "Shared with",
-        outcome(kind),
         html! { @if let Some(share) = share { (share) } },
         table,
     ))
@@ -236,7 +235,6 @@ impl Action for Share {
             format!("Share {}", resource.name),
             detail_href(cx, self.0, id),
         )
-        .intro(format!("{} You can stop sharing later.", outcome(self.0)))
         .field(Field::hidden("id", id))
         .field(Field::cards("with", "Who should be able to use it?", kinds).required())
         .field(

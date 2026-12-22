@@ -124,7 +124,6 @@ fn dependents(cx: &Cx, topology: &Topology, name: &str, addresses: &[String]) ->
     }
     ui::section(
         "Addresses that use this copy",
-        "If this copy stops working, downloads from these addresses are affected.",
         html! {
             @if addresses.is_empty() {
                 p.dim { "None. No download address depends on this copy." }
@@ -290,7 +289,6 @@ fn offers_section(cx: &Cx, topology: &Topology, copy: &pb::Placement, used: bool
     }
     ui::section(
         "What you can do",
-        "",
         ui::table(
             "Changes for this copy",
             &["Change", "What it does"],

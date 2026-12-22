@@ -106,11 +106,7 @@ pub fn empty_page(
         Some(_) => "No native ability declarations have been published in this release.",
         None => "No native ability declarations have been published in this registry yet.",
     };
-    let content = ui::empty(
-        title,
-        "Packages that run services or change system settings publish them. Another release may include some.",
-        None,
-    );
+    let content = ui::empty(title, None);
     frame(registry, status, context, content, started, session)
 }
 

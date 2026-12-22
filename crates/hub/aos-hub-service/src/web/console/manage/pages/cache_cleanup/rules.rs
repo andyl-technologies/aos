@@ -278,7 +278,6 @@ pub(super) fn steps(current: &pb::RetentionSubscriptionSpec, inventory: &Invento
 
     vec![
         Step::new("What people use now")
-            .about("Keep at least these, so today's installs and updates keep working.")
             .field(
                 Field::switch("catalog", "Keep the current catalog")
                     .hint("Every package the registry offers right now.")
@@ -297,7 +296,6 @@ pub(super) fn steps(current: &pb::RetentionSubscriptionSpec, inventory: &Invento
                     .when("channels", &["some"]),
             ),
         Step::new("Older releases")
-            .about("Keep more if machines roll back, or stay on older versions.")
             .field(
                 Field::switch("recent", "Keep the newest releases")
                     .hint("Useful for rolling back.")

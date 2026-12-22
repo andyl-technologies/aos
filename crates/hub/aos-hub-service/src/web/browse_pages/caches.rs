@@ -105,12 +105,10 @@ pub fn cache_objects(
         @match (objects.is_empty(), query) {
             (true, Some(_)) => (ui::empty(
                 "No objects match",
-                "Search by package name, or by the hash at the start of a store path.",
                 Some(html! { a href=(path) { "Show all objects" } }),
             )),
             (true, None) => (ui::empty(
                 "This cache is empty",
-                "Packages appear here after someone pushes them to the cache.",
                 None,
             )),
             (false, _) => (object_table(slug, objects)),

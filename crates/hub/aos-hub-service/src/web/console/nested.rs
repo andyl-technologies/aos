@@ -7,7 +7,7 @@
 //! every exact route in [`aos_hub_ui`] and leaves all other paths untouched.
 
 use axum::body::Bytes;
-use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 
 use crate::web::console::manifest::ConsoleRouteMatched;

@@ -61,15 +61,10 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 ul { @for error in &validation.errors { li { (sentence(error)) } } }
             }))
         }
-        (ui::section("Lookup order", "When a machine needs a package, it asks these caches from first to last and downloads from the first one that has it.", html! {
+        (ui::section("Lookup order", html! {
             @if stack.entries.is_empty() {
                 (ui::empty(
                     "No caches yet",
-                    if published {
-                        "Without a cache, machines build every package from source, which can take hours. Add one to let them download ready-made builds."
-                    } else {
-                        "You can add caches after the first release is published, because the list is part of the registry's signed configuration."
-                    },
                     (can_configure && published).then(|| add.clone()),
                 ))
             } @else {
@@ -77,13 +72,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 (entry_table(cx, &stack.entries, can_configure))
             }
         }))
-        (ui::section("How caches are supplied", "What each Hub cache keeps and receives from this registry. Change these in the cache's own settings.", html! {
+        (ui::section("How caches are supplied", html! {
             (integration_table(&integrations.integrations))
             (ui::pager(first.as_deref(), next.as_deref()))
         }))
     };
     Ok(Page::new("Binary caches", body)
-        .lead("Binary caches hold ready-made builds, so machines download packages instead of compiling them.")
         .action_if(can_configure && published && !stack.entries.is_empty(), add))
 }
 
@@ -170,7 +164,6 @@ fn integration_table(integrations: &[pb::CacheIntegration]) -> Html {
         &rows,
         ui::empty(
             "No cache on this Hub is connected",
-            "A connected cache can keep what your releases need and fill itself when you publish. Open the cache and choose Registries to connect it.",
             Some(ui::button_secondary("Browse caches", "/-/caches")),
         ),
     )
@@ -441,18 +434,19 @@ impl Action for AddCache {
         ];
         let organization = cx.org_slug()?;
 
-        let mut place = Step::new("Order")
-            .about("Put the cache most likely to have what machines need first. Every miss adds a round trip.")
-            .field(
-                Field::select("position", "Where should machines ask it?", position_choices(&stack, ""))
-                    .value(LAST)
-                    .required(),
-            );
+        let mut place = Step::new("Order").field(
+            Field::select(
+                "position",
+                "Where should machines ask it?",
+                position_choices(&stack, ""),
+            )
+            .value(LAST)
+            .required(),
+        );
         if !stack.entries.is_empty() {
             place = place.field(copy_field(&stack, ""));
         }
         Ok(Form::new("Add a cache", cx.page_href("caches"))
-            .intro("Machines that use this registry will also look for packages here.")
             .step(
                 Step::new("Cache")
                     .field(
@@ -669,7 +663,6 @@ impl Action for MoveCache {
             format!("Move {}", entry_name(entry)),
             cx.page_href("caches"),
         )
-        .intro("Machines ask caches from first to last.")
         .field(Field::hidden("entry", entry.entry_id.clone()))
         .field(
             Field::select(
@@ -770,7 +763,6 @@ impl Action for RemoveCache {
             format!("Remove {} from the list", entry_name(entry)),
             cx.page_href("caches"),
         )
-        .intro("The cache itself and everything in it stay as they are.")
         .field(Field::hidden("entry", entry.entry_id.clone())))
     }
 

@@ -42,18 +42,13 @@ pub(super) async fn section(cx: &Cx) -> Result<Html, PageError> {
     let add = html! {
         @if can_manage { (ui::button_secondary("Pin an object", &cx.action_href("pin-add"))) }
     };
-    let empty = ui::empty(
-        "Nothing is pinned",
-        "Pin an object to keep it no matter what the rules say, such as a build you're still investigating.",
-        None,
-    );
+    let empty = ui::empty("Nothing is pinned", None);
     let first = (!page.is_empty()).then(|| cx.here_with(&[]));
     let next = (!found.next_page_token.is_empty())
         .then(|| cx.here_with(&[("pins", &found.next_page_token)]));
 
     Ok(ui::section_with(
         "Pins",
-        "Single objects kept by hand, along with everything they need.",
         add,
         html! {
             (ui::table("Pins", &["Object", "Why", "Until", "Pinned by", ""], &rows, empty))
@@ -241,7 +236,6 @@ impl Action for AddPin {
                 .about("For builds you must be able to reproduce or audit."),
         ];
         Ok(Form::new("Pin an object", cx.page_href("retention"))
-            .intro("A pinned object and everything it needs survive every cleanup.")
             .field(
                 Field::combobox("object", "Object")
                     .hint("Start typing a name, or paste a /nix/store path.")
@@ -400,7 +394,6 @@ impl Action for ExtendPin {
         let pin = existing(cx, values).await?;
         let name = pinned_name(cx, &pin).await?;
         Ok(Form::new("Keep a pin longer", cx.page_href("retention"))
-            .intro(format!("{name} is pinned because: {}", pin.reason))
             .field(Field::hidden("pin", pin.root_id))
             .field(length_field().hint(
                 "Counted from now. A pin can only be made longer; to end it sooner, expire it.",

@@ -701,7 +701,7 @@
 // Escape closes the header's account menu and returns focus to its button.
 document.addEventListener("keydown", function (event) {
   if (event.key !== "Escape") return;
-  var menu = event.target.closest && event.target.closest("details.hub-menu[open]");
+  var menu = event.target.closest && event.target.closest("details.masthead-menu[open]");
   if (!menu) return;
   menu.open = false;
   menu.querySelector("summary").focus();

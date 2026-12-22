@@ -45,9 +45,7 @@ impl Action for SetUp {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let options = Options::load(cx).await?;
-        let form = Form::new("Set up a download address", cx.page_href("delivery")).intro(
-            "Answer a few questions and the Hub works out the rest. Nothing changes until you've reviewed it.",
-        );
+        let form = Form::new("Set up a download address", cx.page_href("delivery"));
         if options.ways().is_empty() {
             return Ok(form.step(Step::new("Before you start").aside(options.nothing_usable(cx))));
         }
@@ -204,7 +202,6 @@ impl Options {
                 .when("via", &[way])
         };
         Step::new("Address")
-            .about("This is what people and programs will use, so choose something that lasts. An address can't be renamed later, only replaced.")
             .aside(preview("preview-address", self, values))
             .field(endpoint_field("hub_endpoint", HUB, Delivery::Hub))
             .field(endpoint_field("provider_endpoint", PROVIDER, Delivery::Provider))
@@ -284,7 +281,6 @@ impl Options {
             .or_else(|| networks.first().map(|choice| choice.value.clone()))
             .unwrap_or_default();
         Step::new("Provider")
-            .about("The Hub uses these details to confirm that the new hostname really reaches your provider. You'll find them in the provider's settings.")
             .field(
                 Field::select("network", "Who can connect to the hostname?", networks)
                     .value(open)

@@ -199,7 +199,6 @@ fn offers(cx: &Cx, topology: &Topology, route: &pb::Route) -> Html {
     ));
     ui::section(
         "What you can do",
-        "",
         ui::table(
             "Changes for this address",
             &["Change", "What it does"],
@@ -226,7 +225,6 @@ async fn path_check(cx: &Cx, route: &pb::Route) -> Html {
     };
     ui::section(
         "Try a path",
-        "See how this address would answer. Nothing is downloaded.",
         html! {
             form.action-form method="get" {
                 input type="hidden" name="address" value=(route.stable_id);

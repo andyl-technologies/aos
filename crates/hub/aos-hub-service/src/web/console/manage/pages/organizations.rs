@@ -82,11 +82,7 @@ async fn inventory(cx: &Cx) -> Result<Page, PageError> {
         "Organizations",
         &["Organization", "Created"],
         &rows,
-        ui::empty(
-            "You're not in an organization yet",
-            "Create one to publish packages with your team, or ask a colleague for an invitation to theirs.",
-            Some(create.clone()),
-        ),
+        ui::empty("You're not in an organization yet", Some(create.clone())),
     );
     let next = (!response.next_page_token.is_empty())
         .then(|| cx.here_with(&[("page", &response.next_page_token)]));
@@ -98,7 +94,6 @@ async fn inventory(cx: &Cx) -> Result<Page, PageError> {
             (ui::pager(first.as_deref(), next.as_deref()))
         },
     )
-    .lead("An organization holds registries, caches, and the people who manage them.")
     .action_if(!rows.is_empty(), create))
 }
 
@@ -132,7 +127,6 @@ async fn cache_inventory(cx: &Cx) -> Result<Page, PageError> {
         &caches::rows(&response.caches),
         ui::empty(
             "No caches to show",
-            "A binary cache stores finished builds, so machines download them instead of building again. Caches belong to an organization.",
             Some(ui::button_secondary("Choose an organization", "/-/orgs")),
         ),
     );
@@ -158,13 +152,11 @@ async fn cache_inventory(cx: &Cx) -> Result<Page, PageError> {
             @if !registry_rows.is_empty() {
                 (ui::section(
                     "Registries that come with a cache",
-                    "Machines that use one of these registries get its caches automatically.",
                     ui::table("Registries that come with a cache", &["Registry", "Offers", "Visible to"], &registry_rows, html! {}),
                 ))
             }
         },
-    )
-    .lead("Every cache you can see, across all organizations. To create one, open the organization it should belong to."))
+    ))
 }
 
 /// Creates an organization owned by the viewer.
@@ -204,7 +196,6 @@ impl Action for CreateOrganization {
 
     async fn form(&self, _cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         Ok(Form::new("Create an organization", "/-/orgs")
-            .intro("You'll be its owner. You can invite others right after.")
             .field(
                 Field::text("display_name", "Name")
                     .hint("What people see. You can change it later.")

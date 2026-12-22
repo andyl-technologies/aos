@@ -120,7 +120,6 @@ pub(crate) fn compare_page(
         @match changes {
             None => (ui::empty(
                 "This comparison is not ready",
-                "The package list of at least one of these releases is still being read. Try again in a few minutes.",
                 None,
             )),
             Some(changes) if changes.is_empty() => p { "Both releases contain exactly the same packages." },

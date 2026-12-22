@@ -79,13 +79,9 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
         })
         .collect();
     let empty = if state == "open" {
-        ui::empty(
-            "No open alerts",
-            "You'll see one here when a scan finds a new vulnerability or update.",
-            None,
-        )
+        ui::empty("No open alerts", None)
     } else {
-        ui::empty("No matching alerts", "Try a different filter.", None)
+        ui::empty("No matching alerts", None)
     };
     Ok(html! {
         nav.local-nav aria-label="Filter by status" {
@@ -131,17 +127,18 @@ impl Action for AcknowledgeAlert {
         if values.get("alert").is_empty() {
             return Err(PageError::NotFound);
         }
-        Ok(Form::new("Acknowledge an alert", assessments::view_href(cx, "alerts"))
-            .intro(format!("Let others know you're handling “{}”. The alert resolves by itself once a scan no longer finds the problem.", values.get("title")))
-            .submit("Acknowledge")
-            .field(Field::hidden("alert", values.get("alert")))
-            .field(Field::hidden("version", values.get("version")))
-            .field(Field::hidden("title", values.get("title")))
-            .field(
-                Field::area("note", "Note", 3)
-                    .hint("What you're doing about it, for whoever looks next.")
-                    .rule(Rule::MaxLength(1_000)),
-            ))
+        Ok(
+            Form::new("Acknowledge an alert", assessments::view_href(cx, "alerts"))
+                .submit("Acknowledge")
+                .field(Field::hidden("alert", values.get("alert")))
+                .field(Field::hidden("version", values.get("version")))
+                .field(Field::hidden("title", values.get("title")))
+                .field(
+                    Field::area("note", "Note", 3)
+                        .hint("What you're doing about it, for whoever looks next.")
+                        .rule(Rule::MaxLength(1_000)),
+                ),
+        )
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {

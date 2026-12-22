@@ -86,57 +86,22 @@ impl Document<'_> {
     }
 
     fn header(&self, brand: &str, tagline: &str) -> Html {
-        let signed_in = self.session.email.as_deref();
         html! {
             header.masthead.hub-top {
-                div.hub-bar {
-                    div.hub-identity {
+                div.masthead-bar {
+                    div.masthead-identity {
                         a.brand href="/" { (brand) }
                         @if !tagline.is_empty() { span.tagline { (tagline) } }
                     }
-                    nav.hub-primary aria-label="Main" { (primary_links(signed_in.is_some())) }
+                    (breadcrumb(self.crumbs))
                     div.hub-tools {
                         button.hub-search type="button" data-palette-open hidden {
-                            span { "Search" } kbd { "/" }
+                            span.search-icon aria-hidden="true" {} span.search-label { "Search" } kbd { "/" }
                         }
-                        a.hub-search href="/-/search" data-palette-fallback { "Search" }
-                        details.hub-menu {
-                            summary aria-label="Account and navigation" {
-                                @match signed_in {
-                                    Some(email) => span.avatar aria-hidden="true" { (initial(email)) },
-                                    None => span.avatar aria-hidden="true" { "☰" },
-                                }
-                            }
-                            nav.hub-menu-card aria-label="Account" {
-                                @if let Some(email) = signed_in { p.hub-who { "Signed in as " strong { (email) } } }
-                                div.hub-menu-primary { (primary_links(signed_in.is_some())) }
-                                @if signed_in.is_some() {
-                                    a href="/-/account" { (icon("/-/account")) "Your account" }
-                                    a href="/logout" { (icon("/logout")) "Sign out" }
-                                } @else {
-                                    a href="/login" { (icon("/login")) "Sign in" }
-                                }
-                                button.theme-toggle type="button" data-theme-toggle {
-                                    "Theme: "
-                                    span data-theme-label="system" { "System" }
-                                    span data-theme-label="light" { "Light" }
-                                    span data-theme-label="dark" { "Dark" }
-                                }
-                            }
+                        a.hub-search href="/-/search" data-palette-fallback aria-label="Search" {
+                            span.search-icon aria-hidden="true" {} span.search-label { "Search" }
                         }
-                    }
-                }
-                @if !self.crumbs.is_empty() {
-                    nav.crumbs aria-label="Breadcrumb" {
-                        ol {
-                            @for (index, (href, label)) in self.crumbs.iter().enumerate() {
-                                @let current = (index + 1 == self.crumbs.len()).then_some("page");
-                                li {
-                                    @if href.is_empty() { span aria-current=[current] { (label) } }
-                                    @else { a href=(href) aria-current=[current] { (label) } }
-                                }
-                            }
-                        }
+                        (menu(self.session.email.as_deref()))
                     }
                 }
             }
@@ -181,15 +146,49 @@ impl Document<'_> {
     }
 }
 
-fn primary_links(signed_in: bool) -> Html {
+/// Renders where the page sits. This is the only trail in the header, so the
+/// top-level destinations stay in the menu instead of repeating beside it.
+fn breadcrumb(crumbs: &[(String, String)]) -> Html {
     html! {
-        @if signed_in {
-            // The account link lives in the account menu.
-            @for item in AUTHENTICATED_PRIMARY_NAVIGATION.iter().filter(|item| item.href != "/-/account") {
-                a href=(item.href) data-primary { (icon(item.href)) (capitalize(item.label)) }
+        nav.crumbs aria-label="Breadcrumb" {
+            ol {
+                @for (index, (href, label)) in crumbs.iter().enumerate() {
+                    @let current = (index + 1 == crumbs.len()).then_some("page");
+                    li {
+                        @if href.is_empty() { span aria-current=[current] { (label) } }
+                        @else { a href=(href) aria-current=[current] { (label) } }
+                    }
+                }
             }
-        } @else {
-            a href="/" data-primary { (icon("/")) "Registries" }
+        }
+    }
+}
+
+/// Renders the menu of top-level destinations and account links.
+fn menu(email: Option<&str>) -> Html {
+    html! {
+        details.masthead-menu {
+            summary aria-label="Menu" {
+                span.hamburger aria-hidden="true" { span {} span {} span {} }
+            }
+            nav.session aria-label="Main" {
+                @if let Some(email) = email {
+                    span.who title=(email) { (email) }
+                    @for item in AUTHENTICATED_PRIMARY_NAVIGATION {
+                        a href=(item.href) data-primary { (icon(item.href)) (capitalize(item.label)) }
+                    }
+                    a href="/logout" { (icon("/logout")) "Sign out" }
+                } @else {
+                    a href="/" data-primary { (icon("/")) "Registries" }
+                    a href="/login" { (icon("/login")) "Sign in" }
+                }
+                button.theme-toggle type="button" data-theme-toggle {
+                    "Theme: "
+                    span data-theme-label="system" { "System" }
+                    span data-theme-label="light" { "Light" }
+                    span data-theme-label="dark" { "Dark" }
+                }
+            }
         }
     }
 }
@@ -198,10 +197,6 @@ fn icon(href: &str) -> Html {
     html! {
         svg.menu-icon viewBox="0 0 24 24" aria-hidden="true" { path d=(navigation_icon_path(href)); }
     }
-}
-
-fn initial(email: &str) -> String {
-    email.chars().take(1).flat_map(char::to_uppercase).collect()
 }
 
 fn capitalize(label: &str) -> String {
@@ -222,7 +217,7 @@ fn palette() -> Html {
                     aria-autocomplete="list" aria-label="Search" data-palette-input;
             }
             ul id="palette-results" role="listbox" aria-label="Results" {}
-            p.dim data-palette-hint { "Use the arrow keys to move and Enter to open." }
+            p.dim data-palette-hint {}
         }
     }
 }

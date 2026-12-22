@@ -65,7 +65,7 @@ pub(super) async fn run_page(cx: &Cx, operation: &str) -> Result<Page, PageError
         @if !run.error.is_empty() {
             (ui::note(Tone::Bad, "This cleanup had a problem", html! { p { (sentence(&run.error)) } }))
         }
-        (ui::section("Progress", "", ui::facts(&[
+        (ui::section("Progress", ui::facts(&[
             ("Status", ui::status(&run.state)),
             ("Started", ui::time(run.created_at)),
             ("Finished", html! { @if let Some(finished) = run.finished_at { (ui::time(finished)) } @else { "Not yet" } }),
@@ -74,7 +74,7 @@ pub(super) async fn run_page(cx: &Cx, operation: &str) -> Result<Page, PageError
             ("Removed from the cache", html! { (count(run.tombstoned_objects, "object")) }),
             ("Size of removed objects", html! { (bytes(run.logical_bytes_reclaimed)) }),
         ])))
-        (ui::section("Deletions", "Each file is deleted separately in each storage location. Clients stop seeing an object before its files go.", html! {
+        (ui::section("Deletions", html! {
             (ui::table("Deletions", &["Object", "Status", "Tries", "Last problem", ""], &rows,
                 html! { p.dim { "This cleanup had no files to delete." } }))
             (ui::pager(first.as_deref(), next.as_deref()))
@@ -82,7 +82,6 @@ pub(super) async fn run_page(cx: &Cx, operation: &str) -> Result<Page, PageError
     };
     Ok(
         Page::new("Cleanup", ui::live("gc-run", is_active(&run), progress))
-            .lead("Progress updates by itself.")
             .action(ui::button_secondary("All cleanups", &cx.here_with(&[]))),
     )
 }

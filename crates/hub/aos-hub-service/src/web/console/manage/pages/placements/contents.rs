@@ -51,15 +51,12 @@ impl Action for Scan {
 
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let (_, copy) = selected(cx, values).await?;
-        Ok(
-            Form::new(
-                format!("Check the contents of {}", copy.name),
-                copy_href(cx, &copy.name),
-            )
-            .intro("The Hub lists every file in this copy and compares the list with what should be there. Nothing is changed, and downloads keep working. Large copies can take a while.")
-            .submit("Start checking")
-            .field(Field::hidden("copy", &copy.name)),
+        Ok(Form::new(
+            format!("Check the contents of {}", copy.name),
+            copy_href(cx, &copy.name),
         )
+        .submit("Start checking")
+        .field(Field::hidden("copy", &copy.name)))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -124,7 +121,6 @@ impl Action for Replicate {
             "Fills a copy with everything it's missing. Files that are already there are skipped."
         };
         Ok(Form::new("Copy content", back(cx, values))
-            .intro(intro)
             .field(
                 Field::select("source", "Copy from", sources)
                     .hint("Only complete, working copies are listed.")
@@ -208,17 +204,15 @@ impl Action for Repair {
                 .about("Recommended. The Hub picks a complete, working copy."),
         ];
         sources.extend(source_choices(&topology, &copy.name));
-        Ok(Form::new(
-            format!("Repair {}", copy.name),
-            copy_href(cx, &copy.name),
+        Ok(
+            Form::new(format!("Repair {}", copy.name), copy_href(cx, &copy.name))
+                .field(Field::hidden("copy", &copy.name))
+                .field(
+                    Field::cards("source", "Take good files from", sources)
+                        .value(ANY_SOURCE)
+                        .required(),
+                ),
         )
-        .intro("Finds files that are missing or damaged in this copy and replaces them from a healthy one.")
-        .field(Field::hidden("copy", &copy.name))
-        .field(
-            Field::cards("source", "Take good files from", sources)
-                .value(ANY_SOURCE)
-                .required(),
-        ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {

@@ -32,8 +32,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     Ok(Page::new(
         "Change requests",
         html! { (tabs(cx, "view", VIEWS)) (content) },
-    )
-    .lead("Changes to signed configuration start as a draft. Someone with a trusted signing key reviews the draft and merges it."))
+    ))
 }
 
 async fn load_requests(
@@ -84,7 +83,6 @@ async fn requests(cx: &Cx) -> Result<Html, PageError> {
     Ok(html! {
         (ui::table("Change requests", &["Change", "Status", "Affects", "Proposed by", "When"], &rows, ui::empty(
             "No change requests",
-            "Editing the registry's details or its binary caches creates one.",
             None,
         )))
         (ui::pager(first.as_deref(), next.as_deref()))
@@ -134,7 +132,6 @@ async fn recorded(cx: &Cx) -> Result<Html, PageError> {
     Ok(html! {
         (ui::table("Settings changes", &["Change", "Status", "Made by", "When", "Took effect"], &rows, ui::empty(
             "No settings changes yet",
-            "Reviewed changes to this registry's settings are listed here.",
             None,
         )))
         (ui::pager(first.as_deref(), next.as_deref()))
@@ -215,7 +212,7 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
             }),
         ]))
         @if let Some(request) = &request {
-            (ui::section("What it changes", "Lines that start with + are added, and lines that start with - are removed.", html! {
+            (ui::section("What it changes", html! {
                 @for file in &request.file_diffs {
                     h3.diff-file { (file.path) }
                     (diff(&file.diff))
@@ -236,7 +233,6 @@ fn merge_steps(request: &pb::ChangeRequest) -> Html {
         .replacen("apr change merge", "apr change show", 1);
     ui::section(
         "Accept it",
-        "Accepting means signing the change with a trusted key, which only happens on the key holder's machine.",
         html! {
             ol {
                 li { "Check it against the live version." (ui::copyable(&review)) }
@@ -264,7 +260,6 @@ fn merge_steps(request: &pb::ChangeRequest) -> Html {
 fn field_changes(revisions: &[pb::Revision]) -> Html {
     ui::section(
         "What it changed",
-        "",
         html! {
             @if revisions.is_empty() { p.dim { "No field-level details were recorded." } }
             @for revision in revisions {

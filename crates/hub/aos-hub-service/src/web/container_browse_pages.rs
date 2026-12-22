@@ -132,7 +132,6 @@ pub(crate) fn release_index(
         @if page.is_empty() {
             (ui::empty(
                 "No containers match these filters.",
-                "This release may not include any. Remove a filter, or choose another release above.",
                 Some(html! { a href=(format!("{path}/repositories")) { "Browse all repositories" } }),
             ))
         } @else {
@@ -359,13 +358,11 @@ pub fn repository_index(
         @if repositories.is_empty() && is_filtered {
             (ui::empty(
                 "No container repositories match this prefix.",
-                "The filter looks at the start of the name, such as systems/ for systems/minimal.",
                 Some(html! { a href=(path) { "Show all repositories" } }),
             ))
         } @else if repositories.is_empty() {
             (ui::empty(
                 "No container repositories have been published yet.",
-                "Images appear here once the registry's maintainers publish them.",
                 None,
             ))
         } @else {

@@ -109,7 +109,6 @@ impl Action for EditDetails {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let cache = cx.cache().await?;
         Ok(Form::new("Rename cache", cx.route.base_path.clone())
-            .intro("This changes only the name people see. Addresses and client settings stay the same.")
             .submit("Save")
             .field(
                 Field::text("name", "Name")
@@ -161,13 +160,11 @@ impl Action for ChangeVisibility {
             .map(|level| Choice::new(level, visibility_label(level)).about(visibility_about(level)))
             .to_vec();
         Ok(
-            Form::new("Change cache visibility", cx.route.base_path.clone())
-                .intro(format!("Decide who can download from {}.", cache.slug))
-                .field(
-                    Field::cards("visibility", "Who can use this cache?", choices)
-                        .value(cache.visibility)
-                        .required(),
-                ),
+            Form::new("Change cache visibility", cx.route.base_path.clone()).field(
+                Field::cards("visibility", "Who can use this cache?", choices)
+                    .value(cache.visibility)
+                    .required(),
+            ),
         )
     }
 
@@ -287,7 +284,6 @@ impl Action for ChangeClientBehavior {
                 .about("Fastest to serve on a local network. Uses the most storage and bandwidth."),
         ];
         Ok(Form::new("Client behavior", cx.route.base_path.clone())
-            .intro("These settings tell Nix how to use this cache when a machine has several.")
             .field(
                 Field::text("priority", "Priority")
                     .hint("Lower numbers are asked first. cache.nixos.org uses 40.")

@@ -109,7 +109,6 @@ pub(super) async fn section(
         checking,
         ui::section(
             "Credentials",
-            "Each ability has its own credential, so you can grant only what's needed and replace one without touching the others.",
             ui::table(
                 "Credentials",
                 &["The Hub can", "Status", "Kept at", "Actions"],
@@ -211,7 +210,6 @@ impl Action for ConnectCredential {
                 format!("Connect a credential for {name}"),
                 detail_href(cx, Kind::Storage, id),
             )
-            .intro("The Hub never sees the secret on this page. You keep it in your secret manager and tell the Hub which one to use.")
             .step(
                 Step::new("Purpose").field(Field::hidden("id", id)).field(
                     Field::cards("purpose", "What is it for?", choices)
@@ -233,7 +231,6 @@ impl Action for ConnectCredential {
             )
             .step(
                 Step::new("Fingerprint")
-                    .about("The fingerprint lets the Hub notice if someone swaps the secret. It doesn't reveal the secret.")
                     .aside(html! {
                         p { "Run this where you have the secret, then paste the 64 characters it prints:" }
                         (ui::copyable("printf '%s' \"$KEY_ID:$SECRET_KEY:$REGION\" | openssl dgst -sha256 -r | cut -d' ' -f1"))
@@ -491,10 +488,6 @@ impl Action for CheckCredential {
             format!("Check a credential for {}", binding_name(&binding)),
             detail_href(cx, Kind::Storage, id),
         )
-        .intro(format!(
-            "The Hub tries the credential against the bucket to see whether it can {}. This doesn't change any of your files.",
-            purpose_label(purpose).to_lowercase()
-        ))
         .field(Field::hidden("id", id))
         .field(Field::hidden("purpose", purpose))
         .submit("Check now"))

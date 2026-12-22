@@ -235,11 +235,12 @@ async fn released_tag_without_default_channel_has_only_historical_catalog() {
     assert_eq!(outcome.packages, 0);
     assert_eq!(outcome.releases, 1);
     assert!(db.list_packages(registry.id).await.unwrap().is_empty());
-    assert!(db
-        .default_browse_release(registry.id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.default_browse_release(registry.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         db.release_browse_packages(registry.id, "1.0.0")
             .await
@@ -253,7 +254,7 @@ async fn released_tag_without_default_channel_has_only_historical_catalog() {
 #[tokio::test]
 async fn candidate_admission_authenticates_exact_release_without_advancing_distribution() {
     use aos_registry_format::staging::{
-        inventory_digest, StageObject, StagePointer, StageRevision, STAGE_SCHEMA,
+        STAGE_SCHEMA, StageObject, StagePointer, StageRevision, inventory_digest,
     };
     use sha2::{Digest as _, Sha256};
 

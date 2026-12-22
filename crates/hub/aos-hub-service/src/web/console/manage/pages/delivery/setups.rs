@@ -137,7 +137,6 @@ pub(super) async fn section(cx: &Cx, topology: &Topology) -> Html {
         open.iter().any(|setup| is_moving(setup)),
         ui::section(
             "Being set up",
-            "People can't use these addresses yet.",
             ui::table(
                 "Addresses being set up",
                 &["Address", "Status", "Progress"],
@@ -171,7 +170,7 @@ pub(super) async fn page(cx: &Cx, id: &str) -> Result<Page, PageError> {
             ]))
             (setup_path(&topology, &setup, &intent))
             (waiting_for(cx, &setup))
-            (ui::section("Steps", "", viz::checklist(&tasks(cx, &setup))))
+            (ui::section("Steps", viz::checklist(&tasks(cx, &setup))))
         }))
         (help(cx, &setup, &intent))
         (technical(&setup))

@@ -27,7 +27,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             html! {
                 (ui::empty(
                     "This registry publishes its own content",
-                    "Set up a mirror if it should copy releases from another registry instead.",
                     Some(ui::button("Set up mirror", &cx.action_href("mirror-set"))),
                 ))
             },
@@ -45,7 +44,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 p { "Everything copied earlier is still available. The Hub keeps trying on schedule." }
             }))
         }
-        (ui::section("Status", "", html! {
+        (ui::section("Status", html! {
             (viz::path("How content reaches machines", &[
                 Stop::new("Upstream", host, tone),
                 Stop::new(if pull_through { "Fetched on request" } else { "Copied on schedule" }, cx.registry_slug()?, Tone::Good),
@@ -58,7 +57,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             ])))
             p { a href=(cx.page_href("operations")) { "See copy operations" } }
         }))
-        (ui::section_with("Settings", "", ui::button_secondary("Edit mirror", &cx.action_href("mirror-set")), ui::facts(&[
+        (ui::section_with("Settings", ui::button_secondary("Edit mirror", &cx.action_href("mirror-set")), ui::facts(&[
             ("Copies from", html! { (mirror.source_url) }),
             ("Content", html! { @if mirror.refspec == EVERYTHING { "Everything" } @else { code { (mirror.refspec) } } }),
             ("How", html! { (mode_label(pull_through)) }),
@@ -66,7 +65,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             ("Signatures", html! { (signature_label(&mirror.signature_policy)) }),
             ("Sign-in", html! { @if mirror.auth_secret_ref.is_empty() { "None, the upstream is public" } @else { "Uses a stored credential" } }),
         ])))
-        (ui::section_with("Stop mirroring", "Content that was already copied stays in this registry.",
+        (ui::section_with("Stop mirroring",
             ui::button_danger("Remove mirror", &cx.action_href("mirror-remove")), html! {}))
     };
     Ok(Page::new("Upstream mirror", body).lead(lead).action_if(
@@ -234,7 +233,6 @@ impl Action for SetMirror {
             )
             .step(
                 Step::new("Content and safety")
-                    .about("The defaults suit almost everyone.")
                     .field(
                         Field::cards("content", "What should be copied?", content)
                             .value(if some { "some" } else { "all" })
@@ -423,12 +421,7 @@ impl Action for SyncMirror {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let mirror = existing(cx).await?;
-        Ok(Form::new("Copy from upstream now", cx.page_href("mirror"))
-            .intro(format!(
-                "The Hub checks {} right away instead of waiting for the schedule.",
-                host(&mirror.source_url)
-            ))
-            .submit("Copy now"))
+        Ok(Form::new("Copy from upstream now", cx.page_href("mirror")).submit("Copy now"))
     }
 
     async fn plan(&self, cx: &Cx, _values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -493,7 +486,6 @@ impl Action for RemoveMirror {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let mirror = existing(cx).await?;
         Ok(Form::new("Remove the mirror", cx.page_href("mirror"))
-            .intro("You can set it up again later.")
             .field(Field::hidden("version", mirror.resource_version)))
     }
 

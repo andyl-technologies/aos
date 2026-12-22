@@ -34,18 +34,18 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let change = |key: &str, label: &str| ui::button_secondary(label, &cx.action_href(key));
     let body = html! {
         (preview("How every page is framed", &settings))
-        (ui::section_with("Name", "Shown at the top of every page and in browser tabs.", change("branding-name", "Change name"), ui::facts(&[
+        (ui::section_with("Name", change("branding-name", "Change name"), ui::facts(&[
             ("Site name", html! { (title(&settings)) }),
             ("Tagline", html! { (or_none(&settings.tagline)) }),
         ])))
-        (ui::section_with("Announcement", "A short message above every page, including for visitors who aren't signed in.",
+        (ui::section_with("Announcement",
             change("announcement", if settings.announcement.is_empty() { "Post an announcement" } else { "Change announcement" }),
             html! { p { (or_none(&settings.announcement)) } }))
-        (ui::section_with("Footer links", "Links without an address are left out.", change("footer-links", "Change links"), ui::facts(
+        (ui::section_with("Footer links", change("footer-links", "Change links"), ui::facts(
             &LINKS.iter().map(|(field, _, label)| (*label, html! { (or_none(link(&settings, field))) })).collect::<Vec<_>>(),
         )))
     };
-    Ok(Page::new("Branding", body).lead("Make this Hub recognizable to the people who use it."))
+    Ok(Page::new("Branding", body))
 }
 
 fn title(settings: &pb::InstanceSettings) -> &str {
@@ -77,7 +77,6 @@ fn preview(heading: &str, settings: &pb::InstanceSettings) -> Html {
         .collect();
     ui::section(
         heading,
-        "",
         html! {
             div.hub-identity {
                 strong { (title(settings)) }
@@ -199,15 +198,13 @@ impl Action for ChangeAnnouncement {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let settings = settings::load(cx).await?.values;
-        Ok(Form::new("Announcement", cx.page_href("branding"))
-            .intro("Use it for things everyone should know now, such as planned maintenance. Take it down when it's over.")
-            .field(
-                Field::area("text", "Message", 3)
-                    .hint("Plain text. Leave empty to show no announcement.")
-                    .placeholder("Downloads may be slow on Saturday from 08:00 to 10:00 UTC.")
-                    .value(settings.announcement)
-                    .rule(Rule::MaxLength(ANNOUNCEMENT_LIMIT)),
-            ))
+        Ok(Form::new("Announcement", cx.page_href("branding")).field(
+            Field::area("text", "Message", 3)
+                .hint("Plain text. Leave empty to show no announcement.")
+                .placeholder("Downloads may be slow on Saturday from 08:00 to 10:00 UTC.")
+                .value(settings.announcement)
+                .rule(Rule::MaxLength(ANNOUNCEMENT_LIMIT)),
+        ))
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -257,8 +254,7 @@ impl Action for ChangeFooter {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let settings = settings::load(cx).await?.values;
-        let form = Form::new("Footer links", cx.page_href("branding"))
-            .intro("These appear at the bottom of every page. Leave one blank to hide it.");
+        let form = Form::new("Footer links", cx.page_href("branding"));
         Ok(LINKS.iter().fold(form, |form, (field, _, label)| {
             form.field(
                 Field::text(field, format!("{label} page address"))

@@ -25,7 +25,7 @@
 use anyhow::Result;
 
 use aos_registry_format::channel::PartitionTag;
-use aos_registry_format::object::{encode_loose, hash_object, ObjectKind, Oid};
+use aos_registry_format::object::{ObjectKind, Oid, encode_loose, hash_object};
 use aos_registry_format::tag::{render_tag_payload, verify_signed_tag};
 use aos_registry_format::{sshsig, tag};
 

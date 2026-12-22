@@ -35,7 +35,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let found = search(cx, query, cx.query.get("page")).await?;
 
     let body = html! {
-        (ui::section("Stored objects", "Every build this cache can serve. New uploads can take up to 15 minutes to show here.", html! {
+        (ui::section("Stored objects", html! {
             (search_form(query))
             (results(cx, query, &found))
         }))
@@ -46,9 +46,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 a href=(cx.page_href("gc")) { "clean up the rest" } "." }
         }))
     };
-    let page = Page::new("Objects", body).lead(
-        "Browse the builds stored here, see what each one needs, and find out why it's kept.",
-    );
+    let page = Page::new("Objects", body);
     Ok(match uploader {
         Some(uploader) => uploader.allow_on(page),
         None => page,
@@ -93,13 +91,11 @@ fn results(cx: &Cx, query: &str, found: &pb::SearchCacheResponse) -> Html {
     let empty = if query.is_empty() {
         ui::empty(
             "Nothing is stored yet",
-            "Push a build from the command line, or add files below. If you just uploaded something, check again in a few minutes.",
             Some(ui::button_secondary("See how to push", &cx.route.base_path)),
         )
     } else {
         ui::empty(
             "No object matches",
-            "Check the spelling, or search for part of the name. Objects that were cleaned up no longer appear.",
             Some(ui::button_secondary("Show all objects", &cx.here_with(&[]))),
         )
     };
@@ -147,7 +143,7 @@ async fn details(cx: &Cx, selected: &str) -> Result<Page, PageError> {
         }
     };
     let body = html! {
-        (ui::section("Object", "", ui::facts(&[
+        (ui::section("Object", ui::facts(&[
             ("Store path", ui::copyable(&format!("/nix/store/{}", full_name(&object)))),
             ("Download size", html! { (bytes(object.file_size)) }),
             ("Unpacked size", html! { (bytes(object.nar_size)) }),
@@ -155,22 +151,18 @@ async fn details(cx: &Cx, selected: &str) -> Result<Page, PageError> {
             ("Added", ui::time(object.uploaded_at)),
             ("Signed", html! { @if object.signature.is_empty() { (ui::badge(Tone::Warn, "Not signed")) } @else { (ui::badge(Tone::Good, "Signed")) } }),
         ])))
-        (ui::section_with("Why it's kept", "Cleanup never deletes an object while a reason to keep it exists.", pin,
+        (ui::section_with("Why it's kept", pin,
             kept(cx, &retention, &pins, connected)))
-        (ui::section("What it needs", "Everything a machine downloads along with this object.", needs(cx, &object, &closure)))
+        (ui::section("What it needs", needs(cx, &object, &closure)))
         (technical(&object))
     };
     Ok(Page::new(display_name(&object).to_string(), body)
-        .lead("One stored build.")
         .action(ui::button_secondary("All objects", &cx.here_with(&[]))))
 }
 
 fn missing(cx: &Cx, selected: &str) -> Page {
     let body = ui::empty(
         "This cache doesn't hold that object",
-        &format!(
-            "Nothing matches {selected}. It may have been cleaned up, or never uploaded here."
-        ),
         Some(ui::button_secondary("Show all objects", &cx.here_with(&[]))),
     );
     Page::new("Object not found", body)

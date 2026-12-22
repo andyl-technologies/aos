@@ -474,7 +474,8 @@ pub(super) async fn browse_dispatch(
             "containers/manifest" => browse::container_manifest(&svc, &headers, &slug, &q).await,
             "channels" => browse::channels(&svc, &headers, &slug, &q).await,
             "releases" => browse::releases(&svc, &headers, &slug, &q).await,
-            "health" => browse::health(&svc, &headers, &slug).await,
+            // Diagnostics moved to settings, which checks permissions itself.
+            "health" => Rendered::Redirect(format!("/{slug}/-/settings")),
             other => {
                 if let Some(name) = other.strip_prefix("packages/").filter(|n| !n.is_empty()) {
                     browse::package(&svc, &headers, &slug, name, &q).await

@@ -364,7 +364,6 @@ fn form_page(
             div data-auto-review[skips_to_review] { (form.render(&cx.csrf, values, errors)) }
         },
     );
-    page.lead.clone_from(&form.intro);
     page.focused = true;
     page.section.clone_from(&form.cancel);
     html_response(

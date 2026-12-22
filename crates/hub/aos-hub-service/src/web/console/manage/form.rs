@@ -622,7 +622,6 @@ fn best_unit(value: &str, units: &[(i64, &str)]) -> (String, i64) {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Step {
     title: String,
-    about: String,
     fields: Vec<Field>,
     aside: Option<Html>,
 }
@@ -636,19 +635,13 @@ impl Step {
         }
     }
 
-    /// Explains what the step decides and why it matters.
-    pub(crate) fn about(mut self, about: impl Into<String>) -> Self {
-        self.about = about.into();
-        self
-    }
-
     /// Adds a field.
     pub(crate) fn field(mut self, field: Field) -> Self {
         self.fields.push(field);
         self
     }
 
-    /// Adds supporting material, such as a diagram, below the explanation.
+    /// Adds supporting material, such as a diagram, above the fields.
     pub(crate) fn aside(mut self, aside: Html) -> Self {
         self.aside = Some(aside);
         self
@@ -659,7 +652,6 @@ impl Step {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Form {
     pub(crate) title: String,
-    pub(crate) intro: String,
     pub(crate) steps: Vec<Step>,
     pub(crate) submit: String,
     pub(crate) cancel: String,
@@ -674,12 +666,6 @@ impl Form {
             submit: "Review changes".to_string(),
             ..Self::default()
         }
-    }
-
-    /// Explains the outcome in a sentence or two.
-    pub(crate) fn intro(mut self, intro: impl Into<String>) -> Self {
-        self.intro = intro.into();
-        self
     }
 
     /// Overrides the submit label.
@@ -765,7 +751,6 @@ impl Form {
                 @for (index, step) in self.steps.iter().enumerate() {
                     section.form-step data-step=(index) {
                         @if !step.title.is_empty() { h2 tabindex="-1" { (step.title) } }
-                        @if !step.about.is_empty() { p.step-about { (step.about) } }
                         @if let Some(aside) = &step.aside { (aside) }
                         @for field in &step.fields { (field.render(values, errors)) }
                     }

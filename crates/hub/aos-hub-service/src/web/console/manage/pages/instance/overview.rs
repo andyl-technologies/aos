@@ -100,7 +100,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     };
     let body = html! {
         (attention(&findings, &unchecked))
-        (ui::section("Settings at a glance", "", ui::facts(&[
+        (ui::section("Settings at a glance", ui::facts(&[
             ("Who can join", html! { a href=(cx.page_href("identity")) { (identity::policy_label(&settings.signup_policy)) } }),
             ("Passwords", html! { a href=(cx.page_href("identity")) { @if settings.password_login { "Allowed" } @else { "Turned off" } } }),
             ("Cache list for signed-out visitors", html! { a href=(cx.page_href("resource-defaults")) { @if settings.caches_public { "Shown" } @else { "Hidden" } } }),
@@ -108,7 +108,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             ("Announcement", html! { a href=(cx.page_href("branding")) { @if settings.announcement.is_empty() { "None" } @else { "Showing" } } }),
         ])))
         (infrastructure(cx, &inventory))
-        (ui::section_with("Maintenance", "The Hub checks itself, recovers interrupted uploads, and cleans up on a schedule.",
+        (ui::section_with("Maintenance",
             ui::button_secondary("Run maintenance now", &cx.action_href("maintenance-run")),
             html! { p { a href=(cx.page_href("operations")) { "See background work" } } }))
         details.technical {
@@ -127,7 +127,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
 fn attention(findings: &[Finding], unchecked: &[&str]) -> Html {
     ui::section(
         "Needs attention",
-        "",
         html! {
             @if findings.is_empty() && unchecked.is_empty() {
                 p { (ui::badge(Tone::Good, "All clear")) " Nothing needs your attention." }
@@ -163,7 +162,6 @@ fn infrastructure(cx: &Cx, inventory: &[(&str, &str, Option<usize>)]) -> Html {
         .collect();
     ui::section(
         "Shared infrastructure",
-        "Storage and addresses this Hub owns and can share with organizations.",
         html! {
             (ui::table("Shared infrastructure", &["Part", "What it is", "Set up"], &rows, html! {}))
             p { a href=(cx.page_href("defaults")) { "Choose which of these new registries and caches use" } }

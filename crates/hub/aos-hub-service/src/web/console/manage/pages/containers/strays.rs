@@ -43,7 +43,6 @@ pub(super) async fn section(cx: &Cx) -> Result<Html, PageError> {
     let repair = cx.query.get("repair");
     Ok(ui::section(
         "Stray files",
-        "Files in container storage that the Hub has no record of, such as leftovers of interrupted uploads. A normal cleanup doesn't touch them.",
         html! {
             @if !repair.is_empty() { (outcome(cx, repair).await?) }
             (body)

@@ -49,19 +49,16 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         @if panels.is_empty() {
             (ui::empty(
                 "No registry uses this cache yet",
-                "Connect one to let its clients download from here, and to protect its releases from cleanup.",
                 can_connect.then(|| ui::button("Connect a registry", &cx.action_href("cache-connect"))),
             ))
         }
         @for panel in &panels { (panel) }
         (ui::pager(first.as_deref(), next.as_deref()))
     };
-    Ok(Page::new("Connected registries", body)
-        .lead("See which registries send their clients here, what this cache keeps for them, and what's still missing.")
-        .action_if(
-            can_connect && !panels.is_empty(),
-            ui::button("Connect a registry", &cx.action_href("cache-connect")),
-        ))
+    Ok(Page::new("Connected registries", body).action_if(
+        can_connect && !panels.is_empty(),
+        ui::button("Connect a registry", &cx.action_href("cache-connect")),
+    ))
 }
 
 /// Loads what a registry needs and what's stored, if the viewer may see it.
@@ -106,7 +103,6 @@ fn panel(
 
     ui::section_with(
         registry,
-        "",
         ui::button_secondary("View registry", &format!("/{registry}")),
         html! {
             (ui::facts(&[

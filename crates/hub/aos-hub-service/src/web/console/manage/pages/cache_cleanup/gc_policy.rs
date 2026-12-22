@@ -52,7 +52,6 @@ pub(super) fn section(cx: &Cx, policy: &pb::CacheGcPolicy, cache: &pb::BinaryCac
     );
     ui::section_with(
         "Cleanup settings",
-        "",
         edit,
         html! {
             (ui::facts(&[
@@ -111,7 +110,6 @@ impl Action for EditPolicy {
         ];
 
         Ok(Form::new("Cleanup settings", cx.page_href("gc"))
-            .intro("These settings never override a keep rule or pin.")
             .step(
                 Step::new("When objects may go")
                     .field(or_zero(
@@ -135,7 +133,6 @@ impl Action for EditPolicy {
             )
             .step(
                 Step::new("Targets")
-                    .about("Targets don't stop uploads and never delete anything that's kept. Leave them blank for none.")
                     .field(
                         Field::size("max_bytes", "Size target")
                             .base_units(limit(policy.soft_max_bytes))
@@ -150,7 +147,6 @@ impl Action for EditPolicy {
             )
             .step(
                 Step::new("How deletions run")
-                    .about("The defaults suit most storage providers.")
                     .field(
                         Field::text("concurrency", "Deletions at the same time")
                             .hint("Lower this if your storage provider limits requests.")

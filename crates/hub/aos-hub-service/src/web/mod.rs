@@ -16,7 +16,7 @@
 //! - [`browse_pages`] — the *rich*, session-aware browse renderer lifted from
 //!   the native hub: the searchable/sortable package index, the data-rich
 //!   package detail with closure resolution, the channel partition grid and
-//!   bucket calculator, and the per-registry health page. It renders from the
+//!   bucket calculator. It renders from the
 //!   [`db`](aos_hub_db::db) record types (richer than the proto read shapes)
 //!   and threads the signed-in identity via an explicit
 //!   [`SessionIndicator`](console_render::SessionIndicator), superseding the

@@ -25,7 +25,7 @@ pub(super) async fn view(cx: &Cx) -> Result<Html, PageError> {
     let configure = cx.allows("registry.configure");
     let administration = cx.svc.container_rollout.administration;
     Ok(html! {
-        (ui::section_with("Access", "Whether container tools can pull from and push to this registry.", html! {
+        (ui::section_with("Access", html! {
             @if configure { (ui::button_secondary(if namespace.enabled { "Turn off" } else { "Turn on" }, &cx.action_href("container-access"))) }
         }, html! {
             (ui::facts(&[
@@ -35,7 +35,7 @@ pub(super) async fn view(cx: &Cx) -> Result<Html, PageError> {
             @if !cx.svc.container_rollout.pull { (unavailable("Pulling images")) }
             @if !cx.svc.container_rollout.push { (unavailable("Pushing images")) }
         }))
-        (ui::section_with("How long images are kept", "Images that nothing uses anymore stay for a while, in case someone still needs them. Cleanup deletes them afterwards.", html! {
+        (ui::section_with("How long images are kept", html! {
             @if configure && administration { (ui::button_secondary("Change", &cx.action_href("container-retention"))) }
         }, html! {
             (ui::facts(&[
@@ -205,7 +205,6 @@ impl Action for SetRetention {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let policy = load_retention(cx).await?;
         Ok(Form::new("How long images are kept", view_href(cx, "settings"))
-            .intro("These settings only affect images that no tag and no release uses. Nothing is deleted until someone runs a cleanup.")
             .field(Field::hidden("version", policy.resource_version))
             .field(
                 Field::duration("untagged", "Keep images without a tag for")

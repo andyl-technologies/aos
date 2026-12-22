@@ -92,11 +92,10 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
     let add = html! { @if can_decide { (ui::button_secondary("Record a decision", &cx.action_href("risk-record"))) } };
     Ok(ui::section_with(
         "Accepted risks",
-        "Vulnerabilities someone reviewed and decided not to fix right away. They stop counting as problems until the decision expires.",
         add,
         html! {
             (ui::filterable("decisions", rows.len(), ui::table("Accepted risks", &["Vulnerability", "Decision", "Status", "Decided by", "Actions"], &rows,
-                ui::empty("No decisions recorded", "Open a scan's results to accept the risk of a vulnerability you've looked into.", None))))
+                ui::empty("No decisions recorded", None))))
             p { (toggle) }
         },
     ))
@@ -211,21 +210,26 @@ impl Action for RecordDecision {
             .iter()
             .map(|(value, label, about)| Choice::new(*value, *label).about(*about))
             .collect();
-        Ok(Form::new("Record a decision", assessments::view_href(cx, "decisions"))
-            .intro("Use this once you've looked into a vulnerability and don't plan to update the package right away.")
-            .field(Field::select("finding", "Vulnerability", findings).hint(hint).required())
-            .field(Field::cards("decision", "What did you conclude?", decisions).required())
-            .field(
-                Field::area("reason", "Why?", 4)
-                    .hint("Write it for an auditor who reads it a year from now.")
-                    .required(),
-            )
-            .field(
-                Field::duration("lifetime", "Look at it again after")
-                    .hint("Then it counts as a problem again until someone decides anew.")
-                    .base_units(DEFAULT_LIFETIME)
-                    .required(),
-            ))
+        Ok(
+            Form::new("Record a decision", assessments::view_href(cx, "decisions"))
+                .field(
+                    Field::select("finding", "Vulnerability", findings)
+                        .hint(hint)
+                        .required(),
+                )
+                .field(Field::cards("decision", "What did you conclude?", decisions).required())
+                .field(
+                    Field::area("reason", "Why?", 4)
+                        .hint("Write it for an auditor who reads it a year from now.")
+                        .required(),
+                )
+                .field(
+                    Field::duration("lifetime", "Look at it again after")
+                        .hint("Then it counts as a problem again until someone decides anew.")
+                        .base_units(DEFAULT_LIFETIME)
+                        .required(),
+                ),
+        )
     }
 
     async fn check(&self, _cx: &Cx, values: &Values) -> Result<Errors, PageError> {

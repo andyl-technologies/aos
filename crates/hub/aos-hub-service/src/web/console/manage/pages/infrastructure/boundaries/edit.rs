@@ -46,19 +46,12 @@ impl Action for AddPolicy {
             id_field(Kind::Policy),
         ]
         .into_iter()
-        .fold(
-            Step::new("Advanced").about("The suggested answers suit most setups."),
-            Step::field,
-        );
-        let proof = proof_fields(None).into_iter().fold(
-            Step::new("Proxy").about(
-                "Only needed when a proxy in front of the endpoint checks who is connecting. The Hub then has to be sure that a request really came through it.",
-            ),
-            Step::field,
-        );
+        .fold(Step::new("Advanced"), Step::field);
+        let proof = proof_fields(None)
+            .into_iter()
+            .fold(Step::new("Proxy"), Step::field);
 
         Ok(Form::new("Add a network policy", cx.page_href("boundaries"))
-            .intro("Describe a network once, then reuse it for every endpoint that only that network should reach.")
             .step(
                 Step::new("Who can connect")
                     .field(Field::cards("kind", "Who should be able to connect?", kinds).required())
@@ -248,7 +241,6 @@ impl Action for RevisePolicy {
             format!("Change the rules of {}", policy_name(&policy)),
             detail_href(cx, Kind::Policy, id),
         )
-        .intro("This writes a new version. The current rules stay in effect until you switch.")
         .field(Field::hidden("id", id))
         .field(ranges);
         Ok(proof_fields(base.trusted_ingress.as_ref())

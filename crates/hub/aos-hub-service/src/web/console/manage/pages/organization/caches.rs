@@ -84,17 +84,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "Binary caches",
         HEADERS,
         &rows(&caches),
-        ui::empty(
-            "No caches yet",
-            "A binary cache stores finished builds, so machines and CI download them instead of building again.",
-            can_create.then(|| create.clone()),
-        ),
+        ui::empty("No caches yet", can_create.then(|| create.clone())),
     );
     Ok(Page::new(
         "Binary caches",
         ui::filterable("caches", caches.len(), table),
     )
-    .lead("Caches store finished builds, so nobody has to build the same thing twice.")
     .action_if(can_create && !caches.is_empty(), create))
 }
 
@@ -133,7 +128,6 @@ impl Action for CreateCache {
             .map(|(value, label, about)| Choice::new(*value, *label).about(*about))
             .collect();
         Ok(Form::new("Create a binary cache", cx.page_href("caches"))
-            .intro("You can change everything except the address later.")
             .step(
                 Step::new("Name")
                     .field(
@@ -151,13 +145,11 @@ impl Action for CreateCache {
             )
             .step(
                 Step::new("Visibility")
-                    .about("Builds can contain private source code or configuration. Start private if you're unsure.")
                     .field(visibility_field("cache")),
             )
             .step(storage::step(cx, "cache").await?)
             .step(
                 Step::new("Fine-tuning")
-                    .about("The defaults suit almost everyone. Change them only if you have a reason to.")
                     .field(Field::cards("compression", "How are uploads compressed?", compressions).value("zstd").required())
                     .field(
                         Field::text("priority", "Priority")
@@ -299,7 +291,7 @@ impl Action for CreateCache {
         Ok(Receipt::done("Cache created", cx.page_href("caches"))
             .page(html! {
                 (storage)
-                (ui::section("What's next", "", html! {
+                (ui::section("What's next", html! {
                     ol {
                         li { a href=(settings("placements")) { "Choose where uploads go" } ", once storage has been checked." }
                         li { a href=(settings("signing")) { "Set a signing key" } ", so machines can trust what they download." }

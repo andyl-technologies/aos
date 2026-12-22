@@ -30,7 +30,6 @@ pub(super) async fn section(cx: &Cx, registry: &pb::Registry) -> Html {
     let Ok((metadata, _)) = load(cx).await else {
         return ui::section(
             "Name and description",
-            about,
             html! { p.dim { "The signed description can't be read right now. Try again in a moment." } },
         );
     };
@@ -39,7 +38,6 @@ pub(super) async fn section(cx: &Cx, registry: &pb::Registry) -> Html {
     };
     ui::section_with(
         "Name and description",
-        about,
         edit,
         ui::facts(&[
             ("Name", html! { (metadata.name) }),
@@ -100,7 +98,6 @@ impl Action for EditDetails {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let (metadata, _) = load(cx).await?;
         Ok(Form::new("Edit registry details", cx.route.base_path.clone())
-            .intro("Visitors see these on the registry's public pages.")
             .step(
                 Step::new("Name")
                     .field(
@@ -126,7 +123,6 @@ impl Action for EditDetails {
             )
             .step(
                 Step::new("Releases and support")
-                    .about("Both are optional.")
                     .field(
                         Field::combobox("default_release", "Default release")
                             .hint("The version visitors see first. Leave it empty to always show the newest.")

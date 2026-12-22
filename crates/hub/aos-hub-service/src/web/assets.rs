@@ -15,9 +15,9 @@
 //! filenames contain the bundle's content identity and use immutable caching.
 
 use axum::extract::Path;
-use axum::http::{HeaderMap, StatusCode};
 #[cfg(feature = "embedded-assets")]
 use axum::http::header;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
 /// The single first-party stylesheet (`/_assets/style.css`).
@@ -351,32 +351,38 @@ fn upload_engine_response(headers: &HeaderMap) -> Response {
 
 #[cfg(feature = "embedded-assets")]
 fn accepts_gzip(headers: &HeaderMap) -> bool {
-    headers.get_all(header::ACCEPT_ENCODING).iter().any(|value| {
-        value.to_str().ok().is_some_and(|raw| {
-            raw.split(',').any(|entry| {
-                let mut parts = entry.split(';');
-                let coding = parts.next().map_or("", str::trim);
-                if !coding.eq_ignore_ascii_case("gzip") && !coding.eq_ignore_ascii_case("x-gzip") {
-                    return false;
-                }
-                // Respect explicit rejection (`q=0`, `q=0.0`, `q=0.000`).
-                for param in parts {
-                    if let Some((key, val)) = param.split_once('=')
-                        && key.trim().eq_ignore_ascii_case("q")
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .any(|value| {
+            value.to_str().ok().is_some_and(|raw| {
+                raw.split(',').any(|entry| {
+                    let mut parts = entry.split(';');
+                    let coding = parts.next().map_or("", str::trim);
+                    if !coding.eq_ignore_ascii_case("gzip")
+                        && !coding.eq_ignore_ascii_case("x-gzip")
                     {
-                        let q = val.trim();
-                        if q == "0"
-                            || q.strip_prefix("0.")
-                                .is_some_and(|frac| !frac.is_empty() && frac.bytes().all(|b| b == b'0'))
+                        return false;
+                    }
+                    // Respect explicit rejection (`q=0`, `q=0.0`, `q=0.000`).
+                    for param in parts {
+                        if let Some((key, val)) = param.split_once('=')
+                            && key.trim().eq_ignore_ascii_case("q")
                         {
-                            return false;
+                            let q = val.trim();
+                            if q == "0"
+                                || q.strip_prefix("0.").is_some_and(|frac| {
+                                    !frac.is_empty() && frac.bytes().all(|b| b == b'0')
+                                })
+                            {
+                                return false;
+                            }
                         }
                     }
-                }
-                true
+                    true
+                })
             })
         })
-    })
 }
 
 #[cfg(feature = "embedded-assets")]
@@ -483,7 +489,10 @@ mod tests {
         let mut headers = HeaderMap::new();
         assert!(!accepts_gzip(&headers));
 
-        headers.insert(header::ACCEPT_ENCODING, "br, gzip, deflate".parse().unwrap());
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            "br, gzip, deflate".parse().unwrap(),
+        );
         assert!(accepts_gzip(&headers));
 
         headers.insert(header::ACCEPT_ENCODING, "gzip;q=0, br".parse().unwrap());

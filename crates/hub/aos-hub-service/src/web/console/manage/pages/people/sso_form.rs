@@ -142,7 +142,6 @@ pub(super) struct ConfigureSso;
 fn provider_step(cx: &Cx, current: &pb::IdentityProvider) -> Step {
     let connected = !current.issuer.is_empty();
     Step::new("Provider")
-        .about("At your identity provider, add a web application that uses OpenID Connect with the authorization code flow. It has to sign tokens with RS256, which is the usual default.")
         .aside(html! {
             (ui::note(Tone::Quiet, "Use this redirect address there", ui::copyable(&sso::redirect_uri(cx))))
         })
@@ -219,7 +218,6 @@ fn application_step(current: &pb::IdentityProvider) -> Step {
         "none"
     };
     Step::new("Application")
-        .about("Your provider shows these after you add the application.")
         .field(
             Field::text("client_id", "Client ID")
                 .value(&current.client_id)
@@ -263,7 +261,6 @@ fn people_step(current: &pb::IdentityProvider) -> Step {
         "mapped"
     };
     Step::new("Roles")
-        .about("Every sign-in through your provider sets the person's role on the whole organization. It replaces a role you gave them on the Members page.")
         .field(
             Field::switch("allow_jit", "Create accounts for new people")
                 .hint("Otherwise, people need a Hub account before they can sign in this way.")
@@ -313,7 +310,6 @@ fn people_step(current: &pb::IdentityProvider) -> Step {
 
 fn requirement_step(current: &pb::IdentityProvider) -> Step {
     Step::new("Requirement")
-        .about("Start with optional. Once you've signed in this way yourself, come back and require it.")
         .field(
             Field::cards(
                 "enforce",
@@ -363,7 +359,6 @@ impl Action for ConfigureSso {
         );
         let current = current.unwrap_or_default();
         Ok(Form::new(title, cx.page_href("sso"))
-            .intro("Keep your identity provider's admin page open in another tab.")
             .step(provider_step(cx, &current))
             .step(application_step(&current))
             .step(people_step(&current))

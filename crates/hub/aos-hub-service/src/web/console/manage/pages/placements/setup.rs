@@ -49,7 +49,7 @@ impl Action for Add {
             "A second copy in another place keeps downloads working when the first has problems."
         };
 
-        let mut place = Step::new("Where").about("Pick the storage and give this copy a name.");
+        let mut place = Step::new("Where");
         if storage.is_empty() {
             place = place.aside(no_storage(cx));
         }
@@ -76,7 +76,6 @@ impl Action for Add {
             );
 
         Ok(Form::new(title, cx.page_href("placements"))
-            .intro(intro)
             .step(place)
             .step(contents_step())
             .step(use_step(&topology)))
@@ -228,7 +227,6 @@ fn contents_step() -> Step {
 
 fn use_step(topology: &Topology) -> Step {
     Step::new("How it's used")
-        .about("The suggested settings suit most copies, and you can change the first three later.")
         .field(
             Field::cards(
                 "state",
@@ -508,7 +506,6 @@ impl Action for Edit {
             format!("Change settings of {}", copy.name),
             copy_href(cx, &copy.name),
         )
-        .intro(format!("Stored in {}. The storage, folder, and what it holds can't be changed; add another copy for that.", location(&copy)))
         .field(Field::hidden("copy", &copy.name));
 
         if desired_state(&copy) != "draining" {

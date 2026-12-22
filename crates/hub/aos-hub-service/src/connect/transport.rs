@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use aos_hub_api::{CONNECT_PROTOCOL_VERSION, CONNECT_PROTOCOL_VERSION_HEADER};
-use axum::body::Bytes;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::de::DeserializeOwned;
+use axum::body::Bytes;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 #[cfg(target_arch = "wasm32")]
 use send_wrapper::SendWrapper;
@@ -17,7 +17,6 @@ use crate::service::{RpcError, RpcService};
 
 /// Maximum buffered body size for every unary Connect request on both shells.
 pub const CONNECT_REQUEST_BODY_LIMIT_BYTES: usize = 8 * 1024 * 1024;
-
 
 // --- The wasm `Send` bridge ---------------------------------------------------
 //
@@ -124,11 +123,11 @@ pub(super) fn error_response(err: &RpcError) -> Response {
     if matches!(
         status,
         StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-    )
-        && let Some(retry_after_secs) = err.retry_after_secs()
-            && let Ok(value) = HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
-                response.headers_mut().insert(header::RETRY_AFTER, value);
-            }
+    ) && let Some(retry_after_secs) = err.retry_after_secs()
+        && let Ok(value) = HeaderValue::from_str(&retry_after_secs.max(1).to_string())
+    {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
     response
 }
 
@@ -171,11 +170,12 @@ pub(super) fn validate_connect_headers(headers: &HeaderMap) -> Result<(), Respon
 
     let mut encodings = headers.get_all(header::CONTENT_ENCODING).iter();
     if let Some(encoding) = encodings.next()
-        && (encodings.next().is_some() || !encoding.as_bytes().eq_ignore_ascii_case(b"identity")) {
-            return Err(error_response(&RpcError::Unimplemented(
-                "unsupported Content-Encoding; supported encodings: identity".to_string(),
-            )));
-        }
+        && (encodings.next().is_some() || !encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
+        return Err(error_response(&RpcError::Unimplemented(
+            "unsupported Content-Encoding; supported encodings: identity".to_string(),
+        )));
+    }
 
     let mut versions = headers.get_all(CONNECT_PROTOCOL_VERSION_HEADER).iter();
     let version = versions

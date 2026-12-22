@@ -49,7 +49,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let body = html! {
         (ui::section_with(
             "Delete this organization",
-            "Everything in it stops working at once.",
             ui::button_danger("Delete organization", &cx.action_href("organization-delete")),
             html! {
                 @if contents.is_empty() {
@@ -69,7 +68,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 }
             },
         ))
-        (ui::section("Something smaller?", "", html! {
+        (ui::section("Something smaller?", html! {
             ul {
                 li { "To stop one registry or cache, delete it from its own settings." }
                 @if cx.allows("members.manage") {

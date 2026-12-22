@@ -4,7 +4,7 @@ use aos_assessment::evaluator::PackageAssessmentV1;
 use aos_assessment::model::AssessmentProfile;
 use aos_hub_db::db::AssessmentHeadRecord;
 
-use super::super::{pb, Permission, RpcError, RpcService};
+use super::super::{Permission, RpcError, RpcService, pb};
 
 impl RpcService {
     /// Returns keyset-paginated latest assessment heads for a registry.

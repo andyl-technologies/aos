@@ -7,12 +7,12 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use aos_release_format::receipt::{
-    verify_signed_receipt_with_key, ChannelReceipt, PublicationReceipt, StagingTestApproval,
+    ChannelReceipt, PublicationReceipt, StagingTestApproval, verify_signed_receipt_with_key,
 };
-use aos_release_format::receipt::{SignedEnvelope, RECEIPT_SIGNATURE_DOMAIN, SIGNED_RECEIPT};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use aos_release_format::receipt::{RECEIPT_SIGNATURE_DOMAIN, SIGNED_RECEIPT, SignedEnvelope};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde::Deserialize;
 use serde::Serialize;
@@ -378,10 +378,12 @@ mod tests {
         let role_confused =
             String::from_utf8(aos_release_format::canonical::to_vec(&role_confused).unwrap())
                 .unwrap();
-        assert!(authority
-            .verify_publication(&receipt, &role_confused)
-            .await
-            .is_err());
+        assert!(
+            authority
+                .verify_publication(&receipt, &role_confused)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -411,16 +413,18 @@ mod tests {
     #[test]
     fn authority_rejects_reused_publication_and_channel_material() {
         let seed = STANDARD.encode([7_u8; 32]);
-        assert!(Ed25519ReleaseEvidenceAuthority::from_base64(
-            "deployment",
-            "publication-key",
-            &seed,
-            "channel-key",
-            &seed,
-            BTreeMap::new(),
-            BTreeMap::new(),
-        )
-        .is_err());
+        assert!(
+            Ed25519ReleaseEvidenceAuthority::from_base64(
+                "deployment",
+                "publication-key",
+                &seed,
+                "channel-key",
+                &seed,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -479,9 +483,11 @@ mod tests {
             .unwrap();
         let mut changed = receipt;
         changed.report_digest = Sha256Digest::of_bytes(b"changed");
-        assert!(authority
-            .verify_qualification(&changed, &envelope)
-            .await
-            .is_err());
+        assert!(
+            authority
+                .verify_qualification(&changed, &envelope)
+                .await
+                .is_err()
+        );
     }
 }

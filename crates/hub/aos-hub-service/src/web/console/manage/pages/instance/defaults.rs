@@ -34,25 +34,23 @@ const POLICIES: &[(&str, &str, &str)] = &[
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let settings = settings::load(cx).await?.values;
     let body = html! {
-        (ui::section("For new registries", "Existing registries keep their own setting.", ui::facts(&[
+        (ui::section("For new registries", ui::facts(&[
             ("Search engines and AI", html! { (policy_label(&settings.default_crawl_policy)) }),
         ])))
-        (ui::section("For everyone", "These apply to the whole Hub at once.", ui::facts(&[
+        (ui::section("For everyone", ui::facts(&[
             ("Largest single upload", html! {
                 (upload_label(settings.max_upload_bytes.min(largest_upload())))
                 " " span.dim { "Larger cache objects are sent in parts and aren't affected." }
             }),
             ("Cache list for signed-out visitors", html! { @if settings.caches_public { "Shown" } @else { "Hidden" } }),
         ])))
-        (ui::section("Storage and delivery", "Which storage and address new registries and caches use is set separately.",
+        (ui::section("Storage and delivery",
             html! { p { a href=(cx.page_href("defaults")) { "Storage and delivery defaults" } } }))
     };
-    Ok(Page::new("Resource defaults", body)
-        .lead("What new registries start with, and the limits everyone shares.")
-        .action(ui::button(
-            "Change",
-            &cx.action_href("resource-defaults-edit"),
-        )))
+    Ok(Page::new("Resource defaults", body).action(ui::button(
+        "Change",
+        &cx.action_href("resource-defaults-edit"),
+    )))
 }
 
 pub(super) fn policy_label(policy: &str) -> &str {

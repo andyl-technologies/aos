@@ -33,11 +33,10 @@ pub(super) async fn view(cx: &Cx) -> Result<Html, PageError> {
     Ok(html! {
         (ui::section_with(
             "Deployment reporters",
-            "A reporter is an account that tells the Hub which package features are active in one deployment, such as “production”. Package pages then show what's really running.",
             html! { @if cx.allows("registry.configure") { (ui::button_secondary("Set a reporter", &cx.action_href("reporter-set"))) } },
             html! { @if let Some(reporter) = reporter { (reporter_facts(cx, deployment, reporter.as_ref())) } },
         ))
-        (ui::section("Latest report", "Look up what a deployment last reported for one exact package.", html! {
+        (ui::section("Latest report", html! {
             @if cx.allows("audit.read") {
                 (lookup_form(cx).await?)
                 @if !deployment.is_empty() && !cx.query.get("package").is_empty() { (report(cx, deployment).await?) }
@@ -121,11 +120,7 @@ async fn report(cx: &Cx, deployment: &str) -> Result<Html, PageError> {
     let report = match result {
         Ok(report) => report,
         Err(RpcError::NotFound(_)) => {
-            return Ok(ui::empty(
-                "No current report",
-                "Either the package, version, and platform don't match a published build, or the deployment hasn't reported recently.",
-                None,
-            ));
+            return Ok(ui::empty("No current report", None));
         }
         Err(RpcError::InvalidArgument(message)) => {
             return Ok(ui::note(
@@ -221,7 +216,6 @@ impl Action for SetReporter {
             "Set a deployment reporter",
             assessments::view_href(cx, "deployments"),
         )
-        .intro("Each deployment has one reporter. Setting another one replaces it.")
         .field(
             Field::text("deployment", "Deployment")
                 .hint("The name the reporting tool uses, such as production or lab-3.")

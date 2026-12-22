@@ -237,10 +237,7 @@ fn parse_date(text: &str) -> Option<i64> {
 /// Renders the log, newest first.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let filter = Filter::read(&cx.query);
-    let page = |body: Html| {
-        Page::new("Audit log", body)
-            .lead("Who changed what, and when. Entries can't be edited or removed. Some changes aren't recorded here yet, including access tokens, signing keys, and storage credentials.")
-    };
+    let page = |body: Html| Page::new("Audit log", body);
     let (since, before) = match filter.range() {
         Ok(range) => range,
         Err(problem) => {
@@ -297,15 +294,10 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .map(|entry| row(cx, places.as_ref(), &emails, entry))
         .collect();
     let empty = if filter.parameters().is_empty() {
-        ui::empty(
-            "Nothing has happened yet",
-            "Changes to settings, people, and releases appear here.",
-            None,
-        )
+        ui::empty("Nothing has happened yet", None)
     } else {
         ui::empty(
             "No matching entries",
-            "Try a longer period, or fewer filters. People are found by their complete email address.",
             Some(ui::button_secondary("Clear filters", &cx.here_with(&[]))),
         )
     };

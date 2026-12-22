@@ -78,17 +78,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "Service accounts",
         &["Name", "Created", "Actions"],
         &rows,
-        ui::empty(
-            "No service accounts yet",
-            "Give CI pipelines and other automation an account of their own, so they keep working when a person leaves.",
-            can_edit.then(|| create.clone()),
-        ),
+        ui::empty("No service accounts yet", can_edit.then(|| create.clone())),
     );
 
     let body = html! {
         (ui::section(
             "People",
-            "People sign in with their own account and get a role.",
             html! {
                 p {
                     a href=(cx.page_href("members")) { "Manage members and invitations" }
@@ -98,18 +93,14 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         ))
         (ui::section(
             "Service accounts",
-            "Accounts for automation. They can't sign in; they work through access tokens.",
             ui::filterable("service accounts", rows.len(), table),
         ))
         (ui::section(
             "What each role can do",
-            "Roles apply to people and service accounts alike.",
             roles::reference(),
         ))
     };
-    Ok(Page::new("Identity and access", body)
-        .lead("Everyone and everything that can act in this organization.")
-        .action_if(can_edit && !rows.is_empty(), create))
+    Ok(Page::new("Identity and access", body).action_if(can_edit && !rows.is_empty(), create))
 }
 
 fn reference(account: &pb::ServiceAccount) -> String {
@@ -172,7 +163,6 @@ impl Action for CreateServiceAccount {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         Ok(
             Form::new("Create a service account", cx.page_href("identity"))
-                .intro("It can't do anything until you give it a role and create a token for it.")
                 .field(
                     Field::text("name", "Name")
                         .hint("Say what uses it, such as “release-pipeline”.")

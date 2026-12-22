@@ -75,7 +75,6 @@ pub(super) async fn section(cx: &Cx, places: &Places) -> Result<Html, PageError>
 
     Ok(ui::section(
         "Open invitations",
-        "Links you've created that nobody has used yet.",
         html! {
             (ui::table(
                 "Open invitations",
@@ -126,7 +125,6 @@ impl Action for CreateInvitation {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let places = Places::load(cx).await?;
         Ok(Form::new("Invite someone", cx.page_href("members"))
-            .intro("You'll get a link to send them yourself. The Hub doesn't email it for you.")
             .field(
                 Field::text("email", "Email address")
                     .hint("They have to sign in with this address to accept.")

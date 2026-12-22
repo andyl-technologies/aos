@@ -26,19 +26,18 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let change = |key: &str| ui::button_secondary("Change", &cx.action_href(key));
 
     let body = html! {
-        (ui::section_with("Who can join", "Who may create an organization without being invited.", change("signup-policy"), ui::facts(&[
+        (ui::section_with("Who can join", change("signup-policy"), ui::facts(&[
             ("New organizations", html! { strong { (policy_label(&settings.signup_policy)) } " " span.dim { (policy_about(&settings.signup_policy)) } }),
             ("Allowed email domains", html! { (domains_label(&settings)) }),
         ])))
-        (ui::section_with("Signing in", "", change("signin-policy"), ui::facts(&[
+        (ui::section_with("Signing in", change("signin-policy"), ui::facts(&[
             ("Passwords", sign_in_label(settings.password_login)),
             ("Always available", html! { "Passkeys, emailed sign-in links, and single sign-on where an organization has set it up" }),
             ("Stay signed in for", html! { (session_label(settings.session_lifetime_secs)) }),
         ])))
         (access::administrators(cx).await?)
     };
-    Ok(Page::new("Identity and sign-up", body)
-        .lead("Decide who can join this Hub, how they sign in, and who runs it."))
+    Ok(Page::new("Identity and sign-up", body))
 }
 
 pub(super) fn policy_label(policy: &str) -> &str {
@@ -120,7 +119,6 @@ impl Action for ChangeSignUp {
             .map(|policy| Choice::new(policy, policy_label(policy)).about(policy_about(policy)))
             .to_vec();
         Ok(Form::new("Who can join", cx.page_href("identity"))
-            .intro("This doesn't affect people who already belong to an organization, or anyone you invite.")
             .field(
                 Field::cards("policy", "Who can create an organization?", choices)
                     .value(settings.signup_policy)
@@ -275,7 +273,6 @@ impl Action for ChangeSignIn {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let settings = settings::load(cx).await?.values;
         Ok(Form::new("Signing in", cx.page_href("identity"))
-            .intro("Passkeys, emailed sign-in links, and single sign-on always stay available.")
             .field(
                 Field::switch("password", "Allow signing in with a password")
                     .hint("Turn this off when everyone uses passkeys or single sign-on.")

@@ -1977,7 +1977,6 @@ label.inline {
 }
 .release-suggest .release-suggest-channel { font-weight: 600; }
 .release-link { font-size: .85rem; }
-.registry-utility { margin-left: auto; }
 .support-board { display: flex; flex-wrap: wrap; gap: .7rem; margin: .4rem 0 1.2rem; }
 .support-tile { display: flex; flex-direction: column; gap: .15rem; min-width: 11rem; padding: .7rem .9rem; border: 1px solid var(--rule); border-top: 3px solid var(--rule); text-decoration: none; color: var(--ink); }
 .support-tile:hover { border-color: var(--ink); text-decoration: none; }
@@ -2070,7 +2069,6 @@ label.inline {
   .release-jump { flex-basis: 100%; }
   .release-jump label { flex: 1 1 auto; min-width: 0; }
   .release-jump input[type=search] { width: 100%; max-width: none; box-sizing: border-box; }
-  .registry-utility { margin-left: 0; }
 }
 .rollout-bar { display: block; width: 100%; }
 .rollout-segment { fill: var(--accent); stroke: var(--paper); stroke-width: .3; }

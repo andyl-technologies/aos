@@ -46,7 +46,6 @@ pub(super) fn section(cx: &Cx, topology: &Topology) -> Html {
     let confirm = cx.action_href("matching-confirm");
     ui::section_with(
         "Shared storage",
-        "Two copies can point at the same files through different connections. Confirming that tells the Hub they are interchangeable.",
         html! { @if manages && !rows.is_empty() { (ui::button_secondary("Confirm a pair", &confirm)) } },
         ui::table(
             "Copies that share storage",
@@ -54,7 +53,6 @@ pub(super) fn section(cx: &Cx, topology: &Topology) -> Html {
             &rows,
             ui::empty(
                 "No confirmed pairs",
-                "Most setups don't need this. Use it when two copies are the same bucket and folder.",
                 manages.then(|| ui::button_secondary("Confirm a pair", &confirm)),
             ),
         ),
@@ -80,11 +78,6 @@ impl Action for Confirm {
         let choices = copy_choices(&topology, topology.sources());
         let nothing = choices.len() < 2;
         let form = Form::new("Confirm shared storage", cx.page_href("placements"))
-            .intro(if nothing {
-                "This needs two complete, working copies. Check the contents of your copies first."
-            } else {
-                "The Hub compares where both copies are stored and which files they hold. It only confirms an exact match."
-            })
             .field(
                 Field::select("first", "First copy", choices.clone())
                     .hint("Only complete, working copies are listed.")

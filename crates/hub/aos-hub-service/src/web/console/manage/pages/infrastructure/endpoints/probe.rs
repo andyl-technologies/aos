@@ -31,7 +31,6 @@ pub(super) fn step(current: Option<&EndpointProbeSigningIdentity>) -> Step {
     let reference = current.map_or("", |identity| identity.signer_secret_ref.as_str());
     let public_key = current.map_or("", |identity| identity.public_key.as_str());
     Step::new("Proof of identity")
-        .about("When the Hub checks this address, the endpoint signs the answer with its own key. That's how the Hub knows it reached your endpoint and not someone else's.")
         .aside(html! {
             @if current.is_none() { (instructions()) }
             @else { details { summary { "How to make a new key" } (instructions()) } }

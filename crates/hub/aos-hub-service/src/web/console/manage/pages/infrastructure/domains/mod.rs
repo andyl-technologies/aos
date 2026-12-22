@@ -50,17 +50,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "Domains",
         &["Hostname", "DNS", "Certificate", "Last check"],
         &rows,
-        ui::empty(
-            "No domains yet",
-            "Add a hostname you control, like packages.example.com, to serve downloads from your own address.",
-            add.clone(),
-        ),
+        ui::empty("No domains yet", add.clone()),
     );
     Ok(Page::new(
         "Domains",
         html! { (ui::filterable("domains", rows.len(), table)) (pager) },
     )
-    .lead("Hostnames you control that downloads can be served from.")
     .action_if(
         !rows.is_empty(),
         html! { @if let Some(add) = add { (add) } },
@@ -187,19 +182,16 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         @if manageable && !verified { (tasks(cx, domain, endpoints.is_empty(), obstacle)) }
         (ui::section_with(
             "DNS",
-            "DNS is the internet's address book. A record at your DNS provider points this hostname at your endpoint.",
             action(if desired.dns_configuration.is_some() { "Change" } else { "Set up" }, "domain-dns"),
             html! { (dns_facts(&domain.hostname, desired.dns_configuration.as_ref())) p { (part_status(&observed.dns_state)) } },
         ))
         (ui::section_with(
             "Certificate",
-            "A certificate lets browsers and tools confirm that they reached your site and not an impostor.",
             action(if desired.certificate_configuration.is_some() { "Change" } else { "Set up" }, "domain-certificate"),
             html! { (certificate_facts(desired.certificate_configuration.as_ref())) p { (part_status(&observed.certificate_state)) } },
         ))
         (ui::section(
             "Endpoints",
-            "The addresses that answer on this hostname.",
             ui::table("Endpoints", &["Address", "Status"], &endpoint_rows, html! { p.dim { "Nothing answers on this hostname yet." } }),
         ))
         (technical)
@@ -234,7 +226,6 @@ fn tasks(cx: &Cx, domain: &pb::Domain, no_endpoint: bool, obstacle: Option<&'sta
     });
     ui::section(
         "Finish setting up",
-        "",
         viz::checklist(&[
             Task {
                 title: "Point the hostname".to_string(),

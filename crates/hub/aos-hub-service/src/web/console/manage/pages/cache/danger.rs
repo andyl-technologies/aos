@@ -23,7 +23,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let ready = dependencies.are_cleared();
 
     let body = html! {
-        (ui::section("Delete this cache", "Removes the cache and its settings. This can't be undone.", html! {
+        (ui::section("Delete this cache", html! {
             p { "Machines that use " strong { (cache.slug) } " will build from source or fail. "
                 "Deleting doesn't erase files from your storage provider; clean those up there." }
             (dependencies.render(cx))
@@ -34,7 +34,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             }
         }))
     };
-    Ok(Page::new("Danger zone", body).lead("Permanent changes to this cache."))
+    Ok(Page::new("Danger zone", body))
 }
 
 /// Everything that the service requires to be gone before deletion.
@@ -160,7 +160,6 @@ impl Action for DeleteCache {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         Ok(Form::new("Delete cache", cx.page_href("danger"))
-            .intro("Check what deleting this cache affects.")
             .field(Field::hidden("cache", cx.cache_slug()?)))
     }
 

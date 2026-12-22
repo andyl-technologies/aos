@@ -25,11 +25,7 @@ const STATES: &[(&str, &str)] = &[
 /// Lists publications of signed images.
 pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
     if !cx.allows("publish") {
-        return Ok(ui::empty(
-            "You can't see uploads",
-            "Only people who can publish to this registry see its uploads. Ask an administrator for the publish permission.",
-            None,
-        ));
+        return Ok(ui::empty("You can't see uploads", None));
     }
     let state = cx.query.get("state");
     let repository = cx.query.get("repository");
@@ -76,13 +72,9 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
         })
         .collect();
     let empty = if state.is_empty() {
-        ui::empty(
-            "No signed images yet",
-            "Release a container package with apr to publish a signed image. Images pushed with Docker or Podman appear under Repositories.",
-            None,
-        )
+        ui::empty("No signed images yet", None)
     } else {
-        ui::empty("No matching images", "Try a different filter.", None)
+        ui::empty("No matching images", None)
     };
     Ok(html! {
         @if !cx.svc.container_rollout.verified_publication { (unavailable("Publishing signed images")) }

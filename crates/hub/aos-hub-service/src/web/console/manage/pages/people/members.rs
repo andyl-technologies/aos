@@ -54,11 +54,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "Members",
         &["Member", "Role", "Actions"],
         &rows,
-        ui::empty(
-            "Nobody has access only to this",
-            "People with a role on the organization can still use it. Add someone here to give them access to this and nothing else.",
-            Some(add.clone()),
-        ),
+        ui::empty("Nobody has access only to this", Some(add.clone())),
     );
     let next = (!response.next_page_token.is_empty())
         .then(|| cx.here_with(&[("scope", scope), ("page", &response.next_page_token)]));
@@ -81,8 +77,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         }
         (ui::section(
             if whole_organization { "Members" } else { "People with access to this only" },
-            if whole_organization { "Their role applies to everything in the organization." }
-            else { "Members of the organization aren't repeated here, but their roles apply here too." },
             html! { (ui::filterable("members", rows.len(), table)) (ui::pager(first.as_deref(), next.as_deref())) },
         ))
         (invitations::section(cx, &places).await?)
@@ -91,10 +85,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             (roles::reference())
         }
     };
-    Ok(Page::new("Members", body)
-        .lead("Give each person the least they need. You can change it at any time.")
-        .action(invite)
-        .action(add))
+    Ok(Page::new("Members", body).action(invite).action(add))
 }
 
 fn row(cx: &Cx, member: &pb::MembershipResponse) -> Vec<Html> {
@@ -327,8 +318,7 @@ impl Action for AddMember {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let places = Places::load(cx).await?;
         let accounts = super::identity::service_accounts(cx).await?;
-        let mut form = Form::new("Give someone a role", cx.page_href("members"))
-            .intro("For accounts that already exist. To bring in someone new, send them an invitation instead.");
+        let mut form = Form::new("Give someone a role", cx.page_href("members"));
         // Without service accounts there is nothing to choose between.
         if accounts.is_empty() {
             form = form

@@ -4,8 +4,8 @@
 //! a guard stamp: independent OCI acceptance and held-key validation supply that
 //! business invariant outside this signer.
 
-use super::{presign_url_with_headers, DirectSignedProviderRequest, PresignParams};
-use anyhow::{ensure, Result};
+use super::{DirectSignedProviderRequest, PresignParams, presign_url_with_headers};
+use anyhow::{Result, ensure};
 use aos_hub_db::direct_upload::DirectRequiredHeader;
 
 /// Signs a strong conditional HEAD or bounded GET with an optional real version.

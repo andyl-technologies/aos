@@ -56,13 +56,9 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
         })
         .collect();
     let empty = if find.is_empty() {
-        ui::empty(
-            "No container images yet",
-            "Push an image with Docker or Podman, or publish one with apr. Create a repository first to choose its name.",
-            None,
-        )
+        ui::empty("No container images yet", None)
     } else {
-        ui::empty("No repositories match", "Try the start of the name.", None)
+        ui::empty("No repositories match", None)
     };
     Ok(html! {
         form.filter method="get" {
@@ -93,9 +89,9 @@ pub(super) async fn detail(cx: &Cx) -> Result<Page, PageError> {
             ("Created", ui::time(repository.created_at)),
             ("Updated", ui::time(repository.updated_at)),
         ]))
-        (ui::section("Tags", "A tag is a name that points to one image version, such as “latest”.", tags::list(cx, name).await?))
-        (ui::section("Pull an image", "Add a tag name to choose a version. Without one, you get “latest”.", pull_commands(&repository.distribution_reference, None, None)))
-        (ui::section("Tag history", "Every time a tag was created, moved, or deleted.", tags::history(cx, name, "").await?))
+        (ui::section("Tags", tags::list(cx, name).await?))
+        (ui::section("Pull an image", pull_commands(&repository.distribution_reference, None, None)))
+        (ui::section("Tag history", tags::history(cx, name, "").await?))
     };
     let mut page = Page::new(name.to_string(), body)
         .action_if(
@@ -156,7 +152,6 @@ impl Action for CreateRepository {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         Ok(
             Form::new("New repository", cx.page_href("containers"))
-                .intro("A repository holds every version of one container image.")
                 .submit("Create repository")
                 .field(
                     Field::text("name", "Name")

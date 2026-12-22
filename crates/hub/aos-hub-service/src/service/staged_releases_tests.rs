@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use aos_registry_format::object::{encode_loose, encode_tree, hash_object, ObjectKind, TreeEntry};
+use aos_registry_format::object::{ObjectKind, TreeEntry, encode_loose, encode_tree, hash_object};
 use aos_registry_format::sshsig::trusted_key_line;
 use aos_registry_format::staging::{
-    inventory_digest, StageObject, StagePointer, StageRevision, STAGE_SCHEMA,
+    STAGE_SCHEMA, StageObject, StagePointer, StageRevision, inventory_digest,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -29,7 +29,7 @@ use aos_hub_model::domain::Permission;
 use aos_hub_model::domain::Principal;
 use aos_hub_model::domain::Scope;
 
-use super::{pb, Database, RpcError, RpcService};
+use super::{Database, RpcError, RpcService, pb};
 
 #[derive(Clone, Default)]
 struct MemorySurface(
@@ -460,13 +460,15 @@ async fn staged_releases_private_progress_and_signed_finalize_end_to_end() {
     assert_eq!(admitted.state, "draft");
     assert_eq!(admitted.missing_paths.len(), 2);
     assert_eq!(admitted.uploaded_bytes, 0);
-    assert!(fixture
-        .service
-        .db
-        .release_record(fixture.registry_id, &fixture.revision.release_id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        fixture
+            .service
+            .db
+            .release_record(fixture.registry_id, &fixture.revision.release_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let paths: Vec<_> = fixture.immutable.keys().cloned().collect();
     fixture.upload(&paths[0]).await;
@@ -484,26 +486,30 @@ async fn staged_releases_private_progress_and_signed_finalize_end_to_end() {
     assert_eq!(partial.state, "draft");
     assert_eq!(partial.missing_paths, vec![paths[1].clone()]);
     assert!(partial.uploaded_bytes > 0 && partial.uploaded_bytes < partial.total_bytes);
-    assert!(fixture
-        .service
-        .finalize_staged_release(Some(&fixture.auth), fixture.finalize_request())
-        .await
-        .is_err());
+    assert!(
+        fixture
+            .service
+            .finalize_staged_release(Some(&fixture.auth), fixture.finalize_request())
+            .await
+            .is_err()
+    );
     assert!(
         !String::from_utf8(fixture.storage.fetch("info/refs").await.unwrap().unwrap())
             .unwrap()
             .contains("refs/tags/")
     );
-    assert!(fixture
-        .service
-        .commit_registry_publication(
-            Some(&fixture.auth),
-            pb::CommitRegistryPublicationRequest {
-                publication_id: fixture.publication_id.clone(),
-            }
-        )
-        .await
-        .is_err());
+    assert!(
+        fixture
+            .service
+            .commit_registry_publication(
+                Some(&fixture.auth),
+                pb::CommitRegistryPublicationRequest {
+                    publication_id: fixture.publication_id.clone(),
+                }
+            )
+            .await
+            .is_err()
+    );
 
     fixture.upload(&paths[1]).await;
     let ready = fixture
@@ -707,33 +713,39 @@ async fn staged_releases_discovery_requires_publish_even_on_public_registry() {
     let fixture = fixture().await;
     fixture.admit().await;
     for auth in [None, Some(fixture.read_auth.as_str())] {
-        assert!(fixture
-            .service
-            .list_staged_releases(
-                auth,
-                pb::ListStagedReleasesRequest {
-                    registry: fixture.revision.registry.clone(),
-                    ..Default::default()
-                }
-            )
-            .await
-            .is_err());
-        assert!(fixture
-            .service
-            .get_staged_release(
-                auth,
-                pb::GetStagedReleaseRequest {
-                    registry: fixture.revision.registry.clone(),
-                    stage_id: fixture.revision.id.clone(),
-                }
-            )
-            .await
-            .is_err());
-        assert!(fixture
-            .service
-            .finalize_staged_release(auth, fixture.finalize_request())
-            .await
-            .is_err());
+        assert!(
+            fixture
+                .service
+                .list_staged_releases(
+                    auth,
+                    pb::ListStagedReleasesRequest {
+                        registry: fixture.revision.registry.clone(),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .service
+                .get_staged_release(
+                    auth,
+                    pb::GetStagedReleaseRequest {
+                        registry: fixture.revision.registry.clone(),
+                        stage_id: fixture.revision.id.clone(),
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            fixture
+                .service
+                .finalize_staged_release(auth, fixture.finalize_request())
+                .await
+                .is_err()
+        );
     }
     let stages = fixture
         .service

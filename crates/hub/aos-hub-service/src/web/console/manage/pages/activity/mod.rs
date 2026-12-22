@@ -67,17 +67,19 @@ async fn operations(cx: &Cx) -> Result<Page, PageError> {
         .then(|| cx.here_with(&[("state", &state), ("page", &response.next_page_token)]));
     let first = (!newest).then(|| cx.here_with(&[("state", &state)]));
 
-    Ok(Page::new("Operations", html! {
-        nav.local-nav aria-label="Filter by state" {
-            @for (value, label) in STATES {
-                a href=(if value.is_empty() { cx.here_with(&[]) } else { cx.here_with(&[("state", value)]) })
-                    aria-current=[(*value == state).then_some("page")] { (label) }
+    Ok(Page::new(
+        "Operations",
+        html! {
+            nav.local-nav aria-label="Filter by state" {
+                @for (value, label) in STATES {
+                    a href=(if value.is_empty() { cx.here_with(&[]) } else { cx.here_with(&[("state", value)]) })
+                        aria-current=[(*value == state).then_some("page")] { (label) }
+                }
             }
-        }
-        (ui::live("operations", active, operation_table(cx, &response.operations, &state)))
-        (ui::pager(first.as_deref(), next.as_deref()))
-    })
-    .lead("Work the Hub does in the background, such as copying content, verifying domains, and cleaning up caches."))
+            (ui::live("operations", active, operation_table(cx, &response.operations, &state)))
+            (ui::pager(first.as_deref(), next.as_deref()))
+        },
+    ))
 }
 
 fn operation_table(cx: &Cx, operations: &[pb::OperationDetail], state: &str) -> Html {
@@ -113,15 +115,10 @@ fn operation_table(cx: &Cx, operations: &[pb::OperationDetail], state: &str) -> 
         })
         .collect();
     let empty = if state.is_empty() {
-        ui::empty(
-            "Nothing has run yet",
-            "Background work appears here as soon as a change needs it.",
-            None,
-        )
+        ui::empty("Nothing has run yet", None)
     } else {
         ui::empty(
             "No matching operations",
-            "Try a different filter.",
             Some(ui::button_secondary("Show all", &cx.here_with(&[]))),
         )
     };
@@ -217,7 +214,6 @@ impl Action for MutateOperation {
             )
         };
         Ok(Form::new(title, cx.page_href("operations"))
-            .intro(intro)
             // Carrying the reviewed version makes a concurrent change fail
             // instead of acting on an operation that has since moved on.
             .field(Field::hidden("id", values.get("id")))

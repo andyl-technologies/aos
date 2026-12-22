@@ -23,10 +23,10 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "Deleting a registry removes its address, settings, and publishing history for everyone.";
     let operation = cx.query.get("operation");
     if !operation.is_empty() {
-        return Ok(
-            Page::new("Deleting this registry", progress(cx, operation).await?)
-                .lead("You can leave this page. Deletion continues in the background."),
-        );
+        return Ok(Page::new(
+            "Deleting this registry",
+            progress(cx, operation).await?,
+        ));
     }
 
     let readiness = load_readiness(cx).await?;
@@ -38,12 +38,11 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             }))
         }
         @if blocked {
-            (ui::section("Before you can delete it", "Each of these still depends on the registry.", readiness::tasks(cx, &readiness)))
+            (ui::section("Before you can delete it", readiness::tasks(cx, &readiness)))
         }
-        (ui::section("Storage", "The Hub deletes a registry only after proving that its storage is empty. It checks again during deletion.", readiness::storage(&readiness)))
+        (ui::section("Storage", readiness::storage(&readiness)))
         (ui::section_with(
             "Delete this registry",
-            if blocked { "Resolve everything listed above first." } else { "Nothing stands in the way. You'll review the details before anything is deleted." },
             html! { @if !blocked { (ui::button_danger("Delete registry", &cx.action_href("registry-delete"))) } },
             html! { @if blocked { (ui::button_secondary("Check again", &cx.here_with(&[]))) } },
         ))
@@ -112,7 +111,7 @@ async fn progress(cx: &Cx, operation: &str) -> Result<Html, PageError> {
             }))
         }
         @if let Some(readiness) = &progress.readiness {
-            (ui::section("Storage", "", readiness::storage(readiness)))
+            (ui::section("Storage", readiness::storage(readiness)))
         }
     };
     Ok(html! {
@@ -139,7 +138,6 @@ impl Action for DeleteRegistry {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let registry = cx.registry().await?;
         Ok(Form::new("Delete this registry", cx.page_href("danger"))
-            .intro("Deletion can't be undone.")
             .field(Field::hidden("version", registry.resource_version)))
     }
 
@@ -179,9 +177,9 @@ impl Action for DeleteRegistry {
         }
         Ok(review.illustration(html! {
             @if !blocking.is_empty() {
-                (ui::section("Where to resolve them", "", readiness::tasks(cx, &readiness)))
+                (ui::section("Where to resolve them", readiness::tasks(cx, &readiness)))
             }
-            (ui::section("Storage", "", readiness::storage(&readiness)))
+            (ui::section("Storage", readiness::storage(&readiness)))
         }))
     }
 

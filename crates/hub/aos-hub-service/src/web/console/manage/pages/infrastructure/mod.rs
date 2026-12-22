@@ -144,7 +144,7 @@ fn entry(cx: &Cx, key: &str) -> Result<Page, PageError> {
         _ => return Err(PageError::NotFound),
     };
     let body = html! {
-        (ui::section("What you need", "", html! { ul { @for need in needs { li { (need) } } } }))
+        (ui::section("What you need", html! { ul { @for need in needs { li { (need) } } } }))
         (common::request_path(None, None, None, None))
         @if cx.allows(permission) { p { (ui::button("Start", &cx.action_href(action))) } }
         @else { p { "You don't have permission to add one here. Ask an owner for access." } }

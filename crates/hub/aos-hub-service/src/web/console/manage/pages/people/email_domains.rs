@@ -71,17 +71,12 @@ pub(super) fn section(cx: &Cx, domains: &[pb::OrganizationDomain]) -> Html {
         .collect();
     ui::section_with(
         "Email domains",
-        "People whose address ends in one of these domains are sent to your identity provider when they sign in.",
         html! { @if !rows.is_empty() { (add) } },
         ui::table(
             "Email domains",
             &["Domain", "Status", "Actions"],
             &rows,
-            ui::empty(
-                "No email domains yet",
-                "Prove that you own your company's domain, such as example.com, so the Hub knows whose sign-in to use.",
-                Some(add.clone()),
-            ),
+            ui::empty("No email domains yet", Some(add.clone())),
         ),
     )
 }
@@ -145,11 +140,7 @@ async fn apply_claim(cx: &Cx, confirmed: &Confirmed, message: &str) -> Result<Re
         .ok_or_else(|| RpcError::Unavailable("the Hub omitted the domain".into()))?;
     let verify = cx.action_href_with("email-domain-verify", &[("domain", &domain.domain)]);
     Ok(Receipt::done(message, cx.page_href("sso"))
-        .page(ui::section(
-            "Add this record to your DNS",
-            "Only someone who controls the domain can do this, which is what makes it proof.",
-            record(&domain),
-        ))
+        .page(ui::section("Add this record to your DNS", record(&domain)))
         .link("I've added it", verify))
 }
 
@@ -170,7 +161,6 @@ impl Action for ClaimDomain {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         Ok(Form::new("Add an email domain", cx.page_href("sso"))
-            .intro("You'll get a DNS record to add. Nobody's sign-in changes until you've added it and verified the domain.")
             .field(
                 Field::text("domain", "Domain")
                     .hint("The part after the @ in your team's email addresses.")
@@ -286,18 +276,20 @@ impl Action for VerifyDomain {
             .field(Field::hidden("domain", &domain.domain))
             .field(Field::hidden("version", domain.resource_version));
         if domain.state == VERIFIED {
-            step =
-                step.about("This domain is already verified. You can leave the record in place.");
+            step = step.aside(ui::note(Tone::Good, "Already verified", html! {}));
         } else if super::sso::provider(cx)
             .await?
             .is_some_and(|provider| provider.enforce_sso)
         {
             // Verifying is what makes a requirement set earlier take effect.
-            step = step.about("Single sign-on is required. As soon as this domain is verified, people with this address have to use it. Test it first if you haven't.");
+            step = step.aside(ui::note(
+                Tone::Warn,
+                "Verifying forces SSO for this domain",
+                html! {},
+            ));
         }
         Ok(
             Form::new(format!("Verify {}", domain.domain), cx.page_href("sso"))
-                .intro("Add this record at your DNS provider, then check it here.")
                 .step(step)
                 .submit("Check the record"),
         )

@@ -95,15 +95,13 @@ impl Action for Promote {
             .unwrap_or_default();
         let none = choices.is_empty();
 
-        let mut form = Form::new("Choose the main copy", cx.page_href("placements"))
-            .intro("New uploads always go to one copy, the main one. Only copies that are full and up to date can take over.")
-            .field(
-                Field::cards("copy", "Which copy should accept uploads?", choices)
-                    .value(suggested)
-                    .required(),
-            );
+        let mut form = Form::new("Choose the main copy", cx.page_href("placements")).field(
+            Field::cards("copy", "Which copy should accept uploads?", choices)
+                .value(suggested)
+                .required(),
+        );
         if none {
-            form = form.intro("No other copy can take over yet. Add a full copy and bring it up to date, or check the contents of the one you have in mind, then come back.");
+            form = form;
         }
         Ok(form)
     }

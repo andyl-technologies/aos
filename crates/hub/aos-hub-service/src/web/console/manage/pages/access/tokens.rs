@@ -22,9 +22,7 @@ const DAY: i64 = 86_400;
 /// Lists the scope's tokens.
 pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let create = ui::button("Create token", &cx.action_href("token-create"));
-    let page = Page::new("Access tokens", html! {}).lead(
-        "Tokens let command-line tools and CI act on your behalf. Each one can do only what you choose, and stops working when it expires.",
-    );
+    let page = Page::new("Access tokens", html! {});
 
     // Listing everyone's tokens is an administrator's job, but anyone who may
     // hold a token can still create one here.
@@ -32,7 +30,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         return Ok(Page {
             body: ui::empty(
                 "Your tokens are listed in your account",
-                "Only administrators can see every token here. You can create a token of your own for this scope.",
                 Some(
                     html! { (create) " " (ui::button_secondary("Open your account", "/-/account")) },
                 ),
@@ -81,11 +78,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "Access tokens",
         &["Name", "Owner", "Can", "Status", "Last used", "Actions"],
         &rows,
-        ui::empty(
-            "No access tokens yet",
-            "Create one to publish releases from CI or to use the aos command line with a private registry.",
-            Some(create.clone()),
-        ),
+        ui::empty("No access tokens yet", Some(create.clone())),
     );
     let next = (!response.next_page_token.is_empty())
         .then(|| cx.here_with(&[("page", &response.next_page_token)]));
@@ -190,7 +183,6 @@ impl Action for CreateToken {
             .collect();
 
         Ok(Form::new("Create an access token", cx.page_href("tokens"))
-            .intro("You'll see the token once, right after creating it.")
             .step(
                 Step::new("Name")
                     .field(
@@ -204,7 +196,6 @@ impl Action for CreateToken {
             )
             .step(
                 Step::new("Access")
-                    .about("Give it the least it needs. If a token leaks, this is what someone else could do with it.")
                     .field(Field::cards("access", "What can it do?", access).value("download").required())
                     .field(
                         Field::checks("permissions", "Permissions", available)
@@ -298,7 +289,7 @@ impl Action for CreateToken {
                 p { "For your security it's shown only once. If you lose it, revoke it and create another." }
             }))
             div.secret-once { (ui::copyable(&issued.secret)) }
-            (ui::section("Use it", "Set it in the environment of the tool that needs it.", html! {
+            (ui::section("Use it", html! {
                 (ui::copyable("export AOS_HUB_TOKEN=\"paste-the-token-here\""))
             }))
             (ui::facts(&[
@@ -367,7 +358,6 @@ impl Action for RevokeToken {
             return Err(PageError::NotFound);
         }
         Ok(Form::new("Revoke a token", cx.page_href("tokens"))
-            .intro("Revoking takes effect immediately and can't be undone.")
             .field(Field::hidden("id", values.get("id")))
             .field(Field::hidden("name", values.get("name")))
             .submit("Continue"))

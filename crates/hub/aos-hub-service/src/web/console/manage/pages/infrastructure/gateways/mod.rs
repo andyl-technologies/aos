@@ -59,7 +59,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let explanation = html! {
         (ui::empty(
             "No gateways yet",
-            "A gateway lets clients download straight from storage through your CDN or proxy. You only need one when the Hub itself shouldn't serve the files.",
             add.clone(),
         ))
         (request_path(None, None, None, None))
@@ -76,7 +75,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             (pager)
         },
     )
-    .lead("Fast paths from an endpoint straight to storage, without going through the Hub.")
     .action_if(
         !rows.is_empty(),
         html! { @if let Some(add) = add { (add) } },
@@ -177,7 +175,6 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         (diagram(&estate, gateway))
         (ui::section_with(
             "Settings",
-            "",
             html! { @if let Some(edit) = edit { (edit) } },
             ui::facts(&[
                 ("Status", health(gateway)),
@@ -196,7 +193,6 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         ))
         (ui::section(
             "URLs it serves",
-            "Registries and caches that send downloads through this gateway.",
             ui::table("URLs it serves", &["URL", "Copy it comes from", "Path"], &route_rows, html! {
                 p.dim { "Nothing uses this gateway yet. Choose it in the delivery settings of a registry or cache." }
             }),
@@ -207,7 +203,6 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
     let waiting = !is_ready(gateway) && gateway.reconciliation_state != "failed";
     let query = [("id", id)];
     Ok(Page::new(address, ui::live("gateway", waiting, body))
-        .lead("Sends downloads straight to storage.")
         .action_if(
             manageable,
             html! {

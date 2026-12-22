@@ -176,7 +176,6 @@ impl Action for CreateRoute {
             .collect();
         let [access, principals, clients, metadata] = access_fields(None);
         Ok(Form::new("Add a container route", home(cx))
-            .intro("People will be able to pull images from every participating registry at this address.")
             .step(
                 Step::new("Address")
                     .aside(html! {
@@ -382,7 +381,6 @@ impl Action for EditRoute {
         let (route, spec) = listed_route(cx, values).await?;
         let [access, principals, clients, metadata] = access_fields(spec.access_policy.as_ref());
         let mut form = Form::new(format!("Change {}", host(&route)), home(cx))
-            .intro("The address itself can't change. To use another one, add a second route and delete this one when nobody needs it.")
             .field(Field::hidden("id", &route.stable_id))
             .field(access)
             .field(principals)
@@ -745,7 +743,6 @@ impl Action for ConvertRoute {
             })
             .collect();
         Ok(Form::new("Convert a registry's route", home(cx))
-            .intro("Open up an address that serves one registry's containers to all of them. Existing image names keep working.")
             .step(
                 Step::new("Address")
                     .aside(html! {

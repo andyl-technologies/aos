@@ -59,7 +59,7 @@ pub(crate) fn registry_crumbs(slug: &str, tail: &[(String, String)]) -> Vec<(Str
 
 /// Renders registry navigation that keeps the viewed release.
 ///
-/// Overview, releases, channels, and health describe the whole registry, so
+/// Overview, releases, and channels describe the whole registry, so
 /// their links carry no release. Only images and containers can list all of them.
 pub(crate) fn registry_nav_at_release(slug: &str, active: &str, release: Option<&str>) -> Html {
     let items = [
@@ -71,7 +71,6 @@ pub(crate) fn registry_nav_at_release(slug: &str, active: &str, release: Option<
         ("images", format!("/{slug}/-/images"), "Images"),
         ("containers", format!("/{slug}/-/containers"), "Containers"),
         ("channels", format!("/{slug}/-/channels"), "Channels"),
-        ("health", format!("/{slug}/-/health"), "Health"),
     ];
 
     let release_query = |key: &str| {
@@ -87,8 +86,7 @@ pub(crate) fn registry_nav_at_release(slug: &str, active: &str, release: Option<
     html! {
         nav.local-nav aria-label="registry" {
             @for (key, href, label) in &items {
-                a.registry-utility[*key == "health"]
-                    href=(format!("{href}{}", release_query(key).unwrap_or_default()))
+                a href=(format!("{href}{}", release_query(key).unwrap_or_default()))
                     aria-current=[(*key == active).then_some("page")] { (label) }
             }
         }

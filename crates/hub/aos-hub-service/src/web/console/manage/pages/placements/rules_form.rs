@@ -98,7 +98,7 @@ impl Action for SaveRules {
         } else {
             intro.to_string()
         };
-        let form = Form::new(title, cancel).intro(intro);
+        let form = Form::new(title, cancel);
         Ok(if existing.is_some() {
             form.step(copy_fields(choose, &topology, &networks, &defaults))
         } else {
@@ -555,20 +555,18 @@ fn copy_fields(
 }
 
 fn retry_step(defaults: &Defaults) -> Step {
-    Step::new("When to switch")
-        .about("Choose the problems that should make a download move on to the next copy. The suggested set covers outages.")
-        .field(
-            Field::checks(
-                "retry",
-                "Try the next copy when",
-                RETRIES
-                    .iter()
-                    .map(|(value, _, label, _)| Choice::new(*value, *label))
-                    .collect(),
-            )
-            .hint("If you choose none, the first failure is reported to the person downloading.")
-            .selected(defaults.retry.clone()),
+    Step::new("When to switch").field(
+        Field::checks(
+            "retry",
+            "Try the next copy when",
+            RETRIES
+                .iter()
+                .map(|(value, _, label, _)| Choice::new(*value, *label))
+                .collect(),
         )
+        .hint("If you choose none, the first failure is reported to the person downloading.")
+        .selected(defaults.retry.clone()),
+    )
 }
 
 /// Builds the selector from a draft, or names the field to correct.

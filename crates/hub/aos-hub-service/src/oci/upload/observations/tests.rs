@@ -19,22 +19,26 @@ fn empty_bootstrap_status_cancel_and_final_use_the_actual_query_parsers() {
         "b".repeat(64),
         "c".repeat(64)
     );
-    assert!(decode_hybrid_oci_upload_control_observation(
-        &start,
-        "POST",
-        None,
-        Some(&direct),
-        b"",
-        b"",
-        202,
-    )
-    .is_ok());
+    assert!(
+        decode_hybrid_oci_upload_control_observation(
+            &start,
+            "POST",
+            None,
+            Some(&direct),
+            b"",
+            b"",
+            202,
+        )
+        .is_ok()
+    );
     let object = upload();
     for method in ["GET", "HEAD", "DELETE"] {
-        assert!(decode_hybrid_oci_upload_control_observation(
-            &object, method, None, None, b"", b"", 204,
-        )
-        .is_ok());
+        assert!(
+            decode_hybrid_oci_upload_control_observation(
+                &object, method, None, None, b"", b"", 204,
+            )
+            .is_ok()
+        );
     }
     let query = format!("digest=sha256%3A{}", "d".repeat(64));
     let final_control = decode_hybrid_oci_upload_control_observation(
@@ -86,16 +90,18 @@ fn final_authorization_is_only_a_closed_routing_hint_for_the_exact_digest() {
     ));
     let duplicate = format!("{query}&{query}");
     for bad_query in ["digest=bad", "unknown=value", &duplicate] {
-        assert!(decode_hybrid_oci_upload_control_observation(
-            &object,
-            "PATCH",
-            Some(HYBRID_OCI_FINAL_AUTHORIZATION_PHASE),
-            Some(bad_query),
-            b"",
-            &reply,
-            200,
-        )
-        .is_err());
+        assert!(
+            decode_hybrid_oci_upload_control_observation(
+                &object,
+                "PATCH",
+                Some(HYBRID_OCI_FINAL_AUTHORIZATION_PHASE),
+                Some(bad_query),
+                b"",
+                &reply,
+                200,
+            )
+            .is_err()
+        );
     }
 }
 
@@ -114,47 +120,57 @@ fn raw_chunk_unknown_metadata_and_substituted_phase_status_refuse() {
             status,
         )
     };
-    assert!(decode(
-        Some(HYBRID_OCI_FINAL_AUTHORIZATION_PHASE),
-        b"blob",
-        b"{}",
-        200
-    )
-    .is_err());
-    assert!(decode(
-        Some(HYBRID_OCI_FINAL_AUTHORIZATION_PHASE),
-        b"",
-        br#"{"external":true,"permission":true}"#,
-        200
-    )
-    .is_err());
-    assert!(decode(
-        Some(HYBRID_OCI_FINAL_AUTHORIZATION_PHASE),
-        b"",
-        &vec![b' '; 1025],
-        200
-    )
-    .is_err());
+    assert!(
+        decode(
+            Some(HYBRID_OCI_FINAL_AUTHORIZATION_PHASE),
+            b"blob",
+            b"{}",
+            200
+        )
+        .is_err()
+    );
+    assert!(
+        decode(
+            Some(HYBRID_OCI_FINAL_AUTHORIZATION_PHASE),
+            b"",
+            br#"{"external":true,"permission":true}"#,
+            200
+        )
+        .is_err()
+    );
+    assert!(
+        decode(
+            Some(HYBRID_OCI_FINAL_AUTHORIZATION_PHASE),
+            b"",
+            &vec![b' '; 1025],
+            200
+        )
+        .is_err()
+    );
     assert!(decode(Some("complete"), b"", br#"{"external":true}"#, 200).is_err());
-    assert!(decode(
-        Some(HYBRID_OCI_FINAL_AUTHORIZATION_PHASE),
-        b"",
-        br#"{"external":true}"#,
-        202
-    )
-    .is_err());
+    assert!(
+        decode(
+            Some(HYBRID_OCI_FINAL_AUTHORIZATION_PHASE),
+            b"",
+            br#"{"external":true}"#,
+            202
+        )
+        .is_err()
+    );
 
     let start = crate::oci::parse_oci_path("/v2/fixture/blobs/uploads/").unwrap();
     for query in ["size=1&size=2", "unknown=value", "aos_operation_id=bad"] {
-        assert!(decode_hybrid_oci_upload_control_observation(
-            &start,
-            "POST",
-            None,
-            Some(query),
-            b"",
-            b"",
-            202,
-        )
-        .is_err());
+        assert!(
+            decode_hybrid_oci_upload_control_observation(
+                &start,
+                "POST",
+                None,
+                Some(query),
+                b"",
+                b"",
+                202,
+            )
+            .is_err()
+        );
     }
 }

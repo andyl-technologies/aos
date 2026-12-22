@@ -541,9 +541,9 @@ impl RpcService {
                 .org_is_active(org_id)
                 .await
                 .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::not_found("container GC plan"));
-            }
+        {
+            return Err(RpcError::not_found("container GC plan"));
+        }
         let scope = self.registry_scope(&registry).await?;
         self.require_permission(&claims, Permission::RegistryConfigure, &scope)
             .await?;
@@ -789,9 +789,9 @@ impl RpcService {
                 .org_is_active(org_id)
                 .await
                 .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::not_found("container untracked repair plan"));
-            }
+        {
+            return Err(RpcError::not_found("container untracked repair plan"));
+        }
         let scope = self.registry_scope(&registry).await?;
         self.require_permission(&claims, Permission::RegistryConfigure, &scope)
             .await?;
@@ -930,9 +930,9 @@ impl RpcService {
                 .org_is_active(org_id)
                 .await
                 .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::not_found("container registry purge-fence plan"));
-            }
+        {
+            return Err(RpcError::not_found("container registry purge-fence plan"));
+        }
         let scope = self.registry_scope(&registry).await?;
         self.require_permission(&claims, Permission::RegistryConfigure, &scope)
             .await?;
@@ -1001,9 +1001,9 @@ impl RpcService {
                 .org_is_active(org_id)
                 .await
                 .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::not_found("container mutation plan"));
-            }
+        {
+            return Err(RpcError::not_found("container mutation plan"));
+        }
         let scope = self.registry_scope(&registry).await?;
         self.require_permission(&claims, permission, &scope).await?;
         if !self.container_rollout.administration {

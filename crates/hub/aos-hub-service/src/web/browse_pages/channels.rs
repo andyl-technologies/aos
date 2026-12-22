@@ -45,7 +45,6 @@ pub fn channels_index(
         @if channels.is_empty() {
             (ui::empty(
                 "No channels are published yet",
-                "Until the maintainers create one, install an exact release instead.",
                 Some(html! {
                     a href=(format!("/{slug}/-/releases")) { "Browse releases" } " · "
                     a href=(format!("/{slug}/-/images")) { "View system images" }

@@ -260,9 +260,7 @@ pub(super) async fn endpoint_generations(
 
 /// Builds the step that asks one question per dependency.
 pub(super) fn step(dependencies: &[Dependency]) -> Step {
-    let step = Step::new("Live traffic").about(
-        "These are in use right now. Decide what happens to each one. Everything switches together, or not at all.",
-    );
+    let step = Step::new("Live traffic");
     dependencies
         .iter()
         .zip(FIELDS.iter())

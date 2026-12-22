@@ -31,11 +31,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         })
         .or_else(|| registries.first());
 
-    let page = |body| {
-        Page::new("Setup", body).lead(
-            "Everything a registry needs before people can use it. Leave whenever you like: this page always shows what's really done.",
-        )
-    };
+    let page = |body| Page::new("Setup", body);
     let Some(registry) = selected else {
         return Ok(page(html! {
             (checklist(&[Task {
@@ -68,11 +64,10 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             }))
         }
         (ui::live("setup-steps", progress.is_waiting(), html! {
-            (ui::section("Get ready to publish", "", checklist(&required)))
+            (ui::section("Get ready to publish", checklist(&required)))
         }))
         (ui::section(
             "Optional",
-            "Add these whenever you need them. The registry works without them.",
             checklist(&progress.optional(cx, registry)),
         ))
     };

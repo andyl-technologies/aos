@@ -106,7 +106,6 @@ pub(super) fn section(cx: &Cx, topology: &Topology) -> Html {
     let create = cx.action_href("rules-create");
     ui::section_with(
         "Download rules",
-        "Optional. By default an address serves from one copy. Rules let it use several, and switch when one fails.",
         html! { @if manages && !rows.is_empty() { (ui::button_secondary("Create rules", &create)) } },
         ui::table(
             "Download rules",
@@ -114,7 +113,6 @@ pub(super) fn section(cx: &Cx, topology: &Topology) -> Html {
             &rows,
             ui::empty(
                 "No download rules",
-                "With two or more copies, rules keep downloads working when one of them has problems.",
                 manages.then(|| ui::button_secondary("Create rules", &create)),
             ),
         ),
@@ -167,9 +165,9 @@ pub(super) async fn page(cx: &Cx, id: &str) -> Result<Page, PageError> {
             }))
         }
         @if let Some(spec) = current.and_then(|revision| revision.spec.as_ref()) {
-            (ui::section(&format!("Version {}, the current one", policy.current_revision), "", describe(spec)))
+            (ui::section(&format!("Version {}, the current one", policy.current_revision), describe(spec)))
         }
-        (ui::section("Used by", "", html! {
+        (ui::section("Used by", html! {
             @if users.is_empty() { p.dim { "No address uses these rules yet. Choose them when you add or change an address under Delivery." } }
             @else { ul { @for (address, version) in &users { li { code { (address) } " uses version " (version) } } } }
         }))
@@ -301,7 +299,6 @@ async fn trial(
     let nearby_matters = policy.kind == "local_then_remote";
     ui::section(
         "Try it out",
-        "See which copies these rules would pick for a file. Nothing is downloaded.",
         html! {
             form.action-form method="get" {
                 input type="hidden" name="rules" value=(policy.stable_id);
@@ -401,7 +398,6 @@ fn history(revisions: &[pb::PlacementPolicyRevision]) -> Html {
         .collect();
     ui::section(
         "Versions",
-        "Saved versions never change, so an address always behaves as it did when you chose one.",
         ui::table(
             "Versions of these rules",
             &[
@@ -412,7 +408,7 @@ fn history(revisions: &[pb::PlacementPolicyRevision]) -> Html {
                 "Fingerprint",
             ],
             &rows,
-            ui::empty("No versions", "", None),
+            ui::empty("No versions", None),
         ),
     )
 }

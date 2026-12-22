@@ -48,7 +48,6 @@ pub(crate) fn releases_page(
         @if releases.is_empty() {
             (ui::empty(
                 "No releases have been published yet.",
-                "The first one appears here once the registry's maintainers publish it.",
                 None,
             ))
         } @else {

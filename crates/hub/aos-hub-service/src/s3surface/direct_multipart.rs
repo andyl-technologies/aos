@@ -9,18 +9,18 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
-use aos_hub_db::direct_upload::canonical_manifest_digest;
-use aos_hub_db::direct_upload::valid_direct_etag;
 use aos_hub_db::direct_upload::DirectChecksumAlgorithm;
 use aos_hub_db::direct_upload::DirectManifestPart;
 use aos_hub_db::direct_upload::DirectPartChecksum;
 use aos_hub_db::direct_upload::DirectPlacementRef;
 use aos_hub_db::direct_upload::DirectUploadIntent;
 use aos_hub_db::direct_upload::MAX_DIRECT_OBJECT_BYTES;
-use aos_hub_db::direct_upload::MAX_DIRECT_PARTS;
 use aos_hub_db::direct_upload::MAX_DIRECT_PART_BYTES;
+use aos_hub_db::direct_upload::MAX_DIRECT_PARTS;
+use aos_hub_db::direct_upload::canonical_manifest_digest;
+use aos_hub_db::direct_upload::valid_direct_etag;
 
 use super::direct_xml::{self, Node};
 

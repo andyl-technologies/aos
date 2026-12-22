@@ -63,16 +63,11 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "Projects",
         &["Project", "Contains", "Created", "Actions"],
         &rows,
-        ui::empty(
-            "No projects yet",
-            "Projects are optional. Use them when several registries belong together, so you can give a team access to all of them at once.",
-            can_edit.then(|| create.clone()),
-        ),
+        ui::empty("No projects yet", can_edit.then(|| create.clone())),
     );
 
     Ok(
         Page::new("Projects", ui::filterable("projects", rows.len(), table))
-            .lead("Projects group registries, like folders. A role given on a project applies to every registry directly inside it.")
             .action_if(can_edit && !rows.is_empty(), create),
     )
 }
@@ -157,7 +152,6 @@ impl Action for CreateProject {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         Ok(Form::new("Create a project", cx.page_href("projects"))
-            .intro("The address can't be changed later, because links and commands depend on it.")
             .field(
                 Field::text("name", "Name")
                     .hint("What people see, such as “Platform team”.")

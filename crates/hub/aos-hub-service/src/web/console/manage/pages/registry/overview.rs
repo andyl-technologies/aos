@@ -41,7 +41,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 }
             }))
         }
-        (ui::section("Status", "", ui::facts(&[
+        (ui::section("Status", ui::facts(&[
             ("Catalog", ui::status(if never_published { "awaiting first release" } else { &registry.index_state })),
             ("Last updated", ui::time(registry.indexed_at)),
             ("Published version", ui::hash(&registry.last_indexed_commit)),
@@ -50,11 +50,11 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         (addresses)
         @if !never_published { (explore(cx, &registry)) }
         (details)
-        (ui::section_with("Visibility", "Who can find and download from this registry.",
+        (ui::section_with("Visibility",
             change("visibility", "Change visibility"), ui::facts(&[
                 ("Visible to", html! { strong { (visibility_label(&registry.visibility)) } " " span.dim { (visibility_about(&registry.visibility)) } }),
             ])))
-        (ui::section_with("Trusted signing keys", "Releases are accepted only when signed by one of these keys.",
+        (ui::section_with("Trusted signing keys",
             change("trust", "Edit keys"), html! {
                 @if registry.trust_keys.is_empty() {
                     p.dim { "No keys are pinned." }
@@ -62,7 +62,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                     @for key in &registry.trust_keys { (ui::copyable(key)) }
                 }
             }))
-        (ui::section_with("Search engines and AI", "What automated visitors may read.",
+        (ui::section_with("Search engines and AI",
             change("crawling", "Edit"), ui::facts(&[
                 ("Crawling", html! { (crawl_label(&registry.crawl_policy)) }),
                 ("llms.txt", html! { @if registry.llms_txt_body.trim().is_empty() { "Written automatically from the catalog" } @else { "Custom text" } " "
@@ -108,7 +108,6 @@ async fn addresses(cx: &Cx, registry: &pb::Registry) -> Result<Html, PageError> 
     let settings = ui::button_secondary("Delivery settings", &cx.page_href("delivery"));
     Ok(ui::section_with(
         "Addresses",
-        "Give these to the machines that install from this registry.",
         settings,
         html! {
             @if routes.is_empty() {
@@ -129,7 +128,6 @@ fn explore(cx: &Cx, registry: &pb::Registry) -> Html {
     let caches = registry.consumer_cache_stack.len();
     ui::section(
         "Contents",
-        "",
         ui::facts(&[
             (
                 "Browse",
@@ -235,16 +233,13 @@ impl Action for ChangeVisibility {
         let choices = ["private", "internal", "public"]
             .map(|value| Choice::new(value, visibility_label(value)).about(visibility_about(value)))
             .to_vec();
-        Ok(Form::new("Change visibility", cx.route.base_path.clone())
-            .intro(format!(
-                "Decide who can find and download from {}.",
-                registry.slug
-            ))
-            .field(
+        Ok(
+            Form::new("Change visibility", cx.route.base_path.clone()).field(
                 Field::cards("visibility", "Who can see this registry?", choices)
                     .value(registry.visibility)
                     .required(),
-            ))
+            ),
+        )
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {
@@ -321,7 +316,6 @@ impl Action for ChangeCrawling {
         ];
         let custom = !registry.llms_txt_body.trim().is_empty();
         Ok(Form::new("Search engines and AI", cx.route.base_path.clone())
-            .intro("These are requests that well-behaved crawlers follow. To enforce access, change the registry's visibility instead.")
             .submit("Save")
             .field(Field::cards("policy", "Which crawlers are welcome?", policies).value(registry.crawl_policy).required())
             .field(
@@ -403,7 +397,6 @@ impl Action for ChangeTrust {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let registry = cx.registry().await?;
         Ok(Form::new("Edit trusted signing keys", cx.route.base_path.clone())
-            .intro("The Hub accepts a release only when one of these keys signed it.")
             .field(
                 Field::code("keys", "Public keys", 6)
                     .hint("One per line, as name:Ed25519:base64-public-key.")

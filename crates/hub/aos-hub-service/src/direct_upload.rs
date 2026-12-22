@@ -206,8 +206,7 @@ impl DirectUploadService {
                                     && !post_permit
                                     && !matches!(
                                         loaded.state,
-                                        DirectSessionState::Committed
-                                            | DirectSessionState::Aborted
+                                        DirectSessionState::Committed | DirectSessionState::Aborted
                                     )
                                 {
                                     ensure!(

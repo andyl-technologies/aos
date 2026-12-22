@@ -63,17 +63,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             "Used by",
         ],
         &rows,
-        ui::empty(
-            "No endpoints yet",
-            "An endpoint is an address that clients connect to, like https://packages.example.com. Add a domain first if you want to use your own hostname.",
-            add.clone(),
-        ),
+        ui::empty("No endpoints yet", add.clone()),
     );
     Ok(Page::new(
         "Endpoints",
         html! { (ui::filterable("endpoints", rows.len(), table)) (pager) },
     )
-    .lead("Addresses that clients connect to. One endpoint can serve many registries and caches.")
     .action_if(
         !rows.is_empty(),
         html! { @if let Some(add) = add { (add) } },
@@ -187,7 +182,6 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         (diagram(&estate, endpoint))
         (ui::section_with(
             "How it's served",
-            "",
             html! { @if let Some(prepare) = prepare { (prepare) } },
             html! {
                 (serving_facts(&desired))
@@ -200,7 +194,7 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
                 ]))
             },
         ))
-        (ui::section("Last check", "What the Hub found when it connected to this address.", ui::facts(&[
+        (ui::section("Last check", ui::facts(&[
             ("Status", health(endpoint)),
             ("Something answers", yes_no(observed.listener_observed)),
             ("The certificate works", if endpoint.scheme == "https" { yes_no(observed.tls_observed) } else { html! { "Not used" } }),
@@ -210,13 +204,11 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         @if !version_rows.is_empty() {
             (ui::section(
                 "Versions",
-                "Changing how an endpoint is served makes a new version, so what's live is never interrupted halfway.",
                 ui::table("Versions", &["Version", "Status", "Settings", "Shared with", "Actions"], &version_rows, html! {}),
             ))
         }
         (ui::section_with(
             "Gateways",
-            "Paths on this address that lead straight to storage.",
             html! { @if let Some(add) = add_gateway { (add) } },
             ui::table("Gateways", &["Address", "Storage", "Status"], &gateway_rows, html! {
                 p.dim {

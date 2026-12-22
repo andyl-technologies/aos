@@ -209,7 +209,7 @@ fn security(options: &Overview<'_>, now: i64) -> Html {
     let manage_passkeys = html! { a href="/-/account/passkeys" { "Manage passkeys" } };
 
     html! {
-        (ui::section("Suggestions", "", html! {
+        (ui::section("Suggestions", html! {
             @if suggestions.is_empty() {
                 p { (ui::badge(Tone::Good, "Nothing needs your attention")) }
             } @else {
@@ -224,7 +224,7 @@ fn security(options: &Overview<'_>, now: i64) -> Html {
                 }
             }
         }))
-        (ui::section("Ways to sign in", "", html! {
+        (ui::section("Ways to sign in", html! {
             ul.checklist {
                 @if options.sso_required {
                     (way(true, "Your organization's sign-in", "Required for this account.", html! {}))
@@ -259,7 +259,7 @@ fn way(available: bool, name: &str, detail: &str, action: Html) -> Html {
 
 fn password(options: &Overview<'_>) -> Html {
     if let Some(reason) = options.password_unavailable {
-        return ui::section("Password", "", html! { p { (reason) } });
+        return ui::section("Password", html! { p { (reason) } });
     }
     let (about, submit) = if options.password_set {
         (
@@ -275,7 +275,6 @@ fn password(options: &Overview<'_>) -> Html {
     };
     ui::section(
         "Password",
-        about,
         html! {
             form.narrow method="post" action="/-/account/password" {
                 (csrf_field(options.csrf))
@@ -318,7 +317,6 @@ fn method(authentication: &SessionAuthentication) -> &'static str {
 fn sessions(options: &Overview<'_>) -> Html {
     ui::section(
         "Sessions",
-        "",
         html! {
             (ui::facts(&[
                 ("This browser signed in with", html! { (method(options.session.method)) }),
@@ -359,17 +357,11 @@ fn tokens(options: &Overview<'_>, now: i64) -> Html {
 
     ui::section(
         "Tokens",
-        "Tokens let command-line tools and automation act as you. Each works until it expires or you revoke it.",
         ui::table(
             "Your tokens",
             &["Name", "Access", "Last used", "Expires", "Actions"],
             &rows,
-            ui::empty(
-                "No tokens",
-                "One appears here when you approve a command-line sign-in or create a token in the \
-                 settings of an organization, registry, or cache.",
-                None,
-            ),
+            ui::empty("No tokens", None),
         ),
     )
 }
@@ -405,16 +397,11 @@ fn access(access: &[Access]) -> Html {
         .collect();
     ui::section(
         "Where you have access",
-        "Roles also apply to everything inside the place they're given for.",
         ui::table(
             "Your roles",
             &["Place", "Role"],
             &rows,
-            ui::empty(
-                "No roles yet",
-                "You can use public registries. To do more, ask an administrator to invite this email address.",
-                None,
-            ),
+            ui::empty("No roles yet", None),
         ),
     )
 }

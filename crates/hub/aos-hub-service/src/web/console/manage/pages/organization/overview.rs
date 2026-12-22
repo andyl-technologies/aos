@@ -48,12 +48,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 p { a href=(shared::registry_href(&registry.slug, "overview")) { "Open the registry" } }
             }))
         }
-        (ui::section_with("About", "", rename, ui::facts(&[
+        (ui::section_with("About", rename, ui::facts(&[
             ("Name", html! { (organization.display_name) }),
             ("Address", html! { code { (organization.slug) } " " span.dim { "Permanent. It appears in every link and command." } }),
             ("Created", ui::time(organization.created_at)),
         ])))
-        (ui::section("Contents", "", ui::facts(&[
+        (ui::section("Contents", ui::facts(&[
             ("Registries", html! { a href=(cx.page_href("registries")) { (counted(registries.len(), "registry", "registries")) } }),
             ("Binary caches", html! { a href=(cx.page_href("caches")) { (counted(caches.len(), "cache", "caches")) } }),
             ("Projects", html! { a href=(cx.page_href("projects")) { (counted(projects.len(), "project", "projects")) } }),
@@ -86,19 +86,17 @@ impl Action for RenameOrganization {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let organization = cx.organization().await?;
-        Ok(Form::new("Rename the organization", cx.page_href("overview"))
-            .intro(format!(
-                "Only the name people see changes. The address “{}” stays the same, so links and commands keep working.",
-                organization.slug
-            ))
-            .field(
-                Field::text("display_name", "Name")
-                    .value(organization.display_name)
-                    .required()
-                    .rule(Rule::MaxLength(NAME_LIMIT)),
-            )
-            .field(Field::hidden("version", organization.resource_version))
-            .submit("Save name"))
+        Ok(
+            Form::new("Rename the organization", cx.page_href("overview"))
+                .field(
+                    Field::text("display_name", "Name")
+                        .value(organization.display_name)
+                        .required()
+                        .rule(Rule::MaxLength(NAME_LIMIT)),
+                )
+                .field(Field::hidden("version", organization.resource_version))
+                .submit("Save name"),
+        )
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, key: &str) -> Result<Review, ActionError> {

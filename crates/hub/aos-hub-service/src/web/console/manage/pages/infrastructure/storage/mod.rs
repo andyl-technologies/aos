@@ -50,11 +50,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "Storage",
         &["Name", "Kept in", "Status", "The Hub can", "Used by"],
         &rows,
-        ui::empty(
-            "No storage yet",
-            "Registries and caches need somewhere to keep their files. Connect a bucket you already have at Amazon S3, Cloudflare R2, or another S3-compatible service.",
-            add.clone(),
-        ),
+        ui::empty("No storage yet", add.clone()),
     );
     Ok(Page::new(
         "Storage",
@@ -66,7 +62,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             }
         },
     )
-    .lead("Buckets and folders that registries and caches keep their files in. The Hub calls each one a storage binding.")
     .action_if(!rows.is_empty(), html! { @if let Some(add) = add { (add) } }))
 }
 
@@ -235,8 +230,8 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         @if private && manageable && !binding.capabilities.unwrap_or_default().reads_supported {
             (setup_tasks(cx, id, current.iter().any(|credential| credential.purpose == "read")))
         }
-        (ui::section("Location", "Where the files are. To use a different place, add it as new storage and move your registries and caches there.", facts(&estate, binding)))
-        (ui::section("What the Hub can do here", "Each ability comes from a credential that has been checked.", ui::table("Abilities", &["Ability", "Available"], &ability_rows, html! {})))
+        (ui::section("Location", facts(&estate, binding)))
+        (ui::section("What the Hub can do here", ui::table("Abilities", &["Ability", "Available"], &ability_rows, html! {})))
         (credentials)
         (gateways(cx, &estate, binding))
         (grants)
@@ -277,7 +272,6 @@ fn is_instance_default(binding: &pb::Binding) -> bool {
 fn setup_tasks(cx: &Cx, id: &str, connected: bool) -> Html {
     ui::section(
         "Finish setting up",
-        "The Hub knows where the bucket is but can't open it yet.",
         viz::checklist(&[
             Task {
                 title: "Add the storage".to_string(),
@@ -399,7 +393,6 @@ fn gateways(cx: &Cx, estate: &Estate, binding: &pb::Binding) -> Html {
     });
     ui::section_with(
         "Direct downloads",
-        "A gateway lets clients download from this storage without going through the Hub. It's optional: the Hub serves downloads itself otherwise.",
         html! { @if let Some(add) = add { (add) } },
         html! {
             @if using.is_empty() {
@@ -500,7 +493,6 @@ async fn write_history(cx: &Cx, binding: &pb::Binding, owned: bool) -> Result<Ht
         .then(|| cx.here_with(&[("id", id), ("writes", &response.next_page_token)]));
     Ok(ui::section(
         "Write history",
-        "Each time writing is set up differently, the Hub keeps the earlier setup until every registry and cache has moved to the new one.",
         html! {
             (ui::table("Write history", &["Setup", "Writes with", "Can write", "Check", "Fingerprint"], &rows, html! {}))
             (ui::pager(first.as_deref(), next.as_deref()))

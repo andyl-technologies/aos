@@ -34,7 +34,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
 
     let body = html! {
         @if unfinished && can_configure {
-            (ui::section("Finish setting up", "Each step is checked against the live configuration.", viz::checklist(&tasks)))
+            (ui::section("Finish setting up", viz::checklist(&tasks)))
         }
         @if running > 0 {
             (ui::note(Tone::Busy, "Work is in progress", html! {
@@ -42,20 +42,20 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                     a href=(cx.page_href("operations")) { "Follow progress" } }
             }))
         }
-        (ui::section("Usage", "What this cache stores now.", limits.render(cx, &cache)))
-        (ui::section("Use this cache", "Settings for machines that download from here.",
+        (ui::section("Usage", limits.render(cx, &cache)))
+        (ui::section("Use this cache",
             client_setup(cx, &cache, url.as_deref(), public_key.as_deref(), topology.is_some())))
-        (ui::section_with("Visibility", "Who can download from this cache.",
+        (ui::section_with("Visibility",
             change("cache-visibility", "Change visibility"), ui::facts(&[
                 ("Visible to", html! { strong { (visibility_label(&cache.visibility)) } " " span.dim { (visibility_about(&cache.visibility)) } }),
             ])))
-        (ui::section_with("Client behavior", "How Nix treats this cache next to others.",
+        (ui::section_with("Client behavior",
             change("cache-client", "Edit"), ui::facts(&[
                 ("Priority", html! { (cache.nix_priority) " " span.dim { (priority_about(cache.nix_priority)) } }),
                 ("Bulk lookups", html! { @if cache.want_mass_query { "Allowed" } @else { "Discouraged" } }),
                 ("Compression", html! { (compression_label(&cache.compression)) }),
             ])))
-        (ui::section_with("Details", "", change("cache-details", "Rename"), ui::facts(&[
+        (ui::section_with("Details", change("cache-details", "Rename"), ui::facts(&[
             ("Name", html! { (cache.name) }),
             ("Address name", html! { code { (cache.slug) } }),
             ("Created", ui::time(cache.created_at)),
@@ -68,9 +68,10 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     } else {
         cache.name.clone()
     };
-    Ok(Page::new(title, body)
-        .lead("A binary cache stores ready-made builds, so machines can download them instead of building from source.")
-        .action(ui::button_secondary("View cache", &format!("/{}", cache.slug))))
+    Ok(Page::new(title, body).action(ui::button_secondary(
+        "View cache",
+        &format!("/{}", cache.slug),
+    )))
 }
 
 /// Compares the default Nix cache priority with this cache's.
@@ -146,7 +147,6 @@ fn client_setup(
         return if delivery_visible {
             ui::empty(
                 "This cache has no address yet",
-                "Add a delivery route. The settings to copy then appear here.",
                 Some(ui::button_secondary(
                     "Open delivery",
                     &cx.page_href("delivery"),

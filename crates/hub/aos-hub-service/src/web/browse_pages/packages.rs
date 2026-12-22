@@ -403,18 +403,10 @@ fn result_line(browse: &PackageBrowse<'_>, links: &IndexLinks<'_>) -> Html {
 
 fn no_rows(browse: &PackageBrowse<'_>, links: &IndexLinks<'_>) -> Html {
     if browse.total_all == 0 {
-        return ui::empty(
-            "No packages have been published",
-            "This release of the registry contains no packages. Another release may.",
-            None,
-        );
+        return ui::empty("No packages have been published", None);
     }
     if browse.total_matches == 0 {
-        return ui::empty(
-            "No packages match this filter",
-            "Change the filter, or clear it to see every package in this release.",
-            None,
-        );
+        return ui::empty("No packages match this filter", None);
     }
     html! { p.dim { "No packages on this page. " a href=(links.href()) { "Go to the first page" } "." } }
 }

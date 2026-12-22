@@ -80,12 +80,10 @@ impl Action for AddGateway {
                     .required(),
             );
         Ok(Form::new("Add a gateway", cx.page_href("gateways"))
-            .intro("A gateway connects a path on an endpoint to a folder in storage.")
             .step(start)
             .step(access::step(&estate, None))
             .step(
                 Step::new("Advanced")
-                    .about("The suggested answers suit most setups.")
                     .field(folder_field("/"))
                     .field(id_field(Kind::Gateway)),
             ))

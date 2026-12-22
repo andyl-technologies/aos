@@ -1,8 +1,8 @@
 //! Eligibility, receipt verification and permission rules of inline phases.
 
 use super::*;
-use aos_hub_db::db::fixtures::direct_upload::original;
 use aos_hub_db::db::DirectInlinePlacementCondition;
+use aos_hub_db::db::fixtures::direct_upload::original;
 
 const ETAG: &str = "\"0123456789abcdef0123456789abcdef\"";
 
@@ -174,7 +174,9 @@ async fn permissions_carry_the_retained_condition_and_earliest_expiry() {
     let mut short = record.clone();
     short.admission.expires_at = WireInteger::new(20);
     let permissions = inline_permissions(&short, &context(), &storage, 12).unwrap();
-    assert!(permissions
-        .iter()
-        .all(|signed| signed.permission.expires_at.get() == 20));
+    assert!(
+        permissions
+            .iter()
+            .all(|signed| signed.permission.expires_at.get() == 20)
+    );
 }

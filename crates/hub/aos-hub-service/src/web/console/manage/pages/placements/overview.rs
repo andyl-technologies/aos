@@ -128,14 +128,7 @@ fn copy_table(cx: &Cx, topology: &Topology) -> Html {
     } else {
         None
     };
-    let empty = ui::empty(
-        "No storage yet",
-        &format!(
-            "This {} has nowhere to keep content. Choose a bucket or folder to start accepting uploads.",
-            topology.surface.noun()
-        ),
-        first,
-    );
+    let empty = ui::empty("No storage yet", first);
     ui::filterable(
         "copies",
         rows.len(),
@@ -160,9 +153,8 @@ fn uploads(cx: &Cx, topology: &Topology) -> Html {
     let Some(authority) = &topology.authority else {
         return html! {
             @if !topology.placements.is_empty() {
-                (ui::section("Uploads", "", ui::empty(
+                (ui::section("Uploads", ui::empty(
                     "Uploads are turned off",
-                    "No copy accepts new content, so publishing fails. Existing downloads aren't affected. To accept uploads, choose a main copy.",
                     manages.then(|| ui::button_secondary("Choose the main copy", &cx.action_href("placement-promote"))),
                 )))
             }
@@ -217,12 +209,7 @@ fn uploads(cx: &Cx, topology: &Topology) -> Html {
             ]))
         }
     };
-    ui::section_with(
-        "Uploads",
-        "One copy accepts new content at a time, so two people can't publish conflicting versions.",
-        actions,
-        body,
-    )
+    ui::section_with("Uploads", actions, body)
 }
 
 /// Offers to look up which copies hold one file.
@@ -235,7 +222,6 @@ async fn find_file(cx: &Cx, topology: &Topology) -> Html {
     };
     ui::section(
         "Find a file",
-        "See which copies hold one exact file, for example when a download fails in one place only.",
         html! {
             form.action-form method="get" {
                 div.field {
@@ -301,7 +287,6 @@ fn presence_table(cx: &Cx, wanted: &str, response: &pb::ListObjectPresenceRespon
             &rows,
             ui::empty(
                 "No copy is known to hold this file",
-                "Check the path for typing mistakes. If it's right, check the contents of a copy so the Hub looks again.",
                 None,
             ),
         ))

@@ -130,18 +130,22 @@ async fn cached_token_resolution_rechecks_retirement_and_expiry() {
         .create_token(owner, "instance", &[Permission::Read], None, None)
         .await
         .unwrap();
-    assert!(service
-        .validate_token_cached(&retired_secret)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        service
+            .validate_token_cached(&retired_secret)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     db.revoke_token(&retired_id).await.unwrap();
-    assert!(service
-        .validate_token_cached(&retired_secret)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .validate_token_cached(&retired_secret)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let expires_at = aos_hub_model::clock::now_unix_secs() + 2;
     let (_expired_id, expired_secret) = db
@@ -154,19 +158,23 @@ async fn cached_token_resolution_rechecks_retirement_and_expiry() {
         )
         .await
         .unwrap();
-    assert!(service
-        .validate_token_cached(&expired_secret)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        service
+            .validate_token_cached(&expired_secret)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     tokio::time::sleep(std::time::Duration::from_millis(2_100)).await;
     assert!(db.validate_token(&expired_secret).await.unwrap().is_none());
-    assert!(service
-        .validate_token_cached(&expired_secret)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .validate_token_cached(&expired_secret)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -453,11 +461,12 @@ async fn human_access_tokens_are_limited_to_the_authenticated_owner() {
         .await;
 
     assert!(matches!(result, Err(RpcError::PermissionDenied(_))));
-    assert!(db
-        .list_tokens_for(Principal::user(owner_id))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.list_tokens_for(Principal::user(owner_id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -687,11 +696,12 @@ async fn service_account_crud_preserves_identity_and_removes_memberships() {
         .await
         .unwrap();
     assert!(deleted.deleted);
-    assert!(db
-        .list_memberships_for("service_account", created.id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.list_memberships_for("service_account", created.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -785,9 +795,11 @@ async fn identity_provider_and_domain_lifecycles_are_reviewed_and_versioned() {
         .domain
         .unwrap();
     assert_eq!(claimed.state, "pending");
-    assert!(claimed
-        .resource_version
-        .starts_with("1@domain-incarnation-"));
+    assert!(
+        claimed
+            .resource_version
+            .starts_with("1@domain-incarnation-")
+    );
     let replay = service
         .plan_claim_organization_domain(Some(&auth), claim_request)
         .await
@@ -822,9 +834,11 @@ async fn identity_provider_and_domain_lifecycles_are_reviewed_and_versioned() {
         .domain
         .unwrap();
     assert_eq!(verified.state, "verified");
-    assert!(verified
-        .resource_version
-        .starts_with("2@domain-incarnation-"));
+    assert!(
+        verified
+            .resource_version
+            .starts_with("2@domain-incarnation-")
+    );
     assert!(verified.verified_at > 0);
     let replay = service
         .plan_verify_organization_domain(Some(&auth), verify_request)
@@ -1184,16 +1198,18 @@ async fn invitation_acceptance_atomically_creates_membership_for_matching_user()
         db.list_memberships_for("user", invitee).await.unwrap(),
         vec![(org.stable_id, "developer".to_string())]
     );
-    assert!(service
-        .accept_invitation(
-            Some(&invitee_auth),
-            pb::AcceptInvitationRequest {
-                org_slug: org.slug,
-                secret: created.secret,
-            },
-        )
-        .await
-        .is_err());
+    assert!(
+        service
+            .accept_invitation(
+                Some(&invitee_auth),
+                pb::AcceptInvitationRequest {
+                    org_slug: org.slug,
+                    secret: created.secret,
+                },
+            )
+            .await
+            .is_err()
+    );
 
     let cancel_plan = service
         .plan_create_invitation(
@@ -1640,11 +1656,12 @@ async fn admin_cannot_grant_or_revoke_maintainer_or_owner_via_membership_plans()
         )
         .await
         .unwrap();
-    assert!(db
-        .membership_snapshot("user", maint_id, &org.stable_id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.membership_snapshot("user", maint_id, &org.stable_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Admin can still grant Developer, and Owner can grant Maintainer.
     let dev_plan = service
@@ -1868,7 +1885,10 @@ async fn invitation_cancel_ceiling_and_ctl5_denied_apply_does_not_strand_plan() 
         "Bearer {}",
         service
             .jwt_keys
-            .mint(&db.validate_token(&owner_secret).await.unwrap().unwrap(), 3_600)
+            .mint(
+                &db.validate_token(&owner_secret).await.unwrap().unwrap(),
+                3_600
+            )
             .unwrap()
     );
     let (_, admin_secret) = db
@@ -1885,7 +1905,10 @@ async fn invitation_cancel_ceiling_and_ctl5_denied_apply_does_not_strand_plan() 
         "Bearer {}",
         service
             .jwt_keys
-            .mint(&db.validate_token(&admin_secret).await.unwrap().unwrap(), 3_600)
+            .mint(
+                &db.validate_token(&admin_secret).await.unwrap().unwrap(),
+                3_600
+            )
             .unwrap()
     );
 
@@ -1914,8 +1937,16 @@ async fn invitation_cancel_ceiling_and_ctl5_denied_apply_does_not_strand_plan() 
         .await
         .unwrap();
 
-    let owner_inv = db.invitation_record(org_id, owner_inv_id).await.unwrap().unwrap();
-    let maint_inv = db.invitation_record(org_id, maint_inv_id).await.unwrap().unwrap();
+    let owner_inv = db
+        .invitation_record(org_id, owner_inv_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let maint_inv = db
+        .invitation_record(org_id, maint_inv_id)
+        .await
+        .unwrap()
+        .unwrap();
     let owner_ver = crate::service::invitation_resource_version(&owner_inv).unwrap();
     let maint_ver = crate::service::invitation_resource_version(&maint_inv).unwrap();
 
@@ -2019,17 +2050,11 @@ async fn organizations_are_invisible_to_people_who_cannot_read_them() {
     db.grant_membership("user", member, "instance", Role::Viewer.as_str())
         .await
         .unwrap();
-    let outsider = db
-        .create_user("outsider@example.test", None)
-        .await
-        .unwrap();
+    let outsider = db.create_user("outsider@example.test", None).await.unwrap();
     let bearer = async |user| {
-        let authority = crate::service::authentication::browser_test_auth(
-            &db,
-            user,
-            vec![Permission::Read],
-        )
-        .await;
+        let authority =
+            crate::service::authentication::browser_test_auth(&db, user, vec![Permission::Read])
+                .await;
         let token = service
             .jwt_keys
             .mint_browser_session(&authority, 300)

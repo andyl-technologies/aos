@@ -17,14 +17,12 @@
 //! - `channels`: rollout assignments and the bucket lookup.
 //! - `images`: system image downloads.
 //! - `caches`: binary caches and their contents.
-//! - `health`: index state, cache policy, and delivery routes.
 
 mod caches;
 mod channels;
 mod chrome;
 #[cfg(test)]
 mod fixtures;
-mod health;
 mod home;
 mod images;
 mod package;
@@ -38,7 +36,6 @@ pub(crate) use chrome::{
     catalog_select, clear_link, crumb, document, hash, hidden_inputs, pager_nav, query_string,
     registry_crumbs, registry_nav_at_release, state_line,
 };
-pub use health::{RouteHealthRow, health_page};
 pub use home::instance_home;
 pub use images::{ImageBrowse, images_page};
 pub use package::{

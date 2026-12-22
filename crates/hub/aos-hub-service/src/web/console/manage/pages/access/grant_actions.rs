@@ -197,16 +197,14 @@ impl Action for GiveAccess {
             );
         }
 
-        let mut who = Step::new("Who")
-            .about("Choose who needs access.")
-            .aside(html! {
-                @if cx.allows("tokens.self") {
-                    p.dim {
-                        "Setting up CI or a machine? It needs a token rather than a role. "
-                        a href=(cx.action_href("token-create")) { "Create a token" } "."
-                    }
+        let mut who = Step::new("Who").aside(html! {
+            @if cx.allows("tokens.self") {
+                p.dim {
+                    "Setting up CI or a machine? It needs a token rather than a role. "
+                    a href=(cx.action_href("token-create")) { "Create a token" } "."
                 }
-            });
+            }
+        });
         // With only one kind available, asking would be noise.
         who = if accounts.is_empty() {
             who.field(Field::hidden("kind", USER))
@@ -234,27 +232,17 @@ impl Action for GiveAccess {
             );
         }
 
-        Ok(Form::new("Give access", home(cx))
-            .intro(format!(
-                "Give someone a role in {}. {}",
-                place(cx),
-                reach(cx)
-            ))
-            .step(who)
-            .step(
-                Step::new("Role")
-                    .about("Start with the least they need. You can change it at any time.")
-                    .aside(roles::comparison())
-                    .field(
-                        Field::cards(
-                            "role",
-                            "What should they be able to do?",
-                            roles::choices(cx),
-                        )
-                        .hint("You can give only roles whose permissions you hold yourself.")
-                        .required(),
-                    ),
-            ))
+        Ok(Form::new("Give access", home(cx)).step(who).step(
+            Step::new("Role").aside(roles::comparison()).field(
+                Field::cards(
+                    "role",
+                    "What should they be able to do?",
+                    roles::choices(cx),
+                )
+                .hint("You can give only roles whose permissions you hold yourself.")
+                .required(),
+            ),
+        ))
     }
 
     async fn check(&self, cx: &Cx, values: &Values) -> Result<Errors, PageError> {
@@ -476,12 +464,6 @@ impl Action for ChangeAccess {
         let (kind, who) = listed_subject(values)?;
         let current = current_role(cx, kind, who).await?;
         Ok(Form::new(format!("Change access for {who}"), home(cx))
-            .intro(format!(
-                "They have the {} role in {} now. {}",
-                roles::label(&current.role),
-                place(cx),
-                reach(cx)
-            ))
             .field(Field::hidden("kind", kind))
             .field(Field::hidden("who", who))
             .field(
@@ -557,10 +539,6 @@ impl Action for RemoveAccess {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let (kind, who) = listed_subject(values)?;
         Ok(Form::new("Remove access", home(cx))
-            .intro(format!(
-                "Remove the role {who} holds directly in {}.",
-                place(cx)
-            ))
             .field(Field::hidden("kind", kind))
             .field(Field::hidden("who", who))
             .submit("Continue"))

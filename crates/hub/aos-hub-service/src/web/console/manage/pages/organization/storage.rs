@@ -75,9 +75,7 @@ fn describe(binding: &pb::Binding) -> String {
 
 /// Builds the storage question for a new registry or cache.
 pub(super) async fn step(cx: &Cx, noun: &str) -> Result<Step, PageError> {
-    let step = Step::new("Storage").about(format!(
-        "A binding connects the Hub to a bucket or folder that holds the {noun}'s files."
-    ));
+    let step = Step::new("Storage");
     let bindings = available(cx, &cx.scope_key().await?).await?;
     if bindings.is_empty() || !cx.allows("placement.manage") {
         return Ok(step

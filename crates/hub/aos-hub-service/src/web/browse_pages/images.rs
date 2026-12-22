@@ -191,7 +191,6 @@ pub fn images_page(
         @if matches.is_empty() {
             (ui::empty(
                 "No matching signed disk images are published.",
-                "Remove a filter, or choose another release above.",
                 Some(clear_link(&path, context.query_value())),
             ))
         } @else {
@@ -456,43 +455,22 @@ fn download_commands(image: &IndexedSystemImage, origin: &Origin<'_>) -> Html {
 
 fn image_facts(image: &IndexedSystemImage, targets: &str) -> Html {
     let delivery = &image.delivery;
-    let contract = &delivery.artifact_contract;
-    let compression = match delivery.compression {
-        ImageCompression::None => "none",
-        ImageCompression::Zstd => "zstd",
-    };
+    // An uncompressed file is the disk itself, so a second checksum would
+    // only repeat the first.
+    let compressed = !matches!(delivery.compression, ImageCompression::None);
     html! {
         table.image-facts aria-label=(format!("Details for {}", delivery.filename)) {
             tbody {
-                tr {
-                    th scope="row" { "runs on" } td { (targets) }
-                    th scope="row" { "verification" } td { span.ok { "release verified" } }
+                tr { th scope="row" { "Runs on" } td { (targets) } }
+                tr { th scope="row" { "File" } td { (delivery.filename) } }
+                tr { th scope="row" { "SHA-256" } td { (hash(&delivery.sha256)) } }
+                @if compressed {
+                    tr { th scope="row" { "Uncompressed SHA-256" } td { (hash(&delivery.logical_disk_sha256)) } }
                 }
-                tr {
-                    th scope="row" { "file" } td { (delivery.filename) }
-                    th scope="row" { "encoding" } td { (delivery.media_type) " · " (compression) }
+                @if !image.store_path.is_empty() {
+                    tr { th scope="row" { "Store path" } td { code.image-store-path { (image.store_path) } } }
+                    tr { th scope="row" { "NAR hash" } td { (hash(&image.nar_hash)) } }
                 }
-                tr {
-                    th scope="row" { "file SHA-256" } td { (hash(&delivery.sha256)) }
-                    th scope="row" { "logical disk" } td { (hash(&delivery.logical_disk_sha256)) }
-                }
-                tr {
-                    th scope="row" { "artifact contract" } td { (contract.schema) }
-                    th scope="row" { "contract document" }
-                    td { (contract.document.filename) " · " (hash(&contract.document.sha256)) }
-                }
-                tr {
-                    th scope="row" { "store path" }
-                    @if image.store_path.is_empty() {
-                        td { span.dim { "not store-backed" } }
-                    } @else {
-                        td { code.image-store-path { (image.store_path) } }
-                    }
-                    th scope="row" { "NAR" }
-                    @if image.store_path.is_empty() { td { "—" } }
-                    @else { td { (hash(&image.nar_hash)) " " span.dim { (human_size(image.nar_size)) } } }
-                }
-                tr { th scope="row" { "logical image" } td colspan="3" { (delivery.logical_image_id) } }
             }
         }
     }
@@ -623,10 +601,10 @@ mod tests {
         assert!(default.contains("class=\"catalog-search\""));
         assert!(default.contains("class=\"image-summary\""));
         assert!(default.contains("class=\"image-facts\""));
-        assert!(default.contains("<th scope=\"row\">file SHA-256</th>"));
-        assert!(default.contains("<th scope=\"row\">artifact contract</th>"));
+        assert!(default.contains("<th scope=\"row\">SHA-256</th>"));
         assert!(default.contains("class=\"hash-control\""));
-        assert!(default.contains("aos.test.boot-artifacts/v1"));
+        // Internal format names mean nothing to someone downloading an image.
+        assert!(!default.contains("aos.test.boot-artifacts/v1"));
         assert!(default.contains(&format!("data-copy-value=\"{}\"", "a".repeat(64))));
         assert!(default.contains("aos-2026.08.img.zst"));
         assert!(default.contains("aos-2026.09.qcow2"));
@@ -654,20 +632,6 @@ mod tests {
         assert!(filtered.contains("aos-2026.08.img.zst"));
         assert!(!filtered.contains("aos-2026.09.qcow2"));
         assert!(filtered.contains("value=\"bare-metal\" selected"));
-
-        let provider_contract = images_page(
-            &registry(),
-            None,
-            &[indexed_image("raw", "2026.10")],
-            &[],
-            Some("https://download.example/demo"),
-            "https://hub.example",
-            &ImageBrowse::default(),
-            &all_release_context(),
-            Instant::now(),
-            &anon(),
-        );
-        assert!(provider_contract.contains("aos.test.boot-artifacts/v1"));
     }
 
     #[test]

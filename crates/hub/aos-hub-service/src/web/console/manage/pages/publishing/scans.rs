@@ -63,7 +63,6 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
         &rows,
         ui::empty(
             "No scans yet",
-            "Run one now, or set up a schedule so results stay current without anyone thinking about it.",
             cx.allows("assessment.schedule.manage").then(|| {
                 ui::button_secondary("Set up a schedule", &cx.action_href("schedule-save"))
             }),
@@ -104,7 +103,7 @@ pub(super) async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         "Scan results",
         html! {
             p { a href=(assessments::view_href(cx, "scans")) { "All scans" } }
-            (ui::section("Scan", "", ui::live("scan-status", is_active(&scan), status)))
+            (ui::section("Scan", ui::live("scan-status", is_active(&scan), status)))
             (findings)
         },
     )
@@ -197,7 +196,6 @@ impl Action for RequestScan {
             .map(|(value, _, _)| (*value).to_string())
             .collect();
         Ok(Form::new("Scan packages", cx.page_href("assessments"))
-            .intro("A scan usually takes a few minutes. It only reads, so nothing in the registry changes.")
             .submit("Start scan")
             .field(
                 Field::checks("checks", "What should it check?", check_choices())
@@ -269,7 +267,6 @@ impl Action for CancelScan {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let scan = load(cx, values.get("scan")).await?;
         Ok(Form::new("Cancel this scan?", scan_href(cx, &scan.scan_id))
-            .intro("Results from earlier scans are kept. You can start another scan at any time.")
             .field(Field::hidden("scan", scan.scan_id))
             .submit("Cancel scan"))
     }
@@ -324,7 +321,6 @@ impl Action for RetryScan {
         let scan = load(cx, values.get("scan")).await?;
         Ok(
             Form::new("Try this scan again?", scan_href(cx, &scan.scan_id))
-                .intro("A new scan runs the same checks on the packages that are published now.")
                 .field(Field::hidden("scan", scan.scan_id))
                 .submit("Try again"),
         )

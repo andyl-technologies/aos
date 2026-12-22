@@ -73,22 +73,20 @@ async fn list(cx: &Cx) -> Result<Page, PageError> {
         "Staged releases",
         &["Release", "Status", "Uploaded", "Contents", "Updated"],
         &rows,
-        ui::empty(
-            "Nothing is staged",
-            "Run apr release with the --stage option to upload a release here first. You can check it, then release it when you're ready.",
-            None,
-        ),
+        ui::empty("Nothing is staged", None),
     );
-    Ok(Page::new("Staged releases", html! {
-        (ui::live("stages", active, table))
-        (ui::pager(first.as_deref(), next.as_deref()))
-        details.technical {
-            summary { "Add a release by hand" }
-            p { "Release tools normally do this for you. Use it to recover a release from the stage.json file that " code { "apr" } " wrote." }
-            (ui::button_secondary("Add from stage.json", &cx.action_href("stage-save")))
-        }
-    })
-    .lead("Staging uploads a complete release without publishing it, so you can check exactly what will go out."))
+    Ok(Page::new(
+        "Staged releases",
+        html! {
+            (ui::live("stages", active, table))
+            (ui::pager(first.as_deref(), next.as_deref()))
+            details.technical {
+                summary { "Add a release by hand" }
+                p { "Release tools normally do this for you. Use it to recover a release from the stage.json file that " code { "apr" } " wrote." }
+                (ui::button_secondary("Add from stage.json", &cx.action_href("stage-save")))
+            }
+        },
+    ))
 }
 
 async fn detail(cx: &Cx, stage_id: &str) -> Result<Page, PageError> {
@@ -125,7 +123,7 @@ async fn detail(cx: &Cx, stage_id: &str) -> Result<Page, PageError> {
     };
     let resumable = can_edit(&stage) && !missing.is_empty();
     let body = html! {
-        (ui::section("Progress", "", ui::live("stage-status", is_active(&stage), status)))
+        (ui::section("Progress", ui::live("stage-status", is_active(&stage), status)))
         @if stage.state == "released" {
             (ui::note(Tone::Good, "This release is public", html! {
                 p {
@@ -135,11 +133,7 @@ async fn detail(cx: &Cx, stage_id: &str) -> Result<Page, PageError> {
             }))
         }
         @if resumable {
-            (ui::section("Finish uploading", if needs_command_line {
-                "Container image data can be uploaded only from the command line. Run this where you prepared the release."
-            } else {
-                "Run this where you prepared the release. It uploads only what's missing."
-            }, html! {
+            (ui::section("Finish uploading", html! {
                 (ui::copyable(&resume_command(&revision)))
                 p.dim { "Replace " code { "YOUR-CONFIGURED-REGISTRY" } " with the name you gave this registry in your local " code { "apr" } " configuration." }
                 @if !stage.publication_id.is_empty() {
@@ -147,7 +141,7 @@ async fn detail(cx: &Cx, stage_id: &str) -> Result<Page, PageError> {
                 }
             }))
         }
-        (ui::section("Source", "Where the release was built from.", ui::facts(&[
+        (ui::section("Source", ui::facts(&[
             ("Release", html! { (revision.release_id) }),
             ("Branch", html! { (revision.source_branch) }),
             ("Commit", ui::hash(&revision.commit)),
@@ -157,10 +151,9 @@ async fn detail(cx: &Cx, stage_id: &str) -> Result<Page, PageError> {
                 @if let Some(container) = &revision.container { (container.repository) } @else { span.dim { "None" } }
             }),
         ])))
-        (ui::section("Contents", &summarize_kinds(&revision.inventory), inventory(cx, stage_id, &revision.inventory, &missing)))
+        (ui::section("Contents", inventory(cx, stage_id, &revision.inventory, &missing)))
     };
-    let mut page = Page::new(format!("Release {}", stage.release_id), body)
-        .lead("Only people who can publish see this until you release it.");
+    let mut page = Page::new(format!("Release {}", stage.release_id), body);
     if can_edit(&stage) {
         page = page
             .action(ui::button_secondary(
@@ -260,7 +253,7 @@ fn inventory(cx: &Cx, stage_id: &str, inventory: &[StageObject], missing: &BTree
             p.dim { "Files " (start + 1) " to " (next_start.min(matches.len())) " of " (matches.len()) }
         }
         (ui::table("Files in this release", &["File", "Type", "Size", "Status", "SHA-256"], &rows,
-            ui::empty("No files match", "Try part of a file name, or a type such as package.", None)))
+            ui::empty("No files match", None)))
         (ui::pager(first.as_deref(), next.as_deref()))
     }
 }
@@ -394,7 +387,6 @@ impl Action for SaveStage {
             "Add a staged release"
         };
         Ok(Form::new(title, cx.page_href("staged-releases"))
-            .intro("Nothing becomes public. You release it in a separate step.")
             .step(
                 Step::new("Description")
                     .field(Field::hidden("stage", stage_id.unwrap_or_default()))
@@ -407,7 +399,6 @@ impl Action for SaveStage {
             )
             .step(
                 Step::new("Upload session")
-                    .about("An upload session receives the release's files.")
                     .field(
                         Field::select("session", "Which upload session holds the files?", sessions)
                             .value(connected),

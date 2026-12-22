@@ -47,11 +47,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             (ui::button_secondary("Refresh all", &cx.action_href("retention-refresh-all")))
         }
     };
-    let none = ui::empty(
-        "No keep rules yet",
-        "Until a rule or pin covers it, any object here may be removed by a cleanup.",
-        None,
-    );
+    let none = ui::empty("No keep rules yet", None);
 
     let body = html! {
         @if stale > 0 {
@@ -59,7 +55,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 p { "Cleanup still uses the last result of these rules, so newer releases may not be protected yet. Refresh them before cleaning up." }
             }))
         }
-        (ui::section_with("Keep rules", "Each connected registry decides which releases stay in this cache.", refresh,
+        (ui::section_with("Keep rules", refresh,
             ui::table("Keep rules", &["Registry", "Keeps", "Extra time", "Status", ""], &rows, none)))
         @if can_manage { (new_rule(cx, &subscriptions).await?) }
         (pins::section(cx).await?)
@@ -68,8 +64,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 a href=(cx.page_href("integrations")) { "integrations" } " for what each registry still lacks." }
         }))
     };
-    Ok(Page::new("What to keep", body)
-        .lead("Cleanup removes whatever nothing here asks to keep. Choose what must stay."))
+    Ok(Page::new("What to keep", body))
 }
 
 async fn rule_row(
@@ -141,7 +136,6 @@ async fn new_rule(cx: &Cx, subscriptions: &[pb::RetentionSubscription]) -> Resul
     }
     Ok(ui::section(
         "Add a keep rule",
-        "Registries without a rule in this cache.",
         ui::filterable(
             "registries",
             rows.len(),
@@ -334,11 +328,7 @@ impl Action for EditRule {
         } else {
             "Add keep rule"
         };
-        let mut form = Form::new(title, cx.page_href("retention"))
-            .intro(format!(
-                "Choose which releases of {registry} this cache must keep. An object stays if any part of the rule covers it. You'll see the effect before saving."
-            ))
-            .submit("Preview the effect");
+        let mut form = Form::new(title, cx.page_href("retention")).submit("Preview the effect");
         for (index, step) in rules::steps(&desired, &inventory).into_iter().enumerate() {
             form = form.step(if index == 0 {
                 step.field(Field::hidden("registry", registry))

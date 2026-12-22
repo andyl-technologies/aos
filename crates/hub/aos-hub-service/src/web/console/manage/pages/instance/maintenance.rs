@@ -119,7 +119,6 @@ impl Action for RunMaintenance {
             );
         }
         Ok(Form::new("Run maintenance now", cx.route.base_path.clone())
-            .intro("The Hub does all of this on a schedule. Run something early when you don't want to wait.")
             .submit("Continue")
             .field(field))
     }

@@ -134,7 +134,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     Ok(Page::new(
         "Defaults",
         html! {
-            (ui::section("Used for new registries and caches", "Changing a default never moves anything that already exists.", ui::facts(&rows)))
+            (ui::section("Used for new registries and caches", ui::facts(&rows)))
             @if !defaults.resource_version.is_empty() {
                 details.panel {
                     summary { "Technical details" }
@@ -143,7 +143,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             }
         },
     )
-    .lead("What new registries and caches start with, so people don't have to choose each time.")
     .action_if(edit.is_some(), html! { @if let Some(edit) = edit { (edit) } }))
 }
 
@@ -176,8 +175,7 @@ impl Action for EditDefaults {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let estate = Estate::load(cx, Kind::ALL).await?;
         let defaults = current(cx).await?;
-        let form = Form::new("Change defaults", cx.page_href("defaults"))
-            .intro("These apply only to what is created from now on.");
+        let form = Form::new("Change defaults", cx.page_href("defaults"));
         Ok(DEFAULTS
             .iter()
             .fold(form, |form, (kind, field, title, about)| {

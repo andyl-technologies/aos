@@ -52,14 +52,9 @@ pub(super) async fn list(cx: &Cx) -> Result<Html, PageError> {
             ]
         })
         .collect();
-    let empty = ui::empty(
-        "No schedules yet",
-        "New vulnerabilities are announced every day. A daily scan catches them without anyone having to remember.",
-        can_manage.then(|| add.clone()),
-    );
+    let empty = ui::empty("No schedules yet", can_manage.then(|| add.clone()));
     Ok(ui::section_with(
         "Schedules",
-        "Scans that repeat by themselves.",
         html! { @if can_manage && !rows.is_empty() { (add) } },
         ui::table(
             "Schedules",

@@ -70,11 +70,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "Webhooks",
         &["Address", "Events", "Status", "Added", "Actions"],
         &rows,
-        ui::empty(
-            "No webhooks yet",
-            "A webhook sends a message to an address of yours when something happens. Use it to start a deployment after a release, or to post in your team's chat.",
-            Some(create.clone()),
-        ),
+        ui::empty("No webhooks yet", Some(create.clone())),
     );
     let body = html! {
         (ui::filterable("webhooks", rows.len(), table))
@@ -83,16 +79,13 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         }
         (receiving())
     };
-    Ok(Page::new("Webhooks", body)
-        .lead("Tell other systems when something happens here.")
-        .action_if(!rows.is_empty() && rows.len() < LIMIT, create))
+    Ok(Page::new("Webhooks", body).action_if(!rows.is_empty() && rows.len() < LIMIT, create))
 }
 
 /// Explains what a receiver gets, since the Hub cannot send a test message.
 fn receiving() -> maud::Html {
     ui::section(
         "Receiving webhooks",
-        "What your system gets, and how to be sure it came from this Hub.",
         html! {
             ul {
                 li { "Each event is a POST request with a JSON body. Its type is in " code { "X-AOS-Event" } "." }
@@ -166,9 +159,8 @@ impl Action for CreateWebhook {
             .await?
             .supported_event_types;
         Ok(Form::new("Add a webhook", cx.page_href("webhooks"))
-            .intro("The Hub sends a signed message to your address whenever something you choose happens.")
             .step(
-                Step::new("Address").about("The system that should hear about events.").field(
+                Step::new("Address").field(
                     Field::text("url", "Receiving address")
                         .hint("Messages are sent here. It has to be a public https:// address.")
                         .placeholder("https://ci.example.com/hooks/hub")
@@ -179,7 +171,6 @@ impl Action for CreateWebhook {
             )
             .step(
                 Step::new("Events")
-                    .about("Choose only what your system acts on. You'll get fewer messages to sort through.")
                     .field(
                         Field::cards(
                             "which",
@@ -201,7 +192,6 @@ impl Action for CreateWebhook {
             )
             .step(
                 Step::new("Signing secret")
-                    .about("Messages are signed with a secret only you and the Hub know, so your system can tell them from forgeries. Store it where this Hub reads its secrets. If you don't know where that is, ask the Hub's operator.")
                     .aside(html! {
                         details.technical {
                             summary { "Create a secret and its fingerprint" }

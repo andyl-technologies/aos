@@ -69,13 +69,9 @@ pub(super) async fn list(cx: &Cx, repository: &str) -> Result<Html, PageError> {
         .collect();
     let filtered = !owner.is_empty() || !find.is_empty();
     let empty = if filtered {
-        ui::empty("No tags match", "Try a different filter.", None)
+        ui::empty("No tags match", None)
     } else {
-        ui::empty(
-            "No tags yet",
-            "Pushing an image with a tag, or releasing one, adds it here.",
-            None,
-        )
+        ui::empty("No tags yet", None)
     };
     Ok(html! {
         nav.local-nav aria-label="Filter tags" {
@@ -210,10 +206,10 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 p { "It's part of a signed release or channel, so it can't be moved or deleted here. It changes when you publish a release or move the channel." }
             }))
         }
-        (ui::section("Pull this tag", "", pull_commands(&repository.distribution_reference, Some(&tag.tag), None)))
-        (ui::section("Pull this exact image", "The digest always gives you the same bytes, even after someone moves the tag.", pull_commands(&repository.distribution_reference, None, Some(&tag.digest))))
-        (ui::section("What a machine gets", "One tag can hold images for several kinds of machine. Check which one a machine would download.", resolver(cx, &tag).await?))
-        (ui::section("History", "", history(cx, name, &tag.tag).await?))
+        (ui::section("Pull this tag", pull_commands(&repository.distribution_reference, Some(&tag.tag), None)))
+        (ui::section("Pull this exact image", pull_commands(&repository.distribution_reference, None, Some(&tag.digest))))
+        (ui::section("What a machine gets", resolver(cx, &tag).await?))
+        (ui::section("History", history(cx, name, &tag.tag).await?))
     };
     let target = [("repository", name), ("tag", tag.tag.as_str())];
     let changeable = can_change(cx, &tag);
@@ -377,7 +373,6 @@ impl Action for SetTag {
             format!("Add a tag to {repository}")
         };
         Ok(Form::new(title, repository_href(cx, &repository))
-            .intro("People who pull the tag get whichever image it points to at that moment.")
             .field(Field::hidden("repository", repository))
             .field(
                 Field::text("tag", "Tag")

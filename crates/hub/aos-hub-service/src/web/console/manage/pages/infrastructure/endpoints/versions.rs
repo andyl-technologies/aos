@@ -106,7 +106,6 @@ impl Action for StageEndpoint {
             ),
             detail_href(cx, Kind::Endpoint, id),
         )
-        .intro("This prepares a new version. The current one stays live until you switch.")
         .step(serving)
         .step(probe::step(
             probe::parse(&desired.probe_configuration_ref).as_ref(),

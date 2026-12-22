@@ -91,11 +91,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     // The built-in public policy is always there, so an otherwise empty list
     // still needs to explain what more policies are for.
     let only_built_in = estate.policies.iter().all(|policy| policy.kind == "public");
-    let explanation = ui::empty(
-        "Everything is open to the internet",
-        "That's right for public downloads. Add a policy when only some networks, such as your office or VPN, should be able to connect.",
-        add.clone(),
-    );
+    let explanation = ui::empty("Everything is open to the internet", add.clone());
     Ok(Page::new(
         "Network policies",
         html! {
@@ -104,7 +100,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             @if only_built_in { (explanation) }
         },
     )
-    .lead("Rules about which networks can reach an endpoint.")
     .action_if(!only_built_in, html! { @if let Some(add) = add { (add) } }))
 }
 
@@ -272,7 +267,6 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         }
         (ui::section_with(
             "Rules in effect",
-            kind_label(&policy.kind),
             html! { @if let Some(revise) = revise { (revise) } },
             html! {
                 @if let Some(current) = current { (rules(current)) }
@@ -282,13 +276,11 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         @if !built_in && !rows.is_empty() {
             (ui::live("policy-versions", moving, ui::section(
                 "Versions",
-                "Rules are never edited in place. Each change is a new version that you put into effect when the network is ready.",
                 ui::table("Versions", &["Version", "Status", "Rules", "Actions"], &rows, html! {}),
             )))
         }
         (ui::section(
             "Endpoints",
-            "Addresses that only these networks can reach.",
             ui::table("Endpoints", &["Address", "Uses", "Status"], &endpoint_rows, html! { p.dim { "No endpoint uses this policy." } }),
         ))
         (grants)

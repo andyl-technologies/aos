@@ -43,7 +43,6 @@ impl Action for AddDomain {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         Ok(Form::new("Add a domain", cx.page_href("domains"))
-            .intro("Start with the hostname. The Hub then shows you which DNS record to create and checks that it works.")
             .field(
                 Field::text("hostname", "Hostname")
                     .hint("Use a hostname under a domain you control. A new subdomain is safest, because an existing website keeps working.")
@@ -610,7 +609,6 @@ impl Action for CheckDomain {
             format!("Check {}", domain.hostname),
             detail_href(cx, Kind::Domain, id),
         )
-        .intro("The Hub looks up the DNS record and connects over HTTPS, the way a client would. Nothing changes.")
         .field(Field::hidden("id", id))
         .submit("Check now"))
     }

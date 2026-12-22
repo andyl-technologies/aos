@@ -91,7 +91,6 @@ pub(crate) fn page(options: &PasskeyPage<'_>, started: Instant) -> String {
             &rows,
             ui::empty(
                 "No passkeys yet",
-                "Add one for each device you use. You can keep signing in the way you do now.",
                 None,
             ),
         ))
@@ -144,7 +143,6 @@ fn add_section(options: &PasskeyPage<'_>) -> Html {
     if !options.allowed {
         return ui::section(
             "Add a passkey",
-            "",
             html! {
                 p { "Your organization requires its own sign-in, so passkeys can't be used with this account." }
             },
@@ -152,7 +150,6 @@ fn add_section(options: &PasskeyPage<'_>) -> Html {
     }
     ui::section(
         "Add a passkey",
-        "Your browser or phone will ask you to approve it. This takes a few seconds.",
         html! {
             div.passkey data-passkey="register" data-csrf=(options.csrf) {
                 label.field-row {

@@ -146,9 +146,6 @@ impl Action for EditCopying {
             Choice::new("none", check_label("none")).about("Trusts every copy. Not recommended."),
         ];
         Ok(Form::new("Copy releases", cx.page_href("integrations"))
-            .intro(format!(
-                "Ask for what the keep rule of {registry} covers to be copied here, so the first download is fast. {NOT_AUTOMATIC}"
-            ))
             .field(Field::hidden("registry", registry))
             .field(
                 Field::cards("trigger", "When?", trigger_choices())
@@ -162,7 +159,9 @@ impl Action for EditCopying {
             )
             .field(
                 Field::switch("required", "Treat missing objects as a problem")
-                    .hint("Shows a failure when something is missing. It never holds back a release.")
+                    .hint(
+                        "Shows a failure when something is missing. It never holds back a release.",
+                    )
                     .on(current.required),
             ))
     }
@@ -348,7 +347,6 @@ impl Action for CopyNow {
             Choice::new("release", "One release"),
         ];
         Ok(Form::new("Copy now", cx.page_href("integrations"))
-            .intro(NOT_AUTOMATIC)
             .field(Field::hidden("registry", target.registry_id))
             .field(
                 Field::cards("what", "What should be copied?", choices)

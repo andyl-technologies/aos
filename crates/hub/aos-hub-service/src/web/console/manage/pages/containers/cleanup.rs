@@ -39,7 +39,7 @@ pub(super) async fn overview(cx: &Cx) -> Result<Html, PageError> {
     }
     let runs = runs(cx).await?;
     Ok(html! {
-        (ui::section_with("Cleanup", "Deletes images that no tag, release, or upload uses, once their waiting period is over.", html! {
+        (ui::section_with("Cleanup", html! {
             @if configure { (ui::button("Preview a cleanup", &cx.action_href("container-cleanup"))) }
         }, runs))
         @if configure {
@@ -89,11 +89,7 @@ async fn runs(cx: &Cx) -> Result<Html, PageError> {
         "Cleanups",
         &["Cleanup", "Status", "To delete", "Deleted", "Finished"],
         &rows,
-        ui::empty(
-            "No cleanups yet",
-            "A preview shows what would be deleted and how much space you'd get back. Nothing is deleted until you confirm.",
-            None,
-        ),
+        ui::empty("No cleanups yet", None),
     );
     let active = newest && response.runs.iter().any(|run| run.state == "applying");
     Ok(html! {
@@ -229,10 +225,10 @@ pub(super) async fn detail(cx: &Cx) -> Result<Page, PageError> {
     };
     let body = html! {
         p { a href=(view_href(cx, "cleanup")) { "All cleanups" } }
-        (ui::section("Progress", "", ui::live("cleanup-status", run.state == "applying", status)))
+        (ui::section("Progress", ui::live("cleanup-status", run.state == "applying", status)))
         (obstacles(&blockers))
-        (ui::section("Files to delete", "Each file is part of an image that nothing uses anymore.", candidates(cx, id).await?))
-        (ui::section("Deletions by storage location", "The Hub deletes each file from every location that holds a copy.", deletions(cx, id).await?))
+        (ui::section("Files to delete", candidates(cx, id).await?))
+        (ui::section("Deletions by storage location", deletions(cx, id).await?))
         details.technical {
             summary { "Technical details" }
             (ui::facts(&[
@@ -457,7 +453,6 @@ impl Action for StartCleanup {
                 .about("Deletes all images, including tagged and released ones. Choose this only as a step toward deleting the whole registry."),
         ];
         Ok(Form::new("Preview a cleanup", view_href(cx, "cleanup"))
-            .intro("Next, you see exactly what would be deleted. Nothing happens until you confirm it.")
             .submit("Show preview")
             .field(
                 Field::cards("scope", "What should it delete?", choices)
@@ -583,11 +578,12 @@ impl Action for CancelCleanup {
             .await?
             .run
             .ok_or(PageError::NotFound)?;
-        Ok(Form::new("Discard this preview?", run_href(cx, &run.run_id))
-            .intro("No images are deleted. A preview that's left open can hold up deleting the registry until it expires.")
-            .submit("Discard preview")
-            .field(Field::hidden("run", run.run_id))
-            .field(Field::hidden("version", run.resource_version)))
+        Ok(
+            Form::new("Discard this preview?", run_href(cx, &run.run_id))
+                .submit("Discard preview")
+                .field(Field::hidden("run", run.run_id))
+                .field(Field::hidden("version", run.resource_version)),
+        )
     }
 
     async fn plan(&self, cx: &Cx, values: &Values, _key: &str) -> Result<Review, ActionError> {
@@ -642,10 +638,6 @@ impl Action for RetryDeletion {
         }
         Ok(
             Form::new("Try this deletion again?", run_href(cx, values.get("run")))
-                .intro(format!(
-                    "The Hub deletes the file from {} as soon as it can. Fix what the error message says first, or it fails again.",
-                    values.get("location")
-                ))
                 .submit("Try again")
                 .field(Field::hidden("run", values.get("run")))
                 .field(Field::hidden("deletion", values.get("deletion")))

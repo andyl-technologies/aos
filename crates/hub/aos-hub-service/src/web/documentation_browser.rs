@@ -321,16 +321,11 @@ fn native_index_page(
 
 fn no_entries(path: &str, release: &str, is_unfiltered: bool) -> Html {
     if is_unfiltered {
-        return ui::empty(
-            "This release has no documentation",
-            "Packages publish it together with their build. Another release may include some.",
-            None,
-        );
+        return ui::empty("This release has no documentation", None);
     }
     let href = format!("{path}?release={}", urlencode(release));
     ui::empty(
         "No matching native reference entries.",
-        "Every word must match. Try fewer words, or search all kinds.",
         Some(html! { a href=(href) { "Show everything" } }),
     )
 }

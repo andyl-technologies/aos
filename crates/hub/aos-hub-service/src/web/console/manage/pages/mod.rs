@@ -35,7 +35,7 @@ use super::problem::PageError;
 pub(crate) struct Page {
     /// Heading and browser tab title.
     pub(crate) title: String,
-    /// What the page is for, in one or two sentences.
+    /// What identifies the object shown, such as its own description.
     pub(crate) lead: String,
     /// Buttons beside the heading.
     pub(crate) actions: Vec<Html>,
@@ -67,7 +67,7 @@ impl Page {
         }
     }
 
-    /// Explains what the page is for.
+    /// Shows data that identifies the object, never an explanation of the page.
     pub(crate) fn lead(mut self, lead: impl Into<String>) -> Self {
         self.lead = lead.into();
         self

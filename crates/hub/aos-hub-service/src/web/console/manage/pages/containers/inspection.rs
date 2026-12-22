@@ -48,11 +48,11 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                 @else { a href=(image_href(cx, name, &manifest.subject_digest, "")) { code { (short(&manifest.subject_digest)) } } }
             }),
         ]))
-        (ui::section("Pull this image", "", pull_commands(&repository.distribution_reference, None, Some(digest))))
-        (ui::section("Who vouches for it", "A signed release records exactly what an image was built from.", evidence))
-        (ui::section("Kinds of machine", "One image can hold a version for each processor and operating system.", platform_table(cx, name, &platforms)))
-        (ui::section("Layers", "An image is a stack of layers. Layers shared with other images are stored only once.", layer_tables(&platforms, &layers, digest)))
-        (ui::section("Attachments", "Signatures, build records, and other files that refer to this image.", referrer_table(cx, name, &referrers)))
+        (ui::section("Pull this image", pull_commands(&repository.distribution_reference, None, Some(digest))))
+        (ui::section("Who vouches for it", evidence))
+        (ui::section("Kinds of machine", platform_table(cx, name, &platforms)))
+        (ui::section("Layers", layer_tables(&platforms, &layers, digest)))
+        (ui::section("Attachments", referrer_table(cx, name, &referrers)))
         details.technical {
             summary { "Technical details" }
             (ui::facts(&[

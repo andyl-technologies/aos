@@ -177,21 +177,21 @@ pub(crate) fn utc(unix: i64) -> String {
 }
 
 /// Renders a titled section of a page.
-pub(crate) fn section(title: &str, about: &str, body: Html) -> Html {
+pub(crate) fn section(title: &str, body: Html) -> Html {
     html! {
         section.panel {
-            div.panel-head { div { h2 { (title) } @if !about.is_empty() { p.panel-about { (about) } } } }
+            div.panel-head { h2 { (title) } }
             (body)
         }
     }
 }
 
 /// Renders a titled section with actions beside its heading.
-pub(crate) fn section_with(title: &str, about: &str, actions: Html, body: Html) -> Html {
+pub(crate) fn section_with(title: &str, actions: Html, body: Html) -> Html {
     html! {
         section.panel {
             div.panel-head {
-                div { h2 { (title) } @if !about.is_empty() { p.panel-about { (about) } } }
+                h2 { (title) }
                 div.panel-actions { (actions) }
             }
             (body)
@@ -248,10 +248,10 @@ pub(crate) fn filterable(noun: &str, count: usize, list: Html) -> Html {
     }
 }
 
-/// Renders an empty state that says what belongs here and how to add it.
-pub(crate) fn empty(title: &str, about: &str, action: Option<Html>) -> Html {
+/// Renders an empty state: what is missing, and the button that adds it.
+pub(crate) fn empty(title: &str, action: Option<Html>) -> Html {
     html! {
-        div.empty { h3 { (title) } p { (about) } @if let Some(action) = action { (action) } }
+        div.empty { h3 { (title) } @if let Some(action) = action { (action) } }
     }
 }
 

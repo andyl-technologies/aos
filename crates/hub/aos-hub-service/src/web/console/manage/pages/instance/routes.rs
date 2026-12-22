@@ -33,20 +33,17 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         @if routes.is_empty() {
             (ui::empty(
                 "No shared container address yet",
-                "Add one so people can pull images from any registry through a single hostname, instead of one hostname per registry.",
                 Some(html! { (create) " " (convert) }),
             ))
         }
         @for route in &routes { (route_card(cx, route)) }
-        (ui::section("How image names work", "", html! {
+        (ui::section("How image names work", html! {
             p { "People put the registry's name between the hostname and the image name:" }
             (ui::copyable(&format!("docker pull {}/ORGANIZATION/REGISTRY/IMAGE:TAG", routes.first().map_or("images.example.com", host))))
             p { "A registry answers here only after its owner turns on container images for it, on that registry's Containers page. Its visibility still decides who can pull." }
         }))
     };
-    let page = Page::new("Container routes", body).lead(
-        "One address where docker, podman, and other container tools can reach every registry.",
-    );
+    let page = Page::new("Container routes", body);
     Ok(if routes.is_empty() {
         page
     } else {
@@ -65,7 +62,6 @@ fn route_card(cx: &Cx, route: &pb::InstanceOciRoute) -> Html {
     };
     ui::section_with(
         host(route),
-        "",
         html! {
             (ui::button_secondary("Change", &cx.action_href_with("container-route-edit", &subject)))
             " "

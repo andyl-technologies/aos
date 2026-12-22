@@ -14,7 +14,7 @@ mod tests {
     use crate::oci::recover_expired_oci_work;
     use crate::surface_write::SurfaceWrite;
     use crate::surface_write::SurfaceWriteProvider;
-    use anyhow::{bail, Result};
+    use anyhow::{Result, bail};
     use aos_hub_db::db::SurfacePlacementRecord;
     use aos_hub_db::db::SurfaceTarget;
     use aos_hub_db::db::*;
@@ -271,8 +271,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(db
-            .cancel_oci_upload(
+        assert!(
+            db.cancel_oci_upload(
                 &claimed.id,
                 &claimed.writer_id,
                 &claimed.token_id,
@@ -280,7 +280,8 @@ mod tests {
                 NOW + 3,
             )
             .await
-            .is_err());
+            .is_err()
+        );
         drop(db);
         let restarted_after_claim = Database::open(&database_path).await.unwrap();
         let claimed_after_restart = restarted_after_claim
@@ -321,16 +322,18 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(restarted_after_evidence
-            .cancel_oci_upload(
-                &evidenced_upload.id,
-                &evidenced_upload.writer_id,
-                &evidenced_upload.token_id,
-                evidenced_upload.resource_version,
-                NOW + 3,
-            )
-            .await
-            .is_err());
+        assert!(
+            restarted_after_evidence
+                .cancel_oci_upload(
+                    &evidenced_upload.id,
+                    &evidenced_upload.writer_id,
+                    &evidenced_upload.token_id,
+                    evidenced_upload.resource_version,
+                    NOW + 3,
+                )
+                .await
+                .is_err()
+        );
         let complete = CompleteOciUpload {
             upload_id: claimed.id.clone(),
             writer_id: claimed.writer_id.clone(),
@@ -351,10 +354,12 @@ mod tests {
         let mut wrong = complete;
         wrong.expected_resource_version = completed.resource_version;
         wrong.digest = Sha256Digest::digest(b"wrong terminal replay");
-        assert!(restarted_after_evidence
-            .complete_oci_upload(&wrong)
-            .await
-            .is_err());
+        assert!(
+            restarted_after_evidence
+                .complete_oci_upload(&wrong)
+                .await
+                .is_err()
+        );
 
         drop(restarted_after_evidence);
         let restarted = Database::open(&database_path).await.unwrap();
@@ -374,17 +379,21 @@ mod tests {
 
         let mut changed_candidate = candidates[0].clone();
         changed_candidate.upload.resource_version += 1;
-        assert!(restarted
-            .claim_terminal_oci_chunk_cleanup(&changed_candidate, &changed_candidate.chunks[0])
-            .await
-            .is_err());
+        assert!(
+            restarted
+                .claim_terminal_oci_chunk_cleanup(&changed_candidate, &changed_candidate.chunks[0])
+                .await
+                .is_err()
+        );
 
         let mut changed_chunk = candidates[0].chunks[0].clone();
         changed_chunk.digest = Sha256Digest::digest(b"substituted chunk");
-        assert!(restarted
-            .claim_terminal_oci_chunk_cleanup(&candidates[0], &changed_chunk)
-            .await
-            .is_err());
+        assert!(
+            restarted
+                .claim_terminal_oci_chunk_cleanup(&candidates[0], &changed_chunk)
+                .await
+                .is_err()
+        );
 
         let current_placement = restarted
             .surface_placement(placement_id)
@@ -407,11 +416,13 @@ mod tests {
             drained.resource_version,
             completed.staging_placement_resource_version.unwrap()
         );
-        assert!(restarted
-            .placement_publication_write_revision(placement_id)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            restarted
+                .placement_publication_write_revision(placement_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         let placements = Arc::new(Mutex::new(Vec::new()));
         let deleted = Arc::new(Mutex::new(Vec::new()));
@@ -421,9 +432,11 @@ mod tests {
             deleted: Arc::clone(&deleted),
             fail_deletes: Arc::clone(&fail_deletes),
         };
-        assert!(recover_expired_oci_work(&restarted, &writers, NOW + 5, 10)
-            .await
-            .is_err());
+        assert!(
+            recover_expired_oci_work(&restarted, &writers, NOW + 5, 10)
+                .await
+                .is_err()
+        );
         assert_eq!(
             restarted
                 .oci_upload_cleanup_candidates(10)
@@ -445,11 +458,13 @@ mod tests {
             *deleted.lock().unwrap(),
             vec![candidates[0].chunks[0].staging_object_key.clone()]
         );
-        assert!(restarted
-            .oci_upload_cleanup_candidates(10)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            restarted
+                .oci_upload_cleanup_candidates(10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             restarted
                 .oci_upload_chunks(&cleanup_claim.upload().id)
@@ -644,9 +659,11 @@ mod tests {
             deleted: Arc::clone(&deleted),
             fail_deletes: Arc::clone(&fail_deletes),
         };
-        assert!(recover_expired_oci_work(&restarted, &writers, NOW + 4, 10)
-            .await
-            .is_err());
+        assert!(
+            recover_expired_oci_work(&restarted, &writers, NOW + 4, 10)
+                .await
+                .is_err()
+        );
         let failed = restarted
             .oci_upload(
                 &advanced.id,
@@ -755,18 +772,21 @@ mod tests {
         );
         db.append_oci_upload_chunk(&later).await.unwrap();
 
-        assert!(db
-            .oci_upload_references_staging_key(&upload.id, &winner.chunk.staging_object_key)
-            .await
-            .unwrap());
-        assert!(db
-            .oci_upload_references_staging_key(&upload.id, &later.chunk.staging_object_key)
-            .await
-            .unwrap());
-        assert!(!db
-            .oci_upload_references_staging_key(&upload.id, &loser.chunk.staging_object_key)
-            .await
-            .unwrap());
+        assert!(
+            db.oci_upload_references_staging_key(&upload.id, &winner.chunk.staging_object_key)
+                .await
+                .unwrap()
+        );
+        assert!(
+            db.oci_upload_references_staging_key(&upload.id, &later.chunk.staging_object_key)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.oci_upload_references_staging_key(&upload.id, &loser.chunk.staging_object_key)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]

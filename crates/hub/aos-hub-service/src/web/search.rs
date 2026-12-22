@@ -404,17 +404,9 @@ fn page(
 fn nothing_found(query: &str, session: &SessionIndicator) -> Html {
     let title = format!("Nothing matches \"{query}\"");
     if session.email.is_some() {
-        return ui::empty(
-            &title,
-            "Check the spelling or try part of the name. Results include only what you have access to.",
-            None,
-        );
+        return ui::empty(&title, None);
     }
-    ui::empty(
-        &title,
-        "Check the spelling or try part of the name. Signing in also searches what your account can see.",
-        Some(ui::button("Sign in", "/login")),
-    )
+    ui::empty(&title, Some(ui::button("Sign in", "/login")))
 }
 
 fn result_group(kind: Kind, hits: &[Hit]) -> Html {

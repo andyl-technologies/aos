@@ -74,15 +74,10 @@ async fn history(cx: &Cx) -> Result<Page, PageError> {
         })
         .collect();
     let empty = if state.is_empty() {
-        ui::empty(
-            "Nothing has been published yet",
-            "Every upload that changes this registry appears here. Publish your first release with apr, or add files in your browser.",
-            None,
-        )
+        ui::empty("Nothing has been published yet", None)
     } else {
         ui::empty(
             "No matching publications",
-            "Try a different filter.",
             Some(ui::button_secondary("Show all", &cx.here_with(&[]))),
         )
     };
@@ -94,20 +89,22 @@ async fn history(cx: &Cx) -> Result<Page, PageError> {
     );
 
     let uploader = uploads::registry_publication(cx).await?;
-    let page = Page::new("Publish history", html! {
-        (uploader.panel)
-        (ui::section("History", "Newest first.", html! {
-            (tabs(cx, "state", STATES))
-            (ui::live("publications", active, table))
-            (ui::pager(first.as_deref(), next.as_deref()))
-        }))
-        details.technical {
-            summary { "Start from a prepared manifest" }
-            p { "Release tools do this for you. Use it only to recover an upload whose manifest you already have." }
-            (ui::button_secondary("Start from a manifest", &cx.action_href("publication-start")))
-        }
-    })
-    .lead("Each publication uploads files first and switches visitors over only once everything has arrived.");
+    let page = Page::new(
+        "Publish history",
+        html! {
+            (uploader.panel)
+            (ui::section("History", html! {
+                (tabs(cx, "state", STATES))
+                (ui::live("publications", active, table))
+                (ui::pager(first.as_deref(), next.as_deref()))
+            }))
+            details.technical {
+                summary { "Start from a prepared manifest" }
+                p { "Release tools do this for you. Use it only to recover an upload whose manifest you already have." }
+                (ui::button_secondary("Start from a manifest", &cx.action_href("publication-start")))
+            }
+        },
+    );
     Ok(uploader.allow_on(page))
 }
 
@@ -138,12 +135,12 @@ async fn detail(cx: &Cx, id: &str) -> Result<Page, PageError> {
         .collect();
 
     let body = html! {
-        (ui::section("Progress", "", ui::live("publication-status", is_open(&publication), status)))
-        (ui::section("Storage locations", "Where the files are being saved.", ui::table(
+        (ui::section("Progress", ui::live("publication-status", is_open(&publication), status)))
+        (ui::section("Storage locations", ui::table(
             "Storage locations", &["Storage location", "Status", "Before going live"], &placements,
             html! { p.dim { "No storage locations were recorded." } },
         )))
-        (ui::section("Files", "", files(cx, &publication)))
+        (ui::section("Files", files(cx, &publication)))
         details.technical {
             summary { "Technical details" }
             (ui::facts(&[
@@ -388,7 +385,6 @@ impl Action for BeginPublication {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         Ok(Form::new("Start from a manifest", cx.page_href("publish-history"))
-            .intro("This opens an upload session. Nothing becomes public until all files arrive and you finish it.")
             .field(
                 Field::code("manifest", "Publication manifest", 16)
                     .hint("JSON that lists every file with its path, size, and SHA-256.")

@@ -191,8 +191,11 @@ fn completion_xml_uses_exact_shared_manifest_and_explicit_empty_put_branch() {
         etag: "\"real-etag\"".into(),
     };
     let sha_xml = direct_complete_multipart_xml(&intent, &placement, &[part.clone()]).unwrap();
-    assert!(sha_xml
-        .contains("<ChecksumSHA256>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ChecksumSHA256>"));
+    assert!(
+        sha_xml.contains(
+            "<ChecksumSHA256>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=</ChecksumSHA256>"
+        )
+    );
     assert!(sha_xml.contains("<ETag>&quot;real-etag&quot;</ETag>"));
     part.part.byte_size = WireInteger::new(2);
     assert!(direct_complete_multipart_xml(&intent, &placement, &[part.clone()]).is_err());
@@ -202,9 +205,11 @@ fn completion_xml_uses_exact_shared_manifest_and_explicit_empty_put_branch() {
         algorithm: DirectChecksumAlgorithm::Md5,
         value: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
     };
-    assert!(!direct_complete_multipart_xml(&intent, &placement, &[part])
-        .unwrap()
-        .contains("Checksum"));
+    assert!(
+        !direct_complete_multipart_xml(&intent, &placement, &[part])
+            .unwrap()
+            .contains("Checksum")
+    );
     intent.byte_size = WireInteger::new(0);
     intent.expected_sha256 =
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into();

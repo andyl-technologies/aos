@@ -50,7 +50,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
 
     let body = html! {
         (protection.warning(cx))
-        (ui::section("Cleanup", "Deletes stored objects that nothing needs any more. You always see the exact list first.", html! {
+        (ui::section("Cleanup", html! {
             (ui::facts(&[
                 ("Stored now", html! { (bytes(cache.used_bytes)) " in " (count(cache.object_count, "object")) }),
                 ("Deletion", if first { ui::badge(Tone::Quiet, "Off until you approve the first preview") } else { ui::badge(Tone::Good, "Allowed after a preview") }),
@@ -62,7 +62,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         }))
         (gc_policy::section(cx, &policy, &cache))
         (history)
-        (ui::section("How an object is chosen", "", html! {
+        (ui::section("How an object is chosen", html! {
             ol {
                 li { "Every object that a " a href=(cx.page_href("retention")) { "keep rule or pin" } " covers stays, with everything it needs." }
                 li { "Everything else is marked unused when a preview first notices it, and starts waiting." }
@@ -71,12 +71,10 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             }
         }))
     };
-    Ok(Page::new("Clean up", body)
-        .lead("Free storage by removing builds that no release, pin, or other build needs.")
-        .action_if(
-            cx.allows(PREVIEW),
-            ui::button("Preview a cleanup", &cx.action_href("gc-run")),
-        ))
+    Ok(Page::new("Clean up", body).action_if(
+        cx.allows(PREVIEW),
+        ui::button("Preview a cleanup", &cx.action_href("gc-run")),
+    ))
 }
 
 /// Loads the cleanup policy and the state every cleanup plan is tied to.
@@ -196,11 +194,7 @@ async fn history(cx: &Cx) -> Result<Html, PageError> {
         })
         .collect();
     let active = found.runs.iter().any(gc_jobs::is_active);
-    let empty = ui::empty(
-        "No cleanups yet",
-        "Finished and running cleanups appear here.",
-        None,
-    );
+    let empty = ui::empty("No cleanups yet", None);
     let first = (!page.is_empty()).then(|| cx.here_with(&[]));
     let next = (!found.next_page_token.is_empty())
         .then(|| cx.here_with(&[("page", &found.next_page_token)]));
@@ -210,7 +204,6 @@ async fn history(cx: &Cx) -> Result<Html, PageError> {
         active,
         ui::section(
             "Cleanups",
-            "",
             html! {
                 (ui::table("Cleanups", &["Started", "Status", "Removed", "Size", "Problems"], &rows, empty))
                 (ui::pager(first.as_deref(), next.as_deref()))
@@ -235,7 +228,6 @@ impl Action for CleanUp {
 
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         Ok(Form::new("Clean up", cx.page_href("gc"))
-            .intro("Works out what nothing needs any more. Previewing never deletes anything.")
             .submit("Preview")
             .field(Field::hidden("cache", cx.cache_slug()?)))
     }

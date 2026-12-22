@@ -163,7 +163,6 @@ impl Action for ConnectRegistry {
             .is_some_and(|topology| client_url(&topology).is_some());
 
         let mut form = Form::new("Connect a registry", cx.page_href("integrations"))
-            .intro("Decide how a registry uses this cache. You'll see everything that changes before it's saved.")
             .submit("Preview the connection")
             .step(
                 Step::new("Registry").field(
@@ -355,8 +354,7 @@ fn offer_step(cx: &Cx, recommended: bool, has_url: bool) -> Step {
     )
     .value(if recommended { "yes" } else { "no" })
     .required();
-    let step = Step::new("Clients")
-        .about("A registry tells its clients which caches to try, and in which order.");
+    let step = Step::new("Clients");
     if has_url {
         step.field(field)
     } else {
@@ -378,7 +376,6 @@ fn keep_step(has_rule: bool) -> Step {
             .about("A cleanup may remove any object of this registry."),
     ];
     Step::new("Keep releases")
-        .about("Objects without a rule or pin can be removed by a cleanup. You can fine-tune the rule later.")
         .field(
             Field::cards("keep", "What should this cache keep?", choices)
                 .value(if has_rule { "none" } else { "current" })
@@ -406,7 +403,7 @@ fn copy_step() -> Step {
             .about("Recommended. Upload releases yourself, for example from CI."),
     ];
     choices.extend(population::trigger_choices());
-    Step::new("Copying").about(population::NOT_AUTOMATIC).field(
+    Step::new("Copying").field(
         Field::cards("copy", "Request copies ahead of time?", choices)
             .value("none")
             .required(),

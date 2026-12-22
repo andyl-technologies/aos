@@ -78,7 +78,6 @@ impl Action for AddStorage {
         };
 
         Ok(Form::new("Add storage", cx.page_href("storage"))
-            .intro("Connect a place where registries and caches can keep their files. Nothing moves there until you choose it for a registry or cache.")
             .step(
                 Step::new("Provider")
                     .field(Field::cards("provider", "Where are the files kept?", providers).required())

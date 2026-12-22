@@ -99,7 +99,6 @@ impl Action for SaveAddress {
             first = first.field(Field::hidden("address", &route.stable_id));
         }
         Ok(Form::new(title, cancel)
-            .intro(intro)
             .step(draft.source_step(first))
             .step(draft.address_step(values))
             .step(draft.access_step()))
@@ -324,13 +323,8 @@ impl Draft {
         let current = self
             .existing_spec()
             .and_then(|spec| spec.access_policy.as_ref());
-        self.access_form().add(
-            Step::new("Who can download").about(
-                "Only used when the Hub answers requests. When a provider does, its connection already decides this.",
-            ),
-            &self.infrastructure,
-            current,
-        )
+        self.access_form()
+            .add(Step::new("Who can download"), &self.infrastructure, current)
     }
 
     fn access_form(&self) -> AccessForm {

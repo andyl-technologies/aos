@@ -55,17 +55,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             "Actions",
         ],
         &rows,
-        ui::empty(
-            "No registries yet",
-            "A registry is where you publish packages and releases, and where machines get their updates.",
-            can_create.then(|| create.clone()),
-        ),
+        ui::empty("No registries yet", can_create.then(|| create.clone())),
     );
     Ok(Page::new(
         "Registries",
         ui::filterable("registries", rows.len(), table),
     )
-    .lead("Each registry has its own releases, access, and storage.")
     .action_if(can_create && !rows.is_empty(), create))
 }
 
@@ -184,7 +179,6 @@ impl Action for CreateRegistry {
     async fn form(&self, cx: &Cx, _values: &Values) -> Result<Form, PageError> {
         let organization = cx.org_slug()?;
         Ok(Form::new("Create a registry", cx.page_href("registries"))
-            .intro("You can change everything except the address later.")
             .step(
                 Step::new("Name")
                     .field(
@@ -201,12 +195,10 @@ impl Action for CreateRegistry {
             )
             .step(
                 Step::new("Visibility")
-                    .about("Start private if you're unsure. You can open it up at any time, but you can't take back what others have already downloaded.")
                     .field(visibility_field("registry")),
             )
             .step(
                 Step::new("Signing key")
-                    .about("Releases are signed on your side. The Hub, and every machine that installs from here, accepts only releases signed by a key you trust.")
                     .field(
                         Field::cards(
                             "signing",

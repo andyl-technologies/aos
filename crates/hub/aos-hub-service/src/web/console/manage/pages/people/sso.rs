@@ -43,7 +43,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let body = html! {
         @match &provider {
             None => {
-                (ui::section("Set up single sign-on", "Let your team sign in with the account they already have at work, such as Okta, Microsoft Entra ID, or Google.", checklist(&[
+                (ui::section("Set up single sign-on", checklist(&[
                     Task {
                         title: "Connect your identity provider".into(),
                         about: "You need permission to add an application there.".into(),
@@ -59,13 +59,12 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
                         p { "The Hub recognizes your team by their email domain. Verify at least one below." }
                     }))
                 }
-                (ui::section_with("Identity provider", "", html! {
+                (ui::section_with("Identity provider", html! {
                     (ui::button_secondary("Edit", &configure))
                     (ui::button_danger("Turn off", &cx.action_href("sso-remove")))
                 }, facts(provider)))
                 (ui::section(
                     "Try it",
-                    "Test in a private browser window, so you stay signed in here if something is wrong.",
                     ui::copyable(&with_query(
                         &format!("{}/auth/oidc/start", cx.deps.external_url.trim_end_matches('/')),
                         &[("org", cx.org_slug()?)],
@@ -75,10 +74,10 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
             }
         }
         (email_domains::section(cx, &domains))
-        (ui::section("Redirect address", "Enter this at your identity provider as the allowed redirect or callback address.",
+        (ui::section("Redirect address",
             ui::copyable(&redirect_uri(cx))))
     };
-    Ok(Page::new("Single sign-on", body).lead("Decide how your team proves who they are."))
+    Ok(Page::new("Single sign-on", body))
 }
 
 fn domain_task(cx: &Cx, verified: bool) -> Task {
@@ -134,7 +133,6 @@ fn group_roles(provider: &pb::IdentityProvider) -> maud::Html {
     };
     ui::section(
         "Roles from groups",
-        &about,
         ui::table(
             "Roles from groups",
             &["Group", "Role"],

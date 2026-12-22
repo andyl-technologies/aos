@@ -91,13 +91,11 @@ pub(super) fn step(estate: &Estate, current: Option<&pb::DeliveryAccessPolicy>) 
         ),
     );
 
-    let step = Step::new("Who can download")
-        .about("Downloads through a gateway skip the Hub, so the Hub's own permissions don't apply to them.")
-        .field(
-            Field::cards("access", "Who can download?", modes)
-                .value(mode)
-                .required(),
-        );
+    let step = Step::new("Who can download").field(
+        Field::cards("access", "Who can download?", modes)
+            .value(mode)
+            .required(),
+    );
     let step = if networks.is_empty() {
         step
     } else {

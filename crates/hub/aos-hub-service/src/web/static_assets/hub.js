@@ -395,7 +395,7 @@
     var sequence = 0;
 
     // Pages in the current scope are already known, so they match instantly.
-    var pages = all(document, ".hub-side nav a, .hub-primary a").map(function (link) {
+    var pages = all(document, ".hub-side nav a, .masthead-menu a[data-primary]").map(function (link) {
       return { label: link.textContent.trim(), about: "Go to page", href: link.href };
     });
     var box = listbox(input, dialog.querySelector("ul"), function (entry) { location.assign(entry.href); });
@@ -419,10 +419,10 @@
         if (request !== sequence) return;
         box.open(local.concat(results));
         hint.textContent = local.length + results.length
-          ? "Use the arrow keys to move and Enter to open."
+          ? ""
           : "Nothing matches “" + query + "”.";
       }).catch(function () {
-        if (request === sequence) hint.textContent = "Search isn't available right now. Press Enter to try the search page.";
+        if (request === sequence) hint.textContent = "Search failed. Press Enter to retry.";
       });
     }
 

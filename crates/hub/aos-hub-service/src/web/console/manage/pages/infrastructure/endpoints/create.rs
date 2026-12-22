@@ -119,7 +119,6 @@ impl Action for AddEndpoint {
         }
 
         Ok(Form::new("Add an endpoint", cx.page_href("endpoints"))
-            .intro("An endpoint is an address clients connect to. You can't change the address later, but you can change how it's served.")
             .step(address)
             .step(
                 serving
@@ -135,11 +134,7 @@ impl Action for AddEndpoint {
             .step(
                 advanced_fields(None)
                     .into_iter()
-                    .fold(
-                        Step::new("Advanced")
-                            .about("The Hub fills these in for you. Change them only if your setup needs it."),
-                        Step::field,
-                    )
+                    .fold(Step::new("Advanced"), Step::field)
                     .field(
                         Field::text("port", "Port")
                             .hint("Leave blank for the standard one: 443 for HTTPS, 80 for HTTP.")

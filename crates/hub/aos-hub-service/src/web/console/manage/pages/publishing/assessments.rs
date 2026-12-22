@@ -52,7 +52,6 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         "Package assessments",
         html! { (tabs(cx, "view", VIEWS)) (content) },
     )
-    .lead("Scans check every published package for known vulnerabilities and newer versions.")
     .action_if(
         cx.allows("assessment.scan"),
         ui::button("Scan now", &cx.action_href("scan-start")),
@@ -143,14 +142,14 @@ async fn packages(cx: &Cx) -> Result<Html, PageError> {
         )
     };
     Ok(html! {
-        (ui::section("Latest results", "The newest finished result for each package.", html! {
+        (ui::section("Latest results", html! {
             nav.local-nav aria-label="Filter by check" {
                 a href=(cx.here_with(&[])) aria-current=[check.is_empty().then_some("page")] { "All checks" }
                 @for (value, label, _) in CHECKS {
                     a href=(cx.here_with(&[("check", value)])) aria-current=[(*value == check).then_some("page")] { (label) }
                 }
             }
-            (ui::table("Latest results", &["Package", "Check", "Result", "Confidence", "Checked"], &rows, ui::empty(title, about, None)))
+            (ui::table("Latest results", &["Package", "Check", "Result", "Confidence", "Checked"], &rows, ui::empty(title, None)))
             (ui::pager(first.as_deref(), next.as_deref()))
         }))
     })
@@ -258,7 +257,7 @@ pub(super) async fn findings(cx: &Cx, scan_id: &str, package: &str) -> Result<Ht
     };
 
     Ok(html! {
-        (ui::section("Summary", "", ui::facts(&[
+        (ui::section("Summary", ui::facts(&[
             ("Packages checked", html! { (report.subjects_total) }),
             ("Vulnerabilities to act on", html! { (report.unresolved_vulnerabilities) }),
             ("Risks already accepted", html! { (report.dispositioned_vulnerabilities) }),
@@ -270,7 +269,7 @@ pub(super) async fn findings(cx: &Cx, scan_id: &str, package: &str) -> Result<Ht
             p { "Showing only " strong { (package) } ". " a href=(cx.here_with(&[("scan", scan_id)])) { "Show every package" } }
         }
         @if subjects.is_empty() {
-            (ui::empty("No packages in this report", "The scan had nothing to check.", None))
+            (ui::empty("No packages in this report", None))
         }
         @for subject in subjects.iter().skip(start).take(page_size) {
             (subject_section(cx, subject, now))
@@ -303,7 +302,6 @@ fn subject_section(cx: &Cx, subject: &pb::AssessmentSubjectResult, now: i64) -> 
     let title = format!("{} {}", subject.package_name, subject.current_version);
     ui::section(
         &title,
-        "",
         html! {
             @if vulnerabilities.is_empty() && updates.is_empty() { p { "Nothing to act on." } }
             (ui::table("Vulnerabilities", &["Vulnerability", "Severity", "Component", "Fixed in", "Decision"], &vulnerabilities, html! {}))

@@ -142,7 +142,6 @@ impl Action for EnrollKey {
         }
         let is_cache = matches!(cx.route.scope, ConsoleScope::Cache { .. });
         Ok(Form::new("Add a signing key", home(cx))
-            .intro("The Hub uses the public key to check signatures. The private key stays with you.")
             .step(
                 Step::new("Public key")
                     .aside(generate_help(cx))
@@ -262,7 +261,7 @@ impl Action for EnrollKey {
                 (ui::note(Tone::Busy, "One more step", html! {
                     p { "Nothing is checked against this key until you assign it. Start signing with it first, so nothing you publish is refused." }
                 }))
-                (ui::section("Share the public key", "People who verify your content themselves need this line. It's safe to publish.", ui::copyable(&signing::public_line(cx, &key))))
+                (ui::section("Share the public key", ui::copyable(&signing::public_line(cx, &key))))
             })
             .link("Assign this key", cx.action_href_with("signing-use", &[("key", &key.stable_id)])))
     }
@@ -305,13 +304,11 @@ impl Action for ReplaceKey {
     async fn form(&self, cx: &Cx, values: &Values) -> Result<Form, PageError> {
         let signing = signing::load(cx).await?;
         let key = listed_key(&signing, values)?;
-        let form = Form::new(format!("Replace {}", key.name), home(cx))
-            .intro("Add a new version of this key. Everything the old version verifies keeps working until you move it.")
-            .step(
-                Step::new("New public key")
-                    .aside(generate_help(cx))
-                    .field(key_field("New public key")),
-            );
+        let form = Form::new(format!("Replace {}", key.name), home(cx)).step(
+            Step::new("New public key")
+                .aside(generate_help(cx))
+                .field(key_field("New public key")),
+        );
         Ok(key_fields(form, key))
     }
 
@@ -417,9 +414,7 @@ impl Action for RetireKey {
         let signing = signing::load(cx).await?;
         let key = listed_key(&signing, values)?;
         Ok(key_fields(
-            Form::new(format!("Retire {}", key.name), home(cx))
-                .intro("A retired key can't be assigned or replaced again, and its name can't be reused here.")
-                .submit("Continue"),
+            Form::new(format!("Retire {}", key.name), home(cx)).submit("Continue"),
             key,
         ))
     }
@@ -589,7 +584,6 @@ impl Action for AssignKey {
             which = which.value(&only.value);
         }
         Ok(Form::new("Assign a signing key", home(cx))
-            .intro("The Hub checks signatures against the key you choose.")
             .field(what)
             .field(which))
     }
@@ -672,7 +666,6 @@ impl Action for StopChecking {
             .filter(|entry| entry.assignment().is_some())
             .ok_or(PageError::NotFound)?;
         Ok(Form::new("Stop checking signatures", home(cx))
-            .intro(format!("Remove the key assigned to: {}.", entry.label))
             .field(Field::hidden("for", entry.id()))
             .submit("Continue"))
     }

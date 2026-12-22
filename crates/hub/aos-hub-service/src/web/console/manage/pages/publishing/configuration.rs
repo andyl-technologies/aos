@@ -38,25 +38,26 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
         .map(|commit| commit_row(cx, commit, &current))
         .collect();
     let configure = cx.allows("registry.configure");
-    Ok(Page::new("Configuration history", html! {
-        (comparison_form(cx, &response.commits, &current))
-        (ui::table("Versions", &["Version", "Author", "When", "Compare"], &rows, ui::empty(
-            "No configuration yet",
-            "The first published release creates it.",
-            None,
-        )))
-        (ui::pager(first.as_deref(), next.as_deref()))
-        @if !rows.is_empty() {
-            (ui::note(Tone::Quiet, "Going back to an earlier version", html! {
-                p { "Signed history is never rewritten. To undo a change, compare the versions, then make the opposite change. It becomes a new version on top."
-                    @if configure {
-                        " Start with " a href=(cx.action_href("details")) { "registry details" } " or " a href=(cx.page_href("caches")) { "binary caches" } "."
+    Ok(Page::new(
+        "Configuration history",
+        html! {
+            (comparison_form(cx, &response.commits, &current))
+            (ui::table("Versions", &["Version", "Author", "When", "Compare"], &rows, ui::empty(
+                "No configuration yet",
+                None,
+            )))
+            (ui::pager(first.as_deref(), next.as_deref()))
+            @if !rows.is_empty() {
+                (ui::note(Tone::Quiet, "Going back to an earlier version", html! {
+                    p { "Signed history is never rewritten. To undo a change, compare the versions, then make the opposite change. It becomes a new version on top."
+                        @if configure {
+                            " Start with " a href=(cx.action_href("details")) { "registry details" } " or " a href=(cx.page_href("caches")) { "binary caches" } "."
+                        }
                     }
-                }
-            }))
-        }
-    })
-    .lead("Every published version of the registry's configuration, newest first. Each one was signed by a trusted key."))
+                }))
+            }
+        },
+    ))
 }
 
 fn commit_row(cx: &Cx, commit: &pb::GitCommit, current: &str) -> Vec<Html> {
@@ -141,7 +142,6 @@ async fn comparison(cx: &Cx) -> Result<Page, PageError> {
         @if response.diff.trim().is_empty() {
             (ui::empty(
                 "The settings are the same",
-                "Versions often differ only in their packages. This page compares registry settings and signing keys.",
                 None,
             ))
         } @else {
