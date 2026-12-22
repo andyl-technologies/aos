@@ -1,8 +1,11 @@
 //! Request assembly from a configuration fixture with stubbed live lookups.
 
 use std::path::Path;
+use std::sync::Mutex;
 
+use aos_image_finalizer::result::FinalizedImageKind;
 use aos_release_format::plan::{ReleaseClass, SurfaceRole};
+use aos_release_format::platform::{MatrixCell, Platform};
 use aos_release_format::signing::SignerRole;
 
 use super::*;
@@ -14,6 +17,10 @@ struct StubLive {
     served: Option<RegistryBase>,
     /// Authoring name committed in the first release's clone.
     clone_name: &'static str,
+    /// Optional deferred platforms override injected into the contract fixture.
+    deferred_platforms: Vec<Platform>,
+    /// Recorded `(variant, platform)` pairs queried through `unsigned_image_assembly`.
+    evaluated_images: Mutex<Vec<(String, Platform)>>,
 }
 
 impl StubLive {
@@ -25,6 +32,16 @@ impl StubLive {
                 generation: 0,
             }),
             clone_name: "andyl-experimental",
+            deferred_platforms: Vec::new(),
+            evaluated_images: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// A staging surface serving [`BASE_COMMIT`] with explicit deferred Linux platforms.
+    fn serving_with_deferred(deferred_platforms: Vec<Platform>) -> Self {
+        Self {
+            deferred_platforms,
+            ..Self::serving()
         }
     }
 
@@ -33,6 +50,8 @@ impl StubLive {
         Self {
             served: None,
             clone_name,
+            deferred_platforms: Vec::new(),
+            evaluated_images: Mutex::new(Vec::new()),
         }
     }
 }
@@ -44,7 +63,10 @@ const ROOT_COMMIT: &str = "22222222222222222222222222222222222222222222222222222
 #[async_trait(?Send)]
 impl LiveState for StubLive {
     async fn contract(&self, _registry: &str, output: &Path) -> Result<QualificationContract> {
-        let contract = contract()?;
+        let mut contract = contract()?;
+        if !self.deferred_platforms.is_empty() {
+            contract.deferred_platforms = self.deferred_platforms.clone();
+        }
         if !output.exists() {
             workdir::write_new_json(output, &contract)?;
         }
@@ -68,6 +90,28 @@ impl LiveState for StubLive {
             name: self.clone_name.to_owned(),
         })
     }
+
+    fn unsigned_image_assembly(
+        &self,
+        variant: &str,
+        platform: Platform,
+    ) -> Result<UnsignedImageAssembly> {
+        if self.deferred_platforms.contains(&platform) {
+            bail!("must not evaluate unsigned image assembly for deferred platform {platform}");
+        }
+        if let Ok(mut calls) = self.evaluated_images.lock() {
+            calls.push((variant.to_owned(), platform));
+        }
+        let hash = match platform {
+            Platform::X86_64Linux => "0123456789abcdfghijklmnpqrsvwxyz",
+            Platform::Aarch64Linux => "zyxwvsrqpnmkljihgfdcban987654321",
+            _ => bail!("non-Linux platform {platform}"),
+        };
+        Ok(UnsignedImageAssembly {
+            derivation: format!("/nix/store/{hash}-{variant}-{platform}-unsigned.drv"),
+            store_path: format!("/nix/store/{hash}-{variant}-{platform}-unsigned"),
+        })
+    }
 }
 
 fn args(fixture: &ConfigFixture, registry: &str) -> Result<ReleaseNewArgs> {
@@ -86,7 +130,7 @@ fn args(fixture: &ConfigFixture, registry: &str) -> Result<ReleaseNewArgs> {
         first_release: false,
         source_registry: None,
         request_only: false,
-        images,
+        images: Some(images),
     })
 }
 
@@ -369,5 +413,101 @@ fn first_release_base_accepts_the_alias_and_the_bare_name() -> Result<()> {
         assert!(first_release_base("andyl/experimental", &root(name)).is_err());
     }
     assert!(first_release_base("andyl/main", &root("main")).is_ok());
+    Ok(())
+}
+
+#[tokio::test]
+async fn omitting_images_auto_derives_canonical_linux_image_matrix() -> Result<()> {
+    let fixture = config_fixture()?;
+    let live = StubLive::serving();
+    let mut no_images = args(&fixture, "andyl/experimental")?;
+    no_images.images = None;
+
+    let prepared = prepare(&no_images, &fixture.path, &fixture.config, &live).await?;
+    assert_eq!(prepared.request.images.len(), 1);
+    let image = &prepared.request.images[0];
+    assert_eq!(image.system_variant, "server");
+    assert_eq!(image.platforms.len(), 2);
+
+    for cell in &image.platforms {
+        let MatrixCell::Artifact { artifact } = &cell.decision else {
+            bail!("expected non-deferred Linux cell to be an Artifact");
+        };
+        assert_eq!(artifact.artifacts.len(), FinalizedImageKind::ALL.len());
+        let logical = artifact
+            .artifacts
+            .iter()
+            .find(|entry| entry.id.ends_with("/logical-disk"))
+            .context("auto-derived cell lacks logical-disk")?;
+        assert!(
+            logical
+                .derivation
+                .as_deref()
+                .is_some_and(|p| p.ends_with(".drv"))
+        );
+        assert_eq!(logical.output.as_deref(), Some("out"));
+        assert!(logical.store_path.is_some());
+        for other in artifact
+            .artifacts
+            .iter()
+            .filter(|entry| !entry.id.ends_with("/logical-disk"))
+        {
+            assert!(other.derivation.is_none());
+            assert!(other.output.is_none());
+            assert!(other.store_path.is_none());
+        }
+    }
+
+    let calls = live
+        .evaluated_images
+        .lock()
+        .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
+        .clone();
+    assert_eq!(
+        calls,
+        vec![
+            ("server".to_owned(), Platform::X86_64Linux),
+            ("server".to_owned(), Platform::Aarch64Linux),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn omitting_images_respects_deferred_platforms_and_explicit_images_overrides() -> Result<()> {
+    let fixture = config_fixture()?;
+    let live = StubLive::serving_with_deferred(vec![Platform::Aarch64Linux]);
+    let mut no_images = args(&fixture, "andyl/experimental")?;
+    no_images.images = None;
+
+    let prepared = prepare(&no_images, &fixture.path, &fixture.config, &live).await?;
+    let image = &prepared.request.images[0];
+    assert!(matches!(
+        image.platforms[0].decision,
+        MatrixCell::Artifact { .. }
+    ));
+    assert!(matches!(
+        &image.platforms[1].decision,
+        MatrixCell::NotApplicable { rule, .. } if rule == "platform-release-deferred/v1"
+    ));
+
+    // Explicit `--images` overrides auto-derivation without querying Nix.
+    let explicit_fixture = config_fixture()?;
+    let explicit_live = StubLive::serving();
+    let explicit = prepare(
+        &args(&explicit_fixture, "andyl/experimental")?,
+        &explicit_fixture.path,
+        &explicit_fixture.config,
+        &explicit_live,
+    )
+    .await?;
+    assert!(explicit.request.images.is_empty());
+    assert!(
+        explicit_live
+            .evaluated_images
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
+            .is_empty()
+    );
     Ok(())
 }

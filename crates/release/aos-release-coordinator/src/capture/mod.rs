@@ -2,9 +2,13 @@
 //!
 //! Submodules:
 //!
+//! - [`pool`] provides the bounded [`std::thread::scope`] worker pool used to
+//!   parallelize per-file SHA-256 streaming without exceeding file-descriptor
+//!   limits.
 //! - [`tree`] stages and copies no-follow payload and surface trees, hardlinking
 //!   read-only immutable artifacts when the filesystem permits it.
 
+mod pool;
 #[cfg(test)]
 mod tests;
 mod tree;
@@ -22,6 +26,7 @@ use aos_release_format::digest::Sha256Digest;
 use aos_release_format::verify::CapturedFile;
 use rustix::fs::{Dir, Mode, OFlags, open, openat};
 
+pub use self::pool::{default_worker_count, parallel_try_map, parallel_try_map_with_workers};
 pub use self::tree::{
     copy_ephemeral_surface_tree, copy_payload_file, copy_surface_tree, link_or_copy,
     link_or_copy_payload_file, stage_payload_tree, stage_surface_tree,
@@ -79,22 +84,33 @@ impl FileSnapshot {
 }
 
 /// Immutable identities and bounded control bytes captured from one bundle.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CapturedBundle {
     /// Exact bounded release-plan document bytes.
     pub plan_bytes: Vec<u8>,
     /// Exact bounded signed release-manifest envelope bytes.
     pub manifest_bytes: Vec<u8>,
-    /// Verified identities of all payload members, excluding control documents.
+    /// Verified identities of all payload members, excluding control documents,
+    /// sorted deterministically by canonical relative bundle path.
     pub files: Vec<CapturedFile>,
 }
 
 /// Captures a release tree without following links or loading large artifacts.
+///
+/// Regular-file SHA-256 streaming runs across a bounded worker pool while
+/// directory traversal, link/alias validation, and stability checks remain
+/// strictly fail-closed. Returned payload identities are sorted by canonical
+/// relative path.
 ///
 /// # Errors
 ///
 /// Returns an error for unsafe or unstable filesystem entries, excessive tree
 /// depth or size, missing control documents, or a failed filesystem read.
 pub fn bundle(path: &Path) -> Result<CapturedBundle> {
+    bundle_with_workers(path, pool::default_worker_count())
+}
+
+fn bundle_with_workers(path: &Path, workers: usize) -> Result<CapturedBundle> {
     let root = open(
         path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -104,9 +120,17 @@ pub fn bundle(path: &Path) -> Result<CapturedBundle> {
     let root_file = File::from(root.try_clone()?);
     let root_identity = Identity::of(&root_file)?;
 
-    let mut state = CaptureState::default();
-    capture_directory(&root, "", 0, &mut state)?;
-    assert_directory_entries(&root, &state.root_entries)?;
+    let mut walk = WalkState::default();
+    let captured_items = pool::run_bounded_pool(
+        workers,
+        |sender| {
+            let _ = capture_directory(&root, "", 0, &mut walk, sender)?;
+            Ok(())
+        },
+        hash_bundle_regular,
+    )?;
+
+    assert_directory_entries(&root, &walk.root_entries)?;
 
     let reopened = open(
         path,
@@ -118,24 +142,32 @@ pub fn bundle(path: &Path) -> Result<CapturedBundle> {
         bail!("release bundle root changed during capture");
     }
 
-    let plan_bytes = state
-        .control_files
+    let mut control_files = BTreeMap::new();
+    let mut files = Vec::with_capacity(captured_items.len());
+    for (captured_file, control) in captured_items {
+        if let Some((name, bytes)) = control {
+            control_files.insert(name, bytes);
+        }
+        if captured_file.path.as_str() != "release-manifest.json" {
+            files.push(captured_file);
+        }
+    }
+
+    let plan_bytes = control_files
         .remove("release-plan.json")
         .ok_or_else(|| anyhow!("release bundle lacks release-plan.json"))?;
-    let manifest_bytes = state
-        .control_files
+    let manifest_bytes = control_files
         .remove("release-manifest.json")
         .ok_or_else(|| anyhow!("release bundle lacks release-manifest.json"))?;
-    if !state.control_files.is_empty() {
+    if !control_files.is_empty() {
         bail!("unexpected internal control-file capture state");
     }
-    state
-        .files
-        .retain(|file| file.path.as_str() != "release-manifest.json");
+
+    files.sort_by(|left, right| left.path.as_str().cmp(right.path.as_str()));
     Ok(CapturedBundle {
         plan_bytes,
         manifest_bytes,
-        files: state.files,
+        files,
     })
 }
 
@@ -190,33 +222,42 @@ fn is_read_only(mode: u32) -> bool {
 }
 
 #[derive(Default)]
-struct CaptureState {
+struct WalkState {
     entries: usize,
     identities: BTreeSet<Identity>,
-    files: Vec<CapturedFile>,
-    control_files: BTreeMap<String, Vec<u8>>,
     root_entries: Vec<String>,
 }
+
+struct BundleFileTask {
+    file: File,
+    relative: String,
+    bundle_path: BundlePath,
+    snapshot: FileSnapshot,
+    is_control: bool,
+}
+
+type BundleFileOutput = (CapturedFile, Option<(String, Vec<u8>)>);
 
 fn capture_directory(
     directory: &OwnedFd,
     relative: &str,
     depth: usize,
-    state: &mut CaptureState,
-) -> Result<()> {
+    walk: &mut WalkState,
+    sender: &pool::TaskSender<'_, BundleFileTask, BundleFileOutput>,
+) -> Result<bool> {
     if depth > MAX_DEPTH {
         bail!("release bundle exceeds maximum depth of {MAX_DEPTH}");
     }
     let names = directory_entries(directory)?;
     if relative.is_empty() {
-        state.root_entries.clone_from(&names);
+        walk.root_entries.clone_from(&names);
     }
     for name in &names {
-        state.entries = state
+        walk.entries = walk
             .entries
             .checked_add(1)
             .ok_or_else(|| anyhow!("release bundle entry count overflow"))?;
-        if state.entries > MAX_ENTRIES {
+        if walk.entries > MAX_ENTRIES {
             bail!("release bundle exceeds maximum entry count of {MAX_ENTRIES}");
         }
         let child = openat(
@@ -235,9 +276,14 @@ fn capture_directory(
             format!("{relative}/{name}")
         };
         if metadata.is_dir() {
-            capture_directory(&child, &child_path, depth + 1, state)?;
+            if !capture_directory(&child, &child_path, depth + 1, walk, sender)? {
+                return Ok(false);
+            }
         } else if metadata.is_file() {
-            capture_regular(child, &child_path, state)?;
+            let task = prepare_bundle_regular(child, &child_path, walk)?;
+            if sender.push(task)? == pool::PushOutcome::Aborted {
+                return Ok(false);
+            }
         } else {
             bail!("bundle contains a symlink or special file: {child_path}");
         }
@@ -252,54 +298,82 @@ fn capture_directory(
             bail!("bundle member changed during capture: {child_path}");
         }
     }
-    assert_directory_entries(directory, &names)
+    assert_directory_entries(directory, &names)?;
+    Ok(true)
 }
 
-fn capture_regular(handle: OwnedFd, relative: &str, state: &mut CaptureState) -> Result<()> {
-    let mut file = File::from(handle);
+fn prepare_bundle_regular(
+    handle: OwnedFd,
+    relative: &str,
+    walk: &mut WalkState,
+) -> Result<BundleFileTask> {
+    let file = File::from(handle);
     let metadata = file.metadata()?;
     let is_control = matches!(relative, "release-plan.json" | "release-manifest.json");
     if metadata.nlink() != 1 && (is_control || !is_read_only(metadata.mode())) {
         bail!("bundle regular file must have one link: {relative}");
     }
     let snapshot = FileSnapshot::of(&file)?;
-    if !state.identities.insert(snapshot.identity) {
+    if !walk.identities.insert(snapshot.identity) {
         bail!("bundle aliases one file through multiple paths: {relative}");
     }
     if is_control && snapshot.size > MAX_CONTROL_FILE_BYTES {
         bail!("release control file exceeds {MAX_CONTROL_FILE_BYTES} bytes");
     }
+    let bundle_path = BundlePath::parse(relative)?;
+    Ok(BundleFileTask {
+        file,
+        relative: relative.to_owned(),
+        bundle_path,
+        snapshot,
+        is_control,
+    })
+}
 
+fn hash_bundle_regular(mut task: BundleFileTask, buffer: &mut [u8]) -> Result<BundleFileOutput> {
     let mut hasher = aos_core::io::Sha256Writer::sink();
-    let copied = std::io::copy(&mut file, &mut hasher)?;
-    if copied != snapshot.size || FileSnapshot::of(&file)? != snapshot {
-        bail!("bundle file changed during capture: {relative}");
+    let copied = pool::copy_buffered(&mut task.file, &mut hasher, buffer)?;
+    if copied != task.snapshot.size || FileSnapshot::of(&task.file)? != task.snapshot {
+        bail!("bundle file changed during capture: {}", task.relative);
     }
     let sha256 = hasher.finalize_digest();
-    if is_control {
-        let mut control = file.try_clone()?;
+    let control = if task.is_control {
         use std::io::Seek as _;
-        control.rewind()?;
+
+        task.file.rewind()?;
         let bytes = read_bounded_control_bytes(
-            &mut control,
-            snapshot.size,
+            &mut task.file,
+            task.snapshot.size,
             MAX_CONTROL_FILE_BYTES,
             "release control file",
         )?;
-        if u64::try_from(bytes.len())? != snapshot.size || FileSnapshot::of(&control)? != snapshot {
-            bail!("release control file changed during capture: {relative}");
+        if u64::try_from(bytes.len())? != task.snapshot.size
+            || FileSnapshot::of(&task.file)? != task.snapshot
+        {
+            bail!(
+                "release control file changed during capture: {}",
+                task.relative
+            );
         }
         if Sha256Digest::of_bytes(&bytes) != sha256 {
-            bail!("release control file bytes changed during capture: {relative}");
+            bail!(
+                "release control file bytes changed during capture: {}",
+                task.relative
+            );
         }
-        state.control_files.insert(relative.to_owned(), bytes);
-    }
-    state.files.push(CapturedFile {
-        path: BundlePath::parse(relative)?,
-        size_bytes: snapshot.size,
-        sha256,
-    });
-    Ok(())
+        Some((task.relative, bytes))
+    } else {
+        None
+    };
+
+    Ok((
+        CapturedFile {
+            path: task.bundle_path,
+            size_bytes: task.snapshot.size,
+            sha256,
+        },
+        control,
+    ))
 }
 
 fn directory_entries(directory: &OwnedFd) -> Result<Vec<String>> {

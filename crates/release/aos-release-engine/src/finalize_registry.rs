@@ -258,7 +258,7 @@ fn load_release_inputs(
     Ok((plan, report, plan_digest))
 }
 
-fn registry_intent(
+pub(crate) fn registry_intent(
     plan: &ReleasePlan,
     report: &BuildReportV1,
     plan_digest: Sha256Digest,
@@ -311,7 +311,7 @@ fn require_new_path(path: &Path, description: &str) -> Result<()> {
     }
 }
 
-fn validate_transaction_binding(
+pub(crate) fn validate_transaction_binding(
     transaction: &RegistryReleaseTransaction,
     plan: &ReleasePlan,
     report: &BuildReportV1,

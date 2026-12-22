@@ -76,17 +76,13 @@ pub(super) fn assemble(
                 attributes,
             )?;
             let head = format!("{}\n", plan.registry_base_commit);
-            let source = payload.root.join(".publication-head");
-            crate::write_new_file_mode(&source, head.as_bytes(), 0o644)?;
-            let copied = payload.copy(
-                &source,
+            payload.write(
+                head.as_bytes(),
                 "registry/publication-head".to_owned(),
                 ArtifactKind::RegistryObject,
                 relative,
-                ArtifactAttributes::exact("text/plain", head.as_bytes())?,
-            );
-            std::fs::remove_file(&source)?;
-            copied?;
+                "text/plain",
+            )?;
             continue;
         }
         if file.relative_path.starts_with("objects/") {
