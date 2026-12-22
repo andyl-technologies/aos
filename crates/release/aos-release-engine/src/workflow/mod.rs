@@ -139,6 +139,8 @@ struct Session {
     first_release: bool,
     /// Optional Hub direct-upload policy/journal overrides for publication steps.
     direct_upload: aos_hub_client::DirectUploadOptions,
+    /// Post-publish anonymous read-back policy (`Sampled` by default).
+    read_back_policy: aos_release_coordinator::readback::ReadBackPolicy,
 }
 
 impl Session {
@@ -208,6 +210,7 @@ impl Session {
             plan,
             first_release,
             direct_upload: aos_hub_client::DirectUploadOptions::default(),
+            read_back_policy: aos_release_coordinator::readback::ReadBackPolicy::Sampled,
         })
     }
 

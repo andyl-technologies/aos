@@ -46,6 +46,7 @@ pub(super) async fn run(
     ToolingEnvironment::require()?;
     let mut session = Session::open(args.config.as_deref(), args.work.as_deref())?;
     session.direct_upload = args.direct_upload.options();
+    session.read_back_policy = read_back_policy(args.verify_all_objects);
     let destination = session.destination(&args.to)?.clone();
     if let Some(ring) = args.ring
         && (ring == 0 || usize::from(ring) > destination.rings.len())
@@ -69,6 +70,7 @@ pub(super) async fn run(
         refreeze_with_override(&session, directory, nix, printer)?;
         session = Session::open(args.config.as_deref(), args.work.as_deref())?;
         session.direct_upload = args.direct_upload.options();
+        session.read_back_policy = read_back_policy(args.verify_all_objects);
     }
 
     let driver = Driver {
@@ -288,6 +290,7 @@ fn superseded_path(work: &WorkDir) -> Result<std::path::PathBuf> {
 pub(super) async fn publish(args: &ReleaseDestinationArgs, printer: &Printer) -> Result<()> {
     let mut session = Session::open(args.config.as_deref(), args.work.as_deref())?;
     session.direct_upload = args.direct_upload.options();
+    session.read_back_policy = read_back_policy(args.verify_all_objects);
     let destination = session.destination(&args.to)?.clone();
     if !session
         .work
@@ -415,6 +418,14 @@ pub(super) fn publication_step(step: &Step) -> bool {
             | Step::RetireTimestamp
             | Step::ComposeSurface
     )
+}
+
+fn read_back_policy(verify_all_objects: bool) -> aos_release_coordinator::readback::ReadBackPolicy {
+    if verify_all_objects {
+        aos_release_coordinator::readback::ReadBackPolicy::Exhaustive
+    } else {
+        aos_release_coordinator::readback::ReadBackPolicy::Sampled
+    }
 }
 
 /// Rejects upload-only continuation once a destination is publicly released.

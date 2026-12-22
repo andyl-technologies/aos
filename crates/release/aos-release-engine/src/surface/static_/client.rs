@@ -7,7 +7,7 @@ use aos_cli_ui::output::Printer;
 use aos_hub_client::hub_types::RegistryPublicationObjectInput;
 use aos_nix_cache::backend::{ConditionalOutcome, Expectation, MUTABLE_CACHE_CONTROL};
 use aos_registry_authoring::registry::hub_publication::inventory::publication_from_root;
-use aos_release_coordinator::readback;
+use aos_release_coordinator::readback::{self, ReadBackPolicy, ReadBackReport};
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::plan::{PlannedSurface, SurfaceKind, SurfaceRole};
 use aos_release_format::receipt::{ChannelReceipt, PUBLICATION_RECEIPT, PublicationReceipt};
@@ -130,7 +130,8 @@ impl SurfaceClient for StaticSurface {
                 media_type: object.media_type.clone(),
             });
         }
-        self.read_back(&publication.objects).await?;
+        self.read_back(&publication.objects, ReadBackPolicy::Sampled)
+            .await?;
         Ok(StagedSurface {
             publication,
             record: aos_registry_format::staging::StageRecord {
@@ -171,7 +172,7 @@ impl SurfaceClient for StaticSurface {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        self.read_back(&objects).await?;
+        self.read_back(&objects, ReadBackPolicy::Sampled).await?;
         // Validate every current pointer before exposing any prepared pointer.
         let mut pointers = Vec::new();
         for pointer in &revision.publication {
@@ -229,12 +230,24 @@ impl SurfaceClient for StaticSurface {
             }
         }
         let publication = published(&pinned, None)?;
-        self.read_back(&publication.objects).await?;
+        self.read_back(&publication.objects, ReadBackPolicy::Sampled)
+            .await?;
         Ok(publication)
     }
 
-    async fn read_back(&self, objects: &[SurfaceObject]) -> Result<()> {
-        readback::read_back_objects(&self.public, &self.readback, objects, self.ranges()).await
+    async fn read_back(
+        &self,
+        objects: &[SurfaceObject],
+        policy: ReadBackPolicy,
+    ) -> Result<ReadBackReport> {
+        readback::read_back_objects_with_policy(
+            &self.public,
+            &self.readback,
+            objects,
+            self.ranges(),
+            policy,
+        )
+        .await
     }
 
     async fn receipt(&self, request: &PublicationRequest<'_>) -> Result<SignedReceipt> {
@@ -407,7 +420,7 @@ impl SurfaceClient for StaticSurface {
             .iter()
             .map(|object| surface_object_from_input(object))
             .collect::<Result<Vec<_>>>()?;
-        self.read_back(&objects).await?;
+        self.read_back(&objects, ReadBackPolicy::Sampled).await?;
         Ok(TimestampReceipt {
             operation_id: format!("timestamp-{}", request.timestamp_version),
             objects,

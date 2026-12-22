@@ -35,7 +35,7 @@ use aos_release_format::receipt::{
 use aos_release_format::signing::{SignerRole, TrustedEd25519Key};
 use async_trait::async_trait;
 
-use aos_release_coordinator::readback::{self, SurfaceObject};
+use aos_release_coordinator::readback::{self, ReadBackPolicy, ReadBackReport, SurfaceObject};
 
 use super::capture;
 use aos_release_coordinator::signer::ExternalSigner;
@@ -262,8 +262,12 @@ pub(super) trait SurfaceClient {
         printer: &Printer,
     ) -> Result<PublishedSurface>;
 
-    /// Reads every object back anonymously and verifies its identity.
-    async fn read_back(&self, objects: &[SurfaceObject]) -> Result<()>;
+    /// Reads objects back anonymously according to `policy` and verifies their identity.
+    async fn read_back(
+        &self,
+        objects: &[SurfaceObject],
+        policy: ReadBackPolicy,
+    ) -> Result<ReadBackReport>;
 
     /// Obtains the signed receipt for a committed publication.
     async fn receipt(&self, request: &PublicationRequest<'_>) -> Result<SignedReceipt>;

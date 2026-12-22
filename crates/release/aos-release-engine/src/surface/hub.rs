@@ -30,7 +30,7 @@ use aos_registry_authoring::registry::hub_publication::{
     PublicationAccess, prepare_registry_publication_with_options,
     upload_registry_publication_with_options,
 };
-use aos_release_coordinator::readback;
+use aos_release_coordinator::readback::{self, ReadBackPolicy, ReadBackReport};
 
 /// Path of the only mutable TUF pointer.
 const TIMESTAMP_PATH: &str = "tuf/timestamp.json";
@@ -196,8 +196,19 @@ impl SurfaceClient for HubSurface {
         published(&publication)
     }
 
-    async fn read_back(&self, objects: &[SurfaceObject]) -> Result<()> {
-        readback::read_back_objects(&self.public, &self.read_back_base()?, objects, true).await
+    async fn read_back(
+        &self,
+        objects: &[SurfaceObject],
+        policy: ReadBackPolicy,
+    ) -> Result<ReadBackReport> {
+        readback::read_back_objects_with_policy(
+            &self.public,
+            &self.read_back_base()?,
+            objects,
+            true,
+            policy,
+        )
+        .await
     }
 
     async fn receipt(&self, request: &PublicationRequest<'_>) -> Result<SignedReceipt> {
@@ -459,7 +470,8 @@ impl SurfaceClient for HubSurface {
         }
         let publication = published(&committed)?;
         let tuf_objects = select_timestamp_objects(&publication.objects, &snapshot_path)?;
-        self.read_back(&tuf_objects).await?;
+        self.read_back(&tuf_objects, ReadBackPolicy::Exhaustive)
+            .await?;
         Ok(TimestampReceipt {
             operation_id: publication.operation_id,
             objects: tuf_objects,
