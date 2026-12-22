@@ -1,6 +1,8 @@
 //! Unit tests for atomic registry release transactions.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
 
 use anyhow::{Context as _, anyhow};
 use aos_oci_types::CONTAINER_RELEASE_SIDECAR_PATH;
@@ -81,8 +83,7 @@ impl RegistryObjectSigner for MockRegistrySigner {
             key_id: "registry-test-key".to_string(),
             provider_operation_id: format!("mock-operation-{}", self.requests.len() + 1),
             armored_signature:
-                "-----BEGIN SSH SIGNATURE-----\ndGVzdA==\n-----END SSH SIGNATURE-----\n"
-                    .to_string(),
+                "-----BEGIN SSH SIGNATURE-----\ndGVzdA==\n-----END SSH SIGNATURE-----\n".to_string(),
         };
         self.requests.push(request);
         Ok(response)
@@ -135,8 +136,7 @@ fn named_output_transaction(base_commit: String) -> RegistryReleaseTransaction {
                 version: "1.0.0".to_string(),
                 platform: "x86_64-linux".to_string(),
                 output: "out".to_string(),
-                store_path: "/nix/store/00000000000000000000000000000000-alpha-1.0.0"
-                    .to_string(),
+                store_path: "/nix/store/00000000000000000000000000000000-alpha-1.0.0".to_string(),
             },
             RegistryReleaseEntry {
                 id: "alpha-1-debug@x86_64-linux".to_string(),
@@ -144,8 +144,7 @@ fn named_output_transaction(base_commit: String) -> RegistryReleaseTransaction {
                 version: "1.0.0".to_string(),
                 platform: "x86_64-linux".to_string(),
                 output: "debug".to_string(),
-                store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-alpha-debug"
-                    .to_string(),
+                store_path: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-alpha-debug".to_string(),
             },
         ],
         expected: RegistrySurfaceDigests {
@@ -391,12 +390,7 @@ async fn container_sidecar_is_bound_into_the_reviewed_catalog_surface() -> Resul
 
     let output = temporary.path().join("prepared");
     transaction
-        .prepare_with_container_release(
-            &source,
-            &output,
-            &mut WritesPackageEntry,
-            Some(sidecar),
-        )
+        .prepare_with_container_release(&source, &output, &mut WritesPackageEntry, Some(sidecar))
         .await?;
 
     assert_eq!(
@@ -550,8 +544,7 @@ async fn materialized_named_outputs_are_bound_to_the_exact_path() -> Result<()> 
             version: "1.0.0".to_string(),
             platform: "x86_64-linux".to_string(),
             output: "dev".to_string(),
-            store_path: "/nix/store/11111111111111111111111111111111-alpha-1.0.0-dev"
-                .to_string(),
+            store_path: "/nix/store/11111111111111111111111111111111-alpha-1.0.0-dev".to_string(),
         },
         RegistryReleaseEntry {
             id: "package/alpha/x86_64-linux/out".to_string(),
@@ -595,5 +588,568 @@ async fn materialized_named_outputs_are_bound_to_the_exact_path() -> Result<()> 
     let error = verify_release_entries(&output, &transaction.entries)
         .expect_err("mismatched named output path");
     assert!(format!("{error:#}").contains("missing exact entry"));
+    Ok(())
+}
+
+struct RecordingIncrementalAuthor {
+    publications: BTreeMap<String, RegistryPackagePublication>,
+    prepared_ids: Vec<String>,
+    authored_ids: Vec<String>,
+}
+
+impl RecordingIncrementalAuthor {
+    fn new(publications: BTreeMap<String, RegistryPackagePublication>) -> Self {
+        Self {
+            publications,
+            prepared_ids: Vec::new(),
+            authored_ids: Vec::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl RegistryEntryAuthor for RecordingIncrementalAuthor {
+    fn package_publication(&self, package: &str) -> Option<&RegistryPackagePublication> {
+        self.publications.get(package)
+    }
+
+    fn prepare_entries(
+        &mut self,
+        _isolated_registry: &Path,
+        entries: &[RegistryReleaseEntry],
+    ) -> Result<()> {
+        self.prepared_ids
+            .extend(entries.iter().map(|entry| entry.id.clone()));
+        Ok(())
+    }
+
+    async fn author_entry(
+        &mut self,
+        isolated_registry: &Path,
+        entry: &RegistryReleaseEntry,
+    ) -> Result<()> {
+        self.authored_ids.push(entry.id.clone());
+        let publication = self
+            .publications
+            .get(&entry.name)
+            .context("missing test publication")?;
+        let directory = isolated_registry.join("packages").join(
+            aos_registry_format::consumer::package_name_bucket(&entry.name),
+        );
+        fs::create_dir_all(&directory)?;
+        let path = directory.join(format!("{}.toml", entry.name));
+
+        if entry.output == "out" {
+            let content = format!(
+                "[package]\nname = \"{}\"\ndescription = \"{}\"\nlicense = \"{}\"\nmaintainer = \"{}\"\n{}\n[[versions]]\nversion = \"{}\"\n\n[versions.platforms.{}]\nstore_path = \"{}\"\nclosure_size = 1\nsource_drv = \"\"\nsource_nar_hash = \"\"\n",
+                entry.name,
+                publication.description,
+                publication.license_expression,
+                publication.maintainers.join(", "),
+                publication
+                    .homepage
+                    .as_deref()
+                    .map(|url| format!("homepage = \"{url}\"\n"))
+                    .unwrap_or_default(),
+                entry.version,
+                entry.platform,
+                entry.store_path,
+            );
+            fs::write(&path, content)?;
+        } else {
+            let existing = fs::read_to_string(&path)?;
+            let updated = crate::registry_ops::record_named_output(
+                &existing,
+                &entry.name,
+                &entry.version,
+                &entry.platform,
+                &entry.output,
+                &entry.store_path,
+            )?;
+            fs::write(&path, updated)?;
+        }
+
+        // Keep store/ blessed for every authored path so validate_materialized_entries passes.
+        let ia_hash = aos_registry_format::store::store_path_hash(&entry.store_path)?;
+        let store_path =
+            aos_registry_client::registry::store::entry_path(isolated_registry, ia_hash)?;
+        fs::create_dir_all(store_path.parent().context("store parent")?)?;
+        let nar = aos_registry_client::registry::store::NarBytes::from_hash(
+            &format!("sha256:{}", "a".repeat(64)),
+            128,
+        )?;
+        let store_entry = aos_registry_client::registry::store::StoreEntry {
+            realisations: vec![aos_registry_client::registry::store::Realisation {
+                ca: None,
+                nar,
+                deps: Vec::new(),
+            }],
+        };
+        fs::write(
+            store_path,
+            aos_registry_client::registry::store::serialize_entry(&store_entry),
+        )?;
+        Ok(())
+    }
+}
+
+struct SeededRegistryFixture {
+    _temp: tempfile::TempDir,
+    source: PathBuf,
+    base_commit: String,
+    alpha_entries: Vec<RegistryReleaseEntry>,
+    beta_entry: RegistryReleaseEntry,
+    publications: BTreeMap<String, RegistryPackagePublication>,
+}
+
+fn build_seeded_incremental_fixture() -> Result<SeededRegistryFixture> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("source");
+    fs::create_dir(&source)?;
+    let mut options = git2::RepositoryInitOptions::new();
+    options
+        .object_format(git2::ObjectFormat::Sha256)
+        .initial_head("master");
+    let repository = Repository::init_opts(&source, &options)?;
+
+    let keypair = crate::sshkey::Ed25519Keypair::from_seed([41_u8; 32]);
+    let key_path = temp.path().join("builder.key");
+    fs::write(&key_path, keypair.to_openssh_private_key("builder"))?;
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600))?;
+    let trust_line = format!("main:Ed25519:{}", keypair.public_key_base64());
+
+    fs::write(
+        source.join("registry.toml"),
+        b"[registry]\nname = \"main\"\n",
+    )?;
+    crate::registry::keys::write_keys_toml(
+        &source,
+        &crate::registry::keys::KeysToml {
+            active: vec![crate::registry::keys::RosterKey {
+                id: "builder".to_string(),
+                key: trust_line,
+            }],
+            ..crate::registry::keys::KeysToml::default()
+        },
+    )?;
+
+    let alpha_out = "/nix/store/00000000000000000000000000000000-alpha-1.0.0";
+    let alpha_dev = "/nix/store/11111111111111111111111111111111-alpha-1.0.0-dev";
+    let alpha_deploy = "/nix/store/22222222222222222222222222222222-alpha-1.0.0-deployment";
+    let beta_out = "/nix/store/33333333333333333333333333333333-beta-1.0.0";
+
+    let out_nar_hex = "a".repeat(64);
+    let dev_nar_hex = "b".repeat(64);
+    let deploy_nar_hex = "c".repeat(64);
+    let doc_sha256 = format!("sha256:{}", "d".repeat(64));
+    let root_digest = format!("sha256:{out_nar_hex}");
+    let measurement_hex = "e".repeat(64);
+    let measurement = format!("sha256:{measurement_hex}");
+    let provenance_rel = format!("provenance/a/alpha/x86_64-linux/{measurement_hex}.intoto.jsonl");
+
+    // Write signed DSSE provenance statement for alpha's primary output.
+    let statement = serde_json::json!({
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": [
+            {
+                "name": alpha_out,
+                "digest": { "sha256": out_nar_hex },
+            },
+            {
+                "name": "aos:package-runtime-binding:alpha:1.0.0:x86_64-linux",
+                "digest": { "sha256": "f".repeat(64) },
+            },
+            {
+                "name": "aos:package-measurement:alpha:1.0.0:x86_64-linux",
+                "digest": { "sha256": measurement_hex },
+            },
+        ],
+        "predicateType": "https://slsa.dev/provenance/v1",
+        "predicate": {
+            "buildDefinition": {
+                "buildType": "https://andyl.com/aos/apr-publish/v1",
+                "externalParameters": {
+                    "package": "alpha",
+                    "version": "1.0.0",
+                    "platform": "x86_64-linux",
+                    "store_path": alpha_out,
+                    "root_digest": root_digest,
+                    "provenance": provenance_rel,
+                },
+                "internalParameters": {},
+                "resolvedDependencies": [],
+            },
+            "runDetails": {
+                "builder": {
+                    "id": aos_registry_client::provenance::builder_id("main", "builder"),
+                },
+                "metadata": {
+                    "invocationId": "apr-publish:alpha:1.0.0:x86_64-linux",
+                },
+            },
+        },
+    });
+    let jsonl = crate::provenance::sign_statement_dsse_jsonl(&statement, "builder", &key_path)?;
+    let prov_path = source.join(&provenance_rel);
+    fs::create_dir_all(prov_path.parent().context("prov parent")?)?;
+    fs::write(&prov_path, &jsonl)?;
+    let jsonl_sha256 = format!("sha256:{}", aos_core::digest::sha256_hex(jsonl.as_bytes()));
+
+    // Write transparency log entry binding alpha's provenance file.
+    fs::create_dir_all(source.join("transparency"))?;
+    let log_entry = serde_json::json!({
+        "body": {
+            "schema": "https://andyl.com/aos/transparency/package-provenance/v1",
+            "sequence": 1,
+            "package": "alpha",
+            "version": "1.0.0",
+            "platform": "x86_64-linux",
+            "store_path": alpha_out,
+            "nar_hash": format!("sha256:{out_nar_hex}"),
+            "nar_size": 128,
+            "root_digest": root_digest,
+            "provenance": provenance_rel,
+            "measurement": measurement,
+            "statement": {
+                "path": provenance_rel,
+                "jsonl_sha256": jsonl_sha256,
+            },
+        },
+        "entry_hash": format!("sha256:{}", "1".repeat(64)),
+    });
+    fs::write(
+        source.join("transparency/package-provenance.jsonl"),
+        format!("{}\n", serde_json::to_string(&log_entry)?),
+    )?;
+
+    // Write blessed store/ records for alpha out, dev, and deployment companion.
+    for (store_path, nar_hex, size) in [
+        (alpha_out, out_nar_hex.as_str(), 128_u64),
+        (alpha_dev, dev_nar_hex.as_str(), 64_u64),
+        (alpha_deploy, deploy_nar_hex.as_str(), 256_u64),
+    ] {
+        let ia_hash = aos_registry_format::store::store_path_hash(store_path)?;
+        let entry_file = aos_registry_client::registry::store::entry_path(&source, ia_hash)?;
+        fs::create_dir_all(entry_file.parent().context("store shard")?)?;
+        let nar = aos_registry_client::registry::store::NarBytes::from_hash(
+            &format!("sha256:{nar_hex}"),
+            size,
+        )?;
+        let record = aos_registry_client::registry::store::StoreEntry {
+            realisations: vec![aos_registry_client::registry::store::Realisation {
+                ca: None,
+                nar,
+                deps: Vec::new(),
+            }],
+        };
+        fs::write(
+            entry_file,
+            aos_registry_client::registry::store::serialize_entry(&record),
+        )?;
+    }
+
+    // Write committed packages/a/alpha.toml matching all metadata and companions.
+    fs::create_dir_all(source.join("packages/a"))?;
+    let alpha_toml = format!(
+        r#"[package]
+name = "alpha"
+description = "Alpha package"
+homepage = "https://alpha.example"
+license = "Apache-2.0"
+maintainer = "Alice, Bob"
+
+[[versions]]
+version = "1.0.0"
+
+[versions.platforms.x86_64-linux]
+store_path = "{alpha_out}"
+closure_size = 128
+source_drv = ""
+source_nar_hash = ""
+requires-features = ["attestation-v1", "native-package-modules-v1"]
+root_digest = "{root_digest}"
+measurement = "{measurement}"
+provenance = "{provenance_rel}"
+
+[versions.platforms.x86_64-linux.references]
+hashes = []
+requires-features = ["attestation-v1", "native-package-modules-v1"]
+
+[versions.platforms.x86_64-linux.deployment]
+store_path = "{alpha_deploy}"
+nar_hash = "sha256:{deploy_nar_hex}"
+nar_size = 256
+references = []
+document_sha256 = "{doc_sha256}"
+document_size = 64
+
+[versions.platforms.x86_64-linux.named_outputs.dev]
+store_path = "{alpha_dev}"
+
+[versions.platforms.x86_64-linux.named_outputs.deploymentArtifact]
+store_path = "{alpha_deploy}"
+"#
+    );
+    crate::registry::parse::parse_package_file(&alpha_toml)?;
+    fs::write(source.join("packages/a/alpha.toml"), alpha_toml)?;
+
+    let mut index = repository.index()?;
+    index.add_all(["*"], IndexAddOption::DEFAULT, None)?;
+    index.write()?;
+    let tree_id = index.write_tree()?;
+    let tree = repository.find_tree(tree_id)?;
+    let signature = Signature::now("AOS test", "test@example.invalid")?;
+    let commit = repository.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        "seeded release",
+        &tree,
+        &[],
+    )?;
+
+    let alpha_entries = vec![
+        RegistryReleaseEntry {
+            id: "package/alpha/x86_64-linux/deploymentArtifact".to_string(),
+            name: "alpha".to_string(),
+            version: "1.0.0".to_string(),
+            platform: "x86_64-linux".to_string(),
+            output: "deploymentArtifact".to_string(),
+            store_path: alpha_deploy.to_string(),
+        },
+        RegistryReleaseEntry {
+            id: "package/alpha/x86_64-linux/dev".to_string(),
+            name: "alpha".to_string(),
+            version: "1.0.0".to_string(),
+            platform: "x86_64-linux".to_string(),
+            output: "dev".to_string(),
+            store_path: alpha_dev.to_string(),
+        },
+        RegistryReleaseEntry {
+            id: "package/alpha/x86_64-linux/out".to_string(),
+            name: "alpha".to_string(),
+            version: "1.0.0".to_string(),
+            platform: "x86_64-linux".to_string(),
+            output: "out".to_string(),
+            store_path: alpha_out.to_string(),
+        },
+    ];
+    let beta_entry = RegistryReleaseEntry {
+        id: "package/beta/x86_64-linux/out".to_string(),
+        name: "beta".to_string(),
+        version: "1.0.0".to_string(),
+        platform: "x86_64-linux".to_string(),
+        output: "out".to_string(),
+        store_path: beta_out.to_string(),
+    };
+    let publications = BTreeMap::from([
+        (
+            "alpha".to_string(),
+            RegistryPackagePublication {
+                description: "Alpha package".to_string(),
+                homepage: Some("https://alpha.example".to_string()),
+                license_expression: "Apache-2.0".to_string(),
+                maintainers: vec!["Alice".to_string(), "Bob".to_string()],
+            },
+        ),
+        (
+            "beta".to_string(),
+            RegistryPackagePublication {
+                description: "Beta package".to_string(),
+                homepage: None,
+                license_expression: "MIT".to_string(),
+                maintainers: vec!["Carol".to_string()],
+            },
+        ),
+    ]);
+
+    Ok(SeededRegistryFixture {
+        _temp: temp,
+        source,
+        base_commit: commit.to_string(),
+        alpha_entries,
+        beta_entry,
+        publications,
+    })
+}
+
+fn commit_all_in_fixture(repo_dir: &Path, message: &str) -> Result<String> {
+    let repository = Repository::open(repo_dir)?;
+    let mut index = repository.index()?;
+    index.update_all(["*"], None)?;
+    index.add_all(["*"], IndexAddOption::DEFAULT, None)?;
+    index.write()?;
+    let tree = repository.find_tree(index.write_tree()?)?;
+    let parent = repository.head()?.peel_to_commit()?;
+    let signature = Signature::now("AOS test", "test@example.invalid")?;
+    let commit = repository.commit(
+        Some("HEAD"),
+        &signature,
+        &signature,
+        message,
+        &tree,
+        &[&parent],
+    )?;
+    Ok(commit.to_string())
+}
+
+#[tokio::test]
+async fn incremental_prepare_skips_unchanged_group_and_authors_changed_group() -> Result<()> {
+    let fixture = build_seeded_incremental_fixture()?;
+    let mut entries = fixture.alpha_entries.clone();
+    entries.push(fixture.beta_entry.clone());
+    let intent = RegistryReleaseIntent {
+        schema: INTENT_SCHEMA.to_string(),
+        registry: "andyl/main".to_string(),
+        base_commit: fixture.base_commit.clone(),
+        release: "2026.2.0".to_string(),
+        plan_digest: format!("sha256:{}", "0".repeat(64)),
+        entries: entries.clone(),
+        support: None,
+    };
+
+    let output = fixture._temp.path().join("prepared-unchanged");
+    let mut author = RecordingIncrementalAuthor::new(fixture.publications.clone());
+    let (_transaction, prepared) = intent
+        .prepare(&fixture.source, &output, &mut author)
+        .await?;
+
+    assert_eq!(prepared.entry_count, 4);
+    assert_eq!(author.prepared_ids, vec!["package/beta/x86_64-linux/out"]);
+    assert_eq!(author.authored_ids, vec!["package/beta/x86_64-linux/out"]);
+    verify_release_entries(&output, &entries)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn incremental_prepare_reauthors_on_store_metadata_provenance_or_blessing_drift() -> Result<()>
+{
+    let empty_digest = format!("sha256:{}", "0".repeat(64));
+
+    // 1. Primary store_path change forces re-authoring of the whole group.
+    {
+        let fixture = build_seeded_incremental_fixture()?;
+        let mut entries = fixture.alpha_entries.clone();
+        entries[2].store_path =
+            "/nix/store/99999999999999999999999999999999-alpha-1.0.0".to_string();
+        let intent = RegistryReleaseIntent {
+            schema: INTENT_SCHEMA.to_string(),
+            registry: "andyl/main".to_string(),
+            base_commit: fixture.base_commit.clone(),
+            release: "2026.2.0".to_string(),
+            plan_digest: empty_digest.clone(),
+            entries,
+            support: None,
+        };
+        let mut author = RecordingIncrementalAuthor::new(fixture.publications.clone());
+        let output = fixture._temp.path().join("out-store-path");
+        intent
+            .prepare(&fixture.source, &output, &mut author)
+            .await?;
+        assert_eq!(author.authored_ids.len(), 3);
+    }
+
+    // 2. Named output change forces re-authoring.
+    {
+        let fixture = build_seeded_incremental_fixture()?;
+        let mut entries = fixture.alpha_entries.clone();
+        entries[1].store_path =
+            "/nix/store/88888888888888888888888888888888-alpha-1.0.0-dev".to_string();
+        let intent = RegistryReleaseIntent {
+            schema: INTENT_SCHEMA.to_string(),
+            registry: "andyl/main".to_string(),
+            base_commit: fixture.base_commit.clone(),
+            release: "2026.2.0".to_string(),
+            plan_digest: empty_digest.clone(),
+            entries,
+            support: None,
+        };
+        let mut author = RecordingIncrementalAuthor::new(fixture.publications.clone());
+        let output = fixture._temp.path().join("out-named-output");
+        intent
+            .prepare(&fixture.source, &output, &mut author)
+            .await?;
+        assert_eq!(author.authored_ids.len(), 3);
+    }
+
+    // 3. Publication metadata change (description) forces re-authoring.
+    {
+        let fixture = build_seeded_incremental_fixture()?;
+        let mut publications = fixture.publications.clone();
+        publications
+            .get_mut("alpha")
+            .context("alpha publication")?
+            .description = "Updated description".to_string();
+        let intent = RegistryReleaseIntent {
+            schema: INTENT_SCHEMA.to_string(),
+            registry: "andyl/main".to_string(),
+            base_commit: fixture.base_commit.clone(),
+            release: "2026.2.0".to_string(),
+            plan_digest: empty_digest.clone(),
+            entries: fixture.alpha_entries.clone(),
+            support: None,
+        };
+        let mut author = RecordingIncrementalAuthor::new(publications);
+        let output = fixture._temp.path().join("out-metadata");
+        intent
+            .prepare(&fixture.source, &output, &mut author)
+            .await?;
+        assert_eq!(author.authored_ids.len(), 3);
+    }
+
+    // 4. Missing provenance file forces re-authoring.
+    {
+        let fixture = build_seeded_incremental_fixture()?;
+        let prov_rel = format!(
+            "provenance/a/alpha/x86_64-linux/{}.intoto.jsonl",
+            "e".repeat(64)
+        );
+        fs::remove_file(fixture.source.join(prov_rel))?;
+        let base_commit = commit_all_in_fixture(&fixture.source, "remove provenance")?;
+        let intent = RegistryReleaseIntent {
+            schema: INTENT_SCHEMA.to_string(),
+            registry: "andyl/main".to_string(),
+            base_commit,
+            release: "2026.2.0".to_string(),
+            plan_digest: empty_digest.clone(),
+            entries: fixture.alpha_entries.clone(),
+            support: None,
+        };
+        let mut author = RecordingIncrementalAuthor::new(fixture.publications.clone());
+        let output = fixture._temp.path().join("out-missing-prov");
+        intent
+            .prepare(&fixture.source, &output, &mut author)
+            .await?;
+        assert_eq!(author.authored_ids.len(), 3);
+    }
+
+    // 5. Missing store/ record for a named output forces re-authoring.
+    {
+        let fixture = build_seeded_incremental_fixture()?;
+        let dev_hash =
+            aos_registry_format::store::store_path_hash(&fixture.alpha_entries[1].store_path)?;
+        let dev_store =
+            aos_registry_client::registry::store::entry_path(&fixture.source, dev_hash)?;
+        fs::remove_file(dev_store)?;
+        let base_commit = commit_all_in_fixture(&fixture.source, "remove dev store record")?;
+        let intent = RegistryReleaseIntent {
+            schema: INTENT_SCHEMA.to_string(),
+            registry: "andyl/main".to_string(),
+            base_commit,
+            release: "2026.2.0".to_string(),
+            plan_digest: empty_digest,
+            entries: fixture.alpha_entries.clone(),
+            support: None,
+        };
+        let mut author = RecordingIncrementalAuthor::new(fixture.publications.clone());
+        let output = fixture._temp.path().join("out-unblessed-store");
+        intent
+            .prepare(&fixture.source, &output, &mut author)
+            .await?;
+        assert_eq!(author.authored_ids.len(), 3);
+    }
+
     Ok(())
 }

@@ -97,6 +97,7 @@ pub(super) async fn run(
             jobs: args.jobs,
             membership: None,
             no_skip: true,
+            seed_cache: args.predecessor_cache.as_deref(),
         },
         &source_roots,
         printer,
@@ -137,14 +138,17 @@ pub(super) async fn run(
         "paths": report.paths,
         "narinfos": report.narinfos,
         "nars": report.nars,
+        "reused_nars": report.local_reused,
         "signing_operations": operation_ids,
         "output": args.output,
     })) {
         return Ok(());
     }
     printer.success(&format!(
-        "Generated and externally signed {} narinfos at {}",
+        "Generated and externally signed {} narinfos ({} fresh NARs, {} reused) at {}",
         report.narinfos,
+        report.nars,
+        report.local_reused,
         args.output.display()
     ));
     Ok(())

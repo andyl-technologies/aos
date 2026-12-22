@@ -1,5 +1,6 @@
 //! Static Nix binary-cache orchestration, scheduling, and remote membership filtering.
 
+mod seed;
 mod worker;
 
 use std::collections::BTreeSet;
@@ -21,6 +22,7 @@ use super::closure_discovery::{
 };
 use super::{CacheEntry, CachePathInfo, MAX_STORE_PROCESS_WORKERS, StaticCacheReport};
 
+pub(super) use seed::*;
 pub(super) use worker::*;
 
 /// Options controlling static Nix binary-cache generation.
@@ -36,6 +38,9 @@ pub struct StaticCacheOptions<'a> {
     pub membership: Option<&'a HeadMembership>,
     /// When `true`, emit every path without skipping remote hits.
     pub no_skip: bool,
+    /// Optional predecessor static cache or finalized release bundle directory
+    /// whose verified NAR payloads may be linked or copied instead of recompressed.
+    pub seed_cache: Option<&'a Path>,
 }
 
 /// Prepared inventory, blessing graph, and signing key for one cache run.
@@ -144,11 +149,23 @@ pub async fn generate_static_cache_with_roots(
         ));
     }
 
+    let seed_cache = match options.seed_cache {
+        Some(seed_dir) => {
+            let seed_dir = seed_dir.to_path_buf();
+            let opened = tokio::task::spawn_blocking(move || SeedCache::open(&seed_dir))
+                .await
+                .context("predecessor cache index task panicked")??;
+            Some(Arc::new(opened))
+        }
+        None => None,
+    };
+
     let (entries, pending_bytes) = classify_cache_entries(
         infos,
         Arc::clone(&output_dir),
         context.uncompressed,
         options.no_skip,
+        seed_cache.clone(),
     )
     .await?;
 
@@ -160,6 +177,7 @@ pub async fn generate_static_cache_with_roots(
         &output_dir,
         &context.store_dir,
         &context.signer,
+        seed_cache.as_ref(),
         printer,
     )
     .await?;
@@ -252,6 +270,7 @@ async fn classify_cache_entries(
     output_dir: Arc<PathBuf>,
     uncompressed: BTreeSet<String>,
     no_skip: bool,
+    seed_cache: Option<Arc<SeedCache>>,
 ) -> Result<(Vec<CacheEntry>, u64)> {
     tokio::task::spawn_blocking(move || -> Result<_> {
         let mut entries = Vec::with_capacity(infos.len());
@@ -266,7 +285,11 @@ async fn classify_cache_entries(
                 .then(|| reusable_nar(output_dir.as_path(), &info, compression))
                 .transpose()?
                 .flatten();
-            if reusable.is_none() {
+            let seed_candidate = reusable.is_none()
+                && seed_cache
+                    .as_deref()
+                    .is_some_and(|seed| seed.has_candidate(&info));
+            if reusable.is_none() && !seed_candidate {
                 pending_bytes += info.nar_size;
             }
             entries.push(CacheEntry {
@@ -285,6 +308,7 @@ async fn classify_cache_entries(
 }
 
 /// Dispatches NAR compression or local reuse across the bounded worker pool.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_cache_entries(
     entries: Vec<CacheEntry>,
     pending_bytes: u64,
@@ -292,6 +316,7 @@ async fn dispatch_cache_entries(
     output_dir: &Arc<PathBuf>,
     store_dir: &str,
     signer: &Arc<Option<NarInfoSigner>>,
+    seed_cache: Option<&Arc<SeedCache>>,
     printer: &Printer,
 ) -> Result<EmissionTotals> {
     // The fair share is one core's slice of the pending work. A NAR larger
@@ -320,8 +345,10 @@ async fn dispatch_cache_entries(
             .acquire_owned()
             .await
             .context("acquiring store process permit")?;
-        let reused = entry.reusable.is_some();
-        let threads = if reused {
+        let local_reused = entry.reusable.is_some();
+        let seed_candidate =
+            !local_reused && seed_cache.is_some_and(|seed| seed.has_candidate(&entry.info));
+        let threads = if local_reused || seed_candidate {
             1
         } else {
             (entry.info.nar_size.div_ceil(fair_share)).clamp(1, workers as u64) as u32
@@ -331,9 +358,14 @@ async fn dispatch_cache_entries(
             .await
             .context("acquiring compression permits")?;
         let position = index + 1;
-        if reused {
+        if local_reused {
             printer.info(&format!(
                 "[{position}/{total}] Reusing cached NAR for {}",
+                entry.info.path
+            ));
+        } else if seed_candidate {
+            printer.info(&format!(
+                "[{position}/{total}] Verifying predecessor NAR for {}",
                 entry.info.path
             ));
         } else {
@@ -345,6 +377,7 @@ async fn dispatch_cache_entries(
         let output_dir = Arc::clone(output_dir);
         let store_dir = store_dir.to_string();
         let signer = Arc::clone(signer);
+        let seed_cache = seed_cache.map(Arc::clone);
         handles.push(tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let _process_permit = process_permit;
@@ -353,9 +386,9 @@ async fn dispatch_cache_entries(
                 output_dir.as_path(),
                 &store_dir,
                 (*signer).as_ref(),
+                seed_cache.as_deref(),
                 threads,
             )
-            .map(|()| reused)
         }));
     }
 
