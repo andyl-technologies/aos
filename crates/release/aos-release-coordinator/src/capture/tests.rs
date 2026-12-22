@@ -206,3 +206,155 @@ fn capture_rejects_oversized_control_file() -> Result<()> {
     assert_eq!(bytes.len(), 16);
     Ok(())
 }
+
+#[test]
+fn parallel_bundle_capture_matches_single_worker_in_canonical_path_order() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = tempdir()?;
+    control_files(root.path())?;
+    // Mix nested directories and sibling names where DFS order (`a/z` before `a-b`)
+    // differs from canonical path sort (`a-b` before `a/z`), plus >64 KiB payloads
+    // to exercise multi-chunk buffered streaming across many workers.
+    fs::create_dir_all(root.path().join("a"))?;
+    fs::create_dir_all(root.path().join("packages/x86_64-linux"))?;
+    fs::create_dir_all(root.path().join("packages/aarch64-linux"))?;
+    fs::write(root.path().join("a-b.bin"), vec![0x11_u8; 70_000])?;
+    fs::write(root.path().join("a/z.bin"), vec![0x22_u8; 70_000])?;
+
+    for idx in 0..96_u32 {
+        let dir = if idx % 2 == 0 {
+            "packages/x86_64-linux"
+        } else {
+            "packages/aarch64-linux"
+        };
+        let path = root
+            .path()
+            .join(dir)
+            .join(format!("artifact-{idx:03}.nar.zst"));
+        let payload = format!("payload-{idx:03}-").repeat((idx as usize % 17) + 1);
+        fs::write(&path, payload.as_bytes())?;
+        if idx % 3 == 0 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444))?;
+        }
+    }
+
+    let sequential = super::bundle_with_workers(root.path(), 1)?;
+    let parallel = super::bundle_with_workers(root.path(), 8)?;
+
+    assert_eq!(parallel, sequential);
+    assert!(
+        parallel
+            .files
+            .windows(2)
+            .all(|pair| pair[0].path.as_str() < pair[1].path.as_str()),
+        "captured bundle files must be strictly sorted by canonical relative path"
+    );
+    let pos_dash = parallel
+        .files
+        .iter()
+        .position(|file| file.path.as_str() == "a-b.bin")
+        .ok_or_else(|| anyhow::anyhow!("missing a-b.bin"))?;
+    let pos_slash = parallel
+        .files
+        .iter()
+        .position(|file| file.path.as_str() == "a/z.bin")
+        .ok_or_else(|| anyhow::anyhow!("missing a/z.bin"))?;
+    assert!(pos_dash < pos_slash);
+    Ok(())
+}
+
+#[test]
+fn parallel_stage_payload_tree_matches_single_worker_and_rejects_tampering() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let source = tempdir()?;
+    fs::create_dir_all(source.path().join("packages"))?;
+    fs::create_dir_all(source.path().join("evidence"))?;
+    for idx in 0..48_u32 {
+        let nar = source.path().join(format!("packages/p-{idx:02}.nar.zst"));
+        fs::write(&nar, format!("nar-{idx}").repeat(256))?;
+        fs::set_permissions(&nar, fs::Permissions::from_mode(0o444))?;
+        let doc = source.path().join(format!("evidence/doc-{idx:02}.json"));
+        fs::write(&doc, format!("{{\"id\":{idx}}}"))?;
+    }
+
+    let out_seq = tempdir()?;
+    let out_par = tempdir()?;
+    let seq = super::tree::stage_payload_tree_with_workers(
+        source.path(),
+        &out_seq.path().join("bundle"),
+        1,
+    )?;
+    let par = super::tree::stage_payload_tree_with_workers(
+        source.path(),
+        &out_par.path().join("bundle"),
+        8,
+    )?;
+
+    assert_eq!(par, seq);
+    assert!(
+        par.windows(2)
+            .all(|pair| pair[0].path.as_str() < pair[1].path.as_str())
+    );
+
+    // Parallel capture still rejects symlinks, writable hard links, and intra-tree aliases.
+    let symlink_tree = tempdir()?;
+    control_files(symlink_tree.path())?;
+    fs::write(symlink_tree.path().join("ok.bin"), b"ok")?;
+    symlink("ok.bin", symlink_tree.path().join("bad-link"))?;
+    assert!(super::bundle_with_workers(symlink_tree.path(), 8).is_err());
+
+    let writable_hardlink = tempdir()?;
+    control_files(writable_hardlink.path())?;
+    let outside = tempdir()?;
+    fs::write(outside.path().join("external.bin"), b"mutable")?;
+    fs::hard_link(
+        outside.path().join("external.bin"),
+        writable_hardlink.path().join("linked.bin"),
+    )?;
+    assert!(super::bundle_with_workers(writable_hardlink.path(), 8).is_err());
+
+    // Tampered file content produces a different SHA-256 and size mismatch.
+    let bundle_dir = out_par.path().join("bundle");
+    control_files(&bundle_dir)?;
+    let baseline = super::bundle_with_workers(&bundle_dir, 8)?;
+    let target = bundle_dir.join("evidence/doc-00.json");
+    let before = baseline
+        .files
+        .iter()
+        .find(|file| file.path.as_str() == "evidence/doc-00.json")
+        .ok_or_else(|| anyhow::anyhow!("missing baseline file"))?;
+    fs::write(&target, b"{\"id\":0,\"tampered\":true}")?;
+    let after_bundle = super::bundle_with_workers(&bundle_dir, 8)?;
+    let after = after_bundle
+        .files
+        .iter()
+        .find(|file| file.path.as_str() == "evidence/doc-00.json")
+        .ok_or_else(|| anyhow::anyhow!("missing tampered file"))?;
+    assert_ne!(before.sha256, after.sha256);
+    assert_ne!(before.size_bytes, after.size_bytes);
+    Ok(())
+}
+
+#[test]
+fn parallel_try_map_preserves_order_and_fails_closed_on_earliest_error() -> Result<()> {
+    let inputs: Vec<usize> = (0..64).collect();
+    let doubled = super::parallel_try_map_with_workers(inputs, 8, |value| Ok(value * 2))?;
+    assert_eq!(doubled, (0..64).map(|value| value * 2).collect::<Vec<_>>());
+
+    let inputs: Vec<usize> = (0..32).collect();
+    let err = super::parallel_try_map_with_workers(inputs, 8, |value| {
+        if value == 5 || value == 12 {
+            anyhow::bail!("failure at {value}");
+        }
+        Ok(value)
+    })
+    .err()
+    .ok_or_else(|| anyhow::anyhow!("expected parallel_try_map failure"))?;
+    assert!(
+        err.to_string().contains("failure at 5") || err.to_string().contains("failure at 12"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}

@@ -61,9 +61,9 @@ pub struct ReleaseNewArgs {
     )]
     pub release_id: Option<String>,
 
-    /// Reviewed Linux image decisions (JSON array of image plans)
+    /// Reviewed Linux image decisions (JSON array of image plans; omit to auto-derive from Nix)
     #[cfg_attr(feature = "clap", arg(long))]
-    pub images: PathBuf,
+    pub images: Option<PathBuf>,
 
     /// Maintainer branch prefix for overridden hotfix branches [env: AOS_BRANCH_PREFIX]
     #[cfg_attr(feature = "clap", arg(long))]
@@ -213,7 +213,10 @@ pub struct ReleaseReviewArgs {
     /// Hold point to review (`staging`, `rollout-<ring>`, or `complete`).
     #[cfg_attr(
         feature = "clap",
-        arg(long, help = "Hold point to review (staging, rollout-<ring>, or complete)")
+        arg(
+            long,
+            help = "Hold point to review (staging, rollout-<ring>, or complete)"
+        )
     )]
     pub phase: Option<String>,
 
@@ -307,7 +310,10 @@ pub struct ReleaseSignContributeArgs {
 #[cfg_attr(feature = "clap", derive(clap::Args))]
 pub struct ReleaseSignCollectArgs {
     /// Co-signer signature-share JSON to verify and install; repeatable
-    #[cfg_attr(feature = "clap", arg(long = "share", value_name = "PATH", required = true))]
+    #[cfg_attr(
+        feature = "clap",
+        arg(long = "share", value_name = "PATH", required = true)
+    )]
     pub shares: Vec<PathBuf>,
 
     /// Work directory [default: sole active release under work_root]

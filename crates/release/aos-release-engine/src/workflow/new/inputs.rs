@@ -1,14 +1,19 @@
 //! Live surface/registry lookups, first-release base resolution, and predecessor verification.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
+use aos_image_finalizer::result::FinalizedImageKind;
 use aos_nix::NixRunner;
 use aos_registry_authoring::registry::release::{RootRegistryBase, inspect_root_base};
 use aos_release_coordinator::readback;
 use aos_release_format::canonical;
-use aos_release_format::plan::{SurfaceKind, SurfaceRole};
+use aos_release_format::plan::{
+    ImagePlan, PlannedArtifact, PlannedArtifactSet, PlatformCell, SurfaceKind, SurfaceRole,
+};
+use aos_release_format::platform::{MatrixCell, Platform};
 use aos_release_format::qualification::QualificationContract;
 use aos_release_format::release_tests::QualificationPredecessor;
 use async_trait::async_trait;
@@ -34,6 +39,15 @@ pub(in crate::workflow::new) struct RegistryBase {
     pub(in crate::workflow::new) generation: u64,
 }
 
+/// Evaluated Nix identity of one Linux unsigned image assembly derivation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::workflow::new) struct UnsignedImageAssembly {
+    /// Exact `/nix/store/*.drv` derivation path.
+    pub(in crate::workflow::new) derivation: String,
+    /// Exact `/nix/store/...` output store path.
+    pub(in crate::workflow::new) store_path: String,
+}
+
 /// Live lookups `new` performs; stubbed in tests.
 #[async_trait(?Send)]
 pub(in crate::workflow::new) trait LiveState {
@@ -51,6 +65,14 @@ pub(in crate::workflow::new) trait LiveState {
 
     /// Reads the root commit of a first release's authoring clone.
     fn source_registry(&self, path: &Path) -> Result<RootRegistryBase>;
+
+    /// Evaluates `systems.<variant>.config.system.build.unsignedImageAssembly`
+    /// for one non-deferred Linux target without building it.
+    fn unsigned_image_assembly(
+        &self,
+        variant: &str,
+        platform: Platform,
+    ) -> Result<UnsignedImageAssembly>;
 }
 
 /// Live lookups over Nix, the surfaces' public routes, and Hub RPC.
@@ -175,6 +197,127 @@ impl LiveState for Live<'_> {
         inspect_root_base(path)
             .with_context(|| format!("reading the first release base from {}", path.display()))
     }
+
+    fn unsigned_image_assembly(
+        &self,
+        variant: &str,
+        platform: Platform,
+    ) -> Result<UnsignedImageAssembly> {
+        // Evaluate with the same native-vs-cross split as `step plan` and
+        // `step build` so the native platform retains the ordinary stdenv.
+        let build_platform: String =
+            serde_json::from_value(self.nix.eval_json("stdenv.buildPlatform.system")?)
+                .context("decoding the native Nix build platform")?;
+        let attribute = format!("systems.{variant}.config.system.build.unsignedImageAssembly");
+        let derivation = if platform.as_str() == build_platform {
+            self.nix.instantiate(&attribute)?
+        } else {
+            self.nix
+                .instantiate_for_target(&attribute, platform.as_str())?
+        };
+        let outputs = self.nix.derivation_outputs(&derivation)?;
+        let store_path = outputs.get("out").cloned().with_context(|| {
+            format!(
+                "unsigned image assembly derivation {} lacks an 'out' output",
+                derivation.display()
+            )
+        })?;
+        let derivation_text = derivation
+            .to_str()
+            .context("unsigned image assembly derivation path is not UTF-8")?
+            .to_owned();
+        Ok(UnsignedImageAssembly {
+            derivation: derivation_text,
+            store_path,
+        })
+    }
+}
+
+/// Auto-derives the canonical Linux [`ImagePlan`] matrix from the qualification
+/// contract and clean checkout when `--images` is omitted.
+///
+/// Selects every distinct `system_variant` named by `contract.package_rules`
+/// execution bindings (falling back to `server` when none are declared), marks
+/// platforms in `contract.deferred_platforms` inapplicable under
+/// `platform-release-deferred/v1`, and populates every non-deferred Linux cell
+/// with all 11 canonical [`FinalizedImageKind`] planned artifacts (binding
+/// `logical-disk` to the evaluated `unsignedImageAssembly` derivation and store
+/// path).
+///
+/// # Errors
+///
+/// Returns an error if evaluating any non-deferred Linux `unsignedImageAssembly`
+/// derivation or output store path fails.
+pub(super) fn derive_images(
+    contract: &QualificationContract,
+    live: &dyn LiveState,
+) -> Result<Vec<ImagePlan>> {
+    let mut variants: BTreeSet<String> = contract
+        .package_rules
+        .iter()
+        .filter_map(|rule| {
+            rule.execution
+                .as_ref()
+                .map(|execution| execution.system_variant().to_owned())
+        })
+        .collect();
+    if variants.is_empty() {
+        variants.insert("server".to_owned());
+    }
+
+    let mut kinds = FinalizedImageKind::ALL;
+    kinds.sort_by_key(|kind| kind.artifact_id());
+
+    let mut plans = Vec::with_capacity(variants.len());
+    for variant in variants {
+        let mut platforms = Vec::with_capacity(Platform::LINUX.len());
+        for platform in Platform::LINUX {
+            let decision = if contract.is_deferred(platform) {
+                MatrixCell::NotApplicable {
+                    rule: "platform-release-deferred/v1".to_owned(),
+                    reason: "Release publication is deferred on this platform".to_owned(),
+                }
+            } else {
+                let assembly = live
+                    .unsigned_image_assembly(&variant, platform)
+                    .with_context(|| {
+                        format!("deriving unsigned image assembly for {variant} on {platform}")
+                    })?;
+                let artifacts = kinds
+                    .into_iter()
+                    .map(|kind| {
+                        let id = format!("image/{variant}/{platform}/{}", kind.artifact_id());
+                        if kind == FinalizedImageKind::LogicalDisk {
+                            PlannedArtifact {
+                                id,
+                                derivation: Some(assembly.derivation.clone()),
+                                output: Some("out".to_owned()),
+                                store_path: Some(assembly.store_path.clone()),
+                                source_store_paths: Vec::new(),
+                            }
+                        } else {
+                            PlannedArtifact {
+                                id,
+                                derivation: None,
+                                output: None,
+                                store_path: None,
+                                source_store_paths: Vec::new(),
+                            }
+                        }
+                    })
+                    .collect();
+                MatrixCell::Artifact {
+                    artifact: PlannedArtifactSet { artifacts },
+                }
+            };
+            platforms.push(PlatformCell { platform, decision });
+        }
+        plans.push(ImagePlan {
+            system_variant: variant,
+            platforms,
+        });
+    }
+    Ok(plans)
 }
 
 /// Derives the registry base: the staging surface's, or a first release's root.

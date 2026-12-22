@@ -13,6 +13,7 @@ use crate::options::{
     ReleaseFinalizeImageArgs, ReleaseFinalizeRegistryArgs, ReleasePrepareRegistryArgs,
     ReleaseVerifyArgs,
 };
+use crate::workflow::planner::FinalizeImageTarget;
 use crate::workflow::{keys, sign, workdir};
 use crate::{
     assemble, build, capture, finalize, finalize_cache, finalize_image, finalize_registry, verify,
@@ -25,6 +26,9 @@ const CACHE_PRIORITY: u32 = 40;
 
 /// Bound on one image finalization signer operation.
 const IMAGE_SIGNER_TIMEOUT_SECONDS: u64 = 300;
+
+/// Maximum number of independent Linux image targets finalized concurrently.
+const MAX_CONCURRENT_IMAGE_FINALIZATIONS: usize = 4;
 
 /// Schema of the operator's recorded transaction acceptance.
 const TRANSACTION_ACCEPTANCE: &str = "aos.release.transaction-acceptance/v1";
@@ -44,6 +48,36 @@ impl Driver<'_> {
             self.nix()?,
             self.printer,
         )
+    }
+
+    /// Finalizes one or more independent planned Linux image cells concurrently.
+    ///
+    /// Each target owns an isolated `images/<platform>/<variant>/` work
+    /// directory and touches no shared journal state. Every started target runs
+    /// to completion so successful siblings are preserved across retries and
+    /// staging trees are torn down cleanly; any target failure still fails
+    /// closed with deterministic target ordering.
+    pub(super) async fn finalize_images(&self, targets: &[FinalizeImageTarget]) -> Result<()> {
+        if let [only] = targets {
+            return self
+                .finalize_image(&only.system_variant, only.platform)
+                .await;
+        }
+        // Pre-create platform parent directories before spawning concurrent
+        // targets so siblings sharing a platform never race on mkdir.
+        for target in targets {
+            let output = self
+                .session
+                .work
+                .image_work(target.platform, &target.system_variant);
+            if let Some(parent) = output.parent() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+        run_concurrent_image_targets(targets, MAX_CONCURRENT_IMAGE_FINALIZATIONS, |target| {
+            self.finalize_image(&target.system_variant, target.platform)
+        })
+        .await
     }
 
     pub(super) async fn finalize_image(
@@ -370,5 +404,129 @@ impl Driver<'_> {
                 verified_at: now(),
             },
         )
+    }
+}
+
+/// Runs independent image finalization targets concurrently under a bounded
+/// semaphore, waiting for every started target and failing closed if any fails.
+async fn run_concurrent_image_targets<'a, F, Fut>(
+    targets: &'a [FinalizeImageTarget],
+    max_concurrency: usize,
+    run_target: F,
+) -> Result<()>
+where
+    F: Fn(&'a FinalizeImageTarget) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let semaphore = tokio::sync::Semaphore::new(max_concurrency.max(1));
+    let outcomes = futures_util::future::join_all(targets.iter().map(|target| {
+        let semaphore = &semaphore;
+        let future = run_target(target);
+        async move {
+            let _permit = semaphore
+                .acquire()
+                .await
+                .context("image finalization concurrency limiter closed")?;
+            future.await.with_context(|| {
+                format!(
+                    "finalize-image {} {}",
+                    target.system_variant, target.platform
+                )
+            })
+        }
+    }))
+    .await;
+
+    let mut failures = Vec::new();
+    for outcome in outcomes {
+        if let Err(error) = outcome {
+            failures.push(error);
+        }
+    }
+    match failures.len() {
+        0 => Ok(()),
+        1 => Err(failures.swap_remove(0)),
+        count => {
+            let details = failures
+                .iter()
+                .map(|error| format!("  - {error:#}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!("{count} image finalization targets failed:\n{details}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn target(variant: &str, platform: Platform) -> FinalizeImageTarget {
+        FinalizeImageTarget {
+            system_variant: variant.to_owned(),
+            platform,
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_image_targets_execute_in_parallel() -> Result<()> {
+        let targets = vec![
+            target("server", Platform::X86_64Linux),
+            target("server", Platform::Aarch64Linux),
+        ];
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        run_concurrent_image_targets(&targets, 4, |_| {
+            let barrier = Arc::clone(&barrier);
+            let in_flight = Arc::clone(&in_flight);
+            let peak = Arc::clone(&peak);
+            async move {
+                let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(current, Ordering::SeqCst);
+                barrier.wait().await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await?;
+
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_image_targets_fail_closed_and_finish_siblings() -> Result<()> {
+        let targets = vec![
+            target("server", Platform::X86_64Linux),
+            target("server", Platform::Aarch64Linux),
+        ];
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let err = run_concurrent_image_targets(&targets, 4, |target| {
+            let completed = Arc::clone(&completed);
+            async move {
+                if target.platform == Platform::X86_64Linux {
+                    bail!("synthetic x86 failure");
+                }
+                tokio::task::yield_now().await;
+                completed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .await
+        .expect_err("failed target must fail closed");
+
+        assert!(err.to_string().contains("server x86_64-linux"), "{err:#}");
+        assert_eq!(
+            completed.load(Ordering::SeqCst),
+            1,
+            "sibling target should complete cleanly so successful work is preserved"
+        );
+        Ok(())
     }
 }

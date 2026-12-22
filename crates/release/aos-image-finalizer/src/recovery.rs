@@ -13,7 +13,9 @@ use aos_release_format::signing::{
 use serde::Serialize;
 
 use crate::assembly::UnsignedImageAssemblyV1;
-use crate::filesystem::{extract_initrd, rebuild_initrd};
+use crate::filesystem::{
+    extract_initrd, make_tree_owner_writable, rebuild_initrd, remove_staging_tree,
+};
 use crate::input::{digest_regular_file, verified_tool};
 use crate::io_util::{path_text, write_new_async};
 use crate::request::{ImageRequestAuthorizer, ImageSigningIntent, verify_intent};
@@ -207,52 +209,70 @@ pub async fn finalize_recovery(
         tokio::fs::create_dir(&operation).await?;
         let tree = operation.join("tree");
         let extract_scratch = operation.join("extract");
-        extract_initrd(
-            &zstd,
-            &cpio_spec,
-            source,
-            &tree,
-            maximum_initrd_bytes,
-            &extract_scratch,
-        )
-        .await?;
-        let manifest_directory = tree.join("lib/aos/recovery");
-        if !tokio::fs::metadata(&manifest_directory)
-            .await
-            .is_ok_and(|metadata| metadata.is_dir())
-        {
-            bail!("recovery initrd lacks its fixed manifest directory");
-        }
-        if tokio::fs::symlink_metadata(manifest_directory.join("slot-manifest.json"))
-            .await
-            .is_ok()
-            || tokio::fs::symlink_metadata(manifest_directory.join("slot-manifest.json.sig"))
+        let slot_result: Result<()> = async {
+            extract_initrd(
+                &zstd,
+                &cpio_spec,
+                source,
+                &tree,
+                maximum_initrd_bytes,
+                &extract_scratch,
+            )
+            .await?;
+            let manifest_directory = tree.join("lib/aos/recovery");
+            if !tokio::fs::metadata(&manifest_directory)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir())
+            {
+                bail!("recovery initrd lacks its fixed manifest directory");
+            }
+            if tokio::fs::symlink_metadata(manifest_directory.join("slot-manifest.json"))
                 .await
                 .is_ok()
-        {
-            bail!("unsigned recovery initrd unexpectedly contains release-time manifest data");
+                || tokio::fs::symlink_metadata(manifest_directory.join("slot-manifest.json.sig"))
+                    .await
+                    .is_ok()
+            {
+                bail!("unsigned recovery initrd unexpectedly contains release-time manifest data");
+            }
+            write_new_async(
+                &manifest_directory.join("slot-manifest.json"),
+                manifest_bytes.clone(),
+            )
+            .await?;
+            write_new_async(
+                &manifest_directory.join("slot-manifest.json.sig"),
+                signature.clone(),
+            )
+            .await?;
+            let rebuild_scratch = operation.join("rebuild");
+            tokio::fs::create_dir(&rebuild_scratch).await?;
+            rebuild_initrd(
+                &cpio_spec,
+                &zstd,
+                &tree,
+                destination,
+                maximum_initrd_bytes,
+                &rebuild_scratch,
+            )
+            .await
         }
-        write_new_async(
-            &manifest_directory.join("slot-manifest.json"),
-            manifest_bytes.clone(),
-        )
-        .await?;
-        write_new_async(
-            &manifest_directory.join("slot-manifest.json.sig"),
-            signature.clone(),
-        )
-        .await?;
-        let rebuild_scratch = operation.join("rebuild");
-        tokio::fs::create_dir(&rebuild_scratch).await?;
-        rebuild_initrd(
-            &cpio_spec,
-            &zstd,
-            &tree,
-            destination,
-            maximum_initrd_bytes,
-            &rebuild_scratch,
-        )
-        .await?;
+        .await;
+        let tree_for_cleanup = tree.clone();
+        match slot_result {
+            Ok(()) => {
+                tokio::task::spawn_blocking(move || remove_staging_tree(&tree_for_cleanup))
+                    .await
+                    .context("joining recovery staging-tree cleanup worker")??;
+            }
+            Err(error) => {
+                let _ = tokio::task::spawn_blocking(move || {
+                    make_tree_owner_writable(&tree_for_cleanup)
+                })
+                .await;
+                return Err(error);
+            }
+        }
     }
     Ok(FinalizedRecoveryV1 {
         manifest: manifest_path,

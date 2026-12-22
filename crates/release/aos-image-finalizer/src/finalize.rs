@@ -13,7 +13,8 @@ use aos_release_format::signing::{
 
 use crate::assembly::{AssemblyFileKind, ImageCommandLinesV1, UnsignedImageAssemblyV1};
 use crate::filesystem::{
-    extract_erofs, extract_initrd, kernel_modules, rebuild_erofs, rebuild_initrd,
+    extract_erofs, extract_initrd, kernel_modules, make_tree_owner_writable, rebuild_erofs,
+    rebuild_initrd, remove_staging_tree,
 };
 use crate::input::{
     VerifiedInput, VerifiedTool, digest_native_document_beneath, digest_regular_file, verified_tool,
@@ -118,45 +119,68 @@ pub async fn prepare_filesystems(
         capture_stage_inputs(assembly_root, assembly, &stages.input).await?;
 
     let initrd_budget = mebibytes(assembly.budgets.initrd_mib)?;
-    let trees = extract_stage_trees(
-        &tools,
-        &stages,
-        &root_input,
-        &initrd_input,
-        &recovery_a_input,
-        &recovery_b_input,
-        initrd_budget,
-    )
-    .await?;
+    let outcome: Result<PreparedFilesystemsV1> = async {
+        let trees = extract_stage_trees(
+            &tools,
+            &stages,
+            &root_input,
+            &initrd_input,
+            &recovery_a_input,
+            &recovery_b_input,
+            initrd_budget,
+        )
+        .await?;
 
-    verify_v3_attachments(assembly_root, assembly, &stages.input, &trees).await?;
+        verify_v3_attachments(assembly_root, assembly, &stages.input, &trees).await?;
 
-    let signing_operations = sign_all_tree_modules(
-        assembly,
-        &module_certificate,
-        &tools.openssl,
-        &stages.module_scratch,
-        &trees,
-        signer,
-        authorizer,
-    )
-    .await?;
+        let signing_operations = sign_all_tree_modules(
+            assembly,
+            &module_certificate,
+            &tools.openssl,
+            &stages.module_scratch,
+            &trees,
+            signer,
+            authorizer,
+        )
+        .await?;
 
-    let rebuilt =
-        rebuild_prepared_artifacts(&tools, assembly, &stages, &trees, initrd_budget).await?;
-    let capabilities =
-        capture_image_capabilities(assembly_root, assembly, &stages.input, &trees).await?;
+        let rebuilt =
+            rebuild_prepared_artifacts(&tools, assembly, &stages, &trees, initrd_budget).await?;
+        let capabilities =
+            capture_image_capabilities(assembly_root, assembly, &stages.input, &trees).await?;
 
-    Ok(PreparedFilesystemsV1 {
-        capabilities,
-        root_filesystem: rebuilt.root_filesystem,
-        initrd: rebuilt.initrd,
-        recovery_initrd_a: rebuilt.recovery_initrd_a,
-        recovery_initrd_b: rebuilt.recovery_initrd_b,
-        verity: rebuilt.verity,
-        command_lines: rebuilt.command_lines,
-        signing_operations,
-    })
+        Ok(PreparedFilesystemsV1 {
+            capabilities,
+            root_filesystem: rebuilt.root_filesystem,
+            initrd: rebuilt.initrd,
+            recovery_initrd_a: rebuilt.recovery_initrd_a,
+            recovery_initrd_b: rebuilt.recovery_initrd_b,
+            verity: rebuilt.verity,
+            command_lines: rebuilt.command_lines,
+            signing_operations,
+        })
+    }
+    .await;
+
+    let trees_dir = stages.trees.clone();
+    match outcome {
+        Ok(prepared) => {
+            // Rebuilt EROFS/initrd images and capabilities are sealed under
+            // `stages.output`; remove the unpacked `0555` staging trees so the
+            // work directory remains cleanly removable and does not retain
+            // gigabytes of duplicate read-only Nix store paths.
+            tokio::task::spawn_blocking(move || remove_staging_tree(&trees_dir))
+                .await
+                .context("joining staging-tree cleanup worker")??;
+            Ok(prepared)
+        }
+        Err(error) => {
+            // Normalize permissions on retained failed staging trees so
+            // subsequent retirement or `rm -rf` cleanup never fails with EACCES.
+            let _ = tokio::task::spawn_blocking(move || make_tree_owner_writable(&trees_dir)).await;
+            Err(error)
+        }
+    }
 }
 
 fn load_prepare_tools(

@@ -220,6 +220,7 @@ in rec {
 
   eval-suites = {
     core = eval-core;
+    native-companion-coordinates = import ./packages/native-companion-coordinates.nix {inherit pkgs lib;};
     # Design decisions live in docs/engineering/; the retired RFC series must
     # not return as a directory, a path, or a record citation.
     design-record-references = import ./docs/design-record-references.nix {inherit pkgs lib;};

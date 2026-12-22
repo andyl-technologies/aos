@@ -3,7 +3,7 @@
 use anyhow::{Result, bail};
 use aos_release_format::state::ReleaseState;
 
-use super::{Next, Options, Output, ReleaseFacts, Step};
+use super::{FinalizeImageTarget, Next, Options, Output, ReleaseFacts, Step};
 
 /// Returns the next release-wide step, or `None` once the bundle is verified.
 pub(in super::super) fn next_release_step(
@@ -24,22 +24,29 @@ pub(in super::super) fn next_release_step(
 
 /// Orders the signing and assembly steps between `built` and `finalized`.
 fn built_step(release: &ReleaseFacts, options: &Options) -> Result<Next> {
+    // Fail closed if any image directory holds a retained failed attempt before
+    // launching any remaining image targets.
     for image in &release.images {
-        match image.output {
-            Output::Complete => {}
-            Output::Absent => {
-                return Ok(Next::Run(Step::FinalizeImage {
-                    system_variant: image.system_variant.clone(),
-                    platform: image.platform,
-                }));
-            }
-            Output::Incomplete => bail!(
+        if image.output == Output::Incomplete {
+            bail!(
                 "images/{}/{} holds a failed finalization attempt without finalized/; \
                  retain it elsewhere, remove it from the work directory, and rerun",
                 image.platform,
                 image.system_variant
-            ),
+            );
         }
+    }
+    let pending_images: Vec<FinalizeImageTarget> = release
+        .images
+        .iter()
+        .filter(|image| image.output == Output::Absent)
+        .map(|image| FinalizeImageTarget {
+            system_variant: image.system_variant.clone(),
+            platform: image.platform,
+        })
+        .collect();
+    if !pending_images.is_empty() {
+        return Ok(Next::Run(Step::FinalizeImages(pending_images)));
     }
     if release.container_required && !release.container_input {
         return Ok(Next::Wait(
