@@ -128,6 +128,17 @@ An **emergency** is not a separate release class. It is a threshold-signed
 window and rings, which is the only profile whose override policy permits
 relaxing them. The override is bound into the plan digest.
 
+## First releases and predecessors
+
+Ordinary releases bind a same-registry `qualification_predecessor` so
+change-scoped profiles (`smoke`) test only changed cells and update/recovery
+qualification exercises transitions from the previous release. A brand-new
+registry has no prior publication yet: planning with `--first-release` sets
+`first_release = true` on the generation-0 `ReleasePlan`, which authorizes
+omitting `qualification_predecessor` (skipping only predecessor-dependent
+transition obligations while keeping every other qualification requirement)
+without building a synthetic non-public `qualification-snapshot` first.
+
 ## Platform matrix
 
 The package matrix contains exactly four targets: `x86_64-linux`,

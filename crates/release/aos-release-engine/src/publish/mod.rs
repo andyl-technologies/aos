@@ -29,7 +29,7 @@ use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_registry_authoring::registry::hub_publication::inventory::publication_from_root;
 use aos_registry_format::staging::{StageRecord, StageRevision, StageState};
-use aos_release_coordinator::readback::SurfaceObject;
+use aos_release_coordinator::readback::{ReadBackPolicy, SurfaceObject};
 use aos_release_coordinator::surface_layout::{self, Overlay, ProjectedSurface};
 use aos_release_format::canonical;
 use aos_release_format::plan::{PlannedDestination, SurfaceRole};
@@ -244,8 +244,9 @@ async fn execute_publication(exec: PublicationExecution<'_>) -> Result<SignedRec
         )
         .await?;
     }
+    let policy = read_back_policy(args.verify_all_objects);
     let receipt = if reused {
-        verify_existing_publication(client, projected, bundle).await?
+        verify_existing_publication(client, projected, bundle, policy, printer).await?
     } else {
         publish_new(
             client,
@@ -254,6 +255,7 @@ async fn execute_publication(exec: PublicationExecution<'_>) -> Result<SignedRec
             destination,
             continuity,
             stage,
+            policy,
             printer,
         )
         .await?
@@ -378,7 +380,13 @@ async fn run_stage_only(
     let staged = client
         .stage_surface(projected.root(), revision, printer)
         .await?;
-    client.read_back(&staged.publication.objects).await?;
+    let report = client
+        .read_back(
+            &staged.publication.objects,
+            read_back_policy(args.verify_all_objects),
+        )
+        .await?;
+    log_read_back_summary(printer, report);
     client.verify_identity().await?;
     persist_stage_record_async(args.output.clone(), staged.record.clone()).await?;
     let result = serde_json::json!({
@@ -416,6 +424,7 @@ async fn persist_stage_record_async(output: std::path::PathBuf, record: StageRec
 }
 
 /// Uploads a new publication, reads it back, and obtains its receipt.
+#[allow(clippy::too_many_arguments)]
 async fn publish_new(
     client: &dyn SurfaceClient,
     projected: &ProjectedSurface,
@@ -423,6 +432,7 @@ async fn publish_new(
     destination: &PlannedDestination,
     continuity: Option<&ProductionContinuity>,
     stage: Option<&StageRevision>,
+    policy: ReadBackPolicy,
     printer: &Printer,
 ) -> Result<SignedReceipt> {
     let plan = &bundle.plan;
@@ -444,7 +454,8 @@ async fn publish_new(
         }
     };
     client.verify_identity().await?;
-    client.read_back(&publication.objects).await?;
+    let report = client.read_back(&publication.objects, policy).await?;
+    log_read_back_summary(printer, report);
 
     let promotion = continuity
         .map(|continuity| {
@@ -480,12 +491,15 @@ async fn publish_new(
 
 /// Verifies a publication another destination already placed on this surface.
 ///
-/// Every immutable projected object and the manifest are read back; mutable
-/// pointers may legitimately have moved since and are not compared.
+/// Immutable projected objects and the manifest are verified according to
+/// `policy`; mutable pointers may legitimately have moved since and are not
+/// compared.
 async fn verify_existing_publication(
     client: &dyn SurfaceClient,
     projected: &ProjectedSurface,
     bundle: &VerifiedBundle,
+    policy: ReadBackPolicy,
+    printer: &Printer,
 ) -> Result<SignedReceipt> {
     let projected_root = projected.root().to_path_buf();
     let registry = bundle.plan.registry.clone();
@@ -508,8 +522,27 @@ async fn verify_existing_publication(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    client.read_back(&objects).await?;
+    let report = client.read_back(&objects, policy).await?;
+    log_read_back_summary(printer, report);
     client.published_receipt(bundle.bundle_digest).await
+}
+
+fn read_back_policy(verify_all_objects: bool) -> ReadBackPolicy {
+    if verify_all_objects {
+        ReadBackPolicy::Exhaustive
+    } else {
+        ReadBackPolicy::Sampled
+    }
+}
+
+fn log_read_back_summary(
+    printer: &Printer,
+    report: aos_release_coordinator::readback::ReadBackReport,
+) {
+    printer.info(&format!(
+        "Public read-back verified {}/{} surface objects ({} byte-range probe(s))",
+        report.verified_objects, report.total_objects, report.range_probed_objects
+    ));
 }
 
 /// Requires the receipt to bind this bundle and its staging continuity.

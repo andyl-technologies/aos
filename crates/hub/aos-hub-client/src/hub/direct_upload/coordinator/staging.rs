@@ -32,12 +32,11 @@ pub(super) const MAX_PARALLEL_BATCHES: usize = 8;
 
 /// Maximum single-part batches in flight when a wave carries Content.
 ///
-/// Immutable content is large, and the Worker verifies every staged byte on a
-/// shared provider pool. Overlapping Content batches from concurrent
-/// publishers queued foreground work behind that verification until requests
-/// outlived their foreground window, so Content stays serial; metadata keeps
-/// [`MAX_PARALLEL_BATCHES`].
-pub(super) const MAX_PARALLEL_CONTENT_BATCHES: usize = 1;
+/// Overlapping up to four single-part Content batches hides per-batch
+/// Begin/Grant/Report/Complete control round-trip latency while sharing the
+/// coordinator's bounded provider pool; multipart objects stay in the serial
+/// lane and metadata keeps [`MAX_PARALLEL_BATCHES`].
+pub(super) const MAX_PARALLEL_CONTENT_BATCHES: usize = 4;
 
 /// Scheduling class of one packed staging batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -75,7 +75,7 @@ pub(super) fn select<'a>(
 ) -> Result<Selection<'a>> {
     let mut selection = select_obligations(plan, destination, phase, effective)?;
 
-    if plan.is_qualification_snapshot() {
+    if plan.allows_missing_predecessor() {
         selection
             .requirements
             .retain(|requirement| !requires_predecessor(&requirement.id));

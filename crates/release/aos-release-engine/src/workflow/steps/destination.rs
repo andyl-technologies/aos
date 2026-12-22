@@ -367,6 +367,8 @@ pub(in super::super) fn publication_args(
         } else {
             work.published(name)
         },
+        verify_all_objects: session.read_back_policy
+            == aos_release_coordinator::readback::ReadBackPolicy::Exhaustive,
         direct_upload: ReleaseDirectUploadArgs::from_options(&session.direct_upload),
     })
 }

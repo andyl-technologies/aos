@@ -449,6 +449,7 @@ fn release_plan(
         registry: aos_release_format::registry::MAIN_REGISTRY.into(),
         registry_base_commit: base_commit.into(),
         registry_base_generation: request.registry_base_generation,
+        first_release: false,
         source: SourceIdentity {
             commit: base_commit.into(),
             tree_digest: digest("fleet-source-tree"),
