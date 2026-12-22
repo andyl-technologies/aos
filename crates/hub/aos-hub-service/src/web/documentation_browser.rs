@@ -270,12 +270,11 @@ fn native_index_page(
     .collect();
 
     let body = html! {
-        (context.nav(slug, "docs"))
+        (context.bar(slug, "docs", &path, &kept))
         h1 { "Configuration docs" }
         p.lede {
             "What you can configure in release " (release) ": the options each package accepts and the operations it provides."
         }
-        (context.selector(slug, &path, &kept))
         form.catalog-filters method="get" role="search" aria-label="Search documentation" {
             input type="hidden" name="release" value=(release);
             div.catalog-search {

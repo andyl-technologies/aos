@@ -126,7 +126,7 @@ fn frame(
 ) -> String {
     let slug = &registry.slug;
     let body = html! {
-        (context.nav(slug, "abilities"))
+        (context.bar(slug, "abilities", &format!("/{slug}/-/abilities"), &[]))
         h1 { "Native ability declarations" }
         p.lede {
             "An ability is an operation one package offers and others rely on, such as creating a user or starting a service."
@@ -134,7 +134,6 @@ fn frame(
         p.dim {
             "These are the signed declarations in the release. They say what packages are designed to do, not what is running on any machine."
         }
-        (context.selector(slug, &format!("/{slug}/-/abilities"), &[]))
         (content)
     };
     document(

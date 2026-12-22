@@ -229,7 +229,6 @@ table.data td small, table.data th small { display: block; color: var(--dim); fo
 .change-arrow { color: var(--dim); }
 .consequences { margin: 0.5rem 0 0; padding-left: 1.2rem; }
 .technical { margin-bottom: 1.5rem; font-size: 0.9rem; }
-.technical summary { color: var(--dim); cursor: pointer; }
 .expired { color: var(--bad); }
 .secret-once { margin: 0 0 1.5rem; }
 
@@ -306,8 +305,6 @@ table.data td small, table.data th small { display: block; color: var(--dim); fo
 .identity .passkey-status:empty { display: none; }
 .identity .passkey-status.quiet { color: var(--dim); }
 
-.identity .disclosure > summary { padding: 0.35rem 0; color: var(--dim); cursor: pointer; font-size: 0.92rem; }
-.identity .disclosure[open] > summary { color: var(--ink); }
 .identity .disclosure ul { margin: 0.25rem 0 0.75rem; padding-left: 1.2rem; }
 .identity .ability-group { margin: 0.6rem 0 0; font-size: 0.9rem; }
 .identity .steps { margin: 0 0 1rem; padding-left: 1.3rem; }
@@ -461,15 +458,24 @@ input:is([type="checkbox"], [type="radio"]):is(:checked, :indeterminate)::before
 .field-switch .switch::before { width: 0.9rem; height: 0.9rem; border-radius: 50%; background: var(--dim); clip-path: none; opacity: 1; transition: translate 0.15s ease; }
 .field-switch .switch:checked::before { translate: 0.98rem 0; background: var(--accent-ink); }
 
-/* Disclosures. Menus and the sidebar draw their own summary. */
+/* Disclosures. The box shows what the heading opens and where it ends. */
 summary { cursor: pointer; }
-main summary { list-style: none; }
+main details:not(.release-picker) { box-sizing: border-box; max-width: 100%; margin: 0.6rem 0; padding: 0 0.9rem; border: 1px solid var(--rule); border-radius: 8px; }
+main details:not(.release-picker)[open] { padding-bottom: 0.9rem; }
+main details > summary { list-style: none; }
+main details:not(.release-picker) > summary { margin: 0 -0.9rem; padding: 0.5rem 0.9rem; border-radius: 7px; color: var(--ink); font-size: 0.9rem; }
+main details:not(.release-picker) > summary:hover { background: var(--surface); }
+main details:not(.release-picker)[open] > summary { margin-bottom: 0.9rem; border-bottom: 1px solid var(--rule); border-radius: 7px 7px 0 0; background: var(--surface); }
+main details > summary + *, main details > summary + * > :first-child { margin-top: 0; }
+main details > :last-child { margin-bottom: 0; }
 main summary::-webkit-details-marker { display: none; }
-main summary::before {
+main summary::before, .release-picker > summary::after {
   content: ""; display: inline-block; width: 0.65rem; height: 0.65rem; margin-right: 0.5rem; background: currentColor;
   clip-path: var(--shape-chevron); rotate: -90deg; transition: rotate 0.15s ease;
 }
 main details[open] > summary::before { rotate: 0deg; }
+.release-picker > summary::before { content: none; }
+.release-picker > summary::after { width: 0.6rem; height: 0.6rem; margin: 0 0 0 0.2rem; rotate: 0deg; }
 
 /* Files, dates, and progress. */
 input[type="file"] { max-width: 100%; color: var(--dim); font-size: 0.9rem; }

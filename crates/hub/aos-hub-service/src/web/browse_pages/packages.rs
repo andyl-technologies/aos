@@ -302,10 +302,9 @@ pub fn package_index(
     let navigation = pager_nav(pager, &links.path, &links.query());
 
     let body = html! {
-        (browse.context.nav(slug, "packages"))
+        (browse.context.bar(slug, "packages", &links.path, &kept_by_release_form))
         h1 { "Packages (" (browse.total_all) ")" }
         p.lede { "Software this registry builds and signs. Open a package for its install command." }
-        (browse.context.selector(slug, &links.path, &kept_by_release_form))
         (filter_form(browse))
         (result_line(browse, &links))
         (navigation)
@@ -504,7 +503,7 @@ mod tests {
         let html = package_index(&registry(), None, &[], &browse, Instant::now(), &anon());
         assert!(html.contains("No packages match this filter"));
         let snapshot_form = html
-            .split("class=\"release-selector\"")
+            .split("class=\"release-menu\"")
             .nth(1)
             .unwrap()
             .split("</form>")

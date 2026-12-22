@@ -632,6 +632,7 @@
     try { index = JSON.parse(indexEl.textContent); } catch (_) { return; }
     // Replace native datalist suggestions only once the enhanced picker is ready.
     input.removeAttribute("list");
+    form.querySelector("button[type=submit]").hidden = true;
     var entries = [];
     if (index.allow_all) entries.push({value: "all", label: "All releases", kind: "scope"});
     (index.channels || []).forEach(function (channel) {
@@ -685,13 +686,23 @@
     suggest.setAttribute("aria-label", "Available releases");
     suggest.setAttribute("role", "listbox");
     input.addEventListener("input", render);
-    input.addEventListener("focus", render);
-    input.addEventListener("blur", function () { setTimeout(close, 120); });
+    // The list belongs to the open menu, so it stays while the menu does.
+    picker.addEventListener("toggle", function () {
+      if (picker.open) { render(); input.focus(); } else { input.value = ""; close(); }
+    });
+    document.addEventListener("click", function (event) {
+      if (!picker.contains(event.target)) picker.open = false;
+    });
+    picker.addEventListener("keydown", function (event) {
+      if (event.key !== "Escape") return;
+      picker.open = false;
+      picker.querySelector("summary").focus();
+      event.preventDefault();
+    });
     input.addEventListener("keydown", function (event) {
       if (suggest.hidden) { if (event.key === "ArrowDown") { render(); event.preventDefault(); } return; }
       if (event.key === "ArrowDown") { highlight(Math.min(active + 1, shown.length - 1)); event.preventDefault(); }
       else if (event.key === "ArrowUp") { highlight(Math.max(active - 1, 0)); event.preventDefault(); }
-      else if (event.key === "Escape") { close(); event.preventDefault(); }
       else if (event.key === "Enter" && active >= 0) { event.preventDefault(); choose(shown[active]); }
     });
     new MutationObserver(function () { input.setAttribute("aria-expanded", suggest.hidden ? "false" : "true"); }).observe(suggest, {attributes: true, attributeFilter: ["hidden"]});

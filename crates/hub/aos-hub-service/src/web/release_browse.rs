@@ -211,19 +211,40 @@ impl ReleaseContext {
             .collect()
     }
 
-    /// Builds the shared selector with page-specific filters preserved.
+    /// Builds the registry tabs with the release picker beside them.
     ///
-    /// A single search field offers channels and recent releases and resolves
-    /// any version, commit, or channel name. The linked pill identifies only
-    /// the viewed release. Native suggestions keep the form usable without
-    /// JavaScript; the enhanced picker searches the full index. Its action lets
-    /// detail pages resolve the package in the newly selected release.
-    /// Pagination and digests belong to the old selection and must not be
-    /// included in `filters`.
-    pub(crate) fn selector(&self, slug: &str, action: &str, filters: &[(&str, &str)]) -> Html {
+    /// The release scopes every tab, so its picker sits with the tabs and stays
+    /// closed. Next to a page's own filters it read as one more search box.
+    /// Switching submits to `action`, which resolves the page in the new
+    /// release, and preserves `filters`. Pagination and digests belong to the
+    /// old selection and must not be included there.
+    pub(crate) fn bar(
+        &self,
+        slug: &str,
+        active: &str,
+        action: &str,
+        filters: &[(&str, &str)],
+    ) -> Html {
+        html! {
+            div.registry-bar {
+                (self.nav(slug, active))
+                @if !self.releases.is_empty() { (self.picker(slug, action, filters)) }
+            }
+            @if self.releases.is_empty() {
+                p.dim { "No releases yet." }
+            } @else if self.selected.is_none() && !self.all_releases {
+                p.dim { "No verified release. Choose one to inspect it." }
+            }
+        }
+    }
+
+    /// Renders the release picker.
+    ///
+    /// Any version, commit, or channel name resolves. Native suggestions keep
+    /// the form usable without JavaScript; the enhanced picker lists matches
+    /// from the full index.
+    fn picker(&self, slug: &str, action: &str, filters: &[(&str, &str)]) -> Html {
         let channel_targets = self.channel_targets();
-        // Only the viewed release belongs in the context rail. Other channel
-        // frontiers are destinations in the picker, not additional selections.
         let viewed_channel = channel_targets
             .iter()
             .find(|(_, target)| Some(*target) == self.selected())
@@ -239,40 +260,37 @@ impl ReleaseContext {
             .collect();
 
         html! {
-            div.release-selector data-release-picker {
-                @if let Some(version) = self.selected() {
-                    div.release-rail {
-                        a.release-pill href=(release_href(slug, version)) aria-current="true" {
-                            @if let Some(channel) = viewed_channel { (channel) " " }
-                            strong { (version) }
+            details.release-picker data-release-picker {
+                summary {
+                    span.dim { "Release" } " "
+                    strong { (self.selected().unwrap_or(if self.all_releases { "All" } else { "None" })) }
+                    @if let Some(channel) = viewed_channel { " " span.release-channel { (channel) } }
+                }
+                div.release-menu {
+                    form.release-jump method="get" action=(action) role="search" aria-label="Switch release" {
+                        (hidden_inputs(filters))
+                        label {
+                            span.visually-hidden { "Version, channel, or commit" }
+                            input type="search" name="release" data-release-jump list="release-options"
+                                placeholder="Version, channel, or commit" required
+                                autocomplete="off" autocapitalize="off" spellcheck="false";
+                        }
+                        button type="submit" { "Switch" }
+                        datalist #release-options {
+                            @if self.allow_all { option value="all" { "All releases" } }
+                            @for (name, version) in &channel_targets { option value=(name) { (name) " → " (version) } }
+                            @for version in recent { option value=(version) { (version) } }
                         }
                     }
-                } @else if self.all_releases {
-                    span.release-pill aria-current="true" { "All releases" }
-                }
-                form.release-jump method="get" action=(action) role="search" aria-label="Switch release" {
-                    (hidden_inputs(filters))
-                    label {
-                        span.visually-hidden { "Version, channel, or commit" }
-                        input type="search" name="release" data-release-jump list="release-options"
-                            placeholder="Find version, channel, or commit" required
-                            autocomplete="off" autocapitalize="off" spellcheck="false";
-                    }
-                    button type="submit" { "Switch" }
-                    div.filter-suggest.release-suggest #release-suggestions hidden {}
-                    datalist #release-options {
-                        @if self.allow_all { option value="all" { "All releases" } }
-                        @for (name, version) in &channel_targets { option value=(name) { (name) " → " (version) } }
-                        @for version in recent { option value=(version) { (version) } }
+                    div.release-suggest #release-suggestions hidden {}
+                    div.release-menu-links {
+                        @if let Some(version) = self.selected() {
+                            a href=(release_href(slug, version)) { "About " (version) }
+                        }
+                        a href=(format!("/{slug}/-/releases")) { "Browse releases" }
                     }
                 }
-                a.release-link href=(format!("/{slug}/-/releases")) { "Browse releases →" }
                 (self.index_json())
-            }
-            @if self.releases.is_empty() {
-                p.dim { "No releases have been published yet." }
-            } @else if self.selected.is_none() && !self.all_releases {
-                p.dim { "No verified release is available. Choose a release to inspect its contents and verification status." }
             }
         }
     }
@@ -355,9 +373,8 @@ pub(crate) fn unavailable_page(
 ) -> String {
     let slug = &registry.slug;
     let body = html! {
-        (context.nav(slug, section))
+        (context.bar(slug, section, &format!("/{slug}/-/{section}"), &[]))
         h1 { "Content unavailable" }
-        (context.selector(slug, &format!("/{slug}/-/{section}"), &[]))
         p { (message) }
     };
     document(
@@ -763,32 +780,31 @@ mod tests {
         )
         .unwrap();
         let html = context
-            .selector("org/main", "/org/main/-/docs", &[("root", "abc")])
+            .bar("org/main", "docs", "/org/main/-/docs", &[("root", "abc")])
             .into_string();
         assert_eq!(html.matches("<option ").count(), 12, "{html}");
         assert!(html.contains("<option value=\"stable\">stable → 1.100.0</option>"));
         assert!(html.contains("<option value=\"1.119.0\">1.119.0</option>"));
         assert!(html.contains("<option value=\"0.1.0\">0.1.0</option>"));
-        assert_eq!(html.matches("class=\"release-pill\"").count(), 1);
+        assert_eq!(html.matches("<details class=\"release-picker\"").count(), 1);
         assert_eq!(html.matches("<form ").count(), 1);
         assert_eq!(html.matches("type=\"submit\"").count(), 1);
         assert!(!html.contains("<select"));
         assert!(html.contains("name=\"release\" data-release-jump"));
-        assert!(html.contains("Browse releases →"));
-        assert!(!html.contains("View release →"));
-        assert!(html.contains(
-            "href=\"/org/main/-/releases/0.1.0\" aria-current=\"true\"><strong>0.1.0</strong>"
-        ));
+        assert!(html.contains("Browse releases"));
+        assert!(html.contains("<strong>0.1.0</strong>"));
+        assert!(html.contains("href=\"/org/main/-/releases/0.1.0\">About 0.1.0</a>"));
         assert!(html.contains("\"channels\":[{\"name\":\"stable\",\"release\":\"1.100.0\"}]"));
         assert!(html.contains("<input type=\"hidden\" name=\"root\" value=\"abc\">"));
         assert_eq!(html.matches("name=\"root\" value=\"abc\"").count(), 1);
 
         let current = ReleaseContext::select_among(releases, channels, None, Some("stable"), false)
             .unwrap()
-            .selector("org/main", "/org/main/-/docs", &[])
+            .bar("org/main", "docs", "/org/main/-/docs", &[])
             .into_string();
-        assert!(current.contains("aria-current=\"true\">stable <strong>1.100.0</strong>"));
-        assert_eq!(current.matches("class=\"release-pill\"").count(), 1);
+        assert!(current.contains(
+            "<strong>1.100.0</strong> <span class=\"release-channel\">stable</span>"
+        ));
     }
 
     #[test]

@@ -121,12 +121,11 @@ pub(crate) fn release_index(
     ]);
 
     let body = html! {
-        (context.nav(slug, "containers"))
+        (context.bar(slug, "containers", &path, &kept))
         h1 { "Containers" }
         p.lede {
             "Images built from this registry's packages. The commands below pull the exact image each release signed."
         }
-        (context.selector(slug, &path, &kept))
         (release_filters(&path, context, containers, browse))
 
         @if page.is_empty() {
@@ -579,17 +578,15 @@ pub fn manifest(
 
     let body = html! {
         @match context {
-            Some(context) => (context.nav(slug, "containers")),
+            Some(context) => (context.bar(
+                slug,
+                "containers",
+                &format!("/{slug}/-/containers/repository"),
+                &[("repository", repository.as_str())],
+            )),
             None => (registry_nav_at_release(slug, "containers", None)),
         }
         h1 { (repository) }
-        @if let Some(context) = context {
-            (context.selector(
-                slug,
-                &format!("/{slug}/-/containers/repository"),
-                &[("repository", repository.as_str())],
-            ))
-        }
         h2 { "Pull" }
         (pull_commands(reference.as_deref()))
         (platform_table(platforms))

@@ -91,11 +91,10 @@ pub fn package_page(
     let page_path = format!("/{slug}/-/packages/{}", urlencode(&detail.name));
 
     let body = html! {
-        (context.nav(slug, "packages"))
+        (context.bar(slug, "packages", &page_path, &[]))
         h1 #overview { (detail.name) @if let Some(latest) = latest { " " span.dim { (latest) } } }
         @if !detail.description.is_empty() { p.lede { (detail.description) } }
         (platform_chips(detail))
-        (context.selector(slug, &page_path, &[]))
         (install(detail, setup, release))
         nav.package-section-nav aria-label="Package documentation sections" {
             a href="#overview" { "Overview" }

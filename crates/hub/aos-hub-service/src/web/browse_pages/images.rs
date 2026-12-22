@@ -180,12 +180,11 @@ pub fn images_page(
     ]);
 
     let body = html! {
-        (context.nav(slug, "images"))
+        (context.bar(slug, "images", &path, &kept))
         h1 { "Images" }
         p.lede {
             "Each image is a disk that boots a complete AOS system. Choose where it will run, then the machine's architecture."
         }
-        (context.selector(slug, &path, &kept))
         (target_picker(&path, context.query_value(), &browse))
         (filter_form(&path, images, channels, &browse, context.query_value()))
         @if matches.is_empty() {
