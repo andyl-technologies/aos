@@ -217,7 +217,7 @@ impl Action for ConnectRegistry {
             "copy",
             !matches!(values.get("copy"), "" | "none"),
             has(|integration| integration.population.is_some()),
-            "Copying is already set up for this registry. Choose Don't request copies, and edit the existing setting on the integrations page.",
+            "Copying is already set up for this registry. Choose Don't request copies, and edit the existing setting on the Connected registries page.",
         );
         Ok(errors)
     }

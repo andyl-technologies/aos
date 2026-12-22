@@ -56,6 +56,9 @@ pub static HUB_JS: &str = include_str!("static_assets/hub.js");
 /// only offer to scripts.
 #[cfg(feature = "embedded-assets")]
 pub static PASSKEY_JS: &str = include_str!("static_assets/passkey.js");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static PASSKEY_JS: &str = "";
 
 /// The script that drives upload panels (`/_assets/upload.js`).
 #[cfg(feature = "embedded-assets")]

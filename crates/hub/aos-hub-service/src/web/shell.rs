@@ -328,6 +328,7 @@ mod tests {
             state: &StateLine::default(),
             session,
             flash: Some("<b>done</b>"),
+            csrf: None,
         }
         .render()
     }

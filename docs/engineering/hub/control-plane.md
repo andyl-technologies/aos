@@ -343,26 +343,32 @@ group. The remaining pages are grouped as follows:
 
 | Scope | Group | Pages |
 | --- | --- | --- |
-| Organization | Resources | Projects, Registries, Binary caches |
-| Organization | Infrastructure | Bindings, Domains, Network policies, Endpoints, Gateways, Topology defaults |
-| Organization | Access & trust | Identity & access, Members, SSO, Signing keys, Access tokens |
+| Instance | Infrastructure | Storage, Domains, Network policies, Endpoints, Gateways, Defaults, Container routes |
+| Instance | Access & trust | Sign-up & sign-in, Access tokens |
+| Instance | Policy | Resource defaults |
+| Instance | Appearance | Branding |
+| Instance | Activity | Operations |
+| Organization | Resources | Projects, Registries, Binary caches, Guided setup |
+| Organization | Infrastructure | Storage, Domains, Network policies, Endpoints, Gateways, Defaults |
+| Organization | Access & trust | Identity & access, Members, Single sign-on, Signing keys, Access tokens |
 | Organization | Automation | Webhooks |
 | Organization | Activity | Operations, Audit log |
 | Organization | Danger zone | Danger zone |
-| Registry | Topology | Storage & replicas, Delivery, Binary caches |
-| Registry | Access & trust | Identity & access, Signing keys, Access tokens |
+| Registry | Storage & delivery | Storage & replicas, Delivery, Binary caches |
+| Registry | Access & trust | Access, Signing keys, Access tokens |
 | Registry | Publishing | Staged releases, Containers, Upstream mirror |
-| Registry | Activity | Configuration history, Change requests, Publications, Assessments, Operations & health |
+| Registry | Activity | Configuration history, Change requests, Publications, Assessments, Operations |
 | Registry | Danger zone | Danger zone |
-| Binary cache | Topology | Storage & replicas, Delivery |
-| Binary cache | Content | Objects & closures, Integrations |
-| Binary cache | Access & trust | Identity & access, Signing keys, Access tokens |
-| Binary cache | Policy | Retention, Garbage collection |
-| Binary cache | Activity | Operations & health |
+| Binary cache | Storage & delivery | Storage & replicas, Delivery |
+| Binary cache | Content | Objects, Connected registries |
+| Binary cache | Access & trust | Access, Signing keys, Access tokens |
+| Binary cache | Retention | What to keep, Clean up |
+| Binary cache | Activity | Operations |
 | Binary cache | Danger zone | Danger zone |
 
-Registry and cache scopes share the Topology, Access & trust, Activity, and
-Danger zone groups. Routes are edited on a surface's Delivery page.
+Sidebar labels name the task in plain words. Page keys, routes, and API names
+keep the resource nouns the CLI uses, so "Storage" lists bindings and "Clean up"
+runs garbage collection.
 
 Pages have one primary mutation domain. Topological context appears as links
 and backlinks instead of duplicated editors: a placement page edits storage
@@ -377,7 +383,7 @@ Connect requests are bounded control messages. Large NAR (Nix archive), blob,
 and disk image bytes use upload tickets and direct or multipart object
 transfers. The publication and upload protocols are specified in
 [delivery.md](delivery.md#writes).
-The Web application begins a publication, uploads immutable objects, and
+The upload panel begins a publication, uploads immutable objects, and
 commits only after every required object and placement verifies. Cache-object
 uploads use `CreateCacheObjectUploads`; a direct-origin capability receives no
 Hub bearer, while a typed same-origin proxy receives the in-memory access

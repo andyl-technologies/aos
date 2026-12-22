@@ -519,7 +519,7 @@
   }
 
   // --- Compact hash controls -------------------------------------------
-  // Hash controls can be created after this bundle runs by the Leptos shell,
+  // Other scripts can add hash controls after this bundle runs,
   // so hover/focus/copy behavior is delegated from `document` instead of
   // initialized from a one-time element query.
   function initHashControls() {

@@ -723,6 +723,7 @@ async fn public_route_admission_enforces_surface_visibility() {
     .await
     .unwrap();
 
+    let access_policy_json = |kind: &str| format!(r#"{{"kind":"{kind}"}}"#);
     let make_spec = |base_path: &str,
                      access_policy_kind: &str,
                      placement_id: i64,
@@ -735,8 +736,8 @@ async fn public_route_admission_enforces_surface_visibility() {
         base_path: base_path.into(),
         mode: "hub_proxy".into(),
         access_policy_kind: access_policy_kind.into(),
-        access_policy_json: "{}".into(),
-        access_policy_digest: hex::encode(Sha256::digest(access_policy_kind.as_bytes())),
+        access_policy_json: access_policy_json(access_policy_kind),
+        access_policy_digest: hex::encode(Sha256::digest(access_policy_json(access_policy_kind))),
         access_boundary_id: None,
         access_boundary_revision: None,
         external_provider_kind: None,
@@ -943,7 +944,7 @@ async fn public_route_admission_enforces_surface_visibility() {
         .unwrap();
     assert_eq!(
         row.get::<String>(0).unwrap(),
-        hex::encode(Sha256::digest(b"hub_auth"))
+        hex::encode(Sha256::digest(access_policy_json("hub_auth")))
     );
     assert!(
         db.apply_registry_configuration_change(

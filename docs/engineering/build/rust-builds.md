@@ -89,8 +89,7 @@ contract. Examples:
 
 - `aos-native-release-and-test` for the `aos`, `apm`, and `apr` package and
   its test derivations;
-- `aos-hub-native-postgres-release`, `aos-hub-worker-wasm-release`, and
-  `aos-hub-console-wasm-release` for Hub;
+- `aos-hub-native-postgres-release` and `aos-hub-worker-wasm-release` for Hub;
 - `crucible-apache-host-release-and-test`, `crucible-gpl-qemu-plugin-release-and-test`,
   `crucible-gpl-debug-gateway-release-and-test`, and
   `crucible-static-guest-release-and-test` for Crucible;

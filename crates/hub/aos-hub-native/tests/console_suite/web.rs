@@ -562,7 +562,7 @@ async fn registry_home_carries_setup_snippets_and_fingerprints() {
     assert!(body.contains(&fixture.trust_key), "{body}");
     assert!(body.contains("SHA256:"), "{body}");
     // Index evidence remains in the footer; rollouts describe the live channel.
-    assert!(body.contains("indexed at unix "), "{body}");
+    assert!(body.contains("indexed <time "), "{body}");
     assert!(body.contains("256/256 buckets"), "{body}");
 
     let (status, _, package) = get(&app, "/demo/-/packages/curl?release=1.0.0").await;

@@ -323,10 +323,7 @@ fn unavailable_browser_pages_keep_machine_error_statuses_separate() {
 async fn search_is_private_and_negotiates_a_page_or_json() {
     let (service, _db) = crate::service::cache_upload_tests::delivery_test_service().await;
     let mut palette = HeaderMap::new();
-    palette.insert(
-        header::ACCEPT,
-        HeaderValue::from_static("application/json"),
-    );
+    palette.insert(header::ACCEPT, HeaderValue::from_static("application/json"));
 
     for (headers, content_type) in [
         (HeaderMap::new(), "text/html; charset=utf-8"),
@@ -335,7 +332,10 @@ async fn search_is_private_and_negotiates_a_page_or_json() {
         let response = search_response(&service, &headers, Some("q=curl")).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CONTENT_TYPE], content_type);
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
         assert_eq!(
             response.headers()[header::VARY],
             "Accept, Authorization, Cookie"

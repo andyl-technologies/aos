@@ -154,15 +154,24 @@ pub const CONSOLE_ROUTES: &[RouteSpec] = &[
     route("/-/instance/actions/{action}", RouteMethods::GetAndPost),
     route("/-/orgs/actions/{action}", RouteMethods::GetAndPost),
     route("/-/org/{org}/actions/{action}", RouteMethods::GetAndPost),
-    route("/-/caches/{cache}/actions/{action}", RouteMethods::GetAndPost),
-    route("/-/org/{org}/caches/{cache}/actions/{action}", RouteMethods::GetAndPost),
+    route(
+        "/-/caches/{cache}/actions/{action}",
+        RouteMethods::GetAndPost,
+    ),
+    route(
+        "/-/org/{org}/caches/{cache}/actions/{action}",
+        RouteMethods::GetAndPost,
+    ),
 ];
 
 /// Registry management shell routes. Nested registry paths use the same tail.
 pub const REGISTRY_ROUTES: &[RouteSpec] = &[
     route("/{registry}/-/settings", RouteMethods::Get),
     route("/{registry}/-/settings/{page}", RouteMethods::Get),
-    route("/{registry}/-/settings/actions/{action}", RouteMethods::GetAndPost),
+    route(
+        "/{registry}/-/settings/actions/{action}",
+        RouteMethods::GetAndPost,
+    ),
 ];
 
 /// Iterates over the complete shared HTTP route contract.

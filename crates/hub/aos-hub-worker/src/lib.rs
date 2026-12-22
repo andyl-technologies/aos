@@ -48,14 +48,14 @@
 //! why the RPC transport is **Connect-JSON** (plain JSON over HTTP) over
 //! ordinary `axum` handlers, with no `connectrpc` runtime on the registry path.
 //!
-//! Browser authentication and the management application shell are served by
+//! Browser authentication and the management pages are served by
 //! the same shared router too: the Worker builds a
 //! [`ConsoleDeps`](aos_hub_service::web::console::ConsoleDeps) over its console
 //! ports ([`consoleports`]) and merges
 //! [`console_router`](aos_hub_service::web::console::console_router) onto the
-//! RPC/facade/browse router. The identical hermetic Leptos bundle performs all
-//! resource reads and reviewed mutations through `aos.hub.v1` on both
-//! runtimes. Registries whose canonical paths contain slashes are offered to
+//! RPC/facade/browse router. Management pages perform all resource reads and
+//! reviewed mutations through the `aos.hub.v1` operations on both runtimes.
+//! Registries whose canonical paths contain slashes are offered to
 //! the shared nested dispatcher before delivery-route and facade routing.
 //!
 //! The outer `fetch` handler assigns public requests to deterministic control,

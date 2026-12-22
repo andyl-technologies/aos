@@ -148,6 +148,48 @@ async fn add_resources(db: &Database, org: i64, scope: &str) -> Result<()> {
         .await?;
     db.observe_surface_placement(placement.id, "ready", "complete", 1)
         .await?;
+
+    // Uploads and drafts need a main copy, which a real Hub gets from setup.
+    let mut surfaces = vec![SurfaceTarget::BinaryCache(cache.id)];
+    for name in [super::DEMO_REGISTRY, super::DEMO_PRIVATE_REGISTRY] {
+        let slug = format!("{}/{name}", super::DEMO_ORG);
+        let registry = db
+            .registry_by_slug(&slug)
+            .await?
+            .with_context(|| format!("the demo registry {slug} is missing"))?;
+        surfaces.push(SurfaceTarget::Registry(registry.id));
+    }
+    for surface in surfaces {
+        accept_writes(db, surface).await?;
+    }
+    Ok(())
+}
+
+/// Makes the only copy of a registry or cache its main copy.
+async fn accept_writes(db: &Database, surface: SurfaceTarget) -> Result<()> {
+    let placement = db
+        .list_surface_placements(surface)
+        .await?
+        .into_iter()
+        .next()
+        .context("the demo content has no storage location")?;
+    let revision = db
+        .binding_write_state(placement.binding_id)
+        .await?
+        .and_then(|state| state.current_write_revision)
+        .context("the default storage binding does not accept writes")?;
+
+    db.bind_surface_placement_write_capability(placement.id, revision)
+        .await?;
+    db.create_surface_write_authority(
+        surface,
+        &format!("seed-write-authority-{}", placement.id),
+        placement.id,
+        placement.resource_version,
+        placement.write_spec_version,
+        revision,
+    )
+    .await?;
     Ok(())
 }
 

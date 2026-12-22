@@ -47,7 +47,7 @@ pub(super) fn trigger_choices() -> Vec<Choice> {
         Choice::new("continuous", trigger_label("continuous"))
             .about("Keep asking until everything the keep rule covers is here."),
         Choice::new("manual", trigger_label("manual"))
-            .about("Someone starts each copy from the integrations page."),
+            .about("Someone starts each copy from the Connected registries page."),
     ]
 }
 
@@ -505,7 +505,7 @@ impl Action for CheckCopies {
         .warning(NOT_AUTOMATIC)
         .consequence("A check only reads. Nothing is copied or deleted.")
         .consequence(
-            "The integrations page always shows which objects are missing, even without a check.",
+            "The Connected registries page always shows which objects are missing, even without a check.",
         )
         .confirm("Request check"))
     }

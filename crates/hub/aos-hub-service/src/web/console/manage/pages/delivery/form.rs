@@ -733,7 +733,8 @@ fn refused_settings(error: RpcError) -> RpcError {
     match error {
         RpcError::FailedPrecondition(message) if message.contains("UPDATE routes SET") => {
             RpcError::FailedPrecondition(
-                "The address or its content changed after this review. Review the change again".into(),
+                "The address or its content changed after this review. Review the change again"
+                    .into(),
             )
         }
         error => error,

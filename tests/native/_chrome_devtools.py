@@ -299,14 +299,14 @@ class ChromePipe:
 
     @staticmethod
     def _tracks_request(url):
-        # Navigation failures can happen before any console asset or RPC runs.
+        # Navigation failures can happen before any page asset or RPC runs.
         # Record only the path and timing, never login bodies or query values.
         path = urllib.parse.urlsplit(url).path
         if path in {"/", "/login", "/login/password", "/logout"} or path.startswith("/-/"):
             return True
 
         return any(marker in url for marker in (
-            "/_assets/hub-console",
+            "/_assets/hub",
             "/aos.hub.v1.",
             "/-/auth/session-token",
         ))

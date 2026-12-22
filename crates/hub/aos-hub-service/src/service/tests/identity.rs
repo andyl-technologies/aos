@@ -2011,24 +2011,33 @@ async fn invitation_cancel_ceiling_and_ctl5_denied_apply_does_not_strand_plan() 
 
 #[tokio::test]
 async fn organizations_are_invisible_to_people_who_cannot_read_them() {
-    let (service, db, _lease, admin_auth) = injected_service(vec![], vec![]).await;
+    let (service, db, _lease, _) = injected_service(vec![], vec![]).await;
     db.create_org("quiet-org", "Quiet organization")
+        .await
+        .unwrap();
+    let member = db.create_user("member@example.test", None).await.unwrap();
+    db.grant_membership("user", member, "instance", Role::Viewer.as_str())
         .await
         .unwrap();
     let outsider = db
         .create_user("outsider@example.test", None)
         .await
         .unwrap();
-    let authority = crate::service::authentication::browser_test_auth(
-        &db,
-        outsider,
-        vec![Permission::Read],
-    )
-    .await;
-    let token = JwtKeys::from_secret(b"injected-write-flow-test-key")
-        .mint(&authority, 3600)
-        .unwrap();
-    let outsider_auth = format!("Bearer {token}");
+    let bearer = async |user| {
+        let authority = crate::service::authentication::browser_test_auth(
+            &db,
+            user,
+            vec![Permission::Read],
+        )
+        .await;
+        let token = service
+            .jwt_keys
+            .mint_browser_session(&authority, 300)
+            .unwrap();
+        format!("Bearer {token}")
+    };
+    let member_auth = bearer(member).await;
+    let outsider_auth = bearer(outsider).await;
     let request = |slug: &str| pb::GetOrganizationRequest { slug: slug.into() };
 
     // A hidden organization must look exactly like one that doesn't exist.
@@ -2049,7 +2058,7 @@ async fn organizations_are_invisible_to_people_who_cannot_read_them() {
     ));
     assert!(
         service
-            .get_organization(Some(&admin_auth), request("quiet-org"))
+            .get_organization(Some(&member_auth), request("quiet-org"))
             .await
             .is_ok()
     );

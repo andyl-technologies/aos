@@ -33,8 +33,8 @@
 //!   semantic diffs, atomic apply, and snapshot-targeted forward revert
 //!   over the append-only audit/changeset/revision tables.
 //! - [`console`] — shared browser-session, login, account-security, invitation,
-//!   and device-approval ceremonies. Resource management is the hermetic
-//!   Leptos client over the canonical Connect API.
+//!   and device-approval ceremonies. Resource management pages
+//!   call the canonical API operations in-process.
 //! - [`domain`] — tenancy/IAM domain model: orgs, projects, principals,
 //!   and the pure role/permission/scope authorization kernel.
 //! - [`export`] — org backup/export: a portable JSON bundle of the SQL system

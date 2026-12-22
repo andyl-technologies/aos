@@ -597,8 +597,13 @@ impl Database {
             statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
         }
         statements.extend(
-            self.build_create_topology_operation_statements(input, now, expected_registry_version, None)
-                .await?,
+            self.build_create_topology_operation_statements(
+                input,
+                now,
+                expected_registry_version,
+                None,
+            )
+            .await?,
         );
         self.backend.checked_batch(&statements).await?;
         self.topology_operation(&input.operation_id)
@@ -630,7 +635,10 @@ impl Database {
         }
         let mut resolved = Vec::with_capacity(input.targets.len());
         for target in &input.targets {
-            resolved.push(self.resolve_operation_target(target, advanced_placement).await?);
+            resolved.push(
+                self.resolve_operation_target(target, advanced_placement)
+                    .await?,
+            );
         }
         let primary_targets = input
             .targets
