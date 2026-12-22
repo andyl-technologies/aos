@@ -34,7 +34,21 @@ hosted or hardened builder.
 
 Every signature is requested for exactly one role
 (`SignerRole` in `crates/release/aos-release-format/src/signing/`). Private
-keys are separate even when two roles use the same algorithm.
+keys are separate even when two roles use the same algorithm, grouped across
+three operational trust boundaries:
+
+1. **Offline root and hardware/firmware-verified boot keys** (`tuf-root`,
+   `secure-boot-db`, `kernel-module`, `pcr-policy`): verified directly by UEFI
+   firmware, the Linux kernel, TPM2 measured boot, or offline TUF root trust.
+2. **Release and catalog authorization keys** (`registry`, `cache`,
+   `tuf-targets`, `tuf-stable`, `tuf-candidate`, `tuf-edge`, `tuf-snapshot`,
+   `provenance`, `release-evidence`, `qualification`): authorize immutable
+   release contents, Nix cache narinfos, Git tags/commits, and qualification
+   evidence at release time.
+3. **Online freshness and delivery keys** (`tuf-timestamp`, `channel`,
+   `surface-receipt`): move short-lived freshness pointers, advance rollout
+   partitions, or sign static-origin receipts without any authority to mint
+   new packages or bootable images.
 
 | Role | Authorizes |
 |---|---|
@@ -101,8 +115,11 @@ environment, or an operator command line.
 ## The Hub is transport, not authority
 
 A Hub surface authenticates uploads with short-lived, release- and
-environment-scoped credentials and indexes what it receives, but it never signs
-release content. Its runtime, seal, and session secrets authorize only that Hub
-deployment. Because every published object is bound to the signed manifest and
-read back anonymously before a channel moves, a compromised Hub or its storage
-can withhold or delay a release but cannot mint a trusted one.
+environment-scoped credentials (negotiating direct-to-object-store uploads when
+advertised by the Hub and renewing profile credentials automatically across
+long transfers) and indexes what it receives, but it never signs release
+content. Its runtime, seal, and session secrets authorize only that Hub
+deployment. Because every published object is bound to the signed manifest,
+SHA-256 verified on ingest, and confirmed by anonymous public read-back before
+a channel moves, a compromised Hub or its storage can withhold or delay a
+release but cannot mint a trusted one.
