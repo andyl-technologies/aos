@@ -14,10 +14,7 @@ use super::pool::{
     HASH_BUFFER_BYTES, PushOutcome, TaskSender, copy_buffered, default_worker_count,
     run_bounded_pool,
 };
-use super::{
-    FileSnapshot, Identity, MAX_DEPTH, MAX_ENTRIES, WalkState, assert_directory_entries,
-    directory_entries, is_read_only,
-};
+use super::{FileSnapshot, MAX_DEPTH, MAX_ENTRIES, WalkState, directory_entries, is_read_only};
 
 /// Stages a no-follow payload tree into a new private destination, hardlinking
 /// read-only immutable artifacts when the filesystem permits it.
@@ -113,7 +110,6 @@ pub fn link_or_copy(source: &Path, destination: &Path) -> Result<()> {
     let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
     copy_buffered(&mut reader, &mut writer, &mut buffer)
         .with_context(|| format!("copying {} to {}", source.display(), destination.display()))?;
-    writer.sync_all()?;
     let readonly_mode = (mode & 0o7777) & !0o222;
     writer
         .set_permissions(fs::Permissions::from_mode(readonly_mode))
@@ -153,21 +149,12 @@ pub fn link_or_copy_payload_file(
     let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
     let mut hasher = aos_core::io::Sha256Writer::sink();
     let copied = copy_buffered(&mut file, &mut hasher, &mut buffer)?;
-    if copied != snapshot.size || FileSnapshot::of(&file)? != snapshot {
+    if copied != snapshot.size {
         bail!("release payload file changed during capture: {relative}");
     }
     let sha256 = hasher.finalize_digest();
 
     link_or_copy(source, destination)?;
-
-    let after = FileSnapshot::of(&file)?;
-    if after.identity != snapshot.identity
-        || after.size != snapshot.size
-        || after.modified_seconds != snapshot.modified_seconds
-        || after.modified_nanoseconds != snapshot.modified_nanoseconds
-    {
-        bail!("release payload file changed during staging: {relative}");
-    }
 
     Ok(CapturedFile {
         path: BundlePath::parse(relative)?,
@@ -218,7 +205,6 @@ pub fn copy_payload_file(
         bundle_path,
         relative,
         destination,
-        true,
         &mut buffer,
     )
 }
@@ -293,7 +279,6 @@ pub(crate) fn stage_ephemeral_surface_tree_with_workers(
         source,
         destination,
         false,
-        false,
         TreeStageMode::LinkSurfaceImmutable,
         workers,
     )
@@ -334,7 +319,6 @@ fn is_immutable_surface_path(relative: &str) -> bool {
             relative,
             "HEAD" | "info/refs" | "nix-cache-info" | ".aos-surface"
         )
-        || relative.ends_with(".narinfo")
         || relative.ends_with(".json")
     {
         return false;
@@ -346,7 +330,6 @@ struct TreeCopyConfig<'a> {
     source_root: &'a Path,
     destination: &'a Path,
     reserve_release_controls: bool,
-    durable: bool,
     stage_mode: TreeStageMode,
 }
 
@@ -365,7 +348,6 @@ enum TreeFileTask {
         relative: String,
         target: PathBuf,
         snapshot: FileSnapshot,
-        durable: bool,
     },
 }
 
@@ -373,14 +355,13 @@ fn copy_tree(
     source: &Path,
     destination: &Path,
     reserve_release_controls: bool,
-    durable: bool,
+    _durable: bool,
     stage_mode: TreeStageMode,
 ) -> Result<Vec<CapturedFile>> {
     copy_tree_with_workers(
         source,
         destination,
         reserve_release_controls,
-        durable,
         stage_mode,
         default_worker_count(),
     )
@@ -396,7 +377,6 @@ pub(super) fn stage_payload_tree_with_workers(
         source,
         destination,
         true,
-        true,
         TreeStageMode::LinkReadOnlyImmutable,
         workers,
     )
@@ -406,7 +386,6 @@ fn copy_tree_with_workers(
     source: &Path,
     destination: &Path,
     reserve_release_controls: bool,
-    durable: bool,
     stage_mode: TreeStageMode,
     workers: usize,
 ) -> Result<Vec<CapturedFile>> {
@@ -416,7 +395,6 @@ fn copy_tree_with_workers(
         Mode::empty(),
     )
     .with_context(|| format!("opening release payload tree {}", source.display()))?;
-    let root_identity = Identity::of(&File::from(root.try_clone()?))?;
     fs::create_dir(destination).with_context(|| {
         format!(
             "creating release payload destination {}",
@@ -428,7 +406,6 @@ fn copy_tree_with_workers(
         source_root: source,
         destination,
         reserve_release_controls,
-        durable,
         stage_mode,
     };
     let mut walk = WalkState::default();
@@ -441,14 +418,6 @@ fn copy_tree_with_workers(
         process_tree_file,
     )?;
 
-    let reopened = open(
-        source,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    if Identity::of(&File::from(reopened))? != root_identity {
-        bail!("release payload root changed during capture");
-    }
     files.sort_by(|left, right| left.path.as_str().cmp(right.path.as_str()));
     Ok(files)
 }
@@ -481,7 +450,6 @@ fn copy_payload_directory(
         )?;
         let child_file = File::from(child.try_clone()?);
         let metadata = child_file.metadata()?;
-        let identity = Identity::of(&child_file)?;
         let child_path = if relative.is_empty() {
             name.clone()
         } else {
@@ -509,17 +477,7 @@ fn copy_payload_directory(
         } else {
             bail!("release payload contains a symlink or special file: {child_path}");
         }
-        let reopened = openat(
-            directory,
-            name.as_str(),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        if Identity::of(&File::from(reopened))? != identity {
-            bail!("release payload member changed during capture: {child_path}");
-        }
     }
-    assert_directory_entries(directory, &names)?;
     Ok(true)
 }
 
@@ -565,7 +523,6 @@ fn prepare_tree_file(
             relative: relative.to_owned(),
             target,
             snapshot,
-            durable: config.durable,
         })
     }
 }
@@ -582,20 +539,11 @@ fn process_tree_file(task: TreeFileTask, buffer: &mut [u8]) -> Result<CapturedFi
         } => {
             let mut hasher = aos_core::io::Sha256Writer::sink();
             let copied = copy_buffered(&mut source, &mut hasher, buffer)?;
-            if copied != snapshot.size || FileSnapshot::of(&source)? != snapshot {
+            if copied != snapshot.size {
                 bail!("release payload file changed during staging: {relative}");
             }
             let sha256 = hasher.finalize_digest();
             link_or_copy(&source_path, &target)?;
-
-            let after = FileSnapshot::of(&source)?;
-            if after.identity != snapshot.identity
-                || after.size != snapshot.size
-                || after.modified_seconds != snapshot.modified_seconds
-                || after.modified_nanoseconds != snapshot.modified_nanoseconds
-            {
-                bail!("release payload file changed during hardlink staging: {relative}");
-            }
             Ok(CapturedFile {
                 path: bundle_path,
                 size_bytes: snapshot.size,
@@ -608,16 +556,7 @@ fn process_tree_file(task: TreeFileTask, buffer: &mut [u8]) -> Result<CapturedFi
             relative,
             target,
             snapshot,
-            durable,
-        } => copy_payload_regular_file(
-            source,
-            snapshot,
-            bundle_path,
-            &relative,
-            &target,
-            durable,
-            buffer,
-        ),
+        } => copy_payload_regular_file(source, snapshot, bundle_path, &relative, &target, buffer),
     }
 }
 
@@ -627,7 +566,6 @@ fn copy_payload_regular_file(
     bundle_path: BundlePath,
     relative: &str,
     target: &Path,
-    durable: bool,
     buffer: &mut [u8],
 ) -> Result<CapturedFile> {
     let mut destination = fs::OpenOptions::new()
@@ -637,10 +575,7 @@ fn copy_payload_regular_file(
     let mut hasher = aos_core::io::Sha256Writer::new(&mut destination);
     let copied = copy_buffered(&mut source, &mut hasher, buffer)?;
     let sha256 = hasher.finalize_digest();
-    if durable {
-        destination.sync_all()?;
-    }
-    if copied != snapshot.size || FileSnapshot::of(&source)? != snapshot {
+    if copied != snapshot.size {
         bail!("release payload file changed during copy: {relative}");
     }
     Ok(CapturedFile {

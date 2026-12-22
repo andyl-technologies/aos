@@ -43,6 +43,8 @@ struct SealedBundlePublish {
     bundle: PathBuf,
     parent: PathBuf,
     output_path: PathBuf,
+    plan_bytes: Vec<u8>,
+    captured_files: Vec<CapturedFile>,
     envelope_bytes: Vec<u8>,
     finalized_journal: Vec<u8>,
     trusted_keys: Vec<TrustedEd25519Key>,
@@ -74,7 +76,7 @@ pub(super) async fn run(
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let (temporary, sealed, bundle) = stage_bundle_tree(
+    let (temporary, sealed, bundle, captured_files) = stage_bundle_tree(
         parent.clone(),
         args.payload.clone(),
         inputs.plan_bytes.clone(),
@@ -120,6 +122,8 @@ pub(super) async fn run(
         bundle,
         parent,
         output_path: args.output.clone(),
+        plan_bytes: inputs.plan_bytes,
+        captured_files,
         envelope_bytes,
         finalized_journal,
         trusted_keys,
@@ -266,25 +270,28 @@ async fn stage_bundle_tree(
     plan_bytes: Vec<u8>,
     plan_digest: Sha256Digest,
     manifest: ReleaseManifestV1,
-) -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+) -> Result<(tempfile::TempDir, PathBuf, PathBuf, Vec<CapturedFile>)> {
     tokio::fs::create_dir_all(&parent).await?;
-    tokio::task::spawn_blocking(move || -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
-        let temporary = tempfile::Builder::new()
-            .prefix(".aos-release-finalize-")
-            .tempdir_in(&parent)?;
-        let sealed = temporary.path().join("sealed");
-        fs::create_dir(&sealed)?;
-        let bundle = sealed.join("bundle");
-        let mut captured = capture::stage_payload_tree(&payload_dir, &bundle)?;
-        crate::write_new_file_mode(&bundle.join("release-plan.json"), &plan_bytes, 0o644)?;
-        captured.push(CapturedFile {
-            path: aos_release_format::artifact::BundlePath::parse("release-plan.json")?,
-            size_bytes: u64::try_from(plan_bytes.len())?,
-            sha256: plan_digest,
-        });
-        require_manifest_closure(&manifest, &captured)?;
-        Ok((temporary, sealed, bundle))
-    })
+    tokio::task::spawn_blocking(
+        move || -> Result<(tempfile::TempDir, PathBuf, PathBuf, Vec<CapturedFile>)> {
+            let temporary = tempfile::Builder::new()
+                .prefix(".aos-release-finalize-")
+                .tempdir_in(&parent)?;
+            let sealed = temporary.path().join("sealed");
+            fs::create_dir(&sealed)?;
+            let bundle = sealed.join("bundle");
+            let mut captured = capture::stage_payload_tree(&payload_dir, &bundle)?;
+            crate::write_new_file_mode(&bundle.join("release-plan.json"), &plan_bytes, 0o644)?;
+            captured.push(CapturedFile {
+                path: aos_release_format::artifact::BundlePath::parse("release-plan.json")?,
+                size_bytes: u64::try_from(plan_bytes.len())?,
+                sha256: plan_digest,
+            });
+            captured.sort_by(|left, right| left.path.as_str().cmp(right.path.as_str()));
+            require_manifest_closure(&manifest, &captured)?;
+            Ok((temporary, sealed, bundle, captured))
+        },
+    )
     .await
     .context("joining bundle staging worker")?
 }
@@ -377,6 +384,8 @@ async fn seal_and_publish_bundle(publish: SealedBundlePublish) -> Result<()> {
             bundle,
             parent,
             output_path,
+            plan_bytes,
+            captured_files,
             envelope_bytes,
             finalized_journal,
             trusted_keys,
@@ -388,11 +397,14 @@ async fn seal_and_publish_bundle(publish: SealedBundlePublish) -> Result<()> {
             &envelope_bytes,
             0o644,
         )?;
-        let captured_bundle = capture::bundle(&bundle)?;
+        // `stage_bundle_tree` already hashed and closed every payload file
+        // inside this private staging directory; verify the signed envelope
+        // directly against those captured identities without re-hashing the
+        // entire bundle.
         aos_release_format::verify::verify_release(
-            &captured_bundle.plan_bytes,
-            &captured_bundle.manifest_bytes,
-            &captured_bundle.files,
+            &plan_bytes,
+            &envelope_bytes,
+            &captured_files,
             &trusted_keys,
         )?;
         crate::write_new_file_mode(

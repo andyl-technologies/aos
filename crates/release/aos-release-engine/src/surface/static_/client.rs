@@ -16,11 +16,11 @@ use async_trait::async_trait;
 use super::super::{
     ChannelAdvance, ChannelExpectation, PublicationRequest, PublishedSurface, SignedReceipt,
     StagedSurface, SurfaceClient, SurfaceObject, TimestampPublication, TimestampReceipt,
-    receipt_payload, surface_object_from_input,
+    receipt_payload,
 };
 use super::{
-    MAX_POINTER_BYTES, MAX_REFS_BYTES, StaticSurface, TIMESTAMP_PATH, named_snapshot, now_utc,
-    published, receipt_path, temporary_file, timestamp_version,
+    MAX_POINTER_BYTES, MAX_REFS_BYTES, StaticSurface, TIMESTAMP_PATH, now_utc, published,
+    receipt_path, temporary_file, timestamp_version,
 };
 
 #[async_trait(?Send)]
@@ -357,20 +357,31 @@ impl SurfaceClient for StaticSurface {
         &self,
         root: &Path,
         request: &TimestampPublication<'_>,
-        printer: &Printer,
+        _printer: &Printer,
     ) -> Result<TimestampReceipt> {
-        let pinned = publication_from_root(root, &self.registry)?;
-        let tuf: Vec<_> = pinned
-            .request
-            .objects
+        let tuf_dir = root.join("tuf");
+        let mut tuf_entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in std::fs::read_dir(&tuf_dir)
+            .with_context(|| format!("reading composed TUF metadata {}", tuf_dir.display()))?
+        {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF-8 TUF metadata filename"))?;
+            let relative = format!("tuf/{name}");
+            let bytes = crate::capture::control_file(&entry.path(), "composed TUF metadata")?;
+            tuf_entries.push((relative, bytes));
+        }
+        tuf_entries.sort_by(|left, right| left.0.cmp(&right.0));
+
+        let (_, timestamp_bytes) = tuf_entries
             .iter()
-            .filter(|object| object.path.starts_with("tuf/"))
-            .collect();
-        let timestamp = tuf
-            .iter()
-            .find(|object| object.path == TIMESTAMP_PATH)
+            .find(|(path, _)| path == TIMESTAMP_PATH)
             .context("composed surface lacks tuf/timestamp.json")?;
-        if timestamp.sha256 != Sha256Digest::of_bytes(request.timestamp_bytes).hex() {
+        if Sha256Digest::of_bytes(timestamp_bytes)
+            != Sha256Digest::of_bytes(request.timestamp_bytes)
+        {
             bail!("composed timestamp differs from the signed timestamp");
         }
 
@@ -393,18 +404,37 @@ impl SurfaceClient for StaticSurface {
             None if request.timestamp_version == 1 => Expectation::Absent,
             None => bail!("static surface has no timestamp to renew"),
         };
-        let immutable: Vec<_> = tuf
-            .iter()
-            .copied()
-            .filter(|object| object.path != TIMESTAMP_PATH)
-            .collect();
-        self.upload(&pinned, &immutable, printer).await?;
-        let snapshot = named_snapshot(&pinned, timestamp)?;
+
+        for (path, bytes) in &tuf_entries {
+            if path == TIMESTAMP_PATH {
+                continue;
+            }
+            let sha256 = Sha256Digest::of_bytes(bytes).hex();
+            let input = RegistryPublicationObjectInput {
+                path: path.clone(),
+                sha256: sha256.clone(),
+                byte_size: i64::try_from(bytes.len())?,
+                kind: "immutable".into(),
+                media_type: "application/json".into(),
+            };
+            if self.holds_identical(&input).await? {
+                continue;
+            }
+            let file = temporary_file(bytes)?;
+            aos_registry_authoring::registry::transport::RegistryStorage::new(
+                self.backend.as_ref(),
+            )
+            .put_object(path, file.path(), &sha256)
+            .await
+            .with_context(|| format!("uploading static TUF object {path}"))?;
+        }
+
+        let source = temporary_file(timestamp_bytes)?;
         match self
             .backend
             .put_static_file_conditional(
                 TIMESTAMP_PATH,
-                snapshot.path(),
+                source.path(),
                 Some("application/json"),
                 Some(MUTABLE_CACHE_CONTROL),
                 expectation,
@@ -416,11 +446,11 @@ impl SurfaceClient for StaticSurface {
                 bail!("another writer replaced the static timestamp; nothing was published")
             }
         }
-        let objects = tuf
+        let objects: Vec<SurfaceObject> = tuf_entries
             .iter()
-            .map(|object| surface_object_from_input(object))
-            .collect::<Result<Vec<_>>>()?;
-        self.read_back(&objects, ReadBackPolicy::Sampled).await?;
+            .map(|(path, bytes)| super::object_for(path, bytes, path == TIMESTAMP_PATH))
+            .collect();
+        self.read_back(&objects, ReadBackPolicy::Exhaustive).await?;
         Ok(TimestampReceipt {
             operation_id: format!("timestamp-{}", request.timestamp_version),
             objects,

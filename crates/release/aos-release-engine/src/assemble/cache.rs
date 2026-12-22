@@ -83,7 +83,7 @@ fn stage_cache_metadata(
         ArtifactAttributes::plain("text/x-nix-cache-info"),
     )?;
     for entry in entries.values() {
-        payload.copy(
+        payload.link_immutable(
             &entry.narinfo_path,
             entry.narinfo_id.clone(),
             ArtifactKind::NarInfo,

@@ -21,6 +21,7 @@ use aos_release_format::tuf::{
 
 use crate::options::ReleaseComposeSurfaceArgs;
 
+use super::verify::VerifiedBundle;
 use super::{capture, verify};
 
 struct VerifiedTufSurface {
@@ -225,7 +226,6 @@ pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result
         args.release_record.as_deref(),
     )?;
     install_tuf_metadata(&surface, &tuf_surface)?;
-    sync_directories(&surface)?;
     rustix::fs::renameat_with(
         rustix::fs::CWD,
         &surface,
@@ -235,25 +235,113 @@ pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result
     )?;
     File::open(parent)?.sync_all()?;
 
+    emit_compose_result(
+        printer,
+        &destination.name,
+        &summary.release_id,
+        manifest_envelope_digest,
+        &tuf_surface,
+        &args.output,
+    );
+    Ok(())
+}
+
+/// Composes a destination surface directly from an already-verified bundle.
+///
+/// Materializes the bundle's surface projection straight into a same-filesystem
+/// staging directory next to `args.output` via read-only hardlinks, avoiding
+/// redundant full-bundle capture passes and cross-device staging copies.
+pub(super) fn compose_from_verified(
+    args: &ReleaseComposeSurfaceArgs,
+    bundle: &VerifiedBundle,
+    layout: &aos_release_coordinator::surface_layout::SurfaceLayout,
+    printer: &Printer,
+) -> Result<()> {
+    if args.output.exists() {
+        bail!(
+            "composed release surface already exists: {}",
+            args.output.display()
+        );
+    }
+    let plan_bytes = crate::read_canonical(&args.plan, "release plan")?;
+    if bundle.captured.plan_bytes != plan_bytes {
+        bail!("release bundle plan differs from the surface plan");
+    }
+    let plan = &bundle.plan;
+    let destination = plan.destination(&args.to)?;
+    let manifest_envelope_digest = Sha256Digest::of_bytes(&bundle.captured.manifest_bytes);
+    let tuf_surface = load_and_verify_tuf_surface(args, plan, manifest_envelope_digest)?;
+
+    let parent = args
+        .output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".aos-release-surface-")
+        .tempdir_in(parent)?;
+    let surface = temporary.path().join("surface");
+    aos_release_coordinator::surface_layout::materialize_into(
+        &args.bundle,
+        &bundle.captured.files,
+        layout,
+        &bundle.captured.manifest_bytes,
+        &surface,
+    )?;
+
+    install_authorized_release_record(
+        &surface,
+        plan,
+        &tuf_surface.set,
+        args.release_record.as_deref(),
+    )?;
+    install_tuf_metadata(&surface, &tuf_surface)?;
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &surface,
+        rustix::fs::CWD,
+        &args.output,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )?;
+    File::open(parent)?.sync_all()?;
+
+    emit_compose_result(
+        printer,
+        &destination.name,
+        &bundle.summary.release_id,
+        manifest_envelope_digest,
+        &tuf_surface,
+        &args.output,
+    );
+    Ok(())
+}
+
+fn emit_compose_result(
+    printer: &Printer,
+    destination: &str,
+    release_id: &str,
+    manifest_envelope_digest: Sha256Digest,
+    tuf_surface: &VerifiedTufSurface,
+    output: &Path,
+) {
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.compose-surface-result/v1",
-        "destination": destination.name,
-        "release_id": summary.release_id,
+        "destination": destination,
+        "release_id": release_id,
         "manifest_envelope_digest": manifest_envelope_digest,
         "snapshot_version": tuf_surface.set.snapshot.signed.version,
         "timestamp_version": tuf_surface.timestamp_version,
-        "output": args.output,
+        "output": output,
     })) {
-        return Ok(());
+        return;
     }
     printer.success(&format!(
-        "Composed release {} with TUF snapshot {} and timestamp {} at {}",
-        plan.release_id,
+        "Composed release {release_id} with TUF snapshot {} and timestamp {} at {}",
         tuf_surface.set.snapshot.signed.version,
         tuf_surface.timestamp_version,
-        args.output.display()
+        output.display()
     ));
-    Ok(())
 }
 
 fn read_envelope<T>(path: &Path, label: &str) -> Result<(TufEnvelopeV1<T>, Vec<u8>)>
@@ -288,11 +376,6 @@ fn install_mutable(path: &Path, bytes: &[u8]) -> Result<()> {
     file.write_all(bytes)?;
     file.sync_all()?;
     Ok(())
-}
-
-fn sync_directories(path: &Path) -> Result<()> {
-    aos_fs::tree::sync_directory_tree(path, false)
-        .context("composed surface contains a non-regular object or failed sync")
 }
 
 #[cfg(test)]
