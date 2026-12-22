@@ -58,6 +58,7 @@ async fn dispatch_aos(cli: &Cli, printer: &Printer) -> i32 {
     }
 
     let result = match &cli.command {
+        #[cfg(target_os = "linux")]
         Commands::Sandbox { args } => {
             return aos_sandbox::cli_app::run_cli_with_options(
                 "aos sandbox",
@@ -65,6 +66,8 @@ async fn dispatch_aos(cli: &Cli, printer: &Printer) -> i32 {
                 aos_sandbox::cli_app::CliRunOptions { json: cli.json },
             );
         }
+        #[cfg(not(target_os = "linux"))]
+        Commands::Sandbox { .. } => Err(anyhow::anyhow!("`aos sandbox` requires Linux")),
         Commands::Terrane { args } => return dispatch_terrane(cli, args),
         Commands::Maintain(args) => return dispatch_maintain(cli, args, printer).await,
         Commands::Completions { shell, command } => {

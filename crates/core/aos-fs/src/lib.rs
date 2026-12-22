@@ -63,3 +63,13 @@ pub use read::{
     OpenRegularOptions, RegularReadOptions, open_regular, open_regular_at, read_regular,
     read_regular_at, read_regular_optional, read_regular_to_string,
 };
+
+/// Converts a POSIX permission mode (`u32`) to the platform's [`rustix::fs::Mode`].
+///
+/// Linux defines `mode_t` as `u32` whereas Darwin defines it as `u16`; masking
+/// to the 12 POSIX permission/special bits (`0o7777`) keeps conversion lossless
+/// on both platforms.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn mode_from_u32(mode: u32) -> rustix::fs::Mode {
+    rustix::fs::Mode::from_raw_mode((mode & 0o7777) as rustix::fs::RawMode)
+}

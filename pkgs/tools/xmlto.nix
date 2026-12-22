@@ -1,6 +1,7 @@
 ##! DocBook transformation frontend and conditional XML filter.
 {
   lib,
+  stdenv,
   mkAutotoolsPackage,
   fetchurl,
   buildPackages,
@@ -18,8 +19,56 @@
   zip,
 }: let
   version = "0.0.29";
+  # xmlto requires GNU-compatible getopt (--longoptions), which macOS BSD
+  # getopt lacks. Build only the portable getopt binary from util-linux on
+  # Darwin so Darwin closures do not pull Linux-only system libraries.
+  darwinGetopt = mkAutotoolsPackage {
+    pname = "util-linux-getopt";
+    version = "2.42.3";
+    src = fetchurl {
+      urls = [
+        "https://cdn.kernel.org/pub/linux/utils/util-linux/v2.42/util-linux-2.42.3.tar.xz"
+      ];
+      hash = "sha256-Zqx8DnJSeOsrA54xBPLJERk0HZQbQbrHooXGlflAvVc=";
+    };
+    configureFlags = [
+      "--disable-all-programs"
+      "--disable-nls"
+      "--disable-bash-completion"
+      "--disable-asciidoc"
+      "--without-python"
+      "--without-tinfo"
+      "--without-ncurses"
+      "--without-ncursesw"
+      "--without-readline"
+      "--without-selinux"
+      "--without-audit"
+      "--without-udev"
+      "--without-systemd"
+      "--without-utempter"
+      "--without-cryptsetup"
+      "--without-econf"
+      "--disable-makeinstall-chown"
+      "--disable-makeinstall-setuid"
+    ];
+    buildTargets = ["getopt"];
+    installPhase = ''
+      mkdir -p "$out/bin" "$out/share/licenses/util-linux-getopt"
+      install -m755 getopt "$out/bin/getopt"
+      cp COPYING "$out/share/licenses/util-linux-getopt/"
+    '';
+    meta = {
+      description = "Enhanced getopt utility from util-linux";
+      homepage = "https://www.kernel.org/pub/linux/utils/util-linux/";
+      license = "GPL-2.0-or-later";
+    };
+  };
+  getoptPackage =
+    if stdenv.hostPlatform.isDarwin
+    then darwinGetopt
+    else util-linux;
   catalogs = "${docbook-xml-4-2}/share/xml/docbook/schema/dtd/4.2/catalog.xml ${docbook-xml}/share/xml/docbook/schema/dtd/4.5/catalog.xml ${docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml";
-  runtimeTools = [coreutils findutils grep sed util-linux libxml2 libxslt zip];
+  runtimeTools = [coreutils findutils grep sed getoptPackage libxml2 libxslt zip];
   runtimePath = builtins.concatStringsSep ":" (map (package: "${package}/bin") runtimeTools);
 in
   mkAutotoolsPackage {
@@ -108,7 +157,7 @@ in
       mv "$out/bin/xmlto" "$out/libexec/xmlto"
       sed -i \
         -e 's|${buildPackages.bash}/bin/bash|${bash}/bin/bash|g' \
-        -e 's|${buildPackages.util-linux}/bin/getopt|${util-linux}/bin/getopt|g' \
+        -e 's|${buildPackages.util-linux}/bin/getopt|${getoptPackage}/bin/getopt|g' \
         -e 's|${buildPackages.libxml2}/bin/xmllint|${libxml2}/bin/xmllint|g' \
         -e 's|${buildPackages.libxslt}/bin/xsltproc|${libxslt}/bin/xsltproc|g' \
         "$out/libexec/xmlto"

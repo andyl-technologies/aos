@@ -13,6 +13,7 @@ typedef int32_t hv_return_t;
 #define HV_ERROR ((hv_return_t)0xfae94001u)
 #define HV_BUSY ((hv_return_t)0xfae94002u)
 #define HV_BAD_ARGUMENT ((hv_return_t)0xfae94003u)
+#define HV_ILLEGAL_GUEST_STATE ((hv_return_t)0xfae94004u)
 #define HV_NO_RESOURCES ((hv_return_t)0xfae94005u)
 #define HV_NO_DEVICE ((hv_return_t)0xfae94006u)
 #define HV_DENIED ((hv_return_t)0xfae94007u)
@@ -236,9 +237,37 @@ enum {
   HV_SYS_REG_CSSELR_EL1 = 0xd000,
   HV_SYS_REG_TPIDR_EL0 = 0xde82,
   HV_SYS_REG_TPIDRRO_EL0 = 0xde83,
+  HV_SYS_REG_CNTP_TVAL_EL0 = 0xdf10,
+  HV_SYS_REG_CNTP_CTL_EL0 = 0xdf11,
+  HV_SYS_REG_CNTP_CVAL_EL0 = 0xdf12,
   HV_SYS_REG_CNTV_CTL_EL0 = 0xdf19,
   HV_SYS_REG_CNTV_CVAL_EL0 = 0xdf1a,
+  HV_SYS_REG_VPIDR_EL2 = 0xe000,
+  HV_SYS_REG_VMPIDR_EL2 = 0xe005,
+  HV_SYS_REG_SCTLR_EL2 = 0xe080,
+  HV_SYS_REG_HCR_EL2 = 0xe088,
+  HV_SYS_REG_MDCR_EL2 = 0xe089,
+  HV_SYS_REG_CPTR_EL2 = 0xe08a,
+  HV_SYS_REG_TTBR0_EL2 = 0xe100,
+  HV_SYS_REG_TTBR1_EL2 = 0xe101,
+  HV_SYS_REG_TCR_EL2 = 0xe102,
+  HV_SYS_REG_VTTBR_EL2 = 0xe108,
+  HV_SYS_REG_VTCR_EL2 = 0xe10a,
+  HV_SYS_REG_SPSR_EL2 = 0xe200,
+  HV_SYS_REG_ELR_EL2 = 0xe201,
   HV_SYS_REG_SP_EL1 = 0xe208,
+  HV_SYS_REG_ESR_EL2 = 0xe290,
+  HV_SYS_REG_FAR_EL2 = 0xe300,
+  HV_SYS_REG_HPFAR_EL2 = 0xe304,
+  HV_SYS_REG_MAIR_EL2 = 0xe510,
+  HV_SYS_REG_VBAR_EL2 = 0xe600,
+  HV_SYS_REG_TPIDR_EL2 = 0xe682,
+  HV_SYS_REG_CNTVOFF_EL2 = 0xe703,
+  HV_SYS_REG_CNTHCTL_EL2 = 0xe708,
+  HV_SYS_REG_CNTHP_TVAL_EL2 = 0xe710,
+  HV_SYS_REG_CNTHP_CTL_EL2 = 0xe711,
+  HV_SYS_REG_CNTHP_CVAL_EL2 = 0xe712,
+  HV_SYS_REG_SP_EL2 = 0xf208,
 };
 
 typedef uint32_t hv_interrupt_type_t;
@@ -264,6 +293,8 @@ hv_vm_config_t hv_vm_config_create(void);
 hv_return_t hv_vm_config_get_default_ipa_size(uint32_t *ipa_bit_length);
 hv_return_t hv_vm_config_get_max_ipa_size(uint32_t *ipa_bit_length);
 hv_return_t hv_vm_config_set_ipa_size(hv_vm_config_t config, uint32_t ipa_bit_length);
+hv_return_t hv_vm_config_get_el2_supported(bool *el2_supported);
+hv_return_t hv_vm_config_set_el2_enabled(hv_vm_config_t config, bool el2_enabled);
 hv_return_t hv_vm_create(hv_vm_config_t config);
 hv_return_t hv_vm_destroy(void);
 hv_return_t hv_vm_map(void *address, hv_ipa_t ipa, size_t size, hv_memory_flags_t flags);
@@ -285,8 +316,85 @@ hv_return_t hv_vcpu_set_trap_debug_exceptions(hv_vcpu_t vcpu, bool enabled);
 hv_return_t hv_vcpu_set_trap_debug_reg_accesses(hv_vcpu_t vcpu, bool enabled);
 hv_return_t hv_vcpu_run(hv_vcpu_t vcpu);
 hv_return_t hv_vcpus_exit(hv_vcpu_t *vcpus, uint32_t count);
+hv_return_t hv_vcpu_get_exec_time(hv_vcpu_t vcpu, uint64_t *time);
 hv_return_t hv_vcpu_set_vtimer_mask(hv_vcpu_t vcpu, bool masked);
 hv_return_t hv_vcpu_set_vtimer_offset(hv_vcpu_t vcpu, uint64_t offset);
+
+typedef struct hv_gic_config_s *hv_gic_config_t;
+typedef struct hv_gic_state_s *hv_gic_state_t;
+
+enum {
+  HV_GIC_INT_MAINTENANCE = 25,
+};
+
+typedef uint32_t hv_gic_distributor_reg_t;
+enum {
+  HV_GIC_DISTRIBUTOR_REG_GICD_CTLR = 0x0000,
+  HV_GIC_DISTRIBUTOR_REG_GICD_TYPER = 0x0004,
+  HV_GIC_DISTRIBUTOR_REG_GICD_IGROUPR0 = 0x0080,
+  HV_GIC_DISTRIBUTOR_REG_GICD_ISENABLER0 = 0x0100,
+  HV_GIC_DISTRIBUTOR_REG_GICD_ICENABLER0 = 0x0180,
+  HV_GIC_DISTRIBUTOR_REG_GICD_ISPENDR0 = 0x0200,
+  HV_GIC_DISTRIBUTOR_REG_GICD_ICPENDR0 = 0x0280,
+  HV_GIC_DISTRIBUTOR_REG_GICD_ISACTIVER0 = 0x0300,
+  HV_GIC_DISTRIBUTOR_REG_GICD_ICACTIVER0 = 0x0380,
+  HV_GIC_DISTRIBUTOR_REG_GICD_IPRIORITYR0 = 0x0400,
+  HV_GIC_DISTRIBUTOR_REG_GICD_ICFGR0 = 0x0c00,
+  HV_GIC_DISTRIBUTOR_REG_GICD_IROUTER32 = 0x6100,
+};
+
+typedef uint32_t hv_gic_redistributor_reg_t;
+enum {
+  HV_GIC_REDISTRIBUTOR_REG_GICR_IGROUPR0 = 0x10080,
+  HV_GIC_REDISTRIBUTOR_REG_GICR_ISENABLER0 = 0x10100,
+  HV_GIC_REDISTRIBUTOR_REG_GICR_ICENABLER0 = 0x10180,
+  HV_GIC_REDISTRIBUTOR_REG_GICR_ISPENDR0 = 0x10200,
+  HV_GIC_REDISTRIBUTOR_REG_GICR_ICPENDR0 = 0x10280,
+  HV_GIC_REDISTRIBUTOR_REG_GICR_ISACTIVER0 = 0x10300,
+  HV_GIC_REDISTRIBUTOR_REG_GICR_ICACTIVER0 = 0x10380,
+  HV_GIC_REDISTRIBUTOR_REG_GICR_IPRIORITYR0 = 0x10400,
+  HV_GIC_REDISTRIBUTOR_REG_GICR_ICFGR1 = 0x10c04,
+};
+
+typedef uint16_t hv_gic_icc_reg_t;
+enum {
+  HV_GIC_ICC_REG_PMR_EL1 = 0xc230,
+  HV_GIC_ICC_REG_BPR0_EL1 = 0xc643,
+  HV_GIC_ICC_REG_AP0R0_EL1 = 0xc644,
+  HV_GIC_ICC_REG_AP1R0_EL1 = 0xc648,
+  HV_GIC_ICC_REG_BPR1_EL1 = 0xc663,
+  HV_GIC_ICC_REG_CTLR_EL1 = 0xc664,
+  HV_GIC_ICC_REG_SRE_EL1 = 0xc665,
+  HV_GIC_ICC_REG_IGRPEN0_EL1 = 0xc666,
+  HV_GIC_ICC_REG_IGRPEN1_EL1 = 0xc667,
+};
+
+typedef uint16_t hv_gic_ich_reg_t;
+enum {
+  HV_GIC_ICH_REG_AP0R0_EL2 = 0xe640,
+  HV_GIC_ICH_REG_AP1R0_EL2 = 0xe648,
+  HV_GIC_ICH_REG_HCR_EL2 = 0xe658,
+  HV_GIC_ICH_REG_VMCR_EL2 = 0xe65f,
+  HV_GIC_ICH_REG_LR0_EL2 = 0xe660,
+};
+
+hv_gic_config_t hv_gic_config_create(void);
+hv_return_t hv_gic_config_set_distributor_base(hv_gic_config_t config, hv_ipa_t distributor_base_address);
+hv_return_t hv_gic_config_set_redistributor_base(hv_gic_config_t config, hv_ipa_t redistributor_base_address);
+hv_return_t hv_gic_create(hv_gic_config_t gic_config);
+hv_return_t hv_gic_set_spi(uint32_t intid, bool level);
+hv_return_t hv_gic_get_distributor_reg(hv_gic_distributor_reg_t reg, uint64_t *value);
+hv_return_t hv_gic_set_distributor_reg(hv_gic_distributor_reg_t reg, uint64_t value);
+hv_return_t hv_gic_get_redistributor_reg(hv_vcpu_t vcpu, hv_gic_redistributor_reg_t reg, uint64_t *value);
+hv_return_t hv_gic_set_redistributor_reg(hv_vcpu_t vcpu, hv_gic_redistributor_reg_t reg, uint64_t value);
+hv_return_t hv_gic_get_icc_reg(hv_vcpu_t vcpu, hv_gic_icc_reg_t reg, uint64_t *value);
+hv_return_t hv_gic_set_icc_reg(hv_vcpu_t vcpu, hv_gic_icc_reg_t reg, uint64_t value);
+hv_return_t hv_gic_get_ich_reg(hv_vcpu_t vcpu, hv_gic_ich_reg_t reg, uint64_t *value);
+hv_return_t hv_gic_set_ich_reg(hv_vcpu_t vcpu, hv_gic_ich_reg_t reg, uint64_t value);
+hv_gic_state_t hv_gic_state_create(void);
+hv_return_t hv_gic_state_get_size(hv_gic_state_t state, size_t *gic_state_size);
+hv_return_t hv_gic_state_get_data(hv_gic_state_t state, void *gic_state_data);
+hv_return_t hv_gic_set_state(const void *gic_state_data, size_t gic_state_size);
 
 #else
 #include <Hypervisor/hv.h>

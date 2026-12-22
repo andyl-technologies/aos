@@ -45,13 +45,13 @@ Defined in [`qualification/modules/profiles.nix`](../../qualification/modules/pr
 | Profile | Requirements | Claims | Change scoped | Soak | Reviews | Complete matrix | Tx review | Fitness (max age) | Rings (partitions @ observe) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `build` | `build-integrity` | none | no | none | 0 | no | no | none | 256 @ 0 |
-| `smoke` | `build-integrity`, `staging-delivery`, `package-function`, 5 native ability reqs | functional (A2) | yes | none | 0 | no | no | none | 256 @ 0 |
+| `smoke` | `build-integrity`, `staging-delivery`, `package-function`, 4 native ability reqs | functional (A2) | yes | none | 0 | no | no | none | 256 @ 0 |
 | `functional` | `smoke` + `rollout-health` | functional (A2) | no | none | 1 | no | yes | `storage-restore` 14d, `alert-delivery` 14d, `authority-recovery` 90d, `hub-restore` 90d | 256 @ 0 |
 | `soak` | `functional` + `rollout-observation` | qualified (A2 + A3) | no | 7 days | 1 | yes | yes | `functional` + `key-rotation` 90d | 4@24h, 32@24h, 128@48h, 256@0 |
 
 - **Native ability requirements:** `ability-native-activation`,
   `ability-native-kubernetes`, `ability-native-recovery`,
-  `ability-crucible-baseline`, `ability-native-adapter-matrix`.
+  `ability-native-adapter-matrix`.
 - **Floors (Nix + Rust):** every profile requires `build-integrity`; `qualified`
   requires `rollout-observation` and soak `>= 1` day; rings strictly increase to
   256; candidate/stable with claims require `>= 1` `release-evidence` reviewer.

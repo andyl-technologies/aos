@@ -13,8 +13,6 @@ use rustix::fs::{
 };
 use rustix::process::{Gid, Uid};
 
-use crate::platform;
-
 use super::{
     AtomicWriteOptions, Durability, FsError, OverwritePolicy, io_err, read_sync::sync_parent,
 };
@@ -288,7 +286,7 @@ pub(super) fn apply_ownership_and_mode(
         .map_err(|error| io_err("setting temporary file ownership", error))?;
     }
 
-    fchmod(file, platform::mode(options.mode))
+    fchmod(file, crate::mode_from_u32(options.mode))
         .map_err(|error| io_err("setting temporary file permissions", error))
 }
 
@@ -330,7 +328,7 @@ pub(super) fn create_unique_temp(
             dir,
             &candidate,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            platform::mode(0o600),
+            Mode::from_raw_mode(0o600),
         ) {
             Ok(fd) => return Ok((candidate, File::from(fd))),
             Err(rustix::io::Errno::EXIST) => continue,

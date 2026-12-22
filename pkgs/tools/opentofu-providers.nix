@@ -34,6 +34,10 @@ in
 
     passthru = {
       inherit providers mkProvider mkMirror;
+      evidenceSources = [
+        ./opentofu-providers.nix
+        ./_opentofu/providers.nix
+      ];
     };
 
     smokeTest = lib.qualification.singleCommandProbe {

@@ -15,7 +15,6 @@ use std::path::Path;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, openat, statat};
 
 use crate::atomic::{FsError, io_err, read_bounded};
-use crate::platform;
 use crate::private::verify_private_regular_metadata;
 
 /// Options controlling how [`open_regular`] and [`open_regular_at`] open and
@@ -285,13 +284,15 @@ pub fn read_regular_at(
             path: name.to_string_lossy().into_owned(),
         })?;
 
+        #[allow(clippy::cast_sign_loss)]
+        let current_dev = current.st_dev as u64;
         let unchanged = bytes.len() as u64 == before.len()
             && before.len() == after.len()
             && before.dev() == after.dev()
             && before.ino() == after.ino()
             && before.mtime() == after.mtime()
             && before.mtime_nsec() == after.mtime_nsec()
-            && before.dev() == platform::device(&current)
+            && before.dev() == current_dev
             && before.ino() == current.st_ino;
         if !unchanged {
             return Err(FsError::ChangedDuringRead {
@@ -351,8 +352,6 @@ mod tests {
 
     use super::*;
 
-    // rustix offers no `mknodat` on macOS, so the FIFO cannot be created there.
-    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn read_regular_rejects_fifo_without_blocking() {
         let dir = TempDir::new().unwrap();

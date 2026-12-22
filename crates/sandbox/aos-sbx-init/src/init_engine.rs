@@ -474,7 +474,7 @@ fn run_agent_loop(listen_fd: RawFd, jobs_dir: &Path) -> io::Result<()> {
 
         // 5. Enforce 5-second SIGKILL deadline for disconnected attached commands
         //    and per-command execution timeouts (SIGTERM -> 5s -> SIGKILL, exit 124).
-        // Guest PID 1 uses monotonic host clock for deadlines (not Crucible state).
+        // Guest PID 1 uses monotonic host clock for deadlines.
         #[allow(clippy::disallowed_methods)]
         let now = Instant::now();
         for proc_info in state.attached.values_mut() {

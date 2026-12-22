@@ -11,7 +11,6 @@ use std::path::Path;
 use rustix::fs::{CWD, FileType, Mode, OFlags, fchmod, fstat, openat, readlinkat};
 
 use crate::atomic::{Durability, FsError, io_err};
-use crate::platform;
 
 use super::{SymlinkPolicy, file_type_label, open_dir_nofollow, sorted_dir_entries};
 
@@ -294,7 +293,7 @@ fn copy_dir_fd(
                             FileModePolicy::Preserve => {
                                 fs::set_permissions(
                                     &child_dst,
-                                    fs::Permissions::from_mode(platform::permission_bits(&stat)),
+                                    fs::Permissions::from_mode(u32::from(stat.st_mode) & 0o7777),
                                 )
                                 .map_err(|source| FsError::Io {
                                     operation: "preserving subdirectory permissions",
@@ -320,7 +319,7 @@ fn copy_dir_fd(
                     FileType::RegularFile => {
                         copy_single_file(
                             child_fd,
-                            platform::permission_bits(&stat),
+                            u32::from(stat.st_mode) & 0o7777,
                             &child_dst,
                             options,
                             stats,
@@ -424,11 +423,11 @@ fn copy_single_file(
 
     match options.file_mode {
         FileModePolicy::Preserve => {
-            fchmod(&output, platform::mode(src_mode))
+            fchmod(&output, crate::mode_from_u32(src_mode))
                 .map_err(|error| io_err("preserving copied file permissions", error))?;
         }
         FileModePolicy::Fixed(mode) => {
-            fchmod(&output, platform::mode(mode))
+            fchmod(&output, crate::mode_from_u32(mode))
                 .map_err(|error| io_err("setting copied file permissions", error))?;
         }
         FileModePolicy::Default => {}

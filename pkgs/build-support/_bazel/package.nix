@@ -2,6 +2,7 @@
 {
   pkgs,
   lib,
+  aosWorkspaceVendor,
   addBuilderOverrides,
   defaultWorkspaceSources,
   aosBazelWorkspace,
@@ -12,6 +13,8 @@
   mkAosBazelWorkspace,
   mkAosBazelBuild,
 }: let
+  inherit (import ../_builders/_common.nix {inherit lib;}) appendEvidenceSources;
+
   mkAosBazelPackage = args @ {
     pname,
     version,
@@ -161,6 +164,39 @@
           --output "$out"
       '')
       installSpecs;
+
+    # Bazel-built packages compile from the immutable workspace source tree and
+    # the workspace's vendored Cargo dependencies rather than a per-package src.
+    # Retain both in the release source-evidence contract alongside any
+    # caller-supplied sources.
+    resolvedWorkspace =
+      if resolvedBuild != null && resolvedBuild ? passthru && resolvedBuild.passthru ? bazelSelection
+      then resolvedBuild.passthru.bazelSelection.workspace
+      else null;
+    workspaceRepos =
+      if resolvedWorkspace != null
+      then resolvedWorkspace.repositories or {}
+      else {};
+    defaultCargoEvidence =
+      if workspaceRepos ? aos_crates && workspaceRepos.aos_crates ? passthru && workspaceRepos.aos_crates.passthru ? evidenceSources
+      then workspaceRepos.aos_crates.passthru.evidenceSources
+      else [
+        (
+          if pkgs.stdenv.isCross
+          then pkgs.buildPackages.aosWorkspaceVendor
+          else aosWorkspaceVendor
+        )
+      ];
+    bazelEvidenceSources =
+      lib.optional (src != null) src
+      ++ lib.optionals (resolvedBuild != null) (
+        [resolvedBuild.src]
+        ++ (
+          if passthru ? cargoDeps && passthru.cargoDeps != aosWorkspaceVendor
+          then [passthru.cargoDeps]
+          else defaultCargoEvidence
+        )
+      );
   in
     addBuilderOverrides mkAosBazelPackage args (
       pkgs.mkDerivation ({
@@ -177,7 +213,9 @@
               else []
             )
             ++ [pkgs.gcc-libs];
-          passthru = passthru // lib.optionalAttrs (resolvedBuild != null) {bazelBuild = resolvedBuild;};
+          passthru =
+            appendEvidenceSources passthru bazelEvidenceSources
+            // lib.optionalAttrs (resolvedBuild != null) {bazelBuild = resolvedBuild;};
           phases = [
             {
               name = "install";

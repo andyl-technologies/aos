@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, fchmod, mkdirat, openat, unlinkat};
 
 use crate::atomic::{Durability, FsError, io_err, publish_dir_noreplace_at};
-use crate::platform;
 
 use super::sorted_dir_entries;
 use super::sync::{SyncTreeOptions, sync_dir_fd};
@@ -164,7 +163,7 @@ fn write_nested_staged_file(
     let mut current: Option<OwnedFd> = None;
     for segment in parent_segments {
         let parent_ref: &OwnedFd = current.as_ref().unwrap_or(root_fd);
-        match mkdirat(parent_ref, *segment, platform::mode(dir_mode)) {
+        match mkdirat(parent_ref, *segment, crate::mode_from_u32(dir_mode)) {
             Ok(()) | Err(rustix::io::Errno::EXIST) => {}
             Err(error) => return Err(io_err("creating staged subdirectory", error)),
         }
@@ -175,7 +174,7 @@ fn write_nested_staged_file(
             Mode::empty(),
         )
         .map_err(|error| io_err("opening staged subdirectory", error))?;
-        fchmod(&next, platform::mode(dir_mode))
+        fchmod(&next, crate::mode_from_u32(dir_mode))
             .map_err(|error| io_err("setting staged subdirectory permissions", error))?;
         current = Some(next);
     }
@@ -185,11 +184,11 @@ fn write_nested_staged_file(
         leaf_dir,
         *file_name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        platform::mode(file_mode),
+        crate::mode_from_u32(file_mode),
     )
     .map_err(|error| io_err("creating staged file in tree", error))?;
     let mut file = File::from(fd);
-    fchmod(&file, platform::mode(file_mode))
+    fchmod(&file, crate::mode_from_u32(file_mode))
         .map_err(|error| io_err("setting staged file permissions", error))?;
     file.write_all(bytes).map_err(|source| FsError::Io {
         operation: "writing staged file in tree",
@@ -218,7 +217,7 @@ fn create_unique_temp_dir(
     for _ in 0..MAX_TEMP_ATTEMPTS {
         let seq = TREE_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let candidate = OsString::from(format!(".{hint}.{pid}.{seq}.tmp"));
-        match mkdirat(parent, &candidate, platform::mode(dir_mode)) {
+        match mkdirat(parent, &candidate, crate::mode_from_u32(dir_mode)) {
             Ok(()) => {
                 let fd = openat(
                     parent,
@@ -227,7 +226,7 @@ fn create_unique_temp_dir(
                     Mode::empty(),
                 )
                 .map_err(|error| io_err("opening staged directory", error))?;
-                fchmod(&fd, platform::mode(dir_mode))
+                fchmod(&fd, crate::mode_from_u32(dir_mode))
                     .map_err(|error| io_err("setting staged directory permissions", error))?;
                 return Ok((candidate, fd));
             }

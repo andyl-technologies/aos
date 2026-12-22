@@ -154,6 +154,7 @@ in
         dontStrip = true;
         dontPatchELF = true;
         dontNukeRefs = true;
+        passthru.evidenceSources = [cargoVendor];
         phases = [
           {
             name = "install";

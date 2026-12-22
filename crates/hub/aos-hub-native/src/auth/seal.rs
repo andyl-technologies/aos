@@ -454,8 +454,8 @@ fn read_secret_file_unix(
         if strict_archive {
             metadata.st_mode & 0o077 == 0
         } else {
-            secret_file_mode_is_secure(path, mode_bits(&metadata))
-                || secret_file_acl_is_secure(&fd, mode_bits(&metadata))
+            let mode = u32::from(metadata.st_mode);
+            secret_file_mode_is_secure(path, mode) || secret_file_acl_is_secure(&fd, mode)
         },
         "secret file {} grants group/other permissions",
         path.display()
@@ -574,7 +574,7 @@ fn open_secure_secret_parent_with_policy(
     anyhow::ensure!(
         rustix::fs::FileType::from_raw_mode(metadata.st_mode) == rustix::fs::FileType::Directory
             && trusted_secret_owner(metadata.st_uid)
-            && secret_parent_mode_is_secure(mode_bits(&metadata)),
+            && secret_parent_mode_is_secure(u32::from(metadata.st_mode)),
         "secret parent {} must be a non-writable directory owned by root or the effective user",
         parent.display()
     );
@@ -589,12 +589,6 @@ fn trusted_secret_owner(owner: u32) -> bool {
 #[cfg(unix)]
 fn trusted_secret_owner_for(owner: u32, effective_user: u32) -> bool {
     owner == 0 || owner == effective_user
-}
-
-/// Returns the raw file mode at the width Linux uses; macOS stores 16 bits.
-#[allow(clippy::unnecessary_cast)]
-fn mode_bits(metadata: &rustix::fs::Stat) -> u32 {
-    metadata.st_mode as u32
 }
 
 #[cfg(unix)]

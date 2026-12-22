@@ -442,8 +442,10 @@ in
               patchelf --set-rpath "${glibc}/lib:$out/lib" "$out/lib/$library"
             done
             mkdir -p "$out/share/licenses/workerd/gcc-runtime"
-            cp ${targetGcc.src}/COPYING3 ${targetGcc.src}/COPYING.RUNTIME \
-              "$out/share/licenses/workerd/gcc-runtime/"
+            tar -xOf "${targetGcc.src}" "gcc-${targetGcc.version}/COPYING3" \
+              > "$out/share/licenses/workerd/gcc-runtime/COPYING3"
+            tar -xOf "${targetGcc.src}" "gcc-${targetGcc.version}/COPYING.RUNTIME" \
+              > "$out/share/licenses/workerd/gcc-runtime/COPYING.RUNTIME"
             patchelf --set-rpath "${glibc}/lib:$out/lib" "$out/bin/workerd"
           ''
           else ''

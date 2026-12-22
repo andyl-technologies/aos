@@ -40,6 +40,18 @@ in
     runtimeDeps = [libdrm libepoxy libglvnd libva libx11 mesa vulkan-loader];
     PYTHONPATH = "${buildPackages.meson}/lib/python3/site-packages:${buildPackages.python3-pyyaml}/lib/python3.14/site-packages";
 
+    preConfigure = ''
+      # The packaged `meson` wrapper overwrites PYTHONPATH with only meson's
+      # own site-packages, hiding PyYAML during `meson setup`.
+      mkdir -p .aos-build-tools
+      cat > .aos-build-tools/meson <<MESON_SHIM
+      #!$CONFIG_SHELL
+      exec ${buildPackages.python3}/bin/python3 -m mesonbuild.mesonmain "\$@"
+      MESON_SHIM
+      chmod 0755 .aos-build-tools/meson
+      export PATH="$PWD/.aos-build-tools:$PATH"
+    '';
+
     mesonFlags = [
       "--wrap-mode=nodownload"
       "-Dplatforms=egl,glx"

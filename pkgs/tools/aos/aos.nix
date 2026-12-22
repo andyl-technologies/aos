@@ -455,64 +455,60 @@
           1 \
           .aos-package-runtime-unwrapped
 
-        ${lib.optionalString (!isDarwinCross) ''
-      # Native dispatch clears its environment. Pin the evaluator's store
-      # and pure-evaluation tools in its own retained executable wrapper.
-      # The boot entry keeps its own argv[0] and retained tool wrapper,
-      # while sharing the package executable already required by this output.
-      rm "$out/bin/aos-boot-configuration"
-      ln -s \
-        "$apm/bin/.aos-package-runtime-unwrapped" \
-        "$packageRuntime/bin/.aos-boot-configuration-unwrapped"
-      write_cli_wrapper \
-        aos-boot-configuration \
-        "$packageRuntime" \
-        ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
-        0 \
-        .aos-boot-configuration-unwrapped
-      install_cli aos-provisioning-configuration-evaluator "$packageRuntime" \
-        ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} 0
+        # Native dispatch clears its environment. Pin the evaluator's store
+        # and pure-evaluation tools in its own retained executable wrapper.
+        # The boot entry keeps its own argv[0] and retained tool wrapper,
+        # while sharing the package executable already required by this output.
+        rm "$out/bin/aos-boot-configuration"
+        ln -s \
+          "$apm/bin/.aos-package-runtime-unwrapped" \
+          "$packageRuntime/bin/.aos-boot-configuration-unwrapped"
+        write_cli_wrapper \
+          aos-boot-configuration \
+          "$packageRuntime" \
+          ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
+          0 \
+          .aos-boot-configuration-unwrapped
+        install_cli aos-provisioning-configuration-evaluator "$packageRuntime" \
+          ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} 0
 
-      # Boot commit and quoting use the same admitted-store and TPM tools
-      # as the package runtime, including when the manager clears its environment.
-      install_cli \
-        aos-image-rollout-boot \
-        "$packageRuntime" \
-        ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
-        1 \
-        libexec
-      install_cli \
-        aos-package-attestation-provider \
-        "$packageRuntime" \
-        ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
-        1 \
-        libexec
-      mv "$out/bin/aos-image-rollout-observer" "$packageRuntime/libexec/"
-      mv "$out/bin/aos-image-rollout-provider" "$packageRuntime/bin/"
-    ''}
+        # Boot commit and quoting use the same admitted-store and TPM tools
+        # as the package runtime, including when the manager clears its environment.
+        install_cli \
+          aos-image-rollout-boot \
+          "$packageRuntime" \
+          ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
+          1 \
+          libexec
+        install_cli \
+          aos-package-attestation-provider \
+          "$packageRuntime" \
+          ${lib.escapeShellArg (runtimeBinPath apmRuntimeTools)} \
+          1 \
+          libexec
+        mv "$out/bin/aos-image-rollout-observer" "$packageRuntime/libexec/"
+        mv "$out/bin/aos-image-rollout-provider" "$packageRuntime/bin/"
 
         grep -Fqx 'export AOS_NIX_STORE="${nix}/bin/nix-store"' "$packageRuntime/bin/aos-package-runtime"
         grep -Fqx 'export AOS_NIX_INSTANTIATE="${nix}/bin/nix-instantiate"' "$packageRuntime/bin/aos-package-runtime"
         test "$(readlink "$apm/bin/.apm-unwrapped")" = .aos-package-runtime-unwrapped
         test "$(readlink "$packageRuntime/bin/.aos-package-runtime-unwrapped")" = \
           "$apm/bin/.aos-package-runtime-unwrapped"
-        ${lib.optionalString (!isDarwinCross) ''
-      test -x "$packageRuntime/bin/aos-provisioning-configuration-evaluator"
-      test -x "$packageRuntime/bin/aos-boot-configuration"
-      test "$(readlink "$packageRuntime/bin/.aos-boot-configuration-unwrapped")" = \
-        "$apm/bin/.aos-package-runtime-unwrapped"
-      test "$packageRuntime/bin/.aos-boot-configuration-unwrapped" -ef \
-        "$apm/bin/.aos-package-runtime-unwrapped"
-      grep -Fqx 'export AOS_NIX_STORE="${nix}/bin/nix-store"' "$packageRuntime/bin/aos-boot-configuration"
-      grep -Fqx 'export AOS_NIX_INSTANTIATE="${nix}/bin/nix-instantiate"' "$packageRuntime/bin/aos-boot-configuration"
-      test -x "$packageRuntime/libexec/aos-image-rollout-boot"
-      grep -Fqx 'export AOS_NIX_STORE="${nix}/bin/nix-store"' "$packageRuntime/libexec/aos-image-rollout-boot"
-      grep -Fqx 'export AOS_TPM2_CHECKQUOTE="${tpm2-tools}/bin/tpm2_checkquote"' "$packageRuntime/libexec/aos-image-rollout-boot"
-      grep -Fqx 'export AOS_TPM2_PCREXTEND="${tpm2-tools}/bin/tpm2_pcrextend"' "$packageRuntime/libexec/aos-image-rollout-boot"
-      test -x "$packageRuntime/libexec/aos-package-attestation-provider"
-      test -x "$packageRuntime/libexec/aos-image-rollout-observer"
-      test -x "$packageRuntime/bin/aos-image-rollout-provider"
-    ''}
+        test -x "$packageRuntime/bin/aos-provisioning-configuration-evaluator"
+        test -x "$packageRuntime/bin/aos-boot-configuration"
+        test "$(readlink "$packageRuntime/bin/.aos-boot-configuration-unwrapped")" = \
+          "$apm/bin/.aos-package-runtime-unwrapped"
+        test "$packageRuntime/bin/.aos-boot-configuration-unwrapped" -ef \
+          "$apm/bin/.aos-package-runtime-unwrapped"
+        grep -Fqx 'export AOS_NIX_STORE="${nix}/bin/nix-store"' "$packageRuntime/bin/aos-boot-configuration"
+        grep -Fqx 'export AOS_NIX_INSTANTIATE="${nix}/bin/nix-instantiate"' "$packageRuntime/bin/aos-boot-configuration"
+        test -x "$packageRuntime/libexec/aos-image-rollout-boot"
+        grep -Fqx 'export AOS_NIX_STORE="${nix}/bin/nix-store"' "$packageRuntime/libexec/aos-image-rollout-boot"
+        grep -Fqx 'export AOS_TPM2_CHECKQUOTE="${tpm2-tools}/bin/tpm2_checkquote"' "$packageRuntime/libexec/aos-image-rollout-boot"
+        grep -Fqx 'export AOS_TPM2_PCREXTEND="${tpm2-tools}/bin/tpm2_pcrextend"' "$packageRuntime/libexec/aos-image-rollout-boot"
+        test -x "$packageRuntime/libexec/aos-package-attestation-provider"
+        test -x "$packageRuntime/libexec/aos-image-rollout-observer"
+        test -x "$packageRuntime/bin/aos-image-rollout-provider"
         ${lib.optionalString (!isDarwinCross) ''
       grep -Fqx 'export AOS_PRLIMIT="${util-linux}/bin/prlimit"' "$packageRuntime/bin/aos-package-runtime"
     ''}

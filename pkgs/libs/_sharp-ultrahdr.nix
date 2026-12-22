@@ -2,6 +2,7 @@
 {
   mkCmakePackage,
   fetchurl,
+  stdenv,
   buildPackages,
   mozjpeg,
 }: let
@@ -43,7 +44,7 @@ in
     '';
     cmakeFlags = [
       "-DBUILD_SHARED_LIBS=ON"
-      "-DJPEG_LIBRARY=${mozjpeg}/lib/libjpeg.so"
+      "-DJPEG_LIBRARY=${mozjpeg}/lib/libjpeg.${stdenv.hostPlatform.sharedLibraryExtension}"
       "-DJPEG_INCLUDE_DIR=${mozjpeg}/include"
       "-DUHDR_BUILD_TESTS=ON"
       "-DUHDR_BUILD_DEPS=OFF"

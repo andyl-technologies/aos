@@ -86,7 +86,7 @@ impl FileLock {
     /// deadline expires while another holder retains the lock, or
     /// [`io::ErrorKind::InvalidInput`] if `timeout` overflows the monotonic
     /// clock).
-    #[allow(clippy::disallowed_methods)] // Host-side filesystem lock timeout, never enters Crucible state.
+    #[allow(clippy::disallowed_methods)] // Host-side filesystem lock timeout, outside deterministic state paths.
     pub fn lock_exclusive_timeout(file: File, timeout: Duration) -> Result<Self, FsError> {
         let deadline = Instant::now().checked_add(timeout).ok_or_else(|| FsError::Io {
             operation: "computing exclusive file lock deadline",

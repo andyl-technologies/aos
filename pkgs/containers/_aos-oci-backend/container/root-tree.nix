@@ -35,6 +35,7 @@ in
     extraSymlinks ? [],
     extraRoots ? [],
     extraInstallScript ? "",
+    evidenceSources ? [],
     description ? "Plain merged-usr AOS container rootfs directory",
   }: let
     buildPackages = pkgs.buildPackages;
@@ -282,6 +283,14 @@ in
         inherit deploymentBundle;
         evaluatedDeployment = deploymentEval.evaluatedDeployment;
         inherit baseRoots;
+        evidenceSources =
+          [
+            ./root-tree.nix
+            ./facade-common.nix
+            ./init-script.nix
+            ../eval-deployment.nix
+          ]
+          ++ evidenceSources;
       };
 
       meta = {

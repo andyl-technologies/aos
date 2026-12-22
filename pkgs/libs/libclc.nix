@@ -7,6 +7,22 @@
 }: let
   llvm = buildPackages.llvm;
   translator = buildPackages.spirv-llvm-translator;
+  isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
+  libclcCmakeFlags = [
+    "-DCMAKE_C_COMPILER=${buildPackages.cc}/bin/cc"
+    "-DCMAKE_CXX_COMPILER=${buildPackages.cc}/bin/c++"
+    "-DLLVM_DIR=${llvm}/lib/cmake/llvm"
+    "-DLLVM_SPIRV=${translator}/bin/llvm-spirv"
+  ];
+  darwinBuildPlatformCmakeFlags =
+    libclcCmakeFlags
+    ++ [
+      "-DCMAKE_AR=${buildPackages.stdenv.binutils}/bin/ar"
+      "-DCMAKE_RANLIB=${buildPackages.stdenv.binutils}/bin/ranlib"
+      "-DCMAKE_LINKER=${buildPackages.stdenv.binutils}/bin/ld"
+      "-DCMAKE_NM=${buildPackages.stdenv.binutils}/bin/nm"
+      "-DCMAKE_STRIP=${buildPackages.stdenv.binutils}/bin/strip"
+    ];
 in
   mkCmakePackage {
     # Device libraries contain IR; their generators execute only on the build platform.
@@ -41,14 +57,20 @@ in
       # platform, so let that wrapper apply its own default policy.
       + lib.optionalString stdenv.isCross ''
         unset AOS_HARDENING_ENABLE AOS_HARDENING_DISABLE
+      ''
+      # Darwin cross stdenv prepends macOS CMake flags (-DCMAKE_SYSTEM_NAME=Darwin,
+      # -DCMAKE_OSX_SYSROOT, -DCMAKE_OSX_ARCHITECTURES) and exports Darwin tool
+      # variables. libclc compiles only its build-platform prepare-builtins tool
+      # before emitting target-independent GPU bitcode, so configure CMake strictly
+      # for the build platform.
+      + lib.optionalString isDarwinCross ''
+        unset SDKROOT MACOSX_DEPLOYMENT_TARGET LD AR RANLIB STRIP NM OBJDUMP
+        export CC="${buildPackages.cc}/bin/cc"
+        export CXX="${buildPackages.cc}/bin/c++"
+        cmakeFlags="${builtins.concatStringsSep " " darwinBuildPlatformCmakeFlags}"
       '';
 
-    cmakeFlags = [
-      "-DCMAKE_C_COMPILER=${buildPackages.cc}/bin/cc"
-      "-DCMAKE_CXX_COMPILER=${buildPackages.cc}/bin/c++"
-      "-DLLVM_DIR=${llvm}/lib/cmake/llvm"
-      "-DLLVM_SPIRV=${translator}/bin/llvm-spirv"
-    ];
+    cmakeFlags = libclcCmakeFlags;
 
     postInstall = ''
       mkdir -p "$out/lib/pkgconfig" "$out/share/licenses/libclc"

@@ -63,6 +63,7 @@ COMMON_DEPS = [
     "hex",
     "hmac",
     "jwt-rustcrypto",
+    "maud",
     "md-5",
     "p256",
     "rand",

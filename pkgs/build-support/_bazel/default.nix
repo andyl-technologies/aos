@@ -173,6 +173,16 @@
           package = targetPkgs.libbpf;
           libraryFile = "lib/libbpf.so";
           pkgConfigFiles = ["lib/pkgconfig/libbpf.pc"];
+          # GNU cross ld does not follow DT_RUNPATH of DT_NEEDED shared
+          # libraries, so expose libbpf's transitive shared dependencies via
+          # rpath-link when cross-linking target binaries.
+          linkopts = lib.optionals targetPkgs.stdenv.isCross [
+            "-Wl,-rpath-link,${targetPkgs.elfutils}/lib"
+            "-Wl,-rpath-link,${targetPkgs.zlib}/lib"
+            "-Wl,-rpath-link,${targetPkgs.zstd}/lib"
+            "-Wl,-rpath-link,${targetPkgs.xz}/lib"
+            "-Wl,-rpath-link,${targetPkgs.bzip2}/lib"
+          ];
         };
         json_c = {
           package = targetPkgs.json-c;
@@ -222,7 +232,6 @@
         AOS_PACKAGE_RUNTIME=/run/aos/aos-package-runtime
       '';
       "configuration_provider.env" = "";
-      "crucible_plugin.env" = "";
       "hub_worker.env" = "";
       "nftables.env" = "";
       "zfs.env" = "";
@@ -387,7 +396,7 @@
   };
   mkAosBazelCheck = arguments: mkAosBazelBuild (arguments // {command = "test";});
   defaultWorkspaceSources = {
-    sourceDirectories = ["api/proto" "crates" "formal/terrane/vectors" "tests/crucible/fixtures" "tools/bazel"];
+    sourceDirectories = ["api/proto" "crates" "formal/terrane/vectors" "tools/bazel"];
     extraFiles = [
       "formal/terrane/BUILD.bazel"
       "pkgs/security/BUILD.bazel"
@@ -417,6 +426,7 @@
     inherit
       pkgs
       lib
+      aosWorkspaceVendor
       addBuilderOverrides
       defaultWorkspaceSources
       aosBazelWorkspace

@@ -5,7 +5,7 @@ with the document that matches your question:
 
 - **May I use or redistribute this code?** Read the
   [repository license map](licensing.md). It identifies the license that
-  applies to each major component and explains the Crucible/QEMU boundary and
+  applies to each major component and explains distribution and
   corresponding-source requirements.
 - **What agreement covers my contribution?** Read
   [`CONTRIBUTING.md`](../../CONTRIBUTING.md). External contributors can review
@@ -22,5 +22,5 @@ with the document that matches your question:
 GitHub identifies a repository license from the root `LICENSE` file. It
 therefore labels AOS as Apache-2.0, which is the default for original AOS code.
 That label cannot describe every component in this multi-license repository.
-The [license map](licensing.md) is authoritative for exceptions, including the
-dual-licensed protocol crates and GPL-licensed QEMU integration.
+The [license map](licensing.md) is authoritative for exceptions and third-party
+components.
