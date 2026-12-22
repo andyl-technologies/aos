@@ -38,9 +38,13 @@ use crate::options::{
 use super::access::{self, SignerNeed};
 use super::capture;
 use super::sign_share;
-use super::surface::TimestampPublication;
+use super::surface::{SurfaceClient, TimestampPublication};
 use super::verify;
+use aos_release_coordinator::readback::{self, ReadBackPolicy, SurfaceObject};
 use aos_release_coordinator::signer::ExternalSigner;
+
+/// Largest TUF metadata file fetched during idempotent live-state checks.
+const MAX_LIVE_TUF_BYTES: usize = 1024 * 1024;
 
 pub(super) async fn run(command: &ReleaseTimestampCommand, printer: &Printer) -> Result<()> {
     match command {
@@ -109,24 +113,63 @@ async fn publish(args: &ReleaseTimestampPublishArgs, printer: &Printer) -> Resul
     )
     .await?;
     client.verify_identity().await?;
-    let published = client
-        .publish_timestamp(
-            &args.registry_surface,
-            &TimestampPublication {
-                plan: &plan,
-                snapshot_bytes: &snapshot_bytes,
-                snapshot_version: snapshot.signed.version,
-                timestamp_bytes: &timestamp_bytes,
-                timestamp_version: timestamp.signed.version,
+    let (operation_id, objects_verified) = if already_served_timestamp(
+        client.as_ref(),
+        &plan.registry,
+        &snapshot_path,
+        &snapshot_bytes,
+        &timestamp_bytes,
+    )
+    .await?
+    {
+        let verified_objects = vec![
+            SurfaceObject {
+                path: snapshot_path.clone(),
+                sha256: Sha256Digest::of_bytes(&snapshot_bytes).hex(),
+                byte_size: u64::try_from(snapshot_bytes.len())?,
+                mutable: false,
+                media_type: "application/json".to_owned(),
             },
-            printer,
+            SurfaceObject {
+                path: "tuf/timestamp.json".to_owned(),
+                sha256: Sha256Digest::of_bytes(&timestamp_bytes).hex(),
+                byte_size: u64::try_from(timestamp_bytes.len())?,
+                mutable: true,
+                media_type: "application/json".to_owned(),
+            },
+        ];
+        client
+            .read_back(&verified_objects, ReadBackPolicy::Exhaustive)
+            .await?;
+        printer.info(&format!(
+            "Timestamp {} is already live on {}; verified read-back without re-uploading",
+            timestamp.signed.version, destination.name
+        ));
+        (
+            format!("idempotent-timestamp-{}", timestamp.signed.version),
+            verified_objects.len(),
         )
-        .await?;
+    } else {
+        let published = client
+            .publish_timestamp(
+                &args.registry_surface,
+                &TimestampPublication {
+                    plan: &plan,
+                    snapshot_bytes: &snapshot_bytes,
+                    snapshot_version: snapshot.signed.version,
+                    timestamp_bytes: &timestamp_bytes,
+                    timestamp_version: timestamp.signed.version,
+                },
+                printer,
+            )
+            .await?;
+        (published.operation_id, published.objects.len())
+    };
     client.verify_identity().await?;
     persist_publication(
         args,
         &timestamp_bytes,
-        &published.operation_id,
+        &operation_id,
         Sha256Digest::of_bytes(&snapshot_bytes),
         snapshot.signed.version,
         timestamp.signed.version,
@@ -138,17 +181,46 @@ async fn publish(args: &ReleaseTimestampPublishArgs, printer: &Printer) -> Resul
         "timestamp_version": timestamp.signed.version,
         "timestamp_digest": Sha256Digest::of_bytes(&timestamp_bytes),
         "snapshot_version": snapshot.signed.version,
-        "operation_id": published.operation_id,
-        "objects_verified": published.objects.len(),
+        "operation_id": operation_id,
+        "objects_verified": objects_verified,
         "output": args.output,
     })) {
         return Ok(());
     }
     printer.success(&format!(
         "Published and publicly verified timestamp {} to {} as {}",
-        timestamp.signed.version, destination.name, published.operation_id
+        timestamp.signed.version, destination.name, operation_id
     ));
     Ok(())
+}
+
+/// Returns true when the live surface already serves the exact verified
+/// timestamp and snapshot bytes, enabling idempotent recovery after a
+/// post-commit transient failure.
+async fn already_served_timestamp(
+    client: &dyn SurfaceClient,
+    registry: &str,
+    snapshot_path: &str,
+    snapshot_bytes: &[u8],
+    timestamp_bytes: &[u8],
+) -> Result<bool> {
+    let planned = client.surface();
+    let origin = match planned.kind {
+        aos_release_format::plan::SurfaceKind::Hub => {
+            format!("{}/{registry}", planned.origin.trim_end_matches('/'))
+        }
+        aos_release_format::plan::SurfaceKind::Static => planned.readback().to_owned(),
+    };
+    let base = readback::base_url(&origin)?;
+    let public = readback::public_client()?;
+    let served_timestamp =
+        readback::fetch_small(&public, &base, "tuf/timestamp.json", MAX_LIVE_TUF_BYTES).await?;
+    if served_timestamp.as_deref() != Some(timestamp_bytes) {
+        return Ok(false);
+    }
+    let served_snapshot =
+        readback::fetch_small(&public, &base, snapshot_path, MAX_LIVE_TUF_BYTES).await?;
+    Ok(served_snapshot.as_deref() == Some(snapshot_bytes))
 }
 
 fn require_surface_bytes(root: &Path, relative: &str, expected: &[u8]) -> Result<()> {
@@ -544,5 +616,37 @@ mod tests {
     #[test]
     fn signing_key_paths_reject_duplicates() {
         assert!(parse_key_paths(&["key-1=/a".to_owned(), "key-1=/b".to_owned()]).is_err());
+    }
+
+    #[tokio::test]
+    async fn live_timestamp_match_requires_exact_timestamp_and_snapshot_bytes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        std::fs::create_dir_all(root.path().join("tuf"))?;
+        let ts_bytes = b"{\"signed\":{\"version\":4}}";
+        let snap_bytes = b"{\"signed\":{\"version\":2}}";
+        let base = readback::base_url(&format!("file://{}", root.path().display()))?;
+        let public = readback::public_client()?;
+
+        assert_eq!(
+            readback::fetch_small(&public, &base, "tuf/timestamp.json", MAX_LIVE_TUF_BYTES).await?,
+            None
+        );
+
+        std::fs::write(root.path().join("tuf/timestamp.json"), ts_bytes)?;
+        std::fs::write(root.path().join("tuf/2.snapshot.json"), snap_bytes)?;
+
+        assert_eq!(
+            readback::fetch_small(&public, &base, "tuf/timestamp.json", MAX_LIVE_TUF_BYTES)
+                .await?
+                .as_deref(),
+            Some(ts_bytes.as_slice())
+        );
+        assert_eq!(
+            readback::fetch_small(&public, &base, "tuf/2.snapshot.json", MAX_LIVE_TUF_BYTES)
+                .await?
+                .as_deref(),
+            Some(snap_bytes.as_slice())
+        );
+        Ok(())
     }
 }
