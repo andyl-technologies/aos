@@ -38,24 +38,31 @@ pub fn registry_home(
     let slug = &registry.slug;
     let display_name = status
         .and_then(|status| status.name.as_deref())
+        .filter(|name| !name.trim().is_empty())
         .unwrap_or(slug);
+    let description = status
+        .and_then(|status| status.description.as_deref())
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
     let readme = status
         .and_then(|status| status.readme.as_deref())
-        .filter(|readme| !readme.trim().is_empty());
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let key_rows = collect_signing_keys(registry, roster);
     let has_keys = !registry.trust_keys.is_empty() || !roster.is_empty();
 
     let body = html! {
         (context.nav(slug, "overview"))
-        header.page-head {
-            div {
-                h1 { (display_name) }
-                @if let Some(description) = status.and_then(|status| status.description.as_deref()) {
-                    p.lede { (description) }
-                }
-                @if let Some(release) = context.selected() {
-                    p.registry-default-release {
-                        "Default release " a href=(release_href(slug, release)) { (release) }
+        header.registry-head {
+            div.registry-title {
+                div.registry-title-line {
+                    h1 { (display_name) }
+                    @if display_name != slug {
+                        code.registry-slug { (slug) }
                     }
+                }
+                @if let Some(description) = description {
+                    p.lede { (description) }
                 }
             }
             @if manage_link {
@@ -83,16 +90,16 @@ pub fn registry_home(
             }))
         }
 
-        (get_started(setup, channels))
-        (rollouts(slug, channels))
-        (signing_keys(registry, roster, has_keys))
+        (package_search(slug, display_name, context))
+        (summary_strip(slug, context, channels, &key_rows, has_keys))
 
         @if let Some(readme) = readme {
-            details.readme {
-                summary { "About" }
-                @for paragraph in readme.split("\n\n") { p { (paragraph) } }
-            }
+            (readme_block(readme))
         }
+
+        (get_started(setup, channels))
+        (rollouts(slug, channels))
+        (signing_keys(&key_rows, has_keys))
     };
 
     document(
@@ -102,6 +109,135 @@ pub fn registry_home(
         &state_line(status, started),
         session,
     )
+}
+
+/// Renders a direct package search form scoped to the registry's default release.
+///
+/// Shares the package browser's `data-filter-widget` and `#filter-meta` island
+/// so field, operator, and connective suggestions work identically without
+/// loading the package catalog on the overview route.
+fn package_search(slug: &str, display_name: &str, context: &ReleaseContext) -> Html {
+    let meta = serde_json::json!({
+        "fields": crate::filter::FIELD_NAMES,
+        "operators": ["==", "!=", "~", ">", "<", ">=", "<="],
+        "connectives": ["and", "or", "not"],
+        "values": {},
+    });
+    let json = meta.to_string().replace('<', "\\u003c");
+    html! {
+        form.pkg-search.registry-search method="get" action=(format!("/{slug}/-/packages")) role="search"
+            aria-label=(format!("Search packages in {display_name}")) {
+            @if let Some(release) = context.selected() {
+                input type="hidden" name="release" value=(release);
+            }
+            span.filter-field data-filter-widget {
+                pre.filter-highlight aria-hidden="true" { code {} }
+                input.filter-box type="text" name="filter" value=""
+                    autocomplete="off" autocapitalize="off" spellcheck="false"
+                    placeholder="Type a package name, or license == MIT and platform ~ linux"
+                    aria-label=(format!("Search packages in {display_name}"));
+                div.filter-suggest hidden {}
+            }
+            button type="submit" { "Search" }
+        }
+        script type="application/json" id="filter-meta" { (Html::from_already_escaped(json)) }
+    }
+}
+
+/// Renders key-value registry status for quick scanning without extra queries.
+fn summary_strip(
+    slug: &str,
+    context: &ReleaseContext,
+    channels: &[ChannelSummary],
+    key_rows: &[SigningKeyRow<'_>],
+    has_keys: bool,
+) -> Html {
+    let total_releases = context.releases().len();
+    let tagged_at = context.release().and_then(|release| release.tagged_at);
+    let key_count = key_rows.len();
+
+    html! {
+        dl.registry-summary {
+            div {
+                dt { "Release" }
+                dd {
+                    @if let Some(release) = context.selected() {
+                        a.mono href=(release_href(slug, release)) { (release) }
+                        @if total_releases > 1 {
+                            " "
+                            a.dim href=(format!("/{slug}/-/releases")) { "(" (total_releases) " total)" }
+                        }
+                    } @else {
+                        span.dim { "None" }
+                    }
+                }
+            }
+            div {
+                dt { "Channels" }
+                dd {
+                    @if channels.is_empty() {
+                        span.dim { "None" }
+                    } @else {
+                        @for (index, channel) in channels.iter().enumerate() {
+                            @if index > 0 { ", " }
+                            a.mono href=(format!("/{slug}/-/channels/{}", urlencode(&channel.name))) { (channel.name) }
+                            @if let Some(frontier) = channel.frontier.as_deref() {
+                                span.dim.mono { " (" (frontier) ")" }
+                            }
+                        }
+                    }
+                }
+            }
+            @if let Some(at) = tagged_at.filter(|at| *at > 0) {
+                div {
+                    dt { "Published" }
+                    dd { (ui::time(at)) }
+                }
+            }
+            div {
+                dt { "Signing" }
+                dd {
+                    @if has_keys {
+                        a href="#signing-keys" {
+                            (key_count) @if key_count == 1 { " key" } @else { " keys" }
+                        }
+                    } @else {
+                        span.warn { "Unsigned" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Renders registry README prose inline, collapsing only long multi-paragraph notes.
+fn readme_block(readme: &str) -> Html {
+    let paragraphs: Vec<&str> = readme
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|paragraph| !paragraph.is_empty())
+        .collect();
+    if paragraphs.is_empty() {
+        return html! {};
+    }
+    let compact = paragraphs.len() <= 2 && readme.len() <= 600;
+    html! {
+        div.registry-readme {
+            @if compact {
+                @for paragraph in &paragraphs {
+                    p { (paragraph) }
+                }
+            } @else {
+                p { (paragraphs[0]) }
+                details.readme-more {
+                    summary { "Read full description" }
+                    @for paragraph in &paragraphs[1..] {
+                        p { (paragraph) }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Renders client setup, from the shortest command to declarative config.
@@ -232,12 +368,7 @@ fn collect_signing_keys<'a>(
 }
 
 /// Lists the deduplicated signing keys with full fingerprints and copy controls.
-fn signing_keys(
-    registry: &RegistryRecord,
-    roster: &[(String, String, String)],
-    has_keys: bool,
-) -> Html {
-    let rows = collect_signing_keys(registry, roster);
+fn signing_keys(rows: &[SigningKeyRow<'_>], has_keys: bool) -> Html {
     html! {
         section #signing-keys {
             h2 { "Signing keys" }
@@ -250,7 +381,7 @@ fn signing_keys(
                             th scope="col" { "Public key" }
                         } }
                         tbody {
-                            @for row in &rows {
+                            @for row in rows {
                                 tr {
                                     td {
                                         (row.name)

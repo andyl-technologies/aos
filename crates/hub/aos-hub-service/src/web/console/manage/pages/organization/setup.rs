@@ -94,9 +94,19 @@ fn render_checklist(tasks: &[Task], primary_next: bool) -> Html {
             @for (index, task) in tasks.iter().enumerate() {
                 li.done[task.done] {
                     span.mark {
-                        @if task.done { span aria-hidden="true" { "✓" } span.sr-only { "Done: " } } @else { (index + 1) }
+                        @if task.done {
+                            span aria-hidden="true" { "ok" }
+                            span.sr-only { "Done: " }
+                        } @else {
+                            (index + 1)
+                        }
                     }
-                    div { strong { (task.title) } p { (task.about) } }
+                    div.checklist-text {
+                        strong { (task.title) }
+                        @if !task.about.is_empty() {
+                            span.checklist-about { (task.about) }
+                        }
+                    }
                     @if let Some((label, href)) = &task.action {
                         @let secondary = Some(index) != next_index;
                         a.button.secondary[secondary] href=(href) { (label) }

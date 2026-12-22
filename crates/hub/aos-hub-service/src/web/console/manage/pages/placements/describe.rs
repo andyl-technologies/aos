@@ -147,69 +147,66 @@ pub(super) fn provider(binding: &pb::Binding) -> String {
 
 const DRAWN: usize = 8;
 
-/// Draws the upload and download topology across replicas.
+/// Renders the upload and download topology across replicas as a compact status matrix.
 pub(super) fn flow(topology: &Topology) -> Html {
-    const NODE: usize = 150;
-    const COPY: usize = 220;
-    const GAP: usize = 70;
-    const ROW: usize = 56;
-    const PITCH: usize = 68;
-
     let drawn = &topology.placements[..topology.placements.len().min(DRAWN)];
     if drawn.is_empty() {
         return html! {};
     }
-    let height = drawn.len() * PITCH - (PITCH - ROW);
-    let side = height / 2 - ROW / 2;
-    let copies = NODE + GAP;
-    let downloads = copies + COPY + GAP;
     let writer = topology.writer();
+    let readers: Vec<&str> = topology
+        .placements
+        .iter()
+        .filter(|placement| serves_downloads(placement))
+        .map(|placement| placement.name.as_str())
+        .collect();
 
     html! {
-        svg.viz viewBox=(format!("-1 -1 {} {}", downloads + NODE + 2, height + 2)) role="img" aria-label=(caption(topology)) {
-            (node(0, side, NODE, "Uploads", if writer.is_some() { "Active" } else { "Disabled" }, if writer.is_some() { "quiet" } else { "missing" }))
-            (node(downloads, side, NODE, "Downloads", "", "quiet"))
-            @for (index, placement) in drawn.iter().enumerate() {
-                @let top = index * PITCH;
-                @let class = tone_class(health(placement).tone);
-                (node(copies, top, COPY, &format!("{}: {}", role(topology, placement), health(placement).label), &placement.name, class))
-                @if writer == Some(placement.name.as_str()) {
-                    (arrow((NODE, side + ROW / 2), (copies, top + ROW / 2)))
+        div.viz-topo role="region" aria-label=(caption(topology)) {
+            div.viz-topo-bar {
+                span.viz-topo-dir {
+                    span.viz-topo-key { "write" }
+                    " -> "
+                    @if let Some(primary) = writer {
+                        code { (primary) }
+                    } @else {
+                        span.dim { "disabled" }
+                    }
                 }
-                @if serves_downloads(placement) {
-                    (arrow((copies + COPY, top + ROW / 2), (downloads, side + ROW / 2)))
+                span.viz-topo-dir {
+                    span.viz-topo-key { "read" }
+                    " <- "
+                    @if readers.is_empty() {
+                        span.dim { "none" }
+                    } @else {
+                        code { (readers.join(", ")) }
+                    }
+                }
+            }
+            ul.viz-topo-rows {
+                @for placement in drawn {
+                    @let is_writer = writer == Some(placement.name.as_str());
+                    @let is_reader = serves_downloads(placement);
+                    @let state = health(placement);
+                    li.viz-topo-row.(tone_class(state.tone)) {
+                        span.viz-topo-flags aria-label=(format!(
+                            "{}{}",
+                            if is_writer { "writes " } else { "" },
+                            if is_reader { "reads" } else { "offline" }
+                        )) {
+                            span.viz-flag.active[is_writer] title="Accepts uploads" { "W" }
+                            span.viz-flag.active[is_reader] title="Serves downloads" { "R" }
+                        }
+                        code.viz-topo-name { (placement.name) }
+                        span.viz-topo-role { (role(topology, placement)) }
+                        span.viz-topo-state { (state.label) }
+                    }
                 }
             }
         }
         @if topology.placements.len() > DRAWN {
             p.dim { "Showing first " (DRAWN) " replicas." }
         }
-    }
-}
-
-fn node(left: usize, top: usize, width: usize, small: &str, large: &str, class: &str) -> Html {
-    let middle = left + width / 2;
-    let shortened: String = if large.chars().count() > 28 {
-        large.chars().take(27).chain(['…']).collect()
-    } else {
-        large.to_string()
-    };
-    html! {
-        rect.viz-node.(class) x=(left) y=(top) width=(width) height="56" rx="6" {}
-        @if large.is_empty() {
-            text x=(middle) y=(top + 33) text-anchor="middle" { (small) }
-        } @else {
-            text.viz-dim x=(middle) y=(top + 21) text-anchor="middle" { (small) }
-            text x=(middle) y=(top + 41) text-anchor="middle" { (shortened) title { (large) } }
-        }
-    }
-}
-
-fn arrow(from: (usize, usize), to: (usize, usize)) -> Html {
-    let (tip, line_end) = (to.0 - 4, to.0 - 9);
-    html! {
-        line.viz-line x1=(from.0 + 4) y1=(from.1) x2=(line_end) y2=(to.1) {}
-        path.viz-arrow d=(format!("M{tip} {} l-7 -4 v8 z", to.1)) {}
     }
 }
 

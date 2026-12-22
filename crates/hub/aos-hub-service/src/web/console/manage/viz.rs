@@ -1,26 +1,26 @@
-//! Diagrams for structures that are hard to follow as text.
+//! Compact technical indicators for topology paths, storage splits, and setup steps.
 //!
-//! Each diagram is server-rendered SVG with a text alternative. Colors come
-//! from CSS classes, so diagrams follow the theme, and nothing uses inline
-//! styles, which the content policy forbids. Labels always accompany color.
+//! All elements render as semantic HTML or fixed-height SVG tracks with text
+//! alternatives. Colors come from CSS classes so indicators follow light/dark
+//! themes and contain no inline styles, satisfying the strict CSP.
 
 use maud::{Html, html};
 
 use super::ui::Tone;
 
-/// One stop on a [`path`].
+/// One hop on a [`path`].
 #[derive(Clone, Debug)]
 pub(crate) struct Stop {
-    /// What the stop is, such as "Endpoint".
+    /// Component role, such as "Endpoint" or "Storage".
     pub(crate) role: String,
-    /// Its name; empty when it is not configured yet.
+    /// Configured resource name; empty when not set up.
     pub(crate) name: String,
-    /// Its health.
+    /// Health classification.
     pub(crate) tone: Tone,
 }
 
 impl Stop {
-    /// Describes a configured stop.
+    /// Describes a configured hop.
     pub(crate) fn new(role: impl Into<String>, name: impl Into<String>, tone: Tone) -> Self {
         Self {
             role: role.into(),
@@ -29,37 +29,30 @@ impl Stop {
         }
     }
 
-    /// Describes a stop that still has to be set up.
+    /// Describes a hop that is not configured yet.
     pub(crate) fn missing(role: impl Into<String>) -> Self {
         Self::new(role, "", Tone::Quiet)
     }
 }
 
-/// Draws how a request travels through an ordered list of components.
+/// Renders an ordered request or pipeline trace across components.
 ///
-/// Used for delivery: client, endpoint, gateway, placement, and binding.
+/// Rendered as selectable, fixed-size HTML hops rather than a viewport-scaled
+/// SVG so typography never distorts with stop count or screen width.
 pub(crate) fn path(description: &str, stops: &[Stop]) -> Html {
-    const WIDTH: usize = 150;
-    const GAP: usize = 34;
-    const HEIGHT: usize = 56;
-
-    let total = stops.len() * WIDTH + stops.len().saturating_sub(1) * GAP;
     html! {
-        svg.viz viewBox=(format!("-1 -1 {} {}", total + 2, HEIGHT + 2)) role="img" aria-label=(describe(description, stops)) {
-            @for (index, stop) in stops.iter().enumerate() {
-                @let left = index * (WIDTH + GAP);
-                @let middle = left + WIDTH / 2;
-                rect.viz-node.(node_class(stop)) x=(left) y="0" width=(WIDTH) height=(HEIGHT) rx="6" {}
-                text.viz-dim x=(middle) y="21" text-anchor="middle" { (stop.role) }
-                text x=(middle) y="41" text-anchor="middle" {
-                    @if stop.name.is_empty() { "Not set up" } @else { (shorten(&stop.name, 19)) }
-                    title { (stop.name) }
-                }
-                @if index + 1 < stops.len() {
-                    @let start = left + WIDTH;
-                    @let end = start + GAP;
-                    line.viz-line x1=(start + 4) y1=(HEIGHT / 2) x2=(end - 9) y2=(HEIGHT / 2) {}
-                    path.viz-arrow d=(format!("M{} {} l-7 -4 v8 z", end - 4, HEIGHT / 2)) {}
+        ol.viz-path role="group" aria-label=(describe(description, stops)) {
+            @for stop in stops {
+                li.viz-hop.(node_class(stop)) {
+                    span.viz-hop-role {
+                        span.viz-hop-glyph aria-hidden="true" { (node_glyph(stop)) }
+                        (stop.role)
+                    }
+                    @if stop.name.is_empty() {
+                        span.viz-hop-name.dim { "unset" }
+                    } @else {
+                        code.viz-hop-name title=(stop.name) { (shorten(&stop.name, 26)) }
+                    }
                 }
             }
         }
@@ -94,6 +87,19 @@ fn node_class(stop: &Stop) -> &'static str {
     }
 }
 
+fn node_glyph(stop: &Stop) -> &'static str {
+    if stop.name.is_empty() {
+        return "-";
+    }
+    match stop.tone {
+        Tone::Good => "+",
+        Tone::Busy => "~",
+        Tone::Warn => "!",
+        Tone::Bad => "x",
+        Tone::Quiet => ".",
+    }
+}
+
 fn shorten(text: &str, limit: usize) -> String {
     if text.chars().count() <= limit {
         return text.to_string();
@@ -102,16 +108,16 @@ fn shorten(text: &str, limit: usize) -> String {
     format!("{kept}…")
 }
 
-/// Meaning of one part of a [`proportion`] bar.
+/// Meaning of one part of a [`proportion`] meter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Share {
-    /// Stays.
+    /// Retained or used by this resource.
     Keep,
-    /// Stays for now, during a grace period.
+    /// Retained temporarily or used by sibling resources.
     Hold,
-    /// Goes away.
+    /// Reclaimable or missing.
     Delete,
-    /// Unused room under a limit.
+    /// Unused headroom under a limit.
     Free,
 }
 
@@ -126,7 +132,7 @@ impl Share {
     }
 }
 
-/// Draws how a total divides, such as what a cleanup keeps and deletes.
+/// Renders a fixed-height segmented meter with a tabular breakdown.
 ///
 /// Each part is `(share, label, amount, formatted amount)`.
 pub(crate) fn proportion(description: &str, parts: &[(Share, &str, u64, String)]) -> Html {
@@ -140,9 +146,9 @@ pub(crate) fn proportion(description: &str, parts: &[(Share, &str, u64, String)]
         .iter()
         .filter(|(_, _, amount, _)| *amount > 0)
         .map(|(share, _, amount, _)| {
-            // Keep tiny shares visible: "almost nothing" is not "nothing".
+            // Keep tiny non-zero shares visible on the track.
             let exact = u128::from(*amount) * u128::from(WIDTH) / total.max(1);
-            let width = u64::try_from(exact).unwrap_or(WIDTH).max(3);
+            let width = u64::try_from(exact).unwrap_or(WIDTH).max(2);
             let bar = (*share, left, width.min(WIDTH.saturating_sub(left)));
             left += width;
             bar
@@ -155,17 +161,39 @@ pub(crate) fn proportion(description: &str, parts: &[(Share, &str, u64, String)]
         .join(", ");
 
     html! {
-        svg.viz viewBox=(format!("0 0 {WIDTH} 18")) role="img" aria-label=(format!("{description}: {text}")) {
-            @for (share, left, width) in &bars {
-                rect.(share.class()) x=(left) y="0" width=(width) height="18" {}
+        div.viz-meter {
+            svg.viz-bar viewBox=(format!("0 0 {WIDTH} 6")) preserveAspectRatio="none" role="img" aria-label=(format!("{description}: {text}")) {
+                @for (share, left, width) in &bars {
+                    rect.(share.class()) x=(left) y="0" width=(width) height="6" {}
+                }
+            }
+            ul.viz-key {
+                @for (share, label, amount, formatted) in parts {
+                    li {
+                        span.viz-swatch.(share.class()) aria-hidden="true" {}
+                        span.viz-key-label { (label) }
+                        code.viz-key-val { (formatted) }
+                        @if total > 0 {
+                            span.viz-key-pct { (format_pct(*amount, total)) }
+                        }
+                    }
+                }
             }
         }
-        ul.viz-key {
-            @for (share, label, _, amount) in parts {
-                li { svg.viz-swatch viewBox="0 0 10 10" aria-hidden="true" { rect.(share.class()) width="10" height="10" {} }
-                    (label) " " strong { (amount) } }
-            }
-        }
+    }
+}
+
+fn format_pct(amount: u64, total: u128) -> String {
+    if total == 0 {
+        return "0%".to_string();
+    }
+    let tenths = u128::from(amount).saturating_mul(1_000) / total;
+    if tenths == 0 && amount > 0 {
+        "<0.1%".to_string()
+    } else if tenths % 10 == 0 {
+        format!("{}%", tenths / 10)
+    } else {
+        format!("{}.{}%", tenths / 10, tenths % 10)
     }
 }
 
@@ -174,7 +202,7 @@ pub(crate) fn proportion(description: &str, parts: &[(Share, &str, u64, String)]
 pub(crate) struct Task {
     /// What to do.
     pub(crate) title: String,
-    /// Why it matters.
+    /// Short operational detail.
     pub(crate) about: String,
     /// Whether the server already sees it done.
     pub(crate) done: bool,
@@ -189,9 +217,19 @@ pub(crate) fn checklist(tasks: &[Task]) -> Html {
             @for (index, task) in tasks.iter().enumerate() {
                 li.done[task.done] {
                     span.mark {
-                        @if task.done { span aria-hidden="true" { "✓" } span.sr-only { "Done: " } } @else { (index + 1) }
+                        @if task.done {
+                            span aria-hidden="true" { "ok" }
+                            span.sr-only { "Done: " }
+                        } @else {
+                            (index + 1)
+                        }
                     }
-                    div { strong { (task.title) } p { (task.about) } }
+                    div.checklist-text {
+                        strong { (task.title) }
+                        @if !task.about.is_empty() {
+                            span.checklist-about { (task.about) }
+                        }
+                    }
                     @if let Some((label, href)) = &task.action {
                         a.button.secondary[task.done] href=(href) { (label) }
                     }
