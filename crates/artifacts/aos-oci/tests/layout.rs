@@ -175,6 +175,44 @@ fn verification_rejects_descendant_symlinks_and_hardlinked_blobs() {
     assert!(verify_layout(hardlink_fixture.root(), None).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn verification_accepts_read_only_hardlinked_layout_files() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let source = support::fixture();
+    let staged = tempfile::tempdir().expect("staged hardlinked layout");
+    let staged_blobs = staged.path().join("blobs/sha256");
+    fs::create_dir_all(&staged_blobs).expect("create staged blobs dir");
+
+    for root_name in ["oci-layout", "index.json"] {
+        let original = source.root().join(root_name);
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o444))
+            .expect("make root layout file read-only");
+        let linked = staged.path().join(root_name);
+        fs::hard_link(&original, &linked).expect("hardlink read-only root layout file");
+        assert!(fs::metadata(&linked).expect("linked root metadata").nlink() >= 2);
+    }
+
+    for entry in fs::read_dir(source.root().join("blobs/sha256")).expect("list source blobs") {
+        let entry = entry.expect("blob entry");
+        let original = entry.path();
+        fs::set_permissions(&original, fs::Permissions::from_mode(0o444))
+            .expect("make blob read-only");
+        let linked = staged_blobs.join(entry.file_name());
+        fs::hard_link(&original, &linked).expect("hardlink read-only blob");
+        assert!(fs::metadata(&linked).expect("linked blob metadata").nlink() >= 2);
+    }
+
+    let platform = PlatformSelector::parse("linux/amd64").expect("platform");
+    let verified = verify_layout(staged.path(), Some(&platform))
+        .expect("read-only hardlinked OCI layout must verify");
+    assert_eq!(verified.layers.len(), 1);
+    let index_bytes = read_verified_index(staged.path(), &verified.index_digest)
+        .expect("read verified index from hardlinked layout");
+    assert_eq!(index_bytes, source.index);
+}
+
 #[test]
 fn exports_include_only_the_verified_reachable_graph() {
     let fixture = support::fixture();
