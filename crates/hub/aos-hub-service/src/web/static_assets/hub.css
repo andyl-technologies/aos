@@ -134,6 +134,9 @@ header.masthead.hub-top .crumbs { justify-content: flex-start; margin-top: 0.6re
 .facts dd { margin: 0; overflow-wrap: anywhere; }
 
 .table-wrap { position: relative; overflow-x: auto; border: 1px solid var(--rule); border-radius: 8px; }
+.table-wrap + .viz { margin-top: 1.25rem; }
+/* A table or diagram outside a panel has no bottom margin of its own. */
+.managed main div + section.panel { margin-top: 2.25rem; }
 table.data { margin: 0; }
 table.data th, table.data td { padding: 0.65rem 0.9rem; border-bottom: 1px solid var(--rule-faint); text-align: left; vertical-align: top; }
 table.data thead th { background: var(--surface); color: var(--dim); font-size: 0.8rem; font-weight: 500; white-space: nowrap; }

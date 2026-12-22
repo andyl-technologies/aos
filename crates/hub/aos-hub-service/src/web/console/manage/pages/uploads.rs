@@ -103,9 +103,10 @@ pub(crate) async fn cache_objects(cx: &Cx) -> Result<Uploader, PageError> {
             command: format!("aos cache push --to {address} <store path or package>"),
             app: cache_app(),
             next: html! {
-                p { "Nix can download the new packages as soon as both of their files are stored." }
+                p { "The list above is updated by a regular scan, so new packages can take up to 15 minutes to show. "
+                    "Nix can already download a package from this cache's address once both of its files are stored." }
                 div.form-actions {
-                    a.button href=(reload) { "Show the updated file list" }
+                    a.button href=(reload) { "Refresh the list" }
                 }
             },
         },

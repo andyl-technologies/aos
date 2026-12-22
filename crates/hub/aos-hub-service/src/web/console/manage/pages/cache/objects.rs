@@ -35,7 +35,7 @@ pub(super) async fn page(cx: &Cx) -> Result<Page, PageError> {
     let found = search(cx, query, cx.query.get("page")).await?;
 
     let body = html! {
-        (ui::section("Stored objects", "Every build this cache can serve.", html! {
+        (ui::section("Stored objects", "Every build this cache can serve. New uploads can take up to 15 minutes to show here.", html! {
             (search_form(query))
             (results(cx, query, &found))
         }))
@@ -93,7 +93,7 @@ fn results(cx: &Cx, query: &str, found: &pb::SearchCacheResponse) -> Html {
     let empty = if query.is_empty() {
         ui::empty(
             "Nothing is stored yet",
-            "Push a build from the command line, or connect a registry and copy its releases here.",
+            "Push a build from the command line, or add files below. If you just uploaded something, check again in a few minutes.",
             Some(ui::button_secondary("See how to push", &cx.route.base_path)),
         )
     } else {
