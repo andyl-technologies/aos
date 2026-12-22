@@ -144,11 +144,7 @@ fn built_step(release: &ReleaseFacts, options: &Options) -> Result<Next> {
         return Ok(Next::Run(Step::FinalizeCache));
     }
     if !release.advisory_input {
-        return Ok(Next::Wait(
-            "write the reviewed advisory disposition for build/evidence/sbom.spdx.json to \
-             inputs/advisory-disposition.json, then rerun advance"
-                .to_owned(),
-        ));
+        return Ok(Next::Run(Step::GenerateAdvisoryDisposition));
     }
     if !release.assembled {
         return Ok(Next::Run(Step::Assemble));

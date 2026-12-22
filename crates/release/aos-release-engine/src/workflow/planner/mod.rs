@@ -85,6 +85,8 @@ pub(super) enum Step {
     FinalizeRegistry,
     /// `step finalize-cache`.
     FinalizeCache,
+    /// Generate `inputs/advisory-disposition.json` from repository advisory policy.
+    GenerateAdvisoryDisposition,
     /// `step assemble`.
     Assemble,
     /// `step finalize --prepare-only` for multi-party manifest signing.
@@ -145,6 +147,7 @@ impl Step {
             Self::AcceptTransaction => "accept registry transaction".to_owned(),
             Self::FinalizeRegistry => "finalize-registry".to_owned(),
             Self::FinalizeCache => "finalize-cache".to_owned(),
+            Self::GenerateAdvisoryDisposition => "generate advisory disposition".to_owned(),
             Self::Assemble => "assemble".to_owned(),
             Self::PrepareFinalizeSigning => "prepare manifest signing request".to_owned(),
             Self::Finalize => "finalize".to_owned(),

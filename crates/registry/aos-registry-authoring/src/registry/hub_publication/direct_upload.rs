@@ -304,12 +304,21 @@ impl aos_hub_client::DirectHubAuthentication for PublicationAuthentication {
 }
 
 pub(super) fn options(access: &PublicationAccess) -> DirectUploadOptions {
-    DirectUploadOptions {
-        authentication: Some(std::sync::Arc::new(PublicationAuthentication(
+    with_default_authentication(access, DirectUploadOptions::default())
+}
+
+/// Ensures explicit caller [`DirectUploadOptions`] retain renewable Hub
+/// authentication when no custom credential provider was supplied.
+pub(super) fn with_default_authentication(
+    access: &PublicationAccess,
+    mut options: DirectUploadOptions,
+) -> DirectUploadOptions {
+    if options.authentication.is_none() {
+        options.authentication = Some(std::sync::Arc::new(PublicationAuthentication(
             access.clone(),
-        ))),
-        ..DirectUploadOptions::default()
+        )));
     }
+    options
 }
 
 #[cfg(test)]
@@ -420,6 +429,16 @@ mod tests {
 
         report.suppress();
         drop(report);
+    }
+
+    #[test]
+    fn with_default_authentication_populates_missing_provider() {
+        let access = PublicationAccess {
+            hub: Some("https://hub.example".into()),
+            token: Some("token".into()),
+        };
+        let populated = with_default_authentication(&access, DirectUploadOptions::default());
+        assert!(populated.authentication.is_some());
     }
 }
 

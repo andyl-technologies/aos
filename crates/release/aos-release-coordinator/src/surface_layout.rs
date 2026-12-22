@@ -266,19 +266,18 @@ fn narinfo_urls<'a>(
     Ok(entries.into_iter().collect())
 }
 
-/// Materializes the projected surface from a second, compared bundle capture.
+/// Materializes the projected surface directly from an already-verified bundle.
 ///
-/// The bundle is staged into a private snapshot and compared with the verified
-/// capture before any member moves, so source mutation between verification
-/// and publication cannot change the published bytes. `overlay` adds a
-/// composed surface (TUF metadata, release record): each overlay file is
-/// either one exact verified addition or identical to the projected object at
-/// its path. The overlay is snapshotted too, so an addition that changed after
-/// verification is rejected.
+/// Validates link hygiene and exact path/size structure of `bundle` without
+/// re-hashing its immutable payloads, then hardlinks read-only immutable
+/// objects (or copies mutable pointers) straight into the projected surface
+/// tree. `overlay` adds a composed surface (TUF metadata, release record):
+/// each overlay file is either one exact verified addition or identical to
+/// the projected object at its path.
 ///
 /// # Errors
-/// Returns an error when the bundle changed, a member is missing, the
-/// manifest path collides, or the overlay carries an unverified object,
+/// Returns an error when the bundle structure changed, a member is missing,
+/// the manifest path collides, or the overlay carries an unverified object,
 /// lacks a verified addition, or disagrees with the projection.
 pub fn materialize(
     bundle: &Path,
@@ -305,20 +304,18 @@ fn materialize_with_workers(
     overlay: Option<&Overlay<'_>>,
     workers: usize,
 ) -> Result<ProjectedSurface> {
+    let expected_sizes: BTreeMap<&str, u64> = verified_files
+        .iter()
+        .map(|file| (file.path.as_str(), file.size_bytes))
+        .collect();
+    capture::verify_tree_structure(bundle, &expected_sizes)?;
+
     let temporary = tempfile::Builder::new()
         .prefix("aos-release-surface-")
         .tempdir()?;
-    let snapshot = temporary.path().join("bundle");
-    let mut copied =
-        capture::stage_ephemeral_surface_tree_with_workers(bundle, &snapshot, workers)?;
-    copied.retain(|file| file.path.as_str() != "release-manifest.json");
-    if copied != verified_files {
-        bail!("release bundle changed between verification and publication capture");
-    }
-
     let root = temporary.path().join("surface");
     fs::create_dir(&root)?;
-    place_projected_objects(&snapshot, &root, layout, workers)?;
+    place_projected_objects(bundle, &root, layout, workers)?;
     write_new(&root.join(&layout.manifest_path), manifest_bytes)?;
 
     if let Some(overlay) = overlay {
@@ -333,10 +330,39 @@ fn materialize_with_workers(
     })
 }
 
-/// Validates destination uniqueness, creates parent directories, and moves
-/// projected objects into `root` across up to `workers` threads.
+/// Materializes the projected surface of an already-verified bundle into `destination`.
+///
+/// Creates `destination` and hardlinks immutable objects (or copies mutable
+/// pointers) straight from `bundle`, avoiding an intermediate tempdir or
+/// redundant SHA-256 pass. `destination` must not already exist.
+///
+/// # Errors
+/// Returns an error when `bundle` structure changed, `destination` already
+/// exists, a member is missing, or the manifest path collides.
+pub fn materialize_into(
+    bundle: &Path,
+    verified_files: &[CapturedFile],
+    layout: &SurfaceLayout,
+    manifest_bytes: &[u8],
+    destination: &Path,
+) -> Result<()> {
+    let expected_sizes: BTreeMap<&str, u64> = verified_files
+        .iter()
+        .map(|file| (file.path.as_str(), file.size_bytes))
+        .collect();
+    capture::verify_tree_structure(bundle, &expected_sizes)?;
+    fs::create_dir(destination)
+        .with_context(|| format!("creating projected surface {}", destination.display()))?;
+    place_projected_objects(bundle, destination, layout, capture::default_worker_count())?;
+    write_new(&destination.join(&layout.manifest_path), manifest_bytes)?;
+    Ok(())
+}
+
+/// Validates destination uniqueness, creates parent directories, and hardlinks
+/// or copies projected objects directly from `bundle` into `root` across up to
+/// `workers` threads without creating an intermediate bundle snapshot.
 fn place_projected_objects(
-    snapshot: &Path,
+    bundle: &Path,
     root: &Path,
     layout: &SurfaceLayout,
     workers: usize,
@@ -369,7 +395,7 @@ fn place_projected_objects(
 
     let objects: Vec<&ProjectedObject> = layout.objects.iter().collect();
     let _ = capture::parallel_try_map_with_workers(objects, workers, |object| {
-        let source = snapshot.join(&object.bundle_path);
+        let source = bundle.join(&object.bundle_path);
         let destination = root.join(&object.surface_path);
         if destination.symlink_metadata().is_ok() {
             bail!(
@@ -377,10 +403,34 @@ fn place_projected_objects(
                 object.surface_path
             );
         }
-        fs::rename(&source, &destination)
-            .with_context(|| format!("placing {} at {}", object.bundle_path, object.surface_path))
+        if is_mutable_surface_object(&object.surface_path) {
+            let mut reader = aos_fs::open_regular_nofollow(&source, false)
+                .with_context(|| format!("opening {}", object.bundle_path))?;
+            let mut writer = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&destination)
+                .with_context(|| format!("creating {}", object.surface_path))?;
+            io::copy(&mut reader, &mut writer).with_context(|| {
+                format!("copying {} to {}", object.bundle_path, object.surface_path)
+            })?;
+            Ok(())
+        } else {
+            capture::link_or_copy(&source, &destination).with_context(|| {
+                format!("placing {} at {}", object.bundle_path, object.surface_path)
+            })
+        }
     })?;
     Ok(())
+}
+
+fn is_mutable_surface_object(surface_path: &str) -> bool {
+    surface_path.starts_with("tuf/")
+        || matches!(
+            surface_path,
+            "HEAD" | "info/refs" | "nix-cache-info" | ".aos-surface"
+        )
+        || surface_path.ends_with(".json")
 }
 
 /// Installs the exact verified additions and checks every other overlay file.

@@ -125,6 +125,11 @@ pub struct ReleaseAdvanceArgs {
     #[cfg_attr(feature = "clap", arg(long))]
     pub accept_transaction: bool,
 
+    /// Verify every published object byte-for-byte on public read-back instead of
+    /// sampling immutable payloads
+    #[cfg_attr(feature = "clap", arg(long, alias = "full-readback"))]
+    pub verify_all_objects: bool,
+
     /// Work directory [default: sole active release under work_root]
     #[cfg_attr(feature = "clap", arg(long))]
     pub work: Option<PathBuf>,
@@ -149,6 +154,11 @@ pub struct ReleaseDestinationArgs {
     /// Destination to publish, such as staging/edge or production/stable
     #[cfg_attr(feature = "clap", arg(long))]
     pub to: String,
+
+    /// Verify every published object byte-for-byte on public read-back instead of
+    /// sampling immutable payloads
+    #[cfg_attr(feature = "clap", arg(long, alias = "full-readback"))]
+    pub verify_all_objects: bool,
 
     /// Work directory [default: sole active release under work_root]
     #[cfg_attr(feature = "clap", arg(long))]

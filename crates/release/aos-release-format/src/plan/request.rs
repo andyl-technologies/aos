@@ -55,10 +55,10 @@ pub struct ReleasePlanRequest {
     /// serves yet.
     ///
     /// A first release's base must be installed on each surface by the signed
-    /// `step bootstrap` before anything is published there. The planner does
-    /// not copy the flag into the plan; the bootstrap intents bind the plan
-    /// digest and base commit instead. Omitted when false, so ordinary
-    /// requests keep their exact bytes.
+    /// `step bootstrap` before anything is published there, and it may omit
+    /// `qualification_predecessor` without building a synthetic non-public
+    /// qualification snapshot first. Omitted when false, so ordinary requests
+    /// and plans keep their exact bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub first_release: bool,
     /// Source reachability and authorization policy.
@@ -130,6 +130,7 @@ impl ReleasePlanRequest {
             registry: self.registry,
             registry_base_commit: self.registry_base_commit,
             registry_base_generation: self.registry_base_generation,
+            first_release: self.first_release,
             source,
             packages: inventory.package_plan(derivations)?,
             images: self.images,

@@ -89,7 +89,12 @@ pub(super) async fn run(args: &ReleaseBootstrapArgs, printer: &Printer) -> Resul
         .bootstrap(&args.registry_surface, &plan.registry_base_commit, printer)
         .await?;
     client.verify_identity().await?;
-    client.read_back(&publication.objects).await?;
+    client
+        .read_back(
+            &publication.objects,
+            aos_release_coordinator::readback::ReadBackPolicy::Sampled,
+        )
+        .await?;
     persist(args, &envelopes, &publication)?;
 
     if printer.json_if_active(&serde_json::json!({

@@ -24,9 +24,7 @@ use aos_package_maintenance::presentation::escape_terminal;
 use serde::Serialize;
 
 use self::disposition::{GenerateDispositionReport, VerifyDispositionReport};
-use self::inventory::{
-    InventoryRefreshReport, load_native_inventory, verify_component_integrity,
-};
+use self::inventory::{InventoryRefreshReport, load_native_inventory, verify_component_integrity};
 use self::snapshot::{SnapshotRefreshReport, load_exceptions, load_snapshot};
 
 /// Schema identifier for JSON envelopes emitted by `aos maintain advisory`.
@@ -101,7 +99,12 @@ impl CalendarDate {
         Ok(Self { year, month, day })
     }
 
-    fn today_utc() -> Result<Self> {
+    /// Returns the current UTC calendar date.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the system clock day count overflows `i64`.
+    pub fn today_utc() -> Result<Self> {
         let days = i64::try_from(aos_core::time::unix_now_secs() / 86_400)
             .context("UTC calendar day count overflow")?;
         Ok(Self::from_days_since_epoch(days))
@@ -416,7 +419,6 @@ pub fn evaluate_status(
     })
 }
 
-
 mod check;
 mod render;
 #[cfg(test)]
@@ -427,6 +429,6 @@ pub use check::{
     parse_cargo_deny_reports,
 };
 pub use render::{
-    render_check_human, render_generate_human, render_refresh_human,
-    render_refresh_snapshot_human, render_status_human, render_verify_human,
+    render_check_human, render_generate_human, render_refresh_human, render_refresh_snapshot_human,
+    render_status_human, render_verify_human,
 };

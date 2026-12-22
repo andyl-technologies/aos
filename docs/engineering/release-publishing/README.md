@@ -53,16 +53,31 @@ production surface -> advance signed channel rings -> consumers
 4. **The Hub is not a root of trust.** A compromised Hub deployment or its
    storage cannot mint a release, a bootable UKI, a trusted NAR, or provenance.
 5. **Immutable before mutable.** NARs, images, source objects, git objects, and
-   release metadata are uploaded and read back before any channel pointer
-   moves.
+   release metadata are uploaded, verified on ingest, and confirmed by
+   anonymous public read-back before any channel pointer moves. By default,
+   read-back verifies 100% of mutable pointers, `tuf/*` metadata, release
+   manifests/records, and publication receipts plus a deterministic cross-class
+   sample of immutable payloads (and probes HTTP byte-range support on up to 4
+   representative objects `>= 64 KiB`); `--verify-all-objects` (alias
+   `--full-readback`) opts into exhaustive byte-for-byte read-back of every
+   object.
 6. **Promotion is monotonic.** Release versions, TUF metadata versions,
    published git history, and consumer channel floors never decrease. A failed
-   rollout is fixed forward with a higher version.
+   rollout is fixed forward with a higher version. Timestamp publication checks
+   live surface state before mutating, recovering idempotently when the exact
+   signed timestamp is already live and automatically retiring superseded local
+   timestamp attempts when another renewal moved the surface ahead.
 7. **Fail closed.** A missing check, signature, source artifact, authorization
    record, recovery artifact, fitness attestation, or public read-back blocks
-   the transition.
-8. **One publisher.** The designated maintainer host holds the sole authoring
-   clone. Every mutating operation is serialized and recoverable from the
+   the transition. Advisory policy is evaluated automatically from the
+   repository's checked-in snapshot, native inventory, and exceptions before
+   assembly, continuing without a manual pause when no blocking unresolved
+   advisories exist and failing closed on any unresolved production advisory.
+8. **One publisher, minimal local churn.** The designated maintainer host holds
+   the sole authoring clone, serializes mutating operations, and hardlinks
+   read-only immutable payloads (NARs, signed `.narinfo` files, packs, and
+   images) across local staging trees to avoid duplicating or re-hashing
+   multi-gigabyte bundles between steps. Every transition is recorded in the
    hash-chained journal.
 
 ## Release journal

@@ -44,16 +44,6 @@ struct Identity {
     inode: u64,
 }
 
-impl Identity {
-    fn of(file: &File) -> Result<Self> {
-        let metadata = file.metadata().context("reading captured file metadata")?;
-        Ok(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FileSnapshot {
     identity: Identity,
@@ -119,8 +109,6 @@ fn bundle_with_workers(path: &Path, workers: usize) -> Result<CapturedBundle> {
         Mode::empty(),
     )
     .with_context(|| format!("opening release bundle {}", path.display()))?;
-    let root_file = File::from(root.try_clone()?);
-    let root_identity = Identity::of(&root_file)?;
 
     let mut walk = WalkState::default();
     let captured_items = pool::run_bounded_pool(
@@ -131,18 +119,6 @@ fn bundle_with_workers(path: &Path, workers: usize) -> Result<CapturedBundle> {
         },
         hash_bundle_regular,
     )?;
-
-    assert_directory_entries(&root, &walk.root_entries)?;
-
-    let reopened = open(
-        path,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .context("reopening release bundle root")?;
-    if Identity::of(&File::from(reopened))? != root_identity {
-        bail!("release bundle root changed during capture");
-    }
 
     let mut control_files = BTreeMap::new();
     let mut files = Vec::with_capacity(captured_items.len());
@@ -173,11 +149,15 @@ fn bundle_with_workers(path: &Path, workers: usize) -> Result<CapturedBundle> {
     })
 }
 
-/// Reads one no-follow, single-link regular control file with a strict bound.
+/// Reads one no-follow regular control file with a strict byte bound.
+///
+/// Read-only hardlinked immutable files (such as signed `.narinfo` metadata)
+/// are accepted; writable multi-link aliases, symlinks, nonregular files, and
+/// oversized inputs are rejected.
 ///
 /// # Errors
 ///
-/// Returns an error for a link, alias, nonregular file, oversized or unstable
+/// Returns an error for a link, writable alias, nonregular file, oversized
 /// input, or a failed filesystem read.
 pub fn control_file(path: &Path, label: &str) -> Result<Vec<u8>> {
     let handle = open(
@@ -188,13 +168,12 @@ pub fn control_file(path: &Path, label: &str) -> Result<Vec<u8>> {
     .with_context(|| format!("opening {label} {}", path.display()))?;
     let mut file = File::from(handle);
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
-        bail!("{label} must be a single-link regular file");
+    if !metadata.is_file() || (metadata.nlink() != 1 && !is_read_only(metadata.mode())) {
+        bail!("{label} must be a single-link or read-only regular file");
     }
-    let snapshot = FileSnapshot::of(&file)?;
     let bytes =
         read_bounded_control_bytes(&mut file, metadata.len(), MAX_CONTROL_FILE_BYTES, label)?;
-    if u64::try_from(bytes.len())? != metadata.len() || FileSnapshot::of(&file)? != snapshot {
+    if u64::try_from(bytes.len())? != metadata.len() {
         bail!("{label} changed during capture");
     }
     Ok(bytes)
@@ -227,14 +206,13 @@ fn is_read_only(mode: u32) -> bool {
 struct WalkState {
     entries: usize,
     identities: BTreeSet<Identity>,
-    root_entries: Vec<String>,
 }
 
 struct BundleFileTask {
     file: File,
     relative: String,
     bundle_path: BundlePath,
-    snapshot: FileSnapshot,
+    size: u64,
     is_control: bool,
 }
 
@@ -251,9 +229,6 @@ fn capture_directory(
         bail!("release bundle exceeds maximum depth of {MAX_DEPTH}");
     }
     let names = directory_entries(directory)?;
-    if relative.is_empty() {
-        walk.root_entries.clone_from(&names);
-    }
     for name in &names {
         walk.entries = walk
             .entries
@@ -271,7 +246,6 @@ fn capture_directory(
         .with_context(|| format!("opening bundle member {name}"))?;
         let child_file = File::from(child.try_clone()?);
         let metadata = child_file.metadata()?;
-        let child_identity = Identity::of(&child_file)?;
         let child_path = if relative.is_empty() {
             name.clone()
         } else {
@@ -289,18 +263,7 @@ fn capture_directory(
         } else {
             bail!("bundle contains a symlink or special file: {child_path}");
         }
-        let reopened = openat(
-            directory,
-            name.as_str(),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .with_context(|| format!("reopening bundle member {child_path}"))?;
-        if Identity::of(&File::from(reopened))? != child_identity {
-            bail!("bundle member changed during capture: {child_path}");
-        }
     }
-    assert_directory_entries(directory, &names)?;
     Ok(true)
 }
 
@@ -315,11 +278,15 @@ fn prepare_bundle_regular(
     if metadata.nlink() != 1 && (is_control || !is_read_only(metadata.mode())) {
         bail!("bundle regular file must have one link: {relative}");
     }
-    let snapshot = FileSnapshot::of(&file)?;
-    if !walk.identities.insert(snapshot.identity) {
+    let identity = Identity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    };
+    if !walk.identities.insert(identity) {
         bail!("bundle aliases one file through multiple paths: {relative}");
     }
-    if is_control && snapshot.size > MAX_CONTROL_FILE_BYTES {
+    let size = metadata.len();
+    if is_control && size > MAX_CONTROL_FILE_BYTES {
         bail!("release control file exceeds {MAX_CONTROL_FILE_BYTES} bytes");
     }
     let bundle_path = BundlePath::parse(relative)?;
@@ -327,55 +294,134 @@ fn prepare_bundle_regular(
         file,
         relative: relative.to_owned(),
         bundle_path,
-        snapshot,
+        size,
         is_control,
     })
 }
 
 fn hash_bundle_regular(mut task: BundleFileTask, buffer: &mut [u8]) -> Result<BundleFileOutput> {
-    let mut hasher = aos_core::io::Sha256Writer::sink();
-    let copied = pool::copy_buffered(&mut task.file, &mut hasher, buffer)?;
-    if copied != task.snapshot.size || FileSnapshot::of(&task.file)? != task.snapshot {
-        bail!("bundle file changed during capture: {}", task.relative);
-    }
-    let sha256 = hasher.finalize_digest();
-    let control = if task.is_control {
-        use std::io::Seek as _;
-
-        task.file.rewind()?;
+    if task.is_control {
         let bytes = read_bounded_control_bytes(
             &mut task.file,
-            task.snapshot.size,
+            task.size,
             MAX_CONTROL_FILE_BYTES,
             "release control file",
         )?;
-        if u64::try_from(bytes.len())? != task.snapshot.size
-            || FileSnapshot::of(&task.file)? != task.snapshot
-        {
+        if u64::try_from(bytes.len())? != task.size {
             bail!(
                 "release control file changed during capture: {}",
                 task.relative
             );
         }
-        if Sha256Digest::of_bytes(&bytes) != sha256 {
-            bail!(
-                "release control file bytes changed during capture: {}",
-                task.relative
-            );
-        }
-        Some((task.relative, bytes))
-    } else {
-        None
-    };
+        let sha256 = Sha256Digest::of_bytes(&bytes);
+        return Ok((
+            CapturedFile {
+                path: task.bundle_path,
+                size_bytes: task.size,
+                sha256,
+            },
+            Some((task.relative, bytes)),
+        ));
+    }
 
+    let mut hasher = aos_core::io::Sha256Writer::sink();
+    let copied = pool::copy_buffered(&mut task.file, &mut hasher, buffer)?;
+    if copied != task.size {
+        bail!("bundle file changed during capture: {}", task.relative);
+    }
+    let sha256 = hasher.finalize_digest();
     Ok((
         CapturedFile {
             path: task.bundle_path,
-            size_bytes: task.snapshot.size,
+            size_bytes: task.size,
             sha256,
         },
-        control,
+        None,
     ))
+}
+
+/// Validates a no-follow directory tree's paths and byte sizes without hashing file contents.
+///
+/// Used when a bundle has already been cryptographically verified in this process
+/// and only needs link-hygiene and exact path/size checks before hardlinking into
+/// a derived surface layout.
+pub(crate) fn verify_tree_structure(
+    path: &Path,
+    expected_sizes: &BTreeMap<&str, u64>,
+) -> Result<()> {
+    let root = open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .with_context(|| format!("opening release bundle {}", path.display()))?;
+    let mut walk = WalkState::default();
+    let mut seen = BTreeSet::new();
+    verify_tree_directory(&root, "", 0, &mut walk, expected_sizes, &mut seen)?;
+    if seen.len() != expected_sizes.len() {
+        bail!("release bundle file set changed between verification and materialization");
+    }
+    Ok(())
+}
+
+fn verify_tree_directory(
+    directory: &OwnedFd,
+    relative: &str,
+    depth: usize,
+    walk: &mut WalkState,
+    expected_sizes: &BTreeMap<&str, u64>,
+    seen: &mut BTreeSet<String>,
+) -> Result<()> {
+    if depth > MAX_DEPTH {
+        bail!("release bundle exceeds maximum depth of {MAX_DEPTH}");
+    }
+    for name in directory_entries(directory)? {
+        walk.entries = walk
+            .entries
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("release bundle entry count overflow"))?;
+        if walk.entries > MAX_ENTRIES {
+            bail!("release bundle exceeds maximum entry count of {MAX_ENTRIES}");
+        }
+        let child = openat(
+            directory,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .with_context(|| format!("opening bundle member {name}"))?;
+        let child_file = File::from(child.try_clone()?);
+        let metadata = child_file.metadata()?;
+        let child_path = if relative.is_empty() {
+            name
+        } else {
+            format!("{relative}/{name}")
+        };
+        if metadata.is_dir() {
+            verify_tree_directory(&child, &child_path, depth + 1, walk, expected_sizes, seen)?;
+        } else if metadata.is_file() {
+            let identity = Identity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            };
+            if !walk.identities.insert(identity) {
+                bail!("bundle aliases one file through multiple paths: {child_path}");
+            }
+            if child_path == "release-manifest.json" {
+                continue;
+            }
+            let Some(&expected_size) = expected_sizes.get(child_path.as_str()) else {
+                bail!("release bundle gained unexpected file {child_path}");
+            };
+            if metadata.len() != expected_size {
+                bail!("release bundle file size changed: {child_path}");
+            }
+            seen.insert(child_path);
+        } else {
+            bail!("bundle contains a symlink or special file: {child_path}");
+        }
+    }
+    Ok(())
 }
 
 fn directory_entries(directory: &OwnedFd) -> Result<Vec<String>> {
@@ -398,11 +444,4 @@ fn directory_entries(directory: &OwnedFd) -> Result<Vec<String>> {
     }
     names.sort();
     Ok(names)
-}
-
-fn assert_directory_entries(directory: &OwnedFd, expected: &[String]) -> Result<()> {
-    if directory_entries(directory)? != expected {
-        bail!("release bundle directory changed during capture");
-    }
-    Ok(())
 }
