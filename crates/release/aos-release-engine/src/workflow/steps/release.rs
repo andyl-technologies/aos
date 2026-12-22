@@ -13,11 +13,13 @@ use crate::options::{
     ReleaseFinalizeImageArgs, ReleaseFinalizeRegistryArgs, ReleasePrepareRegistryArgs,
     ReleaseVerifyArgs,
 };
-use crate::workflow::planner::FinalizeImageTarget;
+use crate::workflow::observe::Observation;
+use crate::workflow::planner::{FinalizeImageTarget, Step};
 use crate::workflow::{keys, sign, workdir};
 use crate::{
     assemble, build, capture, finalize, finalize_cache, finalize_image, finalize_registry, verify,
 };
+use aos_release_format::plan::PlannedDestination;
 
 use super::{Driver, now, unix_seconds};
 
@@ -77,6 +79,35 @@ impl Driver<'_> {
         run_concurrent_image_targets(targets, MAX_CONCURRENT_IMAGE_FINALIZATIONS, |target| {
             self.finalize_image(&target.system_variant, target.platform)
         })
+        .await
+    }
+
+    /// Runs pending image finalizations concurrently with an independent chain of
+    /// registry/cache steps, letting in-flight work finish cleanly before failing
+    /// closed if either branch returns an error.
+    pub(in super::super) async fn execute_images_with_registry_chain(
+        &self,
+        targets: &[FinalizeImageTarget],
+        registry_chain: &[Step],
+        destination: &PlannedDestination,
+        observation: &Observation,
+    ) -> Result<()> {
+        let images_label = Step::FinalizeImages(targets.to_vec()).describe(&destination.name);
+        run_overlapped_branches(
+            async {
+                self.finalize_images(targets)
+                    .await
+                    .with_context(|| format!("{images_label} failed"))
+            },
+            registry_chain,
+            |step| async move {
+                let label = step.describe(&destination.name);
+                self.printer.info(&format!("Running {label}"));
+                self.execute(step, destination, observation)
+                    .await
+                    .with_context(|| format!("{label} failed"))
+            },
+        )
         .await
     }
 
@@ -457,6 +488,50 @@ where
     }
 }
 
+/// Overlaps image finalization with a sequential chain of independent
+/// registry/cache steps using `tokio::join!`.
+///
+/// In-flight image finalizations always run to completion if the registry
+/// branch fails so valid finalized outputs and staging-tree cleanups are
+/// preserved. If image finalization fails first, no subsequent step in
+/// `registry_steps` is started once the currently running step finishes.
+async fn run_overlapped_branches<'a, I, F, Fut>(
+    images_fut: I,
+    registry_steps: &'a [Step],
+    run_registry_step: F,
+) -> Result<()>
+where
+    I: std::future::Future<Output = Result<()>>,
+    F: Fn(&'a Step) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let images_failed = std::sync::atomic::AtomicBool::new(false);
+    let images_branch = async {
+        let result = images_fut.await;
+        if result.is_err() {
+            images_failed.store(true, std::sync::atomic::Ordering::Release);
+        }
+        result
+    };
+    let registry_branch = async {
+        for step in registry_steps {
+            if images_failed.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            run_registry_step(step).await?;
+        }
+        Ok(())
+    };
+
+    match tokio::join!(images_branch, registry_branch) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(image_error), Err(registry_error)) => bail!(
+            "image finalization and registry/cache preparation both failed:\n  - {image_error:#}\n  - {registry_error:#}"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -526,6 +601,125 @@ mod tests {
             completed.load(Ordering::SeqCst),
             1,
             "sibling target should complete cleanly so successful work is preserved"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapped_branches_execute_images_and_registry_chain_concurrently() -> Result<()> {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let executed = Arc::new(std::sync::Mutex::new(Vec::<Step>::new()));
+        let steps = [
+            Step::PrepareRegistry,
+            Step::FinalizeRegistry,
+            Step::FinalizeCache,
+        ];
+
+        let images_barrier = Arc::clone(&barrier);
+        run_overlapped_branches(
+            async move {
+                images_barrier.wait().await;
+                Ok(())
+            },
+            &steps,
+            |step| {
+                let barrier = Arc::clone(&barrier);
+                let executed = Arc::clone(&executed);
+                let step = step.clone();
+                async move {
+                    if step == Step::PrepareRegistry {
+                        barrier.wait().await;
+                    }
+                    executed
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
+                        .push(step);
+                    Ok(())
+                }
+            },
+        )
+        .await?;
+
+        let order = executed
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
+            .clone();
+        assert_eq!(order, steps);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapped_branches_let_inflight_images_finish_when_registry_fails() -> Result<()> {
+        let image_finished = Arc::new(AtomicUsize::new(0));
+        let steps = [Step::PrepareRegistry, Step::FinalizeRegistry];
+
+        let flag = Arc::clone(&image_finished);
+        let err = run_overlapped_branches(
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                flag.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            &steps,
+            |step| {
+                let step = step.clone();
+                async move {
+                    if step == Step::PrepareRegistry {
+                        bail!("synthetic prepare-registry failure");
+                    }
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect_err("registry failure must fail closed");
+
+        assert!(
+            err.to_string()
+                .contains("synthetic prepare-registry failure")
+        );
+        assert_eq!(
+            image_finished.load(Ordering::SeqCst),
+            1,
+            "in-flight image finalization must finish cleanly so valid outputs are preserved"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlapped_branches_stop_launching_next_registry_step_after_image_failure()
+    -> Result<()> {
+        let ran = Arc::new(std::sync::Mutex::new(Vec::<Step>::new()));
+        let steps = [Step::PrepareRegistry, Step::FinalizeRegistry];
+
+        let err = run_overlapped_branches(
+            async move {
+                bail!("synthetic image failure");
+            },
+            &steps,
+            |step| {
+                let ran = Arc::clone(&ran);
+                let step = step.clone();
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    ran.lock()
+                        .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
+                        .push(step);
+                    Ok(())
+                }
+            },
+        )
+        .await
+        .expect_err("image failure must fail closed");
+
+        assert!(err.to_string().contains("synthetic image failure"));
+        let ran_steps = ran
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mutex poisoned"))?
+            .clone();
+        assert!(
+            !ran_steps.contains(&Step::FinalizeRegistry),
+            "subsequent registry step must not start after image failure: {ran_steps:?}"
         );
         Ok(())
     }

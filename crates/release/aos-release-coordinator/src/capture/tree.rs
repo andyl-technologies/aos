@@ -265,6 +265,40 @@ pub fn copy_ephemeral_surface_tree(source: &Path, destination: &Path) -> Result<
     copy_tree(source, destination, false, false, TreeStageMode::CopyAll)
 }
 
+/// Stages a publication surface into a process-lifetime snapshot, hardlinking
+/// read-only immutable artifacts when on the same filesystem while copying
+/// mutable/control files without fsync.
+///
+/// Every file is still hashed and revalidated from its pinned open descriptor
+/// before staging, so source mutation during capture fails closed.
+///
+/// # Errors
+///
+/// Returns an error for symlinks, writable multi-link files, intra-tree
+/// aliases, special files, unstable input, excessive depth/count, or
+/// destination collisions.
+pub fn stage_ephemeral_surface_tree(
+    source: &Path,
+    destination: &Path,
+) -> Result<Vec<CapturedFile>> {
+    stage_ephemeral_surface_tree_with_workers(source, destination, default_worker_count())
+}
+
+pub(crate) fn stage_ephemeral_surface_tree_with_workers(
+    source: &Path,
+    destination: &Path,
+    workers: usize,
+) -> Result<Vec<CapturedFile>> {
+    copy_tree_with_workers(
+        source,
+        destination,
+        false,
+        false,
+        TreeStageMode::LinkSurfaceImmutable,
+        workers,
+    )
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TreeStageMode {
     CopyAll,

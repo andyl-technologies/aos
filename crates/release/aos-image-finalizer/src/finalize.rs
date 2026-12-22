@@ -1,8 +1,13 @@
 //! Effectful sequencing for externally signed image construction.
 
+use std::collections::VecDeque;
 use std::fs;
+use std::future::Future;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -28,6 +33,8 @@ use crate::verity::{VerityOutputV1, bind_root_hash, build_verity};
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const MODULE_SIGNATURE_OVERHEAD_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum concurrent external module signing and verification pipelines per image.
+const MAX_CONCURRENT_MODULE_SIGNS: usize = 16;
 
 /// Reconstructed module-bearing inputs ready for verity and UKI construction.
 #[derive(Debug)]
@@ -249,22 +256,36 @@ async fn extract_stage_trees(
         recovery_a: stages.trees.join("recovery-a"),
         recovery_b: stages.trees.join("recovery-b"),
     };
-    extract_erofs(&tools.fsck_erofs, root_input, &trees.root).await?;
-    for (name, input, tree) in [
-        ("normal", initrd_input, &trees.initrd),
-        ("recovery-a", recovery_a_input, &trees.recovery_a),
-        ("recovery-b", recovery_b_input, &trees.recovery_b),
-    ] {
+    let normal_scratch = stages.initrd_scratch.join("normal");
+    let recovery_a_scratch = stages.initrd_scratch.join("recovery-a");
+    let recovery_b_scratch = stages.initrd_scratch.join("recovery-b");
+    tokio::try_join!(
+        extract_erofs(&tools.fsck_erofs, root_input, &trees.root),
         extract_initrd(
             &tools.zstd,
             &tools.cpio_spec,
-            input,
-            tree,
+            initrd_input,
+            &trees.initrd,
             initrd_budget,
-            &stages.initrd_scratch.join(name),
-        )
-        .await?;
-    }
+            &normal_scratch,
+        ),
+        extract_initrd(
+            &tools.zstd,
+            &tools.cpio_spec,
+            recovery_a_input,
+            &trees.recovery_a,
+            initrd_budget,
+            &recovery_a_scratch,
+        ),
+        extract_initrd(
+            &tools.zstd,
+            &tools.cpio_spec,
+            recovery_b_input,
+            &trees.recovery_b,
+            initrd_budget,
+            &recovery_b_scratch,
+        ),
+    )?;
     Ok(trees)
 }
 
@@ -305,11 +326,20 @@ async fn sign_all_tree_modules(
     authorizer: &dyn ImageRequestAuthorizer,
 ) -> Result<Vec<SignatureResponse>> {
     let cert_for_digest = module_certificate.to_path_buf();
-    let certificate_digest =
-        tokio::task::spawn_blocking(move || digest_regular_file(&cert_for_digest))
-            .await
-            .context("joining module certificate digest worker")??
-            .1;
+    let (certificate_digest, root_modules, initrd_modules, recovery_a_modules, recovery_b_modules) =
+        tokio::try_join!(
+            async {
+                tokio::task::spawn_blocking(move || digest_regular_file(&cert_for_digest))
+                    .await
+                    .context("joining module certificate digest worker")?
+                    .map(|(_, digest)| digest)
+            },
+            enumerate_tree_modules(&trees.root),
+            enumerate_tree_modules(&trees.initrd),
+            enumerate_tree_modules(&trees.recovery_a),
+            enumerate_tree_modules(&trees.recovery_b),
+        )?;
+
     let module_signing = ModuleSigningContext {
         assembly,
         certificate: module_certificate,
@@ -319,16 +349,44 @@ async fn sign_all_tree_modules(
         signer,
         authorizer,
     };
-    let mut signing_operations = Vec::new();
-    for (scope, tree) in [
-        ("root", &trees.root),
-        ("initrd", &trees.initrd),
-        ("recovery-a", &trees.recovery_a),
-        ("recovery-b", &trees.recovery_b),
+
+    // Flatten all four trees into one bounded concurrent pool while keeping
+    // exact deterministic response order (root, initrd, recovery-a, recovery-b).
+    let mut tasks = Vec::with_capacity(
+        root_modules.len()
+            + initrd_modules.len()
+            + recovery_a_modules.len()
+            + recovery_b_modules.len(),
+    );
+    for (scope, tree, modules) in [
+        ("root", trees.root.as_path(), root_modules),
+        ("initrd", trees.initrd.as_path(), initrd_modules),
+        ("recovery-a", trees.recovery_a.as_path(), recovery_a_modules),
+        ("recovery-b", trees.recovery_b.as_path(), recovery_b_modules),
     ] {
-        signing_operations.extend(sign_tree_modules(&module_signing, scope, tree).await?);
+        // Modules within one extracted tree can share a read-only 0555 parent
+        // directory; serialize only the fast chmod+rename+restore step per tree.
+        let replace_lock = Arc::new(Mutex::new(()));
+        for (index, module) in modules.into_iter().enumerate() {
+            tasks.push(sign_one_module(
+                &module_signing,
+                scope,
+                index,
+                tree,
+                module,
+                Arc::clone(&replace_lock),
+            ));
+        }
     }
-    Ok(signing_operations)
+
+    run_bounded_in_order(tasks, MAX_CONCURRENT_MODULE_SIGNS).await
+}
+
+async fn enumerate_tree_modules(tree: &Path) -> Result<Vec<PathBuf>> {
+    let owned = tree.to_path_buf();
+    tokio::task::spawn_blocking(move || kernel_modules(&owned))
+        .await
+        .context("joining kernel module enumeration worker")?
 }
 
 async fn rebuild_prepared_artifacts(
@@ -338,49 +396,66 @@ async fn rebuild_prepared_artifacts(
     trees: &ExtractedTrees,
     initrd_budget: u64,
 ) -> Result<RebuiltArtifacts> {
+    let root_budget = mebibytes(assembly.budgets.root_mib)?;
     let root_filesystem = stages.output.join("root.img");
-    rebuild_erofs(
-        &tools.mkfs_erofs,
-        &tools.fsck_erofs,
-        &tools.hardlink_tree,
-        &trees.root,
-        &root_filesystem,
-        &assembly.layout,
-        mebibytes(assembly.budgets.root_mib)?,
-    )
-    .await?;
-    let verity = build_verity(
-        &tools.veritysetup,
-        &root_filesystem,
-        &stages.output,
-        &assembly.layout,
-    )
-    .await?;
-    let command_lines = ImageCommandLinesV1 {
-        slot_a: bind_root_hash(&assembly.command_lines.slot_a, &verity.root_hash)?,
-        slot_b: bind_root_hash(&assembly.command_lines.slot_b, &verity.root_hash)?,
-        recovery: assembly.command_lines.recovery.clone(),
-    };
     let initrd = stages.output.join("initrd.img");
     let recovery_initrd_a = stages.output.join("recovery-a.img");
     let recovery_initrd_b = stages.output.join("recovery-b.img");
-    for (name, tree, destination) in [
-        ("normal", &trees.initrd, &initrd),
-        ("recovery-a", &trees.recovery_a, &recovery_initrd_a),
-        ("recovery-b", &trees.recovery_b, &recovery_initrd_b),
-    ] {
-        let scratch = stages.initrd_scratch.join(format!("rebuild-{name}"));
-        tokio::fs::create_dir(&scratch).await?;
-        rebuild_initrd(
-            &tools.cpio_spec,
-            &tools.zstd,
-            tree,
-            destination,
-            initrd_budget,
-            &scratch,
+
+    let root_branch = async {
+        rebuild_erofs(
+            &tools.mkfs_erofs,
+            &tools.fsck_erofs,
+            &tools.hardlink_tree,
+            &trees.root,
+            &root_filesystem,
+            &assembly.layout,
+            root_budget,
         )
         .await?;
-    }
+        let verity = build_verity(
+            &tools.veritysetup,
+            &root_filesystem,
+            &stages.output,
+            &assembly.layout,
+        )
+        .await?;
+        let command_lines = ImageCommandLinesV1 {
+            slot_a: bind_root_hash(&assembly.command_lines.slot_a, &verity.root_hash)?,
+            slot_b: bind_root_hash(&assembly.command_lines.slot_b, &verity.root_hash)?,
+            recovery: assembly.command_lines.recovery.clone(),
+        };
+        Ok::<_, anyhow::Error>((verity, command_lines))
+    };
+
+    let ((verity, command_lines), (), (), ()) = tokio::try_join!(
+        root_branch,
+        rebuild_one_initrd(
+            tools,
+            &stages.initrd_scratch,
+            "normal",
+            &trees.initrd,
+            &initrd,
+            initrd_budget,
+        ),
+        rebuild_one_initrd(
+            tools,
+            &stages.initrd_scratch,
+            "recovery-a",
+            &trees.recovery_a,
+            &recovery_initrd_a,
+            initrd_budget,
+        ),
+        rebuild_one_initrd(
+            tools,
+            &stages.initrd_scratch,
+            "recovery-b",
+            &trees.recovery_b,
+            &recovery_initrd_b,
+            initrd_budget,
+        ),
+    )?;
+
     Ok(RebuiltArtifacts {
         root_filesystem,
         initrd,
@@ -389,6 +464,27 @@ async fn rebuild_prepared_artifacts(
         verity,
         command_lines,
     })
+}
+
+async fn rebuild_one_initrd(
+    tools: &PrepareTools,
+    initrd_scratch: &Path,
+    name: &str,
+    tree: &Path,
+    destination: &Path,
+    initrd_budget: u64,
+) -> Result<()> {
+    let scratch = initrd_scratch.join(format!("rebuild-{name}"));
+    tokio::fs::create_dir(&scratch).await?;
+    rebuild_initrd(
+        &tools.cpio_spec,
+        &tools.zstd,
+        tree,
+        destination,
+        initrd_budget,
+        &scratch,
+    )
+    .await
 }
 
 async fn capture_image_capabilities(
@@ -490,11 +586,14 @@ struct ModuleSigningContext<'a> {
     authorizer: &'a dyn ImageRequestAuthorizer,
 }
 
-async fn sign_tree_modules(
+async fn sign_one_module(
     ctx: &ModuleSigningContext<'_>,
     scope: &str,
+    index: usize,
     tree: &Path,
-) -> Result<Vec<SignatureResponse>> {
+    module: PathBuf,
+    replace_lock: Arc<Mutex<()>>,
+) -> Result<SignatureResponse> {
     let ModuleSigningContext {
         assembly,
         certificate,
@@ -504,68 +603,142 @@ async fn sign_tree_modules(
         signer,
         authorizer,
     } = *ctx;
-    let tree_for_walk = tree.to_path_buf();
-    let modules = tokio::task::spawn_blocking(move || kernel_modules(&tree_for_walk))
-        .await
-        .context("joining kernel module enumeration worker")??;
-    let mut responses = Vec::with_capacity(modules.len());
-    for (index, module) in modules.into_iter().enumerate() {
-        let relative = module.strip_prefix(tree)?;
-        let module_id = format!("{scope}/{}", path_text(relative)?);
-        let operation = scratch.join(format!("{scope}-{index:08}"));
-        tokio::fs::create_dir(&operation).await?;
-        let unsigned = operation.join("unsigned.ko");
-        tokio::fs::copy(&module, &unsigned).await?;
-        let unsigned_for_digest = unsigned.clone();
-        let (unsigned_size, payload_digest) =
-            tokio::task::spawn_blocking(move || digest_regular_file(&unsigned_for_digest))
-                .await
-                .context("joining unsigned module digest worker")??;
-        let intent = ImageSigningIntent {
-            assembly_policy_id: &assembly.signer_roles.module,
-            role: SignerRole::KernelModule,
-            algorithm: SignatureAlgorithm::KernelModule,
-            operation: SigningOperation::SignKernelModule,
-            context: SigningContext::KernelModule {
-                platform: assembly.platform,
-                system_variant: assembly.system_variant.clone(),
-                kernel_release: assembly.kernel_release.clone(),
-                module_id,
-            },
-            payload_digest,
-        };
-        let request = authorizer.authorize(&intent)?;
-        verify_intent(&request, &intent)?;
-        let signed = operation.join("signed.ko");
-        let maximum = unsigned_size
-            .checked_add(MODULE_SIGNATURE_OVERHEAD_BYTES)
-            .context("signed module budget overflow")?;
-        let response = signer
-            .transform(&request, &unsigned, &signed, maximum)
-            .await?;
-        verify_response_binding(&request, &response)?;
-        let signed_for_digest = signed.clone();
-        let (_, signed_digest) =
-            tokio::task::spawn_blocking(move || digest_regular_file(&signed_for_digest))
-                .await
-                .context("joining signed module digest worker")??;
-        if response.output_digest != Some(signed_digest)
-            || response.verification_material_digest != certificate_digest
-        {
-            bail!("module signer response differs from signed bytes or certificate");
-        }
-        verify_signed_module(&unsigned, &signed, certificate, openssl, &operation).await?;
-
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            let mode = fs::symlink_metadata(&module)?.permissions().mode();
-            fs::set_permissions(&signed, fs::Permissions::from_mode(mode))?;
-            replace_signed_module(&signed, &module)
-        })
-        .await
-        .context("joining signed module installation worker")??;
-        responses.push(response);
+    let relative = module.strip_prefix(tree)?;
+    let module_id = format!("{scope}/{}", path_text(relative)?);
+    let operation = scratch.join(format!("{scope}-{index:08}"));
+    tokio::fs::create_dir(&operation).await?;
+    let unsigned = operation.join("unsigned.ko");
+    tokio::fs::copy(&module, &unsigned).await?;
+    let unsigned_for_digest = unsigned.clone();
+    let (unsigned_size, payload_digest) =
+        tokio::task::spawn_blocking(move || digest_regular_file(&unsigned_for_digest))
+            .await
+            .context("joining unsigned module digest worker")??;
+    let intent = ImageSigningIntent {
+        assembly_policy_id: &assembly.signer_roles.module,
+        role: SignerRole::KernelModule,
+        algorithm: SignatureAlgorithm::KernelModule,
+        operation: SigningOperation::SignKernelModule,
+        context: SigningContext::KernelModule {
+            platform: assembly.platform,
+            system_variant: assembly.system_variant.clone(),
+            kernel_release: assembly.kernel_release.clone(),
+            module_id,
+        },
+        payload_digest,
+    };
+    let request = authorizer.authorize(&intent)?;
+    verify_intent(&request, &intent)?;
+    let signed = operation.join("signed.ko");
+    let maximum = unsigned_size
+        .checked_add(MODULE_SIGNATURE_OVERHEAD_BYTES)
+        .context("signed module budget overflow")?;
+    let response = signer
+        .transform(&request, &unsigned, &signed, maximum)
+        .await?;
+    verify_response_binding(&request, &response)?;
+    let signed_for_digest = signed.clone();
+    let (_, signed_digest) =
+        tokio::task::spawn_blocking(move || digest_regular_file(&signed_for_digest))
+            .await
+            .context("joining signed module digest worker")??;
+    if response.output_digest != Some(signed_digest)
+        || response.verification_material_digest != certificate_digest
+    {
+        bail!("module signer response differs from signed bytes or certificate");
     }
-    Ok(responses)
+    verify_signed_module(&unsigned, &signed, certificate, openssl, &operation).await?;
+
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mode = fs::symlink_metadata(&module)?.permissions().mode();
+        fs::set_permissions(&signed, fs::Permissions::from_mode(mode))?;
+        let _guard = replace_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("module replacement mutex poisoned"))?;
+        replace_signed_module(&signed, &module)
+    })
+    .await
+    .context("joining signed module installation worker")??;
+    Ok(response)
+}
+
+/// Polls `tasks` concurrently with at most `max_concurrency` in flight,
+/// returning outputs in exact input order and failing closed with the
+/// lowest-index error after draining active in-flight tasks.
+async fn run_bounded_in_order<'a, T, Fut>(tasks: Vec<Fut>, max_concurrency: usize) -> Result<Vec<T>>
+where
+    Fut: Future<Output = Result<T>> + 'a,
+{
+    let total = tasks.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    if max_concurrency <= 1 || total == 1 {
+        let mut results = Vec::with_capacity(total);
+        for task in tasks {
+            results.push(task.await?);
+        }
+        return Ok(results);
+    }
+
+    let limit = max_concurrency.min(total);
+    let mut pending: VecDeque<(usize, Fut)> = tasks.into_iter().enumerate().collect();
+    let mut active: Vec<(usize, Pin<Box<Fut>>)> = Vec::with_capacity(limit);
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+    let mut first_error: Option<(usize, anyhow::Error)> = None;
+
+    std::future::poll_fn(|cx| {
+        loop {
+            while first_error.is_none() && active.len() < limit {
+                let Some((index, future)) = pending.pop_front() else {
+                    break;
+                };
+                active.push((index, Box::pin(future)));
+            }
+
+            let mut completed_any = false;
+            let mut i = 0;
+            while i < active.len() {
+                match active[i].1.as_mut().poll(cx) {
+                    Poll::Ready(Ok(value)) => {
+                        let (index, _) = active.swap_remove(i);
+                        results[index] = Some(value);
+                        completed_any = true;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        let (index, _) = active.swap_remove(i);
+                        if first_error
+                            .as_ref()
+                            .is_none_or(|(existing, _)| index < *existing)
+                        {
+                            first_error = Some((index, error));
+                        }
+                        pending.clear();
+                        completed_any = true;
+                    }
+                    Poll::Pending => {
+                        i += 1;
+                    }
+                }
+            }
+
+            if active.is_empty() && (pending.is_empty() || first_error.is_some()) {
+                return Poll::Ready(());
+            }
+            if !(completed_any && first_error.is_none() && !pending.is_empty()) {
+                return Poll::Pending;
+            }
+        }
+    })
+    .await;
+
+    if let Some((_, error)) = first_error {
+        return Err(error);
+    }
+    results
+        .into_iter()
+        .map(|slot| slot.context("missing bounded concurrent task result"))
+        .collect()
 }
 
 fn replace_signed_module(signed: &Path, module: &Path) -> Result<()> {
@@ -757,6 +930,75 @@ mod tests {
             fs::metadata(&module_directory)?.permissions().mode() & 0o7777,
             0o555
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_runner_bounds_concurrency_and_preserves_deterministic_order() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let limit = 4;
+
+        let tasks = (0..16_usize)
+            .map(|idx| {
+                let in_flight = Arc::clone(&in_flight);
+                let peak = Arc::clone(&peak);
+                async move {
+                    let current = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    // Invert completion delays so tasks finish out of submission order.
+                    tokio::time::sleep(Duration::from_millis(((16 - idx) % 5) as u64 + 1)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<usize, anyhow::Error>(idx * 10)
+                }
+            })
+            .collect();
+
+        let outputs = run_bounded_in_order(tasks, limit).await?;
+        assert_eq!(
+            outputs,
+            (0..16_usize).map(|idx| idx * 10).collect::<Vec<_>>()
+        );
+        assert!(peak.load(Ordering::SeqCst) > 1);
+        assert!(peak.load(Ordering::SeqCst) <= limit);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bounded_runner_fails_closed_with_earliest_error_and_drains_active() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let completed = Arc::new(AtomicUsize::new(0));
+        let tasks = (0..8_usize)
+            .map(|idx| {
+                let completed = Arc::clone(&completed);
+                async move {
+                    if idx == 1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        bail!("error-at-1");
+                    }
+                    if idx == 2 {
+                        bail!("error-at-2");
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    Ok::<usize, anyhow::Error>(idx)
+                }
+            })
+            .collect();
+
+        let error = run_bounded_in_order(tasks, 4)
+            .await
+            .expect_err("failed task must fail closed");
+        assert!(
+            error.to_string().contains("error-at-1"),
+            "expected earliest-index error, got: {error:#}"
+        );
+        // Active tasks 0 and 3 that started with the first batch must drain cleanly,
+        // while queued tasks 4..8 must not start after failure.
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
         Ok(())
     }
 }

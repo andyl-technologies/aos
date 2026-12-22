@@ -27,9 +27,11 @@ use aos_release_format::verify::CapturedFile;
 use rustix::fs::{Dir, Mode, OFlags, open, openat};
 
 pub use self::pool::{default_worker_count, parallel_try_map, parallel_try_map_with_workers};
+pub(crate) use self::tree::stage_ephemeral_surface_tree_with_workers;
 pub use self::tree::{
     copy_ephemeral_surface_tree, copy_payload_file, copy_surface_tree, link_or_copy,
-    link_or_copy_payload_file, stage_payload_tree, stage_surface_tree,
+    link_or_copy_payload_file, stage_ephemeral_surface_tree, stage_payload_tree,
+    stage_surface_tree,
 };
 
 const MAX_DEPTH: usize = 32;
